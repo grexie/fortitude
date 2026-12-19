@@ -10,14 +10,14 @@ pub use address::{Address, FORT_ADDRESS_HRP};
 pub use fuel::PqFuelSchedule;
 pub use pq::{
     batch_verify, blake3_hash, random_bytes, sha3_256, shake256_xof, verify_signature,
-    BatchVerifyItem, KemKeypair, PqKeypair, SigAlg, FORT_SIG_CONTEXT,
+    BatchVerifyItem, ExpandedKemDecapsulator, KemKeypair, PqKeypair, SigAlg, FORT_SIG_CONTEXT,
 };
 pub use privacy::{
     compute_note_commitment, compute_value_commitment, derive_spend_pk, hash_encrypted_notes,
-    DevnetMockShieldedEngine, EncryptedNote, HashShieldedEngine, NoteMerklePath, ShieldedNote,
-    ShieldedPaymentAddress, ShieldedProof, ShieldedProofVerifier, ShieldedPublicInputs,
-    ShieldedWallet, SpendWitness, CANONICAL_MIN_OUTPUTS, FIXED_NOTE_PLAINTEXT_LEN,
-    NATIVE_FORT_ASSET_ID,
+    DevnetMockShieldedEngine, EncryptedNote, HashShieldedEngine, NoteMerklePath, NoteScanner,
+    ShieldedNote, ShieldedPaymentAddress, ShieldedProof, ShieldedProofVerifier,
+    ShieldedPublicInputs, ShieldedWallet, SpendWitness, CANONICAL_MIN_OUTPUTS,
+    FIXED_NOTE_PLAINTEXT_LEN, NATIVE_FORT_ASSET_ID,
 };
 
 #[cfg(test)]

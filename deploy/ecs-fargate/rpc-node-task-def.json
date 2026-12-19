@@ -1,0 +1,56 @@
+{
+  "family": "fortitude-testnet-v0-1-2-rpc",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "runtimePlatform": {
+    "cpuArchitecture": "ARM64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
+  "taskRoleArn": "${FORT_RPC_TASK_ROLE_ARN}",
+  "containerDefinitions": [
+    {
+      "name": "fort-public-rpc",
+      "image": "${FORT_ECR_IMAGE}",
+      "essential": true,
+      "command": [
+        "node",
+        "--role", "rpc",
+        "--bind", "0.0.0.0:8545",
+        "--bootstrap-peers", "${FORT_ROOT_SYNC_PEERS}",
+        "--min-quorum", "1",
+        "--max-inflight", "128",
+        "--max-per-client", "8",
+        "--enable-faucet",
+        "--fir1-wasm", "/etc/fortitude/fir1_token.wasm"
+      ],
+      "portMappings": [
+        {
+          "containerPort": 8545,
+          "protocol": "tcp"
+        }
+      ],
+      "environment": [
+        { "name": "RUST_LOG", "value": "info" },
+        { "name": "AWS_REGION", "value": "eu-west-2" }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -fsS http://127.0.0.1:8545/healthz || exit 1"],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 15
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/fortitude-testnet-v0.1.2",
+          "awslogs-region": "eu-west-2",
+          "awslogs-stream-prefix": "rpc"
+        }
+      }
+    }
+  ]
+}

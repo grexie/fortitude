@@ -7,8 +7,10 @@ use fort_crypto::{
     NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
-    default_genesis_hash, start_rpc_server, FortNode, NodeConfig, PublicTxBody, RpcQueueConfig,
-    ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness, DEFAULT_CHAIN_ID,
+    bootstrap_from_quorum, default_genesis_hash, start_rpc_server, start_sync_server,
+    BlockArchiver, FaucetConfig, FortNode, NodeConfig, NoopArchiver, PublicTxBody, RpcQueueConfig,
+    S3ArchiveConfig, S3RequesterPaysArchiver, ShieldedTxBody, TestnetFaucet, TxBody, TxEnvelope,
+    TxKind, TxWitness, DEFAULT_CHAIN_ID,
 };
 use fort_state::{MemoryStateProvider, ShieldedNoteRecord, SqliteStateProvider, StateProvider};
 use fort_vm::FortVm;
@@ -120,10 +122,16 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
     },
-    /// Start a Fortitude PoA validator & bounded-queue JSON-RPC / REST server.
+    /// Start a Fortitude v0.1.2 node (`--role validator` disables public RPC; `--role rpc` runs rate-limited RPC & optional faucet).
     Node {
-        #[arg(long, default_value = "127.0.0.1:8545")]
+        /// Node role: `validator` (root consensus node, public RPC OFF!), `rpc` (public rate-limited RPC + optional faucet), or `full` (devnet all-in-one).
+        #[arg(long, default_value = "full")]
+        role: String,
+        #[arg(long, default_value = "0.0.0.0:8545")]
         bind: SocketAddr,
+        /// Internal consensus & peer state-sync bind address (exposed on root validators).
+        #[arg(long, default_value = "0.0.0.0:9090")]
+        sync_bind: SocketAddr,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long, default_value_t = 300)]
@@ -132,6 +140,27 @@ enum Commands {
         max_inflight: usize,
         #[arg(long, default_value_t = 16)]
         max_per_client: usize,
+        /// Comma-separated root peer sync URLs to bootstrap state via 2/3+ quorum (no historical block replay!).
+        #[arg(long, default_value = "")]
+        bootstrap_peers: String,
+        /// Minimum agreeing validators required for quorum state bootstrap.
+        #[arg(long, default_value_t = 1)]
+        min_quorum: usize,
+        /// Stateless runtime mode: retain 0 historical blocks in RAM (blocks archived to public Requester-Pays S3).
+        #[arg(long, default_value_t = false)]
+        stateless: bool,
+        /// Optional validator seed hex (32 bytes = 64 hex chars) for deterministic root validator identity.
+        #[arg(long)]
+        validator_seed_hex: Option<String>,
+        /// Enable rate-limited Testnet Faucet (`FORT` + `FIR1`) on `--role rpc` or `--role full`.
+        #[arg(long, default_value_t = false)]
+        enable_faucet: bool,
+        /// Optional genesis faucet ML-DSA-65 seed hex (64 hex chars) funded at testnet genesis.
+        #[arg(long)]
+        faucet_seed_hex: Option<String>,
+        /// Optional path to compiled FIR1 `.wasm`/`.solid` contract to deploy & initialize at testnet genesis.
+        #[arg(long)]
+        fir1_wasm: Option<PathBuf>,
     },
 }
 
@@ -231,23 +260,29 @@ async fn main() -> Result<()> {
 
         Commands::Scan { wallet, rpc } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let scanner = w.scanner()?;
             let notes_val = http_get_json(&format!("{rpc}/notes?from=0&limit=1000")).await?;
             let records: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
+            let pairs: Vec<([u8; 32], EncryptedNote)> = records
+                .iter()
+                .map(|r| (r.commitment, r.encrypted_note.clone()))
+                .collect();
+            let found = scanner.scan_notes_parallel(&pairs);
             let mut total: u128 = 0;
-            let mut owned = 0usize;
-            for rec in records {
-                if let Some(note) = w.try_open_note(&rec.commitment, &rec.encrypted_note) {
-                    owned += 1;
-                    total = total.saturating_add(note.value);
-                    println!(
-                        "leaf={} value={} cm={}",
-                        rec.leaf_index,
-                        note.value,
-                        hex::encode(rec.commitment)
-                    );
-                }
+            for (idx, note) in &found {
+                let rec = &records[*idx];
+                total = total.saturating_add(note.value);
+                println!(
+                    "leaf={} value={} cm={}",
+                    rec.leaf_index,
+                    note.value,
+                    hex::encode(rec.commitment)
+                );
             }
-            println!("Owned notes: {owned} | Total private balance: {total} base units");
+            println!(
+                "Owned notes: {} | Total private balance: {total} base units",
+                found.len()
+            );
         }
 
         Commands::ShieldedSend {
@@ -486,43 +521,238 @@ async fn main() -> Result<()> {
         }
 
         Commands::Node {
+            role,
             bind,
+            sync_bind,
             db,
             slot_ms,
             max_inflight,
             max_per_client,
+            bootstrap_peers,
+            min_quorum,
+            stateless,
+            validator_seed_hex,
+            enable_faucet,
+            faucet_seed_hex,
+            fir1_wasm,
         } => {
+            let role_norm = role.to_ascii_lowercase();
             let provider: Arc<dyn StateProvider> = match db {
                 Some(path) => Arc::new(SqliteStateProvider::open(path)?),
                 None => Arc::new(MemoryStateProvider::new()),
             };
             let mut cfg = NodeConfig::devnet_default()?;
             cfg.slot_interval = Duration::from_millis(slot_ms);
+            if stateless || role_norm == "validator" {
+                // Root consensus Fargate nodes do NOT retain historical blocks in RAM!
+                cfg.max_retained_blocks = 0;
+            }
+            if let Some(seed_hex) = validator_seed_hex {
+                let seed = hex::decode(seed_hex.trim())?;
+                cfg.validator_key = PqKeypair::from_seed(SigAlg::MlDsa65, &seed)?;
+            }
+
+            let archiver: Arc<dyn BlockArchiver> = match S3ArchiveConfig::from_env() {
+                Some(s3_cfg) => {
+                    tracing::info!(
+                        "Enabling async S3 Requester-Pays block archiver -> s3://{}/{}",
+                        s3_cfg.bucket,
+                        s3_cfg.prefix
+                    );
+                    S3RequesterPaysArchiver::spawn(s3_cfg)
+                }
+                None => Arc::new(NoopArchiver),
+            };
+
             let vm = FortVm::with_defaults()?;
-            let node = FortNode::new(cfg, provider, vm);
+            let node = FortNode::with_archiver(cfg, provider, vm, archiver);
 
-            let _producer = node.start_block_producer(false);
-            let rpc = start_rpc_server(
-                node.clone(),
-                bind,
-                RpcQueueConfig {
-                    max_global_inflight: max_inflight,
-                    max_inflight_per_client: max_per_client,
-                    ..Default::default()
-                },
-            )
-            .await?;
+            // Parse peer list for quorum state-sync bootstrap and/or upstream tx relay.
+            let peers: Vec<String> = bootstrap_peers
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
 
-            tracing::info!(
-                "Fortitude (FORT) node listening on http://{} (slot={}ms, validator={})",
-                rpc.local_addr(),
-                slot_ms,
-                node.validator_address().to_bech32m()
-            );
+            if !peers.is_empty() {
+                tracing::info!(
+                    "Bootstrapping live state from {} consensus peer(s) (min_quorum={})...",
+                    peers.len(),
+                    min_quorum
+                );
+                let ckpt = bootstrap_from_quorum(&node, &peers, None, min_quorum).await?;
+                tracing::info!(
+                    "Quorum state-sync complete at height={} state_root={}",
+                    ckpt.height,
+                    hex::encode(ckpt.roots.state_root)
+                );
+            }
+
+            // Optional testnet genesis faucet funding + FIR1 token deployment!
+            let mut faucet_opt: Option<TestnetFaucet> = None;
+            if enable_faucet && role_norm != "validator" {
+                let faucet_kp = match faucet_seed_hex {
+                    Some(h) => PqKeypair::from_seed(SigAlg::MlDsa65, &hex::decode(h.trim())?)?,
+                    None => PqKeypair::generate(SigAlg::MlDsa65)?,
+                };
+                if peers.is_empty() {
+                    node.credit_genesis_account(faucet_kp.address(), 1_000_000_000_000_000_000_000)?;
+                }
+                let mut fir1_addr: Option<Address> = None;
+                if let Some(wasm_path) = fir1_wasm {
+                    if peers.is_empty() {
+                        let raw = std::fs::read(&wasm_path)?;
+                        let prepared = node.vm().prepare_contract(&raw)?;
+                        let deploy_tx = TxEnvelope::sign_public(
+                            TxBody {
+                                chain_id: node.chain_id(),
+                                gas_limit: 5_000_000,
+                                gas_price: 100,
+                                read_set: vec![],
+                                write_set: vec![],
+                                kind: TxKind::Public(PublicTxBody {
+                                    nonce: 0,
+                                    to: None,
+                                    value: 0,
+                                    data: prepared.component_bytes,
+                                }),
+                            },
+                            &faucet_kp,
+                        )?;
+                        node.submit_tx(deploy_tx)?;
+                        let blk = node.produce_block_now().await?;
+                        if let Some(addr) = blk.receipts[0].deployed_contract {
+                            // Initialize FIR1 ("Fortitude Test Token", "tFIR1", 18 decimals, 1,000 tFIR1 faucet drip, 2-block cooldown)
+                            let mut init_pl = Vec::new();
+                            init_pl.push(0x00);
+                            let name = b"Fortitude Test Token";
+                            init_pl.push(name.len() as u8);
+                            init_pl.extend_from_slice(name);
+                            let sym = b"tFIR1";
+                            init_pl.push(sym.len() as u8);
+                            init_pl.extend_from_slice(sym);
+                            init_pl.push(18u8); // decimals
+                            init_pl.extend_from_slice(&1_000_000_000_000_000_000_000_000u128.to_le_bytes()); // 1M tFIR1
+                            init_pl.extend_from_slice(faucet_kp.address().as_bytes());
+                            init_pl.extend_from_slice(&1_000_000_000_000_000_000_000u128.to_le_bytes()); // 1,000 tFIR1 drip
+                            init_pl.extend_from_slice(&2u64.to_le_bytes()); // 2-block cooldown
+                            let init_tx = TxEnvelope::sign_public(
+                                TxBody {
+                                    chain_id: node.chain_id(),
+                                    gas_limit: 1_500_000,
+                                    gas_price: 100,
+                                    read_set: vec![],
+                                    write_set: vec![],
+                                    kind: TxKind::Public(PublicTxBody {
+                                        nonce: 1,
+                                        to: Some(addr),
+                                        value: 0,
+                                        data: init_pl,
+                                    }),
+                                },
+                                &faucet_kp,
+                            )?;
+                            node.submit_tx(init_tx)?;
+                            let _ = node.produce_block_now().await?;
+                            tracing::info!("Deployed & initialized genesis FIR1 token at {}", addr.to_bech32m());
+                            fir1_addr = Some(addr);
+                        }
+                    }
+                }
+                faucet_opt = Some(TestnetFaucet::new(
+                    node.clone(),
+                    FaucetConfig {
+                        faucet_key: faucet_kp,
+                        fort_drip_amount: 10_000_000_000,
+                        fir1_contract: fir1_addr,
+                        cooldown: Duration::from_secs(30),
+                        upstream_sync_peers: if role_norm == "rpc" {
+                            peers.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                ));
+            }
+
+            // Start role-appropriate servers:
+            // - `validator`: Consensus sync ONLY + block producer (PUBLIC RPC STRICTLY OFF!)
+            // - `rpc`: Public rate-limited RPC + optional faucet + periodic follower sync from root peers!
+            // - `full`: Both sync + public RPC + block producer (devnet).
+            let producer = if role_norm == "validator" || role_norm == "full" {
+                Some(node.start_block_producer(false))
+            } else {
+                None
+            };
+
+            let sync_srv = if role_norm == "validator" || role_norm == "full" {
+                let s = start_sync_server(node.clone(), sync_bind, 512).await?;
+                tracing::info!(
+                    "Fortitude v0.1.2 consensus sync listening on http://{} (public_rpc={})",
+                    s.local_addr(),
+                    role_norm != "validator"
+                );
+                Some(s)
+            } else {
+                None
+            };
+
+            // For `--role rpc`, spawn a lightweight follower sync task pulling verified checkpoints from root peers.
+            let follower_handle = if role_norm == "rpc" && !peers.is_empty() {
+                let n = node.clone();
+                let p = peers.clone();
+                Some(tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                    loop {
+                        ticker.tick().await;
+                        let _ = bootstrap_from_quorum(&n, &p, None, min_quorum).await;
+                    }
+                }))
+            } else {
+                None
+            };
+
+            let rpc_srv = if role_norm == "rpc" || role_norm == "full" {
+                let r = start_rpc_server(
+                    node.clone(),
+                    bind,
+                    RpcQueueConfig {
+                        max_global_inflight: max_inflight,
+                        max_inflight_per_client: max_per_client,
+                        faucet: faucet_opt,
+                        upstream_sync_peers: if role_norm == "rpc" { peers } else { Vec::new() },
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                tracing::info!(
+                    "Fortitude v0.1.2 public rate-limited RPC listening on http://{} (slot={}ms, validator={})",
+                    r.local_addr(),
+                    slot_ms,
+                    node.validator_address().to_bech32m()
+                );
+                Some(r)
+            } else {
+                tracing::info!(
+                    "Fortitude v0.1.2 ROOT VALIDATOR active (public RPC DISABLED, stateless=true, validator={})",
+                    node.validator_address().to_bech32m()
+                );
+                None
+            };
 
             tokio::signal::ctrl_c().await?;
-            rpc.shutdown().await;
-            _producer.shutdown().await;
+            if let Some(h) = follower_handle {
+                h.abort();
+            }
+            if let Some(r) = rpc_srv {
+                r.shutdown().await;
+            }
+            if let Some(s) = sync_srv {
+                s.shutdown().await;
+            }
+            if let Some(p) = producer {
+                p.shutdown().await;
+            }
         }
     }
 

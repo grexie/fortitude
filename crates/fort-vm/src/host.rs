@@ -9,6 +9,11 @@ use wasmtime::component::Linker;
 pub const MAX_STORAGE_KEY_BYTES: usize = 256;
 pub const MAX_STORAGE_VALUE_BYTES: usize = 65_536;
 pub const MAX_RETURN_DATA_BYTES: usize = 65_536;
+/// Hard per-call caps on host crypto primitives (`[S-01]`).
+pub const MAX_CRYPTO_INPUT_BYTES: usize = 65_536;
+pub const MAX_PUBKEY_BYTES: usize = 4_096;
+pub const MAX_SIG_BYTES: usize = 20_000;
+pub const MAX_MEMO_BYTES: usize = 64;
 
 /// Deterministic, privacy-preserving execution context for a single contract call.
 /// Never contains the caller's real `fort1...` address or static public key!
@@ -16,6 +21,8 @@ pub const MAX_RETURN_DATA_BYTES: usize = 65_536;
 pub struct ChainCallContext {
     pub block_height: u64,
     pub block_timestamp: u64,
+    /// Canonical transaction hash used solely for deterministic consensus domain separation (`[S-02]`).
+    pub tx_hash: [u8; 32],
     /// Anonymous 32-byte pseudonym (one-time unlinkable or contract-scoped).
     pub caller_tag: [u8; 32],
     pub contract_address: Address,
@@ -148,6 +155,13 @@ impl HostExtension for FortHostExtension {
             inst.func_wrap(
                 "sha3256",
                 move |mut store, (data,): (Vec<u8>,)| -> wasmtime::Result<(Vec<u8>,)> {
+                    if data.len() > MAX_CRYPTO_INPUT_BYTES {
+                        return Err(wasmtime::Error::msg(format!(
+                            "sha3256 input size {} exceeds limit {}",
+                            data.len(),
+                            MAX_CRYPTO_INPUT_BYTES
+                        )));
+                    }
                     consume_host_fuel(&mut store, pf.sha3_256_cost(data.len()))?;
                     Ok((sha3_256(&data).to_vec(),))
                 },
@@ -157,6 +171,13 @@ impl HostExtension for FortHostExtension {
             inst.func_wrap(
                 "blake3",
                 move |mut store, (data,): (Vec<u8>,)| -> wasmtime::Result<(Vec<u8>,)> {
+                    if data.len() > MAX_CRYPTO_INPUT_BYTES {
+                        return Err(wasmtime::Error::msg(format!(
+                            "blake3 input size {} exceeds limit {}",
+                            data.len(),
+                            MAX_CRYPTO_INPUT_BYTES
+                        )));
+                    }
                     consume_host_fuel(&mut store, pf.blake3_cost(data.len()))?;
                     Ok((blake3_hash(&data).to_vec(),))
                 },
@@ -168,7 +189,18 @@ impl HostExtension for FortHostExtension {
                 move |mut store,
                       (pk, msg, sig): (Vec<u8>, Vec<u8>, Vec<u8>)|
                       -> wasmtime::Result<(bool,)> {
-                    consume_host_fuel(&mut store, pf.ml_dsa_65_verify)?;
+                    if pk.len() > MAX_PUBKEY_BYTES
+                        || msg.len() > MAX_CRYPTO_INPUT_BYTES
+                        || sig.len() > MAX_SIG_BYTES
+                    {
+                        return Err(wasmtime::Error::msg(
+                            "mldsa65-verify input exceeds host size limits",
+                        ));
+                    }
+                    let fuel = pf
+                        .ml_dsa_65_verify
+                        .saturating_add(pf.sha3_256_cost(msg.len()));
+                    consume_host_fuel(&mut store, fuel)?;
                     Ok((verify_signature(SigAlg::MlDsa65, &pk, &msg, &sig),))
                 },
             )?;
@@ -179,7 +211,18 @@ impl HostExtension for FortHostExtension {
                 move |mut store,
                       (pk, msg, sig): (Vec<u8>, Vec<u8>, Vec<u8>)|
                       -> wasmtime::Result<(bool,)> {
-                    consume_host_fuel(&mut store, pf.ml_dsa_87_verify)?;
+                    if pk.len() > MAX_PUBKEY_BYTES
+                        || msg.len() > MAX_CRYPTO_INPUT_BYTES
+                        || sig.len() > MAX_SIG_BYTES
+                    {
+                        return Err(wasmtime::Error::msg(
+                            "mldsa87-verify input exceeds host size limits",
+                        ));
+                    }
+                    let fuel = pf
+                        .ml_dsa_87_verify
+                        .saturating_add(pf.sha3_256_cost(msg.len()));
+                    consume_host_fuel(&mut store, fuel)?;
                     Ok((verify_signature(SigAlg::MlDsa87, &pk, &msg, &sig),))
                 },
             )?;
@@ -190,7 +233,18 @@ impl HostExtension for FortHostExtension {
                 move |mut store,
                       (pk, msg, sig): (Vec<u8>, Vec<u8>, Vec<u8>)|
                       -> wasmtime::Result<(bool,)> {
-                    consume_host_fuel(&mut store, pf.slh_dsa_verify)?;
+                    if pk.len() > MAX_PUBKEY_BYTES
+                        || msg.len() > MAX_CRYPTO_INPUT_BYTES
+                        || sig.len() > MAX_SIG_BYTES
+                    {
+                        return Err(wasmtime::Error::msg(
+                            "slh-dsa-verify input exceeds host size limits",
+                        ));
+                    }
+                    let fuel = pf
+                        .slh_dsa_verify
+                        .saturating_add(pf.sha3_256_cost(msg.len()));
+                    consume_host_fuel(&mut store, fuel)?;
                     Ok((verify_signature(SigAlg::SlhDsaShake128f, &pk, &msg, &sig),))
                 },
             )?;
@@ -310,7 +364,7 @@ impl HostExtension for FortHostExtension {
                 },
             )?;
 
-            // Host-enforced, balance-checked shielded payout (`[C-02]`).
+            // Host-enforced, balance-checked, BIT-FOR-BIT DETERMINISTIC shielded payout (`[C-02]`, `[S-02]`).
             let sf = self.state_fuel.clone();
             inst.func_wrap(
                 "emit-shielded-output",
@@ -323,6 +377,16 @@ impl HostExtension for FortHostExtension {
                 )|
                       -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
                     consume_host_fuel(&mut store, sf.emit_note_cost)?;
+                    if recipient_ek.len() > MAX_PUBKEY_BYTES {
+                        return Ok((Err("recipient_ek exceeds max size".to_string()),));
+                    }
+                    if memo.len() > MAX_MEMO_BYTES {
+                        return Ok((Err(format!(
+                            "memo length {} exceeds max {}",
+                            memo.len(),
+                            MAX_MEMO_BYTES
+                        )),));
+                    }
                     let Ok(spend_pk) = <[u8; 32]>::try_from(spend_pk_bytes) else {
                         return Ok((Err("spend_pk must be 32 bytes".to_string()),));
                     };
@@ -333,16 +397,45 @@ impl HostExtension for FortHostExtension {
                     if value == 0 {
                         return Ok((Err("shielded payout value must be > 0".to_string()),));
                     }
+                    let (tx_hash, contract_addr, seq) = {
+                        let st = store
+                            .data_mut()
+                            .get_extension_mut::<ContractCallState>()
+                            .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                        (
+                            st.ctx.tx_hash,
+                            st.ctx.contract_address,
+                            st.overlay.next_emit_seq(),
+                        )
+                    };
+                    // Derive deterministic FIPS 203 ML-KEM-768 seed & blinding strictly from consensus
+                    // inputs so every validator & block replay produces identical note_root (`[S-02]`).
+                    let mut kem_buf = Vec::with_capacity(88);
+                    kem_buf.extend_from_slice(b"fort:emit:kem:v1:");
+                    kem_buf.extend_from_slice(&tx_hash);
+                    kem_buf.extend_from_slice(contract_addr.as_bytes());
+                    kem_buf.extend_from_slice(&seq.to_le_bytes());
+                    let kem_seed = sha3_256(&kem_buf);
+
+                    let mut blind_buf = Vec::with_capacity(90);
+                    blind_buf.extend_from_slice(b"fort:emit:blind:v1:");
+                    blind_buf.extend_from_slice(&tx_hash);
+                    blind_buf.extend_from_slice(contract_addr.as_bytes());
+                    blind_buf.extend_from_slice(&seq.to_le_bytes());
+                    let blinding = sha3_256(&blind_buf);
+
                     let recipient = ShieldedPaymentAddress {
                         display_id: Address::ZERO,
                         spend_pk,
                         viewing_ek: recipient_ek,
                     };
-                    let (note, enc) = match EncryptedNote::seal(
+                    let (note, enc) = match EncryptedNote::seal_deterministic(
                         &recipient,
                         value,
                         NATIVE_FORT_ASSET_ID,
                         &memo,
+                        &kem_seed,
+                        blinding,
                     ) {
                         Ok(pair) => pair,
                         Err(e) => return Ok((Err(format!("invalid recipient viewing_ek: {e}")),)),

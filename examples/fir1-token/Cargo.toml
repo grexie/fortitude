@@ -1,0 +1,16 @@
+[package]
+name = "fir1-token"
+version = "0.1.2"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

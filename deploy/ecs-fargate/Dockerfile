@@ -1,0 +1,26 @@
+# syntax=docker/dockerfile:1
+# Ultra-slim multi-stage build for Fortitude v0.1.2 ECS Fargate nodes (root validator & public RPC/faucet)
+
+FROM rust:1.88-bookworm AS builder
+WORKDIR /src
+
+# Copy Fortitude workspace and upstream Solid dependency
+COPY fort ./fort
+COPY solid-wasm ./solid-wasm
+
+RUN rustup target add wasm32-wasip2 && \
+    (cd /src/fort/examples/fir1-token && cargo build --target wasm32-wasip2 --release) && \
+    cargo build --manifest-path /src/fort/Cargo.toml --release -p fort-cli
+
+FROM debian:bookworm-slim
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl awscli && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --uid 65532 --no-create-home --shell /usr/sbin/nologin fort
+
+COPY --from=builder /src/fort/target/release/fort /usr/local/bin/fort
+COPY --from=builder /src/fort/examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm /etc/fortitude/fir1_token.wasm
+
+USER 65532:65532
+EXPOSE 8545 9090
+ENTRYPOINT ["/usr/local/bin/fort"]

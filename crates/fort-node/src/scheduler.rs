@@ -93,67 +93,108 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
     TxFootprint { reads, writes }
 }
 
-fn footprints_conflict(a: &TxFootprint, b: &TxFootprint) -> bool {
-    for w in &a.writes {
-        if b.writes.contains(w) || b.reads.contains(w) {
-            return true;
-        }
+#[derive(Default)]
+struct ConflictIndex {
+    reads: HashSet<ResourceKey>,
+    writes: HashSet<ResourceKey>,
+    read_storage_contracts: HashSet<Address>,
+    write_storage_contracts: HashSet<Address>,
+    whole_contracts: HashSet<Address>,
+}
+
+impl ConflictIndex {
+    fn clear(&mut self) {
+        self.reads.clear();
+        self.writes.clear();
+        self.read_storage_contracts.clear();
+        self.write_storage_contracts.clear();
+        self.whole_contracts.clear();
     }
-    for w in &b.writes {
-        if a.reads.contains(w) {
-            return true;
-        }
-    }
-    // Check ContractWhole vs ContractStorage on the same contract.
-    for w in a.writes.iter().chain(b.writes.iter()) {
-        if let ResourceKey::ContractWhole(addr) = w {
-            let other = if a.writes.contains(w) { b } else { a };
-            for r in other.reads.iter().chain(other.writes.iter()) {
-                if let ResourceKey::ContractStorage(c, _) = r {
-                    if c == addr {
+
+    fn conflicts_with(&self, fp: &TxFootprint) -> bool {
+        for w in &fp.writes {
+            if self.writes.contains(w) || self.reads.contains(w) {
+                return true;
+            }
+            match w {
+                ResourceKey::ContractWhole(c) => {
+                    if self.read_storage_contracts.contains(c)
+                        || self.write_storage_contracts.contains(c)
+                    {
                         return true;
                     }
                 }
+                ResourceKey::ContractStorage(c, _) => {
+                    if self.whole_contracts.contains(c) {
+                        return true;
+                    }
+                }
+                _ => {}
             }
         }
+        for r in &fp.reads {
+            if self.writes.contains(r) {
+                return true;
+            }
+            if let ResourceKey::ContractStorage(c, _) = r {
+                if self.whole_contracts.contains(c) {
+                    return true;
+                }
+            }
+        }
+        false
     }
-    false
+
+    fn insert(&mut self, fp: &TxFootprint) {
+        for r in &fp.reads {
+            if let ResourceKey::ContractStorage(c, _) = r {
+                self.read_storage_contracts.insert(*c);
+            }
+            self.reads.insert(r.clone());
+        }
+        for w in &fp.writes {
+            match w {
+                ResourceKey::ContractWhole(c) => {
+                    self.whole_contracts.insert(*c);
+                }
+                ResourceKey::ContractStorage(c, _) => {
+                    self.write_storage_contracts.insert(*c);
+                }
+                _ => {}
+            }
+            self.writes.insert(w.clone());
+        }
+    }
 }
 
 /// Partitions a list of transaction indices into conflict-free parallel execution waves
-/// while preserving deterministic ordering for conflicting transactions.
+/// in linear `O(T * K)` per-wave time via inverted conflict indices (`[P-06]`),
+/// preserving strict deterministic ordering for conflicting transactions.
 pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
     let footprints: Vec<TxFootprint> = txs.iter().map(compute_footprint).collect();
     let mut waves: Vec<Vec<usize>> = Vec::new();
-    let mut placed = vec![false; txs.len()];
-    let mut remaining = txs.len();
+    let mut unplaced: Vec<usize> = (0..txs.len()).collect();
+    let mut wave_idx = ConflictIndex::default();
+    let mut blocked_idx = ConflictIndex::default();
 
-    while remaining > 0 {
+    while !unplaced.is_empty() {
+        wave_idx.clear();
+        blocked_idx.clear();
         let mut wave: Vec<usize> = Vec::new();
-        // Track all unplaced txs seen earlier in this scan so we never jump a tx over an
-        // earlier conflicting tx!
-        let mut blocked_by_earlier: Vec<usize> = Vec::new();
+        let mut next_unplaced: Vec<usize> = Vec::new();
 
-        for idx in 0..txs.len() {
-            if placed[idx] {
-                continue;
-            }
-            let conflicts_wave = wave
-                .iter()
-                .any(|&w_idx| footprints_conflict(&footprints[idx], &footprints[w_idx]));
-            let conflicts_earlier = blocked_by_earlier
-                .iter()
-                .any(|&e_idx| footprints_conflict(&footprints[idx], &footprints[e_idx]));
-
-            if !conflicts_wave && !conflicts_earlier {
+        for idx in unplaced {
+            let fp = &footprints[idx];
+            if !wave_idx.conflicts_with(fp) && !blocked_idx.conflicts_with(fp) {
+                wave_idx.insert(fp);
                 wave.push(idx);
-                placed[idx] = true;
-                remaining -= 1;
             } else {
-                blocked_by_earlier.push(idx);
+                blocked_idx.insert(fp);
+                next_unplaced.push(idx);
             }
         }
         waves.push(wave);
+        unplaced = next_unplaced;
     }
 
     waves
@@ -851,6 +892,7 @@ async fn execute_shielded_tx(
     let ctx = ChainCallContext {
         block_height,
         block_timestamp: block_timestamp_ms,
+        tx_hash,
         caller_tag: s.caller_tag,
         contract_address: contract_addr,
         attached_value_commitment: s.attached_value_commitment,
@@ -1253,6 +1295,7 @@ async fn execute_public_tx(
     let ctx = ChainCallContext {
         block_height,
         block_timestamp: block_timestamp_ms,
+        tx_hash,
         caller_tag,
         contract_address: to,
         attached_value_commitment: val_cm,

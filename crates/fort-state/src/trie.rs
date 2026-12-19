@@ -2,8 +2,10 @@ use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const SMT_LEAF_DOMAIN: &[u8] = b"fort:smt:leaf:v1:";
-const SMT_NODE_DOMAIN: &[u8] = b"fort:smt:node:v1:";
+const SMT_LEAF_DOMAIN: &[u8] = b"fort:smt:leaf:v2:";
+const SMT_NODE_DOMAIN: &[u8] = b"fort:smt:node:v2:";
+const SMT_KEY_DOMAIN: &[u8] = b"fort:smt:key:v2:";
+const SMT_VAL_DOMAIN: &[u8] = b"fort:smt:val:v2:";
 const NOTE_TREE_NODE_DOMAIN: &[u8] = b"fort:note-tree:node:v1:";
 const STATE_ROOT_DOMAIN: &[u8] = b"fort:state-root:v1:";
 
@@ -35,59 +37,249 @@ impl Account {
     }
 }
 
-/// Computes a deterministic SHA3-256 Jellyfish/Sparse Merkle Trie root over sorted key-value pairs.
+#[inline]
+fn bit_at(hash: &[u8; 32], depth: usize) -> bool {
+    ((hash[depth >> 3] >> (7 - (depth & 7))) & 1) != 0
+}
+
+fn smt_hash_leaf(key_hash: &[u8; 32], value_hash: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(SMT_LEAF_DOMAIN.len() + 64);
+    buf.extend_from_slice(SMT_LEAF_DOMAIN);
+    buf.extend_from_slice(key_hash);
+    buf.extend_from_slice(value_hash);
+    sha3_256(&buf)
+}
+
+fn smt_hash_internal(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(SMT_NODE_DOMAIN.len() + 64);
+    buf.extend_from_slice(SMT_NODE_DOMAIN);
+    buf.extend_from_slice(left);
+    buf.extend_from_slice(right);
+    sha3_256(&buf)
+}
+
+pub fn smt_key_hash(raw_key: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(SMT_KEY_DOMAIN.len() + raw_key.len());
+    buf.extend_from_slice(SMT_KEY_DOMAIN);
+    buf.extend_from_slice(raw_key);
+    sha3_256(&buf)
+}
+
+pub fn smt_value_hash(raw_val: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(SMT_VAL_DOMAIN.len() + raw_val.len());
+    buf.extend_from_slice(SMT_VAL_DOMAIN);
+    buf.extend_from_slice(raw_val);
+    sha3_256(&buf)
+}
+
+#[derive(Debug, Clone)]
+enum SmtNode {
+    Empty,
+    Leaf {
+        key_hash: [u8; 32],
+        value_hash: [u8; 32],
+        hash: [u8; 32],
+    },
+    Internal {
+        left: Box<SmtNode>,
+        right: Box<SmtNode>,
+        hash: [u8; 32],
+    },
+}
+
+impl SmtNode {
+    #[inline]
+    fn hash(&self) -> [u8; 32] {
+        match self {
+            SmtNode::Empty => [0u8; 32],
+            SmtNode::Leaf { hash, .. } | SmtNode::Internal { hash, .. } => *hash,
+        }
+    }
+
+    fn insert(self, key_hash: [u8; 32], value_hash: [u8; 32], depth: usize) -> Self {
+        match self {
+            SmtNode::Empty => SmtNode::Leaf {
+                key_hash,
+                value_hash,
+                hash: smt_hash_leaf(&key_hash, &value_hash),
+            },
+            SmtNode::Leaf {
+                key_hash: existing_k,
+                value_hash: existing_v,
+                ..
+            } => {
+                if existing_k == key_hash {
+                    return SmtNode::Leaf {
+                        key_hash,
+                        value_hash,
+                        hash: smt_hash_leaf(&key_hash, &value_hash),
+                    };
+                }
+                debug_assert!(depth < 256);
+                let existing_leaf = SmtNode::Leaf {
+                    key_hash: existing_k,
+                    value_hash: existing_v,
+                    hash: smt_hash_leaf(&existing_k, &existing_v),
+                };
+                let (left, right) = match (bit_at(&existing_k, depth), bit_at(&key_hash, depth)) {
+                    (false, false) => (
+                        existing_leaf.insert(key_hash, value_hash, depth + 1),
+                        SmtNode::Empty,
+                    ),
+                    (true, true) => (
+                        SmtNode::Empty,
+                        existing_leaf.insert(key_hash, value_hash, depth + 1),
+                    ),
+                    (false, true) => (
+                        existing_leaf,
+                        SmtNode::Leaf {
+                            key_hash,
+                            value_hash,
+                            hash: smt_hash_leaf(&key_hash, &value_hash),
+                        },
+                    ),
+                    (true, false) => (
+                        SmtNode::Leaf {
+                            key_hash,
+                            value_hash,
+                            hash: smt_hash_leaf(&key_hash, &value_hash),
+                        },
+                        existing_leaf,
+                    ),
+                };
+                let hash = smt_hash_internal(&left.hash(), &right.hash());
+                SmtNode::Internal {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    hash,
+                }
+            }
+            SmtNode::Internal { left, right, .. } => {
+                let (new_left, new_right) = if !bit_at(&key_hash, depth) {
+                    (Box::new(left.insert(key_hash, value_hash, depth + 1)), right)
+                } else {
+                    (left, Box::new(right.insert(key_hash, value_hash, depth + 1)))
+                };
+                let hash = smt_hash_internal(&new_left.hash(), &new_right.hash());
+                SmtNode::Internal {
+                    left: new_left,
+                    right: new_right,
+                    hash,
+                }
+            }
+        }
+    }
+
+    fn remove(self, key_hash: &[u8; 32], depth: usize) -> Self {
+        match self {
+            SmtNode::Empty => SmtNode::Empty,
+            SmtNode::Leaf {
+                key_hash: existing_k,
+                ..
+            } => {
+                if &existing_k == key_hash {
+                    SmtNode::Empty
+                } else {
+                    self
+                }
+            }
+            SmtNode::Internal { left, right, .. } => {
+                let (new_left, new_right) = if !bit_at(key_hash, depth) {
+                    (left.remove(key_hash, depth + 1), *right)
+                } else {
+                    (*left, right.remove(key_hash, depth + 1))
+                };
+                // Collapse canonical invariant: never wrap 0 or 1 leaf inside an Internal node!
+                match (new_left, new_right) {
+                    (SmtNode::Empty, SmtNode::Empty) => SmtNode::Empty,
+                    (leaf @ SmtNode::Leaf { .. }, SmtNode::Empty)
+                    | (SmtNode::Empty, leaf @ SmtNode::Leaf { .. }) => leaf,
+                    (l, r) => {
+                        let hash = smt_hash_internal(&l.hash(), &r.hash());
+                        SmtNode::Internal {
+                            left: Box::new(l),
+                            right: Box::new(r),
+                            hash,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Canonical, insertion-order-independent incremental Sparse Merkle Trie (SMT) (`[P-01]`).
 ///
-/// Using a canonical sorted binary Merkle commitment over `SHA3-256(leaf_domain || key || value)`
-/// guarantees bit-for-bit identical roots across every CPU architecture regardless of insertion order.
+/// - `insert` / `remove`: `O(log N)` SHA3-256 hashes (only touches the modified root-to-leaf path!)
+/// - `root`: `O(1)`
+/// - Canonical shape: identical root for any set of `(key, value)` entries regardless of insertion/deletion order.
+#[derive(Debug, Clone)]
+pub struct SparseMerkleTrie {
+    root: SmtNode,
+}
+
+impl Default for SparseMerkleTrie {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SparseMerkleTrie {
+    pub fn new() -> Self {
+        Self {
+            root: SmtNode::Empty,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self.root, SmtNode::Empty)
+    }
+
+    #[inline]
+    pub fn root(&self) -> [u8; 32] {
+        self.root.hash()
+    }
+
+    pub fn insert_hashed(&mut self, key_hash: [u8; 32], value_hash: [u8; 32]) {
+        let cur = std::mem::replace(&mut self.root, SmtNode::Empty);
+        self.root = cur.insert(key_hash, value_hash, 0);
+    }
+
+    pub fn remove_hashed(&mut self, key_hash: &[u8; 32]) {
+        let cur = std::mem::replace(&mut self.root, SmtNode::Empty);
+        self.root = cur.remove(key_hash, 0);
+    }
+
+    pub fn insert_kv(&mut self, key: &[u8], value: &[u8]) {
+        self.insert_hashed(smt_key_hash(key), smt_value_hash(value));
+    }
+
+    pub fn remove_kv(&mut self, key: &[u8]) {
+        let kh = smt_key_hash(key);
+        self.remove_hashed(&kh);
+    }
+}
+
+/// Computes a deterministic SHA3-256 Sparse Merkle Trie root over key-value pairs.
 pub fn compute_kv_merkle_root<'a, I>(entries: I) -> [u8; 32]
 where
     I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
 {
-    let mut leaves: BTreeMap<&'a [u8], [u8; 32]> = BTreeMap::new();
+    let mut trie = SparseMerkleTrie::new();
     for (k, v) in entries {
-        let mut buf = Vec::with_capacity(SMT_LEAF_DOMAIN.len() + 8 + k.len() + v.len());
-        buf.extend_from_slice(SMT_LEAF_DOMAIN);
-        buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
-        buf.extend_from_slice(k);
-        buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
-        buf.extend_from_slice(v);
-        leaves.insert(k, sha3_256(&buf));
+        trie.insert_kv(k, v);
     }
-
-    if leaves.is_empty() {
-        return [0u8; 32];
-    }
-
-    let mut level: Vec<[u8; 32]> = leaves.into_values().collect();
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
-        let mut i = 0;
-        while i < level.len() {
-            let left = level[i];
-            let right = if i + 1 < level.len() {
-                level[i + 1]
-            } else {
-                [0u8; 32]
-            };
-            let mut buf = Vec::with_capacity(SMT_NODE_DOMAIN.len() + 64);
-            buf.extend_from_slice(SMT_NODE_DOMAIN);
-            buf.extend_from_slice(&left);
-            buf.extend_from_slice(&right);
-            next.push(sha3_256(&buf));
-            i += 2;
-        }
-        level = next;
-    }
-    level[0]
+    trie.root()
 }
 
-/// Computes a deterministic Merkle root over a sorted set of 32-byte hashes (e.g., nullifier set).
+/// Computes a deterministic Sparse Merkle Trie root over a set of 32-byte hashes (e.g., nullifier set).
 pub fn compute_hash_set_root(hashes: &BTreeSet<[u8; 32]>) -> [u8; 32] {
-    if hashes.is_empty() {
-        return [0u8; 32];
+    let mut trie = SparseMerkleTrie::new();
+    let present = smt_value_hash(&[1u8]);
+    for h in hashes {
+        trie.insert_hashed(*h, present);
     }
-    let empty: &[u8] = &[];
-    compute_kv_merkle_root(hashes.iter().map(|h| (h.as_slice(), empty)))
+    trie.root()
 }
 
 /// Computes the unified block `state_root` committing to:
@@ -250,13 +442,9 @@ pub fn compute_accounts_root(
     accounts: &BTreeMap<Address, Account>,
     storage: &BTreeMap<(Address, Vec<u8>), Vec<u8>>,
 ) -> ([u8; 32], BTreeMap<Address, [u8; 32]>) {
-    // Group storage entries per contract address.
-    let mut per_contract: BTreeMap<Address, Vec<(&[u8], &[u8])>> = BTreeMap::new();
+    let mut per_contract: BTreeMap<Address, SparseMerkleTrie> = BTreeMap::new();
     for ((addr, key), val) in storage {
-        per_contract
-            .entry(*addr)
-            .or_default()
-            .push((key.as_slice(), val.as_slice()));
+        per_contract.entry(*addr).or_default().insert_kv(key, val);
     }
 
     let mut storage_roots = BTreeMap::new();
@@ -265,22 +453,17 @@ pub fn compute_accounts_root(
         all_addrs.insert(*addr);
     }
 
-    let mut account_commitments: Vec<(Address, [u8; 32])> = Vec::with_capacity(all_addrs.len());
+    let mut acct_trie = SparseMerkleTrie::new();
     for addr in all_addrs {
         let mut acct = accounts.get(&addr).cloned().unwrap_or_default();
         let sroot = per_contract
             .get(&addr)
-            .map(|entries| compute_kv_merkle_root(entries.iter().copied()))
+            .map(|t| t.root())
             .unwrap_or([0u8; 32]);
         acct.storage_root = sroot;
         storage_roots.insert(addr, sroot);
-        account_commitments.push((addr, acct.commitment()));
+        acct_trie.insert_hashed(smt_key_hash(addr.as_bytes()), acct.commitment());
     }
 
-    let root = compute_kv_merkle_root(
-        account_commitments
-            .iter()
-            .map(|(a, c)| (a.as_bytes().as_slice(), c.as_slice())),
-    );
-    (root, storage_roots)
+    (acct_trie.root(), storage_roots)
 }

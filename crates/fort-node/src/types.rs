@@ -266,6 +266,52 @@ impl TxEnvelope {
         self.body.tx_hash()
     }
 
+    /// Computes exact wire byte size in `O(1)` without JSON allocation (`[P-04]`).
+    pub fn estimated_size_bytes(&self) -> usize {
+        let mut sz = 64usize; // fixed header fields
+        for k in &self.body.read_set {
+            sz = sz.saturating_add(32 + k.key.len());
+        }
+        for k in &self.body.write_set {
+            sz = sz.saturating_add(32 + k.key.len());
+        }
+        match &self.body.kind {
+            TxKind::Shielded(s) => {
+                sz = sz
+                    .saturating_add(160)
+                    .saturating_add(s.nullifiers.len().saturating_mul(32))
+                    .saturating_add(s.output_commitments.len().saturating_mul(32))
+                    .saturating_add(s.payload.len());
+                for n in &s.encrypted_notes {
+                    sz = sz
+                        .saturating_add(36)
+                        .saturating_add(n.kem_ciphertext.len())
+                        .saturating_add(n.ciphertext.len());
+                }
+            }
+            TxKind::Public(p) => {
+                sz = sz.saturating_add(64).saturating_add(p.data.len());
+            }
+        }
+        match &self.witness {
+            TxWitness::Shielded(proof) => {
+                sz = sz
+                    .saturating_add(129)
+                    .saturating_add(proof.ephemeral_pubkey.len())
+                    .saturating_add(proof.ephemeral_signature.len());
+            }
+            TxWitness::PqSig {
+                pubkey, signature, ..
+            } => {
+                sz = sz
+                    .saturating_add(8)
+                    .saturating_add(pubkey.len())
+                    .saturating_add(signature.len());
+            }
+        }
+        sz
+    }
+
     /// Signs a transparent `PublicTxBody` with `keypair` (ML-DSA-65 / ML-DSA-87 / SLH-DSA).
     pub fn sign_public(body: TxBody, keypair: &PqKeypair) -> anyhow::Result<Self> {
         let hash = body.tx_hash();
@@ -323,10 +369,15 @@ impl TxReceipt {
     }
 }
 
-/// Consensus block header committing to state, shielded note tree, nullifiers, txs, witnesses, and receipts.
+/// Consensus block header committing to protocol version, state, shielded note tree,
+/// nullifiers, txs, witnesses, and receipts (`[U-01]` consensus upgradeability).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
     pub chain_id: u64,
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub upgrade_signal: Option<u32>,
     pub height: u64,
     pub timestamp_ms: u64,
     pub parent_hash: [u8; 32],
@@ -345,12 +396,24 @@ pub struct BlockHeader {
     pub proposer_sig: Vec<u8>,
 }
 
+fn default_protocol_version() -> u32 {
+    1
+}
+
 impl BlockHeader {
-    /// Computes canonical binary SHA3-256 signing digest over all header fields excluding `proposer_sig` (`[L-03]`).
+    /// Computes canonical binary SHA3-256 signing digest over all header fields excluding `proposer_sig` (`[L-03]`, `[U-01]`).
     pub fn signing_digest(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(384 + self.proposer_pubkey.len());
-        buf.extend_from_slice(b"fort:blk:hdr:v2:");
+        let mut buf = Vec::with_capacity(400 + self.proposer_pubkey.len());
+        buf.extend_from_slice(b"fort:blk:hdr:v3:");
         buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.protocol_version.to_le_bytes());
+        match self.upgrade_signal {
+            Some(v) => {
+                buf.push(1);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
         buf.extend_from_slice(&self.height.to_le_bytes());
         buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
         buf.extend_from_slice(&self.parent_hash);

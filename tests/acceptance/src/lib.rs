@@ -1336,4 +1336,492 @@ mod tests {
             "self-call must deduct gas_paid (not clobber sender_acct)"
         );
     }
+
+    /// Security Regression [S-02]: Contract-emitted shielded payouts (`emit-shielded-output`)
+    /// MUST be 100% bit-for-bit deterministic across independent validator block replays!
+    #[tokio::test]
+    async fn security_s02_deterministic_contract_shielded_payout_replay() {
+        let cfg = NodeConfig::devnet_default().unwrap();
+        let p1 = Arc::new(MemoryStateProvider::new());
+        let p2 = Arc::new(MemoryStateProvider::new());
+        let node1 = FortNode::new(cfg.clone(), p1.clone(), FortVm::with_defaults().unwrap());
+        let node2 = FortNode::new(cfg.clone(), p2.clone(), FortVm::with_defaults().unwrap());
+
+        let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let bob = ShieldedWallet::generate().unwrap();
+        node1.credit_genesis_account(deployer.address(), 100_000_000_000).unwrap();
+        node2.credit_genesis_account(deployer.address(), 100_000_000_000).unwrap();
+
+        let deploy = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 5_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: None,
+                    value: 0,
+                    data: build_counter_solid_envelope(),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        node1.submit_tx(deploy).unwrap();
+        let blk1 = node1.produce_block_with_timestamp(1_700_000_010_000).await.unwrap();
+        let contract = blk1.receipts[0].deployed_contract.unwrap();
+
+        let replay1 = FortNode::replay_block(
+            &blk1,
+            cfg.genesis_hash,
+            p2.clone(),
+            node2.vm(),
+            &LocalFeeMarket::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay1.roots, p1.state_roots().unwrap());
+
+        // Emit a shielded payout from the contract in block 2.
+        let payout_tx = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 1,
+                    to: Some(contract),
+                    value: 5_000,
+                    data: encode_shielded_payout(&bob.payment_address(), 2_500, b"det-replay"),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        node1.submit_tx(payout_tx).unwrap();
+        let blk2 = node1.produce_block_with_timestamp(1_700_000_010_300).await.unwrap();
+        assert!(blk2.receipts[0].success);
+
+        let mut fm2 = LocalFeeMarket::default();
+        fm2.update_after_block(&replay1.gas_by_target);
+        let replay2 = FortNode::replay_block(&blk2, cfg.genesis_hash, p2.clone(), node2.vm(), &fm2)
+            .await
+            .unwrap();
+
+        // Both independent nodes MUST compute bit-for-bit identical note_root, accounts_root, state_root!
+        assert_eq!(replay2.roots.note_root, blk2.header.note_root);
+        assert_eq!(replay2.roots.accounts_root, blk2.header.accounts_root);
+        assert_eq!(replay2.roots.state_root, blk2.header.state_root);
+        assert_eq!(replay2.receipts, blk2.receipts);
+
+        // And Bob can decrypt the deterministically sealed note from node2!
+        let rec = p2.list_notes(0, 10).unwrap().pop().unwrap();
+        let opened = bob.try_open_note(&rec.commitment, &rec.encrypted_note).unwrap();
+        assert_eq!(opened.value, 2_500);
+    }
+
+    /// Performance & Canonicality Regression [P-01], [P-05], [P-06]:
+    /// - `SparseMerkleTrie` is 100% insertion/deletion-order independent and commits incrementally.
+    /// - `NoteScanner::scan_notes_parallel` expands ML-KEM-768 once and finds all owned notes in parallel.
+    /// - Linear-time `partition_parallel_waves` schedules 512 transactions deterministically in ms.
+    #[test]
+    fn perf_p01_p05_p06_incremental_smt_parallel_scanner_and_linear_waves() {
+        use fort_state::SparseMerkleTrie;
+
+        // 1. [P-01] SparseMerkleTrie order-independence & deletion collapse
+        let mut t1 = SparseMerkleTrie::new();
+        let mut t2 = SparseMerkleTrie::new();
+        for i in 0u32..500 {
+            let k = format!("key-{i}");
+            let v = format!("val-{i}");
+            t1.insert_kv(k.as_bytes(), v.as_bytes());
+        }
+        for i in (0u32..500).rev() {
+            let k = format!("key-{i}");
+            let v = format!("val-{i}");
+            t2.insert_kv(k.as_bytes(), v.as_bytes());
+        }
+        assert_eq!(t1.root(), t2.root(), "SMT root must be insertion-order independent");
+
+        // Remove 250 keys in opposite orders and assert roots still match bit-for-bit!
+        for i in (0u32..250).step_by(2) {
+            t1.remove_kv(format!("key-{i}").as_bytes());
+        }
+        for i in (0u32..250).step_by(2).rev() {
+            t2.remove_kv(format!("key-{i}").as_bytes());
+        }
+        assert_eq!(t1.root(), t2.root(), "SMT root must be deletion-order independent");
+
+        // 2. [P-05] Single-expansion parallel NoteScanner
+        let alice = ShieldedWallet::generate().unwrap();
+        let bob = ShieldedWallet::generate().unwrap();
+        let mut pool = Vec::with_capacity(64);
+        for i in 0..64u128 {
+            let target = if i % 8 == 0 {
+                alice.payment_address()
+            } else {
+                bob.payment_address()
+            };
+            let (note, enc) =
+                EncryptedNote::seal(&target, (i + 1) * 100, NATIVE_FORT_ASSET_ID, b"scan").unwrap();
+            pool.push((note.commitment(), enc));
+        }
+        let scanner = alice.scanner().unwrap();
+        let found = scanner.scan_notes_parallel(&pool);
+        assert_eq!(found.len(), 8);
+        let total: u128 = found.iter().map(|(_, n)| n.value).sum();
+        let expected: u128 = (0..64u128).filter(|i| i % 8 == 0).map(|i| (i + 1) * 100).sum();
+        assert_eq!(total, expected);
+
+        // 3. [P-06] Linear-time partition_parallel_waves on 512 disjoint txs
+        let contract = Address([0xCC; 32]);
+        let mut envs = Vec::with_capacity(512);
+        for i in 0u32..512 {
+            let mut nf = [0u8; 32];
+            nf[..4].copy_from_slice(&i.to_le_bytes());
+            let key = format!("k{i}").into_bytes();
+            envs.push(TxEnvelope {
+                body: TxBody {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    gas_limit: 500_000,
+                    gas_price: 100,
+                    read_set: vec![StateKey { contract, key: key.clone() }],
+                    write_set: vec![StateKey { contract, key }],
+                    kind: TxKind::Shielded(ShieldedTxBody {
+                        anchor_root: [0u8; 32],
+                        nullifiers: vec![nf],
+                        output_commitments: vec![],
+                        encrypted_notes: vec![],
+                        attached_value_commitment: [0u8; 32],
+                        disclosed_value: None,
+                        fee: 5_000_000,
+                        caller_tag: [0u8; 32],
+                        target_contract: Some(contract),
+                        deploy_salt: None,
+                        payload: vec![],
+                    }),
+                },
+                witness: TxWitness::PqSig {
+                    sig_alg: SigAlg::MlDsa65,
+                    pubkey: vec![],
+                    signature: vec![],
+                },
+            });
+        }
+        let waves = fort_node::partition_parallel_waves(&envs);
+        assert_eq!(waves.len(), 1);
+        assert_eq!(waves[0].len(), 512);
+    }
+
+    /// Network Scalability Regression [N-01]..[N-04]:
+    /// - `P2pTransportChannel` encrypts, authenticates, and blocks replayed/tampered frames.
+    /// - `CompactBlockAnnouncement` emits 8-byte short tx IDs instead of full PQ witnesses.
+    /// - `max_block_gas` caps per-slot gas and schedules highest fee-per-gas txs first, deferring excess to next slot.
+    #[tokio::test]
+    async fn scalability_n01_n04_p2p_frames_compact_blocks_and_gas_priority() {
+        use fort_node::{CompactBlockAnnouncement, P2pTransportChannel};
+
+        // 1. [N-04] Encrypted replay-protected PQ P2P transport
+        let val_a = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let val_b = PqKeypair::generate(SigAlg::MlDsa87).unwrap();
+        let ghash = fort_node::default_genesis_hash(DEFAULT_CHAIN_ID);
+        let (hello, kem_a) = initiate_p2p_handshake(&val_a, DEFAULT_CHAIN_ID, ghash).unwrap();
+        let (accept, sess_b) =
+            respond_p2p_handshake(&val_b, DEFAULT_CHAIN_ID, ghash, &hello).unwrap();
+        let sess_a = finalize_p2p_handshake(&hello, &kem_a, &accept).unwrap();
+
+        let mut ch_a = P2pTransportChannel::new(sess_a);
+        let mut ch_b = P2pTransportChannel::new(sess_b);
+        let frame0 = ch_a.seal_frame(b"compact-block-hello").unwrap();
+        assert_eq!(ch_b.open_frame(&frame0).unwrap(), b"compact-block-hello");
+        // Replay of frame0 MUST fail!
+        assert!(ch_b.open_frame(&frame0).is_err());
+        // Tampered frame MUST fail MAC verification!
+        let mut frame1 = ch_a.seal_frame(b"vote-slot-42").unwrap();
+        frame1.ciphertext[0] ^= 0xff;
+        assert!(ch_b.open_frame(&frame1).is_err());
+
+        // 2. [N-02] Block gas cap + fee-priority selection
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.max_block_gas = 150_000; // Fits ONLY 1 tx of gas_limit=100_000 per block!
+        let node = FortNode::new(
+            cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let u_low = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let u_high = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        node.credit_genesis_account(u_low.address(), 100_000_000_000).unwrap();
+        node.credit_genesis_account(u_high.address(), 100_000_000_000).unwrap();
+
+        let tx_low = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 100_000,
+                gas_price: 50,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: Some(u_low.address()),
+                    value: 1,
+                    data: vec![],
+                }),
+            },
+            &u_low,
+        )
+        .unwrap();
+        let tx_high = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 100_000,
+                gas_price: 500, // 10x higher priority!
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: Some(u_high.address()),
+                    value: 1,
+                    data: vec![],
+                }),
+            },
+            &u_high,
+        )
+        .unwrap();
+        let high_hash = tx_high.tx_hash();
+        let low_hash = tx_low.tx_hash();
+
+        // Submit LOW priority first, HIGH priority second!
+        node.submit_tx(tx_low).unwrap();
+        node.submit_tx(tx_high).unwrap();
+        assert_eq!(node.mempool_len(), 2);
+
+        // Block 1 MUST select HIGH priority first and defer LOW priority due to `max_block_gas`!
+        let b1 = node.produce_block_now().await.unwrap();
+        assert_eq!(b1.txs.len(), 1);
+        assert_eq!(b1.txs[0].tx_hash(), high_hash);
+        assert_eq!(node.mempool_len(), 1);
+
+        // [N-01] CompactBlockAnnouncement carries 8-byte short tx IDs matching header + tx_hash.
+        let cmpct = CompactBlockAnnouncement::from_block(&b1);
+        assert_eq!(cmpct.short_tx_ids.len(), 1);
+        assert_eq!(
+            cmpct.short_tx_ids[0],
+            CompactBlockAnnouncement::short_id(&b1.header.block_hash(), &high_hash)
+        );
+
+        // Block 2 drains the deferred LOW priority tx cleanly!
+        let b2 = node.produce_block_now().await.unwrap();
+        assert_eq!(b2.txs.len(), 1);
+        assert_eq!(b2.txs[0].tx_hash(), low_hash);
+        assert_eq!(node.mempool_len(), 0);
+    }
+
+    /// Fortitude v0.1.2: FIR1 (ERC-20 Equivalent Private Token Standard) + Testnet Faucet +
+    /// Consensus Upgradeability (`[U-01]`..`[U-04]`) + Stateless Quorum State-Sync (`bootstrap_from_quorum`)
+    /// + S3 Requester-Pays Gzip Archival.
+    #[tokio::test]
+    async fn v012_fir1_token_faucet_quorum_sync_upgradeability_and_s3_archive() {
+        use fort_node::{
+            bootstrap_from_quorum, build_sigv4_s3_request, decode_archived_block_gz,
+            encode_archived_block_gz, start_sync_server, FaucetConfig, ProtocolSchedule,
+            S3ArchiveConfig, TestnetFaucet, PROTOCOL_VERSION_V2_TESTNET,
+        };
+
+        // 1. Load compiled FIR1 wasm32-wasip2 contract and verify it passes integer-only gate!
+        let fir1_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm");
+        let fir1_wasm = std::fs::read(&fir1_path).expect("compiled fir1_token.wasm");
+        let fir1_solid = SolidArtifact::build_from_bytes(&fir1_wasm, "fir1-token", None, None)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+
+        // 2. Spin up 2 stateless root consensus nodes (public RPC OFF, max_retained_blocks = 0!)
+        let mut cfg1 = NodeConfig::devnet_default().unwrap();
+        cfg1.max_retained_blocks = 0; // Stateless runtime: 0 historical blocks kept in RAM!
+        let root1 = FortNode::new(
+            cfg1.clone(),
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        root1
+            .credit_genesis_account(deployer.address(), 1_000_000_000_000)
+            .unwrap();
+
+        // Deploy & initialize FIR1 token ("Fortitude Test Token", "tFIR1", 18 dec, drip=1000, cd=1)
+        let deploy_tx = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 5_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: None,
+                    value: 0,
+                    data: fir1_solid,
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        root1.submit_tx(deploy_tx).unwrap();
+        let b1 = root1.produce_block_now().await.unwrap();
+        assert_eq!(b1.header.protocol_version, PROTOCOL_VERSION_V2_TESTNET);
+        assert!(root1.get_block(1).is_none(), "stateless root node retains 0 historical blocks in RAM");
+        let fir1_addr = b1.receipts[0].deployed_contract.expect("FIR1 deployed");
+
+        // Verify S3 Requester-Pays archive gzip roundtrip & SigV4 header signing!
+        let gz = encode_archived_block_gz(&b1).unwrap();
+        assert_eq!(decode_archived_block_gz(&gz).unwrap().header, b1.header);
+        let s3_cfg = S3ArchiveConfig {
+            bucket: "fortitude-testnet-archive".into(),
+            region: "eu-west-2".into(),
+            endpoint_override: None,
+            prefix: "testnet-v0.1.2".into(),
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "SECRETEXAMPLE".into(),
+            session_token: None,
+            requester_pays: true,
+        };
+        let s3_req = build_sigv4_s3_request(
+            &s3_cfg,
+            Method::PUT,
+            &s3_cfg.block_object_key(DEFAULT_CHAIN_ID, 1),
+            Some("application/gzip"),
+            gz,
+        )
+        .unwrap();
+        assert_eq!(
+            s3_req.headers().get("x-amz-request-payer").unwrap(),
+            "requester"
+        );
+        assert!(s3_req.headers().get("authorization").is_some());
+
+        // Initialize FIR1 contract (opcode 0x00)
+        let mut init_pl = vec![0x00u8];
+        let name = b"Fortitude Test Token";
+        init_pl.push(name.len() as u8);
+        init_pl.extend_from_slice(name);
+        let sym = b"tFIR1";
+        init_pl.push(sym.len() as u8);
+        init_pl.extend_from_slice(sym);
+        init_pl.push(18u8);
+        init_pl.extend_from_slice(&1_000_000u128.to_le_bytes());
+        init_pl.extend_from_slice(&[0xAA; 32]); // initial holder tag
+        init_pl.extend_from_slice(&1_000u128.to_le_bytes()); // faucet drip = 1,000
+        init_pl.extend_from_slice(&1u64.to_le_bytes()); // 1-block cooldown
+        let init_tx = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 1,
+                    to: Some(fir1_addr),
+                    value: 0,
+                    data: init_pl,
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        root1.submit_tx(init_tx).unwrap();
+        let b2 = root1.produce_block_now().await.unwrap();
+        assert!(b2.receipts[0].success, "FIR1 init failed: {}", b2.receipts[0].status);
+
+        // 3. Testnet Faucet drip for FIR1 + FORT!
+        let faucet = TestnetFaucet::new(
+            root1.clone(),
+            FaucetConfig {
+                faucet_key: deployer.clone(),
+                fort_drip_amount: 10_000_000,
+                fir1_contract: Some(fir1_addr),
+                cooldown: Duration::from_secs(60),
+                upstream_sync_peers: vec![],
+            },
+        );
+        let alice_tag = [0x42u8; 32];
+        let drip_resp = faucet
+            .drip(
+                "127.0.0.1",
+                fort_node::FaucetRequest {
+                    asset: "FIR1".into(),
+                    address: None,
+                    owner_tag_hex: Some(hex::encode(alice_tag)),
+                    shielded_address: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(drip_resp.ok);
+        let b3 = root1.produce_block_now().await.unwrap();
+        assert!(b3.receipts[0].success, "FIR1 faucet drip failed: {}", b3.receipts[0].status);
+        assert_eq!(b3.receipts[0].output, 1_000u128.to_le_bytes());
+
+        // 4. Verify Consensus Upgradeability signaling quorum (`[U-01]`)!
+        let mut hdrs = vec![b1.header.clone(), b2.header.clone(), b3.header.clone()];
+        hdrs[0].upgrade_signal = Some(3);
+        hdrs[1].upgrade_signal = Some(3);
+        assert!(ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, 6666));
+        hdrs[1].upgrade_signal = None;
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, 6666));
+
+        // 5. Boot a 2nd root validator hydrated identically and verify 2/3+ Quorum State-Sync
+        // boots a brand-new 3rd node WITHOUT replaying a single historical block!
+        let mut cfg2 = NodeConfig::devnet_default().unwrap();
+        cfg2.max_retained_blocks = 0;
+        let root2 = FortNode::new(
+            cfg2,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let bundle = root1.export_sync_bundle().unwrap();
+        root2
+            .hydrate_from_verified_snapshot(bundle.snapshot, bundle.checkpoint)
+            .unwrap();
+
+        let sync1 = start_sync_server(root1.clone(), "127.0.0.1:0".parse().unwrap(), 64)
+            .await
+            .unwrap();
+        let sync2 = start_sync_server(root2.clone(), "127.0.0.1:0".parse().unwrap(), 64)
+            .await
+            .unwrap();
+
+        let joiner = FortNode::new(
+            NodeConfig::devnet_default().unwrap(),
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let peers = vec![
+            format!("http://{}", sync1.local_addr()),
+            format!("http://{}", sync2.local_addr()),
+        ];
+        let trusted = vec![root1.validator_address(), root2.validator_address()];
+        let synced_ckpt = bootstrap_from_quorum(&joiner, &peers, Some(&trusted), 2)
+            .await
+            .unwrap();
+        assert_eq!(synced_ckpt.height, 3);
+        assert_eq!(joiner.latest_height(), 3);
+        assert_eq!(
+            joiner.state_roots().unwrap(),
+            root1.state_roots().unwrap()
+        );
+
+        // Joiner can IMMEDIATELY start producing block #4 from quorum state!
+        let b4 = joiner.produce_block_now().await.unwrap();
+        assert_eq!(b4.header.height, 4);
+
+        sync1.shutdown().await;
+        sync2.shutdown().await;
+    }
 }

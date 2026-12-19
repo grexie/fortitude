@@ -1,15 +1,20 @@
+use crate::archive::{BlockArchiver, NoopArchiver};
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{execute_block, parallel_pre_verify, BlockExecutionOutput};
+use crate::sync::{StateCheckpoint, StateSyncBundle};
 use crate::types::{
     compute_list_root, default_genesis_hash, Block, BlockHeader, TxEnvelope, TxReceipt,
     DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
 };
+use crate::upgrade::ProtocolSchedule;
 use anyhow::{anyhow, Result};
 use fort_crypto::{
     Address, EncryptedNote, NoteMerklePath, PqKeypair, ShieldedNote, ShieldedPaymentAddress,
     SigAlg, NATIVE_FORT_ASSET_ID,
 };
-use fort_state::{Account, ShieldedNoteRecord, StateProvider, StateRoots, StateWriteBatch};
+use fort_state::{
+    Account, FullStateSnapshot, ShieldedNoteRecord, StateProvider, StateRoots, StateWriteBatch,
+};
 use fort_vm::FortVm;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,8 +29,16 @@ pub struct NodeConfig {
     /// Target PoA block slot interval (250ms–500ms).
     pub slot_interval: Duration,
     pub max_txs_per_block: usize,
+    /// Hard block gas budget protecting sub-second 250–500ms slot liveness (`[N-02]`).
+    pub max_block_gas: u64,
     /// Hard mempool capacity cap preventing memory-exhaustion DoS (`[H-05]`).
     pub max_mempool_txs: usize,
+    /// Bounded in-memory block ring window (`0` = stateless runtime archiving blocks to S3 — `[S-03]`).
+    pub max_retained_blocks: usize,
+    /// Bounded in-memory receipt cache cap (`[S-03]`).
+    pub max_retained_receipts: usize,
+    /// Height-gated consensus protocol upgrade schedule (`[U-01]`–`[U-04]`).
+    pub protocol_schedule: ProtocolSchedule,
     pub validator_key: PqKeypair,
 }
 
@@ -36,7 +49,11 @@ impl NodeConfig {
             genesis_hash: default_genesis_hash(DEFAULT_CHAIN_ID),
             slot_interval: Duration::from_millis(300),
             max_txs_per_block: 1024,
+            max_block_gas: 50_000_000,
             max_mempool_txs: 10_000,
+            max_retained_blocks: 4_096,
+            max_retained_receipts: 65_536,
+            protocol_schedule: ProtocolSchedule::default(),
             validator_key: PqKeypair::generate(SigAlg::MlDsa65)?,
         })
     }
@@ -47,35 +64,123 @@ struct MempoolState {
     seen_hashes: HashSet<[u8; 32]>,
 }
 
+struct BlockHistory {
+    latest_height: u64,
+    last_block_hash: [u8; 32],
+    last_timestamp_ms: Option<u64>,
+    blocks: HashMap<u64, Block>,
+    block_order: VecDeque<u64>,
+    receipts: HashMap<[u8; 32], TxReceipt>,
+    receipt_order: VecDeque<[u8; 32]>,
+}
+
 /// Phase 1 Proof-of-Authority deterministic Fortitude node with bounded & authenticated mempool,
-/// parallel scheduler, shielded note pool, and 250ms–500ms block production.
+/// parallel scheduler, shielded note pool, bounded history rings, and 250ms–500ms block production.
 #[derive(Clone)]
 pub struct FortNode {
     config: Arc<NodeConfig>,
     provider: Arc<dyn StateProvider>,
     vm: FortVm,
+    archiver: Arc<dyn BlockArchiver>,
     mempool: Arc<Mutex<MempoolState>>,
     fee_market: Arc<RwLock<LocalFeeMarket>>,
-    blocks: Arc<RwLock<Vec<Block>>>,
-    receipts: Arc<RwLock<HashMap<[u8; 32], TxReceipt>>>,
+    history: Arc<RwLock<BlockHistory>>,
     last_wave_stats: Arc<RwLock<(usize, usize)>>,
 }
 
 impl FortNode {
     pub fn new(config: NodeConfig, provider: Arc<dyn StateProvider>, vm: FortVm) -> Self {
+        Self::with_archiver(config, provider, vm, Arc::new(NoopArchiver))
+    }
+
+    pub fn with_archiver(
+        config: NodeConfig,
+        provider: Arc<dyn StateProvider>,
+        vm: FortVm,
+        archiver: Arc<dyn BlockArchiver>,
+    ) -> Self {
         Self {
             config: Arc::new(config),
             provider,
             vm,
+            archiver,
             mempool: Arc::new(Mutex::new(MempoolState {
                 queue: VecDeque::new(),
                 seen_hashes: HashSet::new(),
             })),
             fee_market: Arc::new(RwLock::new(LocalFeeMarket::default())),
-            blocks: Arc::new(RwLock::new(Vec::new())),
-            receipts: Arc::new(RwLock::new(HashMap::new())),
+            history: Arc::new(RwLock::new(BlockHistory {
+                latest_height: 0,
+                last_block_hash: [0u8; 32],
+                last_timestamp_ms: None,
+                blocks: HashMap::new(),
+                block_order: VecDeque::new(),
+                receipts: HashMap::new(),
+                receipt_order: VecDeque::new(),
+            })),
             last_wave_stats: Arc::new(RwLock::new((0, 0))),
         }
+    }
+
+    pub fn protocol_schedule(&self) -> &ProtocolSchedule {
+        &self.config.protocol_schedule
+    }
+
+    /// Produces a validator-signed consensus checkpoint over the current tip & state roots (`[U-03]`).
+    pub fn signed_checkpoint(&self) -> Result<StateCheckpoint> {
+        let roots = self.provider.state_roots()?;
+        let (height, block_hash, timestamp_ms) = {
+            let hist = self.history.read().unwrap();
+            (
+                hist.latest_height,
+                hist.last_block_hash,
+                hist.last_timestamp_ms.unwrap_or(0),
+            )
+        };
+        let protocol_version = self
+            .config
+            .protocol_schedule
+            .params_for_height(height)
+            .protocol_version;
+        let ckpt = StateCheckpoint {
+            chain_id: self.config.chain_id,
+            genesis_hash: self.config.genesis_hash,
+            protocol_version,
+            height,
+            timestamp_ms,
+            block_hash,
+            roots,
+            validator: self.validator_address(),
+            sig_alg: self.config.validator_key.alg,
+            pubkey: Vec::new(),
+            signature: Vec::new(),
+        };
+        ckpt.sign(&self.config.validator_key)
+    }
+
+    /// Exports the live state snapshot + signed checkpoint for peer quorum state-sync.
+    pub fn export_sync_bundle(&self) -> Result<StateSyncBundle> {
+        let checkpoint = self.signed_checkpoint()?;
+        let snapshot = self.provider.export_snapshot()?;
+        Ok(StateSyncBundle {
+            checkpoint,
+            snapshot,
+        })
+    }
+
+    /// Hydrates this node from a quorum-verified snapshot WITHOUT replaying historical blocks (`[U-03]`).
+    pub fn hydrate_from_verified_snapshot(
+        &self,
+        snapshot: FullStateSnapshot,
+        checkpoint: StateCheckpoint,
+    ) -> Result<()> {
+        self.provider
+            .import_snapshot_verified(snapshot, checkpoint.roots)?;
+        let mut hist = self.history.write().unwrap();
+        hist.latest_height = checkpoint.height;
+        hist.last_block_hash = checkpoint.block_hash;
+        hist.last_timestamp_ms = Some(checkpoint.timestamp_ms);
+        Ok(())
     }
 
     pub fn chain_id(&self) -> u64 {
@@ -145,10 +250,11 @@ impl FortNode {
                 tx.body.gas_limit
             ));
         }
-        let approx_size = serde_json::to_vec(&tx).map(|v| v.len()).unwrap_or(usize::MAX);
+        // O(1) allocation-free transaction size check (`[P-04]`).
+        let approx_size = tx.estimated_size_bytes();
         if approx_size > MAX_TX_SERIALIZED_BYTES {
             return Err(anyhow!(
-                "serialized transaction size {approx_size} exceeds {MAX_TX_SERIALIZED_BYTES} bytes"
+                "transaction wire size {approx_size} exceeds {MAX_TX_SERIALIZED_BYTES} bytes"
             ));
         }
 
@@ -200,7 +306,7 @@ impl FortNode {
     }
 
     pub fn latest_height(&self) -> u64 {
-        self.blocks.read().unwrap().len() as u64
+        self.history.read().unwrap().latest_height
     }
 
     pub fn state_roots(&self) -> Result<StateRoots> {
@@ -211,15 +317,11 @@ impl FortNode {
         if height == 0 {
             return None;
         }
-        self.blocks
-            .read()
-            .unwrap()
-            .get((height - 1) as usize)
-            .cloned()
+        self.history.read().unwrap().blocks.get(&height).cloned()
     }
 
     pub fn get_receipt(&self, tx_hash: &[u8; 32]) -> Option<TxReceipt> {
-        self.receipts.read().unwrap().get(tx_hash).cloned()
+        self.history.read().unwrap().receipts.get(tx_hash).cloned()
     }
 
     pub fn get_account(&self, addr: &Address) -> Result<Account> {
@@ -250,14 +352,12 @@ impl FortNode {
     /// using an explicit `timestamp_ms` (enables 100% deterministic replay!).
     pub async fn produce_block_with_timestamp(&self, timestamp_ms: u64) -> Result<Block> {
         let (height, parent_hash, prev_ts) = {
-            let guard = self.blocks.read().unwrap();
-            let h = (guard.len() as u64) + 1;
-            let parent = guard
-                .last()
-                .map(|b| b.header.block_hash())
-                .unwrap_or([0u8; 32]);
-            let prev_ts = guard.last().map(|b| b.header.timestamp_ms);
-            (h, parent, prev_ts)
+            let guard = self.history.read().unwrap();
+            (
+                guard.latest_height + 1,
+                guard.last_block_hash,
+                guard.last_timestamp_ms,
+            )
         };
 
         // Enforce strictly monotonic block timestamps (`[L-03]`).
@@ -266,20 +366,54 @@ impl FortNode {
             _ => timestamp_ms,
         };
 
+        // Priority-ordered & block-gas-bounded mempool selection (`[N-02]`):
+        // Sorts candidate transactions by effective fee-per-gas descending (preserving arrival order
+        // for equal fees so same-sender sequential public nonces stay strictly ordered!) and stops
+        // before exceeding `max_block_gas` or `max_txs_per_block`.
+        let fm_snapshot = self.fee_market.read().unwrap().clone();
         let mut drained = Vec::new();
         {
             let mut mp = self.mempool.lock().unwrap();
-            while drained.len() < self.config.max_txs_per_block {
-                if let Some(tx) = mp.queue.pop_front() {
-                    mp.seen_hashes.remove(&tx.tx_hash());
-                    drained.push(tx);
-                } else {
-                    break;
+            if !mp.queue.is_empty() {
+                let mut candidates: Vec<(usize, u128, TxEnvelope)> = mp
+                    .queue
+                    .drain(..)
+                    .enumerate()
+                    .map(|(arrival_idx, tx)| {
+                        let priority = match &tx.body.kind {
+                            crate::types::TxKind::Shielded(s) => {
+                                let gl = (tx.body.gas_limit.max(1)) as u128;
+                                s.fee / gl
+                            }
+                            crate::types::TxKind::Public(_) => tx.body.gas_price,
+                        };
+                        (arrival_idx, priority, tx)
+                    })
+                    .collect();
+
+                // Highest fee-per-gas first; tie-break by FIFO arrival index!
+                candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+                let mut block_gas_used: u64 = 0;
+                let mut deferred: Vec<(usize, TxEnvelope)> = Vec::new();
+                for (arrival_idx, _prio, tx) in candidates {
+                    let gas = tx.body.gas_limit;
+                    let fits_gas = drained.is_empty()
+                        || block_gas_used.saturating_add(gas) <= self.config.max_block_gas;
+                    if drained.len() < self.config.max_txs_per_block && fits_gas {
+                        block_gas_used = block_gas_used.saturating_add(gas);
+                        mp.seen_hashes.remove(&tx.tx_hash());
+                        drained.push(tx);
+                    } else {
+                        deferred.push((arrival_idx, tx));
+                    }
+                }
+                deferred.sort_by_key(|(idx, _)| *idx);
+                for (_, tx) in deferred {
+                    mp.queue.push_back(tx);
                 }
             }
         }
-
-        let fm_snapshot = self.fee_market.read().unwrap().clone();
         let proposer = self.validator_address();
 
         let exec_out: BlockExecutionOutput = execute_block(
@@ -316,8 +450,11 @@ impl FortNode {
 
         let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
 
+        let active_params = self.config.protocol_schedule.params_for_height(height);
         let mut header = BlockHeader {
             chain_id: self.config.chain_id,
+            protocol_version: active_params.protocol_version,
+            upgrade_signal: self.config.protocol_schedule.local_upgrade_signal,
             height,
             timestamp_ms: effective_ts,
             parent_hash,
@@ -338,20 +475,46 @@ impl FortNode {
         let digest = header.signing_digest();
         header.proposer_sig = self.config.validator_key.sign(&digest)?;
 
-        {
-            let mut rmap = self.receipts.write().unwrap();
-            for r in &exec_out.receipts {
-                rmap.insert(r.tx_hash, r.clone());
-            }
-        }
-
+        let block_hash = header.block_hash();
         let block = Block {
             header,
             txs: tx_bodies,
             witnesses,
             receipts: exec_out.receipts,
         };
-        self.blocks.write().unwrap().push(block.clone());
+        // Asynchronously archive finalized block to public Requester-Pays S3 bucket (`[S-03]`)
+        // without blocking consensus slots or retaining historical blocks in RAM when cap == 0.
+        self.archiver.enqueue_block(block.clone());
+
+        {
+            let mut hist = self.history.write().unwrap();
+            hist.latest_height = height;
+            hist.last_block_hash = block_hash;
+            hist.last_timestamp_ms = Some(effective_ts);
+
+            if self.config.max_retained_blocks > 0 {
+                hist.blocks.insert(height, block.clone());
+                hist.block_order.push_back(height);
+                while hist.block_order.len() > self.config.max_retained_blocks {
+                    if let Some(evicted_h) = hist.block_order.pop_front() {
+                        hist.blocks.remove(&evicted_h);
+                    }
+                }
+            }
+
+            if self.config.max_retained_receipts > 0 {
+                for r in &block.receipts {
+                    if hist.receipts.insert(r.tx_hash, r.clone()).is_none() {
+                        hist.receipt_order.push_back(r.tx_hash);
+                    }
+                }
+                while hist.receipt_order.len() > self.config.max_retained_receipts {
+                    if let Some(evicted_tx) = hist.receipt_order.pop_front() {
+                        hist.receipts.remove(&evicted_tx);
+                    }
+                }
+            }
+        }
         Ok(block)
     }
 

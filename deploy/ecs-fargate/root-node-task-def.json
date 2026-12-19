@@ -1,0 +1,54 @@
+{
+  "family": "fortitude-testnet-v0-1-2-root",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": {
+    "cpuArchitecture": "ARM64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
+  "taskRoleArn": "${FORT_ROOT_TASK_ROLE_ARN}",
+  "containerDefinitions": [
+    {
+      "name": "fort-root-validator",
+      "image": "${FORT_ECR_IMAGE}",
+      "essential": true,
+      "command": [
+        "node",
+        "--role", "validator",
+        "--stateless",
+        "--sync-bind", "0.0.0.0:9090",
+        "--slot-ms", "400"
+      ],
+      "portMappings": [
+        {
+          "containerPort": 9090,
+          "protocol": "tcp"
+        }
+      ],
+      "environment": [
+        { "name": "RUST_LOG", "value": "info" },
+        { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
+        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.1.2" },
+        { "name": "AWS_REGION", "value": "eu-west-2" }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/sync/healthz || exit 1"],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 10
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/fortitude-testnet-v0.1.2",
+          "awslogs-region": "eu-west-2",
+          "awslogs-stream-prefix": "root"
+        }
+      }
+    }
+  ]
+}

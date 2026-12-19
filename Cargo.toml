@@ -10,10 +10,11 @@ members = [
 ]
 exclude = [
     "examples/counter-contract",
+    "examples/fir1-token",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/grexie/fortitude"
@@ -52,6 +53,9 @@ zeroize = "1.8"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+flate2 = "1"
+hmac = "0.12"
+sha2 = "0.10"
 
 # Errors, Logging, CLI
 anyhow = "1.0"

@@ -57,13 +57,15 @@ impl BlockOverlay {
         self.base.is_known_note_root(root)
     }
 
-    /// Creates an immutable snapshot clone for concurrent parallel wave execution.
+    /// Creates an immutable zero-copy `Arc`-backed snapshot for concurrent parallel wave execution (`[P-03]`).
     pub fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
             base: self.base.clone(),
-            accounts: self.pending.accounts.clone(),
-            storage: self.pending.storage.clone(),
-            code: self.pending.code.clone(),
+            overlay: Arc::new(SnapshotOverlay {
+                accounts: self.pending.accounts.clone(),
+                storage: self.pending.storage.clone(),
+                code: self.pending.code.clone(),
+            }),
         }
     }
 
@@ -81,42 +83,45 @@ impl BlockOverlay {
     }
 }
 
-/// Immutable read snapshot shared safely (`Send + Sync`) across concurrent pooled Wasmtime slots
-/// during a parallel execution wave.
-#[derive(Clone)]
-pub struct StateSnapshot {
-    base: Arc<dyn StateProvider>,
+#[derive(Default)]
+struct SnapshotOverlay {
     accounts: BTreeMap<Address, Account>,
     storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     code: BTreeMap<[u8; 32], Vec<u8>>,
+}
+
+/// Immutable read snapshot shared safely (`Send + Sync`) via `Arc` across concurrent pooled
+/// Wasmtime slots during a parallel execution wave (`O(1)` clone — `[P-03]`).
+#[derive(Clone)]
+pub struct StateSnapshot {
+    base: Arc<dyn StateProvider>,
+    overlay: Arc<SnapshotOverlay>,
 }
 
 impl StateSnapshot {
     pub fn from_provider(base: Arc<dyn StateProvider>) -> Self {
         Self {
             base,
-            accounts: BTreeMap::new(),
-            storage: BTreeMap::new(),
-            code: BTreeMap::new(),
+            overlay: Arc::new(SnapshotOverlay::default()),
         }
     }
 
     pub fn get_storage(&self, contract: &Address, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(entry) = self.storage.get(&(*contract, key.to_vec())) {
+        if let Some(entry) = self.overlay.storage.get(&(*contract, key.to_vec())) {
             return Ok(entry.clone());
         }
         self.base.get_storage(contract, key)
     }
 
     pub fn get_account(&self, addr: &Address) -> Result<Account> {
-        if let Some(a) = self.accounts.get(addr) {
+        if let Some(a) = self.overlay.accounts.get(addr) {
             return Ok(a.clone());
         }
         Ok(self.base.get_account(addr)?.unwrap_or_default())
     }
 
     pub fn get_code(&self, code_hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-        if let Some(bytes) = self.code.get(code_hash) {
+        if let Some(bytes) = self.overlay.code.get(code_hash) {
             return Ok(Some(bytes.clone()));
         }
         self.base.get_code(code_hash)
@@ -147,6 +152,7 @@ pub struct TxOverlay {
     access_scope: AccessScope,
     payout_budget: u128,
     emitted_value_total: u128,
+    emit_seq: u32,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     emitted_notes: Vec<([u8; 32], EncryptedNote)>,
 }
@@ -168,9 +174,16 @@ impl TxOverlay {
             access_scope,
             payout_budget,
             emitted_value_total: 0,
+            emit_seq: 0,
             writes: BTreeMap::new(),
             emitted_notes: Vec::new(),
         }
+    }
+
+    pub fn next_emit_seq(&mut self) -> u32 {
+        let s = self.emit_seq;
+        self.emit_seq = self.emit_seq.saturating_add(1);
+        s
     }
 
     pub fn contract(&self) -> Address {

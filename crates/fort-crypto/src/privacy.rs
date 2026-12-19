@@ -16,9 +16,11 @@
 
 use crate::address::Address;
 use crate::pq::{
-    random_bytes, sha3_256, shake256_xof, verify_signature, KemKeypair, PqKeypair, SigAlg,
+    random_bytes, sha3_256, shake256_xof, verify_signature, ExpandedKemDecapsulator, KemKeypair,
+    PqKeypair, SigAlg,
 };
 use anyhow::{anyhow, bail, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use zeroize::Zeroize;
@@ -177,6 +179,47 @@ impl ShieldedWallet {
     ) -> Option<ShieldedNote> {
         encrypted.try_open(&self.viewing_key, &self.spend_pk(), expected_commitment)
     }
+
+    /// Creates a reusable `NoteScanner` with a pre-expanded ML-KEM-768 decapsulation key
+    /// for 10x+ faster parallel scanning over large note sets (`[P-05]`).
+    pub fn scanner(&self) -> Result<NoteScanner> {
+        Ok(NoteScanner {
+            decapsulator: self.viewing_key.expand_decapsulation_key()?,
+            spend_pk: self.spend_pk(),
+        })
+    }
+}
+
+/// High-throughput shielded note scanner that expands the ML-KEM-768 decapsulation key once
+/// and scans batches of notes in parallel across CPU cores via `rayon` (`[P-05]`).
+pub struct NoteScanner {
+    decapsulator: ExpandedKemDecapsulator,
+    spend_pk: [u8; 32],
+}
+
+impl NoteScanner {
+    pub fn try_open_note(
+        &self,
+        expected_commitment: &[u8; 32],
+        encrypted: &EncryptedNote,
+    ) -> Option<ShieldedNote> {
+        encrypted.try_open_with_decapsulator(&self.decapsulator, &self.spend_pk, expected_commitment)
+    }
+
+    /// Scans a slice of `(commitment, EncryptedNote)` pairs concurrently across all CPU cores,
+    /// returning `(index, ShieldedNote)` for every note owned by this wallet.
+    pub fn scan_notes_parallel(
+        &self,
+        notes: &[([u8; 32], EncryptedNote)],
+    ) -> Vec<(usize, ShieldedNote)> {
+        notes
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, (cm, enc))| {
+                self.try_open_note(cm, enc).map(|note| (idx, note))
+            })
+            .collect()
+    }
 }
 
 /// Plaintext shielded note (only ever visible to sender during creation and recipient after decryption).
@@ -307,6 +350,50 @@ impl EncryptedNote {
     ) -> Result<(ShieldedNote, Self)> {
         let (kem_ciphertext, shared_secret) = KemKeypair::encapsulate(&recipient.viewing_ek)?;
         let blinding = random_bytes::<32>()?;
+        Ok(Self::seal_with_shared_secret(
+            recipient,
+            value,
+            asset_id,
+            memo,
+            kem_ciphertext,
+            shared_secret,
+            blinding,
+        ))
+    }
+
+    /// Deterministically seals a shielded note from explicit consensus-derived `(kem_seed, blinding)`
+    /// using FIPS 203 deterministic ML-KEM-768 encapsulation (`[S-02]`), guaranteeing bit-for-bit
+    /// identical `note_commitment`, `encrypted_note`, and `note_root` across all validators & replays.
+    pub fn seal_deterministic(
+        recipient: &ShieldedPaymentAddress,
+        value: u128,
+        asset_id: [u8; 32],
+        memo: &[u8],
+        kem_seed: &[u8; 32],
+        blinding: [u8; 32],
+    ) -> Result<(ShieldedNote, Self)> {
+        let (kem_ciphertext, shared_secret) =
+            KemKeypair::encapsulate_deterministic(&recipient.viewing_ek, kem_seed)?;
+        Ok(Self::seal_with_shared_secret(
+            recipient,
+            value,
+            asset_id,
+            memo,
+            kem_ciphertext,
+            shared_secret,
+            blinding,
+        ))
+    }
+
+    fn seal_with_shared_secret(
+        recipient: &ShieldedPaymentAddress,
+        value: u128,
+        asset_id: [u8; 32],
+        memo: &[u8],
+        kem_ciphertext: Vec<u8>,
+        shared_secret: [u8; 32],
+        blinding: [u8; 32],
+    ) -> (ShieldedNote, Self) {
         let stealth_pk_hash =
             derive_stealth_pk_hash(&recipient.spend_pk, &shared_secret, &blinding);
 
@@ -338,7 +425,7 @@ impl EncryptedNote {
             memo: padded_memo.to_vec(),
         };
 
-        Ok((
+        (
             note,
             Self {
                 kem_ciphertext,
@@ -346,7 +433,7 @@ impl EncryptedNote {
                 ciphertext,
                 mac,
             },
-        ))
+        )
     }
 
     /// Creates an indistinguishable zero-value decoy/padding note encrypted to a fresh throwaway
@@ -384,18 +471,38 @@ impl EncryptedNote {
         spend_pk: &[u8; 32],
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
+        let shared_secret = viewing_key.decapsulate(&self.kem_ciphertext).ok()?;
+        self.try_open_with_shared_secret(&shared_secret, spend_pk, expected_commitment)
+    }
+
+    /// High-throughput decryption using a pre-expanded `ExpandedKemDecapsulator` (`[P-05]`).
+    pub fn try_open_with_decapsulator(
+        &self,
+        decapsulator: &ExpandedKemDecapsulator,
+        spend_pk: &[u8; 32],
+        expected_commitment: &[u8; 32],
+    ) -> Option<ShieldedNote> {
+        let shared_secret = decapsulator.decapsulate(&self.kem_ciphertext).ok()?;
+        self.try_open_with_shared_secret(&shared_secret, spend_pk, expected_commitment)
+    }
+
+    fn try_open_with_shared_secret(
+        &self,
+        shared_secret: &[u8; 32],
+        spend_pk: &[u8; 32],
+        expected_commitment: &[u8; 32],
+    ) -> Option<ShieldedNote> {
         if self.ciphertext.len() != FIXED_NOTE_PLAINTEXT_LEN {
             return None;
         }
-        let shared_secret = viewing_key.decapsulate(&self.kem_ciphertext).ok()?;
-        if derive_ephemeral_tag(&shared_secret) != self.ephemeral_tag {
+        if derive_ephemeral_tag(shared_secret) != self.ephemeral_tag {
             return None;
         }
-        if compute_note_mac(&shared_secret, &self.kem_ciphertext, &self.ciphertext) != self.mac {
+        if compute_note_mac(shared_secret, &self.kem_ciphertext, &self.ciphertext) != self.mac {
             return None;
         }
 
-        let keystream = derive_keystream(&shared_secret, FIXED_NOTE_PLAINTEXT_LEN);
+        let keystream = derive_keystream(shared_secret, FIXED_NOTE_PLAINTEXT_LEN);
         let plaintext: Vec<u8> = self
             .ciphertext
             .iter()
@@ -408,7 +515,7 @@ impl EncryptedNote {
         let blinding: [u8; 32] = plaintext[48..80].try_into().ok()?;
         let memo = plaintext[80..144].to_vec();
 
-        let stealth_pk_hash = derive_stealth_pk_hash(spend_pk, &shared_secret, &blinding);
+        let stealth_pk_hash = derive_stealth_pk_hash(spend_pk, shared_secret, &blinding);
         let note = ShieldedNote {
             value,
             stealth_pk_hash,

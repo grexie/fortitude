@@ -212,3 +212,135 @@ pub fn finalize_p2p_handshake(
     let shared_secret = kem.decapsulate(&accept.kem_ciphertext)?;
     Ok(derive_session(&shared_secret, &a_tx, true))
 }
+
+/// Hard per-frame wire cap preventing memory-amplification attacks on validator P2P links (`[N-04]`).
+pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Authenticated, replay-protected post-quantum P2P frame cipher built on `P2pSessionKey` (`[N-04]`).
+/// Uses monotonic 64-bit sequence numbers + SHAKE256-CTR + SHA3-256 MAC.
+pub struct P2pTransportChannel {
+    session: P2pSessionKey,
+    tx_seq: u64,
+    rx_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct P2pFrame {
+    pub seq: u64,
+    pub ciphertext: Vec<u8>,
+    pub mac: [u8; 32],
+}
+
+impl P2pTransportChannel {
+    pub fn new(session: P2pSessionKey) -> Self {
+        Self {
+            session,
+            tx_seq: 0,
+            rx_seq: 0,
+        }
+    }
+
+    fn keystream(key: &[u8; 32], seq: u64, len: usize) -> Vec<u8> {
+        let mut seed = Vec::with_capacity(56);
+        seed.extend_from_slice(b"fort:p2p:stream:v1:");
+        seed.extend_from_slice(key);
+        seed.extend_from_slice(&seq.to_le_bytes());
+        fort_crypto::shake256_xof(&seed, len)
+    }
+
+    fn compute_mac(key: &[u8; 32], seq: u64, ct: &[u8]) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(64 + ct.len());
+        buf.extend_from_slice(b"fort:p2p:mac:v1:");
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+        buf.extend_from_slice(ct);
+        sha3_256(&buf)
+    }
+
+    pub fn seal_frame(&mut self, plaintext: &[u8]) -> Result<P2pFrame> {
+        if plaintext.len() > MAX_P2P_FRAME_BYTES {
+            bail!(
+                "P2P frame payload {} exceeds max {} bytes",
+                plaintext.len(),
+                MAX_P2P_FRAME_BYTES
+            );
+        }
+        let seq = self.tx_seq;
+        self.tx_seq = self
+            .tx_seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("P2P session sequence exhausted; rekey required"))?;
+        let ks = Self::keystream(&self.session.tx_key, seq, plaintext.len());
+        let ciphertext: Vec<u8> = plaintext.iter().zip(ks.iter()).map(|(p, k)| p ^ k).collect();
+        let mac = Self::compute_mac(&self.session.tx_key, seq, &ciphertext);
+        Ok(P2pFrame {
+            seq,
+            ciphertext,
+            mac,
+        })
+    }
+
+    pub fn open_frame(&mut self, frame: &P2pFrame) -> Result<Vec<u8>> {
+        if frame.ciphertext.len() > MAX_P2P_FRAME_BYTES {
+            bail!("P2P frame exceeds MAX_P2P_FRAME_BYTES");
+        }
+        if frame.seq != self.rx_seq {
+            bail!(
+                "P2P frame sequence mismatch (replay/out-of-order): got {}, expected {}",
+                frame.seq,
+                self.rx_seq
+            );
+        }
+        let expected_mac = Self::compute_mac(&self.session.rx_key, frame.seq, &frame.ciphertext);
+        if expected_mac != frame.mac {
+            bail!("P2P frame MAC verification failed");
+        }
+        self.rx_seq = self
+            .rx_seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("P2P rx sequence exhausted"))?;
+        let ks = Self::keystream(&self.session.rx_key, frame.seq, frame.ciphertext.len());
+        Ok(frame
+            .ciphertext
+            .iter()
+            .zip(ks.iter())
+            .map(|(c, k)| c ^ k)
+            .collect())
+    }
+}
+
+/// BIP-152-inspired compact block announcement (`[N-01]`): propagates the signed block header +
+/// 8-byte salted short transaction IDs instead of multi-megabyte ML-DSA/ML-KEM witnesses,
+/// slashing validator gossip bandwidth by >99% when peers already hold transactions in mempool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactBlockAnnouncement {
+    pub header: crate::types::BlockHeader,
+    pub short_tx_ids: Vec<[u8; 8]>,
+}
+
+impl CompactBlockAnnouncement {
+    pub fn short_id(header_hash: &[u8; 32], tx_hash: &[u8; 32]) -> [u8; 8] {
+        let mut buf = Vec::with_capacity(80);
+        buf.extend_from_slice(b"fort:cmpct:v1:");
+        buf.extend_from_slice(header_hash);
+        buf.extend_from_slice(tx_hash);
+        let h = sha3_256(&buf);
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&h[..8]);
+        out
+    }
+
+    pub fn from_block(block: &crate::types::Block) -> Self {
+        let hdr_hash = block.header.block_hash();
+        let short_tx_ids = block
+            .txs
+            .iter()
+            .map(|tx| Self::short_id(&hdr_hash, &tx.tx_hash()))
+            .collect();
+        Self {
+            header: block.header.clone(),
+            short_tx_ids,
+        }
+    }
+}

@@ -331,6 +331,35 @@ impl KemKeypair {
         Ok((ct.to_vec(), ss_arr))
     }
 
+    /// Deterministically encapsulates a 32-byte shared secret to `ek_bytes` from an explicit 32-byte
+    /// seed `m` (FIPS 203 `ML-KEM.Encaps_internal`), used for bit-for-bit deterministic consensus
+    /// contract payouts (`[S-02]`).
+    pub fn encapsulate_deterministic(ek_bytes: &[u8], seed: &[u8; 32]) -> Result<(Vec<u8>, [u8; 32])> {
+        let key_arr = ml_kem::Key::<EncapsulationKey<MlKem768>>::try_from(ek_bytes)
+            .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key length: {}", ek_bytes.len()))?;
+        let ek = EncapsulationKey::<MlKem768>::new(&key_arr)
+            .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key"))?;
+        let m = ml_kem::B32::from(*seed);
+        let (ct, ss) = ek.encapsulate_deterministic(&m);
+        let ss_arr: [u8; 32] = ss
+            .as_slice()
+            .try_into()
+            .context("unexpected ML-KEM-768 shared secret size")?;
+        Ok((ct.to_vec(), ss_arr))
+    }
+
+    /// Expands this keypair's decapsulation key once for high-throughput batch scanning (`[P-05]`).
+    pub fn expand_decapsulation_key(&self) -> Result<ExpandedKemDecapsulator> {
+        let arr: [u8; 64] = self
+            .seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("invalid ML-KEM-768 seed length"))?;
+        Ok(ExpandedKemDecapsulator {
+            dk: DecapsulationKey::<MlKem768>::from_seed(arr.into()),
+        })
+    }
+
     /// Decapsulates `ct_bytes` using this keypair's decapsulation key to recover the 32-byte shared secret.
     pub fn decapsulate(&self, ct_bytes: &[u8]) -> Result<[u8; 32]> {
         let arr: [u8; 64] = self
@@ -342,6 +371,25 @@ impl KemKeypair {
         let ct = ml_kem::Ciphertext::<MlKem768>::try_from(ct_bytes)
             .map_err(|_| anyhow!("invalid ML-KEM-768 ciphertext length: {}", ct_bytes.len()))?;
         let ss = dk.decapsulate(&ct);
+        let ss_arr: [u8; 32] = ss
+            .as_slice()
+            .try_into()
+            .context("unexpected ML-KEM-768 shared secret size")?;
+        Ok(ss_arr)
+    }
+}
+
+/// Pre-expanded ML-KEM-768 decapsulation key (`ZeroizeOnDrop`) avoiding repeated seed expansion
+/// when scanning thousands of shielded notes (`[P-05]`).
+pub struct ExpandedKemDecapsulator {
+    dk: DecapsulationKey<MlKem768>,
+}
+
+impl ExpandedKemDecapsulator {
+    pub fn decapsulate(&self, ct_bytes: &[u8]) -> Result<[u8; 32]> {
+        let ct = ml_kem::Ciphertext::<MlKem768>::try_from(ct_bytes)
+            .map_err(|_| anyhow!("invalid ML-KEM-768 ciphertext length: {}", ct_bytes.len()))?;
+        let ss = self.dk.decapsulate(&ct);
         let ss_arr: [u8; 32] = ss
             .as_slice()
             .try_into()

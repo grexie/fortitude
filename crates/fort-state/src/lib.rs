@@ -7,12 +7,13 @@ pub mod trie;
 
 pub use overlay::{AccessScope, BlockOverlay, StateSnapshot, TxOverlay};
 pub use provider::{
-    MemoryStateProvider, SqliteStateProvider, StateFuelSchedule, StateProvider, StateRoots,
-    StateWriteBatch, MAX_RETAINED_NOTE_ROOTS,
+    FullStateSnapshot, MemoryStateProvider, SqliteStateProvider, StateFuelSchedule, StateProvider,
+    StateRoots, StateWriteBatch, MAX_RETAINED_NOTE_ROOTS,
 };
 pub use trie::{
     compute_accounts_root, compute_hash_set_root, compute_kv_merkle_root,
-    compute_unified_state_root, Account, NoteCommitmentTree, ShieldedNoteRecord, NOTE_TREE_DEPTH,
+    compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
+    ShieldedNoteRecord, SparseMerkleTrie, NOTE_TREE_DEPTH,
 };
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! HTTP JSON-RPC / REST API server for `fort-node` (`rpc.fort.solid.grexie.com`),
 //! protected by per-IP and authenticated per-API-key bounded concurrency queues returning HTTP `429` on burst.
 
+use crate::faucet::{FaucetRequest, TestnetFaucet};
 use crate::node::FortNode;
 use crate::types::TxEnvelope;
 use anyhow::Result;
@@ -29,6 +30,8 @@ pub struct RpcQueueConfig {
     pub max_burst_per_client: usize,
     pub burst_window_ms: u64,
     pub max_body_bytes: usize,
+    /// Hard cap on concurrent open TCP connections preventing FD exhaustion / Slowloris (`[N-03]`).
+    pub max_concurrent_connections: usize,
     /// Hard cap on distinct client buckets tracked in memory (evicts expired/oldest entries — `[H-02]`).
     pub max_tracked_clients: usize,
     /// Whether `fort_produceBlock` JSON-RPC method is enabled (MUST be `false` on public nodes — `[H-01]`).
@@ -38,6 +41,10 @@ pub struct RpcQueueConfig {
     /// Pre-registered API keys allowed to claim a dedicated rate-limit bucket (`[H-02]`).
     /// Unregistered `X-API-Key` headers are ignored so attackers cannot rotate fake keys to bypass per-IP limits.
     pub allowed_api_keys: Vec<String>,
+    /// Optional rate-limited Testnet Faucet (enabled ONLY on public testnet RPC nodes!).
+    pub faucet: Option<TestnetFaucet>,
+    /// Optional upstream consensus sync peers to relay submitted transactions to (when `--role rpc`).
+    pub upstream_sync_peers: Vec<String>,
 }
 
 impl Default for RpcQueueConfig {
@@ -48,6 +55,7 @@ impl Default for RpcQueueConfig {
             max_burst_per_client: 120,
             burst_window_ms: 1_000,
             max_body_bytes: 2 * 1024 * 1024, // 2 MiB
+            max_concurrent_connections: 1_024,
             max_tracked_clients: 10_000,
             enable_dev_produce_block: false,
             trusted_proxies: vec![
@@ -55,6 +63,8 @@ impl Default for RpcQueueConfig {
                 IpAddr::V6(Ipv6Addr::LOCALHOST),
             ],
             allowed_api_keys: Vec::new(),
+            faucet: None,
+            upstream_sync_peers: Vec::new(),
         }
     }
 }
@@ -146,6 +156,8 @@ struct RpcRuntimePolicy {
     enable_dev_produce_block: bool,
     trusted_proxies: HashSet<IpAddr>,
     allowed_api_keys: HashSet<String>,
+    faucet: Option<TestnetFaucet>,
+    upstream_sync_peers: Vec<String>,
 }
 
 pub struct RpcServerHandle {
@@ -197,7 +209,12 @@ fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .header("x-powered-by", "fort-node/solid-hosted")
+        .header("x-content-type-options", "nosniff")
+        .header("cache-control", "no-store")
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .header("access-control-allow-headers", "content-type, x-api-key")
+        .header("x-powered-by", "fort-node/v0.1.2")
         .body(Full::new(Bytes::from(bytes)))
         .unwrap()
 }
@@ -211,11 +228,14 @@ pub async fn start_rpc_server(
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let limiter = Arc::new(BoundedQueueLimiter::new(&queue_cfg));
+    let conn_sem = Arc::new(Semaphore::new(queue_cfg.max_concurrent_connections.max(16)));
     let policy = Arc::new(RpcRuntimePolicy {
         max_body_bytes: queue_cfg.max_body_bytes,
         enable_dev_produce_block: queue_cfg.enable_dev_produce_block,
         trusted_proxies: queue_cfg.trusted_proxies.into_iter().collect(),
         allowed_api_keys: queue_cfg.allowed_api_keys.into_iter().collect(),
+        faucet: queue_cfg.faucet,
+        upstream_sync_peers: queue_cfg.upstream_sync_peers,
     });
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -231,12 +251,18 @@ pub async fn start_rpc_server(
                             continue;
                         }
                     };
+                    // Bound concurrent TCP connections (`[N-03]` prevents Slowloris / EMFILE exhaustion).
+                    let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let io = TokioIo::new(stream);
                     let node_c = node.clone();
                     let lim_c = limiter.clone();
                     let pol_c = policy.clone();
 
                     tokio::spawn(async move {
+                        let _permit = conn_permit;
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let node = node_c.clone();
                             let limiter = lim_c.clone();
@@ -247,7 +273,10 @@ pub async fn start_rpc_server(
                                 )
                             }
                         });
-                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        let mut builder = http1::Builder::new();
+                        builder.timer(hyper_util::rt::TokioTimer::new());
+                        builder.header_read_timeout(std::time::Duration::from_secs(5));
+                        let _ = builder.serve_connection(io, svc).await;
                     });
                 }
             }
@@ -309,8 +338,56 @@ async fn handle_request(
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
 
+    if method == Method::OPTIONS {
+        return json_response(StatusCode::OK, json!({ "ok": true }));
+    }
+
     if method == Method::GET && path == "/healthz" {
-        return json_response(StatusCode::OK, json!({ "ok": true, "service": "fort-node" }));
+        return json_response(
+            StatusCode::OK,
+            json!({ "ok": true, "service": "fort-node-rpc", "version": "0.1.2" }),
+        );
+    }
+
+    if method == Method::GET && path == "/faucet/info" {
+        return match &policy.faucet {
+            Some(f) => json_response(StatusCode::OK, f.info()),
+            None => json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "enabled": false, "error": "faucet is disabled on this node" }),
+            ),
+        };
+    }
+
+    if method == Method::POST && path == "/faucet" {
+        let Some(ref faucet) = policy.faucet else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "faucet is disabled on this node" }),
+            );
+        };
+        let collected = match Limited::new(req.into_body(), 64 * 1024).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": "faucet payload too large" }),
+                );
+            }
+        };
+        let freq: FaucetRequest = match serde_json::from_slice(&collected) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("invalid faucet request: {e}") }),
+                );
+            }
+        };
+        return match faucet.drip(&client_key, freq).await {
+            Ok(resp) => json_response(StatusCode::OK, serde_json::to_value(resp).unwrap()),
+            Err(e) => json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "ok": false, "error": e.to_string() })),
+        };
     }
 
     if method == Method::GET && path == "/status" {
@@ -336,13 +413,31 @@ async fn handle_request(
         };
     }
 
+    if method == Method::GET && path.starts_with("/block-header/") {
+        let h_str = &path["/block-header/".len()..];
+        let Ok(height) = h_str.parse::<u64>() else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid block height" }));
+        };
+        return match node.get_block(height) {
+            Some(blk) => json_response(StatusCode::OK, serde_json::to_value(blk.header).unwrap()),
+            None => json_response(StatusCode::NOT_FOUND, json!({ "error": "block not found" })),
+        };
+    }
+
     if method == Method::GET && path.starts_with("/block/") {
         let h_str = &path["/block/".len()..];
         let Ok(height) = h_str.parse::<u64>() else {
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid block height" }));
         };
+        let omit_witnesses = query.split('&').any(|p| p == "witnesses=false");
         return match node.get_block(height) {
-            Some(blk) => json_response(StatusCode::OK, serde_json::to_value(blk).unwrap()),
+            Some(mut blk) => {
+                // Witness-separated light-client / sync fetch (`[N-01]`): omit large PQ witness payloads.
+                if omit_witnesses {
+                    blk.witnesses.clear();
+                }
+                json_response(StatusCode::OK, serde_json::to_value(blk).unwrap())
+            }
             None => json_response(StatusCode::NOT_FOUND, json!({ "error": "block not found" })),
         };
     }
@@ -406,17 +501,38 @@ async fn handle_request(
     if method == Method::GET && path == "/notes" {
         let mut from = 0u64;
         let mut limit = 100usize;
+        let mut compact = false;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "from" {
                     from = v.parse().unwrap_or(0);
                 } else if k == "limit" {
                     limit = v.parse().unwrap_or(100).min(1000);
+                } else if k == "compact" && (v == "1" || v == "true") {
+                    compact = true;
                 }
             }
         }
         return match node.list_notes(from, limit) {
-            Ok(notes) => json_response(StatusCode::OK, serde_json::to_value(notes).unwrap()),
+            Ok(notes) => {
+                // Compact commitment stream (`[N-01]`, `[L-04]`): 30x smaller payload so wallets can
+                // reconstruct the full depth-32 Merkle tree locally without querying `/note-path/{i}`.
+                if compact {
+                    let slim: Vec<Value> = notes
+                        .into_iter()
+                        .map(|n| {
+                            json!({
+                                "leaf_index": n.leaf_index,
+                                "commitment": hex::encode(n.commitment),
+                                "ephemeral_tag": hex::encode(n.encrypted_note.ephemeral_tag),
+                            })
+                        })
+                        .collect();
+                    json_response(StatusCode::OK, Value::Array(slim))
+                } else {
+                    json_response(StatusCode::OK, serde_json::to_value(notes).unwrap())
+                }
+            }
             Err(e) => {
                 json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
             }
@@ -473,6 +589,21 @@ async fn handle_request(
                     );
                 }
             };
+            // In `--role rpc`, relay validated txs upstream to root consensus validators!
+            if !policy.upstream_sync_peers.is_empty() {
+                for peer in &policy.upstream_sync_peers {
+                    if let Ok(hash) = crate::sync::relay_tx_to_peer(peer, &env).await {
+                        return json_response(
+                            StatusCode::ACCEPTED,
+                            json!({ "tx_hash": hex::encode(hash), "relayed": true }),
+                        );
+                    }
+                }
+                return json_response(
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "error": "failed to relay transaction to upstream consensus peers" }),
+                );
+            }
             return match node.submit_tx(env) {
                 Ok(hash) => json_response(
                     StatusCode::ACCEPTED,

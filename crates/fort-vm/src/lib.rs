@@ -446,6 +446,7 @@ mod tests {
         let ctx = ChainCallContext {
             block_height: 1,
             block_timestamp: 1_700_000_000_000,
+            tx_hash: [0x01; 32],
             caller_tag: [0x11; 32],
             contract_address: Address([0x22; 32]),
             attached_value_commitment: [0u8; 32],
@@ -499,6 +500,7 @@ mod tests {
         let ctx = ChainCallContext {
             block_height: 1,
             block_timestamp: 1_700_000_000_000,
+            tx_hash: [0x02; 32],
             caller_tag: [0x33; 32],
             contract_address: Address([0x44; 32]),
             attached_value_commitment: [0u8; 32],
