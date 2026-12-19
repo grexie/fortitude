@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Ultra-slim multi-stage build for Fortitude v0.1.2 ECS Fargate nodes (root validator & public RPC/faucet)
 
-FROM rust:1.88-bookworm AS builder
+FROM rust:1-bookworm AS builder
 WORKDIR /src
 
 # Copy Fortitude workspace and upstream Solid dependency

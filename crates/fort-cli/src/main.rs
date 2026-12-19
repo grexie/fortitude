@@ -141,7 +141,7 @@ enum Commands {
         #[arg(long, default_value_t = 16)]
         max_per_client: usize,
         /// Comma-separated root peer sync URLs to bootstrap state via 2/3+ quorum (no historical block replay!).
-        #[arg(long, default_value = "")]
+        #[arg(long, env = "FORT_BOOTSTRAP_PEERS", default_value = "")]
         bootstrap_peers: String,
         /// Minimum agreeing validators required for quorum state bootstrap.
         #[arg(long, default_value_t = 1)]
@@ -150,16 +150,16 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         stateless: bool,
         /// Optional validator seed hex (32 bytes = 64 hex chars) for deterministic root validator identity.
-        #[arg(long)]
+        #[arg(long, env = "FORT_VALIDATOR_SEED_HEX")]
         validator_seed_hex: Option<String>,
         /// Enable rate-limited Testnet Faucet (`FORT` + `FIR1`) on `--role rpc` or `--role full`.
         #[arg(long, default_value_t = false)]
         enable_faucet: bool,
         /// Optional genesis faucet ML-DSA-65 seed hex (64 hex chars) funded at testnet genesis.
-        #[arg(long)]
+        #[arg(long, env = "FORT_FAUCET_SEED_HEX")]
         faucet_seed_hex: Option<String>,
         /// Optional path to compiled FIR1 `.wasm`/`.solid` contract to deploy & initialize at testnet genesis.
-        #[arg(long)]
+        #[arg(long, env = "FORT_FIR1_WASM")]
         fir1_wasm: Option<PathBuf>,
     },
 }
@@ -580,7 +580,21 @@ async fn main() -> Result<()> {
                     peers.len(),
                     min_quorum
                 );
-                let ckpt = bootstrap_from_quorum(&node, &peers, None, min_quorum).await?;
+                let mut attempts = 0u32;
+                let ckpt = loop {
+                    match bootstrap_from_quorum(&node, &peers, None, min_quorum).await {
+                        Ok(c) => break c,
+                        Err(e) if attempts < 30 => {
+                            attempts += 1;
+                            tracing::warn!(
+                                attempt = attempts,
+                                "Waiting for root consensus peer(s) to become ready: {e}"
+                            );
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 tracing::info!(
                     "Quorum state-sync complete at height={} state_root={}",
                     ckpt.height,
@@ -589,20 +603,35 @@ async fn main() -> Result<()> {
             }
 
             // Optional testnet genesis faucet funding + FIR1 token deployment!
+            // Genesis root validators (`peers.is_empty()`) can fund the genesis faucet account &
+            // deploy/initialize FIR1 without mounting the public RPC or faucet HTTP endpoints.
             let mut faucet_opt: Option<TestnetFaucet> = None;
-            if enable_faucet && role_norm != "validator" {
-                let faucet_kp = match faucet_seed_hex {
-                    Some(h) => PqKeypair::from_seed(SigAlg::MlDsa65, &hex::decode(h.trim())?)?,
-                    None => PqKeypair::generate(SigAlg::MlDsa65)?,
-                };
-                if peers.is_empty() {
-                    node.credit_genesis_account(faucet_kp.address(), 1_000_000_000_000_000_000_000)?;
+            let faucet_kp_opt: Option<PqKeypair> = match faucet_seed_hex {
+                Some(h) if !h.trim().is_empty() => {
+                    Some(PqKeypair::from_seed(SigAlg::MlDsa65, &hex::decode(h.trim())?)?)
                 }
-                let mut fir1_addr: Option<Address> = None;
+                _ if enable_faucet && role_norm != "validator" => {
+                    Some(PqKeypair::generate(SigAlg::MlDsa65)?)
+                }
+                _ => None,
+            };
+
+            let mut fir1_addr: Option<Address> = None;
+            if let Some(faucet_kp) = faucet_kp_opt {
+                if peers.is_empty() {
+                    node.credit_genesis_account(
+                        faucet_kp.address(),
+                        1_000_000_000_000_000_000_000,
+                    )?;
+                    tracing::info!(
+                        "Credited genesis faucet account {} with 1,000 FORT",
+                        faucet_kp.address().to_bech32m()
+                    );
+                }
                 if let Some(wasm_path) = fir1_wasm {
+                    let raw = std::fs::read(&wasm_path)?;
+                    let prepared = node.vm().prepare_contract(&raw)?;
                     if peers.is_empty() {
-                        let raw = std::fs::read(&wasm_path)?;
-                        let prepared = node.vm().prepare_contract(&raw)?;
                         let deploy_tx = TxEnvelope::sign_public(
                             TxBody {
                                 chain_id: node.chain_id(),
@@ -632,9 +661,13 @@ async fn main() -> Result<()> {
                             init_pl.push(sym.len() as u8);
                             init_pl.extend_from_slice(sym);
                             init_pl.push(18u8); // decimals
-                            init_pl.extend_from_slice(&1_000_000_000_000_000_000_000_000u128.to_le_bytes()); // 1M tFIR1
+                            init_pl.extend_from_slice(
+                                &1_000_000_000_000_000_000_000_000u128.to_le_bytes(),
+                            ); // 1M tFIR1
                             init_pl.extend_from_slice(faucet_kp.address().as_bytes());
-                            init_pl.extend_from_slice(&1_000_000_000_000_000_000_000u128.to_le_bytes()); // 1,000 tFIR1 drip
+                            init_pl.extend_from_slice(
+                                &1_000_000_000_000_000_000_000u128.to_le_bytes(),
+                            ); // 1,000 tFIR1 drip
                             init_pl.extend_from_slice(&2u64.to_le_bytes()); // 2-block cooldown
                             let init_tx = TxEnvelope::sign_public(
                                 TxBody {
@@ -654,25 +687,44 @@ async fn main() -> Result<()> {
                             )?;
                             node.submit_tx(init_tx)?;
                             let _ = node.produce_block_now().await?;
-                            tracing::info!("Deployed & initialized genesis FIR1 token at {}", addr.to_bech32m());
+                            tracing::info!(
+                                "Deployed & initialized genesis FIR1 token at {}",
+                                addr.to_bech32m()
+                            );
                             fir1_addr = Some(addr);
+                        }
+                    } else {
+                        // Synced from root validator: derive deterministic nonce-0 FIR1 address
+                        let derived = Address::derive_contract(
+                            faucet_kp.address().as_bytes(),
+                            &[0u8; 32],
+                            &prepared.code_hash,
+                        );
+                        if node.get_account(&derived)?.code_hash.is_some() {
+                            tracing::info!(
+                                "Detected genesis FIR1 token contract from synced state at {}",
+                                derived.to_bech32m()
+                            );
+                            fir1_addr = Some(derived);
                         }
                     }
                 }
-                faucet_opt = Some(TestnetFaucet::new(
-                    node.clone(),
-                    FaucetConfig {
-                        faucet_key: faucet_kp,
-                        fort_drip_amount: 10_000_000_000,
-                        fir1_contract: fir1_addr,
-                        cooldown: Duration::from_secs(30),
-                        upstream_sync_peers: if role_norm == "rpc" {
-                            peers.clone()
-                        } else {
-                            Vec::new()
+                if enable_faucet && role_norm != "validator" {
+                    faucet_opt = Some(TestnetFaucet::new(
+                        node.clone(),
+                        FaucetConfig {
+                            faucet_key: faucet_kp,
+                            fort_drip_amount: 10_000_000_000,
+                            fir1_contract: fir1_addr,
+                            cooldown: Duration::from_secs(30),
+                            upstream_sync_peers: if role_norm == "rpc" {
+                                peers.clone()
+                            } else {
+                                Vec::new()
+                            },
                         },
-                    },
-                ));
+                    ));
+                }
             }
 
             // Start role-appropriate servers:
