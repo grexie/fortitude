@@ -1,7 +1,8 @@
 use crate::fee::LocalFeeMarket;
-use crate::scheduler::{execute_block, BlockExecutionOutput};
+use crate::scheduler::{execute_block, parallel_pre_verify, BlockExecutionOutput};
 use crate::types::{
-    compute_list_root, Block, BlockHeader, TxEnvelope, TxReceipt, DEFAULT_CHAIN_ID,
+    compute_list_root, default_genesis_hash, Block, BlockHeader, TxEnvelope, TxReceipt,
+    DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
 };
 use anyhow::{anyhow, Result};
 use fort_crypto::{
@@ -10,7 +11,7 @@ use fort_crypto::{
 };
 use fort_state::{Account, ShieldedNoteRecord, StateProvider, StateRoots, StateWriteBatch};
 use fort_vm::FortVm;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
@@ -18,9 +19,13 @@ use tokio::sync::oneshot;
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     pub chain_id: u64,
+    /// Deterministic genesis hash bound into shielded proofs & P2P handshakes (`[H-04]`, `[L-02]`).
+    pub genesis_hash: [u8; 32],
     /// Target PoA block slot interval (250ms–500ms).
     pub slot_interval: Duration,
     pub max_txs_per_block: usize,
+    /// Hard mempool capacity cap preventing memory-exhaustion DoS (`[H-05]`).
+    pub max_mempool_txs: usize,
     pub validator_key: PqKeypair,
 }
 
@@ -28,21 +33,28 @@ impl NodeConfig {
     pub fn devnet_default() -> Result<Self> {
         Ok(Self {
             chain_id: DEFAULT_CHAIN_ID,
+            genesis_hash: default_genesis_hash(DEFAULT_CHAIN_ID),
             slot_interval: Duration::from_millis(300),
             max_txs_per_block: 1024,
+            max_mempool_txs: 10_000,
             validator_key: PqKeypair::generate(SigAlg::MlDsa65)?,
         })
     }
 }
 
-/// Phase 1 Proof-of-Authority deterministic Fortitude node with mempool, parallel scheduler,
-/// shielded note pool, and 250ms–500ms block production.
+struct MempoolState {
+    queue: VecDeque<TxEnvelope>,
+    seen_hashes: HashSet<[u8; 32]>,
+}
+
+/// Phase 1 Proof-of-Authority deterministic Fortitude node with bounded & authenticated mempool,
+/// parallel scheduler, shielded note pool, and 250ms–500ms block production.
 #[derive(Clone)]
 pub struct FortNode {
     config: Arc<NodeConfig>,
     provider: Arc<dyn StateProvider>,
     vm: FortVm,
-    mempool: Arc<Mutex<VecDeque<TxEnvelope>>>,
+    mempool: Arc<Mutex<MempoolState>>,
     fee_market: Arc<RwLock<LocalFeeMarket>>,
     blocks: Arc<RwLock<Vec<Block>>>,
     receipts: Arc<RwLock<HashMap<[u8; 32], TxReceipt>>>,
@@ -55,7 +67,10 @@ impl FortNode {
             config: Arc::new(config),
             provider,
             vm,
-            mempool: Arc::new(Mutex::new(VecDeque::new())),
+            mempool: Arc::new(Mutex::new(MempoolState {
+                queue: VecDeque::new(),
+                seen_hashes: HashSet::new(),
+            })),
             fee_market: Arc::new(RwLock::new(LocalFeeMarket::default())),
             blocks: Arc::new(RwLock::new(Vec::new())),
             receipts: Arc::new(RwLock::new(HashMap::new())),
@@ -65,6 +80,10 @@ impl FortNode {
 
     pub fn chain_id(&self) -> u64 {
         self.config.chain_id
+    }
+
+    pub fn genesis_hash(&self) -> [u8; 32] {
+        self.config.genesis_hash
     }
 
     pub fn slot_interval(&self) -> Duration {
@@ -108,7 +127,10 @@ impl FortNode {
         self.provider.commit_batch(batch)
     }
 
-    /// Submits a signed transaction (`TxEnvelope`) to the mempool, returning its `tx_hash`.
+    /// Validates and admits a signed transaction (`TxEnvelope`) to the bounded mempool (`[H-05]`).
+    ///
+    /// Enforces chain_id, gas_limit cap, serialized size cap, deduplication by `tx_hash`,
+    /// mempool capacity cap, and stateless PQ signature / shielded proof verification at ingress!
     pub fn submit_tx(&self, tx: TxEnvelope) -> Result<[u8; 32]> {
         if tx.body.chain_id != self.config.chain_id {
             return Err(anyhow!(
@@ -117,13 +139,64 @@ impl FortNode {
                 self.config.chain_id
             ));
         }
+        if tx.body.gas_limit == 0 || tx.body.gas_limit > MAX_TX_GAS {
+            return Err(anyhow!(
+                "gas_limit {} out of bounds (1..={MAX_TX_GAS})",
+                tx.body.gas_limit
+            ));
+        }
+        let approx_size = serde_json::to_vec(&tx).map(|v| v.len()).unwrap_or(usize::MAX);
+        if approx_size > MAX_TX_SERIALIZED_BYTES {
+            return Err(anyhow!(
+                "serialized transaction size {approx_size} exceeds {MAX_TX_SERIALIZED_BYTES} bytes"
+            ));
+        }
+
+        // Stateless PQ signature / shielded proof verification at mempool ingress (`[H-05]`).
+        let outcomes = parallel_pre_verify(
+            std::slice::from_ref(&tx),
+            self.config.chain_id,
+            self.config.genesis_hash,
+            self.vm.pq_fuel(),
+        );
+        if let Some(out) = outcomes.first() {
+            if !out.valid {
+                return Err(anyhow!(
+                    "mempool rejected invalid transaction: {}",
+                    out.reason.as_deref().unwrap_or("verification failed")
+                ));
+            }
+        }
+
         let hash = tx.tx_hash();
-        self.mempool.lock().unwrap().push_back(tx);
+        let mut mp = self.mempool.lock().unwrap();
+        if mp.seen_hashes.contains(&hash) {
+            return Err(anyhow!("duplicate transaction already in mempool"));
+        }
+        if mp.queue.len() >= self.config.max_mempool_txs {
+            return Err(anyhow!(
+                "mempool capacity ({}) exceeded; retry shortly",
+                self.config.max_mempool_txs
+            ));
+        }
+        mp.seen_hashes.insert(hash);
+        mp.queue.push_back(tx);
+        Ok(hash)
+    }
+
+    /// Directly enqueues a raw transaction WITHOUT ingress signature check (for testing block-level
+    /// rejection paths such as invalid-signature receipts or deterministic replay tests).
+    #[doc(hidden)]
+    pub fn submit_tx_unchecked_for_test(&self, tx: TxEnvelope) -> Result<[u8; 32]> {
+        let hash = tx.tx_hash();
+        let mut mp = self.mempool.lock().unwrap();
+        mp.seen_hashes.insert(hash);
+        mp.queue.push_back(tx);
         Ok(hash)
     }
 
     pub fn mempool_len(&self) -> usize {
-        self.mempool.lock().unwrap().len()
+        self.mempool.lock().unwrap().queue.len()
     }
 
     pub fn latest_height(&self) -> u64 {
@@ -176,11 +249,29 @@ impl FortNode {
     /// Produces a single deterministic block immediately from pending mempool transactions
     /// using an explicit `timestamp_ms` (enables 100% deterministic replay!).
     pub async fn produce_block_with_timestamp(&self, timestamp_ms: u64) -> Result<Block> {
+        let (height, parent_hash, prev_ts) = {
+            let guard = self.blocks.read().unwrap();
+            let h = (guard.len() as u64) + 1;
+            let parent = guard
+                .last()
+                .map(|b| b.header.block_hash())
+                .unwrap_or([0u8; 32]);
+            let prev_ts = guard.last().map(|b| b.header.timestamp_ms);
+            (h, parent, prev_ts)
+        };
+
+        // Enforce strictly monotonic block timestamps (`[L-03]`).
+        let effective_ts = match prev_ts {
+            Some(prev) if timestamp_ms <= prev => prev.saturating_add(1),
+            _ => timestamp_ms,
+        };
+
         let mut drained = Vec::new();
         {
             let mut mp = self.mempool.lock().unwrap();
             while drained.len() < self.config.max_txs_per_block {
-                if let Some(tx) = mp.pop_front() {
+                if let Some(tx) = mp.queue.pop_front() {
+                    mp.seen_hashes.remove(&tx.tx_hash());
                     drained.push(tx);
                 } else {
                     break;
@@ -188,23 +279,14 @@ impl FortNode {
             }
         }
 
-        let (height, parent_hash) = {
-            let guard = self.blocks.read().unwrap();
-            let h = (guard.len() as u64) + 1;
-            let parent = guard
-                .last()
-                .map(|b| b.header.block_hash())
-                .unwrap_or([0u8; 32]);
-            (h, parent)
-        };
-
         let fm_snapshot = self.fee_market.read().unwrap().clone();
         let proposer = self.validator_address();
 
         let exec_out: BlockExecutionOutput = execute_block(
             self.config.chain_id,
+            self.config.genesis_hash,
             height,
-            timestamp_ms,
+            effective_ts,
             proposer,
             &drained,
             self.provider.clone(),
@@ -220,7 +302,7 @@ impl FortNode {
         *self.last_wave_stats.write().unwrap() =
             (exec_out.parallel_waves, exec_out.max_wave_width);
 
-        // Build witness-separated block!
+        // Build witness-separated block using canonical binary digests (`[L-03]`).
         let mut tx_bodies = Vec::with_capacity(drained.len());
         let mut witnesses = Vec::with_capacity(drained.len());
         let mut tx_hashes = Vec::with_capacity(drained.len());
@@ -232,16 +314,12 @@ impl FortNode {
             witnesses.push(env.witness);
         }
 
-        let receipt_hashes: Vec<[u8; 32]> = exec_out
-            .receipts
-            .iter()
-            .map(|r| fort_crypto::sha3_256(&serde_json::to_vec(r).unwrap()))
-            .collect();
+        let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
 
         let mut header = BlockHeader {
             chain_id: self.config.chain_id,
             height,
-            timestamp_ms,
+            timestamp_ms: effective_ts,
             parent_hash,
             state_root: exec_out.roots.state_root,
             accounts_root: exec_out.roots.accounts_root,
@@ -320,6 +398,7 @@ impl FortNode {
     /// deterministic execution (`state_root`, `fuel_consumed`, and all `TxReceipt`s).
     pub async fn replay_block(
         block: &Block,
+        genesis_hash: [u8; 32],
         provider: Arc<dyn StateProvider>,
         vm: &FortVm,
         fee_market: &LocalFeeMarket,
@@ -334,6 +413,7 @@ impl FortNode {
 
         execute_block(
             block.header.chain_id,
+            genesis_hash,
             block.header.height,
             block.header.timestamp_ms,
             block.header.proposer,

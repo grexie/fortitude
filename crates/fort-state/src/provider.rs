@@ -6,9 +6,12 @@ use anyhow::{Context, Result};
 use fort_crypto::{Address, EncryptedNote, NoteMerklePath};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
+
+/// Rolling retention window for historical `note_root` anchors (`[L-03]` bounded state memory).
+pub const MAX_RETAINED_NOTE_ROOTS: usize = 1024;
 
 /// Calibrated deterministic fuel costs for `solid:chain-state` KV operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,7 +110,21 @@ struct MemoryStateInner {
     note_tree: NoteCommitmentTree,
     notes: Vec<ShieldedNoteRecord>,
     known_note_roots: BTreeSet<[u8; 32]>,
+    note_root_history: VecDeque<[u8; 32]>,
     roots: StateRoots,
+}
+
+impl MemoryStateInner {
+    fn record_note_root(&mut self, root: [u8; 32]) {
+        if self.known_note_roots.insert(root) {
+            self.note_root_history.push_back(root);
+            while self.note_root_history.len() > MAX_RETAINED_NOTE_ROOTS {
+                if let Some(evicted) = self.note_root_history.pop_front() {
+                    self.known_note_roots.remove(&evicted);
+                }
+            }
+        }
+    }
 }
 
 /// Fast in-memory `StateProvider` for tests, parallel simulation, and ephemeral devnets.
@@ -126,7 +143,7 @@ impl MemoryStateProvider {
     pub fn new() -> Self {
         let mut inner = MemoryStateInner::default();
         let note_root = inner.note_tree.root();
-        inner.known_note_roots.insert(note_root);
+        inner.record_note_root(note_root);
         inner.roots = StateRoots {
             state_root: compute_unified_state_root(&[0u8; 32], &note_root, &[0u8; 32]),
             accounts_root: [0u8; 32],
@@ -220,7 +237,7 @@ impl StateProvider for MemoryStateProvider {
             guard.accounts.entry(addr).or_default().storage_root = sroot;
         }
         let note_root = guard.note_tree.root();
-        guard.known_note_roots.insert(note_root);
+        guard.record_note_root(note_root);
         let nullifier_root = compute_hash_set_root(&guard.nullifiers);
         let state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
 
@@ -372,13 +389,13 @@ impl SqliteStateProvider {
             let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
             for row in rows {
                 if let Ok(arr) = <[u8; 32]>::try_from(row?) {
-                    inner.known_note_roots.insert(arr);
+                    inner.record_note_root(arr);
                 }
             }
 
             let (accounts_root, _) = compute_accounts_root(&inner.accounts, &inner.storage);
             let note_root = inner.note_tree.root();
-            inner.known_note_roots.insert(note_root);
+            inner.record_note_root(note_root);
             let nullifier_root = compute_hash_set_root(&inner.nullifiers);
             let state_root =
                 compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);

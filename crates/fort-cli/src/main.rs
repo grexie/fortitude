@@ -7,8 +7,8 @@ use fort_crypto::{
     NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
-    start_rpc_server, FortNode, NodeConfig, PublicTxBody, RpcQueueConfig, ShieldedTxBody, TxBody,
-    TxEnvelope, TxKind, TxWitness, DEFAULT_CHAIN_ID,
+    default_genesis_hash, start_rpc_server, FortNode, NodeConfig, PublicTxBody, RpcQueueConfig,
+    ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness, DEFAULT_CHAIN_ID,
 };
 use fort_state::{MemoryStateProvider, ShieldedNoteRecord, SqliteStateProvider, StateProvider};
 use fort_vm::FortVm;
@@ -102,7 +102,7 @@ enum Commands {
         /// Use contract-scoped pseudonym instead of fresh one-time unlinkable caller_tag.
         #[arg(long, default_value_t = false)]
         scoped: bool,
-        #[arg(long, default_value_t = 5_000_000)]
+        #[arg(long, default_value_t = 20_000_000)]
         fee: u128,
         #[arg(long, default_value_t = 2_000_000)]
         gas_limit: u64,
@@ -133,6 +133,16 @@ enum Commands {
         #[arg(long, default_value_t = 16)]
         max_per_client: usize,
     },
+}
+
+async fn write_secret_file(path: &PathBuf, contents: &str) -> Result<()> {
+    std::fs::write(path, contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 async fn http_get_json(url: &str) -> Result<Value> {
@@ -189,8 +199,12 @@ async fn main() -> Result<()> {
             let kp = PqKeypair::generate(sig_alg)?;
             let addr = kp.address();
             if let Some(path) = out {
-                std::fs::write(&path, serde_json::to_string_pretty(&kp)?)?;
-                println!("Saved {} keypair to {}", sig_alg.as_str(), path.display());
+                write_secret_file(&path, &serde_json::to_string_pretty(&kp)?).await?;
+                println!(
+                    "Saved {} keypair (mode 0600) to {}",
+                    sig_alg.as_str(),
+                    path.display()
+                );
             } else {
                 println!("{}", serde_json::to_string_pretty(&kp)?);
             }
@@ -201,10 +215,13 @@ async fn main() -> Result<()> {
             let wallet = ShieldedWallet::generate()?;
             let pay_addr = wallet.payment_address();
             if let Some(path) = out {
-                std::fs::write(&path, serde_json::to_string_pretty(&wallet)?)?;
+                write_secret_file(&path, &serde_json::to_string_pretty(&wallet)?).await?;
                 let pub_path = path.with_extension("pub.json");
                 std::fs::write(&pub_path, serde_json::to_string_pretty(&pay_addr)?)?;
-                println!("Saved private ShieldedWallet to {}", path.display());
+                println!(
+                    "Saved private ShieldedWallet (mode 0600) to {}",
+                    path.display()
+                );
                 println!("Saved shareable PaymentAddress to {}", pub_path.display());
             } else {
                 println!("{}", serde_json::to_string_pretty(&wallet)?);
@@ -303,7 +320,9 @@ async fn main() -> Result<()> {
                     payload: vec![],
                 }),
             };
-            let pub_inputs = body.shielded_public_inputs().unwrap();
+            let pub_inputs = body
+                .shielded_public_inputs(default_genesis_hash(DEFAULT_CHAIN_ID))
+                .unwrap();
             let proof = HashShieldedEngine::prove(
                 &w,
                 &[SpendWitness {
@@ -433,7 +452,9 @@ async fn main() -> Result<()> {
                     payload,
                 }),
             };
-            let pub_inputs = body.shielded_public_inputs().unwrap();
+            let pub_inputs = body
+                .shielded_public_inputs(default_genesis_hash(DEFAULT_CHAIN_ID))
+                .unwrap();
             let proof = HashShieldedEngine::prove(
                 &w,
                 &[SpendWitness {

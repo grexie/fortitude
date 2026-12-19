@@ -5,10 +5,10 @@ pub mod overlay;
 pub mod provider;
 pub mod trie;
 
-pub use overlay::{BlockOverlay, StateSnapshot, TxOverlay};
+pub use overlay::{AccessScope, BlockOverlay, StateSnapshot, TxOverlay};
 pub use provider::{
     MemoryStateProvider, SqliteStateProvider, StateFuelSchedule, StateProvider, StateRoots,
-    StateWriteBatch,
+    StateWriteBatch, MAX_RETAINED_NOTE_ROOTS,
 };
 pub use trie::{
     compute_accounts_root, compute_hash_set_root, compute_kv_merkle_root,
@@ -76,7 +76,7 @@ mod tests {
         // Simulate a trapping tx that writes storage, then drops its TxOverlay.
         {
             let mut tx = TxOverlay::new(contract, snap.clone());
-            tx.set(b"k".to_vec(), b"dirty".to_vec());
+            tx.set(b"k".to_vec(), b"dirty".to_vec()).unwrap();
             assert_eq!(tx.get(b"k").unwrap(), Some(b"dirty".to_vec()));
             // Dropped without applying!
         }
@@ -86,8 +86,10 @@ mod tests {
 
         // Now commit a valid tx.
         let mut tx_ok = TxOverlay::new(contract, snap);
-        tx_ok.set(b"k".to_vec(), b"clean".to_vec());
-        block.apply_tx_batch(tx_ok.into_write_batch());
+        tx_ok.set(b"k".to_vec(), b"clean".to_vec()).unwrap();
+        let (batch, emitted) = tx_ok.into_write_batch();
+        assert_eq!(emitted, 0);
+        block.apply_tx_batch(batch);
         let _roots = block.commit().unwrap();
         assert_eq!(
             provider.get_storage(&contract, b"k").unwrap(),

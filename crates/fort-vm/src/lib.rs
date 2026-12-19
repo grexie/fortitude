@@ -1,27 +1,36 @@
 //! Deterministic integer-only Chain Mode VM (`fort-vm`) built on `solid-core` + `solid-pkg`.
 //!
-//! Features:
-//! - Integer-only validation gate via `solid_core::validate_chain_wasm` (rejects `f32.*`, `f64.*`,
-//!   float locals/globals/params, SIMD/relaxed-SIMD, threads, unbounded memory, oversized bytecode)
-//! - Zero-JIT hot path: precompiles validated `.wasm` / `.wat` / `.solid` contracts once to `.cwasm`
-//!   and caches `InstancePre<WorkerState>` across pooled Wasmtime slots
+//! Security & Determinism Guarantees:
+//! - Strict integer-only allow-list & bounded-memory gate via `solid_core::validate_chain_wasm`
+//! - Pre-parse bytecode size cap & binary-only on-chain deployment (`[M-03]`)
+//! - Bounded `.cwasm` / `InstancePre` hot cache (`MAX_CACHED_CONTRACTS`, `[M-04]`)
+//! - Deterministic pooling-slot concurrency semaphore (`[M-01]`)
 //! - Zero ambient authority: exposes ONLY `solid:chain-state`, `solid:crypto-pq`, and `solid:chain-ctx`
+//! - Strict `AccessScope` enforcement (`[C-03]`) & balance-checked shielded payouts (`[C-02]`)
 //! - Atomic revert-on-trap & revert-on-OutOfFuel semantics while preserving exact `fuel_consumed`
 
 pub mod host;
 
-pub use host::{ChainCallContext, ContractCallState, FortHostExtension};
+pub use host::{
+    ChainCallContext, ContractCallState, FortHostExtension, MAX_RETURN_DATA_BYTES,
+    MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use fort_crypto::{sha3_256, PqFuelSchedule};
-use fort_state::{StateFuelSchedule, StateSnapshot, StateWriteBatch, TxOverlay};
+use fort_state::{AccessScope, StateFuelSchedule, StateSnapshot, StateWriteBatch, TxOverlay};
 use serde::{Deserialize, Serialize};
 use solid_core::{ChainConfig, SolidEngine, Supervisor, WorkerState};
 use solid_pkg::{SolidArtifact, SOLID_MAGIC};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
+use tokio::sync::Semaphore;
 use wasmtime::component::{Component, InstancePre};
 use wasmtime::Trap;
+
+/// Maximum number of precompiled contracts kept hot in native memory (`[M-04]`).
+pub const MAX_CACHED_CONTRACTS: usize = 1024;
+const WASM_BINARY_MAGIC: &[u8; 4] = b"\0asm";
 
 /// Validated, precompiled contract ready for deployment & zero-JIT execution.
 #[derive(Debug, Clone)]
@@ -38,6 +47,36 @@ struct CachedContract {
     cwasm_bytes: Vec<u8>,
 }
 
+#[derive(Default)]
+struct BoundedContractCache {
+    map: HashMap<[u8; 32], Arc<CachedContract>>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl BoundedContractCache {
+    fn get(&self, key: &[u8; 32]) -> Option<Arc<CachedContract>> {
+        self.map.get(key).cloned()
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn insert(&mut self, key: [u8; 32], val: Arc<CachedContract>) {
+        if !self.map.contains_key(&key) {
+            while self.map.len() >= MAX_CACHED_CONTRACTS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key);
+        }
+        self.map.insert(key, val);
+    }
+}
+
 /// Terminal status of a single smart-contract transaction execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VmStatus {
@@ -47,7 +86,7 @@ pub enum VmStatus {
     Reverted(String),
     /// Contract exhausted its fuel budget. All state writes & emitted notes reverted; gas still paid.
     OutOfFuel,
-    /// Contract trapped (e.g., `unreachable`, integer divide-by-zero, OOB memory). Reverted; gas still paid.
+    /// Contract trapped (e.g., `unreachable`, undeclared storage access, OOB). Reverted; gas still paid.
     Trapped(String),
 }
 
@@ -64,6 +103,8 @@ pub struct VmExecutionResult {
     pub fuel_consumed: u64,
     /// `Some(batch)` iff `status.is_success()`, `None` on revert / trap / OutOfFuel.
     pub write_batch: Option<StateWriteBatch>,
+    /// Total shielded payout value emitted by the contract on success (deducted from contract balance).
+    pub emitted_value_total: u128,
 }
 
 /// Deterministic integer-only smart-contract VM wrapping `solid-core`'s Chain Mode.
@@ -72,7 +113,9 @@ pub struct FortVm {
     engine: SolidEngine,
     supervisor: Supervisor,
     host_ext: FortHostExtension,
-    cache: Arc<RwLock<HashMap<[u8; 32], Arc<CachedContract>>>>,
+    max_bytecode_bytes: usize,
+    slot_semaphore: Arc<Semaphore>,
+    cache: Arc<RwLock<BoundedContractCache>>,
 }
 
 impl FortVm {
@@ -81,6 +124,13 @@ impl FortVm {
         state_fuel: StateFuelSchedule,
         pq_fuel: PqFuelSchedule,
     ) -> Result<Self> {
+        let max_bytecode_bytes = chain_config.max_bytecode_bytes;
+        let pool_slots = chain_config
+            .pooling
+            .as_ref()
+            .map(|p| p.total_component_instances.max(1) as usize)
+            .unwrap_or(64);
+
         let engine = SolidEngine::new_chain_mode(chain_config)
             .context("failed to initialize solid-core Chain Mode engine")?;
         let supervisor =
@@ -95,7 +145,9 @@ impl FortVm {
             engine,
             supervisor,
             host_ext,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            max_bytecode_bytes,
+            slot_semaphore: Arc::new(Semaphore::new(pool_slots)),
+            cache: Arc::new(RwLock::new(BoundedContractCache::default())),
         })
     }
 
@@ -123,22 +175,51 @@ impl FortVm {
         &self.host_ext.state_fuel
     }
 
-    /// Decodes a `.solid` envelope, `.wasm` component/module, or `.wat` text, enforces the
-    /// integer-only + bounded-memory validation gate, precompiles once to `.cwasm`, and caches
-    /// the resulting `InstancePre` for zero-JIT pooled execution.
-    pub fn prepare_contract(&self, input: &[u8]) -> Result<PreparedContract> {
-        let component_bytes = if input.len() >= SOLID_MAGIC.len() && &input[..SOLID_MAGIC.len()] == SOLID_MAGIC {
-            let artifact = SolidArtifact::from_bytes(input)
-                .context("failed to decode .solid contract envelope")?;
-            artifact.component_bytes
-        } else {
-            // Parses `.wat` or `.wasm` and wraps core modules into a `wasip2` Component if needed.
-            let artifact = SolidArtifact::build_from_bytes(input, "fort-contract", None, None)
-                .context("failed to parse contract .wat/.wasm into Solid component")?;
-            artifact.component_bytes
-        };
+    /// On-chain deployment validation (`[M-03]`): enforces `max_bytecode_bytes` BEFORE parsing
+    /// and accepts binary `.solid` envelopes or binary `.wasm` only (rejects raw `.wat` text).
+    pub fn prepare_contract_onchain(&self, input: &[u8]) -> Result<PreparedContract> {
+        // Allow small envelope header overhead on top of max_bytecode_bytes for `.solid`.
+        let max_envelope = self.max_bytecode_bytes.saturating_add(4096);
+        if input.len() > max_envelope {
+            bail!(
+                "contract payload size {} exceeds maximum {} bytes",
+                input.len(),
+                max_envelope
+            );
+        }
+        let is_solid = input.len() >= SOLID_MAGIC.len() && &input[..SOLID_MAGIC.len()] == SOLID_MAGIC;
+        let is_wasm =
+            input.len() >= WASM_BINARY_MAGIC.len() && &input[..WASM_BINARY_MAGIC.len()] == WASM_BINARY_MAGIC;
+        if !is_solid && !is_wasm {
+            bail!("on-chain contract deployment requires binary .solid or .wasm bytecode (raw .wat text is rejected)");
+        }
+        self.prepare_contract(input)
+    }
 
-        // 1. Enforce deterministic integer-only & bounded-memory validation gate!
+    /// Decodes a `.solid` envelope, `.wasm` component/module, or `.wat` text (for CLI/local dev),
+    /// enforces the pre-parse size cap and integer-only + bounded-memory validation gate,
+    /// precompiles once to `.cwasm`, and caches the resulting `InstancePre`.
+    pub fn prepare_contract(&self, input: &[u8]) -> Result<PreparedContract> {
+        let max_envelope = self.max_bytecode_bytes.saturating_add(4096);
+        if input.len() > max_envelope {
+            bail!(
+                "contract input size {} exceeds maximum {} bytes",
+                input.len(),
+                max_envelope
+            );
+        }
+
+        let component_bytes =
+            if input.len() >= SOLID_MAGIC.len() && &input[..SOLID_MAGIC.len()] == SOLID_MAGIC {
+                let artifact = SolidArtifact::from_bytes(input)
+                    .context("failed to decode .solid contract envelope")?;
+                artifact.component_bytes
+            } else {
+                let artifact = SolidArtifact::build_from_bytes(input, "fort-contract", None, None)
+                    .context("failed to parse contract .wat/.wasm into Solid component")?;
+                artifact.component_bytes
+            };
+
         self.engine
             .validate_chain_component(&component_bytes)
             .context("contract rejected by Fortitude integer-only Chain Mode validation gate")?;
@@ -159,10 +240,9 @@ impl FortVm {
         component_bytes: &[u8],
     ) -> Result<Arc<CachedContract>> {
         if let Some(existing) = self.cache.read().unwrap().get(&code_hash) {
-            return Ok(existing.clone());
+            return Ok(existing);
         }
 
-        // Compile & serialize `.cwasm` once, then deserialize via the pooled engine for hot path.
         let compiled = self
             .engine
             .compile_chain_component(component_bytes)
@@ -172,7 +252,7 @@ impl FortVm {
             .serialize_component(&compiled)
             .context("failed to serialize .cwasm precompiled artifact")?;
 
-        // SAFETY: `cwasm_bytes` was just produced by `self.engine.serialize_component`.
+        // SAFETY: `cwasm_bytes` was just produced locally by `self.engine.serialize_component`.
         let hot_component: Component = unsafe {
             self.engine
                 .deserialize_component(&cwasm_bytes)
@@ -183,9 +263,9 @@ impl FortVm {
             .supervisor
             .build_chain_linker()
             .context("failed to build zero-ambient-authority chain linker")?;
-        let instance_pre = linker
-            .instantiate_pre(&hot_component)
-            .map_err(|e| anyhow::anyhow!("failed to pre-instantiate component against chain host interfaces: {e}"))?;
+        let instance_pre = linker.instantiate_pre(&hot_component).map_err(|e| {
+            anyhow::anyhow!("failed to pre-instantiate component against chain host interfaces: {e}")
+        })?;
 
         let entry = Arc::new(CachedContract {
             instance_pre,
@@ -195,16 +275,13 @@ impl FortVm {
         Ok(entry)
     }
 
-    /// Returns whether `code_hash` is already warm in the `.cwasm` cache.
     pub fn is_cached(&self, code_hash: &[u8; 32]) -> bool {
-        self.cache.read().unwrap().contains_key(code_hash)
+        self.cache.read().unwrap().contains(code_hash)
     }
 
-    /// Executes a deployed contract deterministically in an isolated pooled Wasmtime slot.
-    ///
-    /// - On success: returns `VmStatus::Success(output)` and `Some(StateWriteBatch)`.
-    /// - On revert, `OutOfFuel`, or trap: discards `TxOverlay` (zero state mutations!) and
-    ///   returns `write_batch: None` along with exact `fuel_consumed` so gas is still deducted.
+    /// Executes a deployed contract deterministically in an isolated pooled Wasmtime slot,
+    /// bounded by `slot_semaphore` (`[M-01]`), `access_scope` (`[C-03]`), and `payout_budget` (`[C-02]`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_contract(
         &self,
         code_hash: [u8; 32],
@@ -213,10 +290,18 @@ impl FortVm {
         payload: Vec<u8>,
         gas_limit: u64,
         snapshot: StateSnapshot,
+        access_scope: AccessScope,
+        payout_budget: u128,
     ) -> Result<VmExecutionResult> {
         let cached = self.compile_and_cache(code_hash, component_bytes)?;
+        let _slot_permit = self
+            .slot_semaphore
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("VM slot semaphore closed"))?;
+
         let contract_addr = ctx.contract_address;
-        let overlay = TxOverlay::new(contract_addr, snapshot);
+        let overlay = TxOverlay::new_scoped(contract_addr, snapshot, access_scope, payout_budget);
 
         let mut store = self
             .supervisor
@@ -252,7 +337,19 @@ impl FortVm {
 
         match exec_res {
             Ok(Ok(output)) => {
-                // Extract & commit the transaction's state overlay.
+                if output.len() > MAX_RETURN_DATA_BYTES {
+                    return Ok(VmExecutionResult {
+                        status: VmStatus::Trapped(format!(
+                            "return data size {} exceeds limit {}",
+                            output.len(),
+                            MAX_RETURN_DATA_BYTES
+                        )),
+                        fuel_consumed,
+                        write_batch: None,
+                        emitted_value_total: 0,
+                    });
+                }
+
                 let overlay = std::mem::replace(
                     &mut store
                         .data_mut()
@@ -261,25 +358,26 @@ impl FortVm {
                         .overlay,
                     TxOverlay::new(
                         contract_addr,
-                        StateSnapshot::from_provider(Arc::new(fort_state::MemoryStateProvider::new())),
+                        StateSnapshot::from_provider(Arc::new(
+                            fort_state::MemoryStateProvider::new(),
+                        )),
                     ),
                 );
+                let (batch, emitted_value_total) = overlay.into_write_batch();
                 Ok(VmExecutionResult {
                     status: VmStatus::Success(output),
                     fuel_consumed,
-                    write_batch: Some(overlay.into_write_batch()),
+                    write_batch: Some(batch),
+                    emitted_value_total,
                 })
             }
-            Ok(Err(reason)) => {
-                // Explicit revert: drop overlay (no state writes committed), charge fuel.
-                Ok(VmExecutionResult {
-                    status: VmStatus::Reverted(reason),
-                    fuel_consumed,
-                    write_batch: None,
-                })
-            }
+            Ok(Err(reason)) => Ok(VmExecutionResult {
+                status: VmStatus::Reverted(reason),
+                fuel_consumed,
+                write_batch: None,
+                emitted_value_total: 0,
+            }),
             Err(err) => {
-                // Trap or OutOfFuel: drop overlay (no state writes committed), charge fuel.
                 let status = if store.data().out_of_fuel {
                     VmStatus::OutOfFuel
                 } else if let Some(trap) = err.downcast_ref::<Trap>() {
@@ -299,6 +397,7 @@ impl FortVm {
                     status,
                     fuel_consumed,
                     write_batch: None,
+                    emitted_value_total: 0,
                 })
             }
         }
@@ -315,7 +414,6 @@ mod tests {
     async fn rejects_float_contract_and_runs_integer_contract_deterministically() {
         let vm = FortVm::with_defaults().unwrap();
 
-        // 1. Float contract MUST be rejected at deploy/prepare time.
         let bad_wat = br#"
         (module
           (memory (export "memory") 1 2)
@@ -325,7 +423,7 @@ mod tests {
         "#;
         assert!(vm.prepare_contract(bad_wat).is_err());
 
-        // 2. Integer-only contract succeeds, caches .cwasm, and produces identical fuel twice!
+        // On-chain deploy rejects raw WAT text (`[M-03]`).
         let good_wat = br#"
         (module
           (memory (export "memory") 1 2)
@@ -337,6 +435,8 @@ mod tests {
               (local.set $i (i64.add (local.get $i) (i64.const 1)))
               (br_if $l (i64.lt_u (local.get $i) (i64.const 50))))))
         "#;
+        assert!(vm.prepare_contract_onchain(good_wat).is_err());
+
         let prepared = vm.prepare_contract(good_wat).unwrap();
         assert!(vm.is_cached(&prepared.code_hash));
         assert!(!prepared.cwasm_bytes.is_empty());
@@ -360,6 +460,8 @@ mod tests {
                 vec![],
                 1_000_000,
                 snap.clone(),
+                AccessScope::Unrestricted,
+                0,
             )
             .await
             .unwrap();
@@ -371,6 +473,8 @@ mod tests {
                 vec![],
                 1_000_000,
                 snap,
+                AccessScope::Unrestricted,
+                0,
             )
             .await
             .unwrap();
@@ -409,6 +513,8 @@ mod tests {
                 vec![],
                 50_000,
                 StateSnapshot::from_provider(provider.clone()),
+                AccessScope::Unrestricted,
+                0,
             )
             .await
             .unwrap();
@@ -416,7 +522,9 @@ mod tests {
         assert_eq!(res.status, VmStatus::OutOfFuel);
         assert!(res.write_batch.is_none());
         assert!(res.fuel_consumed > 0);
-        // Provider state untouched!
-        assert_eq!(provider.get_storage(&Address([0x44; 32]), b"any").unwrap(), None);
+        assert_eq!(
+            provider.get_storage(&Address([0x44; 32]), b"any").unwrap(),
+            None
+        );
     }
 }

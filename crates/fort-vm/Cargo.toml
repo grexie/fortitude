@@ -13,8 +13,8 @@ serde.workspace = true
 serde_json.workspace = true
 solid-core.workspace = true
 solid-pkg.workspace = true
+tokio.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 wat.workspace = true

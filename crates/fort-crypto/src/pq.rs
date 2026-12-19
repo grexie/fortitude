@@ -14,6 +14,7 @@ use sha3::{
 use slh_dsa::{
     Shake128f, Signature as SlhSig, SigningKey as SlhSigningKey, VerifyingKey as SlhVerifyingKey,
 };
+use zeroize::Zeroize;
 
 pub const FORT_SIG_CONTEXT: &[u8] = b"fort:sig:v1";
 
@@ -76,7 +77,7 @@ impl SigAlg {
     }
 }
 
-/// Post-quantum signing keypair with canonical seed serialization.
+/// Post-quantum signing keypair with canonical seed serialization and automatic memory zeroization.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PqKeypair {
     pub alg: SigAlg,
@@ -84,6 +85,12 @@ pub struct PqKeypair {
     pub seed: Vec<u8>,
     /// Encoded public verifying key bytes.
     pub pubkey: Vec<u8>,
+}
+
+impl Drop for PqKeypair {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
 }
 
 impl std::fmt::Debug for PqKeypair {
@@ -270,10 +277,16 @@ pub fn batch_verify(items: &[BatchVerifyItem<'_>]) -> Vec<bool> {
 /// shielded note encryption to recipients without exposing static addresses.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct KemKeypair {
-    /// 64-byte ML-KEM-768 seed (compact private decapsulation key).
+    /// 64-byte ML-KEM-768 seed (compact private decapsulation key, zeroized on drop).
     pub seed: Vec<u8>,
     /// Encoded ML-KEM-768 encapsulation (public) key bytes (1,184 bytes).
     pub encapsulation_key: Vec<u8>,
+}
+
+impl Drop for KemKeypair {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
 }
 
 impl std::fmt::Debug for KemKeypair {

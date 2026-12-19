@@ -19,7 +19,13 @@ interface context {
     disclosed-value-le: func() -> option<list<u8>>;
     /// Remaining deterministic instruction fuel / gas.
     gas-remaining: func() -> u64;
-    /// Emits a new shielded output note `(commitment, encrypted_note)` into the global
-    /// note commitment tree (reverted atomically if the transaction traps or runs out of fuel).
-    emit-shielded-output: func(note-commitment: list<u8>, encrypted-note: list<u8>);
+    /// Emits a balance-checked shielded payout note sealed via ML-KEM-768 to `(recipient-ek, spend-pk)`
+    /// for `value-le` (16-byte little-endian u128), deducted atomically from the contract's verified
+    /// balance (reverted atomically if the transaction traps or runs out of fuel).
+    emit-shielded-output: func(
+        recipient-ek: list<u8>,
+        spend-pk: list<u8>,
+        value-le: list<u8>,
+        memo: list<u8>,
+    ) -> result<list<u8>, string>;
 }

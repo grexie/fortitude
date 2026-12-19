@@ -115,12 +115,15 @@ pub struct ShieldedNoteRecord {
     pub encrypted_note: EncryptedNote,
 }
 
-/// Depth-32 append-only SHA3-256 Merkle tree for shielded note commitments.
-///
-/// Produces verifiable `NoteMerklePath` openings compatible with `fort_crypto::NoteMerklePath`.
+/// Depth-32 append-only SHA3-256 Merkle tree for shielded note commitments with
+/// incremental cached internal levels:
+/// - `append`: `O(depth)` = 32 hashes (no full-tree rehashing!)
+/// - `root`: `O(1)`
+/// - `merkle_path`: `O(depth)` = 32 lookups (zero cloning!)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteCommitmentTree {
-    pub leaves: Vec<[u8; 32]>,
+    /// Cached node hashes per depth (`levels[0]` = leaves, `levels[32][0]` = root).
+    levels: Vec<Vec<[u8; 32]>>,
     zero_hashes: Vec<[u8; 32]>,
 }
 
@@ -133,17 +136,19 @@ impl Default for NoteCommitmentTree {
 impl NoteCommitmentTree {
     pub fn new() -> Self {
         let zero_hashes = Self::precompute_zero_hashes();
+        let levels = vec![Vec::new(); NOTE_TREE_DEPTH + 1];
         Self {
-            leaves: Vec::new(),
+            levels,
             zero_hashes,
         }
     }
 
     pub fn from_leaves(leaves: Vec<[u8; 32]>) -> Self {
-        Self {
-            leaves,
-            zero_hashes: Self::precompute_zero_hashes(),
+        let mut tree = Self::new();
+        for leaf in leaves {
+            tree.append(leaf);
         }
+        tree
     }
 
     fn precompute_zero_hashes() -> Vec<[u8; 32]> {
@@ -165,53 +170,56 @@ impl NoteCommitmentTree {
     }
 
     pub fn len(&self) -> usize {
-        self.leaves.len()
+        self.levels[0].len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.leaves.is_empty()
+        self.levels[0].is_empty()
     }
 
+    /// Appends `commitment` and incrementally updates only the 32 ancestor nodes (`O(depth)`).
     pub fn append(&mut self, commitment: [u8; 32]) -> u64 {
-        let idx = self.leaves.len() as u64;
-        self.leaves.push(commitment);
-        idx
-    }
+        let idx = self.levels[0].len();
+        self.levels[0].push(commitment);
 
-    /// Computes the current root of the depth-32 note commitment tree.
-    pub fn root(&self) -> [u8; 32] {
-        if self.leaves.is_empty() {
-            return self.zero_hashes[NOTE_TREE_DEPTH];
-        }
-        let mut level = self.leaves.clone();
+        let mut cur_idx = idx;
         for depth in 0..NOTE_TREE_DEPTH {
+            let parent_idx = cur_idx / 2;
+            let left_idx = parent_idx * 2;
+            let right_idx = left_idx + 1;
             let zero = self.zero_hashes[depth];
-            let mut next = Vec::with_capacity((level.len() + 1) / 2);
-            let mut i = 0;
-            while i < level.len() {
-                let left = level[i];
-                let right = if i + 1 < level.len() {
-                    level[i + 1]
-                } else {
-                    zero
-                };
-                next.push(Self::hash_pair(&left, &right));
-                i += 2;
+
+            let left = self.levels[depth][left_idx];
+            let right = self.levels[depth].get(right_idx).copied().unwrap_or(zero);
+            let parent_hash = Self::hash_pair(&left, &right);
+
+            if parent_idx < self.levels[depth + 1].len() {
+                self.levels[depth + 1][parent_idx] = parent_hash;
+            } else {
+                self.levels[depth + 1].push(parent_hash);
             }
-            level = next;
+            cur_idx = parent_idx;
         }
-        level[0]
+
+        idx as u64
     }
 
-    /// Computes the Merkle authentication path for `leaf_index`.
+    /// Returns the current depth-32 note commitment tree root in `O(1)`.
+    pub fn root(&self) -> [u8; 32] {
+        self.levels[NOTE_TREE_DEPTH]
+            .first()
+            .copied()
+            .unwrap_or(self.zero_hashes[NOTE_TREE_DEPTH])
+    }
+
+    /// Returns the Merkle authentication path for `leaf_index` in `O(depth)` without cloning.
     pub fn merkle_path(&self, leaf_index: u64) -> Option<NoteMerklePath> {
         let idx = leaf_index as usize;
-        if idx >= self.leaves.len() {
+        if idx >= self.levels[0].len() {
             return None;
         }
 
         let mut siblings = Vec::with_capacity(NOTE_TREE_DEPTH);
-        let mut level = self.leaves.clone();
         let mut cur_idx = idx;
 
         for depth in 0..NOTE_TREE_DEPTH {
@@ -222,22 +230,11 @@ impl NoteCommitmentTree {
             } else {
                 cur_idx - 1
             };
-            let sibling_hash = level.get(sibling_idx).copied().unwrap_or(zero);
+            let sibling_hash = self.levels[depth]
+                .get(sibling_idx)
+                .copied()
+                .unwrap_or(zero);
             siblings.push((is_right_sibling, sibling_hash));
-
-            let mut next = Vec::with_capacity((level.len() + 1) / 2);
-            let mut i = 0;
-            while i < level.len() {
-                let left = level[i];
-                let right = if i + 1 < level.len() {
-                    level[i + 1]
-                } else {
-                    zero
-                };
-                next.push(Self::hash_pair(&left, &right));
-                i += 2;
-            }
-            level = next;
             cur_idx /= 2;
         }
 

@@ -20,7 +20,8 @@ pub use scheduler::{
     PreVerifyOutcome,
 };
 pub use types::{
-    compute_list_root, Block, BlockHeader, PublicTxBody, ShieldedTxBody, StateKey, TxBody,
-    TxEnvelope, TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID,
-    NATIVE_TRANSFER_FLAT_GAS, SHIELDED_TRANSFER_FLAT_GAS,
+    compute_list_root, default_genesis_hash, Block, BlockHeader, PublicTxBody, ShieldedTxBody,
+    StateKey, TxBody, TxEnvelope, TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS,
+    DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES, NATIVE_TRANSFER_FLAT_GAS,
+    SHIELDED_TRANSFER_FLAT_GAS,
 };

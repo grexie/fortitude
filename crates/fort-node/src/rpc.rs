@@ -1,5 +1,5 @@
 //! HTTP JSON-RPC / REST API server for `fort-node` (`rpc.fort.solid.grexie.com`),
-//! protected by per-IP and per-API-key bounded concurrency queues returning HTTP `429` on burst.
+//! protected by per-IP and authenticated per-API-key bounded concurrency queues returning HTTP `429` on burst.
 
 use crate::node::FortNode;
 use crate::types::TxEnvelope;
@@ -7,15 +7,15 @@ use anyhow::Result;
 use bytes::Bytes;
 use fort_crypto::Address;
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore};
@@ -29,6 +29,15 @@ pub struct RpcQueueConfig {
     pub max_burst_per_client: usize,
     pub burst_window_ms: u64,
     pub max_body_bytes: usize,
+    /// Hard cap on distinct client buckets tracked in memory (evicts expired/oldest entries — `[H-02]`).
+    pub max_tracked_clients: usize,
+    /// Whether `fort_produceBlock` JSON-RPC method is enabled (MUST be `false` on public nodes — `[H-01]`).
+    pub enable_dev_produce_block: bool,
+    /// Trusted reverse proxy peer IPs allowed to supply `X-Forwarded-For` (`[H-02]`).
+    pub trusted_proxies: Vec<IpAddr>,
+    /// Pre-registered API keys allowed to claim a dedicated rate-limit bucket (`[H-02]`).
+    /// Unregistered `X-API-Key` headers are ignored so attackers cannot rotate fake keys to bypass per-IP limits.
+    pub allowed_api_keys: Vec<String>,
 }
 
 impl Default for RpcQueueConfig {
@@ -39,6 +48,13 @@ impl Default for RpcQueueConfig {
             max_burst_per_client: 120,
             burst_window_ms: 1_000,
             max_body_bytes: 2 * 1024 * 1024, // 2 MiB
+            max_tracked_clients: 10_000,
+            enable_dev_produce_block: false,
+            trusted_proxies: vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ],
+            allowed_api_keys: Vec::new(),
         }
     }
 }
@@ -46,6 +62,7 @@ impl Default for RpcQueueConfig {
 struct ClientBucket {
     sem: Arc<Semaphore>,
     window_start: std::time::Instant,
+    last_seen: std::time::Instant,
     window_count: usize,
 }
 
@@ -54,6 +71,7 @@ struct BoundedQueueLimiter {
     per_client_limit: usize,
     max_burst: usize,
     burst_window: std::time::Duration,
+    max_tracked_clients: usize,
     clients: Mutex<HashMap<String, ClientBucket>>,
 }
 
@@ -64,22 +82,50 @@ impl BoundedQueueLimiter {
             per_client_limit: cfg.max_inflight_per_client,
             max_burst: cfg.max_burst_per_client,
             burst_window: std::time::Duration::from_millis(cfg.burst_window_ms.max(1)),
+            max_tracked_clients: cfg.max_tracked_clients.max(64),
             clients: Mutex::new(HashMap::new()),
         }
     }
 
-    fn try_acquire(&self, client_key: &str) -> Option<(tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit)> {
+    fn try_acquire(
+        &self,
+        client_key: &str,
+    ) -> Option<(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    )> {
         let g = self.global.clone().try_acquire_owned().ok()?;
         let sem = {
             let mut map = self.clients.lock().unwrap();
             let now = std::time::Instant::now();
+
+            // Evict expired idle buckets when approaching `max_tracked_clients` (`[H-02]`).
+            if !map.contains_key(client_key) && map.len() >= self.max_tracked_clients {
+                let expiry = self.burst_window.saturating_mul(2);
+                map.retain(|_, b| {
+                    b.sem.available_permits() < self.per_client_limit
+                        || now.duration_since(b.last_seen) < expiry
+                });
+                if map.len() >= self.max_tracked_clients {
+                    if let Some(oldest_key) = map
+                        .iter()
+                        .min_by_key(|(_, b)| b.last_seen)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest_key);
+                    }
+                }
+            }
+
             let entry = map
                 .entry(client_key.to_string())
                 .or_insert_with(|| ClientBucket {
                     sem: Arc::new(Semaphore::new(self.per_client_limit)),
                     window_start: now,
+                    last_seen: now,
                     window_count: 0,
                 });
+            entry.last_seen = now;
             if now.duration_since(entry.window_start) >= self.burst_window {
                 entry.window_start = now;
                 entry.window_count = 0;
@@ -93,6 +139,13 @@ impl BoundedQueueLimiter {
         let c = sem.try_acquire_owned().ok()?;
         Some((g, c))
     }
+}
+
+struct RpcRuntimePolicy {
+    max_body_bytes: usize,
+    enable_dev_produce_block: bool,
+    trusted_proxies: HashSet<IpAddr>,
+    allowed_api_keys: HashSet<String>,
 }
 
 pub struct RpcServerHandle {
@@ -158,7 +211,12 @@ pub async fn start_rpc_server(
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let limiter = Arc::new(BoundedQueueLimiter::new(&queue_cfg));
-    let max_body_bytes = queue_cfg.max_body_bytes;
+    let policy = Arc::new(RpcRuntimePolicy {
+        max_body_bytes: queue_cfg.max_body_bytes,
+        enable_dev_produce_block: queue_cfg.enable_dev_produce_block,
+        trusted_proxies: queue_cfg.trusted_proxies.into_iter().collect(),
+        allowed_api_keys: queue_cfg.allowed_api_keys.into_iter().collect(),
+    });
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     let join = tokio::spawn(async move {
@@ -176,14 +234,16 @@ pub async fn start_rpc_server(
                     let io = TokioIo::new(stream);
                     let node_c = node.clone();
                     let lim_c = limiter.clone();
+                    let pol_c = policy.clone();
 
                     tokio::spawn(async move {
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let node = node_c.clone();
                             let limiter = lim_c.clone();
+                            let policy = pol_c.clone();
                             async move {
                                 Ok::<_, hyper::Error>(
-                                    handle_request(req, peer, node, limiter, max_body_bytes).await,
+                                    handle_request(req, peer, node, limiter, policy).await,
                                 )
                             }
                         });
@@ -206,20 +266,29 @@ async fn handle_request(
     peer: SocketAddr,
     node: FortNode,
     limiter: Arc<BoundedQueueLimiter>,
-    max_body_bytes: usize,
+    policy: Arc<RpcRuntimePolicy>,
 ) -> Response<Full<Bytes>> {
-    // Derive client bucket from `X-API-Key` or `X-Forwarded-For` (from bastion TCPPROXY) or peer IP.
+    // Derive client bucket securely (`[H-02]`):
+    // 1. Only honor `X-API-Key` if it is a pre-registered key in `allowed_api_keys`.
+    // 2. Only honor `X-Forwarded-For` if `peer.ip()` is in `trusted_proxies`.
+    // 3. Otherwise always bucket by TCP peer IP.
     let client_key = req
         .headers()
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
+        .filter(|k| policy.allowed_api_keys.contains(*k))
         .map(|k| format!("key:{k}"))
         .or_else(|| {
-            req.headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(|ip| format!("ip:{}", ip.trim()))
+            if policy.trusted_proxies.contains(&peer.ip()) {
+                req.headers()
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|ip_s| ip_s.trim().parse::<IpAddr>().ok())
+                    .map(|ip| format!("ip:{ip}"))
+            } else {
+                None
+            }
         })
         .unwrap_or_else(|| format!("ip:{}", peer.ip()));
 
@@ -261,7 +330,9 @@ async fn handle_request(
                 })
                 .unwrap(),
             ),
-            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+            Err(e) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
+            }
         };
     }
 
@@ -282,7 +353,10 @@ async fn handle_request(
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid tx hash hex" }));
         };
         let Ok(arr) = <[u8; 32]>::try_from(bytes) else {
-            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "tx hash must be 32 bytes" }));
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "tx hash must be 32 bytes" }),
+            );
         };
         return match node.get_receipt(&arr) {
             Some(r) => json_response(StatusCode::OK, serde_json::to_value(r).unwrap()),
@@ -297,7 +371,9 @@ async fn handle_request(
         };
         return match node.get_account(&addr) {
             Ok(acct) => json_response(StatusCode::OK, serde_json::to_value(acct).unwrap()),
-            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+            Err(e) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
+            }
         };
     }
 
@@ -305,20 +381,25 @@ async fn handle_request(
         let rest = &path["/storage/".len()..];
         let mut parts = rest.splitn(2, '/');
         let (Some(addr_s), Some(key_hex)) = (parts.next(), parts.next()) else {
-            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "expected /storage/<addr>/<key_hex>" }));
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "expected /storage/<addr>/<key_hex>" }),
+            );
         };
         let Ok(addr) = Address::parse(addr_s) else {
-            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid contract address" }));
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid contract address" }),
+            );
         };
         let Ok(key_bytes) = hex::decode(key_hex.trim_start_matches("0x")) else {
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid key hex" }));
         };
         return match node.get_storage(&addr, &key_bytes) {
-            Ok(val) => json_response(
-                StatusCode::OK,
-                json!({ "value_hex": val.map(hex::encode) }),
-            ),
-            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+            Ok(val) => json_response(StatusCode::OK, json!({ "value_hex": val.map(hex::encode) })),
+            Err(e) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
+            }
         };
     }
 
@@ -336,7 +417,9 @@ async fn handle_request(
         }
         return match node.list_notes(from, limit) {
             Ok(notes) => json_response(StatusCode::OK, serde_json::to_value(notes).unwrap()),
-            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+            Err(e) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
+            }
         };
     }
 
@@ -345,36 +428,49 @@ async fn handle_request(
         let Ok(idx) = idx_s.parse::<u64>() else {
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid leaf index" }));
         };
-        let root = node.state_roots().map(|r| hex::encode(r.note_root)).unwrap_or_default();
+        let root = node
+            .state_roots()
+            .map(|r| hex::encode(r.note_root))
+            .unwrap_or_default();
         return match node.note_merkle_path(idx) {
-            Ok(Some(p)) => json_response(
-                StatusCode::OK,
-                json!({ "note_root": root, "path": p }),
-            ),
+            Ok(Some(p)) => json_response(StatusCode::OK, json!({ "note_root": root, "path": p })),
             Ok(None) => json_response(StatusCode::NOT_FOUND, json!({ "error": "note leaf not found" })),
-            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+            Err(e) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
+            }
         };
     }
 
     if method == Method::POST && (path == "/tx" || path == "/rpc") {
-        let collected = match req.into_body().collect().await {
+        // Streaming byte-capped body read (`[H-02]`): stops reading immediately once `max_body_bytes`
+        // is exceeded instead of buffering multi-gigabyte bodies into RAM.
+        let collected = match Limited::new(req.into_body(), policy.max_body_bytes)
+            .collect()
+            .await
+        {
             Ok(c) => c.to_bytes(),
             Err(e) => {
-                return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("body read failed: {e}") }));
+                if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                    return json_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({ "error": "request body exceeds max_body_bytes" }),
+                    );
+                }
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("body read failed: {e}") }),
+                );
             }
         };
-        if collected.len() > max_body_bytes {
-            return json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({ "error": "request body exceeds max_body_bytes" }),
-            );
-        }
 
         if path == "/tx" {
             let env: TxEnvelope = match serde_json::from_slice(&collected) {
                 Ok(v) => v,
                 Err(e) => {
-                    return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("invalid tx json: {e}") }));
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("invalid tx json: {e}") }),
+                    );
                 }
             };
             return match node.submit_tx(env) {
@@ -390,13 +486,19 @@ async fn handle_request(
         let rpc: JsonRpcReq = match serde_json::from_slice(&collected) {
             Ok(v) => v,
             Err(e) => {
-                return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("invalid json-rpc: {e}") }));
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("invalid json-rpc: {e}") }),
+                );
             }
         };
         let id = rpc.id.unwrap_or(Value::Null);
-        let result = dispatch_json_rpc(&node, &rpc.method, rpc.params).await;
+        let result = dispatch_json_rpc(&node, &policy, &rpc.method, rpc.params).await;
         return match result {
-            Ok(val) => json_response(StatusCode::OK, json!({ "jsonrpc": "2.0", "id": id, "result": val })),
+            Ok(val) => json_response(
+                StatusCode::OK,
+                json!({ "jsonrpc": "2.0", "id": id, "result": val }),
+            ),
             Err(msg) => json_response(
                 StatusCode::OK,
                 json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } }),
@@ -407,7 +509,12 @@ async fn handle_request(
     json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" }))
 }
 
-async fn dispatch_json_rpc(node: &FortNode, method: &str, params: Value) -> Result<Value, String> {
+async fn dispatch_json_rpc(
+    node: &FortNode,
+    policy: &RpcRuntimePolicy,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     match method {
         "fort_status" => {
             let roots = node.state_roots().map_err(|e| e.to_string())?;
@@ -433,6 +540,9 @@ async fn dispatch_json_rpc(node: &FortNode, method: &str, params: Value) -> Resu
             Ok(json!({ "tx_hash": hex::encode(hash) }))
         }
         "fort_produceBlock" => {
+            if !policy.enable_dev_produce_block {
+                return Err("fort_produceBlock is disabled on public RPC endpoints".into());
+            }
             let blk = node.produce_block_now().await.map_err(|e| e.to_string())?;
             serde_json::to_value(blk).map_err(|e| e.to_string())
         }
@@ -454,7 +564,9 @@ async fn dispatch_json_rpc(node: &FortNode, method: &str, params: Value) -> Resu
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing tx_hash".to_string())?;
             let bytes = hex::decode(s.trim_start_matches("0x")).map_err(|e| e.to_string())?;
-            let arr: [u8; 32] = bytes.try_into().map_err(|_| "invalid hash len".to_string())?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "invalid hash len".to_string())?;
             let r = node
                 .get_receipt(&arr)
                 .ok_or_else(|| "receipt not found".to_string())?;
@@ -462,7 +574,11 @@ async fn dispatch_json_rpc(node: &FortNode, method: &str, params: Value) -> Resu
         }
         "fort_listNotes" => {
             let from = params.get("from").and_then(|v| v.as_u64()).unwrap_or(0);
-            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100)
+                .min(1000) as usize;
             let notes = node.list_notes(from, limit).map_err(|e| e.to_string())?;
             serde_json::to_value(notes).map_err(|e| e.to_string())
         }

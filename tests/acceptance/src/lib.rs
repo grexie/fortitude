@@ -79,6 +79,21 @@ mod tests {
         p
     }
 
+    fn encode_shielded_payout(
+        recipient: &fort_crypto::ShieldedPaymentAddress,
+        value: u128,
+        memo: &[u8],
+    ) -> Vec<u8> {
+        let mut p = Vec::with_capacity(1 + 2 + recipient.viewing_ek.len() + 32 + 16 + memo.len());
+        p.push(0x05);
+        p.extend_from_slice(&(recipient.viewing_ek.len() as u16).to_le_bytes());
+        p.extend_from_slice(&recipient.viewing_ek);
+        p.extend_from_slice(&recipient.spend_pk);
+        p.extend_from_slice(&value.to_le_bytes());
+        p.extend_from_slice(memo);
+        p
+    }
+
     fn make_shielded_transfer(
         node: &FortNode,
         sender: &ShieldedWallet,
@@ -127,7 +142,7 @@ mod tests {
                 payload: vec![],
             }),
         };
-        let pub_inputs = body.shielded_public_inputs().unwrap();
+        let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
         let proof = HashShieldedEngine::prove(
             sender,
             &[SpendWitness {
@@ -205,7 +220,7 @@ mod tests {
                 payload,
             }),
         };
-        let pub_inputs = body.shielded_public_inputs().unwrap();
+        let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
         let proof = HashShieldedEngine::prove(
             caller,
             &[SpendWitness {
@@ -325,6 +340,7 @@ mod tests {
         // Replay block 1 onto provider2.
         let replay1 = FortNode::replay_block(
             &blk1,
+            node.genesis_hash(),
             provider2.clone(),
             node2.vm(),
             &LocalFeeMarket::default(),
@@ -343,9 +359,9 @@ mod tests {
             contract_addr,
             encode_inc(b"hits", 42),
             vec![b"hits".to_vec()],
-            vec![b"hits".to_vec()],
+            vec![b"hits".to_vec(), b"last:hits".to_vec()],
             2_000_000,
-            10_000_000,
+            25_000_000,
             false,
         );
         node.submit_tx(call_tx).unwrap();
@@ -356,9 +372,15 @@ mod tests {
         // Replay block 2 on an independent VM & provider and assert bit-for-bit equality!
         let mut fm2 = LocalFeeMarket::default();
         fm2.update_after_block(&replay1.gas_by_target);
-        let replay2 = FortNode::replay_block(&blk2, provider2.clone(), node2.vm(), &fm2)
-            .await
-            .unwrap();
+        let replay2 = FortNode::replay_block(
+            &blk2,
+            node.genesis_hash(),
+            provider2.clone(),
+            node2.vm(),
+            &fm2,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(replay2.roots.state_root, blk2.header.state_root);
         assert_eq!(replay2.roots.note_root, blk2.header.note_root);
@@ -437,9 +459,11 @@ mod tests {
         // Verify ML-KEM-768 + ML-DSA-65 P2P validator handshake derives matching session keys.
         let val_a = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let val_b = PqKeypair::generate(SigAlg::MlDsa87).unwrap();
-        let (hello, kem_a) = initiate_p2p_handshake(&val_a).unwrap();
-        let (accept, sess_b) = respond_p2p_handshake(&val_b, &hello).unwrap();
-        let sess_a = finalize_p2p_handshake(&kem_a, &accept).unwrap();
+        let (hello, kem_a) =
+            initiate_p2p_handshake(&val_a, DEFAULT_CHAIN_ID, node.genesis_hash()).unwrap();
+        let (accept, sess_b) =
+            respond_p2p_handshake(&val_b, DEFAULT_CHAIN_ID, node.genesis_hash(), &hello).unwrap();
+        let sess_a = finalize_p2p_handshake(&hello, &kem_a, &accept).unwrap();
         assert_eq!(sess_a.tx_key, sess_b.rx_key);
         assert_eq!(sess_a.rx_key, sess_b.tx_key);
     }
@@ -520,7 +544,7 @@ mod tests {
                 vec![key.clone()],
                 vec![key.clone(), [b"last:".as_slice(), &key].concat()],
                 2_000_000,
-                10_000_000,
+                25_000_000,
                 false,
             );
             node.submit_tx(tx).unwrap();
@@ -745,6 +769,8 @@ mod tests {
                 max_burst_per_client: 5, // Strict per-client burst cap to trigger HTTP 429 on flood!
                 burst_window_ms: 1_000,
                 max_body_bytes: 2 * 1024 * 1024,
+                allowed_api_keys: vec!["burst-client-1".into()],
+                ..Default::default()
             },
         )
         .await
@@ -839,5 +865,475 @@ mod tests {
 
         rpc.shutdown().await;
         producer.shutdown().await;
+    }
+
+    /// Security Regression [C-02]: Contract shielded payouts MUST be strictly backed by
+    /// the contract's FORT balance (`payout_budget`), preventing infinite FORT minting.
+    #[tokio::test]
+    async fn security_c02_contract_shielded_payout_conservation() {
+        let vm = FortVm::with_defaults().unwrap();
+        let provider = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+
+        let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let bob = ShieldedWallet::generate().unwrap();
+        node.credit_genesis_account(deployer.address(), 100_000_000_000)
+            .unwrap();
+
+        // Deploy counter contract with 0 initial balance.
+        let deploy = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 5_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: None,
+                    value: 0,
+                    data: build_counter_solid_envelope(),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        node.submit_tx(deploy).unwrap();
+        let b1 = node.produce_block_now().await.unwrap();
+        let contract = b1.receipts[0].deployed_contract.unwrap();
+
+        // 1. Attempt to emit 1_000 FORT from an unfunded contract -> MUST fail & emit 0 notes!
+        let unbacked = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 1,
+                    to: Some(contract),
+                    value: 0,
+                    data: encode_shielded_payout(&bob.payment_address(), 1_000, b"unbacked"),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        node.submit_tx(unbacked).unwrap();
+        let b2 = node.produce_block_now().await.unwrap();
+        assert!(!b2.receipts[0].success, "unbacked payout must fail");
+        assert!(node.list_notes(0, 100).unwrap().is_empty());
+
+        // 2. Fund contract with 5_000 FORT and emit 3_000 FORT to Bob -> MUST succeed & deduct!
+        let backed = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 2,
+                    to: Some(contract),
+                    value: 5_000,
+                    data: encode_shielded_payout(&bob.payment_address(), 3_000, b"prize"),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        node.submit_tx(backed).unwrap();
+        let b3 = node.produce_block_now().await.unwrap();
+        assert!(b3.receipts[0].success, "backed payout failed: {:?}", b3.receipts[0].status);
+        assert_eq!(node.get_account(&contract).unwrap().balance, 2_000);
+
+        let notes = node.list_notes(0, 100).unwrap();
+        assert_eq!(notes.len(), 1);
+        let opened = bob
+            .try_open_note(&notes[0].commitment, &notes[0].encrypted_note)
+            .expect("Bob must privately open contract-emitted shielded note");
+        assert_eq!(opened.value, 3_000);
+
+        // 3. Attempt to emit another 3_000 FORT when only 2_000 remains -> MUST fail!
+        let overdraw = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 3,
+                    to: Some(contract),
+                    value: 0,
+                    data: encode_shielded_payout(&bob.payment_address(), 3_000, b"overdraw"),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        node.submit_tx(overdraw).unwrap();
+        let b4 = node.produce_block_now().await.unwrap();
+        assert!(!b4.receipts[0].success);
+        assert_eq!(node.get_account(&contract).unwrap().balance, 2_000);
+        assert_eq!(node.list_notes(0, 100).unwrap().len(), 1);
+    }
+
+    /// Security Regression [C-03]: Parallel transactions that access storage keys outside
+    /// their declared `read_set` / `write_set` MUST trap and revert atomically.
+    #[tokio::test]
+    async fn security_c03_undeclared_parallel_storage_access_traps() {
+        let vm = FortVm::with_defaults().unwrap();
+        let provider = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+
+        let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let alice = ShieldedWallet::generate().unwrap();
+        node.credit_genesis_account(deployer.address(), 100_000_000_000)
+            .unwrap();
+        let (alice_note, alice_leaf, _) = node
+            .mint_genesis_shielded_note(&alice.payment_address(), 50_000_000_000, b"c03")
+            .unwrap();
+
+        let deploy = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 5_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: None,
+                    value: 0,
+                    data: build_counter_solid_envelope(),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        node.submit_tx(deploy).unwrap();
+        let b1 = node.produce_block_now().await.unwrap();
+        let contract = b1.receipts[0].deployed_contract.unwrap();
+
+        // Declare ONLY `slot_x` in write_set, omitting `last:slot_x` which opcode 0x01 also writes!
+        let lying_tx = make_shielded_contract_call(
+            &node,
+            &alice,
+            alice_note,
+            alice_leaf,
+            contract,
+            encode_inc(b"slot_x", 99),
+            vec![b"slot_x".to_vec()],
+            vec![b"slot_x".to_vec()],
+            2_000_000,
+            25_000_000,
+            false,
+        );
+        node.submit_tx(lying_tx).unwrap();
+        let b2 = node.produce_block_now().await.unwrap();
+        assert!(!b2.receipts[0].success, "undeclared write must trap & revert");
+        assert_eq!(node.get_storage(&contract, b"slot_x").unwrap(), None);
+        assert_eq!(node.get_storage(&contract, b"last:slot_x").unwrap(), None);
+    }
+
+    /// Security Regression [C-04]: Shielded contract calls and anonymous deploys MUST pay
+    /// upfront base-fee coverage (`fee >= base_fee * gas_limit`) — zero-fee execution is rejected.
+    #[tokio::test]
+    async fn security_c04_zero_fee_shielded_call_and_deploy_rejected() {
+        let vm = FortVm::with_defaults().unwrap();
+        let provider = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+
+        let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let alice = ShieldedWallet::generate().unwrap();
+        node.credit_genesis_account(deployer.address(), 100_000_000_000)
+            .unwrap();
+        let (n1, i1, _) = node
+            .mint_genesis_shielded_note(&alice.payment_address(), 50_000_000_000, b"c04-1")
+            .unwrap();
+
+        let deploy = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 5_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: None,
+                    value: 0,
+                    data: build_counter_solid_envelope(),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        node.submit_tx(deploy).unwrap();
+        let b1 = node.produce_block_now().await.unwrap();
+        let contract = b1.receipts[0].deployed_contract.unwrap();
+
+        // Zero-fee shielded contract call -> MUST fail with insufficient shielded fee!
+        let free_call = make_shielded_contract_call(
+            &node,
+            &alice,
+            n1,
+            i1,
+            contract,
+            encode_inc(b"free", 1),
+            vec![],
+            vec![],
+            2_000_000,
+            0, // fee = 0!
+            false,
+        );
+        node.submit_tx(free_call).unwrap();
+        let b2 = node.produce_block_now().await.unwrap();
+        assert!(!b2.receipts[0].success);
+        assert!(b2.receipts[0].status.contains("insufficient shielded fee"));
+        assert_eq!(node.get_storage(&contract, b"free").unwrap(), None);
+    }
+
+    /// Security Regression [H-01] & [H-02]:
+    /// - Public RPC rejects `fort_produceBlock` by default.
+    /// - Rotating arbitrary fake `X-API-Key` headers does NOT bypass per-IP rate limiting.
+    /// - Oversized POST body returns HTTP 413 `PAYLOAD_TOO_LARGE`.
+    #[tokio::test]
+    async fn security_h01_h02_rpc_hardening() {
+        let provider = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(
+            NodeConfig::devnet_default().unwrap(),
+            provider,
+            FortVm::with_defaults().unwrap(),
+        );
+        let rpc = start_rpc_server(
+            node.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            RpcQueueConfig {
+                max_global_inflight: 64,
+                max_inflight_per_client: 16,
+                max_burst_per_client: 5,
+                burst_window_ms: 5_000,
+                max_body_bytes: 256,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let base_url = format!("http://{}", rpc.local_addr());
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+
+        // 1. [H-01] `fort_produceBlock` MUST be rejected by default!
+        let rpc_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "fort_produceBlock",
+            "params": []
+        });
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/rpc"))
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&rpc_body).unwrap())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["error"]["message"].as_str().unwrap_or("").contains("disabled"));
+        assert_eq!(node.latest_height(), 0);
+
+        // 2. [H-02] Oversized POST body (> 256 bytes) MUST return HTTP 413!
+        let big = vec![b'a'; 1024];
+        let resp_big = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/tx"))
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(big)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. [H-02] Rotating 12 distinct unregistered `X-API-Key` headers MUST still hit HTTP 429!
+        let mut saw_429 = false;
+        for i in 0..12 {
+            let r = client
+                .request(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("{base_url}/healthz"))
+                        .header("x-api-key", format!("spoofed-key-{i}"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(saw_429, "spoofed X-API-Key rotation must NOT bypass per-IP rate limiting");
+
+        rpc.shutdown().await;
+    }
+
+    /// Security Regression [H-04] & [H-05]:
+    /// - Mutating `encrypted_notes` or `gas_limit` after proving invalidates `ShieldedProof`.
+    /// - Mempool ingress rejects tampered signatures and duplicate `tx_hash`.
+    #[tokio::test]
+    async fn security_h04_h05_malleability_and_mempool_ingress() {
+        let vm = FortVm::with_defaults().unwrap();
+        let provider = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+
+        let alice = ShieldedWallet::generate().unwrap();
+        let bob = ShieldedWallet::generate().unwrap();
+        let (n, i, _) = node
+            .mint_genesis_shielded_note(&alice.payment_address(), 50_000_000, b"h04")
+            .unwrap();
+
+        let tx = make_shielded_transfer(
+            &node,
+            &alice,
+            n,
+            i,
+            &bob.payment_address(),
+            10_000_000,
+            5_000_000,
+            b"intact",
+        );
+
+        // [H-04] Mutate encrypted note ciphertext -> MUST fail proof verification at ingress!
+        let mut tampered_note = tx.clone();
+        if let TxKind::Shielded(ref mut s) = tampered_note.body.kind {
+            s.encrypted_notes[0].ciphertext[0] ^= 0xff;
+        }
+        assert!(node.submit_tx(tampered_note).is_err());
+
+        // [H-04] Mutate gas_limit -> MUST fail proof verification at ingress!
+        let mut tampered_gas = tx.clone();
+        tampered_gas.body.gas_limit = 999_999;
+        assert!(node.submit_tx(tampered_gas).is_err());
+
+        // [H-05] Valid tx succeeds once, duplicate tx_hash rejected on second submit!
+        node.submit_tx(tx.clone()).unwrap();
+        assert_eq!(node.mempool_len(), 1);
+        assert!(node.submit_tx(tx).is_err());
+        assert_eq!(node.mempool_len(), 1);
+
+        // [H-05] Tampered ML-DSA-65 signature rejected at mempool ingress!
+        let user = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut pub_tx = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 100_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: Some(user.address()),
+                    value: 1,
+                    data: vec![],
+                }),
+            },
+            &user,
+        )
+        .unwrap();
+        if let TxWitness::PqSig { ref mut signature, .. } = pub_tx.witness {
+            signature[0] ^= 0x55;
+        }
+        assert!(node.submit_tx(pub_tx).is_err());
+        assert_eq!(node.mempool_len(), 1);
+    }
+
+    /// Security Regression [M-03] & [M-04]:
+    /// - On-chain deployment rejects raw `.wat` text.
+    /// - Public self-call (`sender == to` when sender has contract code) still deducts gas & increments nonce.
+    #[tokio::test]
+    async fn security_m03_m04_raw_wat_rejected_and_self_call_gas() {
+        let vm = FortVm::with_defaults().unwrap();
+        let provider = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider.clone(), vm);
+
+        let user = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        node.credit_genesis_account(user.address(), 100_000_000_000)
+            .unwrap();
+
+        // [M-03] Raw `.wat` text submitted on-chain MUST be rejected!
+        let wat_deploy = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 0,
+                    to: None,
+                    value: 0,
+                    data: b"(module (memory 1 2) (func (export \"run\")))".to_vec(),
+                }),
+            },
+            &user,
+        )
+        .unwrap();
+        node.submit_tx(wat_deploy).unwrap();
+        let b1 = node.produce_block_now().await.unwrap();
+        assert!(!b1.receipts[0].success);
+        assert!(b1.receipts[0].status.contains("DeployRejected"));
+
+        // [M-04] Give `user.address()` contract code and execute a self-call (`to == sender`):
+        // gas MUST be deducted and nonce MUST increment!
+        let prepared = node
+            .vm()
+            .prepare_contract_onchain(&build_counter_solid_envelope())
+            .unwrap();
+        let mut acct = node.get_account(&user.address()).unwrap();
+        acct.code_hash = Some(prepared.code_hash);
+        let mut batch = fort_state::StateWriteBatch::default();
+        batch.accounts.insert(user.address(), acct);
+        batch.code.insert(prepared.code_hash, prepared.component_bytes);
+        provider.commit_batch(batch).unwrap();
+
+        let before = node.get_account(&user.address()).unwrap();
+        let self_call = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: before.nonce,
+                    to: Some(user.address()),
+                    value: 1_000,
+                    data: encode_inc(b"self_key", 7),
+                }),
+            },
+            &user,
+        )
+        .unwrap();
+        node.submit_tx(self_call).unwrap();
+        let b2 = node.produce_block_now().await.unwrap();
+        assert!(b2.receipts[0].success, "self call failed: {}", b2.receipts[0].status);
+
+        let after = node.get_account(&user.address()).unwrap();
+        assert_eq!(after.nonce, before.nonce + 1, "self-call must increment nonce");
+        assert_eq!(
+            before.balance - after.balance,
+            b2.receipts[0].gas_paid,
+            "self-call must deduct gas_paid (not clobber sender_acct)"
+        );
     }
 }

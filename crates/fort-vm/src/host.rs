@@ -1,10 +1,14 @@
 use fort_crypto::{
     blake3_hash, compute_note_commitment, sha3_256, verify_signature, Address, EncryptedNote,
-    PqFuelSchedule, SigAlg,
+    PqFuelSchedule, ShieldedPaymentAddress, SigAlg, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{StateFuelSchedule, TxOverlay};
 use solid_core::{consume_host_fuel, HostExtension, WorkerState};
 use wasmtime::component::Linker;
+
+pub const MAX_STORAGE_KEY_BYTES: usize = 256;
+pub const MAX_STORAGE_VALUE_BYTES: usize = 65_536;
+pub const MAX_RETURN_DATA_BYTES: usize = 65_536;
 
 /// Deterministic, privacy-preserving execution context for a single contract call.
 /// Never contains the caller's real `fort1...` address or static public key!
@@ -54,6 +58,17 @@ impl HostExtension for FortHostExtension {
             inst.func_wrap(
                 "get",
                 move |mut store, (key,): (Vec<u8>,)| -> wasmtime::Result<(Option<Vec<u8>>,)> {
+                    if key.len() > MAX_STORAGE_KEY_BYTES {
+                        return Err(wasmtime::Error::msg(format!(
+                            "storage key length {} exceeds limit {}",
+                            key.len(),
+                            MAX_STORAGE_KEY_BYTES
+                        )));
+                    }
+                    // Charge base + key read fuel BEFORE performing the storage lookup (`[M-03]`).
+                    let base_cost = sf.read_cost(key.len(), 0);
+                    consume_host_fuel(&mut store, base_cost)?;
+
                     let val = {
                         let st = store
                             .data()
@@ -63,8 +78,10 @@ impl HostExtension for FortHostExtension {
                             .get(&key)
                             .map_err(|e| wasmtime::Error::msg(e.to_string()))?
                     };
-                    let val_len = val.as_ref().map(|v| v.len()).unwrap_or(0);
-                    consume_host_fuel(&mut store, sf.read_cost(key.len(), val_len))?;
+                    if let Some(ref v) = val {
+                        let extra = (v.len() as u64).saturating_mul(sf.read_per_byte);
+                        consume_host_fuel(&mut store, extra)?;
+                    }
                     Ok((val,))
                 },
             )?;
@@ -73,12 +90,28 @@ impl HostExtension for FortHostExtension {
             inst.func_wrap(
                 "set",
                 move |mut store, (key, value): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<()> {
+                    if key.len() > MAX_STORAGE_KEY_BYTES {
+                        return Err(wasmtime::Error::msg(format!(
+                            "storage key length {} exceeds limit {}",
+                            key.len(),
+                            MAX_STORAGE_KEY_BYTES
+                        )));
+                    }
+                    if value.len() > MAX_STORAGE_VALUE_BYTES {
+                        return Err(wasmtime::Error::msg(format!(
+                            "storage value length {} exceeds limit {}",
+                            value.len(),
+                            MAX_STORAGE_VALUE_BYTES
+                        )));
+                    }
                     consume_host_fuel(&mut store, sf.write_cost(key.len(), value.len()))?;
                     let st = store
                         .data_mut()
                         .get_extension_mut::<ContractCallState>()
                         .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
-                    st.overlay.set(key, value);
+                    st.overlay
+                        .set(key, value)
+                        .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
                     Ok(())
                 },
             )?;
@@ -87,12 +120,21 @@ impl HostExtension for FortHostExtension {
             inst.func_wrap(
                 "delete",
                 move |mut store, (key,): (Vec<u8>,)| -> wasmtime::Result<()> {
+                    if key.len() > MAX_STORAGE_KEY_BYTES {
+                        return Err(wasmtime::Error::msg(format!(
+                            "storage key length {} exceeds limit {}",
+                            key.len(),
+                            MAX_STORAGE_KEY_BYTES
+                        )));
+                    }
                     consume_host_fuel(&mut store, sf.delete_base)?;
                     let st = store
                         .data_mut()
                         .get_extension_mut::<ContractCallState>()
                         .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
-                    st.overlay.delete(key);
+                    st.overlay
+                        .delete(key)
+                        .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
                     Ok(())
                 },
             )?;
@@ -268,22 +310,52 @@ impl HostExtension for FortHostExtension {
                 },
             )?;
 
+            // Host-enforced, balance-checked shielded payout (`[C-02]`).
             let sf = self.state_fuel.clone();
             inst.func_wrap(
                 "emit-shielded-output",
-                move |mut store, (cm_bytes, enc_json): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<()> {
+                move |mut store,
+                      (recipient_ek, spend_pk_bytes, value_le, memo): (
+                    Vec<u8>,
+                    Vec<u8>,
+                    Vec<u8>,
+                    Vec<u8>,
+                )|
+                      -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
                     consume_host_fuel(&mut store, sf.emit_note_cost)?;
-                    let cm: [u8; 32] = cm_bytes
-                        .try_into()
-                        .map_err(|_| wasmtime::Error::msg("note commitment must be 32 bytes"))?;
-                    let enc: EncryptedNote = serde_json::from_slice(&enc_json)
-                        .map_err(|e| wasmtime::Error::msg(format!("invalid encrypted note: {e}")))?;
+                    let Ok(spend_pk) = <[u8; 32]>::try_from(spend_pk_bytes) else {
+                        return Ok((Err("spend_pk must be 32 bytes".to_string()),));
+                    };
+                    let Ok(val_arr) = <[u8; 16]>::try_from(value_le) else {
+                        return Ok((Err("value_le must be 16 bytes (u128 LE)".to_string()),));
+                    };
+                    let value = u128::from_le_bytes(val_arr);
+                    if value == 0 {
+                        return Ok((Err("shielded payout value must be > 0".to_string()),));
+                    }
+                    let recipient = ShieldedPaymentAddress {
+                        display_id: Address::ZERO,
+                        spend_pk,
+                        viewing_ek: recipient_ek,
+                    };
+                    let (note, enc) = match EncryptedNote::seal(
+                        &recipient,
+                        value,
+                        NATIVE_FORT_ASSET_ID,
+                        &memo,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(e) => return Ok((Err(format!("invalid recipient viewing_ek: {e}")),)),
+                    };
+                    let cm = note.commitment();
                     let st = store
                         .data_mut()
                         .get_extension_mut::<ContractCallState>()
                         .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
-                    st.overlay.emit_shielded_output(cm, enc);
-                    Ok(())
+                    match st.overlay.emit_shielded_output(value, cm, enc) {
+                        Ok(()) => Ok((Ok(cm.to_vec()),)),
+                        Err(e) => Ok((Err(e.to_string()),)),
+                    }
                 },
             )?;
         }

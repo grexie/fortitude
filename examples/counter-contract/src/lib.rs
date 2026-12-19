@@ -169,15 +169,29 @@ impl Guest for CounterContract {
                 Ok(alloc::vec![if ok { 1 } else { 0 }])
             }
 
-            // 0x05 || cm(32) || enc_json — emits a shielded payout note atomically!
+            // 0x05 || ek_len(u16 LE) || recipient_ek || spend_pk(32) || value_le(16) || memo
+            // Emits a balance-checked shielded payout note atomically!
             0x05 => {
-                if payload.len() < 33 {
+                if payload.len() < 3 {
                     return Err("truncated shielded payout payload".to_string());
                 }
-                let cm = &payload[1..33];
-                let enc_json = &payload[33..];
-                solid::chain_ctx::context::emit_shielded_output(cm, enc_json);
-                Ok(alloc::vec![1])
+                let ek_len = u16::from_le_bytes([payload[1], payload[2]]) as usize;
+                let pk_off = 3 + ek_len;
+                let val_off = pk_off + 32;
+                let memo_off = val_off + 16;
+                if payload.len() < memo_off {
+                    return Err("truncated payout fields".to_string());
+                }
+                let recipient_ek = &payload[3..pk_off];
+                let spend_pk = &payload[pk_off..val_off];
+                let value_le = &payload[val_off..memo_off];
+                let memo = &payload[memo_off..];
+                solid::chain_ctx::context::emit_shielded_output(
+                    recipient_ek,
+                    spend_pk,
+                    value_le,
+                    memo,
+                )
             }
 
             _ => Err("unknown opcode".to_string()),

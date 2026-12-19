@@ -6,25 +6,29 @@
 //! 2. **Conflict-Free Wave Partitioning:** Groups transactions with disjoint state footprints
 //!    (`read_set`, `write_set`, target contract, public accounts, nullifiers) into parallel waves.
 //! 3. **Concurrent Pooled `.cwasm` Execution:** Executes all transactions in a wave concurrently
-//!    across pooled `solid-core` Wasmtime slots (`futures::future::join_all`), merging their
-//!    `StateWriteBatch`es deterministically in canonical tx order.
+//!    across pooled `solid-core` Wasmtime slots (`futures::future::join_all`), enforcing strict
+//!    `AccessScope` (`[C-03]`) and balance-checked contract shielded payouts (`[C-02]`), then
+//!    merging their `StateWriteBatch`es deterministically in canonical tx order.
 //! 4. **Single-Commit Pipelined State Root:** Commits `BlockOverlay` once per block to produce
 //!    verifiable `state_root`, `accounts_root`, `note_root`, and `nullifier_root`.
 
 use crate::fee::LocalFeeMarket;
 use crate::types::{
-    TxEnvelope, TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS,
+    TxEnvelope, TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS, MAX_TX_GAS,
     NATIVE_TRANSFER_FLAT_GAS, SHIELDED_TRANSFER_FLAT_GAS,
 };
 use anyhow::Result;
 use fort_crypto::{
-    verify_signature, Address, HashShieldedEngine, PqFuelSchedule, ShieldedProofVerifier, SigAlg,
+    verify_signature, Address, DevnetMockShieldedEngine, PqFuelSchedule, ShieldedProofVerifier,
+    SigAlg,
 };
-use fort_state::{BlockOverlay, StateProvider, StateRoots, StateSnapshot, StateWriteBatch};
+use fort_state::{
+    AccessScope, BlockOverlay, StateProvider, StateRoots, StateSnapshot, StateWriteBatch,
+};
 use fort_vm::{ChainCallContext, FortVm, VmStatus};
 use futures::future::join_all;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -57,10 +61,16 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 writes.insert(ResourceKey::Nullifier(*nf));
             }
             if let Some(target) = s.target_contract {
-                // If caller declared explicit read/write sets, schedule concurrently on disjoint keys!
+                // If caller attached disclosed value, serialize account balance updates on `target`.
+                if s.disclosed_value.unwrap_or(0) > 0 {
+                    writes.insert(ResourceKey::Account(target));
+                }
+                // If caller declared explicit read/write sets, schedule concurrently on disjoint keys
+                // (enforced strictly at runtime via `AccessScope::Restricted` — `[C-03]`).
                 // Otherwise conservatively lock the contract's whole storage.
                 if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
                     writes.insert(ResourceKey::ContractWhole(target));
+                    writes.insert(ResourceKey::Account(target));
                 } else {
                     reads.insert(ResourceKey::Account(target));
                 }
@@ -149,6 +159,27 @@ pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
     waves
 }
 
+fn build_access_scope(env: &TxEnvelope, contract_addr: Address) -> AccessScope {
+    if env.body.read_set.is_empty() && env.body.write_set.is_empty() {
+        return AccessScope::Unrestricted;
+    }
+    let reads: BTreeSet<Vec<u8>> = env
+        .body
+        .read_set
+        .iter()
+        .filter(|sk| sk.contract == contract_addr)
+        .map(|sk| sk.key.clone())
+        .collect();
+    let writes: BTreeSet<Vec<u8>> = env
+        .body
+        .write_set
+        .iter()
+        .filter(|sk| sk.contract == contract_addr)
+        .map(|sk| sk.key.clone())
+        .collect();
+    AccessScope::Restricted { reads, writes }
+}
+
 /// Result of executing a full block of transactions.
 #[derive(Debug, Clone)]
 pub struct BlockExecutionOutput {
@@ -174,9 +205,10 @@ pub struct PreVerifyOutcome {
 pub fn parallel_pre_verify(
     txs: &[TxEnvelope],
     expected_chain_id: u64,
+    expected_genesis_hash: [u8; 32],
     pq_fuel: &PqFuelSchedule,
 ) -> Vec<PreVerifyOutcome> {
-    let verifier = HashShieldedEngine;
+    let verifier = DevnetMockShieldedEngine;
     txs.par_iter()
         .map(|env| {
             if env.body.chain_id != expected_chain_id {
@@ -190,17 +222,43 @@ pub fn parallel_pre_verify(
                     public_sender: None,
                 };
             }
+            if env.body.gas_limit == 0 || env.body.gas_limit > MAX_TX_GAS {
+                return PreVerifyOutcome {
+                    valid: false,
+                    reason: Some(format!(
+                        "gas_limit {} out of bounds (1..={MAX_TX_GAS})",
+                        env.body.gas_limit
+                    )),
+                    pq_fuel: 0,
+                    public_sender: None,
+                };
+            }
             match (&env.body.kind, &env.witness) {
                 (TxKind::Shielded(s), TxWitness::Shielded(proof)) => {
                     if s.output_commitments.len() != s.encrypted_notes.len() {
                         return PreVerifyOutcome {
                             valid: false,
-                            reason: Some("output_commitments / encrypted_notes length mismatch".into()),
+                            reason: Some(
+                                "output_commitments / encrypted_notes length mismatch".into(),
+                            ),
                             pq_fuel: pq_fuel.shielded_proof_verify,
                             public_sender: None,
                         };
                     }
-                    let Some(pub_inputs) = env.body.shielded_public_inputs() else {
+                    // Reject duplicate nullifiers within a single transaction.
+                    let mut seen_nf = HashSet::with_capacity(s.nullifiers.len());
+                    for nf in &s.nullifiers {
+                        if !seen_nf.insert(*nf) {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some("duplicate nullifier in transaction".into()),
+                                pq_fuel: pq_fuel.shielded_proof_verify,
+                                public_sender: None,
+                            };
+                        }
+                    }
+                    let Some(pub_inputs) = env.body.shielded_public_inputs(expected_genesis_hash)
+                    else {
                         return PreVerifyOutcome {
                             valid: false,
                             reason: Some("missing shielded public inputs".into()),
@@ -214,7 +272,9 @@ pub fn parallel_pre_verify(
                         reason: if ok {
                             None
                         } else {
-                            Some("invalid shielded PQ proof or ephemeral ML-DSA-65 signature".into())
+                            Some(
+                                "invalid shielded PQ proof or ephemeral ML-DSA-65 signature".into(),
+                            )
                         },
                         pq_fuel: pq_fuel.shielded_proof_verify,
                         public_sender: None,
@@ -266,8 +326,10 @@ struct SingleTxOutcome {
 
 /// Deterministically executes a block of signed transactions using parallel pre-verification
 /// and conflict-free concurrent pooled `.cwasm` execution, committing state once at the end.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_block(
     chain_id: u64,
+    genesis_hash: [u8; 32],
     block_height: u64,
     block_timestamp_ms: u64,
     proposer: Address,
@@ -277,7 +339,7 @@ pub async fn execute_block(
     fee_market: &LocalFeeMarket,
 ) -> Result<BlockExecutionOutput> {
     // Stage 1: Parallel PQ signature & shielded proof pre-verification on host threads.
-    let pre_verified = parallel_pre_verify(txs, chain_id, vm.pq_fuel());
+    let pre_verified = parallel_pre_verify(txs, chain_id, genesis_hash, vm.pq_fuel());
 
     // Stage 2: Partition into conflict-free parallel execution waves.
     let waves = partition_parallel_waves(txs);
@@ -293,7 +355,24 @@ pub async fn execute_block(
     // Stage 3: Execute each wave concurrently against its immutable snapshot, then apply in order.
     for wave in waves {
         let snapshot = overlay.snapshot();
-        // Pre-check stateful nullifier/root validity against current overlay before spawning wave.
+        // Count how many txs in this wave touch each target contract so concurrent key-sharded
+        // calls cannot race to withdraw from the same contract's `Account.balance` (`[C-02]`).
+        let mut wave_target_counts: HashMap<Address, usize> = HashMap::new();
+        for &tx_idx in &wave {
+            match &txs[tx_idx].body.kind {
+                TxKind::Shielded(s) => {
+                    if let Some(target) = s.target_contract {
+                        *wave_target_counts.entry(target).or_insert(0) += 1;
+                    }
+                }
+                TxKind::Public(p) => {
+                    if let Some(to) = p.to {
+                        *wave_target_counts.entry(to).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
         let mut futs = Vec::with_capacity(wave.len());
 
         for tx_idx in wave {
@@ -310,13 +389,27 @@ pub async fn execute_block(
                     } else {
                         for nf in &s.nullifiers {
                             if overlay.has_nullifier(nf)? {
-                                stateful_err = Some("shielded note double-spend (nullifier already spent)".to_string());
+                                stateful_err = Some(
+                                    "shielded note double-spend (nullifier already spent)"
+                                        .to_string(),
+                                );
                                 break;
                             }
                         }
                     }
                 }
             }
+
+            let target_exclusive = match &env.body.kind {
+                TxKind::Shielded(s) => s
+                    .target_contract
+                    .map(|c| wave_target_counts.get(&c).copied().unwrap_or(0) <= 1)
+                    .unwrap_or(true),
+                TxKind::Public(p) => p
+                    .to
+                    .map(|c| wave_target_counts.get(&c).copied().unwrap_or(0) <= 1)
+                    .unwrap_or(true),
+            };
 
             futs.push(execute_single_tx(
                 tx_idx,
@@ -325,6 +418,7 @@ pub async fn execute_block(
                 env,
                 pre,
                 stateful_err,
+                target_exclusive,
                 snap,
                 vm,
                 fee_market,
@@ -387,6 +481,7 @@ async fn execute_single_tx(
     env: &TxEnvelope,
     pre: &PreVerifyOutcome,
     stateful_err: Option<String>,
+    target_exclusive: bool,
     snapshot: StateSnapshot,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
@@ -448,6 +543,7 @@ async fn execute_single_tx(
                 env,
                 s,
                 pre.pq_fuel,
+                target_exclusive,
                 snapshot,
                 vm,
                 fee_market,
@@ -465,12 +561,41 @@ async fn execute_single_tx(
                 p,
                 sender,
                 pre.pq_fuel,
+                target_exclusive,
                 snapshot,
                 vm,
                 fee_market,
             )
             .await
         }
+    }
+}
+
+fn rejected_underfunded_shielded(
+    tx_index: usize,
+    tx_hash: [u8; 32],
+    block_height: u64,
+    fuel: u64,
+    fee: u128,
+    min_fee_needed: u128,
+) -> SingleTxOutcome {
+    SingleTxOutcome {
+        tx_index,
+        receipt: TxReceipt {
+            tx_hash,
+            block_height,
+            tx_index: tx_index as u32,
+            success: false,
+            status: format!("insufficient shielded fee: {fee} < {min_fee_needed}"),
+            fuel_consumed: fuel,
+            gas_paid: 0,
+            base_fee_burned: 0,
+            priority_tip: 0,
+            deployed_contract: None,
+            output: Vec::new(),
+        },
+        write_batch: None,
+        hotspot_target: None,
     }
 }
 
@@ -483,6 +608,7 @@ async fn execute_shielded_tx(
     env: &TxEnvelope,
     s: &crate::types::ShieldedTxBody,
     pq_fuel: u64,
+    target_exclusive: bool,
     snapshot: StateSnapshot,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
@@ -493,6 +619,17 @@ async fn execute_shielded_tx(
     // Case 1: Pure shielded FORT transfer (no contract call, no deploy) — skips Wasm VM!
     if target.is_none() && s.deploy_salt.is_none() {
         let fuel = SHIELDED_TRANSFER_FLAT_GAS.saturating_add(pq_fuel);
+        let min_fee_needed = base_fee.saturating_mul(fuel.min(env.body.gas_limit) as u128);
+        if s.fee < min_fee_needed {
+            return rejected_underfunded_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                fuel,
+                s.fee,
+                min_fee_needed,
+            );
+        }
         if fuel > env.body.gas_limit {
             return failed_shielded(
                 tx_index,
@@ -505,27 +642,6 @@ async fn execute_shielded_tx(
                 s,
                 target,
             );
-        }
-        let min_fee_needed = base_fee.saturating_mul(fuel as u128);
-        if s.fee < min_fee_needed {
-            return SingleTxOutcome {
-                tx_index,
-                receipt: TxReceipt {
-                    tx_hash,
-                    block_height,
-                    tx_index: tx_index as u32,
-                    success: false,
-                    status: format!("insufficient shielded fee: {} < {}", s.fee, min_fee_needed),
-                    fuel_consumed: fuel,
-                    gas_paid: 0,
-                    base_fee_burned: 0,
-                    priority_tip: 0,
-                    deployed_contract: None,
-                    output: Vec::new(),
-                },
-                write_batch: None,
-                hotspot_target: None,
-            };
         }
 
         let burned = min_fee_needed.min(s.fee);
@@ -565,6 +681,18 @@ async fn execute_shielded_tx(
         let fuel = CONTRACT_DEPLOY_BASE_GAS
             .saturating_add(pq_fuel)
             .saturating_add((s.payload.len() as u64).saturating_mul(20));
+        // Enforce upfront shielded base-fee coverage BEFORE compiling bytecode (`[C-04]`).
+        let min_fee_needed = base_fee.saturating_mul(fuel.min(env.body.gas_limit) as u128);
+        if s.fee < min_fee_needed {
+            return rejected_underfunded_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                pq_fuel,
+                s.fee,
+                min_fee_needed,
+            );
+        }
         if fuel > env.body.gas_limit {
             return failed_shielded(
                 tx_index,
@@ -578,7 +706,8 @@ async fn execute_shielded_tx(
                 None,
             );
         }
-        match vm.prepare_contract(&s.payload) {
+        // On-chain deploy rejects raw `.wat` and enforces pre-parse size limits (`[M-03]`).
+        match vm.prepare_contract_onchain(&s.payload) {
             Ok(prepared) => {
                 let contract_addr =
                     Address::derive_contract(&s.caller_tag, &salt, &prepared.code_hash);
@@ -638,6 +767,19 @@ async fn execute_shielded_tx(
 
     // Case 3: Anonymous smart-contract invocation (ZERO caller address exposed!)
     let contract_addr = target.expect("target checked above");
+    // Enforce upfront shielded base-fee coverage BEFORE entering Wasmtime (`[C-04]`).
+    let min_fee_needed = base_fee.saturating_mul(env.body.gas_limit as u128);
+    if s.fee < min_fee_needed {
+        return rejected_underfunded_shielded(
+            tx_index,
+            tx_hash,
+            block_height,
+            pq_fuel,
+            s.fee,
+            min_fee_needed,
+        );
+    }
+
     let contract_acct = match snapshot.get_account(&contract_addr) {
         Ok(a) => a,
         Err(e) => {
@@ -696,6 +838,16 @@ async fn execute_shielded_tx(
     }
 
     let vm_gas_limit = env.body.gas_limit - pq_fuel;
+    let attached_value = s.disclosed_value.unwrap_or(0);
+    // Payout budget (`[C-02]`): exclusive wave calls may draw from `contract.balance + attached_value`;
+    // concurrent key-sharded wave calls cannot race on shared contract balance.
+    let payout_budget = if target_exclusive {
+        contract_acct.balance.saturating_add(attached_value)
+    } else {
+        attached_value
+    };
+    let access_scope = build_access_scope(env, contract_addr);
+
     let ctx = ChainCallContext {
         block_height,
         block_timestamp: block_timestamp_ms,
@@ -713,6 +865,8 @@ async fn execute_shielded_tx(
             s.payload.clone(),
             vm_gas_limit,
             snapshot,
+            access_scope,
+            payout_budget,
         )
         .await
     {
@@ -731,6 +885,15 @@ async fn execute_shielded_tx(
                         .zip(s.encrypted_notes.iter())
                     {
                         batch.new_notes.push((*cm, enc.clone()));
+                    }
+                    // Apply verified contract balance delta: `+attached_value - emitted_value_total` (`[C-02]`).
+                    if attached_value > 0 || res.emitted_value_total > 0 {
+                        let mut updated_contract = contract_acct;
+                        updated_contract.balance = updated_contract
+                            .balance
+                            .saturating_add(attached_value)
+                            .saturating_sub(res.emitted_value_total);
+                        batch.accounts.insert(contract_addr, updated_contract);
                     }
                     SingleTxOutcome {
                         tx_index,
@@ -838,6 +1001,7 @@ async fn execute_public_tx(
     p: &crate::types::PublicTxBody,
     sender: Address,
     pq_fuel: u64,
+    target_exclusive: bool,
     snapshot: StateSnapshot,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
@@ -851,7 +1015,10 @@ async fn execute_public_tx(
                 block_height,
                 tx_index: tx_index as u32,
                 success: false,
-                status: format!("invalid nonce: got {}, expected {}", p.nonce, sender_acct.nonce),
+                status: format!(
+                    "invalid nonce: got {}, expected {}",
+                    p.nonce, sender_acct.nonce
+                ),
                 fuel_consumed: pq_fuel,
                 gas_paid: 0,
                 base_fee_burned: 0,
@@ -873,7 +1040,10 @@ async fn execute_public_tx(
                 block_height,
                 tx_index: tx_index as u32,
                 success: false,
-                status: format!("gas_price {} below local base_fee {}", env.body.gas_price, base_fee),
+                status: format!(
+                    "gas_price {} below local base_fee {}",
+                    env.body.gas_price, base_fee
+                ),
                 fuel_consumed: pq_fuel,
                 gas_paid: 0,
                 base_fee_burned: 0,
@@ -914,7 +1084,8 @@ async fn execute_public_tx(
         let fuel = CONTRACT_DEPLOY_BASE_GAS
             .saturating_add(pq_fuel)
             .saturating_add((p.data.len() as u64).saturating_mul(20));
-        let (gas_paid, burned, tip) = fee_market.split_fee(None, fuel.min(env.body.gas_limit), env.body.gas_price);
+        let (gas_paid, burned, tip) =
+            fee_market.split_fee(None, fuel.min(env.body.gas_limit), env.body.gas_price);
         sender_acct.nonce += 1;
         sender_acct.balance = sender_acct.balance.saturating_sub(gas_paid);
 
@@ -941,7 +1112,8 @@ async fn execute_public_tx(
             };
         }
 
-        return match vm.prepare_contract(&p.data) {
+        // On-chain deploy rejects raw `.wat` text and enforces pre-parse size limits (`[M-03]`).
+        return match vm.prepare_contract_onchain(&p.data) {
             Ok(prepared) => {
                 let mut salt = [0u8; 32];
                 salt[..8].copy_from_slice(&p.nonce.to_le_bytes());
@@ -1087,8 +1259,27 @@ async fn execute_public_tx(
         disclosed_value: Some(p.value),
     };
 
+    let access_scope = build_access_scope(env, to);
+    let payout_budget = if to == sender {
+        // Self-call: reserve max_gas_cost so emitted payouts can never spend gas funds (`[M-04]`).
+        sender_acct.balance.saturating_sub(max_gas_cost)
+    } else if target_exclusive {
+        to_acct.balance.saturating_add(p.value)
+    } else {
+        p.value
+    };
+
     let vm_res = vm
-        .execute_contract(code_hash, &code_bytes, ctx, p.data.clone(), vm_gas_limit, snapshot)
+        .execute_contract(
+            code_hash,
+            &code_bytes,
+            ctx,
+            p.data.clone(),
+            vm_gas_limit,
+            snapshot,
+            access_scope,
+            payout_budget,
+        )
         .await;
 
     match vm_res {
@@ -1102,11 +1293,22 @@ async fn execute_public_tx(
             match res.status {
                 VmStatus::Success(output) => {
                     let mut batch = res.write_batch.unwrap_or_default();
-                    sender_acct.balance = sender_acct.balance.saturating_sub(p.value);
-                    let mut dest = to_acct;
-                    dest.balance = dest.balance.saturating_add(p.value);
-                    batch.accounts.insert(sender, sender_acct);
-                    batch.accounts.insert(to, dest);
+                    if to == sender {
+                        // Self-call (`[M-04]`): update `sender_acct` in place so gas deduction &
+                        // nonce increment are NEVER clobbered by stale `to_acct`!
+                        sender_acct.balance =
+                            sender_acct.balance.saturating_sub(res.emitted_value_total);
+                        batch.accounts.insert(sender, sender_acct);
+                    } else {
+                        sender_acct.balance = sender_acct.balance.saturating_sub(p.value);
+                        let mut dest = to_acct;
+                        dest.balance = dest
+                            .balance
+                            .saturating_add(p.value)
+                            .saturating_sub(res.emitted_value_total);
+                        batch.accounts.insert(sender, sender_acct);
+                        batch.accounts.insert(to, dest);
+                    }
                     SingleTxOutcome {
                         tx_index,
                         receipt: TxReceipt {

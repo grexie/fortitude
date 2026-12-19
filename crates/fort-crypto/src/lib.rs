@@ -13,10 +13,11 @@ pub use pq::{
     BatchVerifyItem, KemKeypair, PqKeypair, SigAlg, FORT_SIG_CONTEXT,
 };
 pub use privacy::{
-    compute_note_commitment, compute_value_commitment, EncryptedNote, HashShieldedEngine,
-    NoteMerklePath, ShieldedNote, ShieldedPaymentAddress, ShieldedProof, ShieldedProofVerifier,
-    ShieldedPublicInputs, ShieldedWallet, SpendWitness, CANONICAL_MIN_OUTPUTS,
-    FIXED_NOTE_PLAINTEXT_LEN, NATIVE_FORT_ASSET_ID,
+    compute_note_commitment, compute_value_commitment, derive_spend_pk, hash_encrypted_notes,
+    DevnetMockShieldedEngine, EncryptedNote, HashShieldedEngine, NoteMerklePath, ShieldedNote,
+    ShieldedPaymentAddress, ShieldedProof, ShieldedProofVerifier, ShieldedPublicInputs,
+    ShieldedWallet, SpendWitness, CANONICAL_MIN_OUTPUTS, FIXED_NOTE_PLAINTEXT_LEN,
+    NATIVE_FORT_ASSET_ID,
 };
 
 #[cfg(test)]

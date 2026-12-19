@@ -1,6 +1,6 @@
 use crate::provider::{StateProvider, StateWriteBatch};
 use crate::trie::Account;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use fort_crypto::{Address, EncryptedNote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -123,22 +123,51 @@ impl StateSnapshot {
     }
 }
 
-/// Per-transaction transactional KV & shielded-output overlay with atomic revert-on-trap semantics.
+/// Storage access policy enforced by `TxOverlay` during parallel wave execution (`[C-03]`).
+#[derive(Debug, Clone)]
+pub enum AccessScope {
+    /// Transaction locked `ContractWhole(contract)` (serialized safely against other calls on this contract).
+    Unrestricted,
+    /// Transaction declared explicit `read_set` / `write_set` for parallel key-level concurrency;
+    /// any read outside `reads ∪ writes` or any write/delete outside `writes` traps & reverts!
+    Restricted {
+        reads: BTreeSet<Vec<u8>>,
+        writes: BTreeSet<Vec<u8>>,
+    },
+}
+
+/// Per-transaction transactional KV & shielded-output overlay with atomic revert-on-trap semantics,
+/// strict `AccessScope` enforcement (`[C-03]`), and contract payout value conservation (`[C-02]`).
 ///
 /// If a contract call traps or hits `OutOfFuel`, the host simply drops this `TxOverlay` —
 /// zero storage writes and zero emitted shielded notes touch the block state!
 pub struct TxOverlay {
     contract: Address,
     snapshot: StateSnapshot,
+    access_scope: AccessScope,
+    payout_budget: u128,
+    emitted_value_total: u128,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     emitted_notes: Vec<([u8; 32], EncryptedNote)>,
 }
 
 impl TxOverlay {
     pub fn new(contract: Address, snapshot: StateSnapshot) -> Self {
+        Self::new_scoped(contract, snapshot, AccessScope::Unrestricted, 0)
+    }
+
+    pub fn new_scoped(
+        contract: Address,
+        snapshot: StateSnapshot,
+        access_scope: AccessScope,
+        payout_budget: u128,
+    ) -> Self {
         Self {
             contract,
             snapshot,
+            access_scope,
+            payout_budget,
+            emitted_value_total: 0,
             writes: BTreeMap::new(),
             emitted_notes: Vec::new(),
         }
@@ -148,32 +177,84 @@ impl TxOverlay {
         self.contract
     }
 
+    pub fn emitted_value_total(&self) -> u128 {
+        self.emitted_value_total
+    }
+
+    fn check_read_allowed(&self, key: &[u8]) -> Result<()> {
+        if let AccessScope::Restricted { reads, writes } = &self.access_scope {
+            if !reads.contains(key) && !writes.contains(key) {
+                bail!(
+                    "undeclared storage read on key 0x{} outside transaction read_set/write_set",
+                    hex::encode(key)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_write_allowed(&self, key: &[u8]) -> Result<()> {
+        if let AccessScope::Restricted { writes, .. } = &self.access_scope {
+            if !writes.contains(key) {
+                bail!(
+                    "undeclared storage write on key 0x{} outside transaction write_set",
+                    hex::encode(key)
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.check_read_allowed(key)?;
         if let Some(v) = self.writes.get(key) {
             return Ok(v.clone());
         }
         self.snapshot.get_storage(&self.contract, key)
     }
 
-    pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) {
+    pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        self.check_write_allowed(&key)?;
         self.writes.insert(key, Some(value));
+        Ok(())
     }
 
-    pub fn delete(&mut self, key: Vec<u8>) {
+    pub fn delete(&mut self, key: Vec<u8>) -> Result<()> {
+        self.check_write_allowed(&key)?;
         self.writes.insert(key, None);
+        Ok(())
     }
 
-    pub fn emit_shielded_output(&mut self, commitment: [u8; 32], encrypted_note: EncryptedNote) {
+    /// Emits a balance-checked shielded output note backed by `payout_budget` (`[C-02]`).
+    pub fn emit_shielded_output(
+        &mut self,
+        value: u128,
+        commitment: [u8; 32],
+        encrypted_note: EncryptedNote,
+    ) -> Result<()> {
+        let next_total = self
+            .emitted_value_total
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("shielded payout value overflow"))?;
+        if next_total > self.payout_budget {
+            bail!(
+                "insufficient contract balance for shielded payout: requested {next_total}, budget {}",
+                self.payout_budget
+            );
+        }
+        self.emitted_value_total = next_total;
         self.emitted_notes.push((commitment, encrypted_note));
+        Ok(())
     }
 
-    /// Converts all buffered writes & emitted shielded notes into a `StateWriteBatch` on success.
-    pub fn into_write_batch(self) -> StateWriteBatch {
+    /// Converts all buffered writes & emitted shielded notes into a `StateWriteBatch` on success,
+    /// returning `(batch, total_shielded_value_emitted)`.
+    pub fn into_write_batch(self) -> (StateWriteBatch, u128) {
         let mut batch = StateWriteBatch::default();
         for (k, v) in self.writes {
             batch.storage.insert((self.contract, k), v);
         }
         batch.new_notes = self.emitted_notes;
-        batch
+        (batch, self.emitted_value_total)
     }
 }

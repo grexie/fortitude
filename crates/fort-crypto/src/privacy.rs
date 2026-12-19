@@ -21,6 +21,7 @@ use crate::pq::{
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use zeroize::Zeroize;
 
 pub const NATIVE_FORT_ASSET_ID: [u8; 32] = [0u8; 32];
 /// Minimum output arity per shielded transaction so 1-recipient sends, 2-recipient sends,
@@ -31,7 +32,9 @@ pub const FIXED_NOTE_PLAINTEXT_LEN: usize = 16 + 32 + 32 + 64;
 
 const NOTE_CM_DOMAIN: &[u8] = b"fort:note:cm:v1:";
 const NOTE_NF_DOMAIN: &[u8] = b"fort:note:nf:v1:";
-const STEALTH_PK_DOMAIN: &[u8] = b"fort:stealth:v1:";
+const SPEND_PK_DOMAIN: &[u8] = b"fort:spend-pk:v1:";
+const STEALTH_PK_DOMAIN: &[u8] = b"fort:stealth:v2:";
+const ENC_NOTES_HASH_DOMAIN: &[u8] = b"fort:enc-notes:v1:";
 const ETAG_DOMAIN: &[u8] = b"fort:etag:v1:";
 const ENC_KEY_DOMAIN: &[u8] = b"fort:enc:v1:";
 const MAC_DOMAIN: &[u8] = b"fort:mac:v1:";
@@ -42,16 +45,28 @@ const PROOF_CHALLENGE_DOMAIN: &[u8] = b"fort:zk:fs:v1:";
 const MERKLE_NODE_DOMAIN: &[u8] = b"fort:note-tree:node:v1:";
 
 /// Public payment coordinates for receiving shielded FORT without exposing an on-chain balance.
-/// Senders use `viewing_ek` (ML-KEM-768) to derive a fresh one-time stealth note per transfer.
+/// Senders use `(spend_pk, viewing_ek)` to derive a fresh one-time stealth note cryptographically
+/// bound to the recipient's spending authority (`spend_key`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedPaymentAddress {
-    /// Human-readable Bech32m identifier derived from `viewing_ek` (never placed on-chain!).
+    /// Human-readable Bech32m identifier derived from `(spend_pk || viewing_ek)` (never placed on-chain!).
     pub display_id: Address,
+    /// Public spending commitment `SHA3-256("fort:spend-pk:v1:" || spend_key)` bound into stealth notes.
+    pub spend_pk: [u8; 32],
     /// ML-KEM-768 encapsulation key used by senders to seal private notes.
     pub viewing_ek: Vec<u8>,
 }
 
-/// Complete post-quantum shielded wallet key material (kept strictly private on the user's device).
+/// Computes the public spending commitment from a private 32-byte `spend_key`.
+pub fn derive_spend_pk(spend_key: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(SPEND_PK_DOMAIN.len() + 32);
+    buf.extend_from_slice(SPEND_PK_DOMAIN);
+    buf.extend_from_slice(spend_key);
+    sha3_256(&buf)
+}
+
+/// Complete post-quantum shielded wallet key material (kept strictly private on the user's device;
+/// zeroized automatically on drop).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ShieldedWallet {
     /// Secret 32-byte nullifier / spending authority key.
@@ -60,6 +75,12 @@ pub struct ShieldedWallet {
     pub viewing_key: KemKeypair,
     /// Optional long-term ML-DSA-65 identity key (never revealed in shielded transactions!).
     pub identity_key: PqKeypair,
+}
+
+impl Drop for ShieldedWallet {
+    fn drop(&mut self) {
+        self.spend_key.zeroize();
+    }
 }
 
 impl std::fmt::Debug for ShieldedWallet {
@@ -95,9 +116,18 @@ impl ShieldedWallet {
         })
     }
 
+    pub fn spend_pk(&self) -> [u8; 32] {
+        derive_spend_pk(&self.spend_key)
+    }
+
     pub fn payment_address(&self) -> ShieldedPaymentAddress {
+        let spend_pk = self.spend_pk();
+        let mut combined = Vec::with_capacity(32 + self.viewing_key.encapsulation_key.len());
+        combined.extend_from_slice(&spend_pk);
+        combined.extend_from_slice(&self.viewing_key.encapsulation_key);
         ShieldedPaymentAddress {
-            display_id: Address::from_pubkey(&self.viewing_key.encapsulation_key),
+            display_id: Address::from_pubkey(&combined),
+            spend_pk,
             viewing_ek: self.viewing_key.encapsulation_key.clone(),
         }
     }
@@ -139,13 +169,13 @@ impl ShieldedWallet {
     }
 
     /// Attempts to scan and decrypt an on-chain `(commitment, EncryptedNote)` pair.
-    /// Returns `Some(ShieldedNote)` iff this wallet is the intended recipient.
+    /// Returns `Some(ShieldedNote)` iff this wallet is the intended recipient (`spend_pk` + `viewing_key`).
     pub fn try_open_note(
         &self,
         expected_commitment: &[u8; 32],
         encrypted: &EncryptedNote,
     ) -> Option<ShieldedNote> {
-        encrypted.try_open(&self.viewing_key, expected_commitment)
+        encrypted.try_open(&self.viewing_key, &self.spend_pk(), expected_commitment)
     }
 }
 
@@ -211,9 +241,14 @@ pub fn compute_value_commitment(value: u128, blinding: &[u8; 32]) -> [u8; 32] {
     sha3_256(&buf)
 }
 
-fn derive_stealth_pk_hash(shared_secret: &[u8; 32], blinding: &[u8; 32]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(STEALTH_PK_DOMAIN.len() + 64);
+fn derive_stealth_pk_hash(
+    spend_pk: &[u8; 32],
+    shared_secret: &[u8; 32],
+    blinding: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(STEALTH_PK_DOMAIN.len() + 96);
     buf.extend_from_slice(STEALTH_PK_DOMAIN);
+    buf.extend_from_slice(spend_pk);
     buf.extend_from_slice(shared_secret);
     buf.extend_from_slice(blinding);
     sha3_256(&buf)
@@ -262,7 +297,8 @@ pub struct EncryptedNote {
 }
 
 impl EncryptedNote {
-    /// Seals a new shielded note for `recipient` using a fresh ML-KEM-768 encapsulation.
+    /// Seals a new shielded note for `recipient` using a fresh ML-KEM-768 encapsulation
+    /// cryptographically bound to `recipient.spend_pk`.
     pub fn seal(
         recipient: &ShieldedPaymentAddress,
         value: u128,
@@ -271,7 +307,8 @@ impl EncryptedNote {
     ) -> Result<(ShieldedNote, Self)> {
         let (kem_ciphertext, shared_secret) = KemKeypair::encapsulate(&recipient.viewing_ek)?;
         let blinding = random_bytes::<32>()?;
-        let stealth_pk_hash = derive_stealth_pk_hash(&shared_secret, &blinding);
+        let stealth_pk_hash =
+            derive_stealth_pk_hash(&recipient.spend_pk, &shared_secret, &blinding);
 
         let mut padded_memo = [0u8; 64];
         let copy_len = memo.len().min(64);
@@ -316,17 +353,35 @@ impl EncryptedNote {
     /// ML-KEM-768 key so transaction output arity never leaks recipient count.
     pub fn seal_decoy() -> Result<(ShieldedNote, Self)> {
         let throwaway = KemKeypair::generate()?;
+        let dummy_spend_pk = random_bytes::<32>()?;
         let dummy_addr = ShieldedPaymentAddress {
             display_id: Address::ZERO,
-            viewing_ek: throwaway.encapsulation_key,
+            spend_pk: dummy_spend_pk,
+            viewing_ek: throwaway.encapsulation_key.clone(),
         };
         Self::seal(&dummy_addr, 0, NATIVE_FORT_ASSET_ID, &[])
     }
 
-    /// Attempts to decrypt this note using `viewing_key` and verify it matches `expected_commitment`.
+    /// Computes a canonical binary digest over an encrypted note envelope (prevents relayer malleability).
+    pub fn canonical_hash(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(
+            ENC_NOTES_HASH_DOMAIN.len() + 4 + self.kem_ciphertext.len() + 4 + 4 + self.ciphertext.len() + 32,
+        );
+        buf.extend_from_slice(ENC_NOTES_HASH_DOMAIN);
+        buf.extend_from_slice(&(self.kem_ciphertext.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.kem_ciphertext);
+        buf.extend_from_slice(&self.ephemeral_tag);
+        buf.extend_from_slice(&(self.ciphertext.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.ciphertext);
+        buf.extend_from_slice(&self.mac);
+        sha3_256(&buf)
+    }
+
+    /// Attempts to decrypt this note using `(viewing_key, spend_pk)` and verify it matches `expected_commitment`.
     pub fn try_open(
         &self,
         viewing_key: &KemKeypair,
+        spend_pk: &[u8; 32],
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
         if self.ciphertext.len() != FIXED_NOTE_PLAINTEXT_LEN {
@@ -353,7 +408,7 @@ impl EncryptedNote {
         let blinding: [u8; 32] = plaintext[48..80].try_into().ok()?;
         let memo = plaintext[80..144].to_vec();
 
-        let stealth_pk_hash = derive_stealth_pk_hash(&shared_secret, &blinding);
+        let stealth_pk_hash = derive_stealth_pk_hash(spend_pk, &shared_secret, &blinding);
         let note = ShieldedNote {
             value,
             stealth_pk_hash,
@@ -404,36 +459,60 @@ pub struct SpendWitness {
     pub merkle_path: NoteMerklePath,
 }
 
-/// Public inputs bound into every shielded transaction proof.
+/// Computes a canonical SHA3-256 digest committing to all `EncryptedNote` payloads in a transaction.
+pub fn hash_encrypted_notes(notes: &[EncryptedNote]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(ENC_NOTES_HASH_DOMAIN.len() + 4 + notes.len() * 32);
+    buf.extend_from_slice(ENC_NOTES_HASH_DOMAIN);
+    buf.extend_from_slice(&(notes.len() as u32).to_le_bytes());
+    for n in notes {
+        buf.extend_from_slice(&n.canonical_hash());
+    }
+    sha3_256(&buf)
+}
+
+/// Public inputs bound into every shielded transaction proof (zero unauthenticated fields!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedPublicInputs {
     pub chain_id: u64,
+    /// Genesis block hash for cross-fork replay protection.
+    pub genesis_hash: [u8; 32],
     /// Historical `note_root` against which all spent inputs are proven.
     pub anchor_root: [u8; 32],
     /// Unlinkable nullifiers preventing double spends.
     pub nullifiers: Vec<[u8; 32]>,
     /// Newly created shielded note commitments (padded to >= `CANONICAL_MIN_OUTPUTS`).
     pub output_commitments: Vec<[u8; 32]>,
+    /// Canonical SHA3-256 commitment to all `EncryptedNote` envelopes (prevents note corruption malleability).
+    pub encrypted_notes_hash: [u8; 32],
     /// Hiding commitment to any shielded FORT value attached to a contract invocation.
     pub attached_value_commitment: [u8; 32],
     /// Optional value explicitly disclosed to a contract (otherwise `None`).
     pub disclosed_value: Option<u128>,
     /// Network transaction fee (strictly `u128` integer math).
     pub fee: u128,
+    /// Transaction execution gas limit bound into proof digest.
+    pub gas_limit: u64,
+    /// Transaction gas price bound into proof digest.
+    pub gas_price: u128,
+    /// Canonical SHA3-256 digest of declared `(read_set, write_set)` access lists.
+    pub access_list_hash: [u8; 32],
     /// Anonymous 32-byte caller tag (only relevant for contract calls; random for pure transfers).
     pub caller_tag: [u8; 32],
     /// Target contract address (all-zero for pure shielded FORT transfers).
     pub target_contract: Address,
+    /// Optional anonymous deployment salt bound into proof digest.
+    pub deploy_salt: Option<[u8; 32]>,
     /// SHA3-256 hash of contract call payload (all-zero for pure transfers).
     pub payload_hash: [u8; 32],
 }
 
 impl ShieldedPublicInputs {
-    /// Computes canonical SHA3-256 digest of all public inputs for Fiat-Shamir & ephemeral signing.
+    /// Computes canonical binary SHA3-256 digest of ALL public inputs for Fiat-Shamir & ephemeral signing.
     pub fn digest(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(256);
+        let mut buf = Vec::with_capacity(420);
         buf.extend_from_slice(PROOF_CHALLENGE_DOMAIN);
         buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.genesis_hash);
         buf.extend_from_slice(&self.anchor_root);
         buf.extend_from_slice(&(self.nullifiers.len() as u32).to_le_bytes());
         for nf in &self.nullifiers {
@@ -443,6 +522,7 @@ impl ShieldedPublicInputs {
         for cm in &self.output_commitments {
             buf.extend_from_slice(cm);
         }
+        buf.extend_from_slice(&self.encrypted_notes_hash);
         buf.extend_from_slice(&self.attached_value_commitment);
         match self.disclosed_value {
             Some(v) => {
@@ -452,8 +532,18 @@ impl ShieldedPublicInputs {
             None => buf.push(0),
         }
         buf.extend_from_slice(&self.fee.to_le_bytes());
+        buf.extend_from_slice(&self.gas_limit.to_le_bytes());
+        buf.extend_from_slice(&self.gas_price.to_le_bytes());
+        buf.extend_from_slice(&self.access_list_hash);
         buf.extend_from_slice(&self.caller_tag);
         buf.extend_from_slice(self.target_contract.as_bytes());
+        match self.deploy_salt {
+            Some(salt) => {
+                buf.push(1);
+                buf.extend_from_slice(&salt);
+            }
+            None => buf.push(0),
+        }
         buf.extend_from_slice(&self.payload_hash);
         sha3_256(&buf)
     }
@@ -489,11 +579,21 @@ pub trait ShieldedProofVerifier: Send + Sync {
     fn verify(&self, public_inputs: &ShieldedPublicInputs, proof: &ShieldedProof) -> bool;
 }
 
-/// Default post-quantum hash-based shielded proof engine.
+/// **DEVNET-ONLY** hash-based shielded proof engine (placeholder for Phase 3 Plonky3 FRI STARK).
+///
+/// # Security Warning (`[C-01]`)
+/// `DevnetMockShieldedEngine::verify` verifies structural invariants, canonical Fiat-Shamir
+/// public-input binding, and the fresh one-time ephemeral ML-DSA-65 signature, **but does NOT
+/// cryptographically verify zero-knowledge Merkle membership, spend-key ownership, or value
+/// conservation on the verifier side.** MUST NOT be used on any value-bearing or untrusted network;
+/// plug a sound FRI/STARK implementation of [`ShieldedProofVerifier`] before public testnet/mainnet.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct HashShieldedEngine;
+pub struct DevnetMockShieldedEngine;
 
-impl HashShieldedEngine {
+/// Backward-compatible alias for [`DevnetMockShieldedEngine`] (DEVNET-ONLY; see `[C-01]`).
+pub type HashShieldedEngine = DevnetMockShieldedEngine;
+
+impl DevnetMockShieldedEngine {
     /// Generates a post-quantum shielded proof from private spend & output witnesses.
     ///
     /// Enforces exact `u128` value conservation, Merkle anchor membership, and nullifier
@@ -614,7 +714,7 @@ impl HashShieldedEngine {
             conservation_commitment,
             challenge,
             response_tag,
-            ephemeral_pubkey: ephemeral_kp.pubkey,
+            ephemeral_pubkey: ephemeral_kp.pubkey.clone(),
             ephemeral_signature,
         })
     }

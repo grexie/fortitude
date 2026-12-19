@@ -1,5 +1,6 @@
 use fort_crypto::{
-    sha3_256, Address, EncryptedNote, PqKeypair, ShieldedProof, ShieldedPublicInputs, SigAlg,
+    hash_encrypted_notes, sha3_256, Address, EncryptedNote, PqKeypair, ShieldedProof,
+    ShieldedPublicInputs, SigAlg,
 };
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +8,40 @@ pub const DEFAULT_CHAIN_ID: u64 = 4077;
 pub const NATIVE_TRANSFER_FLAT_GAS: u64 = 21_000;
 pub const SHIELDED_TRANSFER_FLAT_GAS: u64 = 32_000;
 pub const CONTRACT_DEPLOY_BASE_GAS: u64 = 55_000;
+/// Hard per-transaction gas cap preventing unbounded single-tx CPU exhaustion.
+pub const MAX_TX_GAS: u64 = 10_000_000;
+/// Hard ingress cap on serialized transaction payload size (512 KiB).
+pub const MAX_TX_SERIALIZED_BYTES: usize = 512 * 1024;
+
+/// Computes the deterministic default genesis hash for a given `chain_id`.
+pub fn default_genesis_hash(chain_id: u64) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(24);
+    buf.extend_from_slice(b"fort:genesis:v1:");
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    sha3_256(&buf)
+}
+
+fn push_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(data);
+}
+
+fn push_sig_alg(buf: &mut Vec<u8>, alg: SigAlg) {
+    let tag: u8 = match alg {
+        SigAlg::MlDsa65 => 1,
+        SigAlg::MlDsa87 => 2,
+        SigAlg::SlhDsaShake128f => 3,
+    };
+    buf.push(tag);
+}
+
+fn push_state_keys(buf: &mut Vec<u8>, keys: &[StateKey]) {
+    buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    for k in keys {
+        buf.extend_from_slice(k.contract.as_bytes());
+        push_bytes(buf, &k.key);
+    }
+}
 
 /// State key declared in `read_set` / `write_set` for conflict-free parallel scheduling.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -37,7 +72,7 @@ pub struct ShieldedTxBody {
     pub target_contract: Option<Address>,
     /// Optional anonymous deployment salt (when deploying a contract without revealing deployer).
     pub deploy_salt: Option<[u8; 32]>,
-    /// Contract calldata (or `.solid`/`.wasm`/`.wat` bytes when `deploy_salt.is_some()`).
+    /// Contract calldata (or binary `.solid`/`.wasm` bytes when `deploy_salt.is_some()`).
     pub payload: Vec<u8>,
 }
 
@@ -68,16 +103,84 @@ pub struct TxBody {
 }
 
 impl TxBody {
-    /// Computes canonical SHA3-256 signing & identifier digest of this transaction body.
-    pub fn tx_hash(&self) -> [u8; 32] {
-        let json = serde_json::to_vec(self).expect("TxBody serialization never fails");
-        let mut buf = Vec::with_capacity(16 + json.len());
-        buf.extend_from_slice(b"fort:tx:body:v1:");
-        buf.extend_from_slice(&json);
+    /// Canonical binary SHA3-256 digest of declared `(read_set, write_set)` access lists.
+    pub fn access_list_hash(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(32 + (self.read_set.len() + self.write_set.len()) * 40);
+        buf.extend_from_slice(b"fort:tx:acl:v1:");
+        push_state_keys(&mut buf, &self.read_set);
+        push_state_keys(&mut buf, &self.write_set);
         sha3_256(&buf)
     }
 
-    pub fn shielded_public_inputs(&self) -> Option<ShieldedPublicInputs> {
+    /// Computes canonical binary SHA3-256 signing & identifier digest of this transaction body
+    /// (zero JSON serialization in consensus hashing — `[L-03]`).
+    pub fn tx_hash(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"fort:tx:body:v2:");
+        buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.gas_limit.to_le_bytes());
+        buf.extend_from_slice(&self.gas_price.to_le_bytes());
+        push_state_keys(&mut buf, &self.read_set);
+        push_state_keys(&mut buf, &self.write_set);
+        match &self.kind {
+            TxKind::Shielded(s) => {
+                buf.push(1);
+                buf.extend_from_slice(&s.anchor_root);
+                buf.extend_from_slice(&(s.nullifiers.len() as u32).to_le_bytes());
+                for nf in &s.nullifiers {
+                    buf.extend_from_slice(nf);
+                }
+                buf.extend_from_slice(&(s.output_commitments.len() as u32).to_le_bytes());
+                for cm in &s.output_commitments {
+                    buf.extend_from_slice(cm);
+                }
+                buf.extend_from_slice(&hash_encrypted_notes(&s.encrypted_notes));
+                buf.extend_from_slice(&s.attached_value_commitment);
+                match s.disclosed_value {
+                    Some(v) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    None => buf.push(0),
+                }
+                buf.extend_from_slice(&s.fee.to_le_bytes());
+                buf.extend_from_slice(&s.caller_tag);
+                match s.target_contract {
+                    Some(addr) => {
+                        buf.push(1);
+                        buf.extend_from_slice(addr.as_bytes());
+                    }
+                    None => buf.push(0),
+                }
+                match s.deploy_salt {
+                    Some(salt) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&salt);
+                    }
+                    None => buf.push(0),
+                }
+                push_bytes(&mut buf, &s.payload);
+            }
+            TxKind::Public(p) => {
+                buf.push(2);
+                buf.extend_from_slice(&p.nonce.to_le_bytes());
+                match p.to {
+                    Some(addr) => {
+                        buf.push(1);
+                        buf.extend_from_slice(addr.as_bytes());
+                    }
+                    None => buf.push(0),
+                }
+                buf.extend_from_slice(&p.value.to_le_bytes());
+                push_bytes(&mut buf, &p.data);
+            }
+        }
+        sha3_256(&buf)
+    }
+
+    /// Builds complete `ShieldedPublicInputs` binding EVERY body field (`[H-04]`)
+    /// so relayers cannot mutate encrypted notes, gas parameters, access lists, or deploy salt.
+    pub fn shielded_public_inputs(&self, genesis_hash: [u8; 32]) -> Option<ShieldedPublicInputs> {
         let TxKind::Shielded(s) = &self.kind else {
             return None;
         };
@@ -88,14 +191,20 @@ impl TxBody {
         };
         Some(ShieldedPublicInputs {
             chain_id: self.chain_id,
+            genesis_hash,
             anchor_root: s.anchor_root,
             nullifiers: s.nullifiers.clone(),
             output_commitments: s.output_commitments.clone(),
+            encrypted_notes_hash: hash_encrypted_notes(&s.encrypted_notes),
             attached_value_commitment: s.attached_value_commitment,
             disclosed_value: s.disclosed_value,
             fee: s.fee,
+            gas_limit: self.gas_limit,
+            gas_price: self.gas_price,
+            access_list_hash: self.access_list_hash(),
             caller_tag: s.caller_tag,
             target_contract: s.target_contract.unwrap_or(Address::ZERO),
+            deploy_salt: s.deploy_salt,
             payload_hash,
         })
     }
@@ -115,11 +224,32 @@ pub enum TxWitness {
 }
 
 impl TxWitness {
+    /// Canonical binary SHA3-256 digest of this witness (`[L-03]`).
     pub fn digest(&self) -> [u8; 32] {
-        let json = serde_json::to_vec(self).expect("TxWitness serialization never fails");
-        let mut buf = Vec::with_capacity(16 + json.len());
-        buf.extend_from_slice(b"fort:tx:wit:v1:");
-        buf.extend_from_slice(&json);
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"fort:tx:wit:v2:");
+        match self {
+            TxWitness::Shielded(proof) => {
+                buf.push(1);
+                buf.push(proof.version);
+                buf.extend_from_slice(&proof.membership_commitment);
+                buf.extend_from_slice(&proof.conservation_commitment);
+                buf.extend_from_slice(&proof.challenge);
+                buf.extend_from_slice(&proof.response_tag);
+                push_bytes(&mut buf, &proof.ephemeral_pubkey);
+                push_bytes(&mut buf, &proof.ephemeral_signature);
+            }
+            TxWitness::PqSig {
+                sig_alg,
+                pubkey,
+                signature,
+            } => {
+                buf.push(2);
+                push_sig_alg(&mut buf, *sig_alg);
+                push_bytes(&mut buf, pubkey);
+                push_bytes(&mut buf, signature);
+            }
+        }
         sha3_256(&buf)
     }
 }
@@ -167,6 +297,32 @@ pub struct TxReceipt {
     pub output: Vec<u8>,
 }
 
+impl TxReceipt {
+    /// Canonical binary SHA3-256 digest of this receipt (`[L-03]`).
+    pub fn digest(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(192 + self.status.len() + self.output.len());
+        buf.extend_from_slice(b"fort:rcpt:v2:");
+        buf.extend_from_slice(&self.tx_hash);
+        buf.extend_from_slice(&self.block_height.to_le_bytes());
+        buf.extend_from_slice(&self.tx_index.to_le_bytes());
+        buf.push(if self.success { 1 } else { 0 });
+        push_bytes(&mut buf, self.status.as_bytes());
+        buf.extend_from_slice(&self.fuel_consumed.to_le_bytes());
+        buf.extend_from_slice(&self.gas_paid.to_le_bytes());
+        buf.extend_from_slice(&self.base_fee_burned.to_le_bytes());
+        buf.extend_from_slice(&self.priority_tip.to_le_bytes());
+        match self.deployed_contract {
+            Some(addr) => {
+                buf.push(1);
+                buf.extend_from_slice(addr.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        push_bytes(&mut buf, &self.output);
+        sha3_256(&buf)
+    }
+}
+
 /// Consensus block header committing to state, shielded note tree, nullifiers, txs, witnesses, and receipts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
@@ -190,14 +346,26 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
-    /// Computes canonical signing digest over all header fields excluding `proposer_sig`.
+    /// Computes canonical binary SHA3-256 signing digest over all header fields excluding `proposer_sig` (`[L-03]`).
     pub fn signing_digest(&self) -> [u8; 32] {
-        let mut h = self.clone();
-        h.proposer_sig.clear();
-        let bytes = serde_json::to_vec(&h).expect("BlockHeader serialization never fails");
-        let mut buf = Vec::with_capacity(16 + bytes.len());
-        buf.extend_from_slice(b"fort:blk:hdr:v1:");
-        buf.extend_from_slice(&bytes);
+        let mut buf = Vec::with_capacity(384 + self.proposer_pubkey.len());
+        buf.extend_from_slice(b"fort:blk:hdr:v2:");
+        buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.height.to_le_bytes());
+        buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
+        buf.extend_from_slice(&self.parent_hash);
+        buf.extend_from_slice(&self.state_root);
+        buf.extend_from_slice(&self.accounts_root);
+        buf.extend_from_slice(&self.note_root);
+        buf.extend_from_slice(&self.nullifier_root);
+        buf.extend_from_slice(&self.txs_root);
+        buf.extend_from_slice(&self.witness_root);
+        buf.extend_from_slice(&self.receipts_root);
+        buf.extend_from_slice(&self.base_fee_burned.to_le_bytes());
+        buf.extend_from_slice(&self.priority_tips.to_le_bytes());
+        buf.extend_from_slice(self.proposer.as_bytes());
+        push_sig_alg(&mut buf, self.proposer_sig_alg);
+        push_bytes(&mut buf, &self.proposer_pubkey);
         sha3_256(&buf)
     }
 

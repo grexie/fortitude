@@ -848,6 +848,7 @@ dependencies = [
  "serde",
  "sha3 0.10.9",
  "slh-dsa",
+ "zeroize",
 ]
 
 [[package]]
