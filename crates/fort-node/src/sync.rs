@@ -112,8 +112,10 @@ impl SyncServerHandle {
     }
 }
 
-fn json_resp(status: StatusCode, val: serde_json::Value) -> Response<Full<Bytes>> {
-    let bytes = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+fn json_resp<T: Serialize>(status: StatusCode, val: T) -> Response<Full<Bytes>> {
+    let bytes = serde_json::to_vec(&val).unwrap_or_else(|e| {
+        format!(r#"{{"error":"serialization error: {e}"}}"#).into_bytes()
+    });
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
@@ -196,14 +198,14 @@ async fn handle_sync_req(req: Request<Incoming>, node: FortNode) -> Response<Ful
 
     if method == Method::GET && path == "/sync/checkpoint" {
         return match node.signed_checkpoint() {
-            Ok(ckpt) => json_resp(StatusCode::OK, serde_json::to_value(ckpt).unwrap()),
+            Ok(ckpt) => json_resp(StatusCode::OK, ckpt),
             Err(e) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
         };
     }
 
     if method == Method::GET && path == "/sync/snapshot" {
         return match node.export_sync_bundle() {
-            Ok(bundle) => json_resp(StatusCode::OK, serde_json::to_value(bundle).unwrap()),
+            Ok(bundle) => json_resp(StatusCode::OK, bundle),
             Err(e) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
         };
     }

@@ -8,7 +8,8 @@ WORKDIR /src
 COPY fort ./fort
 COPY solid-wasm ./solid-wasm
 
-RUN rustup target add wasm32-wasip2 && \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    rustup target add wasm32-wasip2 && \
     (cd /src/fort/examples/fir1-token && cargo build --target wasm32-wasip2 --release) && \
     cargo build --manifest-path /src/fort/Cargo.toml --release -p fort-cli
 
