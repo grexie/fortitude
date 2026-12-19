@@ -749,8 +749,9 @@ async fn main() -> Result<()> {
                 None
             };
 
-            // For `--role rpc`, spawn a lightweight follower sync task pulling verified checkpoints from root peers.
-            let follower_handle = if role_norm == "rpc" && !peers.is_empty() {
+            // Spawn a lightweight follower sync task pulling verified checkpoints from upstream root peers
+            // (active for both `--role rpc` and replica `--role validator` nodes in a multi-node quorum).
+            let follower_handle = if !peers.is_empty() {
                 let n = node.clone();
                 let p = peers.clone();
                 Some(tokio::spawn(async move {

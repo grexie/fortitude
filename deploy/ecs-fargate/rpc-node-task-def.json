@@ -2,8 +2,8 @@
   "family": "fortitude-testnet-v0-1-2-rpc",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
-  "cpu": "512",
-  "memory": "1024",
+  "cpu": "256",
+  "memory": "512",
   "runtimePlatform": {
     "cpuArchitecture": "ARM64",
     "operatingSystemFamily": "LINUX"
@@ -20,7 +20,7 @@
         "--role", "rpc",
         "--bind", "0.0.0.0:8545",
         "--bootstrap-peers", "${FORT_ROOT_SYNC_PEERS}",
-        "--min-quorum", "1",
+        "--min-quorum", "2",
         "--max-inflight", "128",
         "--max-per-client", "8",
         "--enable-faucet",

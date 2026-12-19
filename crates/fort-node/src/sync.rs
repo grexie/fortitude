@@ -340,7 +340,12 @@ pub async fn bootstrap_from_quorum(
             )
         })?;
 
-    let (_, (_, agreeing_peers)) = winner;
+    let ((winning_height, _, _), (_, agreeing_peers)) = winner;
+    if winning_height <= node.latest_height() && node.latest_height() > 0 {
+        if let Some((_, ckpt)) = agreeing_peers.first() {
+            return Ok(ckpt.clone());
+        }
+    }
     let mut last_err = anyhow!("all agreeing peers failed snapshot verification");
     for (peer_url, ckpt) in agreeing_peers {
         let snap_url = format!("{}/sync/snapshot", peer_url.trim_end_matches('/'));
