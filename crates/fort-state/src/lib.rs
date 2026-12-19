@@ -1,0 +1,97 @@
+//! Transactional Merkleized state (`solid:chain-state`), depth-32 shielded note commitment tree,
+//! nullifier set, and pluggable `StateProvider` backends (`MemoryStateProvider`, `SqliteStateProvider`).
+
+pub mod overlay;
+pub mod provider;
+pub mod trie;
+
+pub use overlay::{BlockOverlay, StateSnapshot, TxOverlay};
+pub use provider::{
+    MemoryStateProvider, SqliteStateProvider, StateFuelSchedule, StateProvider, StateRoots,
+    StateWriteBatch,
+};
+pub use trie::{
+    compute_accounts_root, compute_hash_set_root, compute_kv_merkle_root,
+    compute_unified_state_root, Account, NoteCommitmentTree, ShieldedNoteRecord, NOTE_TREE_DEPTH,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fort_crypto::{Address, EncryptedNote, ShieldedWallet, NATIVE_FORT_ASSET_ID};
+    use std::sync::Arc;
+
+    #[test]
+    fn note_tree_merkle_paths_match_root_and_sqlite_persists() {
+        let alice = ShieldedWallet::generate().unwrap();
+        let (note0, enc0) =
+            EncryptedNote::seal(&alice.payment_address(), 100, NATIVE_FORT_ASSET_ID, b"n0")
+                .unwrap();
+        let (note1, enc1) =
+            EncryptedNote::seal(&alice.payment_address(), 250, NATIVE_FORT_ASSET_ID, b"n1")
+                .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "fort-state-test-{}.sqlite",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let roots1 = {
+            let db = SqliteStateProvider::open(&tmp).unwrap();
+            let mut batch = StateWriteBatch::default();
+            batch.new_notes.push((note0.commitment(), enc0.clone()));
+            batch.new_notes.push((note1.commitment(), enc1.clone()));
+            batch
+                .storage
+                .insert((Address([7u8; 32]), b"counter".to_vec()), Some(vec![1, 0, 0, 0]));
+            let roots = db.commit_batch(batch).unwrap();
+
+            let path0 = db.note_merkle_path(0).unwrap().unwrap();
+            let path1 = db.note_merkle_path(1).unwrap().unwrap();
+            assert_eq!(path0.compute_root(&note0.commitment()), roots.note_root);
+            assert_eq!(path1.compute_root(&note1.commitment()), roots.note_root);
+            roots
+        };
+
+        // Reopen from disk and confirm bit-for-bit identical state_root!
+        let db2 = SqliteStateProvider::open(&tmp).unwrap();
+        assert_eq!(db2.state_roots().unwrap(), roots1);
+        assert_eq!(
+            db2.get_storage(&Address([7u8; 32]), b"counter").unwrap(),
+            Some(vec![1, 0, 0, 0])
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn tx_overlay_reverts_cleanly_when_dropped() {
+        let provider = Arc::new(MemoryStateProvider::new());
+        let contract = Address([9u8; 32]);
+        let mut block = BlockOverlay::new(provider.clone());
+        let snap = block.snapshot();
+
+        // Simulate a trapping tx that writes storage, then drops its TxOverlay.
+        {
+            let mut tx = TxOverlay::new(contract, snap.clone());
+            tx.set(b"k".to_vec(), b"dirty".to_vec());
+            assert_eq!(tx.get(b"k").unwrap(), Some(b"dirty".to_vec()));
+            // Dropped without applying!
+        }
+
+        // Block state remains untouched.
+        assert_eq!(block.get_storage(&contract, b"k").unwrap(), None);
+
+        // Now commit a valid tx.
+        let mut tx_ok = TxOverlay::new(contract, snap);
+        tx_ok.set(b"k".to_vec(), b"clean".to_vec());
+        block.apply_tx_batch(tx_ok.into_write_batch());
+        let _roots = block.commit().unwrap();
+        assert_eq!(
+            provider.get_storage(&contract, b"k").unwrap(),
+            Some(b"clean".to_vec())
+        );
+    }
+}

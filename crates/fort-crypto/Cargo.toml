@@ -1,0 +1,19 @@
+[package]
+name = "fort-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bech32.workspace = true
+blake3.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+ml-dsa.workspace = true
+ml-kem.workspace = true
+rayon.workspace = true
+serde.workspace = true
+sha3.workspace = true
+slh-dsa.workspace = true

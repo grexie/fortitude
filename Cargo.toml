@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fort-crypto",
+    "crates/fort-state",
+    "crates/fort-vm",
+    "crates/fort-node",
+    "crates/fort-cli",
+    "tests/acceptance",
+]
+exclude = [
+    "examples/counter-contract",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/grexie/fortitude"
+
+[workspace.dependencies]
+# Upstream Solid runtime (amended with deterministic Chain Mode)
+solid-core = { path = "../solid-wasm/crates/solid-core" }
+solid-pkg = { path = "../solid-wasm/crates/solid-pkg" }
+
+# Wasmtime & Wasm tooling (pinned to match solid-core)
+wasmtime = { version = "50.0.1", features = ["component-model", "async", "cranelift"] }
+wat = "1.225"
+
+# Async & networking
+tokio = { version = "1.45", features = ["full"] }
+futures = "0.3"
+bytes = "1.10"
+http = "1.3"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy"] }
+rayon = "1.10"
+
+# Post-Quantum Cryptography (NIST FIPS 203 / 204 / 205) & Hashing
+ml-dsa = "0.1.3"
+slh-dsa = "0.2.0"
+ml-kem = { version = "0.3.8", features = ["getrandom"] }
+sha3 = "0.10"
+blake3 = "1.8"
+bech32 = "0.12.0"
+getrandom = "0.3"
+hex = "0.4"
+
+# Persistence & Serialization
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Errors, Logging, CLI
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.5", features = ["derive"] }
+
+# Internal Fortitude crates
+fort-crypto = { path = "crates/fort-crypto" }
+fort-state = { path = "crates/fort-state" }
+fort-vm = { path = "crates/fort-vm" }
+fort-node = { path = "crates/fort-node" }

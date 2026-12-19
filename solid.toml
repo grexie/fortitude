@@ -1,0 +1,21 @@
+# solid-hosted deployment manifest for Fortitude (FORT) RPC & dApp services
+# Target: rpc.fort.solid.grexie.com (bastion TCPPROXY -> node-1 -> solid-daemon)
+
+[app]
+name = "fort-rpc"
+entry = "dist/fort-rpc.solid"
+mode = "cli"
+http_bind = "0.0.0.0:8545"
+
+[metering]
+fuel_default = 10_000_000
+max_memory_bytes = 16_777_216
+
+[fortitude]
+chain_id = 4077
+slot_interval_ms = 300
+rpc_host = "rpc.fort.solid.grexie.com"
+max_global_inflight = 256
+max_inflight_per_client = 16
+state_provider = "sqlite"
+backup_schedule = "nightly"

@@ -1,0 +1,23 @@
+package solid:crypto-pq@0.1.0;
+
+/// Host-accelerated, fuel-metered NIST Post-Quantum cryptography & privacy primitives.
+interface primitives {
+    /// Computes SHA3-256 digest (32 bytes).
+    sha3256: func(data: list<u8>) -> list<u8>;
+    /// Computes BLAKE3 digest (32 bytes).
+    blake3: func(data: list<u8>) -> list<u8>;
+    /// Verifies an ML-DSA-65 (FIPS 204) signature over `msg` using `pubkey`.
+    mldsa65-verify: func(pubkey: list<u8>, msg: list<u8>, sig: list<u8>) -> bool;
+    /// Verifies an ML-DSA-87 (FIPS 204) signature over `msg` using `pubkey`.
+    mldsa87-verify: func(pubkey: list<u8>, msg: list<u8>, sig: list<u8>) -> bool;
+    /// Verifies an SLH-DSA (FIPS 205, SHAKE-128f) signature over `msg` using `pubkey`.
+    slh-dsa-verify: func(pubkey: list<u8>, msg: list<u8>, sig: list<u8>) -> bool;
+    /// Verifies a SHA3-256 shielded note commitment opening.
+    verify-note-commitment: func(
+        commitment: list<u8>,
+        value-le: list<u8>,
+        stealth-pk-hash: list<u8>,
+        asset-id: list<u8>,
+        blinding: list<u8>,
+    ) -> bool;
+}

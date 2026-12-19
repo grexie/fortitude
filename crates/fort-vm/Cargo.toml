@@ -1,0 +1,20 @@
+[package]
+name = "fort-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fort-crypto.workspace = true
+fort-state.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+solid-core.workspace = true
+solid-pkg.workspace = true
+wasmtime.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wat.workspace = true

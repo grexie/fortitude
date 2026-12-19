@@ -1,0 +1,25 @@
+[package]
+name = "fort-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+fort-crypto.workspace = true
+fort-state.workspace = true
+fort-vm.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+solid-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true

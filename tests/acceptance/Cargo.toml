@@ -1,0 +1,24 @@
+[package]
+name = "fort-acceptance-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+fort-crypto.workspace = true
+fort-node.workspace = true
+fort-state.workspace = true
+fort-vm.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde_json.workspace = true
+solid-core.workspace = true
+solid-pkg.workspace = true
+tokio.workspace = true
+wat.workspace = true

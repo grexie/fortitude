@@ -1,0 +1,104 @@
+use fort_crypto::Address;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// EIP-1559-style Local Fee Market computed strictly in `u128` integer arithmetic.
+///
+/// Tracks congestion per hot account / contract address so one busy dApp cannot spike
+/// gas costs for unrelated transactions or native `FORT` transfers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalFeeMarket {
+    pub min_base_fee: u128,
+    pub target_gas_per_hotspot: u64,
+    pub max_change_denominator: u128,
+    hotspot_base_fees: BTreeMap<Address, u128>,
+}
+
+impl Default for LocalFeeMarket {
+    fn default() -> Self {
+        Self {
+            min_base_fee: 10, // ultra-low gas: fractions of a cent in base units
+            target_gas_per_hotspot: 5_000_000,
+            max_change_denominator: 8, // +/- 12.5% per block
+            hotspot_base_fees: BTreeMap::new(),
+        }
+    }
+}
+
+impl LocalFeeMarket {
+    /// Returns the current base fee per gas unit for `target` (or global minimum if cold).
+    pub fn base_fee_for(&self, target: Option<Address>) -> u128 {
+        match target {
+            Some(addr) => self
+                .hotspot_base_fees
+                .get(&addr)
+                .copied()
+                .unwrap_or(self.min_base_fee),
+            None => self.min_base_fee,
+        }
+    }
+
+    /// Computes `(gas_paid, base_fee_burned, priority_tip)` strictly in `u128` integer math.
+    pub fn split_fee(&self, target: Option<Address>, fuel_consumed: u64, gas_price: u128) -> (u128, u128, u128) {
+        let base_fee = self.base_fee_for(target);
+        let effective_price = gas_price.max(base_fee);
+        let gas_u128 = fuel_consumed as u128;
+        let total = effective_price.saturating_mul(gas_u128);
+        let burned = base_fee.saturating_mul(gas_u128).min(total);
+        let tip = total.saturating_sub(burned);
+        (total, burned, tip)
+    }
+
+    /// Updates local hotspot base fees after a block executes (strictly integer `u128` math).
+    pub fn update_after_block(&mut self, gas_by_target: &BTreeMap<Address, u64>) {
+        let target_gas = self.target_gas_per_hotspot.max(1) as u128;
+        let denom = self.max_change_denominator.max(1);
+
+        // Cool down any previously hot targets not touched in this block.
+        let tracked: Vec<Address> = self.hotspot_base_fees.keys().copied().collect();
+        for addr in tracked {
+            let used = gas_by_target.get(&addr).copied().unwrap_or(0) as u128;
+            let cur = self.hotspot_base_fees.get(&addr).copied().unwrap_or(self.min_base_fee);
+            let next = Self::adjust_fee(cur, used, target_gas, denom, self.min_base_fee);
+            if next <= self.min_base_fee {
+                self.hotspot_base_fees.remove(&addr);
+            } else {
+                self.hotspot_base_fees.insert(addr, next);
+            }
+        }
+
+        // Heat up newly congested targets.
+        for (addr, used) in gas_by_target {
+            if !self.hotspot_base_fees.contains_key(addr) && (*used as u128) > target_gas {
+                let next = Self::adjust_fee(
+                    self.min_base_fee,
+                    *used as u128,
+                    target_gas,
+                    denom,
+                    self.min_base_fee,
+                );
+                if next > self.min_base_fee {
+                    self.hotspot_base_fees.insert(*addr, next);
+                }
+            }
+        }
+    }
+
+    fn adjust_fee(cur: u128, used: u128, target: u128, denom: u128, min_fee: u128) -> u128 {
+        if used > target {
+            let delta = cur
+                .saturating_mul(used - target)
+                / target
+                / denom;
+            cur.saturating_add(delta.max(1))
+        } else if used < target {
+            let delta = cur
+                .saturating_mul(target - used)
+                / target
+                / denom;
+            cur.saturating_sub(delta).max(min_fee)
+        } else {
+            cur
+        }
+    }
+}

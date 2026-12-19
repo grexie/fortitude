@@ -1,0 +1,11 @@
+package solid:chain-state@0.1.0;
+
+/// Transactional Merkleized key-value storage scoped per contract address.
+interface kv {
+    /// Reads the value associated with `key` for the current contract.
+    get: func(key: list<u8>) -> option<list<u8>>;
+    /// Writes `value` at `key` in the current transaction overlay (reverted on trap/OutOfFuel).
+    set: func(key: list<u8>, value: list<u8>);
+    /// Deletes `key` in the current transaction overlay (reverted on trap/OutOfFuel).
+    delete: func(key: list<u8>);
+}

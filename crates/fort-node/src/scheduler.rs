@@ -1,0 +1,1182 @@
+//! Parallel Transaction Scheduler & Deterministic Block Executor.
+//!
+//! Execution pipeline per block:
+//! 1. **Parallel Pre-Verification:** Batch-verifies all ML-DSA-65 / ML-DSA-87 / SLH-DSA signatures
+//!    and `ShieldedProof`s concurrently across CPU cores via `rayon` BEFORE Wasm VM execution.
+//! 2. **Conflict-Free Wave Partitioning:** Groups transactions with disjoint state footprints
+//!    (`read_set`, `write_set`, target contract, public accounts, nullifiers) into parallel waves.
+//! 3. **Concurrent Pooled `.cwasm` Execution:** Executes all transactions in a wave concurrently
+//!    across pooled `solid-core` Wasmtime slots (`futures::future::join_all`), merging their
+//!    `StateWriteBatch`es deterministically in canonical tx order.
+//! 4. **Single-Commit Pipelined State Root:** Commits `BlockOverlay` once per block to produce
+//!    verifiable `state_root`, `accounts_root`, `note_root`, and `nullifier_root`.
+
+use crate::fee::LocalFeeMarket;
+use crate::types::{
+    TxEnvelope, TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS,
+    NATIVE_TRANSFER_FLAT_GAS, SHIELDED_TRANSFER_FLAT_GAS,
+};
+use anyhow::Result;
+use fort_crypto::{
+    verify_signature, Address, HashShieldedEngine, PqFuelSchedule, ShieldedProofVerifier, SigAlg,
+};
+use fort_state::{BlockOverlay, StateProvider, StateRoots, StateSnapshot, StateWriteBatch};
+use fort_vm::{ChainCallContext, FortVm, VmStatus};
+use futures::future::join_all;
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum ResourceKey {
+    Account(Address),
+    ContractStorage(Address, Vec<u8>),
+    ContractWhole(Address),
+    Nullifier([u8; 32]),
+}
+
+struct TxFootprint {
+    reads: HashSet<ResourceKey>,
+    writes: HashSet<ResourceKey>,
+}
+
+fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
+    let mut reads = HashSet::new();
+    let mut writes = HashSet::new();
+
+    for rk in &tx.body.read_set {
+        reads.insert(ResourceKey::ContractStorage(rk.contract, rk.key.clone()));
+    }
+    for wk in &tx.body.write_set {
+        writes.insert(ResourceKey::ContractStorage(wk.contract, wk.key.clone()));
+    }
+
+    match &tx.body.kind {
+        TxKind::Shielded(s) => {
+            for nf in &s.nullifiers {
+                writes.insert(ResourceKey::Nullifier(*nf));
+            }
+            if let Some(target) = s.target_contract {
+                // If caller declared explicit read/write sets, schedule concurrently on disjoint keys!
+                // Otherwise conservatively lock the contract's whole storage.
+                if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
+                    writes.insert(ResourceKey::ContractWhole(target));
+                } else {
+                    reads.insert(ResourceKey::Account(target));
+                }
+            }
+        }
+        TxKind::Public(p) => {
+            if let TxWitness::PqSig { pubkey, .. } = &tx.witness {
+                writes.insert(ResourceKey::Account(Address::from_pubkey(pubkey)));
+            }
+            if let Some(to) = p.to {
+                writes.insert(ResourceKey::Account(to));
+                if !p.data.is_empty() && tx.body.read_set.is_empty() && tx.body.write_set.is_empty()
+                {
+                    writes.insert(ResourceKey::ContractWhole(to));
+                }
+            }
+        }
+    }
+
+    TxFootprint { reads, writes }
+}
+
+fn footprints_conflict(a: &TxFootprint, b: &TxFootprint) -> bool {
+    for w in &a.writes {
+        if b.writes.contains(w) || b.reads.contains(w) {
+            return true;
+        }
+    }
+    for w in &b.writes {
+        if a.reads.contains(w) {
+            return true;
+        }
+    }
+    // Check ContractWhole vs ContractStorage on the same contract.
+    for w in a.writes.iter().chain(b.writes.iter()) {
+        if let ResourceKey::ContractWhole(addr) = w {
+            let other = if a.writes.contains(w) { b } else { a };
+            for r in other.reads.iter().chain(other.writes.iter()) {
+                if let ResourceKey::ContractStorage(c, _) = r {
+                    if c == addr {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Partitions a list of transaction indices into conflict-free parallel execution waves
+/// while preserving deterministic ordering for conflicting transactions.
+pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
+    let footprints: Vec<TxFootprint> = txs.iter().map(compute_footprint).collect();
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    let mut placed = vec![false; txs.len()];
+    let mut remaining = txs.len();
+
+    while remaining > 0 {
+        let mut wave: Vec<usize> = Vec::new();
+        // Track all unplaced txs seen earlier in this scan so we never jump a tx over an
+        // earlier conflicting tx!
+        let mut blocked_by_earlier: Vec<usize> = Vec::new();
+
+        for idx in 0..txs.len() {
+            if placed[idx] {
+                continue;
+            }
+            let conflicts_wave = wave
+                .iter()
+                .any(|&w_idx| footprints_conflict(&footprints[idx], &footprints[w_idx]));
+            let conflicts_earlier = blocked_by_earlier
+                .iter()
+                .any(|&e_idx| footprints_conflict(&footprints[idx], &footprints[e_idx]));
+
+            if !conflicts_wave && !conflicts_earlier {
+                wave.push(idx);
+                placed[idx] = true;
+                remaining -= 1;
+            } else {
+                blocked_by_earlier.push(idx);
+            }
+        }
+        waves.push(wave);
+    }
+
+    waves
+}
+
+/// Result of executing a full block of transactions.
+#[derive(Debug, Clone)]
+pub struct BlockExecutionOutput {
+    pub roots: StateRoots,
+    pub receipts: Vec<TxReceipt>,
+    pub total_base_fee_burned: u128,
+    pub total_priority_tips: u128,
+    pub parallel_waves: usize,
+    pub max_wave_width: usize,
+    pub gas_by_target: BTreeMap<Address, u64>,
+}
+
+/// Pre-verified auth metadata for a single transaction.
+#[derive(Debug, Clone)]
+pub struct PreVerifyOutcome {
+    pub valid: bool,
+    pub reason: Option<String>,
+    pub pq_fuel: u64,
+    pub public_sender: Option<Address>,
+}
+
+/// Batch-verifies all PQ signatures & shielded proofs concurrently across host CPU cores.
+pub fn parallel_pre_verify(
+    txs: &[TxEnvelope],
+    expected_chain_id: u64,
+    pq_fuel: &PqFuelSchedule,
+) -> Vec<PreVerifyOutcome> {
+    let verifier = HashShieldedEngine;
+    txs.par_iter()
+        .map(|env| {
+            if env.body.chain_id != expected_chain_id {
+                return PreVerifyOutcome {
+                    valid: false,
+                    reason: Some(format!(
+                        "chain_id mismatch: got {}, expected {}",
+                        env.body.chain_id, expected_chain_id
+                    )),
+                    pq_fuel: 0,
+                    public_sender: None,
+                };
+            }
+            match (&env.body.kind, &env.witness) {
+                (TxKind::Shielded(s), TxWitness::Shielded(proof)) => {
+                    if s.output_commitments.len() != s.encrypted_notes.len() {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some("output_commitments / encrypted_notes length mismatch".into()),
+                            pq_fuel: pq_fuel.shielded_proof_verify,
+                            public_sender: None,
+                        };
+                    }
+                    let Some(pub_inputs) = env.body.shielded_public_inputs() else {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some("missing shielded public inputs".into()),
+                            pq_fuel: pq_fuel.shielded_proof_verify,
+                            public_sender: None,
+                        };
+                    };
+                    let ok = verifier.verify(&pub_inputs, proof);
+                    PreVerifyOutcome {
+                        valid: ok,
+                        reason: if ok {
+                            None
+                        } else {
+                            Some("invalid shielded PQ proof or ephemeral ML-DSA-65 signature".into())
+                        },
+                        pq_fuel: pq_fuel.shielded_proof_verify,
+                        public_sender: None,
+                    }
+                }
+                (
+                    TxKind::Public(_),
+                    TxWitness::PqSig {
+                        sig_alg,
+                        pubkey,
+                        signature,
+                    },
+                ) => {
+                    let cost = match sig_alg {
+                        SigAlg::MlDsa65 => pq_fuel.ml_dsa_65_verify,
+                        SigAlg::MlDsa87 => pq_fuel.ml_dsa_87_verify,
+                        SigAlg::SlhDsaShake128f => pq_fuel.slh_dsa_verify,
+                    };
+                    let hash = env.body.tx_hash();
+                    let ok = verify_signature(*sig_alg, pubkey, &hash, signature);
+                    PreVerifyOutcome {
+                        valid: ok,
+                        reason: if ok {
+                            None
+                        } else {
+                            Some(format!("invalid {} signature", sig_alg.as_str()))
+                        },
+                        pq_fuel: cost,
+                        public_sender: Some(Address::from_pubkey(pubkey)),
+                    }
+                }
+                _ => PreVerifyOutcome {
+                    valid: false,
+                    reason: Some("transaction body / witness kind mismatch".into()),
+                    pq_fuel: 0,
+                    public_sender: None,
+                },
+            }
+        })
+        .collect()
+}
+
+struct SingleTxOutcome {
+    tx_index: usize,
+    receipt: TxReceipt,
+    write_batch: Option<StateWriteBatch>,
+    hotspot_target: Option<Address>,
+}
+
+/// Deterministically executes a block of signed transactions using parallel pre-verification
+/// and conflict-free concurrent pooled `.cwasm` execution, committing state once at the end.
+pub async fn execute_block(
+    chain_id: u64,
+    block_height: u64,
+    block_timestamp_ms: u64,
+    proposer: Address,
+    txs: &[TxEnvelope],
+    provider: Arc<dyn StateProvider>,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+) -> Result<BlockExecutionOutput> {
+    // Stage 1: Parallel PQ signature & shielded proof pre-verification on host threads.
+    let pre_verified = parallel_pre_verify(txs, chain_id, vm.pq_fuel());
+
+    // Stage 2: Partition into conflict-free parallel execution waves.
+    let waves = partition_parallel_waves(txs);
+    let parallel_waves = waves.len();
+    let max_wave_width = waves.iter().map(|w| w.len()).max().unwrap_or(0);
+
+    let mut overlay = BlockOverlay::new(provider);
+    let mut receipts_map: BTreeMap<usize, TxReceipt> = BTreeMap::new();
+    let mut gas_by_target: BTreeMap<Address, u64> = BTreeMap::new();
+    let mut total_base_fee_burned: u128 = 0;
+    let mut total_priority_tips: u128 = 0;
+
+    // Stage 3: Execute each wave concurrently against its immutable snapshot, then apply in order.
+    for wave in waves {
+        let snapshot = overlay.snapshot();
+        // Pre-check stateful nullifier/root validity against current overlay before spawning wave.
+        let mut futs = Vec::with_capacity(wave.len());
+
+        for tx_idx in wave {
+            let env = &txs[tx_idx];
+            let pre = &pre_verified[tx_idx];
+            let snap = snapshot.clone();
+
+            // Check stateful nullifier / anchor_root for shielded txs against current overlay.
+            let mut stateful_err: Option<String> = None;
+            if pre.valid {
+                if let TxKind::Shielded(s) = &env.body.kind {
+                    if !overlay.is_known_note_root(&s.anchor_root)? {
+                        stateful_err = Some("unknown shielded anchor_root".to_string());
+                    } else {
+                        for nf in &s.nullifiers {
+                            if overlay.has_nullifier(nf)? {
+                                stateful_err = Some("shielded note double-spend (nullifier already spent)".to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            futs.push(execute_single_tx(
+                tx_idx,
+                block_height,
+                block_timestamp_ms,
+                env,
+                pre,
+                stateful_err,
+                snap,
+                vm,
+                fee_market,
+            ));
+        }
+
+        let mut outcomes: Vec<SingleTxOutcome> = join_all(futs).await;
+        // Apply outcomes in strict canonical tx_index order for bit-for-bit determinism!
+        outcomes.sort_by_key(|o| o.tx_index);
+
+        for outcome in outcomes {
+            if let Some(target) = outcome.hotspot_target {
+                *gas_by_target.entry(target).or_insert(0) = gas_by_target
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(outcome.receipt.fuel_consumed);
+            }
+            total_base_fee_burned =
+                total_base_fee_burned.saturating_add(outcome.receipt.base_fee_burned);
+            total_priority_tips =
+                total_priority_tips.saturating_add(outcome.receipt.priority_tip);
+
+            if let Some(batch) = outcome.write_batch {
+                overlay.apply_tx_batch(batch);
+            }
+            receipts_map.insert(outcome.tx_index, outcome.receipt);
+        }
+    }
+
+    // Credit collected priority tips to block proposer (base fee is burned).
+    if total_priority_tips > 0 {
+        let mut proposer_acct = overlay.get_account(&proposer)?;
+        proposer_acct.balance = proposer_acct.balance.saturating_add(total_priority_tips);
+        let mut tip_batch = StateWriteBatch::default();
+        tip_batch.accounts.insert(proposer, proposer_acct);
+        overlay.apply_tx_batch(tip_batch);
+    }
+
+    // Stage 4: Single-commit pipelined Merkle state root calculation.
+    let roots = overlay.commit()?;
+    let receipts: Vec<TxReceipt> = receipts_map.into_values().collect();
+
+    Ok(BlockExecutionOutput {
+        roots,
+        receipts,
+        total_base_fee_burned,
+        total_priority_tips,
+        parallel_waves,
+        max_wave_width,
+        gas_by_target,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_tx(
+    tx_index: usize,
+    block_height: u64,
+    block_timestamp_ms: u64,
+    env: &TxEnvelope,
+    pre: &PreVerifyOutcome,
+    stateful_err: Option<String>,
+    snapshot: StateSnapshot,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+) -> SingleTxOutcome {
+    let tx_hash = env.tx_hash();
+
+    if !pre.valid {
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: false,
+                status: pre
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "invalid signature".into()),
+                fuel_consumed: pre.pq_fuel,
+                gas_paid: 0,
+                base_fee_burned: 0,
+                priority_tip: 0,
+                deployed_contract: None,
+                output: Vec::new(),
+            },
+            write_batch: None,
+            hotspot_target: None,
+        };
+    }
+
+    if let Some(err_msg) = stateful_err {
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: false,
+                status: err_msg,
+                fuel_consumed: pre.pq_fuel,
+                gas_paid: 0,
+                base_fee_burned: 0,
+                priority_tip: 0,
+                deployed_contract: None,
+                output: Vec::new(),
+            },
+            write_batch: None,
+            hotspot_target: None,
+        };
+    }
+
+    match &env.body.kind {
+        TxKind::Shielded(s) => {
+            execute_shielded_tx(
+                tx_index,
+                tx_hash,
+                block_height,
+                block_timestamp_ms,
+                env,
+                s,
+                pre.pq_fuel,
+                snapshot,
+                vm,
+                fee_market,
+            )
+            .await
+        }
+        TxKind::Public(p) => {
+            let sender = pre.public_sender.unwrap_or(Address::ZERO);
+            execute_public_tx(
+                tx_index,
+                tx_hash,
+                block_height,
+                block_timestamp_ms,
+                env,
+                p,
+                sender,
+                pre.pq_fuel,
+                snapshot,
+                vm,
+                fee_market,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_shielded_tx(
+    tx_index: usize,
+    tx_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    env: &TxEnvelope,
+    s: &crate::types::ShieldedTxBody,
+    pq_fuel: u64,
+    snapshot: StateSnapshot,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+) -> SingleTxOutcome {
+    let target = s.target_contract;
+    let base_fee = fee_market.base_fee_for(target);
+
+    // Case 1: Pure shielded FORT transfer (no contract call, no deploy) — skips Wasm VM!
+    if target.is_none() && s.deploy_salt.is_none() {
+        let fuel = SHIELDED_TRANSFER_FLAT_GAS.saturating_add(pq_fuel);
+        if fuel > env.body.gas_limit {
+            return failed_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                "OutOfFuel (below flat shielded transfer gas)",
+                env.body.gas_limit,
+                s.fee,
+                base_fee,
+                s,
+                target,
+            );
+        }
+        let min_fee_needed = base_fee.saturating_mul(fuel as u128);
+        if s.fee < min_fee_needed {
+            return SingleTxOutcome {
+                tx_index,
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: false,
+                    status: format!("insufficient shielded fee: {} < {}", s.fee, min_fee_needed),
+                    fuel_consumed: fuel,
+                    gas_paid: 0,
+                    base_fee_burned: 0,
+                    priority_tip: 0,
+                    deployed_contract: None,
+                    output: Vec::new(),
+                },
+                write_batch: None,
+                hotspot_target: None,
+            };
+        }
+
+        let burned = min_fee_needed.min(s.fee);
+        let tip = s.fee.saturating_sub(burned);
+        let mut batch = StateWriteBatch::default();
+        batch.nullifiers.extend(s.nullifiers.iter().copied());
+        for (cm, enc) in s
+            .output_commitments
+            .iter()
+            .zip(s.encrypted_notes.iter())
+        {
+            batch.new_notes.push((*cm, enc.clone()));
+        }
+
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: true,
+                status: "Success".into(),
+                fuel_consumed: fuel,
+                gas_paid: s.fee,
+                base_fee_burned: burned,
+                priority_tip: tip,
+                deployed_contract: None,
+                output: Vec::new(),
+            },
+            write_batch: Some(batch),
+            hotspot_target: None,
+        };
+    }
+
+    // Case 2: Anonymous contract deployment (`deploy_salt.is_some()`, zero deployer address exposed!)
+    if let Some(salt) = s.deploy_salt {
+        let fuel = CONTRACT_DEPLOY_BASE_GAS
+            .saturating_add(pq_fuel)
+            .saturating_add((s.payload.len() as u64).saturating_mul(20));
+        if fuel > env.body.gas_limit {
+            return failed_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                "OutOfFuel (deploy)",
+                env.body.gas_limit,
+                s.fee,
+                base_fee,
+                s,
+                None,
+            );
+        }
+        match vm.prepare_contract(&s.payload) {
+            Ok(prepared) => {
+                let contract_addr =
+                    Address::derive_contract(&s.caller_tag, &salt, &prepared.code_hash);
+                let burned = base_fee.saturating_mul(fuel as u128).min(s.fee);
+                let tip = s.fee.saturating_sub(burned);
+
+                let mut batch = StateWriteBatch::default();
+                batch.nullifiers.extend(s.nullifiers.iter().copied());
+                for (cm, enc) in s
+                    .output_commitments
+                    .iter()
+                    .zip(s.encrypted_notes.iter())
+                {
+                    batch.new_notes.push((*cm, enc.clone()));
+                }
+                batch
+                    .code
+                    .insert(prepared.code_hash, prepared.component_bytes);
+                let mut acct = snapshot.get_account(&contract_addr).unwrap_or_default();
+                acct.code_hash = Some(prepared.code_hash);
+                batch.accounts.insert(contract_addr, acct);
+
+                return SingleTxOutcome {
+                    tx_index,
+                    receipt: TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_index as u32,
+                        success: true,
+                        status: "Deployed".into(),
+                        fuel_consumed: fuel,
+                        gas_paid: s.fee,
+                        base_fee_burned: burned,
+                        priority_tip: tip,
+                        deployed_contract: Some(contract_addr),
+                        output: Vec::new(),
+                    },
+                    write_batch: Some(batch),
+                    hotspot_target: Some(contract_addr),
+                };
+            }
+            Err(e) => {
+                return failed_shielded(
+                    tx_index,
+                    tx_hash,
+                    block_height,
+                    &format!("DeployRejected: {e}"),
+                    fuel,
+                    s.fee,
+                    base_fee,
+                    s,
+                    None,
+                );
+            }
+        }
+    }
+
+    // Case 3: Anonymous smart-contract invocation (ZERO caller address exposed!)
+    let contract_addr = target.expect("target checked above");
+    let contract_acct = match snapshot.get_account(&contract_addr) {
+        Ok(a) => a,
+        Err(e) => {
+            return failed_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                &format!("StateError: {e}"),
+                pq_fuel,
+                s.fee,
+                base_fee,
+                s,
+                Some(contract_addr),
+            );
+        }
+    };
+    let Some(code_hash) = contract_acct.code_hash else {
+        return failed_shielded(
+            tx_index,
+            tx_hash,
+            block_height,
+            "ContractNotFound",
+            pq_fuel,
+            s.fee,
+            base_fee,
+            s,
+            Some(contract_addr),
+        );
+    };
+    let Some(code_bytes) = snapshot.get_code(&code_hash).ok().flatten() else {
+        return failed_shielded(
+            tx_index,
+            tx_hash,
+            block_height,
+            "ContractCodeMissing",
+            pq_fuel,
+            s.fee,
+            base_fee,
+            s,
+            Some(contract_addr),
+        );
+    };
+
+    if pq_fuel >= env.body.gas_limit {
+        return failed_shielded(
+            tx_index,
+            tx_hash,
+            block_height,
+            "OutOfFuel",
+            env.body.gas_limit,
+            s.fee,
+            base_fee,
+            s,
+            Some(contract_addr),
+        );
+    }
+
+    let vm_gas_limit = env.body.gas_limit - pq_fuel;
+    let ctx = ChainCallContext {
+        block_height,
+        block_timestamp: block_timestamp_ms,
+        caller_tag: s.caller_tag,
+        contract_address: contract_addr,
+        attached_value_commitment: s.attached_value_commitment,
+        disclosed_value: s.disclosed_value,
+    };
+
+    match vm
+        .execute_contract(
+            code_hash,
+            &code_bytes,
+            ctx,
+            s.payload.clone(),
+            vm_gas_limit,
+            snapshot,
+        )
+        .await
+    {
+        Ok(res) => {
+            let total_fuel = pq_fuel.saturating_add(res.fuel_consumed);
+            let burned = base_fee.saturating_mul(total_fuel as u128).min(s.fee);
+            let tip = s.fee.saturating_sub(burned);
+
+            match res.status {
+                VmStatus::Success(output) => {
+                    let mut batch = res.write_batch.unwrap_or_default();
+                    batch.nullifiers.extend(s.nullifiers.iter().copied());
+                    for (cm, enc) in s
+                        .output_commitments
+                        .iter()
+                        .zip(s.encrypted_notes.iter())
+                    {
+                        batch.new_notes.push((*cm, enc.clone()));
+                    }
+                    SingleTxOutcome {
+                        tx_index,
+                        receipt: TxReceipt {
+                            tx_hash,
+                            block_height,
+                            tx_index: tx_index as u32,
+                            success: true,
+                            status: "Success".into(),
+                            fuel_consumed: total_fuel,
+                            gas_paid: s.fee,
+                            base_fee_burned: burned,
+                            priority_tip: tip,
+                            deployed_contract: None,
+                            output,
+                        },
+                        write_batch: Some(batch),
+                        hotspot_target: Some(contract_addr),
+                    }
+                }
+                other => {
+                    // Revert on Trap / OutOfFuel / Reverted:
+                    // ZERO contract `solid:chain-state` writes & ZERO contract-emitted notes committed!
+                    // Spend nullifier & shielded outputs (change) are still settled so gas fee is paid.
+                    failed_shielded(
+                        tx_index,
+                        tx_hash,
+                        block_height,
+                        &format!("{other:?}"),
+                        total_fuel,
+                        s.fee,
+                        base_fee,
+                        s,
+                        Some(contract_addr),
+                    )
+                }
+            }
+        }
+        Err(e) => failed_shielded(
+            tx_index,
+            tx_hash,
+            block_height,
+            &format!("VmError: {e}"),
+            env.body.gas_limit,
+            s.fee,
+            base_fee,
+            s,
+            Some(contract_addr),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failed_shielded(
+    tx_index: usize,
+    tx_hash: [u8; 32],
+    block_height: u64,
+    status: &str,
+    fuel_consumed: u64,
+    fee: u128,
+    base_fee: u128,
+    s: &crate::types::ShieldedTxBody,
+    hotspot_target: Option<Address>,
+) -> SingleTxOutcome {
+    let burned = base_fee.saturating_mul(fuel_consumed as u128).min(fee);
+    let tip = fee.saturating_sub(burned);
+    // Record nullifiers & user's change notes so fee is paid and failing tx cannot be replayed,
+    // while keeping ALL contract storage writes & contract-emitted notes 100% REVERTED!
+    let mut fee_only_batch = StateWriteBatch::default();
+    fee_only_batch.nullifiers.extend(s.nullifiers.iter().copied());
+    for (cm, enc) in s
+        .output_commitments
+        .iter()
+        .zip(s.encrypted_notes.iter())
+    {
+        fee_only_batch.new_notes.push((*cm, enc.clone()));
+    }
+    SingleTxOutcome {
+        tx_index,
+        receipt: TxReceipt {
+            tx_hash,
+            block_height,
+            tx_index: tx_index as u32,
+            success: false,
+            status: status.to_string(),
+            fuel_consumed,
+            gas_paid: fee,
+            base_fee_burned: burned,
+            priority_tip: tip,
+            deployed_contract: None,
+            output: Vec::new(),
+        },
+        write_batch: Some(fee_only_batch),
+        hotspot_target,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_public_tx(
+    tx_index: usize,
+    tx_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    env: &TxEnvelope,
+    p: &crate::types::PublicTxBody,
+    sender: Address,
+    pq_fuel: u64,
+    snapshot: StateSnapshot,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+) -> SingleTxOutcome {
+    let mut sender_acct = snapshot.get_account(&sender).unwrap_or_default();
+    if p.nonce != sender_acct.nonce {
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: false,
+                status: format!("invalid nonce: got {}, expected {}", p.nonce, sender_acct.nonce),
+                fuel_consumed: pq_fuel,
+                gas_paid: 0,
+                base_fee_burned: 0,
+                priority_tip: 0,
+                deployed_contract: None,
+                output: Vec::new(),
+            },
+            write_batch: None,
+            hotspot_target: p.to,
+        };
+    }
+
+    let base_fee = fee_market.base_fee_for(p.to);
+    if env.body.gas_price < base_fee {
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: false,
+                status: format!("gas_price {} below local base_fee {}", env.body.gas_price, base_fee),
+                fuel_consumed: pq_fuel,
+                gas_paid: 0,
+                base_fee_burned: 0,
+                priority_tip: 0,
+                deployed_contract: None,
+                output: Vec::new(),
+            },
+            write_batch: None,
+            hotspot_target: p.to,
+        };
+    }
+
+    let max_gas_cost = (env.body.gas_limit as u128).saturating_mul(env.body.gas_price);
+    let total_needed = max_gas_cost.saturating_add(p.value);
+    if sender_acct.balance < total_needed {
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: false,
+                status: "insufficient balance for value + max gas".into(),
+                fuel_consumed: pq_fuel,
+                gas_paid: 0,
+                base_fee_burned: 0,
+                priority_tip: 0,
+                deployed_contract: None,
+                output: Vec::new(),
+            },
+            write_batch: None,
+            hotspot_target: p.to,
+        };
+    }
+
+    // 1. Contract deployment (`to == None`).
+    if p.to.is_none() {
+        let fuel = CONTRACT_DEPLOY_BASE_GAS
+            .saturating_add(pq_fuel)
+            .saturating_add((p.data.len() as u64).saturating_mul(20));
+        let (gas_paid, burned, tip) = fee_market.split_fee(None, fuel.min(env.body.gas_limit), env.body.gas_price);
+        sender_acct.nonce += 1;
+        sender_acct.balance = sender_acct.balance.saturating_sub(gas_paid);
+
+        if fuel > env.body.gas_limit {
+            let mut batch = StateWriteBatch::default();
+            batch.accounts.insert(sender, sender_acct);
+            return SingleTxOutcome {
+                tx_index,
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: false,
+                    status: "OutOfFuel (deploy)".into(),
+                    fuel_consumed: env.body.gas_limit,
+                    gas_paid,
+                    base_fee_burned: burned,
+                    priority_tip: tip,
+                    deployed_contract: None,
+                    output: Vec::new(),
+                },
+                write_batch: Some(batch),
+                hotspot_target: None,
+            };
+        }
+
+        return match vm.prepare_contract(&p.data) {
+            Ok(prepared) => {
+                let mut salt = [0u8; 32];
+                salt[..8].copy_from_slice(&p.nonce.to_le_bytes());
+                let contract_addr =
+                    Address::derive_contract(sender.as_bytes(), &salt, &prepared.code_hash);
+                let mut batch = StateWriteBatch::default();
+                sender_acct.balance = sender_acct.balance.saturating_sub(p.value);
+                batch.accounts.insert(sender, sender_acct);
+                let mut c_acct = snapshot.get_account(&contract_addr).unwrap_or_default();
+                c_acct.code_hash = Some(prepared.code_hash);
+                c_acct.balance = c_acct.balance.saturating_add(p.value);
+                batch.accounts.insert(contract_addr, c_acct);
+                batch
+                    .code
+                    .insert(prepared.code_hash, prepared.component_bytes);
+                SingleTxOutcome {
+                    tx_index,
+                    receipt: TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_index as u32,
+                        success: true,
+                        status: "Deployed".into(),
+                        fuel_consumed: fuel,
+                        gas_paid,
+                        base_fee_burned: burned,
+                        priority_tip: tip,
+                        deployed_contract: Some(contract_addr),
+                        output: Vec::new(),
+                    },
+                    write_batch: Some(batch),
+                    hotspot_target: Some(contract_addr),
+                }
+            }
+            Err(e) => {
+                let mut batch = StateWriteBatch::default();
+                batch.accounts.insert(sender, sender_acct);
+                SingleTxOutcome {
+                    tx_index,
+                    receipt: TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_index as u32,
+                        success: false,
+                        status: format!("DeployRejected: {e}"),
+                        fuel_consumed: fuel,
+                        gas_paid,
+                        base_fee_burned: burned,
+                        priority_tip: tip,
+                        deployed_contract: None,
+                        output: Vec::new(),
+                    },
+                    write_batch: Some(batch),
+                    hotspot_target: None,
+                }
+            }
+        };
+    }
+
+    let to = p.to.unwrap();
+    let to_acct = snapshot.get_account(&to).unwrap_or_default();
+
+    // 2. Native FORT transfer (target has no contract code): skips Wasm VM completely!
+    if to_acct.code_hash.is_none() {
+        let fuel = NATIVE_TRANSFER_FLAT_GAS.saturating_add(pq_fuel);
+        let (gas_paid, burned, tip) =
+            fee_market.split_fee(Some(to), fuel.min(env.body.gas_limit), env.body.gas_price);
+        sender_acct.nonce += 1;
+        sender_acct.balance = sender_acct.balance.saturating_sub(gas_paid);
+
+        let mut batch = StateWriteBatch::default();
+        if fuel > env.body.gas_limit {
+            batch.accounts.insert(sender, sender_acct);
+            return SingleTxOutcome {
+                tx_index,
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: false,
+                    status: "OutOfFuel".into(),
+                    fuel_consumed: env.body.gas_limit,
+                    gas_paid,
+                    base_fee_burned: burned,
+                    priority_tip: tip,
+                    deployed_contract: None,
+                    output: Vec::new(),
+                },
+                write_batch: Some(batch),
+                hotspot_target: Some(to),
+            };
+        }
+
+        sender_acct.balance = sender_acct.balance.saturating_sub(p.value);
+        if to == sender {
+            sender_acct.balance = sender_acct.balance.saturating_add(p.value);
+            batch.accounts.insert(sender, sender_acct);
+        } else {
+            let mut dest = to_acct;
+            dest.balance = dest.balance.saturating_add(p.value);
+            batch.accounts.insert(sender, sender_acct);
+            batch.accounts.insert(to, dest);
+        }
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: true,
+                status: "Success".into(),
+                fuel_consumed: fuel,
+                gas_paid,
+                base_fee_burned: burned,
+                priority_tip: tip,
+                deployed_contract: None,
+                output: Vec::new(),
+            },
+            write_batch: Some(batch),
+            hotspot_target: Some(to),
+        };
+    }
+
+    // 3. Public contract invocation (still passes hashed caller_tag to `solid:chain-ctx`!).
+    let code_hash = to_acct.code_hash.unwrap();
+    let code_bytes = snapshot.get_code(&code_hash).ok().flatten().unwrap_or_default();
+    let vm_gas_limit = env.body.gas_limit.saturating_sub(pq_fuel);
+
+    let caller_tag = {
+        let mut buf = Vec::with_capacity(80);
+        buf.extend_from_slice(b"fort:pub-calltag:v1:");
+        buf.extend_from_slice(sender.as_bytes());
+        buf.extend_from_slice(to.as_bytes());
+        fort_crypto::sha3_256(&buf)
+    };
+    let val_cm = fort_crypto::compute_value_commitment(p.value, &[0u8; 32]);
+    let ctx = ChainCallContext {
+        block_height,
+        block_timestamp: block_timestamp_ms,
+        caller_tag,
+        contract_address: to,
+        attached_value_commitment: val_cm,
+        disclosed_value: Some(p.value),
+    };
+
+    let vm_res = vm
+        .execute_contract(code_hash, &code_bytes, ctx, p.data.clone(), vm_gas_limit, snapshot)
+        .await;
+
+    match vm_res {
+        Ok(res) => {
+            let total_fuel = pq_fuel.saturating_add(res.fuel_consumed);
+            let (gas_paid, burned, tip) =
+                fee_market.split_fee(Some(to), total_fuel, env.body.gas_price);
+            sender_acct.nonce += 1;
+            sender_acct.balance = sender_acct.balance.saturating_sub(gas_paid);
+
+            match res.status {
+                VmStatus::Success(output) => {
+                    let mut batch = res.write_batch.unwrap_or_default();
+                    sender_acct.balance = sender_acct.balance.saturating_sub(p.value);
+                    let mut dest = to_acct;
+                    dest.balance = dest.balance.saturating_add(p.value);
+                    batch.accounts.insert(sender, sender_acct);
+                    batch.accounts.insert(to, dest);
+                    SingleTxOutcome {
+                        tx_index,
+                        receipt: TxReceipt {
+                            tx_hash,
+                            block_height,
+                            tx_index: tx_index as u32,
+                            success: true,
+                            status: "Success".into(),
+                            fuel_consumed: total_fuel,
+                            gas_paid,
+                            base_fee_burned: burned,
+                            priority_tip: tip,
+                            deployed_contract: None,
+                            output,
+                        },
+                        write_batch: Some(batch),
+                        hotspot_target: Some(to),
+                    }
+                }
+                other => {
+                    // REVERT ON TRAP / OutOfFuel: discard all contract storage writes & value transfer,
+                    // while STILL deducting gas paid & incrementing nonce!
+                    let mut batch = StateWriteBatch::default();
+                    batch.accounts.insert(sender, sender_acct);
+                    SingleTxOutcome {
+                        tx_index,
+                        receipt: TxReceipt {
+                            tx_hash,
+                            block_height,
+                            tx_index: tx_index as u32,
+                            success: false,
+                            status: format!("{other:?}"),
+                            fuel_consumed: total_fuel,
+                            gas_paid,
+                            base_fee_burned: burned,
+                            priority_tip: tip,
+                            deployed_contract: None,
+                            output: Vec::new(),
+                        },
+                        write_batch: Some(batch),
+                        hotspot_target: Some(to),
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let (gas_paid, burned, tip) =
+                fee_market.split_fee(Some(to), env.body.gas_limit, env.body.gas_price);
+            sender_acct.nonce += 1;
+            sender_acct.balance = sender_acct.balance.saturating_sub(gas_paid);
+            let mut batch = StateWriteBatch::default();
+            batch.accounts.insert(sender, sender_acct);
+            SingleTxOutcome {
+                tx_index,
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: false,
+                    status: format!("VmError: {e}"),
+                    fuel_consumed: env.body.gas_limit,
+                    gas_paid,
+                    base_fee_burned: burned,
+                    priority_tip: tip,
+                    deployed_contract: None,
+                    output: Vec::new(),
+                },
+                write_batch: Some(batch),
+                hotspot_target: Some(to),
+            }
+        }
+    }
+}

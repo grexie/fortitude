@@ -1,0 +1,471 @@
+//! HTTP JSON-RPC / REST API server for `fort-node` (`rpc.fort.solid.grexie.com`),
+//! protected by per-IP and per-API-key bounded concurrency queues returning HTTP `429` on burst.
+
+use crate::node::FortNode;
+use crate::types::TxEnvelope;
+use anyhow::Result;
+use bytes::Bytes;
+use fort_crypto::Address;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, Semaphore};
+
+/// Per-IP / per-key bounded queue & burst rate configuration (mirrors `solid-daemon` backpressure).
+#[derive(Debug, Clone)]
+pub struct RpcQueueConfig {
+    pub max_global_inflight: usize,
+    pub max_inflight_per_client: usize,
+    /// Maximum burst requests per client within `burst_window_ms` (0 = unlimited).
+    pub max_burst_per_client: usize,
+    pub burst_window_ms: u64,
+    pub max_body_bytes: usize,
+}
+
+impl Default for RpcQueueConfig {
+    fn default() -> Self {
+        Self {
+            max_global_inflight: 256,
+            max_inflight_per_client: 16,
+            max_burst_per_client: 120,
+            burst_window_ms: 1_000,
+            max_body_bytes: 2 * 1024 * 1024, // 2 MiB
+        }
+    }
+}
+
+struct ClientBucket {
+    sem: Arc<Semaphore>,
+    window_start: std::time::Instant,
+    window_count: usize,
+}
+
+struct BoundedQueueLimiter {
+    global: Arc<Semaphore>,
+    per_client_limit: usize,
+    max_burst: usize,
+    burst_window: std::time::Duration,
+    clients: Mutex<HashMap<String, ClientBucket>>,
+}
+
+impl BoundedQueueLimiter {
+    fn new(cfg: &RpcQueueConfig) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(cfg.max_global_inflight)),
+            per_client_limit: cfg.max_inflight_per_client,
+            max_burst: cfg.max_burst_per_client,
+            burst_window: std::time::Duration::from_millis(cfg.burst_window_ms.max(1)),
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(&self, client_key: &str) -> Option<(tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit)> {
+        let g = self.global.clone().try_acquire_owned().ok()?;
+        let sem = {
+            let mut map = self.clients.lock().unwrap();
+            let now = std::time::Instant::now();
+            let entry = map
+                .entry(client_key.to_string())
+                .or_insert_with(|| ClientBucket {
+                    sem: Arc::new(Semaphore::new(self.per_client_limit)),
+                    window_start: now,
+                    window_count: 0,
+                });
+            if now.duration_since(entry.window_start) >= self.burst_window {
+                entry.window_start = now;
+                entry.window_count = 0;
+            }
+            if self.max_burst > 0 && entry.window_count >= self.max_burst {
+                return None;
+            }
+            entry.window_count += 1;
+            entry.sem.clone()
+        };
+        let c = sem.try_acquire_owned().ok()?;
+        Some((g, c))
+    }
+}
+
+pub struct RpcServerHandle {
+    pub local_addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RpcServerHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.await;
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcReq {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct StatusResponse {
+    chain_id: u64,
+    height: u64,
+    slot_ms: u64,
+    mempool_len: usize,
+    validator: String,
+    state_root: String,
+    accounts_root: String,
+    note_root: String,
+    nullifier_root: String,
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("x-powered-by", "fort-node/solid-hosted")
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap()
+}
+
+/// Starts the Fortitude HTTP JSON-RPC & REST server on `bind_addr` with bounded-queue `429` protection.
+pub async fn start_rpc_server(
+    node: FortNode,
+    bind_addr: SocketAddr,
+    queue_cfg: RpcQueueConfig,
+) -> Result<RpcServerHandle> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let limiter = Arc::new(BoundedQueueLimiter::new(&queue_cfg));
+    let max_body_bytes = queue_cfg.max_body_bytes;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                res = listener.accept() => {
+                    let (stream, peer) = match res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!("RPC accept error: {e}");
+                            continue;
+                        }
+                    };
+                    let io = TokioIo::new(stream);
+                    let node_c = node.clone();
+                    let lim_c = limiter.clone();
+
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let node = node_c.clone();
+                            let limiter = lim_c.clone();
+                            async move {
+                                Ok::<_, hyper::Error>(
+                                    handle_request(req, peer, node, limiter, max_body_bytes).await,
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(RpcServerHandle {
+        local_addr,
+        shutdown: Some(shutdown_tx),
+        join: Some(join),
+    })
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    node: FortNode,
+    limiter: Arc<BoundedQueueLimiter>,
+    max_body_bytes: usize,
+) -> Response<Full<Bytes>> {
+    // Derive client bucket from `X-API-Key` or `X-Forwarded-For` (from bastion TCPPROXY) or peer IP.
+    let client_key = req
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|k| format!("key:{k}"))
+        .or_else(|| {
+            req.headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|ip| format!("ip:{}", ip.trim()))
+        })
+        .unwrap_or_else(|| format!("ip:{}", peer.ip()));
+
+    let _permits = match limiter.try_acquire(&client_key) {
+        Some(p) => p,
+        None => {
+            return json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({
+                    "error": "rate_limited",
+                    "message": "bounded RPC queue capacity exceeded; retry shortly"
+                }),
+            );
+        }
+    };
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+
+    if method == Method::GET && path == "/healthz" {
+        return json_response(StatusCode::OK, json!({ "ok": true, "service": "fort-node" }));
+    }
+
+    if method == Method::GET && path == "/status" {
+        return match node.state_roots() {
+            Ok(roots) => json_response(
+                StatusCode::OK,
+                serde_json::to_value(StatusResponse {
+                    chain_id: node.chain_id(),
+                    height: node.latest_height(),
+                    slot_ms: node.slot_interval().as_millis() as u64,
+                    mempool_len: node.mempool_len(),
+                    validator: node.validator_address().to_bech32m(),
+                    state_root: hex::encode(roots.state_root),
+                    accounts_root: hex::encode(roots.accounts_root),
+                    note_root: hex::encode(roots.note_root),
+                    nullifier_root: hex::encode(roots.nullifier_root),
+                })
+                .unwrap(),
+            ),
+            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/block/") {
+        let h_str = &path["/block/".len()..];
+        let Ok(height) = h_str.parse::<u64>() else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid block height" }));
+        };
+        return match node.get_block(height) {
+            Some(blk) => json_response(StatusCode::OK, serde_json::to_value(blk).unwrap()),
+            None => json_response(StatusCode::NOT_FOUND, json!({ "error": "block not found" })),
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/receipt/") {
+        let hash_hex = path["/receipt/".len()..].trim_start_matches("0x");
+        let Ok(bytes) = hex::decode(hash_hex) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid tx hash hex" }));
+        };
+        let Ok(arr) = <[u8; 32]>::try_from(bytes) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "tx hash must be 32 bytes" }));
+        };
+        return match node.get_receipt(&arr) {
+            Some(r) => json_response(StatusCode::OK, serde_json::to_value(r).unwrap()),
+            None => json_response(StatusCode::NOT_FOUND, json!({ "error": "receipt not found" })),
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/account/") {
+        let addr_str = &path["/account/".len()..];
+        let Ok(addr) = Address::parse(addr_str) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid address" }));
+        };
+        return match node.get_account(&addr) {
+            Ok(acct) => json_response(StatusCode::OK, serde_json::to_value(acct).unwrap()),
+            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/storage/") {
+        let rest = &path["/storage/".len()..];
+        let mut parts = rest.splitn(2, '/');
+        let (Some(addr_s), Some(key_hex)) = (parts.next(), parts.next()) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "expected /storage/<addr>/<key_hex>" }));
+        };
+        let Ok(addr) = Address::parse(addr_s) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid contract address" }));
+        };
+        let Ok(key_bytes) = hex::decode(key_hex.trim_start_matches("0x")) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid key hex" }));
+        };
+        return match node.get_storage(&addr, &key_bytes) {
+            Ok(val) => json_response(
+                StatusCode::OK,
+                json!({ "value_hex": val.map(hex::encode) }),
+            ),
+            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+        };
+    }
+
+    if method == Method::GET && path == "/notes" {
+        let mut from = 0u64;
+        let mut limit = 100usize;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "from" {
+                    from = v.parse().unwrap_or(0);
+                } else if k == "limit" {
+                    limit = v.parse().unwrap_or(100).min(1000);
+                }
+            }
+        }
+        return match node.list_notes(from, limit) {
+            Ok(notes) => json_response(StatusCode::OK, serde_json::to_value(notes).unwrap()),
+            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/note-path/") {
+        let idx_s = &path["/note-path/".len()..];
+        let Ok(idx) = idx_s.parse::<u64>() else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid leaf index" }));
+        };
+        let root = node.state_roots().map(|r| hex::encode(r.note_root)).unwrap_or_default();
+        return match node.note_merkle_path(idx) {
+            Ok(Some(p)) => json_response(
+                StatusCode::OK,
+                json!({ "note_root": root, "path": p }),
+            ),
+            Ok(None) => json_response(StatusCode::NOT_FOUND, json!({ "error": "note leaf not found" })),
+            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+        };
+    }
+
+    if method == Method::POST && (path == "/tx" || path == "/rpc") {
+        let collected = match req.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) => {
+                return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("body read failed: {e}") }));
+            }
+        };
+        if collected.len() > max_body_bytes {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": "request body exceeds max_body_bytes" }),
+            );
+        }
+
+        if path == "/tx" {
+            let env: TxEnvelope = match serde_json::from_slice(&collected) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("invalid tx json: {e}") }));
+                }
+            };
+            return match node.submit_tx(env) {
+                Ok(hash) => json_response(
+                    StatusCode::ACCEPTED,
+                    json!({ "tx_hash": hex::encode(hash) }),
+                ),
+                Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+            };
+        }
+
+        // JSON-RPC 2.0 dispatcher
+        let rpc: JsonRpcReq = match serde_json::from_slice(&collected) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("invalid json-rpc: {e}") }));
+            }
+        };
+        let id = rpc.id.unwrap_or(Value::Null);
+        let result = dispatch_json_rpc(&node, &rpc.method, rpc.params).await;
+        return match result {
+            Ok(val) => json_response(StatusCode::OK, json!({ "jsonrpc": "2.0", "id": id, "result": val })),
+            Err(msg) => json_response(
+                StatusCode::OK,
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } }),
+            ),
+        };
+    }
+
+    json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" }))
+}
+
+async fn dispatch_json_rpc(node: &FortNode, method: &str, params: Value) -> Result<Value, String> {
+    match method {
+        "fort_status" => {
+            let roots = node.state_roots().map_err(|e| e.to_string())?;
+            Ok(json!({
+                "chain_id": node.chain_id(),
+                "height": node.latest_height(),
+                "slot_ms": node.slot_interval().as_millis() as u64,
+                "mempool_len": node.mempool_len(),
+                "state_root": hex::encode(roots.state_root),
+                "note_root": hex::encode(roots.note_root),
+                "nullifier_root": hex::encode(roots.nullifier_root),
+            }))
+        }
+        "fort_submitTx" => {
+            let tx_val = if params.is_array() {
+                params.get(0).cloned().unwrap_or(Value::Null)
+            } else {
+                params
+            };
+            let env: TxEnvelope =
+                serde_json::from_value(tx_val).map_err(|e| format!("invalid tx: {e}"))?;
+            let hash = node.submit_tx(env).map_err(|e| e.to_string())?;
+            Ok(json!({ "tx_hash": hex::encode(hash) }))
+        }
+        "fort_produceBlock" => {
+            let blk = node.produce_block_now().await.map_err(|e| e.to_string())?;
+            serde_json::to_value(blk).map_err(|e| e.to_string())
+        }
+        "fort_getBlock" => {
+            let h = params
+                .get("height")
+                .or_else(|| params.get(0))
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| "missing height".to_string())?;
+            let blk = node
+                .get_block(h)
+                .ok_or_else(|| "block not found".to_string())?;
+            serde_json::to_value(blk).map_err(|e| e.to_string())
+        }
+        "fort_getReceipt" => {
+            let s = params
+                .get("tx_hash")
+                .or_else(|| params.get(0))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing tx_hash".to_string())?;
+            let bytes = hex::decode(s.trim_start_matches("0x")).map_err(|e| e.to_string())?;
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| "invalid hash len".to_string())?;
+            let r = node
+                .get_receipt(&arr)
+                .ok_or_else(|| "receipt not found".to_string())?;
+            serde_json::to_value(r).map_err(|e| e.to_string())
+        }
+        "fort_listNotes" => {
+            let from = params.get("from").and_then(|v| v.as_u64()).unwrap_or(0);
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let notes = node.list_notes(from, limit).map_err(|e| e.to_string())?;
+            serde_json::to_value(notes).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unknown RPC method: {other}")),
+    }
+}

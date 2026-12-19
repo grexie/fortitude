@@ -1,0 +1,338 @@
+use crate::address::Address;
+use anyhow::{anyhow, Context, Result};
+use ml_dsa::{
+    EncodedSignature, EncodedVerifyingKey, Keypair, MlDsa65, MlDsa87, Signature as MlDsaSig,
+    SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
+};
+use ml_kem::{DecapsulationKey, EncapsulationKey, KeyExport, MlKem768, kem::{Decapsulate, Encapsulate}};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha3::{
+    digest::{ExtendableOutput, Update, XofReader},
+    Digest, Sha3_256, Shake256,
+};
+use slh_dsa::{
+    Shake128f, Signature as SlhSig, SigningKey as SlhSigningKey, VerifyingKey as SlhVerifyingKey,
+};
+
+pub const FORT_SIG_CONTEXT: &[u8] = b"fort:sig:v1";
+
+/// Computes quantum-resistant SHA3-256 digest (32 bytes).
+pub fn sha3_256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    Digest::update(&mut h, data);
+    h.finalize().into()
+}
+
+/// Computes SHAKE256 extendable output of `out_len` bytes.
+pub fn shake256_xof(seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut hasher = Shake256::default();
+    hasher.update(seed);
+    let mut reader = hasher.finalize_xof();
+    let mut out = vec![0u8; out_len];
+    reader.read(&mut out);
+    out
+}
+
+/// Computes BLAKE3 digest (32 bytes).
+pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
+    *blake3::hash(data).as_bytes()
+}
+
+/// Generates cryptographically secure random bytes from the OS CSPRNG.
+pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf).map_err(|e| anyhow!("OS CSPRNG error: {e}"))?;
+    Ok(buf)
+}
+
+/// Supported NIST post-quantum signature algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SigAlg {
+    /// NIST FIPS 204 ML-DSA-65 (primary account & transaction signing).
+    MlDsa65,
+    /// NIST FIPS 204 ML-DSA-87 (high-margin validator / block header signing).
+    MlDsa87,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-128f (stateless hash-based fallback, zero lattice assumption).
+    SlhDsaShake128f,
+}
+
+impl SigAlg {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SigAlg::MlDsa65 => "ml-dsa-65",
+            SigAlg::MlDsa87 => "ml-dsa-87",
+            SigAlg::SlhDsaShake128f => "slh-dsa-shake-128f",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "ml-dsa-65" | "mldsa65" => Ok(SigAlg::MlDsa65),
+            "ml-dsa-87" | "mldsa87" => Ok(SigAlg::MlDsa87),
+            "slh-dsa" | "slh-dsa-shake-128f" | "sphincs+" => Ok(SigAlg::SlhDsaShake128f),
+            other => Err(anyhow!("unsupported signature algorithm: {other}")),
+        }
+    }
+}
+
+/// Post-quantum signing keypair with canonical seed serialization.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PqKeypair {
+    pub alg: SigAlg,
+    /// Compact private seed (32 bytes for ML-DSA-65/87, 48 bytes for SLH-DSA-SHAKE-128f).
+    pub seed: Vec<u8>,
+    /// Encoded public verifying key bytes.
+    pub pubkey: Vec<u8>,
+}
+
+impl std::fmt::Debug for PqKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqKeypair")
+            .field("alg", &self.alg)
+            .field("address", &self.address())
+            .field("pubkey_len", &self.pubkey.len())
+            .finish()
+    }
+}
+
+impl PqKeypair {
+    /// Generates a fresh random post-quantum keypair using the OS CSPRNG.
+    pub fn generate(alg: SigAlg) -> Result<Self> {
+        match alg {
+            SigAlg::MlDsa65 | SigAlg::MlDsa87 => {
+                let seed = random_bytes::<32>()?;
+                Self::from_seed(alg, &seed)
+            }
+            SigAlg::SlhDsaShake128f => {
+                let seed = random_bytes::<48>()?;
+                Self::from_seed(alg, &seed)
+            }
+        }
+    }
+
+    /// Deterministically expands a keypair from a compact seed.
+    pub fn from_seed(alg: SigAlg, seed: &[u8]) -> Result<Self> {
+        match alg {
+            SigAlg::MlDsa65 => {
+                let seed_arr: [u8; 32] = seed
+                    .try_into()
+                    .map_err(|_| anyhow!("ML-DSA-65 requires a 32-byte seed"))?;
+                let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_arr.into());
+                let pk = sk.verifying_key().encode().to_vec();
+                Ok(Self {
+                    alg,
+                    seed: seed.to_vec(),
+                    pubkey: pk,
+                })
+            }
+            SigAlg::MlDsa87 => {
+                let seed_arr: [u8; 32] = seed
+                    .try_into()
+                    .map_err(|_| anyhow!("ML-DSA-87 requires a 32-byte seed"))?;
+                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_arr.into());
+                let pk = sk.verifying_key().encode().to_vec();
+                Ok(Self {
+                    alg,
+                    seed: seed.to_vec(),
+                    pubkey: pk,
+                })
+            }
+            SigAlg::SlhDsaShake128f => {
+                if seed.len() != 48 {
+                    return Err(anyhow!("SLH-DSA-SHAKE-128f requires a 48-byte seed"));
+                }
+                let sk = SlhSigningKey::<Shake128f>::slh_keygen_internal(
+                    &seed[0..16],
+                    &seed[16..32],
+                    &seed[32..48],
+                );
+                let pk = sk.verifying_key().to_vec();
+                Ok(Self {
+                    alg,
+                    seed: seed.to_vec(),
+                    pubkey: pk,
+                })
+            }
+        }
+    }
+
+    pub fn address(&self) -> Address {
+        Address::from_pubkey(&self.pubkey)
+    }
+
+    /// Deterministically signs `msg` under Fortitude's domain-separated context.
+    pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
+        match self.alg {
+            SigAlg::MlDsa65 => {
+                let seed_arr: [u8; 32] = self
+                    .seed
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("invalid ML-DSA-65 seed length"))?;
+                let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_arr.into());
+                let sig = sk
+                    .expanded_key()
+                    .sign_deterministic(msg, FORT_SIG_CONTEXT)
+                    .map_err(|e| anyhow!("ML-DSA-65 sign failed: {e}"))?;
+                Ok(sig.encode().to_vec())
+            }
+            SigAlg::MlDsa87 => {
+                let seed_arr: [u8; 32] = self
+                    .seed
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("invalid ML-DSA-87 seed length"))?;
+                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_arr.into());
+                let sig = sk
+                    .expanded_key()
+                    .sign_deterministic(msg, FORT_SIG_CONTEXT)
+                    .map_err(|e| anyhow!("ML-DSA-87 sign failed: {e}"))?;
+                Ok(sig.encode().to_vec())
+            }
+            SigAlg::SlhDsaShake128f => {
+                if self.seed.len() != 48 {
+                    return Err(anyhow!("invalid SLH-DSA seed length"));
+                }
+                let sk = SlhSigningKey::<Shake128f>::slh_keygen_internal(
+                    &self.seed[0..16],
+                    &self.seed[16..32],
+                    &self.seed[32..48],
+                );
+                let sig = sk
+                    .try_sign_with_context(msg, FORT_SIG_CONTEXT, None)
+                    .map_err(|e| anyhow!("SLH-DSA sign failed: {e}"))?;
+                Ok(sig.to_vec())
+            }
+        }
+    }
+}
+
+/// Verifies a post-quantum signature over `msg` using `pubkey`.
+pub fn verify_signature(alg: SigAlg, pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    match alg {
+        SigAlg::MlDsa65 => {
+            let Ok(enc_pk) = EncodedVerifyingKey::<MlDsa65>::try_from(pubkey) else {
+                return false;
+            };
+            let Ok(enc_sig) = EncodedSignature::<MlDsa65>::try_from(sig) else {
+                return false;
+            };
+            let Some(parsed_sig) = MlDsaSig::<MlDsa65>::decode(&enc_sig) else {
+                return false;
+            };
+            let vk = MlDsaVerifyingKey::<MlDsa65>::decode(&enc_pk);
+            vk.verify_with_context(msg, FORT_SIG_CONTEXT, &parsed_sig)
+        }
+        SigAlg::MlDsa87 => {
+            let Ok(enc_pk) = EncodedVerifyingKey::<MlDsa87>::try_from(pubkey) else {
+                return false;
+            };
+            let Ok(enc_sig) = EncodedSignature::<MlDsa87>::try_from(sig) else {
+                return false;
+            };
+            let Some(parsed_sig) = MlDsaSig::<MlDsa87>::decode(&enc_sig) else {
+                return false;
+            };
+            let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&enc_pk);
+            vk.verify_with_context(msg, FORT_SIG_CONTEXT, &parsed_sig)
+        }
+        SigAlg::SlhDsaShake128f => {
+            let Ok(vk) = SlhVerifyingKey::<Shake128f>::try_from(pubkey) else {
+                return false;
+            };
+            let Ok(parsed_sig) = SlhSig::<Shake128f>::try_from(sig) else {
+                return false;
+            };
+            vk.try_verify_with_context(msg, FORT_SIG_CONTEXT, &parsed_sig)
+                .is_ok()
+        }
+    }
+}
+
+/// Batch verification item for parallel host pre-verification prior to Wasm VM execution.
+pub struct BatchVerifyItem<'a> {
+    pub alg: SigAlg,
+    pub pubkey: &'a [u8],
+    pub msg: &'a [u8],
+    pub sig: &'a [u8],
+}
+
+/// Verifies a batch of post-quantum signatures concurrently across host CPU cores.
+pub fn batch_verify(items: &[BatchVerifyItem<'_>]) -> Vec<bool> {
+    items
+        .par_iter()
+        .map(|item| verify_signature(item.alg, item.pubkey, item.msg, item.sig))
+        .collect()
+}
+
+/// NIST FIPS 203 ML-KEM-768 keypair used for encrypted P2P transport and
+/// shielded note encryption to recipients without exposing static addresses.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KemKeypair {
+    /// 64-byte ML-KEM-768 seed (compact private decapsulation key).
+    pub seed: Vec<u8>,
+    /// Encoded ML-KEM-768 encapsulation (public) key bytes (1,184 bytes).
+    pub encapsulation_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for KemKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KemKeypair")
+            .field("ek_len", &self.encapsulation_key.len())
+            .finish()
+    }
+}
+
+impl KemKeypair {
+    pub fn generate() -> Result<Self> {
+        let seed = random_bytes::<64>()?;
+        Self::from_seed(&seed)
+    }
+
+    pub fn from_seed(seed: &[u8]) -> Result<Self> {
+        let arr: [u8; 64] = seed
+            .try_into()
+            .map_err(|_| anyhow!("ML-KEM-768 requires a 64-byte seed"))?;
+        let dk = DecapsulationKey::<MlKem768>::from_seed(arr.into());
+        let ek = dk.encapsulation_key().to_bytes().to_vec();
+        Ok(Self {
+            seed: seed.to_vec(),
+            encapsulation_key: ek,
+        })
+    }
+
+    /// Encapsulates a fresh 32-byte shared secret to `ek_bytes`, returning `(ciphertext, shared_secret)`.
+    /// Each call produces an IND-CCA2 indistinguishable ciphertext that cannot be correlated
+    /// with any other encapsulation to the same or a different recipient.
+    pub fn encapsulate(ek_bytes: &[u8]) -> Result<(Vec<u8>, [u8; 32])> {
+        let key_arr = ml_kem::Key::<EncapsulationKey<MlKem768>>::try_from(ek_bytes)
+            .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key length: {}", ek_bytes.len()))?;
+        let ek = EncapsulationKey::<MlKem768>::new(&key_arr)
+            .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key"))?;
+        let (ct, ss) = ek.encapsulate();
+        let ss_arr: [u8; 32] = ss
+            .as_slice()
+            .try_into()
+            .context("unexpected ML-KEM-768 shared secret size")?;
+        Ok((ct.to_vec(), ss_arr))
+    }
+
+    /// Decapsulates `ct_bytes` using this keypair's decapsulation key to recover the 32-byte shared secret.
+    pub fn decapsulate(&self, ct_bytes: &[u8]) -> Result<[u8; 32]> {
+        let arr: [u8; 64] = self
+            .seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("invalid ML-KEM-768 seed length"))?;
+        let dk = DecapsulationKey::<MlKem768>::from_seed(arr.into());
+        let ct = ml_kem::Ciphertext::<MlKem768>::try_from(ct_bytes)
+            .map_err(|_| anyhow!("invalid ML-KEM-768 ciphertext length: {}", ct_bytes.len()))?;
+        let ss = dk.decapsulate(&ct);
+        let ss_arr: [u8; 32] = ss
+            .as_slice()
+            .try_into()
+            .context("unexpected ML-KEM-768 shared secret size")?;
+        Ok(ss_arr)
+    }
+}

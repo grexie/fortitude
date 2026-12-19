@@ -1,0 +1,12 @@
+package fort:contract@0.1.0;
+
+/// Fortitude (FORT) deterministic integer-only smart contract world.
+world contract {
+    import solid:chain-state/kv@0.1.0;
+    import solid:crypto-pq/primitives@0.1.0;
+    import solid:chain-ctx/context@0.1.0;
+
+    /// Deterministic contract entrypoint. Receives arbitrary call payload bytes
+    /// and returns output bytes or a revert reason string.
+    export execute: func(payload: list<u8>) -> result<list<u8>, string>;
+}
