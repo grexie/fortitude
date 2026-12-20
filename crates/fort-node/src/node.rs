@@ -1,8 +1,8 @@
 use crate::archive::{BlockArchiver, NoopArchiver};
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
-    execute_block, execute_block_staged, parallel_pre_verify, BlockExecutionOutput,
-    ProposerTipPolicy,
+    execute_block, execute_block_staged_with_sponsorship, parallel_pre_verify_with_policy,
+    BlockExecutionOutput, ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
 use crate::types::{
@@ -33,6 +33,9 @@ pub const DEFAULT_MAX_MEMPOOL_BYTES: usize = 32 * 1024 * 1024;
 pub struct SignerStatusSummary {
     pub validator: String,
     pub durable_signer: bool,
+    pub lock_fenced: bool,
+    pub fencing_token: Option<u64>,
+    pub lease_holder_id: Option<String>,
     pub signer_initialized: bool,
     pub signed_count: usize,
     pub highest_signed_height: Option<u64>,
@@ -414,6 +417,8 @@ impl FortNode {
     pub fn signer_status_summary(&self) -> Result<SignerStatusSummary> {
         let validator = self.validator_address();
         let durable_signer = self.provider.is_durable_signer();
+        let fencing = self.provider.signer_fencing_info();
+        let lock_fenced = durable_signer && fencing.is_some();
         let signer_initialized = self
             .provider
             .is_signer_initialized(self.config.chain_id, &validator)?;
@@ -425,6 +430,9 @@ impl FortNode {
         Ok(SignerStatusSummary {
             validator: validator.to_bech32m(),
             durable_signer,
+            lock_fenced,
+            fencing_token: fencing.as_ref().map(|(_, t)| *t),
+            lease_holder_id: fencing.map(|(h, _)| h),
             signer_initialized,
             signed_count,
             highest_signed_height: last.map(|(h, _)| *h),
@@ -433,6 +441,37 @@ impl FortNode {
             build_git_sha: option_env!("FORT_GIT_SHA").map(str::to_string),
             image_digest: std::env::var("FORT_IMAGE_DIGEST").ok().filter(|s| !s.trim().is_empty()),
         })
+    }
+
+    /// Returns the durable per-peer certificate sync cursor (`[A07]`).
+    pub fn cert_sync_peer_cursor(&self, peer_base_url: &str) -> u64 {
+        let key = peer_base_url.trim_end_matches('/');
+        self.provider
+            .get_chain_meta()
+            .ok()
+            .and_then(|m| m.cert_sync_peer_cursors.get(key).copied())
+            .unwrap_or(0)
+    }
+
+    /// Persists the durable per-peer certificate sync cursor inside `ChainMeta` without affecting
+    /// cross-validator `manifest_hash` (`[A07]`).
+    pub fn set_cert_sync_peer_cursor(&self, peer_base_url: &str, cursor: u64) -> Result<()> {
+        let key = peer_base_url.trim_end_matches('/').to_string();
+        let mut meta = self.provider.get_chain_meta()?;
+        let cur = meta.cert_sync_peer_cursors.get(&key).copied().unwrap_or(0);
+        if cursor > cur {
+            meta.cert_sync_peer_cursors.insert(key, cursor);
+            if cursor > meta.cert_sync_cursor {
+                meta.cert_sync_cursor = cursor;
+            }
+            self.provider.commit_chain_meta(meta)?;
+        }
+        Ok(())
+    }
+
+    /// Registers or replaces a FIP-103 fee-sponsor budget durably (`[A15]`).
+    pub fn register_sponsor_budget(&self, budget: fort_state::SponsorBudget) -> Result<()> {
+        self.provider.register_sponsor_budget(budget)
     }
 
     /// Returns a bounded page of persisted finality certificate heights strictly above `after_height`
@@ -1237,7 +1276,7 @@ impl FortNode {
 
         // Stage execution WITHOUT mutating SQLite or RAM, verify ALL roots/receipts/fees FIRST,
         // then commit ledger + ChainMeta + block + receipts in ONE atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged(
+        let (exec_out, mut batch) = execute_block_staged_with_sponsorship(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -1250,6 +1289,7 @@ impl FortNode {
             active_params.max_tx_gas,
             allow_shielded,
             active_params.shielded_only,
+            active_params.allow_fee_sponsorship,
             tip_policy,
         )
         .await?;
@@ -1299,6 +1339,8 @@ impl FortNode {
             signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
             note_tree_epoch: prev_meta.note_tree_epoch,
             retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
+            cert_sync_cursor: prev_meta.cert_sync_cursor,
+            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
         };
         batch.meta = Some(new_meta);
         if self.config.max_retained_blocks > 0 {
@@ -1510,7 +1552,45 @@ impl FortNode {
         }
 
         let allow_shielded = self.config.allow_shielded;
-        let outcomes = parallel_pre_verify(
+        if let TxKind::Shielded(ref s) = tx.body.kind {
+            if let Some(ref sp) = s.fee_sponsor {
+                if !active_params.allow_fee_sponsorship {
+                    return Err(anyhow!(
+                        "FIP-103 fee sponsorship is inactive at protocol v{}",
+                        active_params.protocol_version
+                    ));
+                }
+                let cur_h = self.latest_height();
+                if sp.expiry_height <= cur_h || sp.expiry_height > cur_h.saturating_add(64) {
+                    return Err(anyhow!(
+                        "FIP-103 sponsor expiry_height {} outside ({cur_h}, {}]",
+                        sp.expiry_height,
+                        cur_h.saturating_add(64)
+                    ));
+                }
+                if self.provider.has_sponsor_nonce(&sp.sponsor_id, sp.sponsor_nonce)? {
+                    return Err(anyhow!("FIP-103 sponsor nonce already consumed"));
+                }
+                let budget = self
+                    .provider
+                    .get_sponsor_budget(&sp.sponsor_id)?
+                    .ok_or_else(|| anyhow!("FIP-103 unknown sponsor_id"))?;
+                if sp.max_sponsored_fee > budget.max_fee_per_tx {
+                    return Err(anyhow!(
+                        "FIP-103 max_sponsored_fee {} exceeds sponsor cap {}",
+                        sp.max_sponsored_fee,
+                        budget.max_fee_per_tx
+                    ));
+                }
+                if sp.max_sponsored_fee > budget.remaining_budget {
+                    return Err(anyhow!("FIP-103 insufficient sponsor remaining budget"));
+                }
+                if budget.epoch_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
+                    return Err(anyhow!("FIP-103 sponsor epoch spending cap exceeded"));
+                }
+            }
+        }
+        let outcomes = parallel_pre_verify_with_policy(
             std::slice::from_ref(&tx),
             self.config.chain_id,
             self.config.genesis_hash,
@@ -1518,6 +1598,7 @@ impl FortNode {
             gas_cap,
             allow_shielded,
             active_params.shielded_only,
+            active_params.allow_fee_sponsorship,
         );
         if let Some(out) = outcomes.first() {
             if !out.valid {
@@ -1805,7 +1886,7 @@ impl FortNode {
 
         // Stage execution WITHOUT committing yet so ledger + ChainMeta + block + receipts commit
         // in ONE single crash-safe atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged(
+        let (exec_out, mut batch) = execute_block_staged_with_sponsorship(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -1818,6 +1899,7 @@ impl FortNode {
             active_params.max_tx_gas,
             allow_shielded,
             active_params.shielded_only,
+            active_params.allow_fee_sponsorship,
             tip_policy,
         )
         .await?;
@@ -1900,6 +1982,8 @@ impl FortNode {
             signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
             note_tree_epoch: prev_meta.note_tree_epoch,
             retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
+            cert_sync_cursor: prev_meta.cert_sync_cursor,
+            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
         };
 
         let block = Block {

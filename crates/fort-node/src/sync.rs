@@ -296,6 +296,9 @@ async fn handle_sync_req(
                 "signed_count": signer.as_ref().map(|s| s.signed_count),
                 "highest_signed_height": signer.as_ref().and_then(|s| s.highest_signed_height),
                 "highest_signed_block_hash": signer.as_ref().and_then(|s| s.highest_signed_block_hash.clone()),
+                "lock_fenced": signer.as_ref().map(|s| s.lock_fenced).unwrap_or(false),
+                "fencing_token": signer.as_ref().and_then(|s| s.fencing_token),
+                "lease_holder_id": signer.as_ref().and_then(|s| s.lease_holder_id.clone()),
                 "build_git_sha": signer.as_ref().and_then(|s| s.build_git_sha.clone()),
                 "image_digest": signer.as_ref().and_then(|s| s.image_digest.clone()),
                 "note_tree_epoch": node.note_tree_epoch(),
@@ -354,6 +357,30 @@ async fn handle_sync_req(
     }
 
     // Historical finality certificate index replication (`[A02]`, paged `[A07]`)
+    if method == Method::GET && path == "/sync/certificates/heights" {
+        let mut after_height = 0u64;
+        let mut limit = 1000usize;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "after" || k == "after_height" {
+                    after_height = v.parse().unwrap_or(0);
+                } else if k == "limit" {
+                    limit = v.parse().unwrap_or(1000).clamp(1, 1000);
+                }
+            }
+        }
+        return match node.list_finality_certificate_heights_paged(after_height, limit) {
+            Ok((heights, count)) => json_resp(
+                StatusCode::OK,
+                json!({ "count": count, "heights": heights }),
+            ),
+            Err(e) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": e.to_string() }),
+            ),
+        };
+    }
+
     if method == Method::GET && path == "/sync/certificates" {
         let mut after_height = 0u64;
         let mut limit = 64usize;
@@ -813,24 +840,50 @@ async fn sync_upgrade_votes_from_peers(node: &FortNode, peer_urls: &[String]) {
     }
 }
 
-/// Replicates and independently validates the historical finality certificate index from
-/// agreeing consensus peers using bounded cursor pagination so followers, replicas, and RPCs
-/// preserve all historical signed checkpoints across bootstrap, migration, reopen, and task
-/// replacement (`[A02]`, `[A07]`).
+#[derive(serde::Deserialize)]
+struct CertHeightsPage {
+    #[allow(dead_code)]
+    count: u64,
+    heights: Vec<u64>,
+}
+
+/// Resumable, gap-aware, bounded historical finality certificate replication from agreeing
+/// consensus peers (`[A02]`, `[A07]`):
+/// - Persists per-peer sweep cursors inside `ChainMeta.cert_sync_peer_cursors` (survives restarts
+///   and SQLite reopen without altering cross-validator `manifest_hash`).
+/// - Strictly caps total fetched pages per invocation (`MAX_PAGES_PER_TICK = 16`, `PAGE_LIMIT = 64`)
+///   so work per sync tick stays bounded even on long chains.
+/// - Once sequential sweep reaches peer EOF, performs a bounded gap-repair pass comparing peer
+///   height pages against local persisted heights to close any holes left by out-of-order tips,
+///   restarts, or incomplete peer subsets.
 async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[String]) {
     const PAGE_LIMIT: usize = 64;
     const MAX_PAGES_PER_TICK: usize = 16;
+    const HEIGHT_PAGE_LIMIT: usize = 1000;
+    const MAX_HEIGHT_PAGES: usize = 8;
+
+    let mut pages_used = 0usize;
+    let mut eof_peers: Vec<String> = Vec::new();
+
     for peer_url in peer_urls {
+        if pages_used >= MAX_PAGES_PER_TICK {
+            break;
+        }
         let base = peer_url.trim_end_matches('/');
-        let mut after = 0u64;
-        for _ in 0..MAX_PAGES_PER_TICK {
+        let mut after = node.cert_sync_peer_cursor(base);
+        let mut reached_eof = false;
+
+        while pages_used < MAX_PAGES_PER_TICK {
+            let prev_after = after;
             let ep = format!("{base}/sync/certificates?after={after}&limit={PAGE_LIMIT}");
+            pages_used += 1;
             let Ok(certs) =
                 fetch_json_bounded::<Vec<FinalityCertificate>>(&ep, 4 * 1024 * 1024).await
             else {
                 break;
             };
             if certs.is_empty() {
+                reached_eof = true;
                 break;
             }
             let page_len = certs.len();
@@ -841,10 +894,107 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                 }
                 let _ = node.import_verified_finality_certificate(c);
             }
-            if page_len < PAGE_LIMIT || max_h <= after {
+            if max_h > prev_after {
+                after = max_h;
+                let _ = node.set_cert_sync_peer_cursor(base, after);
+            }
+            if page_len < PAGE_LIMIT || max_h <= prev_after {
+                reached_eof = true;
                 break;
             }
-            after = max_h;
+        }
+
+        if reached_eof {
+            eof_peers.push(base.to_string());
+        }
+    }
+
+    // Bounded gap-repair pass across peers whose sequential sweep reached EOF (`[A07]`).
+    if pages_used < MAX_PAGES_PER_TICK && !eof_peers.is_empty() {
+        let mut local_heights: HashSet<u64> = HashSet::new();
+        let mut lh_after = 0u64;
+        for _ in 0..MAX_HEIGHT_PAGES {
+            let Ok((page, _)) = node.list_finality_certificate_heights_paged(lh_after, HEIGHT_PAGE_LIMIT) else {
+                break;
+            };
+            if page.is_empty() {
+                break;
+            }
+            let plen = page.len();
+            for h in page {
+                local_heights.insert(h);
+                if h > lh_after {
+                    lh_after = h;
+                }
+            }
+            if plen < HEIGHT_PAGE_LIMIT {
+                break;
+            }
+        }
+
+        'repair: for base in eof_peers {
+            if pages_used >= MAX_PAGES_PER_TICK {
+                break;
+            }
+            let mut missing_heights: Vec<u64> = Vec::new();
+            let mut ph_after = 0u64;
+            for _ in 0..MAX_HEIGHT_PAGES {
+                let hp_url = format!("{base}/sync/certificates/heights?after={ph_after}&limit={HEIGHT_PAGE_LIMIT}");
+                let Ok(hp) = fetch_json_bounded::<CertHeightsPage>(&hp_url, 1024 * 1024).await else {
+                    break;
+                };
+                if hp.heights.is_empty() {
+                    break;
+                }
+                let plen = hp.heights.len();
+                for h in hp.heights {
+                    if !local_heights.contains(&h) {
+                        missing_heights.push(h);
+                    }
+                    if h > ph_after {
+                        ph_after = h;
+                    }
+                }
+                if plen < HEIGHT_PAGE_LIMIT {
+                    break;
+                }
+            }
+
+            let mut idx = 0usize;
+            while idx < missing_heights.len() && pages_used < MAX_PAGES_PER_TICK {
+                let target_h = missing_heights[idx];
+                if local_heights.contains(&target_h) {
+                    idx += 1;
+                    continue;
+                }
+                let after = target_h.saturating_sub(1);
+                let ep = format!("{base}/sync/certificates?after={after}&limit={PAGE_LIMIT}");
+                pages_used += 1;
+                let Ok(certs) =
+                    fetch_json_bounded::<Vec<FinalityCertificate>>(&ep, 4 * 1024 * 1024).await
+                else {
+                    break;
+                };
+                if certs.is_empty() {
+                    break;
+                }
+                let mut progressed = false;
+                for c in certs {
+                    let ch = c.height;
+                    if node.import_verified_finality_certificate(c).is_ok() {
+                        local_heights.insert(ch);
+                        if ch >= target_h {
+                            progressed = true;
+                        }
+                    }
+                }
+                if !progressed {
+                    idx += 1;
+                }
+                if pages_used >= MAX_PAGES_PER_TICK {
+                    break 'repair;
+                }
+            }
         }
     }
 }

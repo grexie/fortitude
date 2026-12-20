@@ -100,6 +100,7 @@ fn build_v5_shielded_tx(
             target_contract,
             deploy_salt,
             payload,
+            fee_sponsor: None,
         }),
     };
     let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
@@ -951,6 +952,7 @@ async fn a07_note_tree_epoch_rollover_and_bounded_perf() {
                 target_contract: None,
                 deploy_salt: None,
                 payload: vec![],
+                fee_sponsor: None,
             }),
         };
         let pi = body.shielded_public_inputs(node.genesis_hash()).unwrap();

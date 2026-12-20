@@ -219,6 +219,7 @@ impl TestnetFaucet {
                         target_contract: None,
                         deploy_salt: None,
                         payload: vec![],
+                        fee_sponsor: None,
                     }),
                 };
                 let pub_inputs = body
@@ -335,6 +336,7 @@ impl TestnetFaucet {
                         target_contract: Some(contract),
                         deploy_salt: None,
                         payload,
+                        fee_sponsor: None,
                     }),
                 };
                 let pub_inputs = body

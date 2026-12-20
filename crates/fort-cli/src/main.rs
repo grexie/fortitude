@@ -393,6 +393,7 @@ async fn main() -> Result<()> {
                     target_contract: None,
                     deploy_salt: None,
                     payload: vec![],
+                    fee_sponsor: None,
                 }),
             };
             let pub_inputs = body
@@ -482,6 +483,7 @@ async fn main() -> Result<()> {
                     target_contract: None,
                     deploy_salt: Some(deploy_salt),
                     payload: prepared.component_bytes,
+                    fee_sponsor: None,
                 }),
             };
             let pub_inputs = body
@@ -578,6 +580,7 @@ async fn main() -> Result<()> {
                     target_contract: Some(contract_addr),
                     deploy_salt: None,
                     payload,
+                    fee_sponsor: None,
                 }),
             };
             let pub_inputs = body
@@ -878,7 +881,9 @@ async fn main() -> Result<()> {
                         signed_count = att.signed_count,
                         highest_signed_height = ?att.highest_signed_height,
                         highest_signed_block_hash = att.highest_signed_block_hash.as_deref().unwrap_or("none"),
-                        lock_fenced = att.durable_signer,
+                        lock_fenced = att.lock_fenced,
+                        fencing_token = ?att.fencing_token,
+                        lease_holder_id = att.lease_holder_id.as_deref().unwrap_or("none"),
                         "A01 SIGNER ATTESTATION"
                     );
                 }
@@ -1017,6 +1022,7 @@ async fn main() -> Result<()> {
                                     target_contract,
                                     deploy_salt,
                                     payload,
+                                    fee_sponsor: None,
                                 }),
                             };
                             let pub_inputs = body
@@ -1276,7 +1282,47 @@ async fn main() -> Result<()> {
                 None
             };
 
-            tokio::signal::ctrl_c().await?;
+            // Cross-host signer fencing lease heartbeat (`[A01]`): renews lease inside SQLite &
+            // atomic lease file; exits immediately if another writer superseded this fencing token!
+            let lease_handle = if node.is_durable_signer() {
+                let n = node.clone();
+                let ttl_ms = std::env::var("FORT_SIGNER_LEASE_TTL_MS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|v| *v >= 500)
+                    .unwrap_or(15_000);
+                let interval_ms = (ttl_ms / 3).clamp(500, 5_000);
+                Some(tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+                    ticker.tick().await;
+                    loop {
+                        ticker.tick().await;
+                        if let Err(e) = n.provider().refresh_signer_lease() {
+                            tracing::error!("A01 SIGNER FENCING LOST — exiting immediately: {e}");
+                            std::process::exit(75);
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await?;
+            }
+            if let Some(h) = lease_handle {
+                h.abort();
+            }
             if let Some(h) = follower_handle {
                 h.abort();
             }

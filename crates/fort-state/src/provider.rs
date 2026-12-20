@@ -94,6 +94,14 @@ pub struct ChainMeta {
     /// ensuring notes created in earlier epochs remain spendable after rollover.
     #[serde(default)]
     pub retained_epoch_note_roots: Vec<[u8; 32]>,
+    /// Local-only durable historical certificate sync watermark (highest verified contiguous sweep height).
+    /// Intentionally excluded from `ChainMeta::commitment()` so cross-validator `manifest_hash` is unchanged (`[A07]`).
+    #[serde(default)]
+    pub cert_sync_cursor: u64,
+    /// Local-only per-peer durable certificate sync cursors keyed by normalized peer base URL (`[A07]`).
+    /// Intentionally excluded from `ChainMeta::commitment()`.
+    #[serde(default)]
+    pub cert_sync_peer_cursors: BTreeMap<String, u64>,
 }
 
 impl Default for ChainMeta {
@@ -113,6 +121,8 @@ impl Default for ChainMeta {
             signed_checkpoint_hashes: BTreeMap::new(),
             note_tree_epoch: 0,
             retained_epoch_note_roots: Vec::new(),
+            cert_sync_cursor: 0,
+            cert_sync_peer_cursors: BTreeMap::new(),
         }
     }
 }
@@ -226,6 +236,16 @@ impl FullStateSnapshot {
     }
 }
 
+/// Registered FIP-103 fee-sponsor budget stored durably in ledger state (`[A15]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SponsorBudget {
+    pub sponsor_id: [u8; 32],
+    pub remaining_budget: u128,
+    pub max_fee_per_tx: u128,
+    pub max_spend_per_epoch: u128,
+    pub epoch_spent: u128,
+}
+
 /// Atomic changeset produced by a single transaction or block.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateWriteBatch {
@@ -238,6 +258,12 @@ pub struct StateWriteBatch {
     pub nullifiers: Vec<[u8; 32]>,
     /// Newly created shielded notes `(commitment, encrypted_note)`.
     pub new_notes: Vec<([u8; 32], EncryptedNote)>,
+    /// Optional FIP-103 sponsor budget updates committed atomically with the block (`[A15]`).
+    #[serde(default)]
+    pub sponsor_updates: BTreeMap<[u8; 32], SponsorBudget>,
+    /// Newly consumed FIP-103 sponsor nonces `(sponsor_id, nonce)` committed atomically (`[A15]`).
+    #[serde(default)]
+    pub sponsor_nonces: Vec<([u8; 32], u64)>,
     /// Optional updated durable chain metadata committed in the SAME atomic transaction (`[P0-03]`).
     pub meta: Option<ChainMeta>,
     /// Optional serialized `(height, block_json, Vec<(tx_hash, receipt_json)>)` committed in the
@@ -259,6 +285,10 @@ impl StateWriteBatch {
         }
         self.nullifiers.extend(other.nullifiers);
         self.new_notes.extend(other.new_notes);
+        for (id, b) in other.sponsor_updates {
+            self.sponsor_updates.insert(id, b);
+        }
+        self.sponsor_nonces.extend(other.sponsor_nonces);
         if let Some(m) = other.meta {
             self.meta = Some(m);
         }
@@ -366,6 +396,27 @@ pub trait StateProvider: Send + Sync {
     fn is_durable_signer(&self) -> bool {
         false
     }
+    /// Returns `(holder_id, fencing_token)` when a cross-host fencing lease is active (`[A01]`).
+    fn signer_fencing_info(&self) -> Option<(String, u64)> {
+        None
+    }
+    /// Renews the cross-host signer fencing lease and returns the active `fencing_token`,
+    /// failing closed if another writer superseded this lease (`[A01]`).
+    fn refresh_signer_lease(&self) -> Result<u64> {
+        Ok(0)
+    }
+    /// Returns the registered FIP-103 fee-sponsor budget, if any (`[A15]`).
+    fn get_sponsor_budget(&self, _sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
+        Ok(None)
+    }
+    /// Returns `true` if `(sponsor_id, nonce)` has already been consumed (`[A15]`).
+    fn has_sponsor_nonce(&self, _sponsor_id: &[u8; 32], _nonce: u64) -> Result<bool> {
+        Ok(false)
+    }
+    /// Registers or replaces a FIP-103 fee-sponsor budget durably (`[A15]`).
+    fn register_sponsor_budget(&self, _budget: SponsorBudget) -> Result<()> {
+        bail!("sponsor budgets unsupported by this provider")
+    }
     /// Current versioned note-tree epoch (`[A07]`).
     fn note_tree_epoch(&self) -> u64 {
         self.get_chain_meta().map(|m| m.note_tree_epoch).unwrap_or(0)
@@ -424,6 +475,12 @@ struct MemoryStateInner {
     notes: Vec<ShieldedNoteRecord>,
     /// Historical epoch notes archived during deterministic automatic rollover (RAM provider `[A07]`).
     historical_epoch_notes: BTreeMap<u64, Vec<ShieldedNoteRecord>>,
+    /// Cached Merkle trees for archived RAM epochs for `O(depth)` witness recovery (`[A07]`).
+    historical_epoch_trees: BTreeMap<u64, NoteCommitmentTree>,
+    /// Registered FIP-103 fee-sponsor budgets (`[A15]`).
+    sponsor_budgets: BTreeMap<[u8; 32], SponsorBudget>,
+    /// Consumed FIP-103 sponsor nonces `(sponsor_id, nonce)` (`[A15]`).
+    sponsor_used_nonces: BTreeSet<([u8; 32], u64)>,
     /// Deterministic note-tree capacity per epoch (`DEFAULT_NOTE_TREE_EPOCH_CAPACITY = 2^20`, `[A07]`).
     note_tree_epoch_capacity: u64,
     known_note_roots: BTreeSet<[u8; 32]>,
@@ -452,6 +509,9 @@ impl Default for MemoryStateInner {
             note_tree: NoteCommitmentTree::default(),
             notes: Vec::new(),
             historical_epoch_notes: BTreeMap::new(),
+            historical_epoch_trees: BTreeMap::new(),
+            sponsor_budgets: BTreeMap::new(),
+            sponsor_used_nonces: BTreeSet::new(),
             note_tree_epoch_capacity: DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -541,6 +601,12 @@ impl MemoryStateInner {
         }
 
         let cap = self.note_tree_epoch_capacity.max(1);
+        for (id, b) in &batch.sponsor_updates {
+            self.sponsor_budgets.insert(*id, b.clone());
+        }
+        for &(id, nonce) in &batch.sponsor_nonces {
+            self.sponsor_used_nonces.insert((id, nonce));
+        }
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
         for (cm, enc) in &batch.new_notes {
@@ -555,9 +621,12 @@ impl MemoryStateInner {
                 }
                 self.record_note_root(archived_root);
                 let archived_notes = std::mem::take(&mut self.notes);
+                let archived_tree = std::mem::replace(&mut self.note_tree, NoteCommitmentTree::default());
                 if retain_historical_in_ram {
                     self.historical_epoch_notes
                         .insert(archived_epoch, archived_notes.clone());
+                    self.historical_epoch_trees
+                        .insert(archived_epoch, archived_tree);
                 }
                 rollovers.push(ArchivedEpochRollover {
                     epoch: archived_epoch,
@@ -567,7 +636,6 @@ impl MemoryStateInner {
                     internal_levels,
                 });
                 self.meta.note_tree_epoch = self.meta.note_tree_epoch.saturating_add(1);
-                self.note_tree = NoteCommitmentTree::default();
                 let fresh_root = self.note_tree.root();
                 self.record_note_root(fresh_root);
                 appended_active_notes.clear();
@@ -1024,6 +1092,19 @@ impl StateProvider for MemoryStateProvider {
             .unwrap_or_default())
     }
 
+    fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
+        Ok(self.inner.read().unwrap().sponsor_budgets.get(sponsor_id).cloned())
+    }
+
+    fn has_sponsor_nonce(&self, sponsor_id: &[u8; 32], nonce: u64) -> Result<bool> {
+        Ok(self.inner.read().unwrap().sponsor_used_nonces.contains(&(*sponsor_id, nonce)))
+    }
+
+    fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
+        self.inner.write().unwrap().sponsor_budgets.insert(budget.sponsor_id, budget);
+        Ok(())
+    }
+
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
         let guard = self.inner.read().unwrap();
         let mut cloned = MemoryStateInner {
@@ -1037,6 +1118,9 @@ impl StateProvider for MemoryStateProvider {
             note_tree: guard.note_tree.clone(),
             notes: Vec::new(),
             historical_epoch_notes: BTreeMap::new(),
+            historical_epoch_trees: BTreeMap::new(),
+            sponsor_budgets: guard.sponsor_budgets.clone(),
+            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -1098,11 +1182,15 @@ impl StateProvider for MemoryStateProvider {
                 .merkle_path(local_index)
                 .map(|p| (p, guard.note_tree.root())));
         }
+        if let Some(tree) = guard.historical_epoch_trees.get(&epoch) {
+            let root = tree.root();
+            return Ok(tree.merkle_path(local_index).map(|p| (p, root)));
+        }
         let Some(notes) = guard.historical_epoch_notes.get(&epoch) else {
             return Ok(None);
         };
         let leaves: Vec<[u8; 32]> = notes.iter().map(|n| n.commitment).collect();
-        let tree = NoteCommitmentTree::from_leaves(leaves);
+        let tree = NoteCommitmentTree::from_leaves_fast(leaves);
         let root = tree.root();
         Ok(tree.merkle_path(local_index).map(|p| (p, root)))
     }
@@ -1115,11 +1203,14 @@ impl StateProvider for MemoryStateProvider {
             guard.meta.retained_epoch_note_roots.push(archived_root);
         }
         let archived_notes = std::mem::take(&mut guard.notes);
+        let archived_tree = std::mem::replace(&mut guard.note_tree, NoteCommitmentTree::default());
         guard
             .historical_epoch_notes
             .insert(archived_epoch, archived_notes);
+        guard
+            .historical_epoch_trees
+            .insert(archived_epoch, archived_tree);
         guard.meta.note_tree_epoch = guard.meta.note_tree_epoch.saturating_add(1);
-        guard.note_tree = NoteCommitmentTree::default();
         let new_root = guard.note_tree.root();
         guard.record_note_root(archived_root);
         guard.record_note_root(new_root);
@@ -1178,8 +1269,13 @@ impl StateProvider for MemoryStateProvider {
         next.initialized_signers = guard.initialized_signers.clone();
         next.finality_certs = guard.finality_certs.clone();
         next.historical_epoch_notes = guard.historical_epoch_notes.clone();
+        next.historical_epoch_trees = guard.historical_epoch_trees.clone();
+        next.sponsor_budgets = guard.sponsor_budgets.clone();
+        next.sponsor_used_nonces = guard.sponsor_used_nonces.clone();
         next.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
         next.meta.signed_checkpoint_hashes = guard.meta.signed_checkpoint_hashes.clone();
+        next.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
+        next.meta.cert_sync_peer_cursors = guard.meta.cert_sync_peer_cursors.clone();
         *guard = next;
         Ok(computed)
     }
@@ -1436,13 +1532,151 @@ impl SignerWatermarkSidecar {
 /// Maintains an independent, single-writer-fenced (`<db>.signer.lock`) durable signer watermark
 /// store (dedicated untouched SQLite table + O(1) append-only NDJSON WAL `<db>.signer.json` with
 /// crash-safe compaction) that survives snapshot import, restart, AND ledger database replacement (`[A01]`, `[A07]`).
+/// Number of 32-byte Merkle hashes packed per SQLite row in `historical_epoch_node_chunks` (`[A07]`).
+/// `4096 * 32 = 128 KiB` keeps a full `2^20 = 1,048,576`-note epoch to ~512 rows total!
+const HISTORICAL_EPOCH_CHUNK_NODES: usize = 4_096;
+/// Default cross-host signer fencing lease TTL (`15s`, overridable via `FORT_SIGNER_LEASE_TTL_MS`, `[A01]`).
+const DEFAULT_SIGNER_LEASE_TTL_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignerLeaseRecord {
+    holder_id: String,
+    fencing_token: u64,
+    acquired_ms: u64,
+    heartbeat_ms: u64,
+    ttl_ms: u64,
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn read_lease_file(path: &Path) -> Result<Option<SignerLeaseRecord>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read signer lease {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let rec: SignerLeaseRecord = serde_json::from_str(&raw)
+        .with_context(|| format!("corrupt signer lease JSON at {}", path.display()))?;
+    Ok(Some(rec))
+}
+
+fn write_lease_file_atomic(path: &Path, rec: &SignerLeaseRecord) -> Result<()> {
+    use std::io::Write;
+    let tmp = std::path::PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    let bytes = serde_json::to_vec(rec)?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to open temp signer lease {}", tmp.display()))?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to atomically replace signer lease {}", path.display()))?;
+    Ok(())
+}
+
+fn default_holder_id() -> String {
+    if let Ok(custom) = std::env::var("FORT_SIGNER_HOLDER_ID") {
+        let t = custom.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
+        .unwrap_or_else(|_| "local".to_string());
+    let nonce = fort_crypto::random_bytes::<6>().unwrap_or([0u8; 6]);
+    format!("{host}:{}:{}", std::process::id(), hex::encode(nonce))
+}
+
+fn configured_lease_ttl_ms() -> u64 {
+    std::env::var("FORT_SIGNER_LEASE_TTL_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 500)
+        .unwrap_or(DEFAULT_SIGNER_LEASE_TTL_MS)
+}
+
+fn write_chunked_epoch_levels(
+    tx: &rusqlite::Transaction<'_>,
+    epoch: u64,
+    all_levels: &[Vec<[u8; 32]>],
+) -> Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO historical_epoch_node_chunks (epoch, depth, chunk_idx, hashes) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for depth in 0..NOTE_TREE_DEPTH {
+        let Some(level) = all_levels.get(depth) else {
+            break;
+        };
+        if level.is_empty() {
+            continue;
+        }
+        for (chunk_idx, chunk) in level.chunks(HISTORICAL_EPOCH_CHUNK_NODES).enumerate() {
+            let mut blob = Vec::with_capacity(chunk.len() * 32);
+            for h in chunk {
+                blob.extend_from_slice(h);
+            }
+            stmt.execute(params![epoch as i64, depth as i64, chunk_idx as i64, blob])?;
+        }
+    }
+    Ok(())
+}
+
 pub struct SqliteStateProvider {
     conn: Mutex<Connection>,
     cache: MemoryStateProvider,
     signer_sidecar_path: Option<std::path::PathBuf>,
+    signer_lease_path: Option<std::path::PathBuf>,
+    lease_holder_id: Option<String>,
+    lease_fencing_token: Mutex<u64>,
+    lease_acquired_ms: u64,
+    lease_ttl_ms: u64,
     signer_wal_lines: Mutex<usize>,
     /// Exclusive OS file lock fencing a single active writer per validator DB (`[A01]`).
     _signer_lock: Option<std::fs::File>,
+}
+
+impl Drop for SqliteStateProvider {
+    fn drop(&mut self) {
+        // Release cross-host lease heartbeat cleanly on graceful shutdown (in BOTH lease file and
+        // SQLite table) so replacement restarts immediately while keeping monotonic `fencing_token`
+        // intact inside SQLite (`[A01]`). SIGKILL skips Drop, leaving the lease fenced until TTL.
+        if let (Some(ref path), Some(ref holder)) = (&self.signer_lease_path, &self.lease_holder_id)
+        {
+            let token = *self.lease_fencing_token.lock().unwrap();
+            if let Ok(conn) = self.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE validator_signer_lease SET heartbeat_ms = 0 WHERE id = 1 AND holder_id = ?1 AND fencing_token = ?2",
+                    params![holder, token as i64],
+                );
+            }
+            if let Ok(Some(cur)) = read_lease_file(path) {
+                if cur.holder_id == *holder && cur.fencing_token == token {
+                    let released = SignerLeaseRecord {
+                        holder_id: holder.clone(),
+                        fencing_token: token,
+                        acquired_ms: cur.acquired_ms,
+                        heartbeat_ms: 0,
+                        ttl_ms: cur.ttl_ms,
+                    };
+                    let _ = write_lease_file_atomic(path, &released);
+                }
+            }
+        }
+    }
 }
 
 impl SqliteStateProvider {
@@ -1469,20 +1703,100 @@ impl SqliteStateProvider {
                 lock_path.display()
             )
         })?;
+        // Check cross-host lease file BEFORE opening SQLite (`[A01]`).
+        let lease_path = std::path::PathBuf::from(format!("{}.signer.lease.json", p.display()));
+        let holder_id = default_holder_id();
+        let ttl_ms = configured_lease_ttl_ms();
+        let now_ms = unix_now_ms();
+        let mut prev_token = 0u64;
+        if let Some(existing) = read_lease_file(&lease_path)? {
+            prev_token = prev_token.max(existing.fencing_token);
+            let active_until = existing.heartbeat_ms.saturating_add(existing.ttl_ms);
+            if existing.heartbeat_ms > 0
+                && existing.holder_id != holder_id
+                && now_ms < active_until
+            {
+                bail!(
+                    "cross-host signer lease held by '{}' (token={}, expires in {}ms)",
+                    existing.holder_id,
+                    existing.fencing_token,
+                    active_until.saturating_sub(now_ms)
+                );
+            }
+        }
         let conn = Connection::open(p).context("failed to open SQLite state DB")?;
         let sidecar = std::path::PathBuf::from(format!("{}.signer.json", p.display()));
-        Self::init_with_conn(conn, Some(sidecar), Some(lock_file))
+        Self::init_with_conn_and_lease(
+            conn,
+            Some(sidecar),
+            Some(lock_file),
+            Some((lease_path, holder_id, prev_token, ttl_ms, now_ms)),
+        )
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
-        Self::init_with_conn(conn, None, None)
+        Self::init_with_conn_and_lease(conn, None, None, None)
     }
 
-    fn init_with_conn(
+    /// Fast bottom-up seeding & atomic chunked rollover of an entire note-tree epoch (used for
+    /// full `2^20 = 1,048,576`-note rollover, cold reopen, and witness tail benchmarks — `[A07]`).
+    pub fn seed_and_rollover_epoch_fast(&self, leaves: Vec<[u8; 32]>) -> Result<(u64, [u8; 32])> {
+        let leaf_count = leaves.len() as u64;
+        let tree = NoteCommitmentTree::from_leaves_fast(leaves);
+        let archived_root = tree.root();
+        let mut guard = self.cache.inner.write().unwrap();
+        let archived_epoch = guard.meta.note_tree_epoch;
+        let mut next_meta = guard.meta.clone();
+        if !next_meta.retained_epoch_note_roots.contains(&archived_root) {
+            next_meta.retained_epoch_note_roots.push(archived_root);
+        }
+        next_meta.note_tree_epoch = next_meta.note_tree_epoch.saturating_add(1);
+        let new_tree = NoteCommitmentTree::default();
+        let new_root = new_tree.root();
+        let meta_json = serde_json::to_string(&next_meta)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
+                params![archived_epoch as i64, leaf_count as i64, archived_root.as_slice()],
+            )?;
+            write_chunked_epoch_levels(&tx, archived_epoch, tree.levels())?;
+            tx.execute("DELETE FROM shielded_notes", [])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
+                params![archived_root.as_slice()],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
+                params![new_root.as_slice()],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
+                params![meta_json],
+            )?;
+            tx.commit()?;
+        }
+        guard.meta = next_meta;
+        guard.notes.clear();
+        guard.note_tree = new_tree;
+        guard.record_note_root(archived_root);
+        guard.record_note_root(new_root);
+        guard.roots.note_root = new_root;
+        guard.roots.state_root = compute_unified_state_root(
+            &guard.roots.accounts_root,
+            &guard.roots.note_root,
+            &guard.roots.nullifier_root,
+        );
+        Ok((guard.meta.note_tree_epoch, archived_root))
+    }
+
+    fn init_with_conn_and_lease(
         conn: Connection,
         signer_sidecar_path: Option<std::path::PathBuf>,
         signer_lock: Option<std::fs::File>,
+        lease_init: Option<(std::path::PathBuf, String, u64, u64, u64)>,
     ) -> Result<Self> {
         conn.execute_batch(
             r#"
@@ -1563,6 +1877,29 @@ impl SqliteStateProvider {
                 node_index INTEGER NOT NULL,
                 hash BLOB NOT NULL,
                 PRIMARY KEY (epoch, depth, node_index)
+            );
+            CREATE TABLE IF NOT EXISTS historical_epoch_node_chunks (
+                epoch INTEGER NOT NULL,
+                depth INTEGER NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                hashes BLOB NOT NULL,
+                PRIMARY KEY (epoch, depth, chunk_idx)
+            );
+            CREATE TABLE IF NOT EXISTS validator_signer_lease (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                holder_id TEXT NOT NULL,
+                fencing_token INTEGER NOT NULL,
+                acquired_ms INTEGER NOT NULL,
+                heartbeat_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sponsor_budgets (
+                sponsor_id BLOB PRIMARY KEY,
+                budget_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sponsor_used_nonces (
+                sponsor_id BLOB NOT NULL,
+                nonce INTEGER NOT NULL,
+                PRIMARY KEY (sponsor_id, nonce)
             );
             "#,
         )
@@ -1655,7 +1992,7 @@ impl SqliteStateProvider {
                     encrypted_note,
                 });
             }
-            inner.note_tree = NoteCommitmentTree::from_leaves(leaves);
+            inner.note_tree = NoteCommitmentTree::from_leaves_fast(leaves);
 
             // Preserve chronological insertion order for `note_roots`!
             inner.known_note_roots.clear();
@@ -1773,6 +2110,34 @@ impl SqliteStateProvider {
                 }
             }
 
+            // Load durable FIP-103 fee-sponsor budgets and consumed nonces (`[A15]`).
+            {
+                let mut stmt = conn.prepare("SELECT sponsor_id, budget_json FROM sponsor_budgets")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id_b, bjson) = row?;
+                    if let Ok(id) = <[u8; 32]>::try_from(id_b) {
+                        if let Ok(budget) = serde_json::from_str::<SponsorBudget>(&bjson) {
+                            inner.sponsor_budgets.insert(id, budget);
+                        }
+                    }
+                }
+            }
+            {
+                let mut stmt = conn.prepare("SELECT sponsor_id, nonce FROM sponsor_used_nonces")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? as u64))
+                })?;
+                for row in rows {
+                    let (id_b, nonce) = row?;
+                    if let Ok(id) = <[u8; 32]>::try_from(id_b) {
+                        inner.sponsor_used_nonces.insert((id, nonce));
+                    }
+                }
+            }
+
             let mut all_addrs: BTreeSet<Address> = inner.accounts.keys().copied().collect();
             for addr in inner.storage_tries.keys() {
                 all_addrs.insert(*addr);
@@ -1812,13 +2177,111 @@ impl SqliteStateProvider {
             )?;
         }
 
+        // Claim monotonic cross-host fencing lease in BOTH SQLite and atomic lease file (`[A01]`).
+        let (signer_lease_path, lease_holder_id, lease_fencing_token, lease_acquired_ms, lease_ttl_ms) =
+            if let Some((lease_path, holder_id, file_prev_token, ttl_ms, now_ms)) = lease_init {
+                let db_row: Option<(String, u64, u64)> = conn
+                    .query_row(
+                        "SELECT holder_id, fencing_token, heartbeat_ms FROM validator_signer_lease WHERE id = 1",
+                        [],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)),
+                    )
+                    .optional()?;
+                let mut prev_token = file_prev_token;
+                if let Some((db_holder, db_token, db_hb)) = db_row {
+                    prev_token = prev_token.max(db_token);
+                    let active_until = db_hb.saturating_add(ttl_ms);
+                    if db_hb > 0 && db_holder != holder_id && now_ms < active_until {
+                        bail!(
+                            "cross-host SQLite signer lease held by '{}' (token={}, expires in {}ms)",
+                            db_holder,
+                            db_token,
+                            active_until.saturating_sub(now_ms)
+                        );
+                    }
+                }
+                let next_token = prev_token.saturating_add(1);
+                conn.execute(
+                    "INSERT OR REPLACE INTO validator_signer_lease (id, holder_id, fencing_token, acquired_ms, heartbeat_ms) VALUES (1, ?1, ?2, ?3, ?4)",
+                    params![holder_id, next_token as i64, now_ms as i64, now_ms as i64],
+                )?;
+                let rec = SignerLeaseRecord {
+                    holder_id: holder_id.clone(),
+                    fencing_token: next_token,
+                    acquired_ms: now_ms,
+                    heartbeat_ms: now_ms,
+                    ttl_ms,
+                };
+                write_lease_file_atomic(&lease_path, &rec)?;
+                (Some(lease_path), Some(holder_id), next_token, now_ms, ttl_ms)
+            } else {
+                (None, None, 0, 0, DEFAULT_SIGNER_LEASE_TTL_MS)
+            };
+
         Ok(Self {
             conn: Mutex::new(conn),
             cache,
             signer_sidecar_path,
+            signer_lease_path,
+            lease_holder_id,
+            lease_fencing_token: Mutex::new(lease_fencing_token),
+            lease_acquired_ms,
+            lease_ttl_ms,
             signer_wal_lines: Mutex::new(loaded_wal_lines),
             _signer_lock: signer_lock,
         })
+    }
+
+    fn verify_and_renew_lease_locked(&self, conn: &Connection) -> Result<u64> {
+        let (Some(ref lease_path), Some(ref holder_id)) =
+            (&self.signer_lease_path, &self.lease_holder_id)
+        else {
+            return Ok(0);
+        };
+        let expected_token = *self.lease_fencing_token.lock().unwrap();
+        if let Some(file_rec) = read_lease_file(lease_path)? {
+            if file_rec.holder_id != *holder_id || file_rec.fencing_token != expected_token {
+                bail!(
+                    "fenced stale writer: lease file owned by '{}' token={}, expected '{}' token={}",
+                    file_rec.holder_id,
+                    file_rec.fencing_token,
+                    holder_id,
+                    expected_token
+                );
+            }
+        }
+        let db_row: Option<(String, u64)> = conn
+            .query_row(
+                "SELECT holder_id, fencing_token FROM validator_signer_lease WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?;
+        if let Some((db_holder, db_token)) = db_row {
+            if db_holder != *holder_id || db_token != expected_token {
+                bail!(
+                    "fenced stale writer: SQLite lease owned by '{}' token={}, expected '{}' token={}",
+                    db_holder,
+                    db_token,
+                    holder_id,
+                    expected_token
+                );
+            }
+        }
+        let now_ms = unix_now_ms();
+        conn.execute(
+            "UPDATE validator_signer_lease SET heartbeat_ms = ?1 WHERE id = 1 AND holder_id = ?2 AND fencing_token = ?3",
+            params![now_ms as i64, holder_id, expected_token as i64],
+        )?;
+        let rec = SignerLeaseRecord {
+            holder_id: holder_id.clone(),
+            fencing_token: expected_token,
+            acquired_ms: self.lease_acquired_ms,
+            heartbeat_ms: now_ms,
+            ttl_ms: self.lease_ttl_ms,
+        };
+        write_lease_file_atomic(lease_path, &rec)?;
+        Ok(expected_token)
     }
 }
 
@@ -2077,6 +2540,11 @@ impl StateProvider for SqliteStateProvider {
                 return Ok(());
             }
         }
+        // Enforce cross-host fencing lease BEFORE appending to WAL or SQLite (`[A01]`)!
+        {
+            let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+        }
         // O(1) durable append to WAL FIRST so any storage failure aborts BEFORE mutating RAM (`[A01]`, `[A07]`)!
         if let Some(ref sidecar_path) = self.signer_sidecar_path {
             SignerWatermarkSidecar::append(sidecar_path, chain_id, validator, height, block_hash)?;
@@ -2119,6 +2587,41 @@ impl StateProvider for SqliteStateProvider {
 
     fn is_durable_signer(&self) -> bool {
         self.signer_sidecar_path.is_some() && self._signer_lock.is_some()
+    }
+
+    fn signer_fencing_info(&self) -> Option<(String, u64)> {
+        let holder = self.lease_holder_id.as_ref()?.clone();
+        let token = *self.lease_fencing_token.lock().unwrap();
+        if token == 0 {
+            None
+        } else {
+            Some((holder, token))
+        }
+    }
+
+    fn refresh_signer_lease(&self) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        self.verify_and_renew_lease_locked(&conn)
+    }
+
+    fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
+        self.cache.get_sponsor_budget(sponsor_id)
+    }
+
+    fn has_sponsor_nonce(&self, sponsor_id: &[u8; 32], nonce: u64) -> Result<bool> {
+        self.cache.has_sponsor_nonce(sponsor_id, nonce)
+    }
+
+    fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
+        let json = serde_json::to_string(&budget)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO sponsor_budgets (sponsor_id, budget_json) VALUES (?1, ?2)",
+                params![budget.sponsor_id.as_slice(), json],
+            )?;
+        }
+        self.cache.register_sponsor_budget(budget)
     }
 
     fn set_note_tree_epoch_capacity(&self, capacity: u64) {
@@ -2195,6 +2698,9 @@ impl StateProvider for SqliteStateProvider {
             let zero_hashes = NoteCommitmentTree::new().zero_hashes().to_vec();
             let mut siblings = Vec::with_capacity(NOTE_TREE_DEPTH);
             let mut cur_idx = local_index;
+            let mut chunk_stmt = conn.prepare_cached(
+                "SELECT SUBSTR(hashes, ?4, 32) FROM historical_epoch_node_chunks WHERE epoch = ?1 AND depth = ?2 AND chunk_idx = ?3",
+            )?;
             let mut leaf_stmt = conn.prepare_cached(
                 "SELECT commitment FROM historical_epoch_notes WHERE epoch = ?1 AND local_index = ?2",
             )?;
@@ -2208,7 +2714,17 @@ impl StateProvider for SqliteStateProvider {
                 } else {
                     cur_idx - 1
                 };
-                let sib_bytes: Option<Vec<u8>> = if depth == 0 {
+                let chunk_idx = sibling_idx / (HISTORICAL_EPOCH_CHUNK_NODES as u64);
+                let byte_offset = ((sibling_idx % (HISTORICAL_EPOCH_CHUNK_NODES as u64)) * 32 + 1) as i64;
+                let chunk_bytes: Option<Vec<u8>> = chunk_stmt
+                    .query_row(
+                        params![epoch as i64, depth as i64, chunk_idx as i64, byte_offset],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let sib_bytes: Option<Vec<u8>> = if chunk_bytes.as_ref().map(|v| v.len() == 32).unwrap_or(false) {
+                    chunk_bytes
+                } else if depth == 0 {
                     leaf_stmt
                         .query_row(params![epoch as i64, sibling_idx as i64], |r| r.get(0))
                         .optional()?
@@ -2256,7 +2772,7 @@ impl StateProvider for SqliteStateProvider {
         let archived_epoch = guard.meta.note_tree_epoch;
         let archived_root = guard.note_tree.root();
         let archived_leaf_count = guard.note_tree.len() as u64;
-        let archived_internal_levels = guard.note_tree.levels()[1..].to_vec();
+        let archived_all_levels = guard.note_tree.levels().to_vec();
         let archived_notes = guard.notes.clone();
         let mut next_meta = guard.meta.clone();
         if !next_meta.retained_epoch_note_roots.contains(&archived_root) {
@@ -2287,22 +2803,7 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
                 params![archived_epoch as i64, archived_leaf_count as i64, archived_root.as_slice()],
             )?;
-            {
-                let mut node_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO historical_epoch_nodes (epoch, depth, node_index, hash) VALUES (?1, ?2, ?3, ?4)",
-                )?;
-                for (offset, level) in archived_internal_levels.iter().enumerate() {
-                    let depth = offset + 1;
-                    for (node_idx, hash) in level.iter().enumerate() {
-                        node_stmt.execute(params![
-                            archived_epoch as i64,
-                            depth as i64,
-                            node_idx as i64,
-                            hash.as_slice()
-                        ])?;
-                    }
-                }
-            }
+            write_chunked_epoch_levels(&tx, archived_epoch, &archived_all_levels)?;
             tx.execute("DELETE FROM shielded_notes", [])?;
             tx.execute(
                 "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
@@ -2359,6 +2860,9 @@ impl StateProvider for SqliteStateProvider {
             note_tree: guard.note_tree.clone(),
             notes: guard.notes.clone(),
             historical_epoch_notes: BTreeMap::new(),
+            historical_epoch_trees: BTreeMap::new(),
+            sponsor_budgets: guard.sponsor_budgets.clone(),
+            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: guard.known_note_roots.clone(),
             note_root_history: guard.note_root_history.clone(),
@@ -2427,9 +2931,6 @@ impl StateProvider for SqliteStateProvider {
             let mut epoch_root_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
             )?;
-            let mut epoch_node_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO historical_epoch_nodes (epoch, depth, node_index, hash) VALUES (?1, ?2, ?3, ?4)",
-            )?;
             let mut root_stmt =
                 tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
             for rollover in &applied.rollovers {
@@ -2447,17 +2948,10 @@ impl StateProvider for SqliteStateProvider {
                     rollover.leaf_count as i64,
                     rollover.root.as_slice()
                 ])?;
-                for (offset, level) in rollover.internal_levels.iter().enumerate() {
-                    let depth = offset + 1;
-                    for (node_idx, hash) in level.iter().enumerate() {
-                        epoch_node_stmt.execute(params![
-                            rollover.epoch as i64,
-                            depth as i64,
-                            node_idx as i64,
-                            hash.as_slice()
-                        ])?;
-                    }
-                }
+                let mut all_levels = Vec::with_capacity(rollover.internal_levels.len() + 1);
+                all_levels.push(rollover.notes.iter().map(|r| r.commitment).collect());
+                all_levels.extend(rollover.internal_levels.iter().cloned());
+                write_chunked_epoch_levels(&tx, rollover.epoch, &all_levels)?;
                 root_stmt.execute(params![rollover.root.as_slice()])?;
             }
             tx.execute("DELETE FROM shielded_notes", [])?;
@@ -2486,6 +2980,23 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![meta_json],
             )?;
+        }
+        if !batch.sponsor_updates.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO sponsor_budgets (sponsor_id, budget_json) VALUES (?1, ?2)",
+            )?;
+            for (id, budget) in &batch.sponsor_updates {
+                let bjson = serde_json::to_string(budget)?;
+                stmt.execute(params![id.as_slice(), bjson])?;
+            }
+        }
+        if !batch.sponsor_nonces.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO sponsor_used_nonces (sponsor_id, nonce) VALUES (?1, ?2)",
+            )?;
+            for &(id, nonce) in &batch.sponsor_nonces {
+                stmt.execute(params![id.as_slice(), nonce as i64])?;
+            }
         }
         if let Some((height, ref block_json, ref receipts)) = batch.block_record {
             tx.execute(
@@ -2531,7 +3042,11 @@ impl StateProvider for SqliteStateProvider {
             next_inner.local_signer_watermarks = guard.local_signer_watermarks.clone();
             next_inner.initialized_signers = guard.initialized_signers.clone();
             next_inner.finality_certs = guard.finality_certs.clone();
+            next_inner.sponsor_budgets = guard.sponsor_budgets.clone();
+            next_inner.sponsor_used_nonces = guard.sponsor_used_nonces.clone();
             next_inner.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
+            next_inner.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
+            next_inner.meta.cert_sync_peer_cursors = guard.meta.cert_sync_peer_cursors.clone();
             let mut merged_signed = BTreeMap::new();
             for heights in guard.local_signer_watermarks.values() {
                 for (h, bh) in heights {

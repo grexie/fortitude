@@ -15,6 +15,8 @@ pub const PROTOCOL_VERSION_V3_020: u32 = 3;
 pub const PROTOCOL_VERSION_V4_030: u32 = 4;
 pub const PROTOCOL_VERSION_V5_040: u32 = 5;
 pub const PROTOCOL_VERSION_V6_042: u32 = 6;
+/// Draft Protocol Version 7 enabling canonical FIP-103 fee sponsorship (NOT active on Chain 4080!).
+pub const PROTOCOL_VERSION_V7_DRAFT_SPONSORED: u32 = 7;
 
 /// Consensus-critical parameters resolved deterministically BEFORE executing a block (`[U-02]`, `[P1-10]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +37,10 @@ pub struct ProtocolParams {
     /// proposer note (`Block.proposer_tip_note`) or a deterministic 100% protocol burn!
     #[serde(default)]
     pub shielded_proposer_tips: bool,
+    /// When `true` (Draft Protocol Version 7+, `[A15]`), canonical `FIP-103` `fee_sponsor`
+    /// transactions are permitted. Strictly `false` across live Chain `4080` (`V1..=V6`).
+    #[serde(default)]
+    pub allow_fee_sponsorship: bool,
 }
 
 impl ProtocolParams {
@@ -47,6 +53,7 @@ impl ProtocolParams {
             require_stark_proofs: false,
             shielded_only: false,
             shielded_proposer_tips: false,
+            allow_fee_sponsorship: false,
         }
     }
 
@@ -59,6 +66,7 @@ impl ProtocolParams {
             require_stark_proofs: false,
             shielded_only: false,
             shielded_proposer_tips: false,
+            allow_fee_sponsorship: false,
         }
     }
 
@@ -71,6 +79,7 @@ impl ProtocolParams {
             require_stark_proofs: true,
             shielded_only: false,
             shielded_proposer_tips: false,
+            allow_fee_sponsorship: false,
         }
     }
 
@@ -83,6 +92,7 @@ impl ProtocolParams {
             require_stark_proofs: true,
             shielded_only: false,
             shielded_proposer_tips: false,
+            allow_fee_sponsorship: false,
         }
     }
 
@@ -95,6 +105,7 @@ impl ProtocolParams {
             require_stark_proofs: true,
             shielded_only: true,
             shielded_proposer_tips: false,
+            allow_fee_sponsorship: false,
         }
     }
 
@@ -107,6 +118,21 @@ impl ProtocolParams {
             require_stark_proofs: true,
             shielded_only: true,
             shielded_proposer_tips: true,
+            allow_fee_sponsorship: false,
+        }
+    }
+
+    /// Draft V7 parameters enabling canonical FIP-103 fee sponsorship in isolated testing only.
+    pub fn v7_draft_sponsored() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V7_DRAFT_SPONSORED,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
+            allow_fee_sponsorship: true,
         }
     }
 }

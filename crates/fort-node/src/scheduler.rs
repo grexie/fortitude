@@ -262,6 +262,29 @@ pub fn parallel_pre_verify(
     allow_shielded: bool,
     shielded_only: bool,
 ) -> Vec<PreVerifyOutcome> {
+    parallel_pre_verify_with_policy(
+        txs,
+        expected_chain_id,
+        expected_genesis_hash,
+        pq_fuel,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parallel_pre_verify_with_policy(
+    txs: &[TxEnvelope],
+    expected_chain_id: u64,
+    expected_genesis_hash: [u8; 32],
+    pq_fuel: &PqFuelSchedule,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+) -> Vec<PreVerifyOutcome> {
     let verifier = StarkShieldedEngine;
     let gas_cap = max_tx_gas.min(MAX_TX_GAS).max(1);
     txs.par_iter()
@@ -308,6 +331,82 @@ pub fn parallel_pre_verify(
                             pq_fuel: 0,
                             public_sender: None,
                         };
+                    }
+                    if let Some(ref sponsor) = s.fee_sponsor {
+                        if !allow_fee_sponsorship {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some(
+                                    "FIP-103 fee sponsorship is inactive at this protocol version"
+                                        .into(),
+                                ),
+                                pq_fuel: 0,
+                                public_sender: None,
+                            };
+                        }
+                        if s.fee != 0 {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some(
+                                    "sponsored transaction must set user fee = 0 (single-payer invariant)"
+                                        .into(),
+                                ),
+                                pq_fuel: 0,
+                                public_sender: None,
+                            };
+                        }
+                        if s.target_contract.is_none() || s.deploy_salt.is_some() {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some(
+                                    "sponsored transaction requires a contract call target".into(),
+                                ),
+                                pq_fuel: 0,
+                                public_sender: None,
+                            };
+                        }
+                        let Some(unsigned_digest) = env.body.unsigned_sponsored_body_digest() else {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some("missing unsigned sponsored body digest".into()),
+                                pq_fuel: 0,
+                                public_sender: None,
+                            };
+                        };
+                        if !sponsor.verify(expected_chain_id, expected_genesis_hash, &unsigned_digest) {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some("invalid FIP-103 sponsor authorization signature".into()),
+                                pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                public_sender: None,
+                            };
+                        }
+                        if sponsor.target_scope.is_some() && sponsor.target_scope != s.target_contract {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some("FIP-103 sponsor target_scope mismatch".into()),
+                                pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                public_sender: None,
+                            };
+                        }
+                        // Zero-balance sponsored onboarding calls carry no shielded spend notes,
+                        // authenticated strictly by the independent sponsor ML-DSA-65 signature.
+                        if s.nullifiers.is_empty() && s.output_commitments.is_empty() {
+                            if !s.encrypted_notes.is_empty() {
+                                return PreVerifyOutcome {
+                                    valid: false,
+                                    reason: Some("output_commitments / encrypted_notes length mismatch".into()),
+                                    pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                    public_sender: None,
+                                };
+                            }
+                            return PreVerifyOutcome {
+                                valid: true,
+                                reason: None,
+                                pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                public_sender: None,
+                            };
+                        }
                     }
                     if s.output_commitments.len() != s.encrypted_notes.len() {
                         return PreVerifyOutcome {
@@ -478,6 +577,42 @@ pub async fn execute_block_staged(
     shielded_only: bool,
     tip_policy: ProposerTipPolicy<'_>,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    execute_block_staged_with_sponsorship(
+        chain_id,
+        genesis_hash,
+        block_height,
+        block_timestamp_ms,
+        proposer,
+        txs,
+        provider,
+        vm,
+        fee_market,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        false,
+        tip_policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_block_staged_with_sponsorship(
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    proposer: Address,
+    txs: &[TxEnvelope],
+    provider: Arc<dyn StateProvider>,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    tip_policy: ProposerTipPolicy<'_>,
+) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
     // Hard consensus gate (`[P0-14]`): when `shielded_only` is active (Protocol V5+), ANY block
     // containing a non-anonymous `TxKind::Public` transaction or positive `disclosed_value` MUST
     // fail validation completely leaving ledger state 100% unchanged!
@@ -494,13 +629,18 @@ pub async fn execute_block_staged(
                         "block {block_height} tx #{idx} violates protocol v5+ shielded-only rule: positive disclosed_value is prohibited (P0-14)"
                     );
                 }
+                TxKind::Shielded(s) if s.fee_sponsor.is_some() && !allow_fee_sponsorship => {
+                    anyhow::bail!(
+                        "block {block_height} tx #{idx} violates protocol gate: FIP-103 fee sponsorship is inactive at this protocol version"
+                    );
+                }
                 TxKind::Shielded(_) => {}
             }
         }
     }
 
     // Stage 1: Parallel PQ signature & Winterfell STARK proof pre-verification on host threads.
-    let pre_verified = parallel_pre_verify(
+    let pre_verified = parallel_pre_verify_with_policy(
         txs,
         chain_id,
         genesis_hash,
@@ -508,6 +648,7 @@ pub async fn execute_block_staged(
         max_tx_gas,
         allow_shielded,
         shielded_only,
+        allow_fee_sponsorship,
     );
 
     // Stage 2: Partition into conflict-free parallel execution waves.
@@ -549,20 +690,47 @@ pub async fn execute_block_staged(
             let pre = &pre_verified[tx_idx];
             let snap = snapshot.clone();
 
-            // Check stateful nullifier / anchor_root for shielded txs against current overlay.
+            // Check stateful nullifier / anchor_root / FIP-103 sponsor rules against current overlay.
             let mut stateful_err: Option<String> = None;
             if pre.valid {
                 if let TxKind::Shielded(s) = &env.body.kind {
-                    if !overlay.is_known_note_root(&s.anchor_root)? {
-                        stateful_err = Some("unknown shielded anchor_root".to_string());
-                    } else {
-                        for nf in &s.nullifiers {
-                            if overlay.has_nullifier(nf)? {
-                                stateful_err = Some(
-                                    "shielded note double-spend (nullifier already spent)"
-                                        .to_string(),
-                                );
-                                break;
+                    if let Some(ref sp) = s.fee_sponsor {
+                        let ref_height = block_height.saturating_sub(1);
+                        if sp.expiry_height <= ref_height || sp.expiry_height > ref_height.saturating_add(64) {
+                            stateful_err = Some(format!(
+                                "FIP-103 sponsor expiry_height {} outside ({ref_height}, {}]",
+                                sp.expiry_height,
+                                ref_height.saturating_add(64)
+                            ));
+                        } else if overlay.has_sponsor_nonce(&sp.sponsor_id, sp.sponsor_nonce)? {
+                            stateful_err = Some("FIP-103 sponsor nonce already consumed".to_string());
+                        } else if let Some(budget) = overlay.get_sponsor_budget(&sp.sponsor_id)? {
+                            if sp.max_sponsored_fee > budget.max_fee_per_tx {
+                                stateful_err = Some(format!(
+                                    "FIP-103 max_sponsored_fee {} exceeds sponsor cap {}",
+                                    sp.max_sponsored_fee, budget.max_fee_per_tx
+                                ));
+                            } else if sp.max_sponsored_fee > budget.remaining_budget {
+                                stateful_err = Some("FIP-103 insufficient sponsor remaining budget".to_string());
+                            } else if budget.epoch_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
+                                stateful_err = Some("FIP-103 sponsor epoch spending cap exceeded".to_string());
+                            }
+                        } else {
+                            stateful_err = Some("FIP-103 unknown sponsor_id".to_string());
+                        }
+                    }
+                    if stateful_err.is_none() && (!s.nullifiers.is_empty() || s.fee_sponsor.is_none()) {
+                        if !overlay.is_known_note_root(&s.anchor_root)? {
+                            stateful_err = Some("unknown shielded anchor_root".to_string());
+                        } else {
+                            for nf in &s.nullifiers {
+                                if overlay.has_nullifier(nf)? {
+                                    stateful_err = Some(
+                                        "shielded note double-spend (nullifier already spent)"
+                                            .to_string(),
+                                    );
+                                    break;
+                                }
                             }
                         }
                     }
@@ -993,18 +1161,39 @@ async fn execute_shielded_tx(
 
     // Case 3: Anonymous smart-contract invocation (ZERO caller address exposed!)
     let contract_addr = target.expect("target checked above");
-    // Enforce upfront shielded base-fee coverage BEFORE entering Wasmtime (`[C-04]`).
+    // Enforce upfront base-fee coverage (from user `s.fee` OR FIP-103 sponsor ceiling) BEFORE entering Wasmtime (`[C-04]`, `[A15]`).
     let min_fee_needed = base_fee.saturating_mul(env.body.gas_limit as u128);
-    if s.fee < min_fee_needed {
-        return rejected_underfunded_shielded(
-            tx_index,
-            tx_hash,
-            block_height,
-            pq_fuel,
-            s.fee,
-            min_fee_needed,
-        );
-    }
+    let sponsor_ctx = if let Some(ref sp) = s.fee_sponsor {
+        let Some(budget) = snapshot.get_sponsor_budget(&sp.sponsor_id).ok().flatten() else {
+            return rejected_underfunded_shielded(tx_index, tx_hash, block_height, pq_fuel, 0, min_fee_needed);
+        };
+        if sp.max_sponsored_fee < min_fee_needed
+            || budget.remaining_budget < min_fee_needed
+            || budget.epoch_spent.saturating_add(min_fee_needed) > budget.max_spend_per_epoch
+        {
+            return rejected_underfunded_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                pq_fuel,
+                sp.max_sponsored_fee.min(budget.remaining_budget),
+                min_fee_needed,
+            );
+        }
+        Some((sp.clone(), budget))
+    } else {
+        if s.fee < min_fee_needed {
+            return rejected_underfunded_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                pq_fuel,
+                s.fee,
+                min_fee_needed,
+            );
+        }
+        None
+    };
 
     let contract_acct = match snapshot.get_account(&contract_addr) {
         Ok(a) => a,
@@ -1084,6 +1273,51 @@ async fn execute_shielded_tx(
         disclosed_value: s.disclosed_value,
     };
 
+    let failed_sponsored_or_shielded = |status: String, fuel: u64| {
+        if let Some((ref sp, ref budget)) = sponsor_ctx {
+            let actual_fee = base_fee
+                .saturating_mul(fuel as u128)
+                .min(sp.max_sponsored_fee)
+                .min(budget.remaining_budget);
+            let mut next_budget = budget.clone();
+            next_budget.remaining_budget = next_budget.remaining_budget.saturating_sub(actual_fee);
+            next_budget.epoch_spent = next_budget.epoch_spent.saturating_add(actual_fee);
+            let mut fee_only_batch = StateWriteBatch::default();
+            fee_only_batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
+            fee_only_batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
+            SingleTxOutcome {
+                tx_index,
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: false,
+                    status,
+                    fuel_consumed: fuel,
+                    gas_paid: actual_fee,
+                    base_fee_burned: actual_fee,
+                    priority_tip: 0,
+                    deployed_contract: None,
+                    output: Vec::new(),
+                },
+                write_batch: Some(fee_only_batch),
+                hotspot_target: Some(contract_addr),
+            }
+        } else {
+            failed_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                &status,
+                fuel,
+                s.fee,
+                base_fee,
+                s,
+                Some(contract_addr),
+            )
+        }
+    };
+
     match vm
         .execute_contract(
             code_hash,
@@ -1099,9 +1333,6 @@ async fn execute_shielded_tx(
     {
         Ok(res) => {
             let total_fuel = pq_fuel.saturating_add(res.fuel_consumed);
-            let burned = base_fee.saturating_mul(total_fuel as u128).min(s.fee);
-            let tip = s.fee.saturating_sub(burned);
-
             match res.status {
                 VmStatus::Success(output) => {
                     let mut batch = res.write_batch.unwrap_or_default();
@@ -1122,6 +1353,22 @@ async fn execute_shielded_tx(
                             .saturating_sub(res.emitted_value_total);
                         batch.accounts.insert(contract_addr, updated_contract);
                     }
+                    let (gas_paid, burned, tip) = if let Some((ref sp, ref budget)) = sponsor_ctx {
+                        let actual_fee = base_fee
+                            .saturating_mul(total_fuel as u128)
+                            .min(sp.max_sponsored_fee)
+                            .min(budget.remaining_budget);
+                        let mut next_budget = budget.clone();
+                        next_budget.remaining_budget = next_budget.remaining_budget.saturating_sub(actual_fee);
+                        next_budget.epoch_spent = next_budget.epoch_spent.saturating_add(actual_fee);
+                        batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
+                        batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
+                        (actual_fee, actual_fee, 0)
+                    } else {
+                        let burned = base_fee.saturating_mul(total_fuel as u128).min(s.fee);
+                        let tip = s.fee.saturating_sub(burned);
+                        (s.fee, burned, tip)
+                    };
                     SingleTxOutcome {
                         tx_index,
                         receipt: TxReceipt {
@@ -1131,7 +1378,7 @@ async fn execute_shielded_tx(
                             success: true,
                             status: "Success".into(),
                             fuel_consumed: total_fuel,
-                            gas_paid: s.fee,
+                            gas_paid,
                             base_fee_burned: burned,
                             priority_tip: tip,
                             deployed_contract: None,
@@ -1144,32 +1391,12 @@ async fn execute_shielded_tx(
                 other => {
                     // Revert on Trap / OutOfFuel / Reverted:
                     // ZERO contract `solid:chain-state` writes & ZERO contract-emitted notes committed!
-                    // Spend nullifier & shielded outputs (change) are still settled so gas fee is paid.
-                    failed_shielded(
-                        tx_index,
-                        tx_hash,
-                        block_height,
-                        &format!("{other:?}"),
-                        total_fuel,
-                        s.fee,
-                        base_fee,
-                        s,
-                        Some(contract_addr),
-                    )
+                    // For FIP-103 sponsored calls, sponsor_nonce stays spent & actual_fee debited from sponsor (`[A15]`).
+                    failed_sponsored_or_shielded(format!("{other:?}"), total_fuel)
                 }
             }
         }
-        Err(e) => failed_shielded(
-            tx_index,
-            tx_hash,
-            block_height,
-            &format!("VmError: {e}"),
-            env.body.gas_limit,
-            s.fee,
-            base_fee,
-            s,
-            Some(contract_addr),
-        ),
+        Err(e) => failed_sponsored_or_shielded(format!("VmError: {e}"), env.body.gas_limit),
     }
 }
 

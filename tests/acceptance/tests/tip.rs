@@ -70,6 +70,7 @@ fn build_shielded_tx(
             target_contract: None,
             deploy_salt: None,
             payload: vec![],
+            fee_sponsor: None,
         }),
     };
     let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();

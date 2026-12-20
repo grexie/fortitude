@@ -57,6 +57,28 @@ impl BlockOverlay {
         self.base.is_known_note_root(root)
     }
 
+    pub fn get_sponsor_budget(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<crate::provider::SponsorBudget>> {
+        if let Some(b) = self.pending.sponsor_updates.get(sponsor_id) {
+            return Ok(Some(b.clone()));
+        }
+        self.base.get_sponsor_budget(sponsor_id)
+    }
+
+    pub fn has_sponsor_nonce(&self, sponsor_id: &[u8; 32], nonce: u64) -> Result<bool> {
+        if self
+            .pending
+            .sponsor_nonces
+            .iter()
+            .any(|(id, n)| id == sponsor_id && *n == nonce)
+        {
+            return Ok(true);
+        }
+        self.base.has_sponsor_nonce(sponsor_id, nonce)
+    }
+
     /// Creates an immutable zero-copy `Arc`-backed snapshot for concurrent parallel wave execution (`[P-03]`).
     pub fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
@@ -65,6 +87,7 @@ impl BlockOverlay {
                 accounts: self.pending.accounts.clone(),
                 storage: self.pending.storage.clone(),
                 code: self.pending.code.clone(),
+                sponsors: self.pending.sponsor_updates.clone(),
             }),
         }
     }
@@ -93,6 +116,7 @@ struct SnapshotOverlay {
     accounts: BTreeMap<Address, Account>,
     storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     code: BTreeMap<[u8; 32], Vec<u8>>,
+    sponsors: BTreeMap<[u8; 32], crate::provider::SponsorBudget>,
 }
 
 /// Immutable read snapshot shared safely (`Send + Sync`) via `Arc` across concurrent pooled
@@ -130,6 +154,16 @@ impl StateSnapshot {
             return Ok(Some(bytes.clone()));
         }
         self.base.get_code(code_hash)
+    }
+
+    pub fn get_sponsor_budget(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<crate::provider::SponsorBudget>> {
+        if let Some(b) = self.overlay.sponsors.get(sponsor_id) {
+            return Ok(Some(b.clone()));
+        }
+        self.base.get_sponsor_budget(sponsor_id)
     }
 }
 

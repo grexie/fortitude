@@ -207,6 +207,7 @@ fn build_shielded_tx_with_path(
             target_contract,
             deploy_salt,
             payload,
+            fee_sponsor: None,
         }),
     };
     let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
@@ -483,6 +484,8 @@ async fn r11_a01_per_root_fencing_replacement_and_last_decision_continuity() {
     assert_eq!(cert2.attestations.len(), 3);
 
     // Lost/wiped WAL on non-empty DB MUST fail closed!
+    drop(n1r);
+    drop(p1r);
     let wiped_db = tmp_path("a01-wiped", "sqlite");
     std::fs::copy(&dbs[0], &wiped_db).unwrap();
     let p_wiped = Arc::new(SqliteStateProvider::open(&wiped_db).unwrap());

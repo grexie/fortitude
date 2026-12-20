@@ -260,6 +260,51 @@ impl SparseMerkleTrie {
         let kh = smt_key_hash(key);
         self.remove_hashed(&kh);
     }
+
+    /// Generates a compact bottom-up inclusion proof `(is_right_sibling, sibling_hash)` for an
+    /// existing `key_hash` in this canonical Sparse Merkle Trie (`[A11]`).
+    pub fn prove_hashed(&self, key_hash: &[u8; 32]) -> Option<Vec<(bool, [u8; 32])>> {
+        fn descend(
+            node: &SmtNode,
+            key_hash: &[u8; 32],
+            depth: usize,
+            acc: &mut Vec<(bool, [u8; 32])>,
+        ) -> bool {
+            match node {
+                SmtNode::Empty => false,
+                SmtNode::Leaf {
+                    key_hash: existing_k,
+                    ..
+                } => existing_k == key_hash,
+                SmtNode::Internal { left, right, .. } => {
+                    if !bit_at(key_hash, depth) {
+                        if descend(left, key_hash, depth + 1, acc) {
+                            acc.push((true, right.hash()));
+                            true
+                        } else {
+                            false
+                        }
+                    } else if descend(right, key_hash, depth + 1, acc) {
+                        acc.push((false, left.hash()));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+        let mut steps = Vec::new();
+        if descend(&self.root, key_hash, 0, &mut steps) {
+            Some(steps)
+        } else {
+            None
+        }
+    }
+
+    /// Generates a compact bottom-up inclusion proof for raw `key` (`[A11]`).
+    pub fn prove_kv(&self, key: &[u8]) -> Option<Vec<(bool, [u8; 32])>> {
+        self.prove_hashed(&smt_key_hash(key))
+    }
 }
 
 /// Computes a deterministic SHA3-256 Sparse Merkle Trie root over key-value pairs.
@@ -338,11 +383,39 @@ impl NoteCommitmentTree {
     }
 
     pub fn from_leaves(leaves: Vec<[u8; 32]>) -> Self {
-        let mut tree = Self::new();
-        for leaf in leaves {
-            tree.append(leaf);
+        Self::from_leaves_fast(leaves)
+    }
+
+    /// Bottom-up `O(2N)` Merkle tree construction (16× faster than repeated depth-32 appends for
+    /// large epochs such as `2^20 = 1,048,576` leaves — `[A07]`).
+    pub fn from_leaves_fast(leaves: Vec<[u8; 32]>) -> Self {
+        let zero_hashes = Self::precompute_zero_hashes();
+        let mut levels = vec![Vec::new(); NOTE_TREE_DEPTH + 1];
+        if leaves.is_empty() {
+            return Self {
+                levels,
+                zero_hashes,
+            };
         }
-        tree
+        levels[0] = leaves;
+        for depth in 0..NOTE_TREE_DEPTH {
+            let prev = &levels[depth];
+            let zero = zero_hashes[depth];
+            let parent_len = (prev.len() + 1) / 2;
+            let mut next = Vec::with_capacity(parent_len);
+            let mut i = 0usize;
+            while i < prev.len() {
+                let left = &prev[i];
+                let right = prev.get(i + 1).unwrap_or(&zero);
+                next.push(Self::hash_pair(left, right));
+                i += 2;
+            }
+            levels[depth + 1] = next;
+        }
+        Self {
+            levels,
+            zero_hashes,
+        }
     }
 
     fn precompute_zero_hashes() -> Vec<[u8; 32]> {

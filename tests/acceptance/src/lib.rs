@@ -7,6 +7,8 @@ mod a17_audit_tests;
 mod v042_r14_tests;
 #[cfg(test)]
 mod v043_r11_tests;
+#[cfg(test)]
+mod v044_r10_tests;
 
 #[cfg(test)]
 mod tests {
@@ -161,6 +163,7 @@ mod tests {
                 target_contract: None,
                 deploy_salt: None,
                 payload: vec![],
+                fee_sponsor: None,
             }),
         };
         let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
@@ -239,6 +242,7 @@ mod tests {
                 target_contract: Some(contract),
                 deploy_salt: None,
                 payload,
+                fee_sponsor: None,
             }),
         };
         let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
@@ -1558,6 +1562,7 @@ mod tests {
                         target_contract: Some(contract),
                         deploy_salt: None,
                         payload: vec![],
+                        fee_sponsor: None,
                     }),
                 },
                 witness: TxWitness::PqSig {
@@ -2343,6 +2348,7 @@ mod tests {
                     require_stark_proofs: true,
                     shielded_only: true,
                     shielded_proposer_tips: true,
+                    allow_fee_sponsorship: false,
                 },
                 quorum_num: 2,
                 quorum_den: 3,
@@ -2669,6 +2675,7 @@ mod tests {
                 require_stark_proofs: true,
                 shielded_only: true,
                 shielded_proposer_tips: true,
+                allow_fee_sponsorship: false,
             },
             quorum_num: 2,
             quorum_den: 3,

@@ -50,6 +50,131 @@ pub struct StateKey {
     pub key: Vec<u8>,
 }
 
+/// Canonical FIP-103 independent fee-sponsor authorization carried natively inside a shielded
+/// transaction body (strictly inactive unless `ProtocolParams.allow_fee_sponsorship == true`, `[A15]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeeSponsorAuth {
+    pub sponsor_id: [u8; 32],
+    pub profile: [u8; 32],
+    pub sponsor_nonce: u64,
+    pub max_sponsored_fee: u128,
+    pub expiry_height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scope: Option<Address>,
+    pub sig_alg: SigAlg,
+    pub sponsor_pubkey: Vec<u8>,
+    pub sponsor_signature: Vec<u8>,
+}
+
+impl FeeSponsorAuth {
+    /// Derives `sponsor_id = SHA3-256("fort:sponsor:id:v1:" || sponsor_pubkey)` (`FIP-103` §2).
+    pub fn derive_sponsor_id(sponsor_pubkey: &[u8]) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(20 + sponsor_pubkey.len());
+        buf.extend_from_slice(b"fort:sponsor:id:v1:");
+        buf.extend_from_slice(sponsor_pubkey);
+        sha3_256(&buf)
+    }
+
+    /// Canonical non-circular signing digest matching `FIP-103` §2 byte-for-byte.
+    pub fn signing_digest(
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        profile: &[u8; 32],
+        sponsor_id: &[u8; 32],
+        sponsor_nonce: u64,
+        max_sponsored_fee: u128,
+        expiry_height: u64,
+        target_scope: Option<Address>,
+        unsigned_tx_body_digest: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(224);
+        buf.extend_from_slice(b"fort:fip103:sponsor:v1:");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&genesis_hash);
+        buf.extend_from_slice(profile);
+        buf.extend_from_slice(sponsor_id);
+        buf.extend_from_slice(&sponsor_nonce.to_le_bytes());
+        buf.extend_from_slice(&max_sponsored_fee.to_le_bytes());
+        buf.extend_from_slice(&expiry_height.to_le_bytes());
+        match target_scope {
+            Some(addr) => {
+                buf.push(1);
+                buf.extend_from_slice(addr.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(unsigned_tx_body_digest);
+        sha3_256(&buf)
+    }
+
+    /// Independently signs the unsigned shielded transaction body digest with the sponsor's keypair.
+    pub fn sign(
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        profile: [u8; 32],
+        sponsor_nonce: u64,
+        max_sponsored_fee: u128,
+        expiry_height: u64,
+        target_scope: Option<Address>,
+        unsigned_tx_body_digest: &[u8; 32],
+        sponsor_kp: &PqKeypair,
+    ) -> anyhow::Result<Self> {
+        let sponsor_id = Self::derive_sponsor_id(&sponsor_kp.pubkey);
+        let digest = Self::signing_digest(
+            chain_id,
+            genesis_hash,
+            &profile,
+            &sponsor_id,
+            sponsor_nonce,
+            max_sponsored_fee,
+            expiry_height,
+            target_scope,
+            unsigned_tx_body_digest,
+        );
+        let sponsor_signature = sponsor_kp.sign(&digest)?;
+        Ok(Self {
+            sponsor_id,
+            profile,
+            sponsor_nonce,
+            max_sponsored_fee,
+            expiry_height,
+            target_scope,
+            sig_alg: sponsor_kp.alg,
+            sponsor_pubkey: sponsor_kp.pubkey.clone(),
+            sponsor_signature,
+        })
+    }
+
+    /// Verifies `sponsor_id` binding and canonical PQ signature over `unsigned_tx_body_digest`.
+    pub fn verify(
+        &self,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        unsigned_tx_body_digest: &[u8; 32],
+    ) -> bool {
+        if Self::derive_sponsor_id(&self.sponsor_pubkey) != self.sponsor_id {
+            return false;
+        }
+        let digest = Self::signing_digest(
+            chain_id,
+            genesis_hash,
+            &self.profile,
+            &self.sponsor_id,
+            self.sponsor_nonce,
+            self.max_sponsored_fee,
+            self.expiry_height,
+            self.target_scope,
+            unsigned_tx_body_digest,
+        );
+        fort_crypto::verify_signature(
+            self.sig_alg,
+            &self.sponsor_pubkey,
+            &digest,
+            &self.sponsor_signature,
+        )
+    }
+}
+
 /// Privacy-preserving, unlinkable shielded transaction body.
 ///
 /// Contains ZERO persistent sender address, ZERO persistent recipient address,
@@ -64,7 +189,7 @@ pub struct ShieldedTxBody {
     pub attached_value_commitment: [u8; 32],
     /// Optional value explicitly disclosed to a contract (otherwise `None`).
     pub disclosed_value: Option<u128>,
-    /// Explicit fee paid in base units (strictly `u128`).
+    /// Explicit fee paid in base units (strictly `u128`; MUST be `0` when `fee_sponsor.is_some()`).
     pub fee: u128,
     /// Anonymous 32-byte caller tag (never reveals user's real address).
     pub caller_tag: [u8; 32],
@@ -74,6 +199,10 @@ pub struct ShieldedTxBody {
     pub deploy_salt: Option<[u8; 32]>,
     /// Contract calldata (or binary `.solid`/`.wasm` bytes when `deploy_salt.is_some()`).
     pub payload: Vec<u8>,
+    /// Optional FIP-103 independent fee-sponsor authorization (`[A15]`).
+    /// Omitted on wire when `None` so existing Chain 4080 V1–V6 hashes remain byte-for-byte unchanged!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_sponsor: Option<FeeSponsorAuth>,
 }
 
 /// Transparent account-based transaction body (v3 binds verified `sender` directly into the signed
@@ -117,16 +246,73 @@ impl TxBody {
         sha3_256(&buf)
     }
 
+    /// Computes canonical binary SHA3-256 digest of a shielded transaction body **excluding**
+    /// `fee_sponsor` so the sponsor can independently sign without circular hashing (`FIP-103` §2, `[A15]`).
+    pub fn unsigned_sponsored_body_digest(&self) -> Option<[u8; 32]> {
+        let TxKind::Shielded(s) = &self.kind else {
+            return None;
+        };
+        let mut buf = Vec::with_capacity(288);
+        buf.extend_from_slice(b"fort:tx:body:v4:sponsored-unsigned:");
+        buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.gas_limit.to_le_bytes());
+        buf.extend_from_slice(&self.gas_price.to_le_bytes());
+        push_state_keys(&mut buf, &self.read_set);
+        push_state_keys(&mut buf, &self.write_set);
+        buf.push(1);
+        buf.extend_from_slice(&s.anchor_root);
+        buf.extend_from_slice(&(s.nullifiers.len() as u32).to_le_bytes());
+        for nf in &s.nullifiers {
+            buf.extend_from_slice(nf);
+        }
+        buf.extend_from_slice(&(s.output_commitments.len() as u32).to_le_bytes());
+        for cm in &s.output_commitments {
+            buf.extend_from_slice(cm);
+        }
+        buf.extend_from_slice(&hash_encrypted_notes(&s.encrypted_notes));
+        buf.extend_from_slice(&s.attached_value_commitment);
+        match s.disclosed_value {
+            Some(v) => {
+                buf.push(1);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&s.fee.to_le_bytes());
+        buf.extend_from_slice(&s.caller_tag);
+        match s.target_contract {
+            Some(addr) => {
+                buf.push(1);
+                buf.extend_from_slice(addr.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        match s.deploy_salt {
+            Some(salt) => {
+                buf.push(1);
+                buf.extend_from_slice(&salt);
+            }
+            None => buf.push(0),
+        }
+        push_bytes(&mut buf, &s.payload);
+        Some(sha3_256(&buf))
+    }
+
     /// Computes canonical binary SHA3-256 signing & identifier digest of this transaction body
     /// (zero JSON serialization in consensus hashing — `[L-03]`).
     ///
-    /// Public v3 transactions (`sender: Some(addr)`) use domain separator `fort:tx:body:v3:` and
-    /// bind `sender` directly into the signed hash & receipt ID (`[P1-05]`).
+    /// - Public v3 transactions (`sender: Some(addr)`) use `fort:tx:body:v3:`.
+    /// - Sponsored shielded v4 transactions (`fee_sponsor: Some(_)`) use `fort:tx:body:v4:sponsored:` (`[A15]`).
+    /// - Unsponsored shielded transactions continue using `fort:tx:body:v2:` unchanged so all
+    ///   Chain `4080` V1–V6 hashes remain bit-for-bit identical!
     pub fn tx_hash(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(288);
+        let mut buf = Vec::with_capacity(320);
         let is_v3_public = matches!(&self.kind, TxKind::Public(p) if p.sender.is_some());
+        let is_v4_sponsored = matches!(&self.kind, TxKind::Shielded(s) if s.fee_sponsor.is_some());
         if is_v3_public {
             buf.extend_from_slice(b"fort:tx:body:v3:");
+        } else if is_v4_sponsored {
+            buf.extend_from_slice(b"fort:tx:body:v4:sponsored:");
         } else {
             buf.extend_from_slice(b"fort:tx:body:v2:");
         }
@@ -173,6 +359,20 @@ impl TxBody {
                     None => buf.push(0),
                 }
                 push_bytes(&mut buf, &s.payload);
+                if let Some(ref sp) = s.fee_sponsor {
+                    buf.extend_from_slice(&sp.sponsor_id);
+                    buf.extend_from_slice(&sp.profile);
+                    buf.extend_from_slice(&sp.sponsor_nonce.to_le_bytes());
+                    buf.extend_from_slice(&sp.max_sponsored_fee.to_le_bytes());
+                    buf.extend_from_slice(&sp.expiry_height.to_le_bytes());
+                    match sp.target_scope {
+                        Some(addr) => {
+                            buf.push(1);
+                            buf.extend_from_slice(addr.as_bytes());
+                        }
+                        None => buf.push(0),
+                    }
+                }
             }
             TxKind::Public(p) => {
                 buf.push(2);
