@@ -280,7 +280,7 @@ async fn handle_sync_req(
             StatusCode::OK,
             json!({
                 "ok": true,
-                "version": "0.3.1",
+                "version": env!("CARGO_PKG_VERSION"),
                 "role": "consensus-sync",
                 "public_rpc": false,
                 "height": node.latest_height(),
@@ -687,7 +687,7 @@ pub async fn bootstrap_from_quorum(
         if !node.is_history_complete() {
             backfill_history_reverse(node, &agreeing_urls, winning_height, winning_hash).await;
         }
-        node.record_finality_certificate(cert);
+        node.record_finality_certificate(cert)?;
         return Ok(agreeing_peers[0].1.clone());
     }
 
@@ -754,7 +754,7 @@ pub async fn bootstrap_from_quorum(
                             )
                             .await;
                         }
-                        node.record_finality_certificate(cert);
+                        node.record_finality_certificate(cert)?;
                         return Ok(ckpt.clone());
                     }
                 }
@@ -792,7 +792,7 @@ pub async fn bootstrap_from_quorum(
                         )
                         .await;
                         // Record verified FinalityCertificate ONLY after snapshot & certified history match (`[P0-04]`)!
-                        node.record_finality_certificate(cert);
+                        node.record_finality_certificate(cert)?;
                         return Ok(ckpt);
                     }
                     Err(e) => {

@@ -170,7 +170,7 @@ enum Commands {
         /// Comma-separated trusted validator `fort1...` addresses allowed to sign checkpoints & finality certs (`[P0-02]`).
         #[arg(long, env = "FORT_TRUSTED_VALIDATORS", default_value = "")]
         trusted_validators: String,
-        /// Network chain ID (default `4077`; set e.g. `4078` for distinct testnet reset identities).
+        /// Network chain ID (default `4079` for Fortitude v0.3.2 Testnet; set via `--chain-id` or `FORT_CHAIN_ID`).
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
     },
@@ -863,7 +863,8 @@ async fn main() -> Result<()> {
                 let s =
                     start_sync_server_with_upstream(node.clone(), sync_bind, 512, upstream).await?;
                 tracing::info!(
-                    "Fortitude v0.3.0 consensus sync listening on http://{} (leader={}, public_rpc={}, chain_id={})",
+                    "Fortitude v{} consensus sync listening on http://{} (leader={}, public_rpc={}, chain_id={})",
+                    env!("CARGO_PKG_VERSION"),
                     s.local_addr(),
                     is_primary_producer,
                     role_norm != "validator",
@@ -918,7 +919,8 @@ async fn main() -> Result<()> {
                 )
                 .await?;
                 tracing::info!(
-                    "Fortitude v0.3.0 public rate-limited RPC listening on http://{} (chain_id={}, slot={}ms, validator={})",
+                    "Fortitude v{} public rate-limited RPC listening on http://{} (chain_id={}, slot={}ms, validator={})",
+                    env!("CARGO_PKG_VERSION"),
                     r.local_addr(),
                     node.chain_id(),
                     slot_ms,
@@ -927,7 +929,8 @@ async fn main() -> Result<()> {
                 Some(r)
             } else {
                 tracing::info!(
-                    "Fortitude v0.3.0 ROOT VALIDATOR active (public RPC DISABLED, chain_id={}, leader={}, validator={})",
+                    "Fortitude v{} ROOT VALIDATOR active (public RPC DISABLED, chain_id={}, leader={}, validator={})",
+                    env!("CARGO_PKG_VERSION"),
                     node.chain_id(),
                     is_primary_producer,
                     node.validator_address().to_bech32m()

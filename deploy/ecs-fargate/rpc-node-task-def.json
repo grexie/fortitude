@@ -1,5 +1,5 @@
 {
-  "family": "fortitude-testnet-v0-3-0-rpc",
+  "family": "fortitude-testnet-v0-3-2-rpc",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "256",
@@ -19,7 +19,7 @@
         "node",
         "--role", "rpc",
         "--bind", "0.0.0.0:8545",
-        "--chain-id", "4078",
+        "--chain-id", "4079",
         "--bootstrap-peers", "${FORT_ROOT_SYNC_PEERS}",
         "--min-quorum", "2",
         "--max-inflight", "128",
@@ -35,9 +35,9 @@
       ],
       "environment": [
         { "name": "RUST_LOG", "value": "info" },
-        { "name": "FORT_CHAIN_ID", "value": "4078" },
+        { "name": "FORT_CHAIN_ID", "value": "4079" },
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
-        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.3.0" },
+        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.3.2" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {

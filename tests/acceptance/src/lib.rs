@@ -2884,15 +2884,281 @@ mod tests {
         assert_eq!(b_o2 + b_a2 + b_b2, 1_000);
     }
 
-    /// [v0.3.1 P1/11] Verifies Rust DEFAULT_CHAIN_ID == 4078, exact parity with published FIXTURES.json
-    /// for chain 4078, AND rejection of historical chain 4077 envelopes on a 4078 node!
+    /// [v0.3.2 P0/02] Durable anti-equivocation watermark refuses signing conflicting block_hash
+    /// at any height previously signed by this validator, even after SQLite reopen!
     #[tokio::test]
-    async fn v031_p1_11_chain_4078_golden_fixture_parity() {
-        assert_eq!(DEFAULT_CHAIN_ID, 4078);
+    async fn v032_p0_02_equivocation_guard_blocks_conflicting_checkpoint() {
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let db_path = std::env::temp_dir().join(format!(
+            "fort-v032-equiv-{}.sqlite",
+            fort_crypto::random_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.validator_key = kp.clone();
+
+        // 1. Produce block 1 with timestamp T1 and sign checkpoint at height 1
+        let hash_a = {
+            let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let node = FortNode::new(cfg.clone(), prov, FortVm::with_defaults().unwrap());
+            let b1 = node.produce_block_with_timestamp(1_700_000_000_000).await.unwrap();
+            let ckpt = node.signed_checkpoint().unwrap();
+            assert_eq!(ckpt.height, 1);
+            assert_eq!(ckpt.block_hash, b1.header.block_hash());
+            ckpt.block_hash
+        };
+
+        // 2. Simulate an operator attempting to force a conflicting block_hash at height 1 on the same DB
+        {
+            let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let mut meta = prov.get_chain_meta().unwrap();
+            meta.last_block_hash = [0xee; 32]; // conflicting block hash at height 1!
+            assert_ne!(meta.last_block_hash, hash_a);
+            prov.commit_chain_meta(meta).unwrap();
+
+            let reopened = FortNode::new(cfg, prov, FortVm::with_defaults().unwrap());
+            let err = reopened
+                .signed_checkpoint()
+                .expect_err("equivocation guard MUST refuse signing conflicting checkpoint at height 1");
+            assert!(err.to_string().contains("equivocation guard"));
+        }
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// [v0.3.2 P1/10] Full one-way contract migration: changed schema (V1 -> V2), nonzero V1 allowance,
+    /// ML-DSA-65 signed migration manifest, V1 source freeze (old spend FAILS), idempotent V2 credit
+    /// (repeat execution FAILS), allowance reset to 0 on V2, and exact spendable supply conservation!
+    #[tokio::test]
+    async fn v032_p1_10_one_way_freeze_allowance_reset_signed_manifest_cutover() {
+        let v1_src = r#"
+            pragma forlica ^0.1.0;
+            contract TokenV1 {
+                tag32 public admin;
+                uint8 public frozen;
+                uint256 public totalSupply;
+                mapping(tag32 => uint256) public balanceOf;
+                mapping(tag32 => mapping(tag32 => uint256)) public allowance;
+
+                constructor(tag32 _admin, uint256 _supply, tag32 _holder) {
+                    admin = _admin;
+                    frozen = 0;
+                    totalSupply = _supply;
+                    balanceOf[_holder] = _supply;
+                }
+                function freeze() external returns (bool) {
+                    require(msg.sender == admin, "only admin");
+                    frozen = 1;
+                    return true;
+                }
+                function approve(tag32 spender, uint256 amount) external returns (bool) {
+                    require(frozen == 0, "frozen");
+                    allowance[msg.sender][spender] = amount;
+                    return true;
+                }
+                function transfer(tag32 to, uint256 amount) external returns (bool) {
+                    require(frozen == 0, "frozen");
+                    require(balanceOf[msg.sender] >= amount, "insufficient");
+                    balanceOf[msg.sender] -= amount;
+                    balanceOf[to] += amount;
+                    return true;
+                }
+            }
+        "#;
+        let v2_src = r#"
+            pragma forlica ^0.1.0;
+            contract TokenV2 {
+                tag32 public admin;
+                uint8 public migrated;
+                bytes32 public manifestHash;
+                uint256 public totalSupply;
+                mapping(tag32 => uint256) public balanceOf;
+                mapping(tag32 => mapping(tag32 => uint256)) public allowance;
+
+                constructor(tag32 _admin) {
+                    admin = _admin;
+                    migrated = 0;
+                    totalSupply = 0;
+                }
+                function finalizeMigration(
+                    bytes32 _manifestHash,
+                    tag32 h1,
+                    uint256 a1,
+                    tag32 h2,
+                    uint256 a2
+                ) external returns (bool) {
+                    require(msg.sender == admin, "only admin");
+                    require(migrated == 0, "already migrated");
+                    migrated = 1;
+                    manifestHash = _manifestHash;
+                    balanceOf[h1] = a1;
+                    balanceOf[h2] = a2;
+                    totalSupply = a1 + a2;
+                    return true;
+                }
+                function transfer(tag32 to, uint256 amount) external returns (bool) {
+                    require(balanceOf[msg.sender] >= amount, "insufficient");
+                    balanceOf[msg.sender] -= amount;
+                    balanceOf[to] += amount;
+                    return true;
+                }
+            }
+        "#;
+
+        let w1 = forc::compile_source(v1_src, None).unwrap().component_wasm;
+        let w2 = forc::compile_source(v2_src, None).unwrap().component_wasm;
+        assert_ne!(fort_crypto::sha3_256(&w1), fort_crypto::sha3_256(&w2), "distinct schemas/code_hashes");
+
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.validator_key = kp;
+        let node = FortNode::new(cfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        let owner = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        for u in [&owner, &alice, &bob] {
+            node.credit_genesis_account(u.address(), 10_000_000_000).unwrap();
+        }
+        let tag_for = |addr: Address, contract: Address| -> [u8; 32] {
+            let mut buf = Vec::with_capacity(80);
+            buf.extend_from_slice(b"fort:pub-calltag:v1:");
+            buf.extend_from_slice(addr.as_bytes());
+            buf.extend_from_slice(contract.as_bytes());
+            fort_crypto::sha3_256(&buf)
+        };
+        let u256 = |v: u128| -> [u8; 32] {
+            let mut out = [0u8; 32];
+            out[..16].copy_from_slice(&v.to_le_bytes());
+            out
+        };
+        let exec = |sender: &PqKeypair, nonce: u64, to: Option<Address>, data: Vec<u8>| {
+            TxEnvelope::sign_public(
+                TxBody {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    gas_limit: 5_000_000,
+                    gas_price: 100,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Public(PublicTxBody { sender: Some(sender.address()), nonce, to, value: 0, data }),
+                },
+                sender,
+            ).unwrap()
+        };
+
+        // 1. Deploy V1 & V2
+        node.submit_tx(exec(&owner, 0, None, w1.clone())).unwrap();
+        let v1 = node.produce_block_now().await.unwrap().receipts[0].deployed_contract.unwrap();
+        node.submit_tx(exec(&owner, 1, None, w2.clone())).unwrap();
+        let v2 = node.produce_block_now().await.unwrap().receipts[0].deployed_contract.unwrap();
+
+        let owner_v1 = tag_for(owner.address(), v1);
+        let alice_v1 = tag_for(alice.address(), v1);
+        let bob_v1 = tag_for(bob.address(), v1);
+        let owner_v2 = tag_for(owner.address(), v2);
+        let alice_v2 = tag_for(alice.address(), v2);
+        let bob_v2 = tag_for(bob.address(), v2);
+
+        // 2. Init V1 (supply 1,000 -> Alice), Alice sends 300 -> Bob, Alice approves Bob = 250 (nonzero allowance!)
+        let mut init1 = fort_crypto::fip4_selector("init(tag32,uint256,tag32)").to_vec();
+        init1.extend_from_slice(&owner_v1);
+        init1.extend_from_slice(&u256(1_000));
+        init1.extend_from_slice(&alice_v1);
+        node.submit_tx(exec(&owner, 2, Some(v1), init1)).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let mut xfer1 = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
+        xfer1.extend_from_slice(&bob_v1);
+        xfer1.extend_from_slice(&u256(300));
+        node.submit_tx(exec(&alice, 0, Some(v1), xfer1)).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let mut appr1 = fort_crypto::fip4_selector("approve(tag32,uint256)").to_vec();
+        appr1.extend_from_slice(&bob_v1);
+        appr1.extend_from_slice(&u256(250));
+        node.submit_tx(exec(&alice, 1, Some(v1), appr1)).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let mut q_allow1 = fort_crypto::fip4_selector("allowance(tag32,tag32)").to_vec();
+        q_allow1.extend_from_slice(&alice_v1);
+        q_allow1.extend_from_slice(&bob_v1);
+        let allow1_val = u128::from_le_bytes(node.call_contract_readonly(v1, [0; 32], q_allow1).await.unwrap()[..16].try_into().unwrap());
+        assert_eq!(allow1_val, 250, "V1 nonzero allowance set before cutover");
+
+        // 3. Owner signs ML-DSA-65 MigrationManifest binding V1 -> V2 code hashes, snapshot height, total supply & remapped tags
+        let mut manifest_bytes = Vec::new();
+        manifest_bytes.extend_from_slice(b"fort:migration:v1:");
+        manifest_bytes.extend_from_slice(v1.as_bytes());
+        manifest_bytes.extend_from_slice(&fort_crypto::sha3_256(&w1));
+        manifest_bytes.extend_from_slice(v2.as_bytes());
+        manifest_bytes.extend_from_slice(&fort_crypto::sha3_256(&w2));
+        manifest_bytes.extend_from_slice(&node.latest_height().to_le_bytes());
+        manifest_bytes.extend_from_slice(&1_000u128.to_le_bytes());
+        let manifest_hash = fort_crypto::sha3_256(&manifest_bytes);
+        let manifest_sig = owner.sign(&manifest_hash).unwrap();
+        assert!(fort_crypto::verify_signature(owner.alg, &owner.pubkey, &manifest_hash, &manifest_sig));
+
+        // 4. ONE-WAY CUTOVER: Freeze V1 FIRST and verify old V1 spend FAILS!
+        node.submit_tx(exec(&owner, 3, Some(v1), fort_crypto::fip4_selector("freeze()").to_vec())).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let mut old_spend = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
+        old_spend.extend_from_slice(&bob_v1);
+        old_spend.extend_from_slice(&u256(10));
+        node.submit_tx(exec(&alice, 2, Some(v1), old_spend)).unwrap();
+        let old_rcpt = &node.produce_block_now().await.unwrap().receipts[0];
+        assert!(!old_rcpt.success, "V1 spend MUST revert after source freeze!");
+
+        // 5. Init V2 & execute idempotent migration with remapped tags (700 -> alice_v2, 300 -> bob_v2)
+        let mut init2 = fort_crypto::fip4_selector("init(tag32)").to_vec();
+        init2.extend_from_slice(&owner_v2);
+        node.submit_tx(exec(&owner, 4, Some(v2), init2)).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let mut mig2 = fort_crypto::fip4_selector("finalizeMigration(bytes32,tag32,uint256,tag32,uint256)").to_vec();
+        mig2.extend_from_slice(&manifest_hash);
+        mig2.extend_from_slice(&alice_v2);
+        mig2.extend_from_slice(&u256(700));
+        mig2.extend_from_slice(&bob_v2);
+        mig2.extend_from_slice(&u256(300));
+        node.submit_tx(exec(&owner, 5, Some(v2), mig2.clone())).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        // Repeat migration execution MUST fail (idempotency guard prevents double mint!)
+        node.submit_tx(exec(&owner, 6, Some(v2), mig2)).unwrap();
+        assert!(!node.produce_block_now().await.unwrap().receipts[0].success, "repeat migration MUST revert");
+
+        // Verify V2 allowance is reset to 0 (policy) AND both holders spend cleanly on V2 with exact conservation!
+        let mut q_allow2 = fort_crypto::fip4_selector("allowance(tag32,tag32)").to_vec();
+        q_allow2.extend_from_slice(&alice_v2);
+        q_allow2.extend_from_slice(&bob_v2);
+        let allow2_val = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], q_allow2).await.unwrap()[..16].try_into().unwrap());
+        assert_eq!(allow2_val, 0, "V2 allowance MUST be 0 after cutover reset policy");
+
+        let mut xfer2 = fort_crypto::fip4_selector("transfer(tag32,uint256)").to_vec();
+        xfer2.extend_from_slice(&bob_v2);
+        xfer2.extend_from_slice(&u256(50));
+        node.submit_tx(exec(&alice, 3, Some(v2), xfer2)).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let mut q_a2 = fort_crypto::fip4_selector("balanceOf(tag32)").to_vec();
+        q_a2.extend_from_slice(&alice_v2);
+        let mut q_b2 = fort_crypto::fip4_selector("balanceOf(tag32)").to_vec();
+        q_b2.extend_from_slice(&bob_v2);
+        let bal_a2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], q_a2).await.unwrap()[..16].try_into().unwrap());
+        let bal_b2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], q_b2).await.unwrap()[..16].try_into().unwrap());
+        let frozen_flag = node.call_contract_readonly(v1, [0; 32], fort_crypto::fip4_selector("frozen()").to_vec()).await.unwrap()[0];
+        assert_eq!(frozen_flag, 1, "V1 remains permanently frozen (0 spendable supply)");
+        assert_eq!((bal_a2, bal_b2), (650, 350));
+        assert_eq!(bal_a2 + bal_b2, 1_000, "exact total spendable supply conserved across V1 (0) + V2 (1,000)");
+    }
+
+    /// [v0.3.2 P1/11] Verifies Rust DEFAULT_CHAIN_ID == 4079, exact parity with published FIXTURES.json
+    /// for chain 4079, AND rejection of historical chain 4078 & 4077 envelopes on a 4079 node!
+    #[tokio::test]
+    async fn v032_p1_11_chain_4079_golden_fixture_parity() {
+        assert_eq!(DEFAULT_CHAIN_ID, 4079);
         let sender = Address::parse("fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877").unwrap();
         let to = Address::parse("fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5").unwrap();
 
-        let body_4078 = TxBody {
+        let body_4079 = TxBody {
             chain_id: DEFAULT_CHAIN_ID,
             gas_limit: 100_000,
             gas_price: 100,
@@ -2906,19 +3172,25 @@ mod tests {
                 data: vec![],
             }),
         };
+        let mut body_4078 = body_4079.clone();
+        body_4078.chain_id = 4078;
         assert_eq!(
             hex::encode(body_4078.tx_hash()),
             "a3a3a6cae48e9c73c6c4894961786217a81a2453a91c9d8b87b710c6f16117b1"
         );
-
-        let mut body_4077 = body_4078.clone();
+        let mut body_4077 = body_4079.clone();
         body_4077.chain_id = 4077;
         assert_eq!(
             hex::encode(body_4077.tx_hash()),
             "73bd535a16222358b8fc37fe4f251774285ac1598a6131443d0c95f15f3ed92d"
         );
+        let h4079 = hex::encode(body_4079.tx_hash());
+        assert_eq!(
+            h4079,
+            "57eaf089732913c42c7e27ff3abf16a20911f91cbcaaa7c4a2a28b833014f1b9"
+        );
 
-        // Node on chain 4078 rejects historical 4077 envelope
+        // Node on chain 4079 rejects historical 4078 & 4077 envelopes
         let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let mut cfg = NodeConfig::shared_network_default().unwrap();
         cfg.validator_key = kp.clone();
@@ -2927,24 +3199,26 @@ mod tests {
             Arc::new(MemoryStateProvider::new()),
             FortVm::with_defaults().unwrap(),
         );
-        let env_4077 = TxEnvelope::sign_public(
-            TxBody {
-                chain_id: 4077,
-                gas_limit: 100_000,
-                gas_price: 100,
-                read_set: vec![],
-                write_set: vec![],
-                kind: TxKind::Public(PublicTxBody {
-                    sender: Some(kp.address()),
-                    nonce: 0,
-                    to: Some(to),
-                    value: 1,
-                    data: vec![],
-                }),
-            },
-            &kp,
-        )
-        .unwrap();
-        assert!(node.submit_tx(env_4077).is_err());
+        for old_cid in [4077u64, 4078u64] {
+            let env_old = TxEnvelope::sign_public(
+                TxBody {
+                    chain_id: old_cid,
+                    gas_limit: 100_000,
+                    gas_price: 100,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Public(PublicTxBody {
+                        sender: Some(kp.address()),
+                        nonce: 0,
+                        to: Some(to),
+                        value: 1,
+                        data: vec![],
+                    }),
+                },
+                &kp,
+            )
+            .unwrap();
+            assert!(node.submit_tx(env_old).is_err());
+        }
     }
 }

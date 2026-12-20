@@ -223,7 +223,7 @@ fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
         .header("access-control-allow-origin", "*")
         .header("access-control-allow-methods", "GET, POST, OPTIONS")
         .header("access-control-allow-headers", "content-type, x-api-key")
-        .header("x-powered-by", "fort-node/v0.3.1")
+        .header("x-powered-by", concat!("fort-node/v", env!("CARGO_PKG_VERSION")))
         .body(Full::new(Bytes::from(bytes)))
         .unwrap()
 }
@@ -358,7 +358,7 @@ async fn handle_request(
             json!({
                 "ok": true,
                 "service": "fort-node-rpc",
-                "version": "0.3.1",
+                "version": env!("CARGO_PKG_VERSION"),
                 "shielded_verifier": "winterfell-fri-stark-v2",
             }),
         );
@@ -418,7 +418,7 @@ async fn handle_request(
             Ok(roots) => json_response(
                 StatusCode::OK,
                 serde_json::to_value(StatusResponse {
-                    version: "0.3.1",
+                    version: env!("CARGO_PKG_VERSION"),
                     chain_id: node.chain_id(),
                     height: node.latest_height(),
                     finalized_height: node.finalized_height(),

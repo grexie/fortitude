@@ -93,7 +93,8 @@ impl TestnetFaucet {
             .map(hex::encode);
         serde_json::json!({
             "enabled": true,
-            "network": "fortitude-testnet-v0.3.0",
+            "network": format!("fortitude-testnet-v{}", env!("CARGO_PKG_VERSION")),
+            "version": env!("CARGO_PKG_VERSION"),
             "chain_id": self.node.chain_id(),
             "shielded_faucet_enabled": true,
             "shielded_verifier": "winterfell-fri-stark-v2",

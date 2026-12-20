@@ -79,6 +79,10 @@ pub struct ChainMeta {
     /// `1..k` are still being backfilled in reverse from peers/archive.
     #[serde(default)]
     pub history_synced_floor: u64,
+    /// Local durable anti-equivocation map (`height -> block_hash`) recording checkpoints already
+    /// signed by this validator so it refuses to double-sign conflicting histories (`[P0-02]`).
+    #[serde(default)]
+    pub signed_checkpoint_hashes: BTreeMap<u64, [u8; 32]>,
 }
 
 impl Default for ChainMeta {
@@ -95,6 +99,7 @@ impl Default for ChainMeta {
             finalized_block_hash: [0u8; 32],
             pending_upgrade_votes_json: Vec::new(),
             history_synced_floor: 0,
+            signed_checkpoint_hashes: BTreeMap::new(),
         }
     }
 }
@@ -560,6 +565,7 @@ impl MemoryStateInner {
         let mut clean_meta = snapshot.meta.clone();
         clean_meta.finalized_height = 0;
         clean_meta.finalized_block_hash = [0u8; 32];
+        clean_meta.signed_checkpoint_hashes.clear();
         clean_meta.history_synced_floor = if clean_meta.height > 0 {
             clean_meta.height + 1
         } else {

@@ -65,7 +65,7 @@ impl S3ArchiveConfig {
         let session_token = std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
         let endpoint_override = std::env::var("FORT_ARCHIVE_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
         let prefix =
-            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.3.0".into());
+            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.3.2".into());
         Some(Self {
             bucket,
             region,
@@ -133,7 +133,8 @@ impl S3RequesterPaysArchiver {
         tokio::spawn(async move {
             let mut retry_queue: std::collections::VecDeque<(Block, u32)> =
                 std::collections::VecDeque::new();
-            // Replay any persisted backlog files from disk on restart!
+            // Replay any persisted backlog files from disk on restart — preserving files on disk
+            // until remote S3 upload returns HTTP 2xx acknowledgement (`[P1-13]`)!
             if let Some(ref dir) = worker_backlog {
                 if let Ok(entries) = std::fs::read_dir(dir) {
                     let mut paths: Vec<std::path::PathBuf> =
@@ -144,7 +145,6 @@ impl S3RequesterPaysArchiver {
                             if let Ok(blk) = decode_archived_block_gz(&gz) {
                                 retry_queue.push_back((blk, 0));
                             }
-                            let _ = std::fs::remove_file(&p);
                         }
                     }
                 }
@@ -198,7 +198,9 @@ impl BlockArchiver for S3RequesterPaysArchiver {
                     block.header.height,
                     hex::encode(&h[..4])
                 ));
-                let _ = std::fs::write(p, gz);
+                if let Err(e) = std::fs::write(&p, gz) {
+                    tracing::error!(path = %p.display(), "failed to persist archive backlog block: {e}");
+                }
             }
         }
         if let Err(e) = self.tx.try_send(block) {

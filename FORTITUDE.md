@@ -1,8 +1,8 @@
 # Fortitude (FORT) — Quantum-Resistant, Privacy-Preserving Solid Chain Brief
 
 **Companion to:** `SPEC.md`, `HOSTED.md` (`github.com:grexie/solid`), & `specs/FRC-20.md` (`FRC-20` Token Standard)  
-**Release:** `v0.3.1` (Post-Quantum FRI ZK-STARK Privacy, Atomic Persistence, Persisted Finality Certificates, Reverse History Backfill & Durable Governance Votes)  
-**Testnet Network Identity:** `chain_id = 4078` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4078u64_le)`, clean reset from `v0.2.0` `chain_id = 4077`; S3 archive prefix `testnet-v0.3.0`)  
+**Release:** `v0.3.2` (Post-Quantum FRI ZK-STARK Privacy, Anti-Equivocation Guard, Pinned-Roster Client Receipt Verification & Clean Chain `4079` Reset)  
+**Testnet Network Identity:** `chain_id = 4079` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4079u64_le)`, S3 archive prefix `testnet-v0.3.2`; clean intentional reset isolating `v0.3.2` from superseded Chain `4078` where the stateless ECS rollout between `v0.3.0` [height 7 hash `383c4532572f…`, tip height 9] and `v0.3.1` [height 7 hash `a9cf2419e651…`] produced two distinct histories under `4078`; disposable testnet balances are NOT carried across resets)  
 **Public Testnet RPC:** `https://rpc-testnet-v0.1.2.fortitude.grexie.com` (rate-limited ECS Fargate; root validators disable public RPC)  
 **Active Testnet Validator Roster (2-of-3 Quorum):**
 - `root-1` (Leader): `fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3`
@@ -103,11 +103,11 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 8. **Unforgeable Anonymous `caller_tag`:** `caller_tag == Rp64_256(DOM_CALLER_TAG || spend_key || target_contract || tag_salt)` (scoped when `tag_salt == None`, ephemeral when `tag_salt == Some(r)`).
 9. **Transcript Binding:** `ShieldedPublicInputs::digest()` is bound as an AIR public input into the Winterfell Fiat-Shamir transcript, preventing any third-party proof or transaction malleation.
 
-#### Testnet Token Contract Provenance (`v0.3.1`)
+#### Testnet Token Contract Provenance (`v0.3.2`)
 | Component | Source & Compiler | Wasm Size | SHA3-256 Digest | Role |
 |---|---|---|---|---|
 | `fir1-token` (Rust) | `examples/fir1-token` (`rustc` WASI P2) | 17,249 bytes | `431cb73ed35dc58ff036d582622f05dde122d7fbb1bcaa049286d5491a426ccf` | Deployed Testnet `tFRC20` faucet contract |
-| `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc v0.3.1`) | 10,908 bytes | `02910b91320bceabc1800f8500773f8142f0fb371f36a0d1e8de67aa140209c7` | Canonical Forlica FRC-20 reference contract |
+| `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc v0.3.2`) | 10,908 bytes | `02910b91320bceabc1800f8500773f8142f0fb371f36a0d1e8de67aa140209c7` | Canonical Forlica FRC-20 reference contract |
 
 > **Wallet Privacy Note (`[L-04]`):** Wallets that want to hide leaf indices from untrusted RPC nodes should sync note commitments locally and compute `NoteMerklePath` on-device rather than querying `/note-path/<leaf_index>`.
 

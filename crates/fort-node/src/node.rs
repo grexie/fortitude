@@ -220,7 +220,7 @@ impl FortNode {
     }
 
     /// Records and durably persists a cryptographically verified validator readiness vote
-    /// from the pinned roster (`[P1-10]`), surviving restarts & peer gossip!
+    /// from the pinned roster (`[P1-10]`), committing durably BEFORE mutating live RAM (`[P0-03]`)!
     pub fn record_readiness_vote(&self, vote: SignedReadinessVote) -> Result<()> {
         if !vote.verify(self.config.chain_id) {
             bail!("invalid signed readiness vote signature");
@@ -230,24 +230,21 @@ impl FortNode {
         {
             bail!("readiness vote signer not in trusted_validators roster");
         }
-        let votes_json = {
-            let mut hist = self.history.write().unwrap();
-            if !hist
-                .readiness_votes
-                .iter()
-                .any(|v| v.validator == vote.validator && v.target_version == vote.target_version)
-            {
-                hist.readiness_votes.push(vote);
-            }
-            hist.readiness_votes
-                .iter()
-                .filter_map(|v| serde_json::to_string(v).ok())
-                .collect::<Vec<_>>()
-        };
-        if let Ok(mut meta) = self.provider.get_chain_meta() {
-            meta.pending_upgrade_votes_json = votes_json;
-            let _ = self.provider.commit_chain_meta(meta);
+        let mut candidate_votes = self.history.read().unwrap().readiness_votes.clone();
+        if !candidate_votes
+            .iter()
+            .any(|v| v.validator == vote.validator && v.target_version == vote.target_version)
+        {
+            candidate_votes.push(vote);
         }
+        let votes_json: Vec<String> = candidate_votes
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut meta = self.provider.get_chain_meta()?;
+        meta.pending_upgrade_votes_json = votes_json;
+        self.provider.commit_chain_meta(meta)?;
+        self.history.write().unwrap().readiness_votes = candidate_votes;
         Ok(())
     }
 
@@ -265,12 +262,18 @@ impl FortNode {
     }
 
     /// Records and durably persists a locally verified multi-validator `FinalityCertificate`
-    /// by height (`[P0-02]`, `[P0-04]`, `[P1-06]`) so restarts retain verifiable proof even offline.
-    pub fn record_finality_certificate(&self, cert: FinalityCertificate) {
+    /// by height (`[P0-02]`, `[P0-04]`, `[P1-06]`), surfacing storage errors BEFORE mutating RAM!
+    pub fn record_finality_certificate(&self, cert: FinalityCertificate) -> Result<()> {
         let h = cert.height;
         let bh = cert.block_hash;
-        if let Ok(cert_json) = serde_json::to_string(&cert) {
-            let _ = self.provider.persist_finality_certificate(h, &cert_json);
+        let cert_json = serde_json::to_string(&cert)?;
+        self.provider.persist_finality_certificate(h, &cert_json)?;
+        let current_finalized = self.history.read().unwrap().finalized_height;
+        if h >= current_finalized {
+            let mut meta = self.provider.get_chain_meta()?;
+            meta.finalized_height = h;
+            meta.finalized_block_hash = bh;
+            self.provider.commit_chain_meta(meta)?;
         }
         let mut hist = self.history.write().unwrap();
         hist.finality_certs.insert(h, cert.clone());
@@ -278,12 +281,8 @@ impl FortNode {
             hist.finalized_height = h;
             hist.finalized_block_hash = bh;
             hist.latest_finality_cert = Some(cert);
-            if let Ok(mut meta) = self.provider.get_chain_meta() {
-                meta.finalized_height = h;
-                meta.finalized_block_hash = bh;
-                let _ = self.provider.commit_chain_meta(meta);
-            }
         }
+        Ok(())
     }
 
     pub fn latest_finality_certificate(&self) -> Option<FinalityCertificate> {
@@ -384,6 +383,30 @@ impl FortNode {
         };
         if let Some(ck) = cached {
             return Ok(ck);
+        }
+        // Durable anti-equivocation guard (`[P0-02]`): NEVER sign a conflicting block_hash at any
+        // height this validator has previously signed under this chain_id!
+        if height > 0 {
+            let mut meta = self.provider.get_chain_meta()?;
+            if let Some(&prev_hash) = meta.signed_checkpoint_hashes.get(&height) {
+                if prev_hash != block_hash {
+                    bail!(
+                        "equivocation guard: validator {} already signed block {} at height {}, refusing conflicting block {}",
+                        self.validator_address().to_bech32m(),
+                        hex::encode(prev_hash),
+                        height,
+                        hex::encode(block_hash)
+                    );
+                }
+            } else {
+                meta.signed_checkpoint_hashes.insert(height, block_hash);
+                while meta.signed_checkpoint_hashes.len() > 1024 {
+                    if let Some(&oldest) = meta.signed_checkpoint_hashes.keys().next() {
+                        meta.signed_checkpoint_hashes.remove(&oldest);
+                    }
+                }
+                self.provider.commit_chain_meta(meta)?;
+            }
         }
         let roots = self.provider.state_roots()?;
         let snapshot = self.provider.export_snapshot()?;
@@ -841,6 +864,11 @@ impl FortNode {
                 hist.history_synced_floor,
             )
         };
+        let prev_signed = self
+            .provider
+            .get_chain_meta()
+            .map(|m| m.signed_checkpoint_hashes)
+            .unwrap_or_default();
         let new_meta = ChainMeta {
             height: block.header.height,
             last_block_hash: block_hash,
@@ -853,6 +881,7 @@ impl FortNode {
             finalized_block_hash,
             pending_upgrade_votes_json: pending_votes_json,
             history_synced_floor,
+            signed_checkpoint_hashes: prev_signed,
         };
         batch.meta = Some(new_meta);
         if self.config.max_retained_blocks > 0 {
@@ -1396,6 +1425,11 @@ impl FortNode {
                 )
             }
         };
+        let prev_signed = self
+            .provider
+            .get_chain_meta()
+            .map(|m| m.signed_checkpoint_hashes)
+            .unwrap_or_default();
         let next_meta = ChainMeta {
             height,
             last_block_hash: block_hash,
@@ -1408,6 +1442,7 @@ impl FortNode {
             finalized_block_hash,
             pending_upgrade_votes_json: pending_votes_json,
             history_synced_floor,
+            signed_checkpoint_hashes: prev_signed,
         };
 
         let block = Block {
