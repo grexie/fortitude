@@ -1,0 +1,58 @@
+{
+  "family": "fortitude-testnet-v0-3-1-root-replica",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": {
+    "cpuArchitecture": "ARM64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
+  "taskRoleArn": "${FORT_ROOT_TASK_ROLE_ARN}",
+  "containerDefinitions": [
+    {
+      "name": "fort-root-replica",
+      "image": "${FORT_ECR_IMAGE}",
+      "essential": true,
+      "command": [
+        "node",
+        "--role", "validator",
+        "--stateless",
+        "--sync-bind", "0.0.0.0:9090",
+        "--slot-ms", "400",
+        "--chain-id", "4078",
+        "--bootstrap-peers", "${FORT_LEADER_SYNC_URL}",
+        "--min-quorum", "1"
+      ],
+      "portMappings": [
+        {
+          "containerPort": 9090,
+          "protocol": "tcp"
+        }
+      ],
+      "environment": [
+        { "name": "RUST_LOG", "value": "info" },
+        { "name": "FORT_CHAIN_ID", "value": "4078" },
+        { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_LEADER_VALIDATOR_ADDRESS}" },
+        { "name": "FORT_MIN_QUORUM", "value": "1" },
+        { "name": "AWS_REGION", "value": "eu-west-2" }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/sync/healthz || exit 1"],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 10
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/fortitude-testnet-v0.1.2",
+          "awslogs-region": "eu-west-2",
+          "awslogs-stream-prefix": "root-replica-v031"
+        }
+      }
+    }
+  ]
+}

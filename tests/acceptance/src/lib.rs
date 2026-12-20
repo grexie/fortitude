@@ -2370,4 +2370,581 @@ mod tests {
             assert!(waves.iter().all(|w| w.len() == 1));
         }
     }
+
+    /// [v0.3.1 P0/02 + P0/04 + P1/06] Leader handover with single certified history + durable SQLite
+    /// persistence of `FinalityCertificate` and receipts across restart with ZERO peers reachable!
+    #[tokio::test]
+    async fn v031_p0_02_leader_handover_and_persisted_finality_cert_after_restart() {
+        use fort_node::{bootstrap_from_quorum, start_sync_server};
+
+        let k1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let k2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let k3 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let roster = vec![k1.address(), k2.address(), k3.address()];
+
+        let mk_cfg = |kp: PqKeypair| {
+            let mut c = NodeConfig::shared_network_default().unwrap();
+            c.validator_key = kp;
+            c.trusted_validators = roster.clone();
+            c
+        };
+
+        let n1 = FortNode::new(mk_cfg(k1.clone()), Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        let n2 = FortNode::new(mk_cfg(k2.clone()), Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+
+        let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        n1.credit_genesis_account(alice.address(), 10_000_000_000).unwrap();
+
+        let tx1 = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 100_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(alice.address()),
+                    nonce: 0,
+                    to: Some(bob.address()),
+                    value: 42_000,
+                    data: vec![],
+                }),
+            },
+            &alice,
+        )
+        .unwrap();
+        let tx1_hash = n1.submit_tx(tx1).unwrap();
+        let b1 = n1.produce_block_now().await.unwrap();
+
+        // Sync replica n2 from leader n1 so both n1 & n2 attest height 1
+        let s1 = start_sync_server(n1.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
+        let u1 = format!("http://{}", s1.local_addr());
+        bootstrap_from_quorum(&n2, &[u1.clone()], Some(&roster), 1).await.unwrap();
+        let s2 = start_sync_server(n2.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
+        let u2 = format!("http://{}", s2.local_addr());
+
+        // Fresh SQLite follower joins from 2-of-3 quorum & persists cert + receipt to disk
+        let db_path = std::env::temp_dir().join(format!(
+            "fort-v031-cert-{}.sqlite",
+            fort_crypto::random_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        {
+            let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let follower = FortNode::new(mk_cfg(k3.clone()), prov, FortVm::with_defaults().unwrap());
+            bootstrap_from_quorum(&follower, &[u1.clone(), u2.clone()], Some(&roster), 2)
+                .await
+                .unwrap();
+            assert_eq!(follower.finalized_height(), 1);
+            assert!(follower.get_receipt(&tx1_hash).is_some());
+            assert!(follower.get_finality_certificate(1).is_some());
+        }
+
+        // Shutdown peers completely, reopen follower SQLite offline -> cert & receipt MUST survive!
+        s1.shutdown().await;
+        s2.shutdown().await;
+        {
+            let prov2 = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let reopened = FortNode::new(mk_cfg(k3.clone()), prov2, FortVm::with_defaults().unwrap());
+            assert_eq!(reopened.finalized_height(), 1);
+            assert!(reopened.get_receipt(&tx1_hash).is_some(), "receipt survives offline restart");
+            let cert = reopened
+                .get_finality_certificate(1)
+                .expect("FinalityCertificate at height 1 MUST survive SQLite reopen offline");
+            assert!(cert.verify(DEFAULT_CHAIN_ID, fort_node::default_genesis_hash(DEFAULT_CHAIN_ID), Some(&roster), 2));
+            assert!(reopened.latest_finality_certificate().is_some());
+        }
+
+        // Safe leader handover: n1 stops, n2 takes over from certified height 1 and produces block 2;
+        // n1 rejoins via apply_verified_block(b2) -> single certified history at height 2!
+        let tx2 = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 100_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(alice.address()),
+                    nonce: 1,
+                    to: Some(bob.address()),
+                    value: 99_000,
+                    data: vec![],
+                }),
+            },
+            &alice,
+        )
+        .unwrap();
+        n2.submit_tx(tx2).unwrap();
+        let b2 = n2.produce_block_now().await.unwrap();
+        assert_eq!(b2.header.height, 2);
+        assert_eq!(b2.header.parent_hash, b1.header.block_hash());
+        n1.apply_verified_block(b2.clone()).await.unwrap();
+        assert_eq!(n1.latest_height(), 2);
+        assert_eq!(n1.state_roots().unwrap(), n2.state_roots().unwrap());
+        assert_eq!(n1.get_account(&bob.address()).unwrap().balance, 42_000 + 99_000);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// [v0.3.1 P1/06 + P1/13] Newest-first reverse backfill past 49+ blocks (no 16-page cutoff)
+    /// + SQLite persistence + cold archive directory restore with full continuity verification!
+    #[tokio::test]
+    async fn v031_p1_06_p1_13_reverse_backfill_52_blocks_and_archive_cold_restore() {
+        use fort_node::{
+            bootstrap_from_quorum, encode_archived_block_gz, load_archive_dir, start_sync_server,
+        };
+
+        let k1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let k2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let roster = vec![k1.address(), k2.address()];
+        let mut c1 = NodeConfig::shared_network_default().unwrap();
+        c1.validator_key = k1.clone();
+        c1.trusted_validators = roster.clone();
+        let mut c2 = NodeConfig::shared_network_default().unwrap();
+        c2.validator_key = k2.clone();
+        c2.trusted_validators = roster.clone();
+
+        let producer = FortNode::new(c1.clone(), Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        producer.credit_genesis_account(alice.address(), 100_000_000_000).unwrap();
+
+        let arch_dir = std::env::temp_dir().join(format!(
+            "fort-v031-arch-{}",
+            fort_crypto::random_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&arch_dir).unwrap();
+
+        // Produce 52 blocks (past the old 48-block / 16-page boundary!) with a tx in every block
+        let mut tx_hashes = Vec::new();
+        for nonce in 0..52u64 {
+            let tx = TxEnvelope::sign_public(
+                TxBody {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    gas_limit: 100_000,
+                    gas_price: 100,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Public(PublicTxBody {
+                        sender: Some(alice.address()),
+                        nonce,
+                        to: Some(bob.address()),
+                        value: 1_000 + nonce as u128,
+                        data: vec![],
+                    }),
+                },
+                &alice,
+            )
+            .unwrap();
+            tx_hashes.push(producer.submit_tx(tx).unwrap());
+            let blk = producer.produce_block_now().await.unwrap();
+            let gz = encode_archived_block_gz(&blk).unwrap();
+            let bh = blk.header.block_hash();
+            std::fs::write(
+                arch_dir.join(format!("{:012}-{}.block.json.gz", blk.header.height, hex::encode(&bh[..4]))),
+                gz,
+            )
+            .unwrap();
+        }
+        assert_eq!(producer.latest_height(), 52);
+
+        let srv = start_sync_server(producer.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
+        let peer_url = format!("http://{}", srv.local_addr());
+
+        // Fresh SQLite follower joins from snapshot at height 52 and runs newest-first reverse backfill
+        let db_path = std::env::temp_dir().join(format!(
+            "fort-v031-52-{}.sqlite",
+            fort_crypto::random_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        {
+            let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let follower = FortNode::new(c2.clone(), prov, FortVm::with_defaults().unwrap());
+            bootstrap_from_quorum(&follower, &[peer_url], Some(&roster), 1).await.unwrap();
+            assert_eq!(follower.latest_height(), 52);
+            assert!(follower.is_history_complete(), "all 52 blocks must be backfilled");
+            for (i, h) in tx_hashes.iter().enumerate() {
+                let r = follower
+                    .get_receipt(h)
+                    .unwrap_or_else(|| panic!("missing receipt for block {}", i + 1));
+                assert_eq!(r.block_height, (i + 1) as u64);
+            }
+        }
+        srv.shutdown().await;
+
+        // Reopen follower SQLite offline: height 49 & height 52 receipts & cert must remain intact!
+        {
+            let prov2 = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let reopened = FortNode::new(c2.clone(), prov2, FortVm::with_defaults().unwrap());
+            assert!(reopened.is_history_complete());
+            assert_eq!(reopened.get_receipt(&tx_hashes[48]).unwrap().block_height, 49);
+            assert_eq!(reopened.get_receipt(&tx_hashes[51]).unwrap().block_height, 52);
+            assert!(reopened.get_finality_certificate(52).is_some());
+        }
+
+        // Cold restore a brand-new node strictly from gzip archive directory with full continuity check!
+        let restored = FortNode::new(c2.clone(), Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        restored.credit_genesis_account(alice.address(), 100_000_000_000).unwrap();
+        let archived = load_archive_dir(&arch_dir).unwrap();
+        assert_eq!(archived.len(), 52);
+        let applied = restored.restore_from_archive_blocks(archived).await.unwrap();
+        assert_eq!(applied, 52);
+        assert_eq!(restored.state_roots().unwrap(), producer.state_roots().unwrap());
+        assert_eq!(restored.get_receipt(&tx_hashes[48]).unwrap().block_height, 49);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir_all(&arch_dir);
+    }
+
+    /// [v0.3.1 P1/10] Signed readiness votes survive SQLite restart between Vote #1 & Vote #2
+    /// AND propagate over HTTP `/sync/upgrade-vote` + `/sync/upgrade-votes` so replicas agree!
+    #[tokio::test]
+    async fn v031_p1_10_upgrade_vote_persistence_across_restart_and_network_gossip() {
+        use fort_node::{
+            bootstrap_from_quorum, relay_upgrade_vote_to_peer, start_sync_server, ProtocolParams,
+            ProtocolSchedule, SignedReadinessVote, UpgradeActivation,
+        };
+
+        let k1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let k2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let k3 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let roster = vec![k1.address(), k2.address(), k3.address()];
+
+        let mut sched = ProtocolSchedule::default();
+        sched.upgrades.push(UpgradeActivation {
+            name: "test-v5-signaled".into(),
+            activation_height: 2,
+            params: ProtocolParams {
+                protocol_version: 5,
+                max_tx_gas: 5_000_000,
+                max_block_gas: 25_000_000,
+                min_base_fee: 10,
+                require_stark_proofs: true,
+            },
+            quorum_num: 2,
+            quorum_den: 3,
+            require_signaling: true,
+        });
+
+        let mk_cfg = |kp: PqKeypair| {
+            let mut c = NodeConfig::shared_network_default().unwrap();
+            c.validator_key = kp;
+            c.trusted_validators = roster.clone();
+            c.protocol_schedule = sched.clone();
+            c
+        };
+
+        let db_path = std::env::temp_dir().join(format!(
+            "fort-v031-vote-{}.sqlite",
+            fort_crypto::random_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+
+        // Phase A: Leader produces block 1 (v4), records Vote #1 from k1, then restarts!
+        let vote1 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &k1).unwrap();
+        {
+            let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let leader = FortNode::new(mk_cfg(k1.clone()), prov, FortVm::with_defaults().unwrap());
+            let b1 = leader.produce_block_now().await.unwrap();
+            assert_eq!(b1.header.protocol_version, 4);
+            leader.record_readiness_vote(vote1).unwrap();
+        }
+
+        // Phase B: Reopen leader SQLite -> Vote #1 MUST survive; k2 submits Vote #2 over HTTP `/sync/upgrade-vote`!
+        let prov2 = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+        let leader = FortNode::new(mk_cfg(k1.clone()), prov2, FortVm::with_defaults().unwrap());
+        assert_eq!(leader.pending_readiness_votes().len(), 1, "Vote #1 MUST survive SQLite restart!");
+
+        let srv = start_sync_server(leader.clone(), "127.0.0.1:0".parse().unwrap(), 32).await.unwrap();
+        let peer_url = format!("http://{}", srv.local_addr());
+
+        // Replica syncs block 1 + Vote #1 before Vote #2 arrives
+        let replica = FortNode::new(mk_cfg(k2.clone()), Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        bootstrap_from_quorum(&replica, &[peer_url.clone()], Some(&roster), 1).await.unwrap();
+        assert_eq!(replica.pending_readiness_votes().len(), 1, "replica pulled Vote #1 over /sync/upgrade-votes");
+
+        // k2 sends Vote #2 to leader over HTTP `/sync/upgrade-vote`
+        let vote2 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &k2).unwrap();
+        relay_upgrade_vote_to_peer(&peer_url, &vote2).await.unwrap();
+        assert_eq!(leader.pending_readiness_votes().len(), 2);
+
+        // Leader produces block 2 -> MUST activate protocol version 5!
+        let b2 = leader.produce_block_now().await.unwrap();
+        assert_eq!(b2.header.protocol_version, 5, "2/3 signed votes across restart MUST activate version 5!");
+
+        // Replica syncs via bootstrap_from_quorum (pulls Vote #2 + block 2) and agrees on version 5!
+        bootstrap_from_quorum(&replica, &[peer_url], Some(&roster), 1).await.unwrap();
+        assert_eq!(replica.latest_height(), 2);
+        assert_eq!(replica.get_block(2).unwrap().header.protocol_version, 5);
+        assert_eq!(replica.state_roots().unwrap(), leader.state_roots().unwrap());
+
+        srv.shutdown().await;
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// [v0.3.1 P1/10] Executable FRC-20 successor contract migration with contract-scoped tag remapping,
+    /// allowance reset policy, exact totalSupply reconciliation & spend verification on V2!
+    #[tokio::test]
+    async fn v031_p1_10_frc20_successor_migration_with_tag_remapping() {
+        let frc20_src = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/forlica/FRC20.for"),
+        )
+        .unwrap();
+        let wasm = forc::compile_source(&frc20_src, None).unwrap().component_wasm;
+
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.validator_key = kp;
+        let node = FortNode::new(
+            cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let owner = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        node.credit_genesis_account(owner.address(), 10_000_000_000).unwrap();
+        node.credit_genesis_account(alice.address(), 10_000_000_000).unwrap();
+        node.credit_genesis_account(bob.address(), 10_000_000_000).unwrap();
+
+        let encode_init = |name: &str, sym: &str, supply: u128, holder_tag: [u8; 32]| {
+            let mut pl = Vec::new();
+            pl.extend_from_slice(&fort_crypto::fip4_selector("init(string,string,u8,string,uint256,tag32)"));
+            pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            pl.extend_from_slice(name.as_bytes());
+            pl.extend_from_slice(&(sym.len() as u16).to_le_bytes());
+            pl.extend_from_slice(sym.as_bytes());
+            pl.push(18u8);
+            let icon = b"https://fortitude.grexie.com/tokens/tfrc20.svg";
+            pl.extend_from_slice(&(icon.len() as u16).to_le_bytes());
+            pl.extend_from_slice(icon);
+            let mut sup = [0u8; 32];
+            sup[..16].copy_from_slice(&supply.to_le_bytes());
+            pl.extend_from_slice(&sup);
+            pl.extend_from_slice(&holder_tag);
+            pl
+        };
+        let encode_transfer = |to_tag: [u8; 32], amount: u128| {
+            let mut pl = Vec::new();
+            pl.extend_from_slice(&fort_crypto::fip4_selector("transfer(tag32,uint256)"));
+            pl.extend_from_slice(&to_tag);
+            let mut amt = [0u8; 32];
+            amt[..16].copy_from_slice(&amount.to_le_bytes());
+            pl.extend_from_slice(&amt);
+            pl
+        };
+        let encode_bal = |tag: [u8; 32]| {
+            let mut pl = Vec::new();
+            pl.extend_from_slice(&fort_crypto::fip4_selector("balanceOf(tag32)"));
+            pl.extend_from_slice(&tag);
+            pl
+        };
+        let tag_for = |addr: Address, contract: Address| -> [u8; 32] {
+            let mut buf = Vec::with_capacity(80);
+            buf.extend_from_slice(b"fort:pub-calltag:v1:");
+            buf.extend_from_slice(addr.as_bytes());
+            buf.extend_from_slice(contract.as_bytes());
+            fort_crypto::sha3_256(&buf)
+        };
+
+        // 1. Deploy V1 & V2 (distinct nonces -> distinct contract addresses & distinct scoped tags!)
+        let d1 = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 5_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody { sender: Some(owner.address()), nonce: 0, to: None, value: 0, data: wasm.clone() }),
+            },
+            &owner,
+        ).unwrap();
+        node.submit_tx(d1).unwrap();
+        let v1 = node.produce_block_now().await.unwrap().receipts[0].deployed_contract.unwrap();
+
+        let d2 = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 5_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody { sender: Some(owner.address()), nonce: 1, to: None, value: 0, data: wasm }),
+            },
+            &owner,
+        ).unwrap();
+        node.submit_tx(d2).unwrap();
+        let v2 = node.produce_block_now().await.unwrap().receipts[0].deployed_contract.unwrap();
+        assert_ne!(v1, v2);
+
+        // 2. Initialize V1 with 1,000 units to Alice (V1 tag), Alice sends 300 to Bob (V1 tag)
+        let alice_v1 = tag_for(alice.address(), v1);
+        let bob_v1 = tag_for(bob.address(), v1);
+        let init_v1 = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody { sender: Some(owner.address()), nonce: 2, to: Some(v1), value: 0, data: encode_init("Token V1", "TV1", 1_000, alice_v1) }),
+            },
+            &owner,
+        ).unwrap();
+        node.submit_tx(init_v1).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let xfer_v1 = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody { sender: Some(alice.address()), nonce: 0, to: Some(v1), value: 0, data: encode_transfer(bob_v1, 300) }),
+            },
+            &alice,
+        ).unwrap();
+        node.submit_tx(xfer_v1).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        // Snapshot V1 balances before cutover
+        let b_a1 = u128::from_le_bytes(node.call_contract_readonly(v1, [0; 32], encode_bal(alice_v1)).await.unwrap()[..16].try_into().unwrap());
+        let b_b1 = u128::from_le_bytes(node.call_contract_readonly(v1, [0; 32], encode_bal(bob_v1)).await.unwrap()[..16].try_into().unwrap());
+        assert_eq!((b_a1, b_b1), (700, 300));
+
+        // 3. Migrate to V2 with owner-authorized tag remapping (V1 tags -> V2 tags, allowances reset to 0, exact conservation 700+300=1000)
+        let owner_v2 = tag_for(owner.address(), v2);
+        let alice_v2 = tag_for(alice.address(), v2);
+        let bob_v2 = tag_for(bob.address(), v2);
+        assert_ne!(alice_v1, alice_v2);
+
+        let init_v2 = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody { sender: Some(owner.address()), nonce: 3, to: Some(v2), value: 0, data: encode_init("Token V2", "TV2", b_a1 + b_b1, owner_v2) }),
+            },
+            &owner,
+        ).unwrap();
+        node.submit_tx(init_v2).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        for (i, (dst_tag, amt)) in [(alice_v2, b_a1), (bob_v2, b_b1)].into_iter().enumerate() {
+            let mig_tx = TxEnvelope::sign_public(
+                TxBody {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    gas_limit: 2_000_000,
+                    gas_price: 100,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Public(PublicTxBody { sender: Some(owner.address()), nonce: 4 + i as u64, to: Some(v2), value: 0, data: encode_transfer(dst_tag, amt) }),
+                },
+                &owner,
+            ).unwrap();
+            node.submit_tx(mig_tx).unwrap();
+            assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+        }
+
+        // 4. Verify both Alice AND Bob can spend on successor V2 under their remapped V2 tags with exact supply conservation!
+        let spend_a = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody { sender: Some(alice.address()), nonce: 1, to: Some(v2), value: 0, data: encode_transfer(bob_v2, 50) }),
+            },
+            &alice,
+        ).unwrap();
+        node.submit_tx(spend_a).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let spend_b = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody { sender: Some(bob.address()), nonce: 0, to: Some(v2), value: 0, data: encode_transfer(alice_v2, 25) }),
+            },
+            &bob,
+        ).unwrap();
+        node.submit_tx(spend_b).unwrap();
+        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+
+        let b_a2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], encode_bal(alice_v2)).await.unwrap()[..16].try_into().unwrap());
+        let b_b2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], encode_bal(bob_v2)).await.unwrap()[..16].try_into().unwrap());
+        let b_o2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], encode_bal(owner_v2)).await.unwrap()[..16].try_into().unwrap());
+        assert_eq!((b_o2, b_a2, b_b2), (0, 675, 325));
+        assert_eq!(b_o2 + b_a2 + b_b2, 1_000);
+    }
+
+    /// [v0.3.1 P1/11] Verifies Rust DEFAULT_CHAIN_ID == 4078, exact parity with published FIXTURES.json
+    /// for chain 4078, AND rejection of historical chain 4077 envelopes on a 4078 node!
+    #[tokio::test]
+    async fn v031_p1_11_chain_4078_golden_fixture_parity() {
+        assert_eq!(DEFAULT_CHAIN_ID, 4078);
+        let sender = Address::parse("fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877").unwrap();
+        let to = Address::parse("fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5").unwrap();
+
+        let body_4078 = TxBody {
+            chain_id: DEFAULT_CHAIN_ID,
+            gas_limit: 100_000,
+            gas_price: 100,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Public(PublicTxBody {
+                sender: Some(sender),
+                nonce: 0,
+                to: Some(to),
+                value: 1_500_000_000_000_000_000,
+                data: vec![],
+            }),
+        };
+        assert_eq!(
+            hex::encode(body_4078.tx_hash()),
+            "a3a3a6cae48e9c73c6c4894961786217a81a2453a91c9d8b87b710c6f16117b1"
+        );
+
+        let mut body_4077 = body_4078.clone();
+        body_4077.chain_id = 4077;
+        assert_eq!(
+            hex::encode(body_4077.tx_hash()),
+            "73bd535a16222358b8fc37fe4f251774285ac1598a6131443d0c95f15f3ed92d"
+        );
+
+        // Node on chain 4078 rejects historical 4077 envelope
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.validator_key = kp.clone();
+        let node = FortNode::new(
+            cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let env_4077 = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: 4077,
+                gas_limit: 100_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(kp.address()),
+                    nonce: 0,
+                    to: Some(to),
+                    value: 1,
+                    data: vec![],
+                }),
+            },
+            &kp,
+        )
+        .unwrap();
+        assert!(node.submit_tx(env_4077).is_err());
+    }
 }

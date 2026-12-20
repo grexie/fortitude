@@ -94,6 +94,7 @@ struct BlockHistory {
     last_timestamp_ms: Option<u64>,
     finalized_height: u64,
     finalized_block_hash: [u8; 32],
+    history_synced_floor: u64,
     activated_upgrades: BTreeMap<u32, u64>,
     readiness_votes: Vec<SignedReadinessVote>,
     recent_headers: VecDeque<BlockHeader>,
@@ -154,6 +155,28 @@ impl FortNode {
             persisted_meta.min_base_fee,
             persisted_meta.hotspot_base_fees.clone(),
         );
+        // Hydrate persisted signed readiness votes across restarts (`[P1-10]`)
+        let mut persisted_votes = Vec::new();
+        for vj in &persisted_meta.pending_upgrade_votes_json {
+            if let Ok(v) = serde_json::from_str::<SignedReadinessVote>(vj) {
+                if v.verify(config.chain_id)
+                    && (config.trusted_validators.is_empty()
+                        || config.trusted_validators.contains(&v.validator))
+                {
+                    persisted_votes.push(v);
+                }
+            }
+        }
+        // Hydrate latest persisted finality certificate across restarts (`[P0-02]`, `[P0-04]`)
+        let mut finality_certs = HashMap::new();
+        let latest_finality_cert = provider
+            .load_latest_finality_certificate_json()
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<FinalityCertificate>(&j).ok());
+        if let Some(ref c) = latest_finality_cert {
+            finality_certs.insert(c.height, c.clone());
+        }
         Self {
             config: Arc::new(config),
             provider,
@@ -171,15 +194,16 @@ impl FortNode {
                 last_timestamp_ms: persisted_meta.last_timestamp_ms,
                 finalized_height: persisted_meta.finalized_height,
                 finalized_block_hash: persisted_meta.finalized_block_hash,
+                history_synced_floor: persisted_meta.history_synced_floor,
                 activated_upgrades: persisted_meta.activated_upgrades,
-                readiness_votes: Vec::new(),
+                readiness_votes: persisted_votes,
                 recent_headers: VecDeque::new(),
                 blocks: HashMap::new(),
                 block_order: VecDeque::new(),
                 receipts: HashMap::new(),
                 receipt_order: VecDeque::new(),
-                finality_certs: HashMap::new(),
-                latest_finality_cert: None,
+                finality_certs,
+                latest_finality_cert,
                 cached_checkpoint: None,
             })),
             last_wave_stats: Arc::new(RwLock::new((0, 0))),
@@ -195,7 +219,8 @@ impl FortNode {
         &self.config.trusted_validators
     }
 
-    /// Records a cryptographically verified validator readiness vote from the pinned roster (`[P1-10]`).
+    /// Records and durably persists a cryptographically verified validator readiness vote
+    /// from the pinned roster (`[P1-10]`), surviving restarts & peer gossip!
     pub fn record_readiness_vote(&self, vote: SignedReadinessVote) -> Result<()> {
         if !vote.verify(self.config.chain_id) {
             bail!("invalid signed readiness vote signature");
@@ -205,22 +230,49 @@ impl FortNode {
         {
             bail!("readiness vote signer not in trusted_validators roster");
         }
-        let mut hist = self.history.write().unwrap();
-        if !hist
-            .readiness_votes
-            .iter()
-            .any(|v| v.validator == vote.validator && v.target_version == vote.target_version)
-        {
-            hist.readiness_votes.push(vote);
+        let votes_json = {
+            let mut hist = self.history.write().unwrap();
+            if !hist
+                .readiness_votes
+                .iter()
+                .any(|v| v.validator == vote.validator && v.target_version == vote.target_version)
+            {
+                hist.readiness_votes.push(vote);
+            }
+            hist.readiness_votes
+                .iter()
+                .filter_map(|v| serde_json::to_string(v).ok())
+                .collect::<Vec<_>>()
+        };
+        if let Ok(mut meta) = self.provider.get_chain_meta() {
+            meta.pending_upgrade_votes_json = votes_json;
+            let _ = self.provider.commit_chain_meta(meta);
         }
         Ok(())
     }
 
-    /// Records a locally verified multi-validator `FinalityCertificate` (`[P0-02]`, `[P0-04]`).
+    pub fn pending_readiness_votes(&self) -> Vec<SignedReadinessVote> {
+        self.history.read().unwrap().readiness_votes.clone()
+    }
+
+    pub fn history_synced_floor(&self) -> u64 {
+        self.history.read().unwrap().history_synced_floor
+    }
+
+    pub fn is_history_complete(&self) -> bool {
+        let hist = self.history.read().unwrap();
+        hist.latest_height == 0 || hist.history_synced_floor <= 1
+    }
+
+    /// Records and durably persists a locally verified multi-validator `FinalityCertificate`
+    /// by height (`[P0-02]`, `[P0-04]`, `[P1-06]`) so restarts retain verifiable proof even offline.
     pub fn record_finality_certificate(&self, cert: FinalityCertificate) {
-        let mut hist = self.history.write().unwrap();
         let h = cert.height;
         let bh = cert.block_hash;
+        if let Ok(cert_json) = serde_json::to_string(&cert) {
+            let _ = self.provider.persist_finality_certificate(h, &cert_json);
+        }
+        let mut hist = self.history.write().unwrap();
         hist.finality_certs.insert(h, cert.clone());
         if h >= hist.finalized_height {
             hist.finalized_height = h;
@@ -235,11 +287,25 @@ impl FortNode {
     }
 
     pub fn latest_finality_certificate(&self) -> Option<FinalityCertificate> {
-        self.history.read().unwrap().latest_finality_cert.clone()
+        if let Some(c) = self.history.read().unwrap().latest_finality_cert.clone() {
+            return Some(c);
+        }
+        self.provider
+            .load_latest_finality_certificate_json()
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<FinalityCertificate>(&j).ok())
     }
 
     pub fn get_finality_certificate(&self, height: u64) -> Option<FinalityCertificate> {
-        self.history.read().unwrap().finality_certs.get(&height).cloned()
+        if let Some(c) = self.history.read().unwrap().finality_certs.get(&height).cloned() {
+            return Some(c);
+        }
+        self.provider
+            .load_finality_certificate_json(height)
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<FinalityCertificate>(&j).ok())
     }
 
     /// Subscribes to real-time `BlockEvent` notifications for WebSocket clients.
@@ -418,6 +484,47 @@ impl FortNode {
         })
     }
 
+    /// Exports up to `limit` contiguous blocks **ending at `to_height`** bounded strictly by
+    /// `max_bytes` (newest-first reverse backfill so fresh snapshot followers ALWAYS anchor to
+    /// `certified_tip_hash` on page 1 and walk backwards to height 1 with zero truncation — `[P1-06]`, `[P1-13]`).
+    pub fn export_delta_bundle_ending_at(
+        &self,
+        to_height: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<DeltaSyncBundle> {
+        let checkpoint = self.signed_checkpoint()?;
+        let mut rev_blocks = Vec::new();
+        let cap = limit.clamp(1, 64) as u64;
+        let byte_budget = max_bytes.clamp(512 * 1024, 12 * 1024 * 1024);
+        let mut used_bytes = 8 * 1024usize;
+        let mut h = to_height;
+        let mut count = 0u64;
+        while h >= 1 && count < cap {
+            let Some(blk) = self.get_block(h) else {
+                break;
+            };
+            let blk_len = serde_json::to_vec(&blk).map(|v| v.len()).unwrap_or(0);
+            if !rev_blocks.is_empty() && used_bytes.saturating_add(blk_len) > byte_budget {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(blk_len);
+            rev_blocks.push(blk);
+            count += 1;
+            if h == 1 {
+                break;
+            }
+            h -= 1;
+        }
+        rev_blocks.reverse();
+        let from_height = rev_blocks.first().map(|b| b.header.height).unwrap_or(to_height);
+        Ok(DeltaSyncBundle {
+            checkpoint,
+            from_height,
+            blocks: rev_blocks,
+        })
+    }
+
     /// Hydrates this node from a quorum-verified snapshot, requiring a verified `manifest_hash`
     /// for all v3+ checkpoints and separating verified state from local finality (`[P0-03]`, `[P0-04]`).
     pub fn hydrate_from_verified_snapshot(
@@ -462,6 +569,25 @@ impl FortNode {
             hist.last_block_hash = checkpoint.block_hash;
             hist.last_timestamp_ms = meta.last_timestamp_ms.or(Some(checkpoint.timestamp_ms));
             hist.activated_upgrades = meta.activated_upgrades.clone();
+            hist.history_synced_floor = if checkpoint.height > 0 {
+                checkpoint.height + 1
+            } else {
+                0
+            };
+            for vj in &meta.pending_upgrade_votes_json {
+                if let Ok(v) = serde_json::from_str::<SignedReadinessVote>(vj) {
+                    if v.verify(self.config.chain_id)
+                        && (self.config.trusted_validators.is_empty()
+                            || self.config.trusted_validators.contains(&v.validator))
+                        && !hist
+                            .readiness_votes
+                            .iter()
+                            .any(|x| x.validator == v.validator && x.target_version == v.target_version)
+                    {
+                        hist.readiness_votes.push(v);
+                    }
+                }
+            }
             hist.cached_checkpoint = None;
             prev
         };
@@ -482,19 +608,19 @@ impl FortNode {
     }
 
     /// Verifies and backfills historical blocks & receipts anchored strictly to `certified_tip_hash`
-    /// (`[P1-06]`): checks proposer sig, trusted membership, `txs_root`, `witness_root`, `receipts_root`,
-    /// AND contiguous `parent_hash` chain linking back from `certified_tip_hash`!
+    /// (`[P1-06]`, `[P1-13]`): checks proposer sig, trusted membership, `txs_root`, `witness_root`,
+    /// `receipts_root`, AND contiguous `parent_hash` chain linking back from `certified_tip_hash`!
+    /// Persists each verified block & receipt to SQLite and updates `history_synced_floor` durably,
+    /// returning `Some((lowest_height, lowest_parent_hash))` so callers can page backwards cleanly.
     pub fn import_verified_history_blocks(
         &self,
         mut blocks: Vec<Block>,
         certified_tip_hash: [u8; 32],
-    ) {
+    ) -> Option<(u64, [u8; 32])> {
         if blocks.is_empty() {
-            return;
+            return None;
         }
         blocks.sort_by_key(|b| b.header.height);
-        // Walk backwards from the certified tip so every imported block & receipt set is
-        // cryptographically anchored to `certified_tip_hash` via `parent_hash`!
         let mut expected_hash = certified_tip_hash;
         let mut anchored: Vec<Block> = Vec::new();
         for blk in blocks.into_iter().rev() {
@@ -521,9 +647,44 @@ impl FortNode {
             expected_hash = blk.header.parent_hash;
             anchored.push(blk);
         }
+        if anchored.is_empty() {
+            return None;
+        }
+        let lowest = anchored.last().unwrap().header.height;
+        let lowest_parent = anchored.last().unwrap().header.parent_hash;
         for blk in anchored.into_iter().rev() {
             self.record_block_and_receipts_in_history(blk, true);
         }
+        let next_floor = if lowest <= 1 { 0 } else { lowest };
+        {
+            let mut hist = self.history.write().unwrap();
+            if hist.history_synced_floor == 0 || next_floor < hist.history_synced_floor {
+                hist.history_synced_floor = next_floor;
+            }
+        }
+        if let Ok(mut meta) = self.provider.get_chain_meta() {
+            if meta.history_synced_floor == 0 || next_floor < meta.history_synced_floor {
+                meta.history_synced_floor = next_floor;
+                let _ = self.provider.commit_chain_meta(meta);
+            }
+        }
+        Some((lowest, lowest_parent))
+    }
+
+    /// Cold-restores and verifies an entire contiguous chain of archived blocks (`1..=N`)
+    /// from genesis, checking every proposer sig, parent link, protocol version, receipts root,
+    /// and deterministic re-executed state root (`[P1-13]`).
+    pub async fn restore_from_archive_blocks(&self, mut blocks: Vec<Block>) -> Result<u64> {
+        blocks.sort_by_key(|b| b.header.height);
+        let mut applied = 0u64;
+        for blk in blocks {
+            if blk.header.height <= self.latest_height() {
+                continue;
+            }
+            self.apply_verified_block(blk).await?;
+            applied += 1;
+        }
+        Ok(applied)
     }
 
     /// Verifies and applies the next sequential `Block` during incremental follower delta sync (`[P1-06]`, `[P1-13]`):
@@ -665,6 +826,21 @@ impl FortNode {
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
         let block_hash = block.header.block_hash();
+        let (finalized_height, finalized_block_hash, pending_votes_json, history_synced_floor) = {
+            let hist = self.history.read().unwrap();
+            let votes_j = hist
+                .readiness_votes
+                .iter()
+                .filter(|v| !next_activated.contains_key(&v.target_version))
+                .filter_map(|v| serde_json::to_string(v).ok())
+                .collect::<Vec<_>>();
+            (
+                hist.finalized_height,
+                hist.finalized_block_hash,
+                votes_j,
+                hist.history_synced_floor,
+            )
+        };
         let new_meta = ChainMeta {
             height: block.header.height,
             last_block_hash: block_hash,
@@ -673,8 +849,10 @@ impl FortNode {
             min_base_fee: fm_snapshot.min_base_fee,
             hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
             activated_upgrades: next_activated.clone(),
-            finalized_height: self.finalized_height(),
-            finalized_block_hash: self.history.read().unwrap().finalized_block_hash,
+            finalized_height,
+            finalized_block_hash,
+            pending_upgrade_votes_json: pending_votes_json,
+            history_synced_floor,
         };
         batch.meta = Some(new_meta);
         if self.config.max_retained_blocks > 0 {
@@ -1199,12 +1377,24 @@ impl FortNode {
 
         let block_hash = header.block_hash();
 
-        let (finalized_height, finalized_block_hash) = if self.config.trusted_validators.len() <= 1
-        {
-            (height, block_hash)
-        } else {
+        let (finalized_height, finalized_block_hash, pending_votes_json, history_synced_floor) = {
             let hist = self.history.read().unwrap();
-            (hist.finalized_height, hist.finalized_block_hash)
+            let votes_j = hist
+                .readiness_votes
+                .iter()
+                .filter(|v| !next_activated.contains_key(&v.target_version))
+                .filter_map(|v| serde_json::to_string(v).ok())
+                .collect::<Vec<_>>();
+            if self.config.trusted_validators.len() <= 1 {
+                (height, block_hash, votes_j, hist.history_synced_floor)
+            } else {
+                (
+                    hist.finalized_height,
+                    hist.finalized_block_hash,
+                    votes_j,
+                    hist.history_synced_floor,
+                )
+            }
         };
         let next_meta = ChainMeta {
             height,
@@ -1216,6 +1406,8 @@ impl FortNode {
             activated_upgrades: next_activated.clone(),
             finalized_height,
             finalized_block_hash,
+            pending_upgrade_votes_json: pending_votes_json,
+            history_synced_floor,
         };
 
         let block = Block {

@@ -73,6 +73,8 @@ enum Commands {
         memo: String,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
     },
     /// Validate (integer-only gate), sign, and deploy a `.solid` / `.wasm` / `.wat` contract.
     Deploy {
@@ -88,6 +90,8 @@ enum Commands {
         gas_price: u128,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
     },
     /// Invoke a deployed contract anonymously via a shielded transaction (never exposes user address).
     Call {
@@ -110,6 +114,8 @@ enum Commands {
         gas_limit: u64,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
     },
     /// Query public account balance & nonce.
     Balance {
@@ -143,8 +149,8 @@ enum Commands {
         /// Comma-separated root peer sync URLs to bootstrap state via 2/3+ quorum (no historical block replay!).
         #[arg(long, env = "FORT_BOOTSTRAP_PEERS", default_value = "")]
         bootstrap_peers: String,
-        /// Minimum agreeing validators required for quorum state bootstrap.
-        #[arg(long, default_value_t = 1)]
+        /// Minimum agreeing validators required for quorum state bootstrap & finality (`[P0-02]`).
+        #[arg(long, env = "FORT_MIN_QUORUM", default_value_t = 1)]
         min_quorum: usize,
         /// Stateless runtime mode: retain 0 historical blocks in RAM (blocks archived to public Requester-Pays S3).
         #[arg(long, default_value_t = false)]
@@ -299,6 +305,7 @@ async fn main() -> Result<()> {
             fee,
             memo,
             rpc,
+            chain_id,
         } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
             let recipient: ShieldedPaymentAddress =
@@ -344,7 +351,7 @@ async fn main() -> Result<()> {
             let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
 
             let body = TxBody {
-                chain_id: DEFAULT_CHAIN_ID,
+                chain_id,
                 gas_limit: 200_000,
                 gas_price: 100,
                 read_set: vec![],
@@ -364,7 +371,7 @@ async fn main() -> Result<()> {
                 }),
             };
             let pub_inputs = body
-                .shielded_public_inputs(default_genesis_hash(DEFAULT_CHAIN_ID))
+                .shielded_public_inputs(default_genesis_hash(chain_id))
                 .unwrap();
             let proof = StarkShieldedEngine::prove(
                 &w,
@@ -391,6 +398,7 @@ async fn main() -> Result<()> {
             gas_limit,
             gas_price,
             rpc,
+            chain_id,
         } => {
             let kp: PqKeypair = serde_json::from_slice(&std::fs::read(&key)?)?;
             let raw = std::fs::read(&contract)?;
@@ -403,7 +411,7 @@ async fn main() -> Result<()> {
             );
 
             let body = TxBody {
-                chain_id: DEFAULT_CHAIN_ID,
+                chain_id,
                 gas_limit,
                 gas_price,
                 read_set: vec![],
@@ -431,6 +439,7 @@ async fn main() -> Result<()> {
             fee,
             gas_limit,
             rpc,
+            chain_id,
         } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
             let contract_addr = Address::parse(&contract)?;
@@ -477,7 +486,7 @@ async fn main() -> Result<()> {
             let caller_tag = w.derive_caller_tag(&contract_addr, tag_salt);
 
             let body = TxBody {
-                chain_id: DEFAULT_CHAIN_ID,
+                chain_id,
                 gas_limit,
                 gas_price: 100,
                 read_set: vec![],
@@ -497,7 +506,7 @@ async fn main() -> Result<()> {
                 }),
             };
             let pub_inputs = body
-                .shielded_public_inputs(default_genesis_hash(DEFAULT_CHAIN_ID))
+                .shielded_public_inputs(default_genesis_hash(chain_id))
                 .unwrap();
             let proof = StarkShieldedEngine::prove(
                 &w,

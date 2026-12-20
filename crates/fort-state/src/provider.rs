@@ -71,6 +71,14 @@ pub struct ChainMeta {
     pub activated_upgrades: BTreeMap<u32, u64>,
     pub finalized_height: u64,
     pub finalized_block_hash: [u8; 32],
+    /// Serialized `SignedReadinessVote` JSON strings persisted durably across restarts (`[P1-10]`).
+    #[serde(default)]
+    pub pending_upgrade_votes_json: Vec<String>,
+    /// Local history backfill cursor (`[P1-06]`, `[P1-13]`): `0` or `1` means blocks `1..=height`
+    /// are locally verified & present; `k > 1` means blocks `k..=height` are verified while
+    /// `1..k` are still being backfilled in reverse from peers/archive.
+    #[serde(default)]
+    pub history_synced_floor: u64,
 }
 
 impl Default for ChainMeta {
@@ -85,6 +93,8 @@ impl Default for ChainMeta {
             activated_upgrades: BTreeMap::new(),
             finalized_height: 0,
             finalized_block_hash: [0u8; 32],
+            pending_upgrade_votes_json: Vec::new(),
+            history_synced_floor: 0,
         }
     }
 }
@@ -260,6 +270,16 @@ pub trait StateProvider: Send + Sync {
     fn load_persisted_receipt_json(&self, _tx_hash: &[u8; 32]) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Persists a locally verified `FinalityCertificate` by height so restarts retain verifiable proof (`[P0-02]`, `[P0-04]`).
+    fn persist_finality_certificate(&self, _height: u64, _cert_json: &str) -> Result<()> {
+        Ok(())
+    }
+    fn load_finality_certificate_json(&self, _height: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn load_latest_finality_certificate_json(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Exports complete live state + execution metadata for quorum checkpoint sync.
     fn export_snapshot(&self) -> Result<FullStateSnapshot>;
     /// Hydrates live state from `snapshot` and cryptographically validates ALL 4 Merkle roots,
@@ -288,6 +308,7 @@ struct MemoryStateInner {
     note_root_history: VecDeque<[u8; 32]>,
     roots: StateRoots,
     meta: ChainMeta,
+    finality_certs: BTreeMap<u64, String>,
 }
 
 impl MemoryStateInner {
@@ -539,6 +560,11 @@ impl MemoryStateInner {
         let mut clean_meta = snapshot.meta.clone();
         clean_meta.finalized_height = 0;
         clean_meta.finalized_block_hash = [0u8; 32];
+        clean_meta.history_synced_floor = if clean_meta.height > 0 {
+            clean_meta.height + 1
+        } else {
+            0
+        };
         next.meta = clean_meta;
         Ok((next, computed))
     }
@@ -628,6 +654,30 @@ impl StateProvider for MemoryStateProvider {
         Ok(())
     }
 
+    fn persist_finality_certificate(&self, height: u64, cert_json: &str) -> Result<()> {
+        self.inner
+            .write()
+            .unwrap()
+            .finality_certs
+            .insert(height, cert_json.to_string());
+        Ok(())
+    }
+
+    fn load_finality_certificate_json(&self, height: u64) -> Result<Option<String>> {
+        Ok(self.inner.read().unwrap().finality_certs.get(&height).cloned())
+    }
+
+    fn load_latest_finality_certificate_json(&self) -> Result<Option<String>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .finality_certs
+            .values()
+            .next_back()
+            .cloned())
+    }
+
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
         let guard = self.inner.read().unwrap();
         let mut cloned = MemoryStateInner {
@@ -644,6 +694,7 @@ impl StateProvider for MemoryStateProvider {
             note_root_history: VecDeque::new(),
             roots: guard.roots,
             meta: guard.meta.clone(),
+            finality_certs: BTreeMap::new(),
         };
         let (roots, _, _) = cloned.apply_batch_incremental(batch);
         Ok(roots)
@@ -763,6 +814,10 @@ impl SqliteStateProvider {
                 tx_hash BLOB PRIMARY KEY,
                 block_height INTEGER NOT NULL,
                 receipt_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS finality_certificates (
+                height INTEGER PRIMARY KEY,
+                cert_json TEXT NOT NULL
             );
             "#,
         )
@@ -1017,6 +1072,39 @@ impl StateProvider for SqliteStateProvider {
         .map_err(Into::into)
     }
 
+    fn persist_finality_certificate(&self, height: u64, cert_json: &str) -> Result<()> {
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO finality_certificates (height, cert_json) VALUES (?1, ?2)",
+                params![height as i64, cert_json],
+            )?;
+        }
+        self.cache.persist_finality_certificate(height, cert_json)
+    }
+
+    fn load_finality_certificate_json(&self, height: u64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT cert_json FROM finality_certificates WHERE height = ?1",
+            params![height as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn load_latest_finality_certificate_json(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT cert_json FROM finality_certificates ORDER BY height DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
         self.cache.preview_batch_roots(batch)
     }
@@ -1039,6 +1127,7 @@ impl StateProvider for SqliteStateProvider {
             note_root_history: guard.note_root_history.clone(),
             roots: guard.roots,
             meta: guard.meta.clone(),
+            finality_certs: guard.finality_certs.clone(),
         };
         let (roots, start_leaf_index, updated_accounts) = staged.apply_batch_incremental(&batch);
 

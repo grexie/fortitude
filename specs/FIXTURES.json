@@ -1,5 +1,5 @@
 {
-  "version": "0.3.0",
+  "version": "0.3.1",
   "fip4_selectors": {
     "supportsInterface(bytes4)": "0x80ada41b",
     "name()": "0x07ba2a17",
@@ -35,5 +35,16 @@
     "gas_limit": 100000,
     "gas_price": 100,
     "tx_hash_hex": "a3a3a6cae48e9c73c6c4894961786217a81a2453a91c9d8b87b710c6f16117b1"
+  },
+  "historical_v020_chain_4077": {
+    "domain": "fort:tx:body:v3:",
+    "chain_id": 4077,
+    "sender": "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877",
+    "to": "fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5",
+    "nonce": 0,
+    "value_base": "1500000000000000000",
+    "gas_limit": 100000,
+    "gas_price": 100,
+    "tx_hash_hex": "73bd535a16222358b8fc37fe4f251774285ac1598a6131443d0c95f15f3ed92d"
   }
 }

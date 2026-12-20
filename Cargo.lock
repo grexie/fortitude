@@ -804,7 +804,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -834,10 +834,11 @@ dependencies = [
 
 [[package]]
 name = "fort-acceptance-tests"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytes",
+ "forc",
  "fort-crypto",
  "fort-node",
  "fort-state",
@@ -857,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "fort-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -880,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "fort-crypto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bech32",
@@ -899,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "fort-node"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -926,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "fort-state"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "fort-crypto",
@@ -939,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "fort-vm"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "fort-crypto",
@@ -955,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "fort-zk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hex",
  "serde",

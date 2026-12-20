@@ -14,7 +14,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 |---|---|---|---|
 | [FIP-1](./FIP-1.md) | FIP & FRC Process, Lifecycle, and Governance | EIP-1 | Active |
 | [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`) & 4-Byte SHA3-256 Method Selectors | Solidity ABI | Final |
-| [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:v1:`) | EIP-155 | Final |
+| [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public, `fort:tx:body:v2:` shielded) | EIP-155 | Final |
 | [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips | EIP-1559 | Final |
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Final |
 | [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets | EIP-4337 | Draft |

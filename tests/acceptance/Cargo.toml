@@ -11,6 +11,7 @@ fort-crypto.workspace = true
 fort-node.workspace = true
 fort-state.workspace = true
 fort-vm.workspace = true
+forc = { path = "../../crates/forc" }
 futures.workspace = true
 hex.workspace = true
 http.workspace = true

@@ -65,7 +65,7 @@ impl S3ArchiveConfig {
         let session_token = std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
         let endpoint_override = std::env::var("FORT_ARCHIVE_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
         let prefix =
-            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.2.0".into());
+            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.3.0".into());
         Some(Self {
             bucket,
             region,
@@ -221,6 +221,25 @@ pub fn decode_archived_block_gz(gz: &[u8]) -> Result<Block> {
     let mut raw = Vec::new();
     dec.read_to_end(&mut raw)?;
     Ok(serde_json::from_slice(&raw)?)
+}
+
+/// Loads all archived `*.block.json.gz` files from a local archive/backlog directory,
+/// returning them sorted by ascending block height for cold continuity-verified restore (`[P1-13]`).
+pub fn load_archive_dir(dir: &std::path::Path) -> Result<Vec<Block>> {
+    let mut blocks = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.ends_with(".block.json.gz"))
+            .unwrap_or(false)
+        {
+            let gz = std::fs::read(&p)?;
+            blocks.push(decode_archived_block_gz(&gz)?);
+        }
+    }
+    blocks.sort_by_key(|b| b.header.height);
+    Ok(blocks)
 }
 
 fn sha256_hex(data: &[u8]) -> String {

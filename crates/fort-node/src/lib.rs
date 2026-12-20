@@ -14,8 +14,8 @@ pub mod types;
 pub mod upgrade;
 
 pub use archive::{
-    build_sigv4_s3_request, decode_archived_block_gz, encode_archived_block_gz, BlockArchiver,
-    NoopArchiver, S3ArchiveConfig, S3RequesterPaysArchiver,
+    build_sigv4_s3_request, decode_archived_block_gz, encode_archived_block_gz, load_archive_dir,
+    BlockArchiver, NoopArchiver, S3ArchiveConfig, S3RequesterPaysArchiver,
 };
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;
@@ -33,8 +33,9 @@ pub use scheduler::{
     BlockExecutionOutput, PreVerifyOutcome,
 };
 pub use sync::{
-    bootstrap_from_quorum, relay_tx_to_peer, start_sync_server, start_sync_server_with_upstream,
-    DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle, SyncServerHandle,
+    bootstrap_from_quorum, relay_tx_to_peer, relay_upgrade_vote_to_peer, start_sync_server,
+    start_sync_server_with_upstream, DeltaSyncBundle, FinalityCertificate, StateCheckpoint,
+    StateSyncBundle, SyncServerHandle,
 };
 pub use types::{
     compute_list_root, default_genesis_hash, Block, BlockHeader, PublicTxBody, ShieldedTxBody,

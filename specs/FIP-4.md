@@ -36,7 +36,7 @@ selector(sig) = SHA3-256(UTF8(sig))[0..4]
 | `tag32` | 32-byte contract-scoped caller tag or Fortitude address payload | 32 bytes |
 | `string` | `u16` LE byte length (0..65535) followed by UTF-8 bytes | `2 + len` bytes |
 | `bytes` | `u16` LE byte length (0..65535) followed by raw bytes | `2 + len` bytes |
-| `T[]` | `u16` LE element count followed by concatenated encoded elements | `2 + sum(T)` |
+| `T[]` | `u16` LE element count followed by concatenated fixed-width elements (`uint256[]`, `int256[]`, `uint128[]`, `int128[]`, `u64[]`, `i64[]`, `u32[]`, `i32[]`, `u16[]`, `i16[]`, `u8[]`, `i8[]`, `bool[]`, `bytes4[]`, `bytes32[]`, `tag32[]`, `address[]`) | `2 + count * sizeof(T)` |
 
 ## Calldata Framing
 ```text

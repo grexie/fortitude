@@ -9,6 +9,7 @@
 
 use crate::node::FortNode;
 use crate::types::{Block, TxEnvelope};
+use crate::upgrade::SignedReadinessVote;
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use fort_crypto::{sha3_256, verify_signature, Address, PqKeypair, SigAlg};
@@ -279,10 +280,12 @@ async fn handle_sync_req(
             StatusCode::OK,
             json!({
                 "ok": true,
-                "version": "0.3.0",
+                "version": "0.3.1",
                 "role": "consensus-sync",
                 "public_rpc": false,
                 "height": node.latest_height(),
+                "history_complete": node.is_history_complete(),
+                "history_synced_floor": node.history_synced_floor(),
                 "validator": node.validator_address().to_bech32m(),
             }),
         );
@@ -300,12 +303,15 @@ async fn handle_sync_req(
 
     if method == Method::GET && path == "/sync/delta" {
         let mut from_height = 1u64;
+        let mut to_height: Option<u64> = None;
         let mut limit = MAX_DELTA_BLOCKS;
         let mut max_bytes = 8 * 1024 * 1024usize;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "from_height" {
                     from_height = v.parse().unwrap_or(1).max(1);
+                } else if k == "to_height" {
+                    to_height = v.parse().ok().map(|h: u64| h.max(1));
                 } else if k == "limit" {
                     limit = v.parse().unwrap_or(MAX_DELTA_BLOCKS).clamp(1, MAX_DELTA_BLOCKS);
                 } else if k == "max_bytes" {
@@ -316,13 +322,51 @@ async fn handle_sync_req(
                 }
             }
         }
-        return match node.export_delta_bundle(from_height, limit, max_bytes) {
+        let res = match to_height {
+            Some(th) => node.export_delta_bundle_ending_at(th, limit, max_bytes),
+            None => node.export_delta_bundle(from_height, limit, max_bytes),
+        };
+        return match res {
             Ok(bundle) => json_resp(StatusCode::OK, bundle),
             Err(e) => json_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "error": e.to_string() }),
             ),
         };
+    }
+
+    // Governance upgrade readiness vote exchange (`[P1-10]`)
+    if method == Method::GET && path == "/sync/upgrade-votes" {
+        return json_resp(StatusCode::OK, node.pending_readiness_votes());
+    }
+
+    if method == Method::POST && path == "/sync/upgrade-vote" {
+        let body = match Limited::new(req.into_body(), 64 * 1024).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return json_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": "upgrade vote payload too large" }),
+                );
+            }
+        };
+        let vote: SignedReadinessVote = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("invalid upgrade vote: {e}") }),
+                );
+            }
+        };
+        if let Err(e) = node.record_readiness_vote(vote.clone()) {
+            return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
+        }
+        // Forward valid roster vote upstream to leader when running as replica
+        for peer in upstream_leader_peers.iter() {
+            let _ = relay_upgrade_vote_to_peer(peer, &vote).await;
+        }
+        return json_resp(StatusCode::ACCEPTED, json!({ "ok": true }));
     }
 
     if method == Method::GET && path == "/sync/snapshot" {
@@ -402,6 +446,102 @@ async fn fetch_json_bounded<T: serde::de::DeserializeOwned>(url: &str, max_bytes
     tokio::time::timeout(PEER_REQUEST_TIMEOUT, fut)
         .await
         .map_err(|_| anyhow!("timeout fetching {url}"))?
+}
+
+/// Relays a signed upgrade readiness vote to an upstream consensus peer's `/sync/upgrade-vote` (`[P1-10]`).
+pub async fn relay_upgrade_vote_to_peer(peer_base_url: &str, vote: &SignedReadinessVote) -> Result<()> {
+    let fut = async {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let bytes = serde_json::to_vec(vote)?;
+        let url = format!("{}/sync/upgrade-vote", peer_base_url.trim_end_matches('/'));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(&url)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(bytes)))?;
+        let resp = client.request(req).await?;
+        if !resp.status().is_success() {
+            bail!("upstream peer rejected upgrade vote (HTTP {})", resp.status());
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(PEER_REQUEST_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow!("timeout relaying upgrade vote to {peer_base_url}"))?
+}
+
+/// Newest-first verified reverse history backfill (`[P1-06]`, `[P1-13]`):
+/// - Always anchors page 1 to `certified_tip_hash` (or to the already-verified `block[floor].parent_hash`
+///   when resuming after an interruption/restart!).
+/// - Walks backwards in `<= 8 MiB` byte-bounded pages all the way to height `1` with NO 16-page cutoff!
+/// - Persists each verified page & updates `history_synced_floor` in SQLite immediately so restarts
+///   resume cleanly without losing progress.
+async fn backfill_history_reverse(
+    node: &FortNode,
+    peer_urls: &[String],
+    certified_height: u64,
+    certified_tip_hash: [u8; 32],
+) {
+    if certified_height == 0 || node.is_history_complete() {
+        return;
+    }
+    let max_pages = (certified_height as usize).saturating_add(4);
+    for _ in 0..max_pages {
+        if node.is_history_complete() {
+            break;
+        }
+        let floor = node.history_synced_floor();
+        let (target_to, expected_hash) = if floor > 1 && floor <= certified_height {
+            match node.get_block(floor) {
+                Some(b) => (floor - 1, b.header.parent_hash),
+                None => (certified_height, certified_tip_hash),
+            }
+        } else {
+            (certified_height, certified_tip_hash)
+        };
+        if target_to == 0 {
+            break;
+        }
+        let mut progressed = false;
+        for peer_url in peer_urls {
+            let delta_url = format!(
+                "{}/sync/delta?to_height={target_to}&limit={MAX_DELTA_BLOCKS}&max_bytes={}",
+                peer_url.trim_end_matches('/'),
+                8 * 1024 * 1024
+            );
+            let Ok(delta) =
+                fetch_json_bounded::<DeltaSyncBundle>(&delta_url, 16 * 1024 * 1024).await
+            else {
+                continue;
+            };
+            if delta.blocks.is_empty() {
+                continue;
+            }
+            if let Some((lowest, _)) = node.import_verified_history_blocks(delta.blocks, expected_hash) {
+                progressed = true;
+                if lowest <= 1 {
+                    return;
+                }
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+}
+
+/// Pulls active signed upgrade readiness votes from agreeing peers so every replica obtains the
+/// identical governance vote set prior to activation (`[P1-10]`).
+async fn sync_upgrade_votes_from_peers(node: &FortNode, peer_urls: &[String]) {
+    for peer_url in peer_urls {
+        let ep = format!("{}/sync/upgrade-votes", peer_url.trim_end_matches('/'));
+        if let Ok(votes) = fetch_json_bounded::<Vec<SignedReadinessVote>>(&ep, 256 * 1024).await {
+            for v in votes {
+                let _ = node.record_readiness_vote(v);
+            }
+        }
+    }
 }
 
 /// Relays a signed transaction to an upstream root consensus node's `/sync/tx` endpoint.
@@ -538,8 +678,15 @@ pub async fn bootstrap_from_quorum(
         bail!("constructed finality certificate failed independent verification");
     }
 
+    let agreeing_urls: Vec<String> = agreeing_peers.iter().map(|(u, _)| u.clone()).collect();
+    sync_upgrade_votes_from_peers(node, &agreeing_urls).await;
+
     let local_height = node.latest_height();
     if winning_height <= local_height && local_height > 0 {
+        // Resume interrupted reverse history backfill even when tip height already matches (`[P1-06]`, `[P1-13]`)!
+        if !node.is_history_complete() {
+            backfill_history_reverse(node, &agreeing_urls, winning_height, winning_hash).await;
+        }
         node.record_finality_certificate(cert);
         return Ok(agreeing_peers[0].1.clone());
     }
@@ -552,7 +699,8 @@ pub async fn bootstrap_from_quorum(
         for (peer_url, ckpt) in &agreeing_peers {
             let mut cursor = node.latest_height() + 1;
             let mut caught_up = false;
-            for _page in 0..64 {
+            let max_pages = ((winning_height - local_height) as usize).saturating_add(4);
+            for _page in 0..max_pages {
                 if cursor > winning_height {
                     caught_up = true;
                     break;
@@ -597,6 +745,15 @@ pub async fn bootstrap_from_quorum(
             if caught_up {
                 if let Ok(local_roots) = node.state_roots() {
                     if local_roots.state_root == winning_state_root {
+                        if !node.is_history_complete() {
+                            backfill_history_reverse(
+                                node,
+                                &agreeing_urls,
+                                winning_height,
+                                winning_hash,
+                            )
+                            .await;
+                        }
                         node.record_finality_certificate(cert);
                         return Ok(ckpt.clone());
                     }
@@ -605,11 +762,15 @@ pub async fn bootstrap_from_quorum(
         }
     }
 
-    // Bootstrap / deep catch-up path: authenticated full snapshot + certified-tip-anchored paginated history backfill!
+    // Bootstrap / deep catch-up path: authenticated full snapshot + newest-first reverse history backfill!
+    let max_snapshot_bytes: usize = std::env::var("FORT_MAX_SNAPSHOT_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256 * 1024 * 1024);
     let mut last_err = anyhow!("all agreeing peers failed snapshot verification");
     for (peer_url, ckpt) in agreeing_peers {
         let snap_url = format!("{}/sync/snapshot", peer_url.trim_end_matches('/'));
-        match fetch_json_bounded::<StateSyncBundle>(&snap_url, 64 * 1024 * 1024).await {
+        match fetch_json_bounded::<StateSyncBundle>(&snap_url, max_snapshot_bytes).await {
             Ok(bundle) => {
                 if bundle.checkpoint.height != ckpt.height
                     || bundle.checkpoint.block_hash != ckpt.block_hash
@@ -621,37 +782,15 @@ pub async fn bootstrap_from_quorum(
                 }
                 match node.hydrate_from_verified_snapshot(bundle.snapshot, bundle.checkpoint) {
                     Ok(()) => {
-                        // Paginated, byte-bounded history backfill anchored strictly to `winning_hash` (`[P1-06]`, `[P1-13]`)!
-                        let mut collected = Vec::new();
-                        let start_h = winning_height.saturating_sub(MAX_DELTA_BLOCKS as u64 - 1).max(1);
-                        let mut cur = start_h;
-                        for _page in 0..16 {
-                            if cur > winning_height {
-                                break;
-                            }
-                            let rem = (winning_height - cur + 1).min(MAX_DELTA_BLOCKS as u64);
-                            let delta_url = format!(
-                                "{}/sync/delta?from_height={cur}&limit={rem}&max_bytes={}",
-                                peer_url.trim_end_matches('/'),
-                                8 * 1024 * 1024
-                            );
-                            let Ok(delta) =
-                                fetch_json_bounded::<DeltaSyncBundle>(&delta_url, 16 * 1024 * 1024)
-                                    .await
-                            else {
-                                break;
-                            };
-                            if delta.blocks.is_empty() {
-                                break;
-                            }
-                            let last_h = delta.blocks.last().unwrap().header.height;
-                            collected.extend(delta.blocks);
-                            if last_h >= winning_height || last_h < cur {
-                                break;
-                            }
-                            cur = last_h + 1;
-                        }
-                        node.import_verified_history_blocks(collected, winning_hash);
+                        // Newest-first verified reverse backfill (`[P1-06]`, `[P1-13]`): anchors page 1
+                        // directly to `winning_hash` and walks backwards to height 1 with ZERO page cap!
+                        backfill_history_reverse(
+                            node,
+                            &agreeing_urls,
+                            winning_height,
+                            winning_hash,
+                        )
+                        .await;
                         // Record verified FinalityCertificate ONLY after snapshot & certified history match (`[P0-04]`)!
                         node.record_finality_certificate(cert);
                         return Ok(ckpt);

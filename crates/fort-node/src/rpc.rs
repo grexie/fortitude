@@ -3,7 +3,9 @@
 
 use crate::faucet::{FaucetRequest, TestnetFaucet};
 use crate::node::FortNode;
+use crate::sync::relay_upgrade_vote_to_peer;
 use crate::types::TxEnvelope;
+use crate::upgrade::SignedReadinessVote;
 use anyhow::Result;
 use bytes::Bytes;
 use fort_crypto::Address;
@@ -198,6 +200,8 @@ struct StatusResponse {
     chain_id: u64,
     height: u64,
     finalized_height: u64,
+    history_complete: bool,
+    history_synced_floor: u64,
     slot_ms: u64,
     mempool_len: usize,
     validator: String,
@@ -219,7 +223,7 @@ fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
         .header("access-control-allow-origin", "*")
         .header("access-control-allow-methods", "GET, POST, OPTIONS")
         .header("access-control-allow-headers", "content-type, x-api-key")
-        .header("x-powered-by", "fort-node/v0.3.0")
+        .header("x-powered-by", "fort-node/v0.3.1")
         .body(Full::new(Bytes::from(bytes)))
         .unwrap()
 }
@@ -354,7 +358,7 @@ async fn handle_request(
             json!({
                 "ok": true,
                 "service": "fort-node-rpc",
-                "version": "0.3.0",
+                "version": "0.3.1",
                 "shielded_verifier": "winterfell-fri-stark-v2",
             }),
         );
@@ -414,10 +418,12 @@ async fn handle_request(
             Ok(roots) => json_response(
                 StatusCode::OK,
                 serde_json::to_value(StatusResponse {
-                    version: "0.3.0",
+                    version: "0.3.1",
                     chain_id: node.chain_id(),
                     height: node.latest_height(),
                     finalized_height: node.finalized_height(),
+                    history_complete: node.is_history_complete(),
+                    history_synced_floor: node.history_synced_floor(),
                     slot_ms: node.slot_interval().as_millis() as u64,
                     mempool_len: node.mempool_len(),
                     validator: node.validator_address().to_bech32m(),
@@ -522,6 +528,14 @@ async fn handle_request(
         };
         return match node.get_receipt(&arr) {
             Some(r) => json_response(StatusCode::OK, serde_json::to_value(r).unwrap()),
+            None if !node.is_history_complete() => json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "error": "historical receipts are still syncing",
+                    "status": "history_syncing",
+                    "history_synced_floor": node.history_synced_floor()
+                }),
+            ),
             None => json_response(StatusCode::NOT_FOUND, json!({ "error": "receipt not found" })),
         };
     }
@@ -550,7 +564,44 @@ async fn handle_request(
         if node.is_tx_pending(&arr) {
             return json_response(StatusCode::OK, json!({ "status": "pending" }));
         }
+        if !node.is_history_complete() {
+            return json_response(
+                StatusCode::OK,
+                json!({
+                    "status": "history_syncing",
+                    "history_synced_floor": node.history_synced_floor()
+                }),
+            );
+        }
         return json_response(StatusCode::OK, json!({ "status": "unknown" }));
+    }
+
+    if method == Method::POST && path == "/upgrade-vote" {
+        let collected = match Limited::new(req.into_body(), 64 * 1024).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": "upgrade vote payload too large" }),
+                );
+            }
+        };
+        let vote: SignedReadinessVote = match serde_json::from_slice(&collected) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("invalid upgrade vote: {e}") }),
+                );
+            }
+        };
+        if let Err(e) = node.record_readiness_vote(vote.clone()) {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
+        }
+        for peer in &policy.upstream_sync_peers {
+            let _ = relay_upgrade_vote_to_peer(peer, &vote).await;
+        }
+        return json_response(StatusCode::ACCEPTED, json!({ "ok": true }));
     }
 
     if method == Method::GET && path.starts_with("/account/") {
