@@ -1,0 +1,16 @@
+[package]
+name = "fort-zk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Post-quantum FRI ZK-STARK shielded prover and verifier for Fortitude (FORT) — native Rust and browser WebAssembly."
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+winterfell = { workspace = true, default-features = false, features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }

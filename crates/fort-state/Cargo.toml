@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 fort-crypto.workspace = true
+fort-zk.workspace = true
 hex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

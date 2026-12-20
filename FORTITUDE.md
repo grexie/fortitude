@@ -1,11 +1,16 @@
 # Fortitude (FORT) — Quantum-Resistant, Privacy-Preserving Solid Chain Brief
 
-**Companion to:** `SPEC.md`, `HOSTED.md` (`github.com:grexie/solid`), & `FIR1.md` (`FIR1` Token Standard)  
-**Release:** `v0.1.2` (Testnet Architecture — Consensus Upgradeability, Stateless S3 Archive, Quorum Sync & FIR1)  
+**Companion to:** `SPEC.md`, `HOSTED.md` (`github.com:grexie/solid`), & `specs/FRC-20.md` (`FRC-20` Token Standard)  
+**Release:** `v0.3.0` (Post-Quantum FRI ZK-STARK Privacy, Atomic Persistence, Verifiable Finality Certificates & Signed Governance)  
+**Testnet Network Identity:** `chain_id = 4078` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4078u64_le)`, clean reset from `v0.2.0` `chain_id = 4077`; S3 archive prefix `testnet-v0.3.0`)  
 **Public Testnet RPC:** `https://rpc-testnet-v0.1.2.fortitude.grexie.com` (rate-limited ECS Fargate; root validators disable public RPC)  
-**Ticker / Native Unit:** `FORT` (smallest indivisible unit: integer `u128`, e.g., `1 FORT = 10^18` base units)  
+**Active Testnet Validator Roster (2-of-3 Quorum):**
+- `root-1` (Leader): `fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3`
+- `root-2` (Attesting Replica): `fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa`
+- `root-3` (Attesting Replica): `fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk`  
+**Ticker / Native Unit:** `FORT` (smallest indivisible unit: integer `u128`, `1 FORT = 10^18` base units)  
 **Execution Engine:** `solid-core` (deterministic **Chain Mode** profile, **integer arithmetic only**)  
-**Hosting & RPC:** Deployed on **`solid-hosted`** (`node-1` bootstrap, behind `bastion` TCPPROXY)  
+**Hosting & RPC:** Deployed on ECS Fargate (`eu-west-2`) + **`solid-hosted`** (`node-1`)  
 
 ---
 
@@ -65,41 +70,46 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 - **Anonymous Contract Invocations:** `solid:chain-ctx` exposes only an anonymous 32-byte `caller-tag` (one-time random or opt-in contract-scoped pseudonym), hiding `attached-value-commitment`, and host-sealed balance-checked `emit-shielded-output(recipient_ek, spend_pk, value_le, memo)`. Contracts never observe a user's persistent address and cannot forge unbacked shielded notes.
 - **Gas/Fuel Schedule:** Every `solid:crypto-pq` host call deducts a calibrated fixed fuel cost from the caller's `Store` so signature verification cannot DoS validators.
 
-### 3.2 Phase 3 Post-Quantum Shielded ZK Circuit Specification (`Plonky3` / FRI STARK)
+### 3.2 Post-Quantum Shielded ZK-STARK Circuit (`fort-zk` · Winterfell 0.13 FRI STARK)
 
-> **Devnet vs. Mainnet Gate (`[C-01]`):** `fort-crypto` ships `DevnetMockShieldedEngine` behind the pluggable `ShieldedProofVerifier` trait for Phase 1 devnet/testing. It verifies ephemeral ML-DSA-65 binding signatures and Fiat-Shamir structure, **NOT** zero-knowledge soundness of private witnesses. Mainnet activation **MUST** replace `DevnetMockShieldedEngine` with the transparent, post-quantum **Plonky3 / FRI** STARK backend specified below (zero trusted setup, zero elliptic-curve assumptions).
+> **v0.3.0 Production Cryptographic Proof System:** As of `v0.3.0`, `DevnetMockShieldedEngine` has been **completely removed** from the codebase. Every shielded transaction on every node role is proven and verified by **`StarkShieldedEngine`** (`crates/fort-zk`, Winterfell 0.13.1 FRI STARK over Goldilocks `f64` with `QuadExtension`, Blake3-256 Merkle commitments, Rescue-Prime `Rp64_256` algebraic hashing, 536 rows of random ZK blinding, `>= 100-bit` post-quantum security, zero trusted setup). Proofs are ~61 KB, prove in ~80 ms native / ~200 ms client-side in browser `fort_zk.wasm`, and verify in ~2 ms. Independent external cryptographic review remains required before real-value mainnet use.
 
 #### Public Inputs (`ShieldedPublicInputs` — All Bound via Canonical Binary Digest)
 1. `chain_id: u64`, `genesis_hash: [u8; 32]` (cross-chain & cross-fork replay protection)
-2. `anchor_root: [u8; 32]` (must be present in the node's rolling 1,024-block `known_note_roots` window)
-3. `nullifiers: Vec<[u8; 32]>` (unique within tx and unspent in global `nullifier_root`)
-4. `output_commitments: Vec<[u8; 32]>` (padded to `>= 2`)
-5. `encrypted_notes_hash: [u8; 32]` (`SHA3-256` over all `EncryptedNote` envelopes — eliminates relayer ciphertext-corruption malleability)
+2. `anchor_root: [u8; 32]` (depth-20 Rescue-Prime note tree root present in the node's rolling 1,024-block `known_note_roots` window)
+3. `nullifiers: Vec<[u8; 32]>` (2 input slots; unique within tx and unspent in global `nullifier_root`)
+4. `output_commitments: Vec<[u8; 32]>` (2 output slots; padded with decoy note when no change)
+5. `encrypted_notes_hash: [u8; 32]` (`SHA3-256` over all ML-KEM-768 `EncryptedNote` envelopes — eliminates relayer ciphertext-corruption malleability)
 6. `attached_value_commitment: [u8; 32]`, `disclosed_value: Option<u128>`
 7. `fee: u128`, `gas_limit: u64`, `gas_price: u128`, `access_list_hash: [u8; 32]`
 8. `caller_tag: [u8; 32]`, `target_contract: Address`, `deploy_salt: Option<[u8; 32]>`, `payload_hash: [u8; 32]`
 
 #### Private Witnesses (Never Leave User Device)
-- `spend_key: [u8; 32]` (derives `spend_pk = H("fort:spend-pk:v1:" || spend_key)`)
-- For each spent input `i`: `(value_i: u128, shared_secret_i: [u8; 32], asset_id_i: [u8; 32], blinding_i: [u8; 32], merkle_path_i: [(bool, [u8; 32]); 32])`
-- For each created output `j`: `(out_value_j: u128, out_stealth_pk_j: [u8; 32], out_asset_id_j: [u8; 32], out_blinding_j: [u8; 32])`
+- `spend_key: [u8; 32]` (derives `spend_pk = Rp64_256(DOM_SPEND_PK || spend_key)`)
+- For each spent input `i ∈ {0, 1}`: `(active_i, value_i: u128, shared_secret_i: [u8; 32], blinding_i: [u8; 32], merkle_path_i: [(bool, [u8; 32]); 20])`
+- For each created output `j ∈ {0, 1}`: `(out_value_j: u128, out_stealth_pk_j: [u8; 32], out_blinding_j: [u8; 32])`
 - Contract value witness: `(attached_value: u128, attached_blinding: [u8; 32])`
-- Optional pseudonym witness: `caller_nonce: Option<[u8; 32]>`
+- Optional pseudonym witness: `tag_salt: Option<[u8; 32]>`
 
-#### Mandatory AIR / Arithmetic Constraints (All Integer-Only Over BabyBear / Goldilocks)
-1. **Spend Ownership:** For every input `i`, recompute `stealth_pk_i = H("fort:stealth:v2:" || spend_pk || shared_secret_i || blinding_i)` and `cm_i = H("fort:note:cm:v1:" || value_i || stealth_pk_i || asset_id_i || blinding_i)` (using Poseidon2/Keccak AIR gadget).
-2. **Merkle Inclusion:** Walking the 32-level `merkle_path_i` from `cm_i` produces `anchor_root`.
-3. **Nullifier Correctness:** `nullifiers[i] == H("fort:note:nf:v1:" || spend_key || cm_i)`.
-4. **Output Commitment Integrity:** For every output `j`, `output_commitments[j] == H("fort:note:cm:v1:" || out_value_j || out_stealth_pk_j || out_asset_id_j || out_blinding_j)`.
-5. **128-Bit Range Proofs (No Wrap-Around Inflation):** Every `value_i`, `out_value_j`, `attached_value`, and `fee` is decomposed into 16-bit limbs verified via lookup table (`[0, 2^16)`), enforcing strict non-negative `u128` arithmetic without field wrap-around.
-6. **Exact Value Conservation (Per `asset_id`):**
-   $$\sum_i \text{value}_i = \sum_j \text{out\_value}_j + \text{attached\_value} + \text{fee}$$
-   with zero overflow in 128-bit limb addition.
-7. **Attached Value & Disclosure Binding:** `attached_value_commitment == H("fort:val:cm:v1:" || attached_value || attached_blinding)`; if `disclosed_value == Some(v)` then `attached_value == v`.
-8. **Caller-Tag Derivation:** If scoped pseudonym mode is claimed, `caller_tag == H("fort:calltag:v1:" || spend_key || target_contract || nonce)`.
-9. **Ephemeral Signature Binding:** Fresh one-time ML-DSA-65 signature over the FRI transcript root + `ShieldedPublicInputs::digest()` prevents any third-party proof or transaction malleation.
+#### Enforced Winterfell AIR Constraints (Goldilocks `p = 2^64 - 2^32 + 1`, Trace Width 34, Length 1024)
+1. **Spend Ownership:** For every input `i`, recompute `stealth_pk_i = Rp64_256(DOM_STEALTH || spend_pk || shared_secret_i || blinding_i)` and `cm_i = Rp64_256(DOM_NOTE_CM || value_i || stealth_pk_i || asset_id || blinding_i)`.
+2. **Depth-20 Rescue-Prime Merkle Inclusion:** Walking the 20-level `merkle_path_i` from `cm_i` equals `anchor_root` for every active input (`active_i == 1`); inactive dummy slots enforce `value_i == 0`.
+3. **Nullifier Correctness:** `nullifiers[i] == Rp64_256(DOM_NULLIFIER || spend_key || cm_i)`.
+4. **Output Commitment Integrity:** For every output `j`, `output_commitments[j] == Rp64_256(DOM_NOTE_CM || out_value_j || out_stealth_pk_j || asset_id || out_blinding_j)`.
+5. **128-Bit Range Proofs (No Wrap-Around Inflation):** Every `value_i`, `out_value_j`, `attached_value`, and `fee` is decomposed into boolean-constrained bits and reassembled in `u128` (4 × 32-bit limbs) with zero Goldilocks wrap-around.
+6. **Exact Value Conservation:**
+   $$\sum_{i=0}^{1} \text{value}_i = \sum_{j=0}^{1} \text{out\_value}_j + \text{attached\_value} + \text{fee}$$
+7. **Attached Value & Disclosure Binding:** `attached_value_commitment == Rp64_256(DOM_VAL_CM || attached_value || attached_blinding)`; if `disclosed_value == Some(v)` then `attached_value == v`.
+8. **Unforgeable Anonymous `caller_tag`:** `caller_tag == Rp64_256(DOM_CALLER_TAG || spend_key || target_contract || tag_salt)` (scoped when `tag_salt == None`, ephemeral when `tag_salt == Some(r)`).
+9. **Transcript Binding:** `ShieldedPublicInputs::digest()` is bound as an AIR public input into the Winterfell Fiat-Shamir transcript, preventing any third-party proof or transaction malleation.
 
-> **Wallet Privacy Note (`[L-04]`):** Production wallets should sync note commitments locally and compute `NoteMerklePath` **on-device** rather than querying `/note-path/<leaf_index>` on an untrusted RPC node (which would reveal which leaf index a client intends to spend).
+#### Testnet Token Contract Provenance (`v0.3.0`)
+| Component | Source & Compiler | Wasm Size | SHA3-256 Prefix | Role |
+|---|---|---|---|---|
+| `fir1-token` (Rust) | `examples/fir1-token` (`rustc` WASI P2) | 17,249 bytes | `431cb73ed35dc58f` | Deployed Testnet `tFRC20` faucet contract |
+| `FRC20.for` (Forlica) | `examples/FRC20.for` (`forc` compiler) | 10,530 bytes | `77044107ecd67629` | Canonical Forlica FRC-20 reference contract |
+
+> **Wallet Privacy Note (`[L-04]`):** Wallets that want to hide leaf indices from untrusted RPC nodes should sync note commitments locally and compute `NoteMerklePath` on-device rather than querying `/note-path/<leaf_index>`.
 
 ---
 

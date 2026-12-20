@@ -711,7 +711,7 @@ impl<'a> Codegen<'a> {
 
         let _ = writeln!(
             out,
-            "  (func $fn_ctor{params_wat}\n{local_decls}    (local $tmp_i32 i32) (local $tmp_i64 i64)\n{body_wat}  )\n"
+            "  (func $fn_ctor{params_wat}\n{local_decls}    (local $tmp_i32 i32) (local $tmp_i64 i64) (local $tmp_key i32)\n{body_wat}  )\n"
         );
         Ok(())
     }
@@ -742,7 +742,7 @@ impl<'a> Codegen<'a> {
 
         let _ = writeln!(
             out,
-            "  (func $fn_{}{params_wat}{ret_wat}\n{local_decls}    (local $tmp_i32 i32) (local $tmp_i64 i64)\n{body_wat}  )\n",
+            "  (func $fn_{}{params_wat}{ret_wat}\n{local_decls}    (local $tmp_i32 i32) (local $tmp_i64 i64) (local $tmp_key i32)\n{body_wat}  )\n",
             f.sig.name
         );
         Ok(())
@@ -815,14 +815,48 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             Stmt::Emit { event, args } => {
-                // Persist deterministic event topic record into KV log ring (`for:log:<seq>`) (`[P1-07]`)!
+                // Persist deterministic TYPED event record (`u16 name_len || name || u8 argc || encoded_args...`)
+                // into KV log ring (`for:log:<seq>`) so indexers reconstruct every argument (`[P1-07]`)!
                 let (cnt_p, cnt_l) = self.intern_str("for:log:count");
                 let (pfx_p, pfx_l) = self.intern_str("for:log:");
-                let (ev_p, ev_l) = self.intern_str(event);
-                let _ = args; // event topic hash committed deterministically
+                let mut header = Vec::with_capacity(2 + event.len() + 1);
+                header.extend_from_slice(&(event.len() as u16).to_le_bytes());
+                header.extend_from_slice(event.as_bytes());
+                header.push(args.len().min(255) as u8);
+                let (hdr_p, hdr_l) = self.intern_bytes(&header);
+                // Build `$tmp_key` as a `[u32 len][bytes...]` buffer starting with `header`.
                 let _ = writeln!(
                     out,
-                    "    (local.set $tmp_i64 (call $kv_load_i64 (i32.const {cnt_p}) (i32.const {cnt_l})))\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (local.set $tmp_i32 (call $key_concat (i32.const {pfx_p}) (i32.const {pfx_l}) (local.get $tmp_i32) (i32.const 8)))\n    (call $kv_set (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)) (i32.const {ev_p}) (i32.const {ev_l}))\n    (call $kv_store_i64 (i32.const {cnt_p}) (i32.const {cnt_l}) (i64.add (local.get $tmp_i64) (i64.const 1)))"
+                    "    (local.set $tmp_key (call $str_from_raw (i32.const {hdr_p}) (i32.const {hdr_l})))"
+                );
+                for arg in args {
+                    let aty = self.emit_expr(out, arg, locals, None)?;
+                    match aty {
+                        Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 => {
+                            out.push_str(
+                                "    (local.set $tmp_i32)\n    (local.set $tmp_key (call $key_concat (i32.add (local.get $tmp_key) (i32.const 4)) (i32.load (local.get $tmp_key)) (local.get $tmp_i32) (i32.const 32)))\n",
+                            );
+                        }
+                        Type::Uint(128) | Type::Int(128) => {
+                            out.push_str(
+                                "    (local.set $tmp_i32)\n    (local.set $tmp_key (call $key_concat (i32.add (local.get $tmp_key) (i32.const 4)) (i32.load (local.get $tmp_key)) (local.get $tmp_i32) (i32.const 16)))\n",
+                            );
+                        }
+                        Type::String | Type::Bytes | Type::Array(_) => {
+                            out.push_str(
+                                "    (local.set $tmp_i32)\n    (local.set $tmp_key (call $key_concat (i32.add (local.get $tmp_key) (i32.const 4)) (i32.load (local.get $tmp_key)) (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32))))\n",
+                            );
+                        }
+                        _ => {
+                            out.push_str(
+                                "    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (local.set $tmp_key (call $key_concat (i32.add (local.get $tmp_key) (i32.const 4)) (i32.load (local.get $tmp_key)) (local.get $tmp_i32) (i32.const 8)))\n",
+                            );
+                        }
+                    }
+                }
+                let _ = writeln!(
+                    out,
+                    "    (local.set $tmp_i64 (call $kv_load_i64 (i32.const {cnt_p}) (i32.const {cnt_l})))\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (local.set $tmp_i32 (call $key_concat (i32.const {pfx_p}) (i32.const {pfx_l}) (local.get $tmp_i32) (i32.const 8)))\n    (call $kv_set (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)) (i32.add (local.get $tmp_key) (i32.const 4)) (i32.load (local.get $tmp_key)))\n    (call $kv_store_i64 (i32.const {cnt_p}) (i32.const {cnt_l}) (i64.add (local.get $tmp_i64) (i64.const 1)))"
                 );
                 Ok(())
             }
@@ -1830,6 +1864,16 @@ impl<'a> Codegen<'a> {
                     err_trunc.0, err_trunc.1
                 );
             }
+            Type::Array(inner) => {
+                // FIP-4 dynamic array decoding (`u16 LE count` + `count * elem_bytes`, `[P1-11]`)!
+                let elem_bytes = fixed_elem_byte_width(inner)?;
+                check(w, 2);
+                let _ = writeln!(
+                    w,
+                    "        (local.set $slen (i32.mul (i32.load16_u (local.get $cur)) (i32.const {elem_bytes})))\n        (local.set $cur (i32.add (local.get $cur) (i32.const 2)))\n        (if (i32.gt_u (i32.add (local.get $cur) (local.get $slen)) (local.get $end)) (then (call $set_revert (i32.const {}) (i32.const {})) (br $done)))\n        (i32.store (i32.const {slot}) (call $str_from_raw (local.get $cur) (local.get $slen)))\n        (local.set $cur (i32.add (local.get $cur) (local.get $slen)))",
+                    err_trunc.0, err_trunc.1
+                );
+            }
             other => bail!("unsupported ABI parameter type {:?}", other),
         }
         Ok(())
@@ -1862,9 +1906,29 @@ impl<'a> Codegen<'a> {
                 // FIP-4 dynamic string/bytes output: u16 LE length prefix + raw bytes
                 w.push_str("        (local.set $ret_i32)\n        (local.set $slen (i32.load (local.get $ret_i32)))\n        (local.set $tmp_i32 (call $alloc (i32.add (i32.const 2) (local.get $slen))))\n        (i32.store16 (local.get $tmp_i32) (local.get $slen))\n        (call $memcpy (i32.add (local.get $tmp_i32) (i32.const 2)) (i32.add (local.get $ret_i32) (i32.const 4)) (local.get $slen))\n        (global.set $out_ptr (local.get $tmp_i32))\n        (global.set $out_len (i32.add (i32.const 2) (local.get $slen)))\n");
             }
+            Type::Array(inner) => {
+                // FIP-4 dynamic array output: u16 LE element count (= byte_len / elem_bytes) + raw elements (`[P1-11]`)!
+                let elem_bytes = fixed_elem_byte_width(inner)?;
+                let _ = writeln!(
+                    w,
+                    "        (local.set $ret_i32)\n        (local.set $slen (i32.load (local.get $ret_i32)))\n        (local.set $tmp_i32 (call $alloc (i32.add (i32.const 2) (local.get $slen))))\n        (i32.store16 (local.get $tmp_i32) (i32.div_u (local.get $slen) (i32.const {elem_bytes})))\n        (call $memcpy (i32.add (local.get $tmp_i32) (i32.const 2)) (i32.add (local.get $ret_i32) (i32.const 4)) (local.get $slen))\n        (global.set $out_ptr (local.get $tmp_i32))\n        (global.set $out_len (i32.add (i32.const 2) (local.get $slen)))"
+                );
+            }
             other => bail!("unsupported ABI return type {:?}", other),
         }
         Ok(())
+    }
+}
+
+fn fixed_elem_byte_width(ty: &Type) -> Result<usize> {
+    match ty {
+        Type::Bool | Type::Uint(8) | Type::Int(8) => Ok(1),
+        Type::Uint(16) | Type::Int(16) => Ok(2),
+        Type::Uint(32) | Type::Int(32) | Type::Bytes4 => Ok(4),
+        Type::Uint(64) | Type::Int(64) => Ok(8),
+        Type::Uint(128) | Type::Int(128) => Ok(16),
+        Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 => Ok(32),
+        other => bail!("unsupported dynamic array element type {:?}", other),
     }
 }
 

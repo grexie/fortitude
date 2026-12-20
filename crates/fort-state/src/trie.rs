@@ -9,7 +9,9 @@ const SMT_VAL_DOMAIN: &[u8] = b"fort:smt:val:v2:";
 const NOTE_TREE_NODE_DOMAIN: &[u8] = b"fort:note-tree:node:v1:";
 const STATE_ROOT_DOMAIN: &[u8] = b"fort:state-root:v1:";
 
-pub const NOTE_TREE_DEPTH: usize = 32;
+/// Depth of the global append-only shielded note commitment tree (`2^20 = 1,048,576` notes),
+/// matching `fort-zk`'s Rescue-Prime `Rp64_256` STARK AIR bit-for-bit.
+pub const NOTE_TREE_DEPTH: usize = fort_zk::SHIELDED_TREE_DEPTH;
 
 /// Account state record stored in the state trie.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -354,11 +356,7 @@ impl NoteCommitmentTree {
     }
 
     fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(NOTE_TREE_NODE_DOMAIN.len() + 64);
-        buf.extend_from_slice(NOTE_TREE_NODE_DOMAIN);
-        buf.extend_from_slice(left);
-        buf.extend_from_slice(right);
-        sha3_256(&buf)
+        fort_zk::merkle_hash_bytes32(left, right)
     }
 
     pub fn len(&self) -> usize {

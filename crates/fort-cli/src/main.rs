@@ -2,8 +2,8 @@ use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use fort_crypto::{
-    compute_value_commitment, random_bytes, Address, EncryptedNote, HashShieldedEngine,
-    NoteMerklePath, PqKeypair, ShieldedPaymentAddress, ShieldedWallet, SigAlg, SpendWitness,
+    compute_value_commitment, random_bytes, Address, EncryptedNote, NoteMerklePath, PqKeypair,
+    ShieldedPaymentAddress, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
     NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
@@ -164,6 +164,9 @@ enum Commands {
         /// Comma-separated trusted validator `fort1...` addresses allowed to sign checkpoints & finality certs (`[P0-02]`).
         #[arg(long, env = "FORT_TRUSTED_VALIDATORS", default_value = "")]
         trusted_validators: String,
+        /// Network chain ID (default `4077`; set e.g. `4078` for distinct testnet reset identities).
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
     },
 }
 
@@ -333,10 +336,12 @@ async fn main() -> Result<()> {
                 EncryptedNote::seal_decoy()?
             };
 
+            let (dummy_sw, nf1) = w.dummy_spend()?;
             let nf = w.nullifier_for(&spend_note);
             let val_blinding = random_bytes::<32>()?;
             let val_cm = compute_value_commitment(0, &val_blinding);
-            let caller_tag = random_bytes::<32>()?;
+            let tag_salt = random_bytes::<32>()?;
+            let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
 
             let body = TxBody {
                 chain_id: DEFAULT_CHAIN_ID,
@@ -346,7 +351,7 @@ async fn main() -> Result<()> {
                 write_set: vec![],
                 kind: TxKind::Shielded(ShieldedTxBody {
                     anchor_root,
-                    nullifiers: vec![nf],
+                    nullifiers: vec![nf, nf1],
                     output_commitments: vec![out_recip.commitment(), out_change.commitment()],
                     encrypted_notes: vec![enc_recip, enc_change],
                     attached_value_commitment: val_cm,
@@ -361,15 +366,13 @@ async fn main() -> Result<()> {
             let pub_inputs = body
                 .shielded_public_inputs(default_genesis_hash(DEFAULT_CHAIN_ID))
                 .unwrap();
-            let proof = HashShieldedEngine::prove(
+            let proof = StarkShieldedEngine::prove(
                 &w,
-                &[SpendWitness {
-                    note: spend_note,
-                    merkle_path,
-                }],
+                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
                 &[out_recip, out_change],
                 0,
                 &val_blinding,
+                Some(tag_salt),
                 &pub_inputs,
             )?;
 
@@ -462,14 +465,16 @@ async fn main() -> Result<()> {
                 EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"change")?;
             let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
 
+            let (dummy_sw, nf1) = w.dummy_spend()?;
             let nf = w.nullifier_for(&spend_note);
             let val_blinding = random_bytes::<32>()?;
             let val_cm = compute_value_commitment(value, &val_blinding);
-            let caller_tag = if scoped {
-                w.derive_caller_tag(&contract_addr, None)
+            let tag_salt = if scoped {
+                None
             } else {
-                w.derive_caller_tag(&contract_addr, Some(random_bytes::<32>()?))
+                Some(random_bytes::<32>()?)
             };
+            let caller_tag = w.derive_caller_tag(&contract_addr, tag_salt);
 
             let body = TxBody {
                 chain_id: DEFAULT_CHAIN_ID,
@@ -479,7 +484,7 @@ async fn main() -> Result<()> {
                 write_set: vec![],
                 kind: TxKind::Shielded(ShieldedTxBody {
                     anchor_root,
-                    nullifiers: vec![nf],
+                    nullifiers: vec![nf, nf1],
                     output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
                     encrypted_notes: vec![enc_change, enc_decoy],
                     attached_value_commitment: val_cm,
@@ -494,15 +499,13 @@ async fn main() -> Result<()> {
             let pub_inputs = body
                 .shielded_public_inputs(default_genesis_hash(DEFAULT_CHAIN_ID))
                 .unwrap();
-            let proof = HashShieldedEngine::prove(
+            let proof = StarkShieldedEngine::prove(
                 &w,
-                &[SpendWitness {
-                    note: spend_note,
-                    merkle_path,
-                }],
+                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
                 &[out_change, out_decoy],
                 value,
                 &val_blinding,
+                tag_salt,
                 &pub_inputs,
             )?;
 
@@ -540,18 +543,20 @@ async fn main() -> Result<()> {
             faucet_seed_hex,
             fir1_wasm,
             trusted_validators,
+            chain_id,
         } => {
             let role_norm = role.to_ascii_lowercase();
             let provider: Arc<dyn StateProvider> = match db {
                 Some(path) => Arc::new(SqliteStateProvider::open(path)?),
                 None => Arc::new(MemoryStateProvider::new()),
             };
-            // Shared network roles (`validator`, `rpc`, `follower`) strictly disable mock shielded proofs (`[P0-01]`)!
             let mut cfg = if role_norm == "full" {
                 NodeConfig::devnet_default()?
             } else {
                 NodeConfig::shared_network_default()?
             };
+            cfg.chain_id = chain_id;
+            cfg.genesis_hash = default_genesis_hash(chain_id);
             cfg.slot_interval = Duration::from_millis(slot_ms);
             if stateless || role_norm == "validator" {
                 // Keep a tiny 128-block ring (~2 MiB) for incremental `/sync/delta` followers (`[P1-13]`, `[P1-06]`),
@@ -645,11 +650,28 @@ async fn main() -> Result<()> {
 
             let mut fir1_addr: Option<Address> = None;
             if let Some(faucet_kp) = faucet_kp_opt {
-                if peers.is_empty() {
+                // Strictly ONE-TIME genesis faucet funding (`[P0-03]`): only execute on a fresh height-0
+                // database so restarting a populated SQLite node NEVER double-credits the faucet!
+                let is_fresh_genesis =
+                    peers.is_empty() && node.latest_height() == 0 && node.get_account(&faucet_kp.address())?.balance == 0;
+                if is_fresh_genesis {
                     node.credit_genesis_account(
                         faucet_kp.address(),
                         1_000_000_000_000_000_000_000_000,
                     )?;
+                    // Also seed the genesis Shielded Faucet Treasury note (500,000 FORT) so `FORT_SHIELDED`
+                    // faucet drips execute as real canonical Winterfell PQ FRI STARK transactions on-chain!
+                    if let Ok(seed32) = <[u8; 32]>::try_from(faucet_kp.seed.as_slice()) {
+                        let faucet_shielded = ShieldedWallet::from_master_seed(&seed32)?;
+                        let (_, leaf, _) = node.mint_genesis_shielded_note(
+                            &faucet_shielded.payment_address(),
+                            500_000_000_000_000_000_000_000,
+                            b"fortitude-v0.3.0-shielded-treasury",
+                        )?;
+                        tracing::info!(
+                            "Seeded genesis shielded faucet treasury note at leaf #{leaf} (500,000 FORT)"
+                        );
+                    }
                     tracing::info!(
                         "Credited genesis faucet account {} with 1,000,000 FORT (18 decimals)",
                         faucet_kp.address().to_bech32m()
@@ -658,7 +680,7 @@ async fn main() -> Result<()> {
                 if let Some(wasm_path) = fir1_wasm {
                     let raw = std::fs::read(&wasm_path)?;
                     let prepared = node.vm().prepare_contract(&raw)?;
-                    if peers.is_empty() {
+                    if is_fresh_genesis {
                         let deploy_tx = TxEnvelope::sign_public(
                             TxBody {
                                 chain_id: node.chain_id(),
@@ -832,10 +854,11 @@ async fn main() -> Result<()> {
                 let s =
                     start_sync_server_with_upstream(node.clone(), sync_bind, 512, upstream).await?;
                 tracing::info!(
-                    "Fortitude v0.2.0 consensus sync listening on http://{} (leader={}, public_rpc={})",
+                    "Fortitude v0.3.0 consensus sync listening on http://{} (leader={}, public_rpc={}, chain_id={})",
                     s.local_addr(),
                     is_primary_producer,
-                    role_norm != "validator"
+                    role_norm != "validator",
+                    node.chain_id()
                 );
                 Some(s)
             } else {
@@ -886,15 +909,17 @@ async fn main() -> Result<()> {
                 )
                 .await?;
                 tracing::info!(
-                    "Fortitude v0.2.0 public rate-limited RPC listening on http://{} (slot={}ms, validator={})",
+                    "Fortitude v0.3.0 public rate-limited RPC listening on http://{} (chain_id={}, slot={}ms, validator={})",
                     r.local_addr(),
+                    node.chain_id(),
                     slot_ms,
                     node.validator_address().to_bech32m()
                 );
                 Some(r)
             } else {
                 tracing::info!(
-                    "Fortitude v0.2.0 ROOT VALIDATOR active (public RPC DISABLED, leader={}, validator={})",
+                    "Fortitude v0.3.0 ROOT VALIDATOR active (public RPC DISABLED, chain_id={}, leader={}, validator={})",
+                    node.chain_id(),
                     is_primary_producer,
                     node.validator_address().to_bech32m()
                 );

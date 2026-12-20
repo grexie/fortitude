@@ -248,12 +248,7 @@ impl TxWitness {
             TxWitness::Shielded(proof) => {
                 buf.push(1);
                 buf.push(proof.version);
-                buf.extend_from_slice(&proof.membership_commitment);
-                buf.extend_from_slice(&proof.conservation_commitment);
-                buf.extend_from_slice(&proof.challenge);
-                buf.extend_from_slice(&proof.response_tag);
-                push_bytes(&mut buf, &proof.ephemeral_pubkey);
-                push_bytes(&mut buf, &proof.ephemeral_signature);
+                push_bytes(&mut buf, &proof.stark_proof);
             }
             TxWitness::PqSig {
                 sig_alg,
@@ -324,10 +319,7 @@ impl TxEnvelope {
         }
         match &self.witness {
             TxWitness::Shielded(proof) => {
-                sz = sz
-                    .saturating_add(129)
-                    .saturating_add(proof.ephemeral_pubkey.len())
-                    .saturating_add(proof.ephemeral_signature.len());
+                sz = sz.saturating_add(16).saturating_add(proof.stark_proof.len());
             }
             TxWitness::PqSig {
                 pubkey, signature, ..

@@ -350,6 +350,18 @@ contract FRC20 is IFRC20, IFRC165 {
             .await
             .expect("read-only balanceOf");
         assert_eq!(ro_out, expected_bob);
+
+        // [P1-07] Verify typed event log `for:log:<seq>` includes event name + ALL ABI arguments (from, to, amount)!
+        let mut log0_key = b"for:log:".to_vec();
+        log0_key.extend_from_slice(&0u64.to_le_bytes());
+        let log0 = node
+            .get_storage(&contract, &log0_key)
+            .unwrap()
+            .expect("Transfer event log must be stored");
+        // Format: u16 name_len(8) + "Transfer"(8) + u8 argc(3) + from(32) + to(32) + value(32) = 107 bytes!
+        assert_eq!(log0.len(), 2 + 8 + 1 + 32 + 32 + 32);
+        assert_eq!(&log0[2..10], b"Transfer");
+        assert_eq!(log0[10], 3);
     }
 
     #[test]
@@ -379,5 +391,19 @@ contract FakeToken is IFRC20 {
 "#;
         let err = compile_source(incomplete, None).unwrap_err().to_string();
         assert!(err.contains("transfer(tag32,uint256)"), "unexpected error: {err}");
+
+        // [P1-11] Dynamic array `uint256[]` parameter & return MUST compile to valid integer-only `.solid`!
+        let batch_src = r#"
+pragma forlica ^0.1.0;
+contract BatchEcho {
+    function echoAmounts(uint256[] memory amounts) external pure returns (uint256[] memory) {
+        return amounts;
+    }
+}
+"#;
+        let compiled = compile_source(batch_src, None).expect("uint256[] ABI must compile");
+        let vm = FortVm::with_defaults().unwrap();
+        vm.prepare_contract(&compiled.solid_bytes)
+            .expect("compiled uint256[] contract must pass FortVm gate");
     }
 }

@@ -202,6 +202,10 @@ pub struct StateWriteBatch {
     pub new_notes: Vec<([u8; 32], EncryptedNote)>,
     /// Optional updated durable chain metadata committed in the SAME atomic transaction (`[P0-03]`).
     pub meta: Option<ChainMeta>,
+    /// Optional serialized `(height, block_json, Vec<(tx_hash, receipt_json)>)` committed in the
+    /// EXACT SAME atomic SQLite transaction as ledger state & `chain_meta` (`[P0-03]`).
+    #[serde(default)]
+    pub block_record: Option<(u64, String, Vec<([u8; 32], String)>)>,
 }
 
 impl StateWriteBatch {
@@ -220,6 +224,9 @@ impl StateWriteBatch {
         if let Some(m) = other.meta {
             self.meta = Some(m);
         }
+        if let Some(br) = other.block_record {
+            self.block_record = Some(br);
+        }
     }
 }
 
@@ -235,6 +242,8 @@ pub trait StateProvider: Send + Sync {
     fn state_roots(&self) -> Result<StateRoots>;
     fn get_chain_meta(&self) -> Result<ChainMeta>;
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()>;
+    /// Computes the exact `StateRoots` that `batch` would produce WITHOUT mutating live RAM or SQLite (`[P0-03]`).
+    fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots>;
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots>;
     /// Persists a serialized block JSON & receipt JSONs alongside the ledger (no-op if stateless).
     fn persist_block_and_receipts(
@@ -524,7 +533,13 @@ impl MemoryStateInner {
         }
 
         next.roots = computed;
-        next.meta = snapshot.meta.clone();
+        // Separate verified state from finality (`[P0-04]`): NEVER import untrusted `finalized_height`
+        // or `finalized_block_hash` from a remote snapshot; local finality is set strictly afterward
+        // from a locally verified `FinalityCertificate` + verified block history!
+        let mut clean_meta = snapshot.meta.clone();
+        clean_meta.finalized_height = 0;
+        clean_meta.finalized_block_hash = [0u8; 32];
+        next.meta = clean_meta;
         Ok((next, computed))
     }
 }
@@ -611,6 +626,27 @@ impl StateProvider for MemoryStateProvider {
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
         self.inner.write().unwrap().meta = meta;
         Ok(())
+    }
+
+    fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
+        let guard = self.inner.read().unwrap();
+        let mut cloned = MemoryStateInner {
+            accounts: guard.accounts.clone(),
+            storage: guard.storage.clone(),
+            storage_tries: guard.storage_tries.clone(),
+            accounts_trie: guard.accounts_trie.clone(),
+            code: guard.code.clone(),
+            nullifiers: guard.nullifiers.clone(),
+            nullifier_trie: guard.nullifier_trie.clone(),
+            note_tree: guard.note_tree.clone(),
+            notes: Vec::new(),
+            known_note_roots: BTreeSet::new(),
+            note_root_history: VecDeque::new(),
+            roots: guard.roots,
+            meta: guard.meta.clone(),
+        };
+        let (roots, _, _) = cloned.apply_batch_incremental(batch);
+        Ok(roots)
     }
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
@@ -981,10 +1017,30 @@ impl StateProvider for SqliteStateProvider {
         .map_err(Into::into)
     }
 
+    fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
+        self.cache.preview_batch_roots(batch)
+    }
+
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
-        // Hold write lock across SQLite durable commit so no reader observes uncommitted state (`[P0-03]`)!
+        // Hold write lock across SQLite durable commit, stage into candidate clone first so SQLite
+        // commits durably BEFORE mutating live RAM cache (`[P0-03]` crash-safe single transaction)!
         let mut guard = self.cache.inner.write().unwrap();
-        let (roots, start_leaf_index, updated_accounts) = guard.apply_batch_incremental(&batch);
+        let mut staged = MemoryStateInner {
+            accounts: guard.accounts.clone(),
+            storage: guard.storage.clone(),
+            storage_tries: guard.storage_tries.clone(),
+            accounts_trie: guard.accounts_trie.clone(),
+            code: guard.code.clone(),
+            nullifiers: guard.nullifiers.clone(),
+            nullifier_trie: guard.nullifier_trie.clone(),
+            note_tree: guard.note_tree.clone(),
+            notes: guard.notes.clone(),
+            known_note_roots: guard.known_note_roots.clone(),
+            note_root_history: guard.note_root_history.clone(),
+            roots: guard.roots,
+            meta: guard.meta.clone(),
+        };
+        let (roots, start_leaf_index, updated_accounts) = staged.apply_batch_incremental(&batch);
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -1057,8 +1113,22 @@ impl StateProvider for SqliteStateProvider {
                 params![meta_json],
             )?;
         }
+        if let Some((height, ref block_json, ref receipts)) = batch.block_record {
+            tx.execute(
+                "INSERT OR REPLACE INTO blocks (height, block_json) VALUES (?1, ?2)",
+                params![height as i64, block_json],
+            )?;
+            let mut rec_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
+            )?;
+            for (tx_hash, rec_json) in receipts {
+                rec_stmt.execute(params![tx_hash.as_slice(), height as i64, rec_json])?;
+            }
+        }
 
         tx.commit()?;
+        // Only expose new RAM cache AFTER SQLite durable commit succeeded!
+        *guard = staged;
         Ok(roots)
     }
 

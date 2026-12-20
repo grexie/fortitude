@@ -279,7 +279,7 @@ async fn handle_sync_req(
             StatusCode::OK,
             json!({
                 "ok": true,
-                "version": "0.2.0",
+                "version": "0.3.0",
                 "role": "consensus-sync",
                 "public_rpc": false,
                 "height": node.latest_height(),
@@ -301,16 +301,22 @@ async fn handle_sync_req(
     if method == Method::GET && path == "/sync/delta" {
         let mut from_height = 1u64;
         let mut limit = MAX_DELTA_BLOCKS;
+        let mut max_bytes = 8 * 1024 * 1024usize;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "from_height" {
                     from_height = v.parse().unwrap_or(1).max(1);
                 } else if k == "limit" {
                     limit = v.parse().unwrap_or(MAX_DELTA_BLOCKS).clamp(1, MAX_DELTA_BLOCKS);
+                } else if k == "max_bytes" {
+                    max_bytes = v
+                        .parse()
+                        .unwrap_or(8 * 1024 * 1024)
+                        .clamp(512 * 1024, 12 * 1024 * 1024);
                 }
             }
         }
-        return match node.export_delta_bundle(from_height, limit) {
+        return match node.export_delta_bundle(from_height, limit, max_bytes) {
             Ok(bundle) => json_resp(StatusCode::OK, bundle),
             Err(e) => json_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -534,45 +540,72 @@ pub async fn bootstrap_from_quorum(
 
     let local_height = node.latest_height();
     if winning_height <= local_height && local_height > 0 {
-        node.record_finalized_head(winning_height, winning_hash);
+        node.record_finality_certificate(cert);
         return Ok(agreeing_peers[0].1.clone());
     }
 
-    // Fast path (`[P1-06]`, `[P1-13]`): Incremental verified delta sync when lag <= MAX_DELTA_BLOCKS!
-    if local_height > 0 && winning_height - local_height <= MAX_DELTA_BLOCKS as u64 {
-        let from_h = local_height + 1;
+    // Fast path (`[P1-06]`, `[P1-13]`): Byte-bounded paginated incremental delta sync!
+    // Fetches `<= 8 MiB` pages sequentially, verifying & persisting each page cursor until
+    // `node.latest_height() == winning_height` (never overflows the 16 MiB transport bound even
+    // across 64+ blocks of 128 signed transfers!).
+    if local_height > 0 && winning_height - local_height <= 256 {
         for (peer_url, ckpt) in &agreeing_peers {
-            let delta_url = format!(
-                "{}/sync/delta?from_height={from_h}&limit={MAX_DELTA_BLOCKS}",
-                peer_url.trim_end_matches('/')
-            );
-            if let Ok(delta) = fetch_json_bounded::<DeltaSyncBundle>(&delta_url, 16 * 1024 * 1024).await {
-                if !delta.blocks.is_empty()
-                    && delta.blocks[0].header.height == from_h
-                    && delta.blocks.last().map(|b| b.header.height) == Some(winning_height)
-                {
-                    let mut all_ok = true;
-                    for blk in delta.blocks {
-                        if let Err(e) = node.apply_verified_block(blk).await {
-                            tracing::warn!("incremental delta apply failed from {peer_url}: {e}");
-                            all_ok = false;
-                            break;
-                        }
+            let mut cursor = node.latest_height() + 1;
+            let mut caught_up = false;
+            for _page in 0..64 {
+                if cursor > winning_height {
+                    caught_up = true;
+                    break;
+                }
+                let remaining = (winning_height - cursor + 1).min(MAX_DELTA_BLOCKS as u64);
+                let delta_url = format!(
+                    "{}/sync/delta?from_height={cursor}&limit={remaining}&max_bytes={}",
+                    peer_url.trim_end_matches('/'),
+                    8 * 1024 * 1024
+                );
+                let Ok(delta) =
+                    fetch_json_bounded::<DeltaSyncBundle>(&delta_url, 16 * 1024 * 1024).await
+                else {
+                    break;
+                };
+                if delta.blocks.is_empty() || delta.blocks[0].header.height != cursor {
+                    break;
+                }
+                let mut page_ok = true;
+                let mut last_applied = cursor - 1;
+                for blk in delta.blocks {
+                    if blk.header.height > winning_height {
+                        break;
                     }
-                    if all_ok {
-                        if let Ok(local_roots) = node.state_roots() {
-                            if local_roots.state_root == winning_state_root {
-                                node.record_finalized_head(winning_height, winning_hash);
-                                return Ok(ckpt.clone());
-                            }
-                        }
+                    let bh = blk.header.height;
+                    if let Err(e) = node.apply_verified_block(blk).await {
+                        tracing::warn!("incremental delta apply failed from {peer_url} at height {bh}: {e}");
+                        page_ok = false;
+                        break;
+                    }
+                    last_applied = bh;
+                }
+                if !page_ok || last_applied < cursor {
+                    break;
+                }
+                cursor = last_applied + 1;
+                if last_applied == winning_height {
+                    caught_up = true;
+                    break;
+                }
+            }
+            if caught_up {
+                if let Ok(local_roots) = node.state_roots() {
+                    if local_roots.state_root == winning_state_root {
+                        node.record_finality_certificate(cert);
+                        return Ok(ckpt.clone());
                     }
                 }
             }
         }
     }
 
-    // Bootstrap / deep catch-up path: authenticated full snapshot + recent headers/receipts backfill!
+    // Bootstrap / deep catch-up path: authenticated full snapshot + certified-tip-anchored paginated history backfill!
     let mut last_err = anyhow!("all agreeing peers failed snapshot verification");
     for (peer_url, ckpt) in agreeing_peers {
         let snap_url = format!("{}/sync/snapshot", peer_url.trim_end_matches('/'));
@@ -588,19 +621,39 @@ pub async fn bootstrap_from_quorum(
                 }
                 match node.hydrate_from_verified_snapshot(bundle.snapshot, bundle.checkpoint) {
                     Ok(()) => {
-                        node.record_finalized_head(winning_height, winning_hash);
-                        // Best-effort backfill of recent headers & receipts so `/block-header/{h}` & `/receipt/{hash}`
-                        // work immediately on freshly bootstrapped RPC followers (`[P1-06]`)!
+                        // Paginated, byte-bounded history backfill anchored strictly to `winning_hash` (`[P1-06]`, `[P1-13]`)!
+                        let mut collected = Vec::new();
                         let start_h = winning_height.saturating_sub(MAX_DELTA_BLOCKS as u64 - 1).max(1);
-                        let delta_url = format!(
-                            "{}/sync/delta?from_height={start_h}&limit={MAX_DELTA_BLOCKS}",
-                            peer_url.trim_end_matches('/')
-                        );
-                        if let Ok(delta) =
-                            fetch_json_bounded::<DeltaSyncBundle>(&delta_url, 16 * 1024 * 1024).await
-                        {
-                            node.import_verified_history_blocks(delta.blocks);
+                        let mut cur = start_h;
+                        for _page in 0..16 {
+                            if cur > winning_height {
+                                break;
+                            }
+                            let rem = (winning_height - cur + 1).min(MAX_DELTA_BLOCKS as u64);
+                            let delta_url = format!(
+                                "{}/sync/delta?from_height={cur}&limit={rem}&max_bytes={}",
+                                peer_url.trim_end_matches('/'),
+                                8 * 1024 * 1024
+                            );
+                            let Ok(delta) =
+                                fetch_json_bounded::<DeltaSyncBundle>(&delta_url, 16 * 1024 * 1024)
+                                    .await
+                            else {
+                                break;
+                            };
+                            if delta.blocks.is_empty() {
+                                break;
+                            }
+                            let last_h = delta.blocks.last().unwrap().header.height;
+                            collected.extend(delta.blocks);
+                            if last_h >= winning_height || last_h < cur {
+                                break;
+                            }
+                            cur = last_h + 1;
                         }
+                        node.import_verified_history_blocks(collected, winning_hash);
+                        // Record verified FinalityCertificate ONLY after snapshot & certified history match (`[P0-04]`)!
+                        node.record_finality_certificate(cert);
                         return Ok(ckpt);
                     }
                     Err(e) => {

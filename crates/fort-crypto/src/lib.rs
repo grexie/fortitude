@@ -14,10 +14,10 @@ pub use pq::{
 };
 pub use privacy::{
     compute_note_commitment, compute_value_commitment, derive_spend_pk, hash_encrypted_notes,
-    DevnetMockShieldedEngine, EncryptedNote, HashShieldedEngine, NoteMerklePath, NoteScanner,
-    ShieldedNote, ShieldedPaymentAddress, ShieldedProof, ShieldedProofVerifier,
-    ShieldedPublicInputs, ShieldedWallet, SpendWitness, CANONICAL_MIN_OUTPUTS,
-    FIXED_NOTE_PLAINTEXT_LEN, NATIVE_FORT_ASSET_ID,
+    EncryptedNote, NoteMerklePath, NoteScanner, ShieldedNote, ShieldedPaymentAddress,
+    ShieldedProof, ShieldedProofVerifier, ShieldedPublicInputs, ShieldedWallet, SpendWitness,
+    StarkShieldedEngine, CANONICAL_MIN_OUTPUTS, CANONICAL_SHIELDED_INPUTS,
+    FIXED_NOTE_PLAINTEXT_LEN, NATIVE_FORT_ASSET_ID, SHIELDED_STARK_PROOF_VERSION,
 };
 
 /// Computes the canonical FIP-4 4-byte method selector: `SHA3-256(UTF8(signature))[0..4]`.

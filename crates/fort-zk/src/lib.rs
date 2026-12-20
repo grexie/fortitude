@@ -1,0 +1,240 @@
+//! Fortitude (`FORT`) v0.3.0 Post-Quantum FRI ZK-STARK Shielded Prover & Verifier.
+//!
+//! Built on Winterfell 0.13 (Goldilocks 64-bit prime field `p = 2^64 - 2^32 + 1`,
+//! Quadratic 128-bit extension field, Blake3-256 FRI commitments, Rescue-Prime `Rp64_256`
+//! algebraic hash, zero trusted setup, 100+ bit post-quantum security).
+
+pub mod air;
+pub mod hash;
+pub mod prover;
+pub mod wasm_api;
+
+pub use air::{ShieldedStarkPublicInputs, ShieldedTxAir, TRACE_LEN, TRACE_WIDTH};
+pub use hash::{
+    asset_id_to_felts, bytes32_to_felts_hashed, bytes32_to_felts_strict,
+    compute_note_commitment_bytes, compute_note_commitment_felts, compute_nullifier_bytes,
+    compute_nullifier_felts, compute_value_commitment_bytes, compute_value_commitment_felts,
+    derive_caller_tag_bytes, derive_caller_tag_felts, derive_spend_pk_bytes, derive_spend_pk_felts,
+    derive_stealth_pk_hash_bytes, derive_stealth_pk_hash_felts, derive_stealth_tweak_felts,
+    empty_note_tree_root_bytes, empty_subtree_hashes, felts_to_bytes32, hash_bytes_to_felts,
+    limbs_to_u128, merkle_hash_bytes32, merkle_hash_felts, rp_hash_8, tag_salt_to_felts,
+    target_contract_to_felts, u128_to_limbs, Felt4, GOLDILOCKS_MODULUS, SHIELDED_TREE_DEPTH,
+};
+pub use prover::{
+    build_shielded_trace, compute_merkle_root_felts, default_proof_options,
+    derive_expected_public_outputs, prove_shielded_stark, verify_shielded_stark,
+    OutputNoteWitness, ShieldedStarkWitness, SpendInputWitness, MIN_CONJECTURED_SECURITY_BITS,
+};
+pub use wasm_api::{exec_hash_op_json, exec_prove_json, WasmHashOp, WasmProveRequest};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winterfell::math::fields::f64::BaseElement;
+    use winterfell::math::FieldElement;
+
+    fn make_valid_fixture(
+        in0_val: u128,
+        in1_active: bool,
+        in1_val: u128,
+        out0_val: u128,
+        out1_val: u128,
+        fee: u128,
+        attached: u128,
+        disclosed: Option<u128>,
+    ) -> (ShieldedStarkWitness, ShieldedStarkPublicInputs) {
+        let asset_id = [BaseElement::ZERO; 4];
+        let zeros = empty_subtree_hashes();
+
+        let sk0 = bytes32_to_felts_hashed(&[0x11; 32]);
+        let sk1 = bytes32_to_felts_hashed(&[0x22; 32]);
+        let (_, spk0) = derive_spend_pk_felts(&[0x11; 32]);
+        let (_, spk1) = derive_spend_pk_felts(&[0x22; 32]);
+        let tweak0 = derive_stealth_tweak_felts(&[0x33; 32], &[0x44; 32]);
+        let tweak1 = derive_stealth_tweak_felts(&[0x55; 32], &[0x66; 32]);
+        let blind0 = bytes32_to_felts_hashed(&[0x44; 32]);
+        let blind1 = bytes32_to_felts_hashed(&[0x66; 32]);
+
+        let stealth0 = derive_stealth_pk_hash_felts(&spk0, &tweak0);
+        let stealth1 = derive_stealth_pk_hash_felts(&spk1, &tweak1);
+        let (_, _, cm0) = compute_note_commitment_felts(in0_val, &stealth0, &asset_id, &blind0);
+        let (_, _, cm1) = compute_note_commitment_felts(
+            if in1_active { in1_val } else { 0 },
+            &stealth1,
+            &asset_id,
+            &blind1,
+        );
+
+        // Place cm0 at leaf index 0, and (if active) cm1 at leaf index 1 of depth-20 tree!
+        let mut sibs0 = [(true, [BaseElement::ZERO; 4]); SHIELDED_TREE_DEPTH];
+        let mut sibs1 = [(false, [BaseElement::ZERO; 4]); SHIELDED_TREE_DEPTH];
+        sibs0[0] = (true, if in1_active { cm1 } else { zeros[0] });
+        sibs1[0] = (false, cm0);
+        for lvl in 1..SHIELDED_TREE_DEPTH {
+            sibs0[lvl] = (true, zeros[lvl]);
+            sibs1[lvl] = (true, zeros[lvl]);
+        }
+        let anchor_root = compute_merkle_root_felts(&cm0, &sibs0);
+        if in1_active {
+            assert_eq!(anchor_root, compute_merkle_root_felts(&cm1, &sibs1));
+        }
+
+        let target_contract = target_contract_to_felts(&[0xAA; 32]);
+        let tag_salt = [BaseElement::ZERO; 4];
+
+        let witness = ShieldedStarkWitness {
+            inputs: [
+                SpendInputWitness {
+                    active: true,
+                    spend_key: sk0,
+                    stealth_tweak: tweak0,
+                    value: in0_val,
+                    blinding: blind0,
+                    merkle_siblings: sibs0,
+                },
+                SpendInputWitness {
+                    active: in1_active,
+                    spend_key: sk1,
+                    stealth_tweak: tweak1,
+                    value: if in1_active { in1_val } else { 0 },
+                    blinding: blind1,
+                    merkle_siblings: sibs1,
+                },
+            ],
+            outputs: [
+                OutputNoteWitness {
+                    value: out0_val,
+                    stealth_pk_hash: bytes32_to_felts_hashed(&[0x77; 32]),
+                    blinding: bytes32_to_felts_hashed(&[0x88; 32]),
+                },
+                OutputNoteWitness {
+                    value: out1_val,
+                    stealth_pk_hash: bytes32_to_felts_hashed(&[0x99; 32]),
+                    blinding: bytes32_to_felts_hashed(&[0xAB; 32]),
+                },
+            ],
+            attached_value: attached,
+            attached_value_blinding: bytes32_to_felts_hashed(&[0xCD; 32]),
+            tag_salt,
+            zk_blinding_seed: [0xFE; 32],
+        };
+
+        let (nullifiers, output_commitments, val_cm, caller_tag) =
+            derive_expected_public_outputs(&witness, &asset_id, &target_contract);
+
+        let pub_inputs = ShieldedStarkPublicInputs {
+            anchor_root,
+            nullifiers,
+            output_commitments,
+            attached_value_commitment: val_cm,
+            fee_limbs: u128_to_limbs(fee),
+            asset_id,
+            target_contract,
+            caller_tag,
+            has_disclosed_value: disclosed.is_some(),
+            disclosed_limbs: u128_to_limbs(disclosed.unwrap_or(0)),
+            pub_inputs_digest: bytes32_to_felts_hashed(&[0x42; 32]),
+        };
+        (witness, pub_inputs)
+    }
+
+    #[test]
+    fn stark_proves_and_verifies_1in_2out_18dec_transfer() {
+        let ten_fort = 10_000_000_000_000_000_000u128; // 10 FORT (18 decimals, > 2^63!)
+        let send_amt = 1_500_000_000_000_000_000u128; // 1.5 FORT
+        let fee = 5_000_000u128;
+        let change = ten_fort - send_amt - fee;
+
+        let (witness, pub_inputs) =
+            make_valid_fixture(ten_fort, false, 0, send_amt, change, fee, 0, None);
+        let t0 = std::time::Instant::now();
+        let proof = prove_shielded_stark(&witness, &pub_inputs).expect("valid STARK must prove");
+        let prove_ms = t0.elapsed().as_millis();
+
+        let t1 = std::time::Instant::now();
+        verify_shielded_stark(&proof, &pub_inputs).expect("valid STARK must verify");
+        let verify_ms = t1.elapsed().as_millis();
+        println!(
+            "Fortitude PQ FRI STARK (1-in/2-out, depth-20, 18-dec u128): size={} bytes, prove={}ms, verify={}ms",
+            proof.len(),
+            prove_ms,
+            verify_ms
+        );
+
+        // Adversarial checks against the verified proof:
+        // 1. Tampering with anchor_root MUST fail verification!
+        let mut bad = pub_inputs.clone();
+        bad.anchor_root[0] += BaseElement::ONE;
+        assert!(verify_shielded_stark(&proof, &bad).is_err());
+
+        // 2. Tampering with nullifier MUST fail!
+        let mut bad = pub_inputs.clone();
+        bad.nullifiers[0][0] += BaseElement::ONE;
+        assert!(verify_shielded_stark(&proof, &bad).is_err());
+
+        // 3. Tampering with output_commitment MUST fail!
+        let mut bad = pub_inputs.clone();
+        bad.output_commitments[0][0] += BaseElement::ONE;
+        assert!(verify_shielded_stark(&proof, &bad).is_err());
+
+        // 4. Tampering with fee (conservation violation!) MUST fail!
+        let mut bad = pub_inputs.clone();
+        bad.fee_limbs[0] += BaseElement::ONE;
+        assert!(verify_shielded_stark(&proof, &bad).is_err());
+
+        // 5. Spoofing caller_tag MUST fail!
+        let mut bad = pub_inputs.clone();
+        bad.caller_tag[0] += BaseElement::ONE;
+        assert!(verify_shielded_stark(&proof, &bad).is_err());
+
+        // 6. Tampering with pub_inputs_digest (encrypted_notes_hash / payload_hash / chain_id) MUST fail!
+        let mut bad = pub_inputs.clone();
+        bad.pub_inputs_digest[0] += BaseElement::ONE;
+        assert!(verify_shielded_stark(&proof, &bad).is_err());
+
+        // 7. Flipping a single bit in proof bytes MUST fail!
+        let mut bad_proof = proof.clone();
+        let mid = bad_proof.len() / 2;
+        bad_proof[mid] ^= 0x01;
+        assert!(verify_shielded_stark(&bad_proof, &pub_inputs).is_err());
+    }
+
+    #[test]
+    fn stark_proves_and_verifies_2in_2out_merge_and_disclosed_contract_call() {
+        let a = 3_000_000_000_000_000_000u128; // 3 FORT
+        let b = 7_000_000_000_000_000_000u128; // 7 FORT
+        let attached = 2_500_000_000_000_000_000u128; // 2.5 FORT attached to contract
+        let fee = 10_000_000u128;
+        let out0 = 5_000_000_000_000_000_000u128;
+        let out1 = (a + b) - out0 - fee - attached;
+
+        let (witness, pub_inputs) =
+            make_valid_fixture(a, true, b, out0, out1, fee, attached, Some(attached));
+        let proof = prove_shielded_stark(&witness, &pub_inputs).expect("2-in/2-out must prove");
+        verify_shielded_stark(&proof, &pub_inputs).expect("2-in/2-out must verify");
+
+        // Wrong disclosed value MUST fail verification!
+        let mut bad = pub_inputs.clone();
+        bad.disclosed_limbs = u128_to_limbs(attached + 1);
+        assert!(verify_shielded_stark(&proof, &bad).is_err());
+    }
+
+    #[test]
+    fn stark_rejects_inflation_wrong_spend_key_and_forged_merkle_root() {
+        let ten_fort = 10_000_000_000_000_000_000u128;
+        // 1. +1 base unit inflation MUST be rejected at witness/trace build!
+        let (mut w_inf, pi_inf) = make_valid_fixture(ten_fort, false, 0, ten_fort - 100, 0, 100, 0, None);
+        w_inf.outputs[0].value += 1;
+        assert!(prove_shielded_stark(&w_inf, &pi_inf).is_err());
+
+        // 2. Wrong spend_key trying to spend Alice's note MUST be rejected!
+        let (mut w_sk, pi_sk) = make_valid_fixture(ten_fort, false, 0, ten_fort - 100, 0, 100, 0, None);
+        w_sk.inputs[0].spend_key = bytes32_to_felts_hashed(&[0x99; 32]);
+        assert!(prove_shielded_stark(&w_sk, &pi_sk).is_err());
+
+        // 3. Forged Merkle path MUST be rejected!
+        let (mut w_mk, pi_mk) = make_valid_fixture(ten_fort, false, 0, ten_fort - 100, 0, 100, 0, None);
+        w_mk.inputs[0].merkle_siblings[0].1[0] += BaseElement::ONE;
+        assert!(prove_shielded_stark(&w_mk, &pi_mk).is_err());
+    }
+}

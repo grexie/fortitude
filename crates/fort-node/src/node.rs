@@ -1,12 +1,14 @@
 use crate::archive::{BlockArchiver, NoopArchiver};
 use crate::fee::LocalFeeMarket;
-use crate::scheduler::{execute_block, parallel_pre_verify, BlockExecutionOutput};
-use crate::sync::{DeltaSyncBundle, StateCheckpoint, StateSyncBundle};
+use crate::scheduler::{
+    execute_block, execute_block_staged, parallel_pre_verify, BlockExecutionOutput,
+};
+use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
 use crate::types::{
     compute_list_root, default_genesis_hash, Block, BlockHeader, TxEnvelope, TxKind, TxReceipt,
     DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
 };
-use crate::upgrade::{ProtocolParams, ProtocolSchedule};
+use crate::upgrade::{ProtocolParams, ProtocolSchedule, SignedReadinessVote};
 use anyhow::{anyhow, bail, Result};
 use fort_crypto::{
     Address, EncryptedNote, NoteMerklePath, PqKeypair, ShieldedNote, ShieldedPaymentAddress,
@@ -45,20 +47,17 @@ pub struct NodeConfig {
     pub max_retained_receipts: usize,
     /// Height & signaling-gated consensus protocol upgrade schedule (`[U-01]`–`[U-04]`, `[P1-10]`).
     pub protocol_schedule: ProtocolSchedule,
-    /// Explicit dev-only toggle for mock shielded proof verification (`[P0-01]`).
-    /// MUST be `false` on any shared testnet/mainnet node until production PQ-ZK verifier ships!
-    pub allow_devnet_mock_shielded: bool,
+    /// Enables Winterfell PQ FRI ZK-STARK shielded transactions (`v0.3.0`: `true` by default;
+    /// zero mock verifier exists anywhere in `v0.3.0` — every shielded tx MUST pass full STARK verification!).
+    pub allow_shielded: bool,
     /// Explicit authenticated validator set (`[P0-02]`). Empty = single-authority local devnet mode.
     pub trusted_validators: Vec<Address>,
     pub validator_key: PqKeypair,
 }
 
 impl NodeConfig {
-    /// Local isolated devnet configuration (permits mock shielded proof fixtures for local unit tests).
+    /// Local isolated devnet configuration (full Winterfell PQ FRI ZK-STARK shielded verifier active).
     pub fn devnet_default() -> Result<Self> {
-        let mut schedule = ProtocolSchedule::default();
-        // Local isolated devnet runs v2 rules where mock shielded fixtures are permitted for local tests.
-        schedule.upgrades.retain(|u| u.params.protocol_version <= 2);
         Ok(Self {
             chain_id: DEFAULT_CHAIN_ID,
             genesis_hash: default_genesis_hash(DEFAULT_CHAIN_ID),
@@ -69,25 +68,22 @@ impl NodeConfig {
             max_mempool_bytes: DEFAULT_MAX_MEMPOOL_BYTES,
             max_retained_blocks: 4_096,
             max_retained_receipts: 65_536,
-            protocol_schedule: schedule,
-            allow_devnet_mock_shielded: true,
+            protocol_schedule: ProtocolSchedule::default(),
+            allow_shielded: true,
             trusted_validators: Vec::new(),
             validator_key: PqKeypair::generate(SigAlg::MlDsa65)?,
         })
     }
 
     /// Shared network configuration (`--role validator`, `--role follower`, `--role rpc`):
-    /// strictly rejects mock shielded transactions (`[P0-01]`) and enforces v0.2.0 consensus rules.
+    /// enforces v0.3.0 Winterfell PQ FRI ZK-STARK shielded verification & full consensus rules.
     pub fn shared_network_default() -> Result<Self> {
-        let mut cfg = Self::devnet_default()?;
-        cfg.protocol_schedule = ProtocolSchedule::default();
-        cfg.allow_devnet_mock_shielded = false;
-        Ok(cfg)
+        Self::devnet_default()
     }
 }
 
 struct MempoolState {
-    queue: VecDeque<TxEnvelope>,
+    queue: VecDeque<(TxEnvelope, usize)>,
     seen_hashes: HashSet<[u8; 32]>,
     total_bytes: usize,
 }
@@ -99,11 +95,15 @@ struct BlockHistory {
     finalized_height: u64,
     finalized_block_hash: [u8; 32],
     activated_upgrades: BTreeMap<u32, u64>,
+    readiness_votes: Vec<SignedReadinessVote>,
     recent_headers: VecDeque<BlockHeader>,
     blocks: HashMap<u64, Block>,
     block_order: VecDeque<u64>,
     receipts: HashMap<[u8; 32], TxReceipt>,
     receipt_order: VecDeque<[u8; 32]>,
+    finality_certs: HashMap<u64, FinalityCertificate>,
+    latest_finality_cert: Option<FinalityCertificate>,
+    cached_checkpoint: Option<(u64, [u8; 32], StateCheckpoint)>,
 }
 
 /// Real-time chain head/block event pushed to WebSocket subscribers.
@@ -172,23 +172,74 @@ impl FortNode {
                 finalized_height: persisted_meta.finalized_height,
                 finalized_block_hash: persisted_meta.finalized_block_hash,
                 activated_upgrades: persisted_meta.activated_upgrades,
+                readiness_votes: Vec::new(),
                 recent_headers: VecDeque::new(),
                 blocks: HashMap::new(),
                 block_order: VecDeque::new(),
                 receipts: HashMap::new(),
                 receipt_order: VecDeque::new(),
+                finality_certs: HashMap::new(),
+                latest_finality_cert: None,
+                cached_checkpoint: None,
             })),
             last_wave_stats: Arc::new(RwLock::new((0, 0))),
             events_tx: tokio::sync::broadcast::channel(128).0,
         }
     }
 
-    pub fn allow_devnet_mock_shielded(&self) -> bool {
-        self.config.allow_devnet_mock_shielded
+    pub fn allow_shielded(&self) -> bool {
+        self.config.allow_shielded
     }
 
     pub fn trusted_validators(&self) -> &[Address] {
         &self.config.trusted_validators
+    }
+
+    /// Records a cryptographically verified validator readiness vote from the pinned roster (`[P1-10]`).
+    pub fn record_readiness_vote(&self, vote: SignedReadinessVote) -> Result<()> {
+        if !vote.verify(self.config.chain_id) {
+            bail!("invalid signed readiness vote signature");
+        }
+        if !self.config.trusted_validators.is_empty()
+            && !self.config.trusted_validators.contains(&vote.validator)
+        {
+            bail!("readiness vote signer not in trusted_validators roster");
+        }
+        let mut hist = self.history.write().unwrap();
+        if !hist
+            .readiness_votes
+            .iter()
+            .any(|v| v.validator == vote.validator && v.target_version == vote.target_version)
+        {
+            hist.readiness_votes.push(vote);
+        }
+        Ok(())
+    }
+
+    /// Records a locally verified multi-validator `FinalityCertificate` (`[P0-02]`, `[P0-04]`).
+    pub fn record_finality_certificate(&self, cert: FinalityCertificate) {
+        let mut hist = self.history.write().unwrap();
+        let h = cert.height;
+        let bh = cert.block_hash;
+        hist.finality_certs.insert(h, cert.clone());
+        if h >= hist.finalized_height {
+            hist.finalized_height = h;
+            hist.finalized_block_hash = bh;
+            hist.latest_finality_cert = Some(cert);
+            if let Ok(mut meta) = self.provider.get_chain_meta() {
+                meta.finalized_height = h;
+                meta.finalized_block_hash = bh;
+                let _ = self.provider.commit_chain_meta(meta);
+            }
+        }
+    }
+
+    pub fn latest_finality_certificate(&self) -> Option<FinalityCertificate> {
+        self.history.read().unwrap().latest_finality_cert.clone()
+    }
+
+    pub fn get_finality_certificate(&self, height: u64) -> Option<FinalityCertificate> {
+        self.history.read().unwrap().finality_certs.get(&height).cloned()
     }
 
     /// Subscribes to real-time `BlockEvent` notifications for WebSocket clients.
@@ -245,27 +296,38 @@ impl FortNode {
         }
     }
 
-    /// Produces a validator-signed consensus checkpoint over the current tip, 4 Merkle roots,
-    /// AND the immutable `manifest_hash` binding code, notes, root history, and `ChainMeta` (`[P0-04]`).
+    /// Produces (and caches per committed `(height, block_hash)`) a validator-signed consensus
+    /// checkpoint over the current tip, 4 Merkle roots, and immutable `manifest_hash` (`[P0-04]`, `[P1-13]`).
     pub fn signed_checkpoint(&self) -> Result<StateCheckpoint> {
-        let roots = self.provider.state_roots()?;
-        let snapshot = self.provider.export_snapshot()?;
-        let manifest_hash = snapshot.compute_manifest_hash(&roots);
-        let (height, block_hash, timestamp_ms, activated) = {
+        let (height, block_hash, timestamp_ms, activated, cached) = {
             let hist = self.history.read().unwrap();
+            let hit = hist.cached_checkpoint.as_ref().and_then(|(ch, cbh, ck)| {
+                if *ch == hist.latest_height && *cbh == hist.last_block_hash {
+                    Some(ck.clone())
+                } else {
+                    None
+                }
+            });
             (
                 hist.latest_height,
                 hist.last_block_hash,
                 hist.last_timestamp_ms.unwrap_or(0),
                 hist.activated_upgrades.clone(),
+                hit,
             )
         };
+        if let Some(ck) = cached {
+            return Ok(ck);
+        }
+        let roots = self.provider.state_roots()?;
+        let snapshot = self.provider.export_snapshot()?;
+        let manifest_hash = snapshot.compute_manifest_hash(&roots);
         let protocol_version = self
             .config
             .protocol_schedule
             .params_for_height_with_activations(height, &activated)
             .protocol_version;
-        let ckpt = StateCheckpoint {
+        let signed = StateCheckpoint {
             chain_id: self.config.chain_id,
             genesis_hash: self.config.genesis_hash,
             protocol_version,
@@ -278,8 +340,10 @@ impl FortNode {
             sig_alg: self.config.validator_key.alg,
             pubkey: Vec::new(),
             signature: Vec::new(),
-        };
-        ckpt.sign(&self.config.validator_key)
+        }
+        .sign(&self.config.validator_key)?;
+        self.history.write().unwrap().cached_checkpoint = Some((height, block_hash, signed.clone()));
+        Ok(signed)
     }
 
     /// Exports the live state snapshot + signed checkpoint for peer quorum state-sync.
@@ -322,17 +386,30 @@ impl FortNode {
         })
     }
 
-    /// Exports up to `limit` contiguous blocks starting at `from_height` for incremental delta sync (`[P1-13]`).
-    pub fn export_delta_bundle(&self, from_height: u64, limit: usize) -> Result<DeltaSyncBundle> {
+    /// Exports up to `limit` contiguous blocks starting at `from_height` bounded strictly by
+    /// `max_bytes` (default `8 MiB`, always returning `>= 1` block when present) so incremental
+    /// paginated delta sync NEVER trips response size caps even on heavy 128-tx blocks (`[P1-13]`).
+    pub fn export_delta_bundle(
+        &self,
+        from_height: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<DeltaSyncBundle> {
         let checkpoint = self.signed_checkpoint()?;
         let mut blocks = Vec::new();
         let cap = limit.clamp(1, 64) as u64;
+        let byte_budget = max_bytes.clamp(512 * 1024, 12 * 1024 * 1024);
+        let mut used_bytes = 8 * 1024usize; // checkpoint + JSON framing overhead
         for h in from_height..from_height.saturating_add(cap) {
-            if let Some(blk) = self.get_block(h) {
-                blocks.push(blk);
-            } else {
+            let Some(blk) = self.get_block(h) else {
+                break;
+            };
+            let blk_len = serde_json::to_vec(&blk).map(|v| v.len()).unwrap_or(0);
+            if !blocks.is_empty() && used_bytes.saturating_add(blk_len) > byte_budget {
                 break;
             }
+            used_bytes = used_bytes.saturating_add(blk_len);
+            blocks.push(blk);
         }
         Ok(DeltaSyncBundle {
             checkpoint,
@@ -341,8 +418,8 @@ impl FortNode {
         })
     }
 
-    /// Hydrates this node from a quorum-verified snapshot, authenticating all 4 Merkle roots,
-    /// code hashes, note order, root history, `ChainMeta` (fee map + tip), and `manifest_hash` (`[P0-03]`, `[P0-04]`).
+    /// Hydrates this node from a quorum-verified snapshot, requiring a verified `manifest_hash`
+    /// for all v3+ checkpoints and separating verified state from local finality (`[P0-03]`, `[P0-04]`).
     pub fn hydrate_from_verified_snapshot(
         &self,
         snapshot: FullStateSnapshot,
@@ -361,6 +438,9 @@ impl FortNode {
         if snapshot.meta.last_block_hash != checkpoint.block_hash {
             bail!("snapshot metadata block_hash does not match checkpoint block_hash");
         }
+        if checkpoint.protocol_version >= 3 && checkpoint.manifest_hash == [0u8; 32] {
+            bail!("shared v3+ snapshot checkpoint MUST provide a non-zero manifest_hash [P0-04]");
+        }
         let expected_manifest = if checkpoint.manifest_hash == [0u8; 32] {
             None
         } else {
@@ -370,7 +450,8 @@ impl FortNode {
         self.provider
             .import_snapshot_verified(snapshot, checkpoint.roots, expected_manifest)?;
 
-        // Atomically restore LocalFeeMarket & BlockHistory from verified durable ChainMeta (`[P0-03]`)!
+        // Atomically restore LocalFeeMarket & BlockHistory from verified durable ChainMeta (`[P0-03]`),
+        // keeping local finality SEPARATE from untrusted snapshot metadata (`[P0-04]`)!
         *self.fee_market.write().unwrap() =
             LocalFeeMarket::from_persisted(meta.min_base_fee, meta.hotspot_base_fees.clone());
 
@@ -381,12 +462,7 @@ impl FortNode {
             hist.last_block_hash = checkpoint.block_hash;
             hist.last_timestamp_ms = meta.last_timestamp_ms.or(Some(checkpoint.timestamp_ms));
             hist.activated_upgrades = meta.activated_upgrades.clone();
-            hist.finalized_height = meta.finalized_height.max(hist.finalized_height);
-            hist.finalized_block_hash = if meta.finalized_height > 0 {
-                meta.finalized_block_hash
-            } else {
-                hist.finalized_block_hash
-            };
+            hist.cached_checkpoint = None;
             prev
         };
         if checkpoint.height > prev_height {
@@ -405,18 +481,48 @@ impl FortNode {
         Ok(())
     }
 
-    /// Backfills verified recent historical blocks & receipts into follower caches (`[P1-06]`).
-    pub fn import_verified_history_blocks(&self, blocks: Vec<Block>) {
-        for blk in blocks {
+    /// Verifies and backfills historical blocks & receipts anchored strictly to `certified_tip_hash`
+    /// (`[P1-06]`): checks proposer sig, trusted membership, `txs_root`, `witness_root`, `receipts_root`,
+    /// AND contiguous `parent_hash` chain linking back from `certified_tip_hash`!
+    pub fn import_verified_history_blocks(
+        &self,
+        mut blocks: Vec<Block>,
+        certified_tip_hash: [u8; 32],
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        blocks.sort_by_key(|b| b.header.height);
+        // Walk backwards from the certified tip so every imported block & receipt set is
+        // cryptographically anchored to `certified_tip_hash` via `parent_hash`!
+        let mut expected_hash = certified_tip_hash;
+        let mut anchored: Vec<Block> = Vec::new();
+        for blk in blocks.into_iter().rev() {
+            if blk.header.block_hash() != expected_hash {
+                break;
+            }
             if !blk.header.verify_proposer_sig() {
-                continue;
+                break;
             }
             if !self.config.trusted_validators.is_empty()
                 && !self.config.trusted_validators.contains(&blk.header.proposer)
             {
-                continue;
+                break;
             }
-            self.record_block_and_receipts_in_history(blk);
+            let tx_hashes: Vec<[u8; 32]> = blk.txs.iter().map(|b| b.tx_hash()).collect();
+            let wit_hashes: Vec<[u8; 32]> = blk.witnesses.iter().map(|w| w.digest()).collect();
+            let rcpt_hashes: Vec<[u8; 32]> = blk.receipts.iter().map(|r| r.digest()).collect();
+            if compute_list_root(&tx_hashes) != blk.header.txs_root
+                || compute_list_root(&wit_hashes) != blk.header.witness_root
+                || compute_list_root(&rcpt_hashes) != blk.header.receipts_root
+            {
+                break;
+            }
+            expected_hash = blk.header.parent_hash;
+            anchored.push(blk);
+        }
+        for blk in anchored.into_iter().rev() {
+            self.record_block_and_receipts_in_history(blk, true);
         }
     }
 
@@ -457,17 +563,16 @@ impl FortNode {
             );
         }
 
-        // Resolve protocol rules BEFORE executing block (`[P1-10]`)!
+        // Resolve protocol rules BEFORE executing block (`[P1-10]`) — counting BOTH headers AND signed roster votes!
         let mut next_activated = activated;
         {
-            let recent: Vec<BlockHeader> = self
-                .history
-                .read()
-                .unwrap()
-                .recent_headers
-                .iter()
-                .cloned()
-                .collect();
+            let (recent, votes) = {
+                let h = self.history.read().unwrap();
+                (
+                    h.recent_headers.iter().cloned().collect::<Vec<_>>(),
+                    h.readiness_votes.clone(),
+                )
+            };
             let tv = if self.config.trusted_validators.is_empty() {
                 None
             } else {
@@ -479,6 +584,24 @@ impl FortNode {
                 expected_height,
                 &mut next_activated,
             );
+            if let Some(roster) = tv {
+                for u in &self.config.protocol_schedule.upgrades {
+                    if u.require_signaling
+                        && expected_height >= u.activation_height
+                        && !next_activated.contains_key(&u.params.protocol_version)
+                        && ProtocolSchedule::signed_roster_quorum_reached(
+                            &votes,
+                            self.config.chain_id,
+                            u.params.protocol_version,
+                            roster,
+                            u.quorum_num,
+                            u.quorum_den,
+                        )
+                    {
+                        next_activated.insert(u.params.protocol_version, expected_height);
+                    }
+                }
+            }
         }
         self.config
             .protocol_schedule
@@ -509,12 +632,11 @@ impl FortNode {
 
         let mut fm_snapshot = self.fee_market.read().unwrap().clone();
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
-        let allow_shielded =
-            self.config.allow_devnet_mock_shielded && !active_params.require_stark_proofs;
+        let allow_shielded = self.config.allow_shielded;
 
-        // Re-execute deterministically on an in-memory overlay? Actually execute_block commits once valid;
-        // validate against current provider (only fails if corrupted peer).
-        let exec_out = execute_block(
+        // Stage execution WITHOUT mutating SQLite or RAM, verify ALL roots/receipts/fees FIRST,
+        // then commit ledger + ChainMeta + block + receipts in ONE atomic SQLite transaction (`[P0-03]`)!
+        let (exec_out, mut batch) = execute_block_staged(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -554,7 +676,18 @@ impl FortNode {
             finalized_height: self.finalized_height(),
             finalized_block_hash: self.history.read().unwrap().finalized_block_hash,
         };
-        self.provider.commit_chain_meta(new_meta)?;
+        batch.meta = Some(new_meta);
+        if self.config.max_retained_blocks > 0 {
+            if let Ok(blk_json) = serde_json::to_string(&block) {
+                let rcpt_pairs: Vec<([u8; 32], String)> = block
+                    .receipts
+                    .iter()
+                    .filter_map(|r| serde_json::to_string(r).ok().map(|j| (r.tx_hash, j)))
+                    .collect();
+                batch.block_record = Some((block.header.height, blk_json, rcpt_pairs));
+            }
+        }
+        self.provider.commit_batch(batch)?;
         *self.fee_market.write().unwrap() = fm_snapshot;
 
         // Clear any included transactions from local mempool
@@ -563,10 +696,10 @@ impl FortNode {
             for env in &envs {
                 let h = env.tx_hash();
                 if mp.seen_hashes.remove(&h) {
-                    mp.queue.retain(|q| q.tx_hash() != h);
+                    mp.queue.retain(|(q, _)| q.tx_hash() != h);
                 }
             }
-            mp.total_bytes = mp.queue.iter().map(|t| t.estimated_size_bytes()).sum();
+            mp.total_bytes = mp.queue.iter().map(|(_, sz)| *sz).sum();
         }
 
         let tx_count = block.txs.len();
@@ -577,12 +710,13 @@ impl FortNode {
             hist.last_block_hash = block_hash;
             hist.last_timestamp_ms = Some(block.header.timestamp_ms);
             hist.activated_upgrades = next_activated;
+            hist.cached_checkpoint = None;
             hist.recent_headers.push_back(block.header.clone());
             while hist.recent_headers.len() > 256 {
                 hist.recent_headers.pop_front();
             }
         }
-        self.record_block_and_receipts_in_history(block);
+        self.record_block_and_receipts_in_history(block, false);
         let _ = self.events_tx.send(BlockEvent {
             event: "block",
             chain_id: self.config.chain_id,
@@ -720,22 +854,17 @@ impl FortNode {
                 tx.body.gas_limit
             ));
         }
-        let approx_size = tx.estimated_size_bytes();
-        if approx_size > MAX_TX_SERIALIZED_BYTES {
+        // Measure exact serialized JSON wire bytes for the 32 MiB mempool cap (`[P1-13]`)!
+        let exact_wire_bytes = serde_json::to_vec(&tx)
+            .map(|v| v.len())
+            .unwrap_or_else(|_| tx.estimated_size_bytes());
+        if exact_wire_bytes > MAX_TX_SERIALIZED_BYTES {
             return Err(anyhow!(
-                "transaction wire size {approx_size} exceeds {MAX_TX_SERIALIZED_BYTES} bytes"
+                "transaction serialized size {exact_wire_bytes} exceeds {MAX_TX_SERIALIZED_BYTES} bytes"
             ));
         }
 
-        // Reject mock shielded proofs at admission on shared builds (`[P0-01]`).
-        let allow_shielded =
-            self.config.allow_devnet_mock_shielded && !active_params.require_stark_proofs;
-        if matches!(tx.body.kind, TxKind::Shielded(_)) && !allow_shielded {
-            return Err(anyhow!(
-                "shielded transactions are disabled on shared v0.2.0 networks until production PQ-ZK verifier is activated"
-            ));
-        }
-
+        let allow_shielded = self.config.allow_shielded;
         let outcomes = parallel_pre_verify(
             std::slice::from_ref(&tx),
             self.config.chain_id,
@@ -764,15 +893,15 @@ impl FortNode {
                 self.config.max_mempool_txs
             ));
         }
-        if mp.total_bytes.saturating_add(approx_size) > self.config.max_mempool_bytes {
+        if mp.total_bytes.saturating_add(exact_wire_bytes) > self.config.max_mempool_bytes {
             return Err(anyhow!(
                 "mempool byte budget ({} bytes) exceeded; retry shortly",
                 self.config.max_mempool_bytes
             ));
         }
         mp.seen_hashes.insert(hash);
-        mp.total_bytes = mp.total_bytes.saturating_add(approx_size);
-        mp.queue.push_back(tx);
+        mp.total_bytes = mp.total_bytes.saturating_add(exact_wire_bytes);
+        mp.queue.push_back((tx, exact_wire_bytes));
         Ok(hash)
     }
 
@@ -780,11 +909,13 @@ impl FortNode {
     #[doc(hidden)]
     pub fn submit_tx_unchecked_for_test(&self, tx: TxEnvelope) -> Result<[u8; 32]> {
         let hash = tx.tx_hash();
-        let sz = tx.estimated_size_bytes();
+        let sz = serde_json::to_vec(&tx)
+            .map(|v| v.len())
+            .unwrap_or_else(|_| tx.estimated_size_bytes());
         let mut mp = self.mempool.lock().unwrap();
         mp.seen_hashes.insert(hash);
         mp.total_bytes = mp.total_bytes.saturating_add(sz);
-        mp.queue.push_back(tx);
+        mp.queue.push_back((tx, sz));
         Ok(hash)
     }
 
@@ -861,9 +992,9 @@ impl FortNode {
         self.fee_market.read().unwrap().base_fee_for(target)
     }
 
-    fn record_block_and_receipts_in_history(&self, block: Block) {
+    fn record_block_and_receipts_in_history(&self, block: Block, also_persist_disk: bool) {
         let height = block.header.height;
-        if self.config.max_retained_blocks > 0 {
+        if also_persist_disk && self.config.max_retained_blocks > 0 {
             if let Ok(blk_json) = serde_json::to_string(&block) {
                 let rcpt_pairs: Vec<([u8; 32], String)> = block
                     .receipts
@@ -901,10 +1032,10 @@ impl FortNode {
     }
 
     /// Produces a single deterministic block immediately from pending mempool transactions
-    /// using an explicit `timestamp_ms` (resolving protocol rules BEFORE execution and persisting
-    /// `ChainMeta` durably with the ledger — `[P0-03]`, `[P1-10]`).
+    /// using an explicit `timestamp_ms`, resolving protocol rules BEFORE execution and committing
+    /// ledger + `ChainMeta` + block + receipts in ONE crash-safe atomic SQLite transaction (`[P0-03]`, `[P1-10]`).
     pub async fn produce_block_with_timestamp(&self, timestamp_ms: u64) -> Result<Block> {
-        let (height, parent_hash, prev_ts, mut next_activated, recent_headers) = {
+        let (height, parent_hash, prev_ts, mut next_activated, recent_headers, votes) = {
             let guard = self.history.read().unwrap();
             (
                 guard.latest_height + 1,
@@ -912,6 +1043,7 @@ impl FortNode {
                 guard.last_timestamp_ms,
                 guard.activated_upgrades.clone(),
                 guard.recent_headers.iter().cloned().collect::<Vec<_>>(),
+                guard.readiness_votes.clone(),
             )
         };
 
@@ -927,14 +1059,31 @@ impl FortNode {
             height,
             &mut next_activated,
         );
+        if let Some(roster) = tv {
+            for u in &self.config.protocol_schedule.upgrades {
+                if u.require_signaling
+                    && height >= u.activation_height
+                    && !next_activated.contains_key(&u.params.protocol_version)
+                    && ProtocolSchedule::signed_roster_quorum_reached(
+                        &votes,
+                        self.config.chain_id,
+                        u.params.protocol_version,
+                        roster,
+                        u.quorum_num,
+                        u.quorum_den,
+                    )
+                {
+                    next_activated.insert(u.params.protocol_version, height);
+                }
+            }
+        }
         let active_params = self
             .config
             .protocol_schedule
             .params_for_height_with_activations(height, &next_activated)
             .clone();
         let effective_block_gas = self.config.max_block_gas.min(active_params.max_block_gas);
-        let allow_shielded =
-            self.config.allow_devnet_mock_shielded && !active_params.require_stark_proofs;
+        let allow_shielded = self.config.allow_shielded;
 
         // Enforce strictly monotonic block timestamps (`[L-03]`).
         let effective_ts = match prev_ts {
@@ -949,11 +1098,11 @@ impl FortNode {
         {
             let mut mp = self.mempool.lock().unwrap();
             if !mp.queue.is_empty() {
-                let mut candidates: Vec<(usize, u128, TxEnvelope)> = mp
+                let mut candidates: Vec<(usize, u128, TxEnvelope, usize)> = mp
                     .queue
                     .drain(..)
                     .enumerate()
-                    .map(|(arrival_idx, tx)| {
+                    .map(|(arrival_idx, (tx, wire_sz))| {
                         let priority = match &tx.body.kind {
                             TxKind::Shielded(s) => {
                                 let gl = (tx.body.gas_limit.max(1)) as u128;
@@ -961,36 +1110,38 @@ impl FortNode {
                             }
                             TxKind::Public(_) => tx.body.gas_price,
                         };
-                        (arrival_idx, priority, tx)
+                        (arrival_idx, priority, tx, wire_sz)
                     })
                     .collect();
 
                 candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
                 let mut block_gas_used: u64 = 0;
-                let mut deferred: Vec<(usize, TxEnvelope)> = Vec::new();
-                for (arrival_idx, _prio, tx) in candidates {
+                let mut deferred: Vec<(usize, TxEnvelope, usize)> = Vec::new();
+                for (arrival_idx, _prio, tx, wire_sz) in candidates {
                     let gas = tx.body.gas_limit;
                     let fits_gas = drained.is_empty()
                         || block_gas_used.saturating_add(gas) <= effective_block_gas;
                     if drained.len() < self.config.max_txs_per_block && fits_gas {
                         block_gas_used = block_gas_used.saturating_add(gas);
                         mp.seen_hashes.remove(&tx.tx_hash());
-                        mp.total_bytes = mp.total_bytes.saturating_sub(tx.estimated_size_bytes());
+                        mp.total_bytes = mp.total_bytes.saturating_sub(wire_sz);
                         drained.push(tx);
                     } else {
-                        deferred.push((arrival_idx, tx));
+                        deferred.push((arrival_idx, tx, wire_sz));
                     }
                 }
-                deferred.sort_by_key(|(idx, _)| *idx);
-                for (_, tx) in deferred {
-                    mp.queue.push_back(tx);
+                deferred.sort_by_key(|(idx, _, _)| *idx);
+                for (_, tx, wire_sz) in deferred {
+                    mp.queue.push_back((tx, wire_sz));
                 }
             }
         }
         let proposer = self.validator_address();
 
-        let exec_out: BlockExecutionOutput = execute_block(
+        // Stage execution WITHOUT committing yet so ledger + ChainMeta + block + receipts commit
+        // in ONE single crash-safe atomic SQLite transaction (`[P0-03]`)!
+        let (exec_out, mut batch) = execute_block_staged(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -1048,7 +1199,6 @@ impl FortNode {
 
         let block_hash = header.block_hash();
 
-        // Persist complete ChainMeta durably BEFORE exposing replacement in-memory fee/head caches (`[P0-03]`)!
         let (finalized_height, finalized_block_hash) = if self.config.trusted_validators.len() <= 1
         {
             (height, block_hash)
@@ -1067,8 +1217,6 @@ impl FortNode {
             finalized_height,
             finalized_block_hash,
         };
-        self.provider.commit_chain_meta(next_meta)?;
-        *self.fee_market.write().unwrap() = fm_snapshot;
 
         let block = Block {
             header: header.clone(),
@@ -1076,6 +1224,21 @@ impl FortNode {
             witnesses,
             receipts: exec_out.receipts,
         };
+
+        // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts (`[P0-03]`)!
+        batch.meta = Some(next_meta);
+        if self.config.max_retained_blocks > 0 {
+            if let Ok(blk_json) = serde_json::to_string(&block) {
+                let rcpt_pairs: Vec<([u8; 32], String)> = block
+                    .receipts
+                    .iter()
+                    .filter_map(|r| serde_json::to_string(r).ok().map(|j| (r.tx_hash, j)))
+                    .collect();
+                batch.block_record = Some((height, blk_json, rcpt_pairs));
+            }
+        }
+        self.provider.commit_batch(batch)?;
+        *self.fee_market.write().unwrap() = fm_snapshot;
         self.archiver.enqueue_block(block.clone());
 
         {
@@ -1086,12 +1249,13 @@ impl FortNode {
             hist.finalized_height = finalized_height;
             hist.finalized_block_hash = finalized_block_hash;
             hist.activated_upgrades = next_activated;
+            hist.cached_checkpoint = None;
             hist.recent_headers.push_back(header);
             while hist.recent_headers.len() > 256 {
                 hist.recent_headers.pop_front();
             }
         }
-        self.record_block_and_receipts_in_history(block.clone());
+        self.record_block_and_receipts_in_history(block.clone(), false);
 
         let _ = self.events_tx.send(BlockEvent {
             event: "block",
@@ -1161,14 +1325,7 @@ impl FortNode {
             provider,
             vm,
             fee_market,
-            &ProtocolSchedule {
-                upgrades: ProtocolSchedule::default()
-                    .upgrades
-                    .into_iter()
-                    .filter(|u| u.params.protocol_version <= 2)
-                    .collect(),
-                ..ProtocolSchedule::default()
-            },
+            &ProtocolSchedule::default(),
             &BTreeMap::new(),
             true,
         )
@@ -1184,7 +1341,7 @@ impl FortNode {
         fee_market: &LocalFeeMarket,
         schedule: &ProtocolSchedule,
         activated_upgrades: &BTreeMap<u32, u64>,
-        allow_devnet_mock_shielded: bool,
+        allow_shielded: bool,
     ) -> Result<BlockExecutionOutput> {
         if !block.header.verify_proposer_sig() {
             bail!("replay rejected block with invalid proposer signature");
@@ -1210,7 +1367,6 @@ impl FortNode {
             bail!("replay rejected block with tampered tx or witness root");
         }
 
-        let allow_shielded = allow_devnet_mock_shielded && !active_params.require_stark_proofs;
         let out = execute_block(
             block.header.chain_id,
             genesis_hash,

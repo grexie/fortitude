@@ -6,7 +6,7 @@ mod tests {
     use bytes::Bytes;
     use fort_crypto::{
         compute_value_commitment, random_bytes, sha3_256, Address, EncryptedNote,
-        HashShieldedEngine, PqKeypair, ShieldedWallet, SigAlg, SpendWitness, NATIVE_FORT_ASSET_ID,
+        StarkShieldedEngine, PqKeypair, ShieldedWallet, SigAlg, SpendWitness, NATIVE_FORT_ASSET_ID,
     };
     use fort_node::{
         finalize_p2p_handshake, initiate_p2p_handshake, respond_p2p_handshake, start_rpc_server,
@@ -117,10 +117,12 @@ mod tests {
             EncryptedNote::seal_decoy().unwrap()
         };
 
+        let (dummy_sw, nf1) = sender.dummy_spend().unwrap();
         let nf = sender.nullifier_for(&spend_note);
         let val_blind = random_bytes::<32>().unwrap();
         let val_cm = compute_value_commitment(0, &val_blind);
-        let caller_tag = random_bytes::<32>().unwrap();
+        let tag_salt = random_bytes::<32>().unwrap();
+        let caller_tag = sender.derive_caller_tag(&Address::ZERO, Some(tag_salt));
 
         let body = TxBody {
             chain_id: DEFAULT_CHAIN_ID,
@@ -130,7 +132,7 @@ mod tests {
             write_set: vec![],
             kind: TxKind::Shielded(ShieldedTxBody {
                 anchor_root,
-                nullifiers: vec![nf],
+                nullifiers: vec![nf, nf1],
                 output_commitments: vec![out_recip.commitment(), out_change.commitment()],
                 encrypted_notes: vec![enc_recip, enc_change],
                 attached_value_commitment: val_cm,
@@ -143,15 +145,13 @@ mod tests {
             }),
         };
         let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-        let proof = HashShieldedEngine::prove(
+        let proof = StarkShieldedEngine::prove(
             sender,
-            &[SpendWitness {
-                note: spend_note,
-                merkle_path,
-            }],
+            &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
             &[out_recip, out_change],
             0,
             &val_blind,
+            Some(tag_salt),
             &pub_inputs,
         )
         .unwrap();
@@ -185,14 +185,16 @@ mod tests {
                 .unwrap();
         let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy().unwrap();
 
+        let (dummy_sw, nf1) = caller.dummy_spend().unwrap();
         let nf = caller.nullifier_for(&spend_note);
         let val_blind = random_bytes::<32>().unwrap();
         let val_cm = compute_value_commitment(0, &val_blind);
-        let caller_tag = if scoped {
-            caller.derive_caller_tag(&contract, None)
+        let tag_salt = if scoped {
+            None
         } else {
-            caller.derive_caller_tag(&contract, Some(random_bytes::<32>().unwrap()))
+            Some(random_bytes::<32>().unwrap())
         };
+        let caller_tag = caller.derive_caller_tag(&contract, tag_salt);
 
         let body = TxBody {
             chain_id: DEFAULT_CHAIN_ID,
@@ -208,7 +210,7 @@ mod tests {
                 .collect(),
             kind: TxKind::Shielded(ShieldedTxBody {
                 anchor_root,
-                nullifiers: vec![nf],
+                nullifiers: vec![nf, nf1],
                 output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
                 encrypted_notes: vec![enc_change, enc_decoy],
                 attached_value_commitment: val_cm,
@@ -221,15 +223,13 @@ mod tests {
             }),
         };
         let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
-        let proof = HashShieldedEngine::prove(
+        let proof = StarkShieldedEngine::prove(
             caller,
-            &[SpendWitness {
-                note: spend_note,
-                merkle_path,
-            }],
+            &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
             &[out_change, out_decoy],
             0,
             &val_blind,
+            tag_salt,
             &pub_inputs,
         )
         .unwrap();
@@ -612,7 +612,7 @@ mod tests {
         let (TxKind::Shielded(sc), TxWitness::Shielded(wc)) = (&tx_to_carol.body.kind, &tx_to_carol.witness) else {
             panic!("expected shielded");
         };
-        assert_ne!(wb.ephemeral_pubkey, wc.ephemeral_pubkey); // Fresh one-time signing key!
+        assert_ne!(wb.stark_proof, wc.stark_proof); // Fresh ZK-blinded Winterfell FRI STARK proof!
         assert_ne!(sb.nullifiers, sc.nullifiers);
         assert_ne!(sb.caller_tag, sc.caller_tag);
         assert_eq!(sb.encrypted_notes.len(), sc.encrypted_notes.len());
@@ -1695,7 +1695,7 @@ mod tests {
         .unwrap();
         root1.submit_tx(deploy_tx).unwrap();
         let b1 = root1.produce_block_now().await.unwrap();
-        assert_eq!(b1.header.protocol_version, PROTOCOL_VERSION_V2_TESTNET);
+        assert_eq!(b1.header.protocol_version, fort_node::PROTOCOL_VERSION_V4_030);
         assert!(root1.get_block(1).is_none(), "stateless root node retains 0 historical blocks in RAM");
         let fir1_addr = b1.receipts[0].deployed_contract.expect("FIR1 deployed");
 
@@ -1892,15 +1892,15 @@ mod tests {
         // 4. Verify Consensus Upgradeability exact 2/3 distinct-validator signaling quorum (`[P1-10]`)!
         let mut hdrs = vec![b1.header.clone(), b2.header.clone(), b3.header.clone()];
         let val_set = [hdrs[0].proposer, Address([2u8; 32]), Address([3u8; 32])];
-        hdrs[0].upgrade_signal = Some(3);
-        hdrs[1].upgrade_signal = Some(3);
+        hdrs[0].upgrade_signal = Some(5);
+        hdrs[1].upgrade_signal = Some(5);
         // Same proposer signaling twice counts as 1/3 -> MUST NOT reach 2/3 quorum!
-        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, Some(&val_set), 2, 3));
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
         // Distinct 2nd validator signaling -> exact 2/3 (2*3 >= 3*2) REACHES quorum!
         hdrs[1].proposer = Address([2u8; 32]);
-        assert!(ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, Some(&val_set), 2, 3));
+        assert!(ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
         hdrs[1].upgrade_signal = None;
-        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, Some(&val_set), 2, 3));
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
 
         // 5. Boot a 2nd root validator hydrated identically and verify 2/3+ Quorum State-Sync
         // boots a brand-new 3rd node WITHOUT replaying a single historical block!
@@ -1985,13 +1985,23 @@ mod tests {
                 &bob.payment_address(),
                 100,
                 5_000_000,
-                b"blocked",
+                b"private-v030",
             );
-            let err = shared.submit_tx(shielded_tx).unwrap_err().to_string();
+            // Forged/tampered STARK proof MUST be rejected at admission on shared network!
+            let mut forged = shielded_tx.clone();
+            if let TxWitness::Shielded(ref mut p) = forged.witness {
+                let mid = p.stark_proof.len() / 2;
+                p.stark_proof[mid] ^= 0xFF;
+            }
             assert!(
-                err.contains("shielded transactions are disabled"),
-                "unexpected error: {err}"
+                shared.submit_tx(forged).is_err(),
+                "tampered STARK proof MUST be rejected"
             );
+            // Valid Winterfell PQ FRI ZK-STARK shielded tx MUST succeed on shared network!
+            let valid_hash = shared.submit_tx(shielded_tx).unwrap();
+            let blk = shared.produce_block_now().await.unwrap();
+            assert!(blk.receipts[0].success);
+            assert!(shared.get_receipt(&valid_hash).unwrap().success);
         }
 
         // --- [P1/05] Two independent buyers with identical amount/nonce/recipient get DISTINCT tx IDs ---
@@ -2279,10 +2289,10 @@ mod tests {
         {
             let mut sched = ProtocolSchedule::default();
             sched.upgrades.push(UpgradeActivation {
-                name: "v4-signaled".into(),
+                name: "v5-signaled".into(),
                 activation_height: 2,
                 params: ProtocolParams {
-                    protocol_version: 4,
+                    protocol_version: 5,
                     max_tx_gas: 5_000_000,
                     max_block_gas: 25_000_000,
                     min_base_fee: 20,
@@ -2293,15 +2303,39 @@ mod tests {
                 require_signaling: true,
             });
             let empty_act = std::collections::BTreeMap::new();
-            // Even at height 10, without signaling activation recorded, version stays 3!
+            // Even at height 10, without signaling activation recorded, version stays 4!
             assert_eq!(
                 sched.params_for_height_with_activations(10, &empty_act).protocol_version,
-                3
+                4
             );
             let mut act = std::collections::BTreeMap::new();
-            act.insert(4u32, 5u64);
-            assert_eq!(sched.params_for_height_with_activations(4, &act).protocol_version, 3);
-            assert_eq!(sched.params_for_height_with_activations(5, &act).protocol_version, 4);
+            act.insert(5u32, 5u64);
+            assert_eq!(sched.params_for_height_with_activations(4, &act).protocol_version, 4);
+            assert_eq!(sched.params_for_height_with_activations(5, &act).protocol_version, 5);
+
+            // Signed readiness votes from a 3-validator pinned roster: 1/3 fails, 2/3 succeeds!
+            let v1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let v2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let v3 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let roster = vec![v1.address(), v2.address(), v3.address()];
+            let vote1 = fort_node::SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &v1).unwrap();
+            let vote2 = fort_node::SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &v2).unwrap();
+            assert!(!ProtocolSchedule::signed_roster_quorum_reached(
+                &[vote1.clone(), vote1.clone()],
+                DEFAULT_CHAIN_ID,
+                5,
+                &roster,
+                2,
+                3
+            ));
+            assert!(ProtocolSchedule::signed_roster_quorum_reached(
+                &[vote1, vote2],
+                DEFAULT_CHAIN_ID,
+                5,
+                &roster,
+                2,
+                3
+            ));
         }
 
         // --- [P1/12] Linear O(N) wave partitioner handles 512 hot-target txs in single pass ---

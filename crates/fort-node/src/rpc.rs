@@ -194,11 +194,15 @@ struct JsonRpcReq {
 
 #[derive(Debug, Serialize)]
 struct StatusResponse {
+    version: &'static str,
     chain_id: u64,
     height: u64,
+    finalized_height: u64,
     slot_ms: u64,
     mempool_len: usize,
     validator: String,
+    trusted_validators: Vec<String>,
+    shielded_verifier: &'static str,
     state_root: String,
     accounts_root: String,
     note_root: String,
@@ -215,7 +219,7 @@ fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
         .header("access-control-allow-origin", "*")
         .header("access-control-allow-methods", "GET, POST, OPTIONS")
         .header("access-control-allow-headers", "content-type, x-api-key")
-        .header("x-powered-by", "fort-node/v0.2.0")
+        .header("x-powered-by", "fort-node/v0.3.0")
         .body(Full::new(Bytes::from(bytes)))
         .unwrap()
 }
@@ -347,7 +351,12 @@ async fn handle_request(
     if method == Method::GET && path == "/healthz" {
         return json_response(
             StatusCode::OK,
-            json!({ "ok": true, "service": "fort-node-rpc", "version": "0.2.0" }),
+            json!({
+                "ok": true,
+                "service": "fort-node-rpc",
+                "version": "0.3.0",
+                "shielded_verifier": "winterfell-fri-stark-v2",
+            }),
         );
     }
 
@@ -405,11 +414,19 @@ async fn handle_request(
             Ok(roots) => json_response(
                 StatusCode::OK,
                 serde_json::to_value(StatusResponse {
+                    version: "0.3.0",
                     chain_id: node.chain_id(),
                     height: node.latest_height(),
+                    finalized_height: node.finalized_height(),
                     slot_ms: node.slot_interval().as_millis() as u64,
                     mempool_len: node.mempool_len(),
                     validator: node.validator_address().to_bech32m(),
+                    trusted_validators: node
+                        .trusted_validators()
+                        .iter()
+                        .map(|a| a.to_bech32m())
+                        .collect(),
+                    shielded_verifier: "winterfell-fri-stark-v2",
                     state_root: hex::encode(roots.state_root),
                     accounts_root: hex::encode(roots.accounts_root),
                     note_root: hex::encode(roots.note_root),
@@ -420,6 +437,46 @@ async fn handle_request(
             Err(e) => {
                 json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
             }
+        };
+    }
+
+    // Verifiable multi-validator finality certificates (`[P0-02]`)!
+    if method == Method::GET && path == "/finality/latest" {
+        return match node.latest_finality_certificate() {
+            Some(cert) => json_response(StatusCode::OK, serde_json::to_value(cert).unwrap()),
+            None => json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "no multi-validator finality certificate recorded yet" }),
+            ),
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/finality/") {
+        let h_str = &path["/finality/".len()..];
+        let Ok(height) = h_str.parse::<u64>() else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid block height" }));
+        };
+        return match node.get_finality_certificate(height) {
+            Some(cert) => json_response(StatusCode::OK, serde_json::to_value(cert).unwrap()),
+            None => json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "finality certificate not found for height" }),
+            ),
+        };
+    }
+
+    // O(1) nullifier spent check so shielded wallets filter out spent notes privately!
+    if method == Method::GET && path.starts_with("/nullifier/") {
+        let nf_hex = path["/nullifier/".len()..].trim_start_matches("0x");
+        let Ok(raw) = hex::decode(nf_hex) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid nullifier hex" }));
+        };
+        let Ok(nf): Result<[u8; 32], _> = raw.try_into() else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "nullifier must be 32 bytes" }));
+        };
+        return match node.provider().has_nullifier(&nf) {
+            Ok(spent) => json_response(StatusCode::OK, json!({ "nullifier": nf_hex, "spent": spent })),
+            Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
         };
     }
 
@@ -734,15 +791,26 @@ async fn submit_or_relay_tx(
     policy: &RpcRuntimePolicy,
     env: TxEnvelope,
 ) -> std::result::Result<([u8; 32], bool), (StatusCode, String)> {
-    // Always validate chain_id, gas bounds, size, sender binding, and mock-shielded gate locally first!
+    // Always verify PQ signatures / Winterfell FRI STARK proofs locally before relaying upstream (`[P0-01]`)!
     if !policy.upstream_sync_peers.is_empty() {
         let active = node.active_protocol_params(node.latest_height() + 1);
-        let allow_shielded = node.allow_devnet_mock_shielded() && !active.require_stark_proofs;
-        if matches!(env.body.kind, crate::types::TxKind::Shielded(_)) && !allow_shielded {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "shielded transactions are disabled on shared v0.2.0 networks until production PQ-ZK verifier is activated".into(),
-            ));
+        let outcomes = crate::scheduler::parallel_pre_verify(
+            std::slice::from_ref(&env),
+            node.chain_id(),
+            node.genesis_hash(),
+            node.vm().pq_fuel(),
+            active.max_tx_gas,
+            node.allow_shielded(),
+        );
+        if let Some(out) = outcomes.first() {
+            if !out.valid {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    out.reason
+                        .clone()
+                        .unwrap_or_else(|| "transaction failed cryptographic verification".into()),
+                ));
+            }
         }
         let mut last_err = "failed to relay transaction to upstream consensus peers".to_string();
         for peer in &policy.upstream_sync_peers {

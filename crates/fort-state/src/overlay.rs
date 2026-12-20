@@ -81,6 +81,11 @@ impl BlockOverlay {
     pub fn commit(self) -> Result<crate::provider::StateRoots> {
         self.base.commit_batch(self.pending)
     }
+
+    /// Consumes this block overlay and returns the staged write batch without committing yet (`[P0-03]`).
+    pub fn into_batch(self) -> StateWriteBatch {
+        self.pending
+    }
 }
 
 #[derive(Default)]

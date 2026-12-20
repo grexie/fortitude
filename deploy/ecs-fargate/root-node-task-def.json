@@ -1,5 +1,5 @@
 {
-  "family": "fortitude-testnet-v0-1-2-root",
+  "family": "fortitude-testnet-v0-3-0-root",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "256",
@@ -20,7 +20,8 @@
         "--role", "validator",
         "--stateless",
         "--sync-bind", "0.0.0.0:9090",
-        "--slot-ms", "400"
+        "--slot-ms", "400",
+        "--chain-id", "4078"
       ],
       "portMappings": [
         {
@@ -30,8 +31,11 @@
       ],
       "environment": [
         { "name": "RUST_LOG", "value": "info" },
+        { "name": "FORT_CHAIN_ID", "value": "4078" },
+        { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
+        { "name": "FORT_MIN_QUORUM", "value": "2" },
         { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
-        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.1.2" },
+        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.3.0" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {
@@ -46,7 +50,7 @@
         "options": {
           "awslogs-group": "/ecs/fortitude-testnet-v0.1.2",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "root"
+          "awslogs-stream-prefix": "root-v030"
         }
       }
     }

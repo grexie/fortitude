@@ -19,8 +19,7 @@ use crate::types::{
 };
 use anyhow::Result;
 use fort_crypto::{
-    verify_signature, Address, DevnetMockShieldedEngine, PqFuelSchedule, ShieldedProofVerifier,
-    SigAlg,
+    verify_signature, Address, PqFuelSchedule, ShieldedProofVerifier, SigAlg, StarkShieldedEngine,
 };
 use fort_state::{
     AccessScope, BlockOverlay, StateProvider, StateRoots, StateSnapshot, StateWriteBatch,
@@ -236,19 +235,17 @@ pub struct PreVerifyOutcome {
     pub public_sender: Option<Address>,
 }
 
-/// Batch-verifies all PQ signatures & shielded proofs concurrently across host CPU cores.
-///
-/// Rejects `TxKind::Shielded` whenever `allow_devnet_mock_shielded == false` (`[P0-01]`)
-/// and verifies sender binding on v3 `PublicTxBody` (`[P1-05]`).
+/// Batch-verifies all PQ signatures & real Winterfell FRI ZK-STARK shielded proofs concurrently
+/// across host CPU cores, enforcing v3 sender binding (`[P1-05]`) and 100+ bit PQ soundness (`[P0-01]`).
 pub fn parallel_pre_verify(
     txs: &[TxEnvelope],
     expected_chain_id: u64,
     expected_genesis_hash: [u8; 32],
     pq_fuel: &PqFuelSchedule,
     max_tx_gas: u64,
-    allow_devnet_mock_shielded: bool,
+    allow_shielded: bool,
 ) -> Vec<PreVerifyOutcome> {
-    let verifier = DevnetMockShieldedEngine;
+    let verifier = StarkShieldedEngine;
     let gas_cap = max_tx_gas.min(MAX_TX_GAS).max(1);
     txs.par_iter()
         .map(|env| {
@@ -276,12 +273,10 @@ pub fn parallel_pre_verify(
             }
             match (&env.body.kind, &env.witness) {
                 (TxKind::Shielded(s), TxWitness::Shielded(proof)) => {
-                    if !allow_devnet_mock_shielded {
+                    if !allow_shielded {
                         return PreVerifyOutcome {
                             valid: false,
-                            reason: Some(
-                                "shielded transactions are disabled on shared v0.2.0 networks until production PQ-ZK verifier is activated".into(),
-                            ),
+                            reason: Some("shielded transactions are disabled by node configuration".into()),
                             pq_fuel: 0,
                             public_sender: None,
                         };
@@ -323,9 +318,7 @@ pub fn parallel_pre_verify(
                         reason: if ok {
                             None
                         } else {
-                            Some(
-                                "invalid shielded PQ proof or ephemeral ML-DSA-65 signature".into(),
-                            )
+                            Some("invalid Winterfell PQ FRI ZK-STARK shielded proof".into())
                         },
                         pq_fuel: pq_fuel.shielded_proof_verify,
                         public_sender: None,
@@ -390,8 +383,7 @@ struct SingleTxOutcome {
     hotspot_target: Option<Address>,
 }
 
-/// Deterministically executes a block of signed transactions using parallel pre-verification
-/// and conflict-free concurrent pooled `.cwasm` execution, committing state once at the end.
+/// Deterministically executes a block of signed transactions and commits state once at the end.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_block(
     chain_id: u64,
@@ -404,16 +396,52 @@ pub async fn execute_block(
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
     max_tx_gas: u64,
-    allow_devnet_mock_shielded: bool,
+    allow_shielded: bool,
 ) -> Result<BlockExecutionOutput> {
-    // Stage 1: Parallel PQ signature & shielded proof pre-verification on host threads.
+    let (out, batch) = execute_block_staged(
+        chain_id,
+        genesis_hash,
+        block_height,
+        block_timestamp_ms,
+        proposer,
+        txs,
+        provider.clone(),
+        vm,
+        fee_market,
+        max_tx_gas,
+        allow_shielded,
+    )
+    .await?;
+    provider.commit_batch(batch)?;
+    Ok(out)
+}
+
+/// Deterministically executes a block into a staged `StateWriteBatch` WITHOUT committing to disk
+/// or RAM yet (`[P0-03]`), returning both the exact previewed `BlockExecutionOutput` (including all
+/// 4 Merkle roots) and the `StateWriteBatch` so callers can verify headers and attach `ChainMeta`
+/// + `block_record` for a single crash-safe atomic SQLite commit.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_block_staged(
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    proposer: Address,
+    txs: &[TxEnvelope],
+    provider: Arc<dyn StateProvider>,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    // Stage 1: Parallel PQ signature & Winterfell STARK proof pre-verification on host threads.
     let pre_verified = parallel_pre_verify(
         txs,
         chain_id,
         genesis_hash,
         vm.pq_fuel(),
         max_tx_gas,
-        allow_devnet_mock_shielded,
+        allow_shielded,
     );
 
     // Stage 2: Partition into conflict-free parallel execution waves.
@@ -421,7 +449,7 @@ pub async fn execute_block(
     let parallel_waves = waves.len();
     let max_wave_width = waves.iter().map(|w| w.len()).max().unwrap_or(0);
 
-    let mut overlay = BlockOverlay::new(provider);
+    let mut overlay = BlockOverlay::new(provider.clone());
     let mut receipts_map: BTreeMap<usize, TxReceipt> = BTreeMap::new();
     let mut gas_by_target: BTreeMap<Address, u64> = BTreeMap::new();
     let mut total_base_fee_burned: u128 = 0;
@@ -533,19 +561,23 @@ pub async fn execute_block(
         overlay.apply_tx_batch(tip_batch);
     }
 
-    // Stage 4: Single-commit pipelined Merkle state root calculation.
-    let roots = overlay.commit()?;
+    // Stage 4: Preview exact resulting Merkle roots WITHOUT committing yet (`[P0-03]`)!
+    let batch = overlay.into_batch();
+    let roots = provider.preview_batch_roots(&batch)?;
     let receipts: Vec<TxReceipt> = receipts_map.into_values().collect();
 
-    Ok(BlockExecutionOutput {
-        roots,
-        receipts,
-        total_base_fee_burned,
-        total_priority_tips,
-        parallel_waves,
-        max_wave_width,
-        gas_by_target,
-    })
+    Ok((
+        BlockExecutionOutput {
+            roots,
+            receipts,
+            total_base_fee_burned,
+            total_priority_tips,
+            parallel_waves,
+            max_wave_width,
+            gas_by_target,
+        },
+        batch,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

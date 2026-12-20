@@ -29,8 +29,8 @@ pub use p2p::{
 };
 pub use rpc::{start_rpc_server, RpcQueueConfig, RpcServerHandle};
 pub use scheduler::{
-    execute_block, parallel_pre_verify, partition_parallel_waves, BlockExecutionOutput,
-    PreVerifyOutcome,
+    execute_block, execute_block_staged, parallel_pre_verify, partition_parallel_waves,
+    BlockExecutionOutput, PreVerifyOutcome,
 };
 pub use sync::{
     bootstrap_from_quorum, relay_tx_to_peer, start_sync_server, start_sync_server_with_upstream,
@@ -43,6 +43,6 @@ pub use types::{
     SHIELDED_TRANSFER_FLAT_GAS,
 };
 pub use upgrade::{
-    ProtocolParams, ProtocolSchedule, UpgradeActivation, PROTOCOL_VERSION_V1,
-    PROTOCOL_VERSION_V2_TESTNET, PROTOCOL_VERSION_V3_020,
+    ProtocolParams, ProtocolSchedule, SignedReadinessVote, UpgradeActivation, PROTOCOL_VERSION_V1,
+    PROTOCOL_VERSION_V2_TESTNET, PROTOCOL_VERSION_V3_020, PROTOCOL_VERSION_V4_030,
 };

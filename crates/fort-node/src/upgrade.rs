@@ -5,13 +5,14 @@
 //! distinct-validator 2/3 supermajority signaling (`unique_signers * 3 >= validator_set_size * 2`).
 
 use crate::types::{BlockHeader, MAX_TX_GAS};
-use fort_crypto::Address;
+use fort_crypto::{sha3_256, verify_signature, Address, PqKeypair, SigAlg};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 pub const PROTOCOL_VERSION_V1: u32 = 1;
 pub const PROTOCOL_VERSION_V2_TESTNET: u32 = 2;
 pub const PROTOCOL_VERSION_V3_020: u32 = 3;
+pub const PROTOCOL_VERSION_V4_030: u32 = 4;
 
 /// Consensus-critical parameters resolved deterministically BEFORE executing a block (`[U-02]`, `[P1-10]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +55,67 @@ impl ProtocolParams {
             require_stark_proofs: true,
         }
     }
+
+    pub fn v4_testnet_030_stark() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V4_030,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+        }
+    }
+}
+
+/// Cryptographically signed validator upgrade readiness vote (`[P1-10]`), allowing attesting
+/// replicas on a pinned roster (not just the single active leader!) to cast independent 2/3 votes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedReadinessVote {
+    pub chain_id: u64,
+    pub target_version: u32,
+    pub height: u64,
+    pub validator: Address,
+    pub sig_alg: SigAlg,
+    pub pubkey: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl SignedReadinessVote {
+    pub fn signing_hash(chain_id: u64, target_version: u32, height: u64, validator: &Address) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(80);
+        buf.extend_from_slice(b"fort:upgrade:vote:v1:");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&target_version.to_le_bytes());
+        buf.extend_from_slice(&height.to_le_bytes());
+        buf.extend_from_slice(validator.as_bytes());
+        sha3_256(&buf)
+    }
+
+    pub fn sign(chain_id: u64, target_version: u32, height: u64, kp: &PqKeypair) -> anyhow::Result<Self> {
+        let validator = kp.address();
+        let digest = Self::signing_hash(chain_id, target_version, height, &validator);
+        let signature = kp.sign(&digest)?;
+        Ok(Self {
+            chain_id,
+            target_version,
+            height,
+            validator,
+            sig_alg: kp.alg,
+            pubkey: kp.pubkey.clone(),
+            signature,
+        })
+    }
+
+    pub fn verify(&self, expected_chain_id: u64) -> bool {
+        if self.chain_id != expected_chain_id {
+            return false;
+        }
+        if Address::from_pubkey(&self.pubkey) != self.validator {
+            return false;
+        }
+        let digest = Self::signing_hash(self.chain_id, self.target_version, self.height, &self.validator);
+        verify_signature(self.sig_alg, &self.pubkey, &digest, &self.signature)
+    }
 }
 
 /// Scheduled protocol upgrade gated by `activation_height` and optional distinct-validator signaling (`[P1-10]`).
@@ -95,6 +157,14 @@ impl Default for ProtocolSchedule {
                     name: "fortitude-v0.2.0-testnet".into(),
                     activation_height: 1,
                     params: ProtocolParams::v3_testnet_020(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.3.0-zk-stark".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v4_testnet_030_stark(),
                     quorum_num: 2,
                     quorum_den: 3,
                     require_signaling: false,
@@ -180,6 +250,35 @@ impl ProtocolSchedule {
         }
         let votes = distinct_voters.len() as u128;
         votes.saturating_mul(quorum_den as u128) >= total.saturating_mul(quorum_num as u128)
+    }
+
+    /// Evaluates cryptographically signed readiness votes from a pinned `trusted_validators` roster
+    /// (`[P1-10]`), allowing attesting replicas (not just a single leader proposer) to reach exact 2/3
+    /// supermajority quorum (`votes * quorum_den >= roster.len() * quorum_num`).
+    pub fn signed_roster_quorum_reached(
+        votes: &[SignedReadinessVote],
+        expected_chain_id: u64,
+        target_version: u32,
+        trusted_validators: &[Address],
+        quorum_num: u64,
+        quorum_den: u64,
+    ) -> bool {
+        if trusted_validators.is_empty() || quorum_den == 0 || quorum_num == 0 {
+            return false;
+        }
+        let trusted_set: HashSet<Address> = trusted_validators.iter().copied().collect();
+        let mut verified_voters: HashSet<Address> = HashSet::new();
+        for v in votes {
+            if v.target_version == target_version
+                && trusted_set.contains(&v.validator)
+                && v.verify(expected_chain_id)
+            {
+                verified_voters.insert(v.validator);
+            }
+        }
+        let count = verified_voters.len() as u128;
+        let total = trusted_set.len() as u128;
+        count.saturating_mul(quorum_den as u128) >= total.saturating_mul(quorum_num as u128)
     }
 
     /// Evaluates whether any `require_signaling` upgrades reached quorum on `recent_headers`

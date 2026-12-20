@@ -9,6 +9,7 @@ repository.workspace = true
 anyhow.workspace = true
 bech32.workspace = true
 blake3.workspace = true
+fort-zk.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 ml-dsa.workspace = true
