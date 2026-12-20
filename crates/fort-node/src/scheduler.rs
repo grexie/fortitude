@@ -14,12 +14,13 @@
 
 use crate::fee::LocalFeeMarket;
 use crate::types::{
-    TxEnvelope, TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS, MAX_TX_GAS,
-    NATIVE_TRANSFER_FLAT_GAS, SHIELDED_TRANSFER_FLAT_GAS,
+    ProposerTipNote, TxEnvelope, TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS,
+    MAX_TX_GAS, NATIVE_TRANSFER_FLAT_GAS, SHIELDED_TRANSFER_FLAT_GAS,
 };
 use anyhow::Result;
 use fort_crypto::{
-    verify_signature, Address, PqFuelSchedule, ShieldedProofVerifier, SigAlg, StarkShieldedEngine,
+    verify_signature, Address, PqFuelSchedule, ShieldedPaymentAddress, ShieldedProofVerifier,
+    SigAlg, StarkShieldedEngine,
 };
 use fort_state::{
     AccessScope, BlockOverlay, StateProvider, StateRoots, StateSnapshot, StateWriteBatch,
@@ -214,6 +215,18 @@ fn build_access_scope(env: &TxEnvelope, contract_addr: Address) -> AccessScope {
     AccessScope::Restricted { reads, writes }
 }
 
+/// Protocol-versioned proposer priority tip settlement policy (`[A16]`).
+#[derive(Debug, Clone)]
+pub enum ProposerTipPolicy<'a> {
+    /// Historical Protocol V1–V5 rule: credit proposer's public `Account.balance` (replay compatibility only).
+    LegacyPublicAccount,
+    /// Protocol V6+ block production: mint 1 verified shielded note to `Some(addr)` OR burn 100% if `None`.
+    V6Produce(Option<&'a ShieldedPaymentAddress>),
+    /// Protocol V6+ follower/replay validation: verify supplied `Some(tip_note)` against exact `priority_tips`
+    /// OR burn 100% if `None`.
+    V6Verify(Option<&'a ProposerTipNote>),
+}
+
 /// Result of executing a full block of transactions.
 #[derive(Debug, Clone)]
 pub struct BlockExecutionOutput {
@@ -221,6 +234,8 @@ pub struct BlockExecutionOutput {
     pub receipts: Vec<TxReceipt>,
     pub total_base_fee_burned: u128,
     pub total_priority_tips: u128,
+    /// Verifiable Protocol V6+ shielded proposer tip note minted in this block (`None` on V1–V5 or burn-only V6).
+    pub proposer_tip_note: Option<ProposerTipNote>,
     pub parallel_waves: usize,
     pub max_wave_width: usize,
     pub gas_by_target: BTreeMap<Address, u64>,
@@ -236,8 +251,8 @@ pub struct PreVerifyOutcome {
 }
 
 /// Batch-verifies all PQ signatures & real Winterfell FRI ZK-STARK shielded proofs concurrently
-/// across host CPU cores, enforcing v3 sender binding (`[P1-05]`), 100+ bit PQ soundness (`[P0-01]`),
-/// and Protocol V5+ network-level shielded-only privacy (`[P0-14]`).
+/// across host CPU cores, enforcing v3 sender binding (`[P1-05]`), Winterfell `min_conjectured_security = 96`
+/// (`[P0-01]`, `[A05]`), and Protocol V5+ network-level shielded-only privacy (`[P0-14]`).
 pub fn parallel_pre_verify(
     txs: &[TxEnvelope],
     expected_chain_id: u64,
@@ -436,6 +451,7 @@ pub async fn execute_block(
         max_tx_gas,
         allow_shielded,
         shielded_only,
+        ProposerTipPolicy::LegacyPublicAccount,
     )
     .await?;
     provider.commit_batch(batch)?;
@@ -460,6 +476,7 @@ pub async fn execute_block_staged(
     max_tx_gas: u64,
     allow_shielded: bool,
     shielded_only: bool,
+    tip_policy: ProposerTipPolicy<'_>,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
     // Hard consensus gate (`[P0-14]`): when `shielded_only` is active (Protocol V5+), ANY block
     // containing a non-anonymous `TxKind::Public` transaction or positive `disclosed_value` MUST
@@ -601,13 +618,65 @@ pub async fn execute_block_staged(
         }
     }
 
-    // Credit collected priority tips to block proposer (base fee is burned).
-    if total_priority_tips > 0 {
-        let mut proposer_acct = overlay.get_account(&proposer)?;
-        proposer_acct.balance = proposer_acct.balance.saturating_add(total_priority_tips);
-        let mut tip_batch = StateWriteBatch::default();
-        tip_batch.accounts.insert(proposer, proposer_acct);
-        overlay.apply_tx_batch(tip_batch);
+    // Settle collected priority tips according to protocol version (`[A16]`):
+    // - V1–V5 (`LegacyPublicAccount`): historical replay compatibility (credits proposer public balance).
+    // - V6+ (`V6Produce` / `V6Verify`): ZERO public account balance increase! Either mints exactly ONE
+    //   independently verifiable shielded proposer reward note (`ProposerTipNote`) OR deterministically
+    //   burns 100% of `total_priority_tips` into `total_base_fee_burned`.
+    let mut settled_proposer_tip_note: Option<ProposerTipNote> = None;
+    match tip_policy {
+        ProposerTipPolicy::LegacyPublicAccount => {
+            if total_priority_tips > 0 {
+                let mut proposer_acct = overlay.get_account(&proposer)?;
+                proposer_acct.balance = proposer_acct.balance.saturating_add(total_priority_tips);
+                let mut tip_batch = StateWriteBatch::default();
+                tip_batch.accounts.insert(proposer, proposer_acct);
+                overlay.apply_tx_batch(tip_batch);
+            }
+        }
+        ProposerTipPolicy::V6Produce(maybe_shielded_addr) => {
+            if total_priority_tips > 0 {
+                if let Some(addr) = maybe_shielded_addr {
+                    let tip_note = ProposerTipNote::seal(addr, total_priority_tips)?;
+                    let mut tip_batch = StateWriteBatch::default();
+                    tip_batch
+                        .new_notes
+                        .push((tip_note.commitment, tip_note.encrypted_note.clone()));
+                    overlay.apply_tx_batch(tip_batch);
+                    settled_proposer_tip_note = Some(tip_note);
+                } else {
+                    // Deterministic 100% burn when no shielded proposer destination is configured.
+                    total_base_fee_burned =
+                        total_base_fee_burned.saturating_add(total_priority_tips);
+                    total_priority_tips = 0;
+                }
+            }
+        }
+        ProposerTipPolicy::V6Verify(maybe_tip_note) => {
+            if total_priority_tips == 0 {
+                if maybe_tip_note.is_some() {
+                    anyhow::bail!(
+                        "protocol v6 block {block_height} attached proposer_tip_note with zero priority tips"
+                    );
+                }
+            } else if let Some(tip_note) = maybe_tip_note {
+                if !tip_note.verify_value(total_priority_tips) {
+                    anyhow::bail!(
+                        "protocol v6 block {block_height} proposer_tip_note commitment does not bind exact total_priority_tips ({total_priority_tips})"
+                    );
+                }
+                let mut tip_batch = StateWriteBatch::default();
+                tip_batch
+                    .new_notes
+                    .push((tip_note.commitment, tip_note.encrypted_note.clone()));
+                overlay.apply_tx_batch(tip_batch);
+                settled_proposer_tip_note = Some(tip_note.clone());
+            } else {
+                // No proposer tip note attached -> deterministic 100% burn under V6.
+                total_base_fee_burned = total_base_fee_burned.saturating_add(total_priority_tips);
+                total_priority_tips = 0;
+            }
+        }
     }
 
     // Stage 4: Preview exact resulting Merkle roots WITHOUT committing yet (`[P0-03]`)!
@@ -621,6 +690,7 @@ pub async fn execute_block_staged(
             receipts,
             total_base_fee_burned,
             total_priority_tips,
+            proposer_tip_note: settled_proposer_tip_note,
             parallel_waves,
             max_wave_width,
             gas_by_target,

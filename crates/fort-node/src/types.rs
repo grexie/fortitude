@@ -1,6 +1,6 @@
 use fort_crypto::{
-    hash_encrypted_notes, sha3_256, Address, EncryptedNote, PqKeypair, ShieldedProof,
-    ShieldedPublicInputs, SigAlg,
+    compute_note_commitment, hash_encrypted_notes, sha3_256, Address, EncryptedNote, PqKeypair,
+    ShieldedPaymentAddress, ShieldedProof, ShieldedPublicInputs, SigAlg, NATIVE_FORT_ASSET_ID,
 };
 use serde::{Deserialize, Serialize};
 
@@ -477,6 +477,48 @@ impl BlockHeader {
     }
 }
 
+/// Protocol V6+ verifiable shielded proposer reward note (`[A16]`):
+/// Replaces transparent public proposer `Account.balance` tip credits with a single shielded note
+/// whose Rescue-Prime commitment is independently verifiable by every validator against the exact
+/// `total_priority_tips` of the block (zero inflation, zero public account credit, fully spendable
+/// inside the V5+ shielded-only pool!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposerTipNote {
+    pub commitment: [u8; 32],
+    pub stealth_pk_hash: [u8; 32],
+    pub blinding: [u8; 32],
+    pub encrypted_note: EncryptedNote,
+}
+
+impl ProposerTipNote {
+    /// Seals a fresh shielded proposer reward note for `recipient` committing to exact `value`.
+    pub fn seal(recipient: &ShieldedPaymentAddress, value: u128) -> anyhow::Result<Self> {
+        let (note, encrypted_note) = EncryptedNote::seal(
+            recipient,
+            value,
+            NATIVE_FORT_ASSET_ID,
+            b"fort:v6:proposer-tip",
+        )?;
+        Ok(Self {
+            commitment: note.commitment(),
+            stealth_pk_hash: note.stealth_pk_hash,
+            blinding: note.blinding,
+            encrypted_note,
+        })
+    }
+
+    /// Independently verifies that `self.commitment` commits to exact `expected_value` of `NATIVE_FORT_ASSET_ID`.
+    pub fn verify_value(&self, expected_value: u128) -> bool {
+        let expected = compute_note_commitment(
+            expected_value,
+            &self.stealth_pk_hash,
+            &NATIVE_FORT_ASSET_ID,
+            &self.blinding,
+        );
+        self.commitment == expected
+    }
+}
+
 /// Witness-separated block: execution payloads (`txs`) and PQ signatures (`witnesses`) are
 /// stored in distinct sections so state execution & lookups stay compact and fast.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,6 +530,10 @@ pub struct Block {
     pub witnesses: Vec<TxWitness>,
     /// Deterministic transaction receipts.
     pub receipts: Vec<TxReceipt>,
+    /// Optional Protocol V6+ verifiable shielded proposer reward note (`[A16]`).
+    /// Omitted on all V1–V5 blocks and burn-only V6 blocks for 100% JSON/hash backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposer_tip_note: Option<ProposerTipNote>,
 }
 
 pub fn compute_list_root(hashes: &[[u8; 32]]) -> [u8; 32] {

@@ -346,6 +346,58 @@ async fn handle_sync_req(
         return json_resp(StatusCode::OK, node.pending_readiness_votes());
     }
 
+    // Historical finality certificate index replication (`[A02]`)
+    if method == Method::GET && path == "/sync/certificates" {
+        return match node.list_finality_certificates() {
+            Ok(certs) => json_resp(StatusCode::OK, certs),
+            Err(e) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": e.to_string() }),
+            ),
+        };
+    }
+
+    if method == Method::POST && path == "/sync/certificates/import" {
+        let body = match Limited::new(req.into_body(), 4 * 1024 * 1024).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return json_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": "certificate import payload too large" }),
+                );
+            }
+        };
+        let certs: Vec<FinalityCertificate> =
+            if let Ok(list) = serde_json::from_slice::<Vec<FinalityCertificate>>(&body) {
+                list
+            } else if let Ok(single) = serde_json::from_slice::<FinalityCertificate>(&body) {
+                vec![single]
+            } else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "invalid FinalityCertificate JSON payload" }),
+                );
+            };
+        let mut imported_heights = Vec::new();
+        for cert in certs {
+            let h = cert.height;
+            match node.import_verified_finality_certificate(cert) {
+                Ok(true) => imported_heights.push(h),
+                Ok(false) => {}
+                Err(e) => {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("certificate height {h} rejected: {e}") }),
+                    );
+                }
+            }
+        }
+        return json_resp(
+            StatusCode::OK,
+            json!({ "ok": true, "imported": imported_heights.len(), "heights": imported_heights }),
+        );
+    }
+
     if method == Method::POST && path == "/sync/upgrade-vote" {
         let body = match Limited::new(req.into_body(), 64 * 1024).collect().await {
             Ok(c) => c.to_bytes(),
@@ -743,6 +795,22 @@ async fn sync_upgrade_votes_from_peers(node: &FortNode, peer_urls: &[String]) {
     }
 }
 
+/// Replicates and independently validates the full historical finality certificate index from
+/// agreeing consensus peers so followers, replicas, and RPCs preserve all historical signed
+/// checkpoints across bootstrap, migration, reopen, and task replacement (`[A02]`).
+async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[String]) {
+    for peer_url in peer_urls {
+        let ep = format!("{}/sync/certificates", peer_url.trim_end_matches('/'));
+        if let Ok(certs) =
+            fetch_json_bounded::<Vec<FinalityCertificate>>(&ep, 4 * 1024 * 1024).await
+        {
+            for c in certs {
+                let _ = node.import_verified_finality_certificate(c);
+            }
+        }
+    }
+}
+
 /// Relays a signed transaction to an upstream root consensus node's `/sync/tx` endpoint.
 pub async fn relay_tx_to_peer(peer_base_url: &str, env: &TxEnvelope) -> Result<[u8; 32]> {
     let fut = async {
@@ -906,6 +974,7 @@ pub async fn bootstrap_from_quorum_with_archive(
             .await;
         }
         node.record_finality_certificate(cert)?;
+        sync_historical_certificates_from_peers(node, &agreeing_urls).await;
         return Ok(agreeing_peers[0].1.clone());
     }
 
@@ -974,6 +1043,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                             .await;
                         }
                         node.record_finality_certificate(cert)?;
+                        sync_historical_certificates_from_peers(node, &agreeing_urls).await;
                         return Ok(ckpt.clone());
                     }
                 }
@@ -1013,6 +1083,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                         .await;
                         // Record verified FinalityCertificate ONLY after snapshot & certified history match (`[P0-04]`)!
                         node.record_finality_certificate(cert)?;
+                        sync_historical_certificates_from_peers(node, &agreeing_urls).await;
                         return Ok(ckpt);
                     }
                     Err(e) => {

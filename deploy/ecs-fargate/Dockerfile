@@ -21,6 +21,7 @@ RUN apt-get update && \
 
 COPY --from=builder /src/fort/target/release/fort /usr/local/bin/fort
 COPY --from=builder /src/fort/examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm /etc/fortitude/fir1_token.wasm
+COPY --from=builder /src/fort/deploy/historical-certs/chain-4080 /etc/fortitude/historical-certs
 
 USER 65532:65532
 EXPOSE 8545 9090

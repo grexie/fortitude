@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 /// Rolling retention window for historical `note_root` anchors (`[L-03]` bounded state memory).
 pub const MAX_RETAINED_NOTE_ROOTS: usize = 1024;
+/// Default depth-20 shielded note-tree leaf capacity before deterministic automatic epoch rollover (`[A07]`).
+pub const DEFAULT_NOTE_TREE_EPOCH_CAPACITY: u64 = 1u64 << 20;
+/// Maximum finality certificates kept in hot RAM cache (SQLite retains full unbounded history `[A02]`, `[A07]`).
+const MAX_RAM_FINALITY_CERTS: usize = 256;
 
 /// Calibrated deterministic fuel costs for `solid:chain-state` KV operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +313,18 @@ pub trait StateProvider: Send + Sync {
     fn load_nearest_finality_certificate_json(&self, _min_height: u64) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Lists ALL persisted `(height, cert_json)` finality certificates in ascending height order (`[A02]`).
+    fn list_finality_certificate_jsons(&self) -> Result<Vec<(u64, String)>> {
+        Ok(Vec::new())
+    }
+    /// Returns `true` if a durable signer initialization sentinel has been persisted for `(chain_id, validator)` (`[A01]`).
+    fn is_signer_initialized(&self, _chain_id: u64, _validator: &Address) -> Result<bool> {
+        Ok(false)
+    }
+    /// Persists the one-time durable signer initialization sentinel for `(chain_id, validator)` (`[A01]`).
+    fn mark_signer_initialized(&self, _chain_id: u64, _validator: &Address) -> Result<()> {
+        Ok(())
+    }
     /// Durably records that local `validator` signed `block_hash` at `(chain_id, height)` in an
     /// isolated watermark store preserved across snapshot import, restart, and DB replacement (`[P0-02]`).
     /// Fails if a conflicting `block_hash` was already signed at `(chain_id, validator, height)`.
@@ -337,6 +353,30 @@ pub trait StateProvider: Send + Sync {
     fn note_tree_epoch(&self) -> u64 {
         self.get_chain_meta().map(|m| m.note_tree_epoch).unwrap_or(0)
     }
+    /// Configures the per-epoch shielded note capacity that triggers deterministic automatic rollover (`[A07]`).
+    fn set_note_tree_epoch_capacity(&self, _capacity: u64) {}
+    /// Returns the configured per-epoch note capacity (`[A07]`).
+    fn note_tree_epoch_capacity(&self) -> u64 {
+        DEFAULT_NOTE_TREE_EPOCH_CAPACITY
+    }
+    /// Lists shielded notes archived inside a prior `epoch` for historical witness recovery (`[A07]`).
+    fn list_epoch_notes(
+        &self,
+        _epoch: u64,
+        _from_index: u64,
+        _limit: usize,
+    ) -> Result<Vec<ShieldedNoteRecord>> {
+        Ok(Vec::new())
+    }
+    /// Reconstructs the exact `(NoteMerklePath, archived_epoch_root)` for a shielded note from any
+    /// prior `epoch` (or the current active epoch) so historical notes remain spendable after rollover & restart (`[A07]`).
+    fn historical_note_merkle_path(
+        &self,
+        _epoch: u64,
+        _local_index: u64,
+    ) -> Result<Option<(NoteMerklePath, [u8; 32])>> {
+        Ok(None)
+    }
     /// Archives the current note-tree root into `retained_epoch_note_roots`, increments `note_tree_epoch`,
     /// and resets the active depth-20 tree for new leaves while preserving spendability of prior-epoch notes (`[A07]`).
     fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
@@ -355,7 +395,6 @@ pub trait StateProvider: Send + Sync {
     ) -> Result<StateRoots>;
 }
 
-#[derive(Default)]
 struct MemoryStateInner {
     accounts: BTreeMap<Address, Account>,
     storage: BTreeMap<Address, BTreeMap<Vec<u8>, Vec<u8>>>,
@@ -366,6 +405,10 @@ struct MemoryStateInner {
     nullifier_trie: SparseMerkleTrie,
     note_tree: NoteCommitmentTree,
     notes: Vec<ShieldedNoteRecord>,
+    /// Historical epoch notes archived during deterministic automatic rollover (RAM provider `[A07]`).
+    historical_epoch_notes: BTreeMap<u64, Vec<ShieldedNoteRecord>>,
+    /// Deterministic note-tree capacity per epoch (`DEFAULT_NOTE_TREE_EPOCH_CAPACITY = 2^20`, `[A07]`).
+    note_tree_epoch_capacity: u64,
     known_note_roots: BTreeSet<[u8; 32]>,
     note_root_history: VecDeque<[u8; 32]>,
     roots: StateRoots,
@@ -375,6 +418,42 @@ struct MemoryStateInner {
     /// Stored strictly independently of imported ledger snapshots so `import_snapshot_verified` NEVER erases
     /// a validator's local signing history (`[P0-02]`).
     local_signer_watermarks: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+    /// Durable first-startup identity sentinels distinguishing fresh genesis from wiped WAL (`[A01]`).
+    initialized_signers: BTreeSet<(u64, Address)>,
+}
+
+impl Default for MemoryStateInner {
+    fn default() -> Self {
+        Self {
+            accounts: BTreeMap::new(),
+            storage: BTreeMap::new(),
+            storage_tries: BTreeMap::new(),
+            accounts_trie: SparseMerkleTrie::default(),
+            code: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            nullifier_trie: SparseMerkleTrie::default(),
+            note_tree: NoteCommitmentTree::default(),
+            notes: Vec::new(),
+            historical_epoch_notes: BTreeMap::new(),
+            note_tree_epoch_capacity: DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
+            known_note_roots: BTreeSet::new(),
+            note_root_history: VecDeque::new(),
+            roots: StateRoots::default(),
+            meta: ChainMeta::default(),
+            finality_certs: BTreeMap::new(),
+            local_signer_watermarks: BTreeMap::new(),
+            initialized_signers: BTreeSet::new(),
+        }
+    }
+}
+
+struct AppliedBatchOutput {
+    roots: StateRoots,
+    updated_accounts: Vec<(Address, Account)>,
+    /// Archived `(epoch, archived_root, notes)` generated by deterministic automatic rollover (`[A07]`).
+    rollovers: Vec<(u64, [u8; 32], Vec<ShieldedNoteRecord>)>,
+    /// Active epoch notes appended AFTER the final rollover in this batch (for atomic SQLite persist).
+    appended_active_notes: Vec<ShieldedNoteRecord>,
 }
 
 impl MemoryStateInner {
@@ -392,7 +471,8 @@ impl MemoryStateInner {
     fn apply_batch_incremental(
         &mut self,
         batch: &StateWriteBatch,
-    ) -> (StateRoots, u64, Vec<(Address, Account)>) {
+        retain_historical_in_ram: bool,
+    ) -> AppliedBatchOutput {
         let mut dirty_accounts: BTreeSet<Address> = BTreeSet::new();
 
         for (addr, acct) in &batch.accounts {
@@ -434,14 +514,38 @@ impl MemoryStateInner {
             }
         }
 
-        let start_leaf_index = self.note_tree.len() as u64;
+        let cap = self.note_tree_epoch_capacity.max(1);
+        let mut rollovers: Vec<(u64, [u8; 32], Vec<ShieldedNoteRecord>)> = Vec::new();
+        let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
         for (cm, enc) in &batch.new_notes {
+            // Deterministic automatic note-tree epoch rollover when active tree reaches capacity (`[A07]`)!
+            if (self.note_tree.len() as u64) >= cap {
+                let archived_epoch = self.meta.note_tree_epoch;
+                let archived_root = self.note_tree.root();
+                if !self.meta.retained_epoch_note_roots.contains(&archived_root) {
+                    self.meta.retained_epoch_note_roots.push(archived_root);
+                }
+                self.record_note_root(archived_root);
+                let archived_notes = std::mem::take(&mut self.notes);
+                if retain_historical_in_ram {
+                    self.historical_epoch_notes
+                        .insert(archived_epoch, archived_notes.clone());
+                }
+                rollovers.push((archived_epoch, archived_root, archived_notes));
+                self.meta.note_tree_epoch = self.meta.note_tree_epoch.saturating_add(1);
+                self.note_tree = NoteCommitmentTree::default();
+                let fresh_root = self.note_tree.root();
+                self.record_note_root(fresh_root);
+                appended_active_notes.clear();
+            }
             let leaf_index = self.note_tree.append(*cm);
-            self.notes.push(ShieldedNoteRecord {
+            let rec = ShieldedNoteRecord {
                 leaf_index,
                 commitment: *cm,
                 encrypted_note: enc.clone(),
-            });
+            };
+            self.notes.push(rec.clone());
+            appended_active_notes.push(rec);
         }
 
         let mut updated_accounts = Vec::with_capacity(dirty_accounts.len());
@@ -472,9 +576,24 @@ impl MemoryStateInner {
             nullifier_root,
         };
         if let Some(ref m) = batch.meta {
-            self.meta = m.clone();
+            let mut merged = m.clone();
+            // Preserve automatic epoch rollover state produced during this batch (`[A07]`)!
+            if self.meta.note_tree_epoch > merged.note_tree_epoch {
+                merged.note_tree_epoch = self.meta.note_tree_epoch;
+            }
+            for r in &self.meta.retained_epoch_note_roots {
+                if !merged.retained_epoch_note_roots.contains(r) {
+                    merged.retained_epoch_note_roots.push(*r);
+                }
+            }
+            self.meta = merged;
         }
-        (self.roots, start_leaf_index, updated_accounts)
+        AppliedBatchOutput {
+            roots: self.roots,
+            updated_accounts,
+            rollovers,
+            appended_active_notes,
+        }
     }
 
     /// Validates every field of `snapshot` into an isolated `MemoryStateInner` BEFORE any swap (`[P0-04]`).
@@ -758,6 +877,36 @@ impl StateProvider for MemoryStateProvider {
             .map(|(_, v)| v.clone()))
     }
 
+    fn list_finality_certificate_jsons(&self) -> Result<Vec<(u64, String)>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .finality_certs
+            .iter()
+            .map(|(h, j)| (*h, j.clone()))
+            .collect())
+    }
+
+    fn is_signer_initialized(&self, chain_id: u64, validator: &Address) -> Result<bool> {
+        let guard = self.inner.read().unwrap();
+        Ok(guard.initialized_signers.contains(&(chain_id, *validator))
+            || guard
+                .local_signer_watermarks
+                .get(&(chain_id, *validator))
+                .map(|m| !m.is_empty())
+                .unwrap_or(false))
+    }
+
+    fn mark_signer_initialized(&self, chain_id: u64, validator: &Address) -> Result<()> {
+        self.inner
+            .write()
+            .unwrap()
+            .initialized_signers
+            .insert((chain_id, *validator));
+        Ok(())
+    }
+
     fn record_signed_checkpoint(
         &self,
         chain_id: u64,
@@ -814,32 +963,92 @@ impl StateProvider for MemoryStateProvider {
             nullifier_trie: guard.nullifier_trie.clone(),
             note_tree: guard.note_tree.clone(),
             notes: Vec::new(),
+            historical_epoch_notes: BTreeMap::new(),
+            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
             roots: guard.roots,
             meta: guard.meta.clone(),
             finality_certs: BTreeMap::new(),
             local_signer_watermarks: BTreeMap::new(),
+            initialized_signers: BTreeSet::new(),
         };
-        let (roots, _, _) = cloned.apply_batch_incremental(batch);
-        Ok(roots)
+        let out = cloned.apply_batch_incremental(batch, false);
+        Ok(out.roots)
     }
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
         let mut guard = self.inner.write().unwrap();
-        let (roots, _, _) = guard.apply_batch_incremental(&batch);
-        Ok(roots)
+        let out = guard.apply_batch_incremental(&batch, true);
+        Ok(out.roots)
+    }
+
+    fn set_note_tree_epoch_capacity(&self, capacity: u64) {
+        self.inner.write().unwrap().note_tree_epoch_capacity = capacity.max(1);
+    }
+
+    fn note_tree_epoch_capacity(&self) -> u64 {
+        self.inner.read().unwrap().note_tree_epoch_capacity
+    }
+
+    fn list_epoch_notes(
+        &self,
+        epoch: u64,
+        from_index: u64,
+        limit: usize,
+    ) -> Result<Vec<ShieldedNoteRecord>> {
+        let guard = self.inner.read().unwrap();
+        let slice: &[ShieldedNoteRecord] = if epoch == guard.meta.note_tree_epoch {
+            &guard.notes
+        } else if let Some(v) = guard.historical_epoch_notes.get(&epoch) {
+            v
+        } else {
+            return Ok(Vec::new());
+        };
+        let start = from_index as usize;
+        if start >= slice.len() {
+            return Ok(Vec::new());
+        }
+        let end = (start + limit).min(slice.len());
+        Ok(slice[start..end].to_vec())
+    }
+
+    fn historical_note_merkle_path(
+        &self,
+        epoch: u64,
+        local_index: u64,
+    ) -> Result<Option<(NoteMerklePath, [u8; 32])>> {
+        let guard = self.inner.read().unwrap();
+        if epoch == guard.meta.note_tree_epoch {
+            return Ok(guard
+                .note_tree
+                .merkle_path(local_index)
+                .map(|p| (p, guard.note_tree.root())));
+        }
+        let Some(notes) = guard.historical_epoch_notes.get(&epoch) else {
+            return Ok(None);
+        };
+        let leaves: Vec<[u8; 32]> = notes.iter().map(|n| n.commitment).collect();
+        let tree = NoteCommitmentTree::from_leaves(leaves);
+        let root = tree.root();
+        Ok(tree.merkle_path(local_index).map(|p| (p, root)))
     }
 
     fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
         let mut guard = self.inner.write().unwrap();
+        let archived_epoch = guard.meta.note_tree_epoch;
         let archived_root = guard.note_tree.root();
         if !guard.meta.retained_epoch_note_roots.contains(&archived_root) {
             guard.meta.retained_epoch_note_roots.push(archived_root);
         }
+        let archived_notes = std::mem::take(&mut guard.notes);
+        guard
+            .historical_epoch_notes
+            .insert(archived_epoch, archived_notes);
         guard.meta.note_tree_epoch = guard.meta.note_tree_epoch.saturating_add(1);
         guard.note_tree = NoteCommitmentTree::default();
         let new_root = guard.note_tree.root();
+        guard.record_note_root(archived_root);
         guard.record_note_root(new_root);
         guard.roots.note_root = new_root;
         guard.roots.state_root = compute_unified_state_root(
@@ -889,11 +1098,14 @@ impl StateProvider for MemoryStateProvider {
             expected_roots,
             expected_manifest_hash,
         )?;
-        // Preserve local validator signing history & locally verified finality certs independently
-        // of imported ledger snapshots (`[P0-02]`)!
+        // Preserve local validator signing history, init sentinels, epoch capacity & locally verified finality certs
+        // independently of imported ledger snapshots (`[P0-02]`, `[A01]`, `[A07]`)!
         let mut guard = self.inner.write().unwrap();
         next.local_signer_watermarks = guard.local_signer_watermarks.clone();
+        next.initialized_signers = guard.initialized_signers.clone();
         next.finality_certs = guard.finality_certs.clone();
+        next.historical_epoch_notes = guard.historical_epoch_notes.clone();
+        next.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
         next.meta.signed_checkpoint_hashes = guard.meta.signed_checkpoint_hashes.clone();
         *guard = next;
         Ok(computed)
@@ -935,20 +1147,25 @@ fn default_vote_type() -> String {
 struct SignerWatermarkSidecar;
 
 impl SignerWatermarkSidecar {
-    /// Loads durable signer watermarks from either the v2 append-only NDJSON WAL or the legacy JSON map.
-    /// Returns `(watermarks_map, line_count)`.
+    /// Loads durable signer watermarks & identity init sentinels from either the v2 append-only
+    /// NDJSON WAL or the legacy JSON map. Returns `(watermarks_map, initialized_signers, line_count)`.
     fn load(
         path: &Path,
-    ) -> Result<(BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>, usize)> {
+    ) -> Result<(
+        BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+        BTreeSet<(u64, Address)>,
+        usize,
+    )> {
         let mut out: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+        let mut inits: BTreeSet<(u64, Address)> = BTreeSet::new();
         if !path.exists() {
-            return Ok((out, 0));
+            return Ok((out, inits, 0));
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read signer watermark sidecar {}", path.display()))?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Ok((out, 0));
+            return Ok((out, inits, 0));
         }
         // Backward compatibility with legacy pretty-printed JSON map (`{"entries": ...}`).
         if trimmed.contains("\"entries\"") && serde_json::from_str::<LegacySignerWatermarkSidecar>(trimmed).is_ok() {
@@ -961,6 +1178,7 @@ impl SignerWatermarkSidecar {
                 };
                 let cid: u64 = cid_s.parse().context("invalid chain_id in signer sidecar")?;
                 let addr = Address::parse(addr_s).context("invalid validator address in signer sidecar")?;
+                inits.insert((cid, addr));
                 let slot = out.entry((cid, addr)).or_default();
                 for (h, hash_hex) in heights {
                     let bytes = hex::decode(&hash_hex).context("invalid hash hex in signer sidecar")?;
@@ -971,7 +1189,7 @@ impl SignerWatermarkSidecar {
                     count += 1;
                 }
             }
-            return Ok((out, count));
+            return Ok((out, inits, count));
         }
 
         // v2 append-only NDJSON WAL
@@ -989,6 +1207,11 @@ impl SignerWatermarkSidecar {
                 )
             })?;
             let addr = Address::parse(&entry.a).context("invalid validator address in signer WAL")?;
+            inits.insert((entry.c, addr));
+            if entry.t == "init" {
+                lines += 1;
+                continue;
+            }
             let bytes = hex::decode(&entry.b).context("invalid block hash hex in signer WAL")?;
             let arr: [u8; 32] = bytes
                 .try_into()
@@ -1007,7 +1230,34 @@ impl SignerWatermarkSidecar {
             slot.insert(entry.h, arr);
             lines += 1;
         }
-        Ok((out, lines))
+        Ok((out, inits, lines))
+    }
+
+    /// Writes a durable identity initialization sentinel into `<db>.signer.json` (`[A01]`).
+    fn append_init(path: &Path, chain_id: u64, validator: &Address) -> Result<usize> {
+        use std::io::Write;
+        let entry = SignerWalEntry {
+            v: 2,
+            c: chain_id,
+            a: validator.to_bech32m(),
+            e: 0,
+            h: 0,
+            r: 0,
+            t: "init".to_string(),
+            b: hex::encode([0u8; 32]),
+        };
+        let mut line = serde_json::to_string(&entry)?;
+        line.push('\n');
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("failed to open signer WAL {}", path.display()))?;
+        f.write_all(line.as_bytes())
+            .with_context(|| format!("failed to write init sentinel to signer WAL {}", path.display()))?;
+        f.sync_data()
+            .with_context(|| format!("failed to fsync init sentinel in signer WAL {}", path.display()))?;
+        Ok(line.len())
     }
 
     /// O(1) durable append of a single signed decision to `<db>.signer.json` (`[A01]`, `[A07]`).
@@ -1044,10 +1294,11 @@ impl SignerWatermarkSidecar {
     }
 
     /// Crash-safe atomic compaction retaining the latest `SIGNER_WAL_RETAIN_PER_VALIDATOR` heights
-    /// per `(chain_id, validator)` so steady-state disk size stays strictly bounded (`[A07]`).
+    /// per `(chain_id, validator)` plus init sentinels so steady-state disk size stays strictly bounded (`[A07]`).
     fn compact(
         path: &Path,
         map: &BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+        inits: &BTreeSet<(u64, Address)>,
     ) -> Result<usize> {
         use std::io::Write;
         let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
@@ -1059,6 +1310,22 @@ impl SignerWatermarkSidecar {
                 .truncate(true)
                 .open(&tmp)
                 .with_context(|| format!("failed to open temp compacted signer WAL {}", tmp.display()))?;
+            for (cid, addr) in inits {
+                let entry = SignerWalEntry {
+                    v: 2,
+                    c: *cid,
+                    a: addr.to_bech32m(),
+                    e: 0,
+                    h: 0,
+                    r: 0,
+                    t: "init".to_string(),
+                    b: hex::encode([0u8; 32]),
+                };
+                let mut line = serde_json::to_string(&entry)?;
+                line.push('\n');
+                f.write_all(line.as_bytes())?;
+                count += 1;
+            }
             for ((cid, addr), heights) in map {
                 let skip = heights.len().saturating_sub(SIGNER_WAL_RETAIN_PER_VALIDATOR);
                 let addr_str = addr.to_bech32m();
@@ -1198,6 +1465,18 @@ impl SqliteStateProvider {
                 block_hash BLOB NOT NULL,
                 PRIMARY KEY (chain_id, validator, height)
             );
+            CREATE TABLE IF NOT EXISTS validator_signer_identities (
+                chain_id INTEGER NOT NULL,
+                validator BLOB NOT NULL,
+                PRIMARY KEY (chain_id, validator)
+            );
+            CREATE TABLE IF NOT EXISTS historical_epoch_notes (
+                epoch INTEGER NOT NULL,
+                local_index INTEGER NOT NULL,
+                commitment BLOB NOT NULL,
+                encrypted_json TEXT NOT NULL,
+                PRIMARY KEY (epoch, local_index)
+            );
             "#,
         )
         .context("failed to initialize SQLite state tables")?;
@@ -1312,17 +1591,34 @@ impl SqliteStateProvider {
                 inner.meta = serde_json::from_str(&mjson)?;
             }
 
-            // Load persisted finality certificates into RAM cache so nearest lookups are instant.
+            // Load ONLY the latest `MAX_RAM_FINALITY_CERTS` into hot RAM cache on open (`[A07]` bounded
+            // restart memory), while SQLite retains the full unbounded historical certificate index (`[A02]`).
             {
                 let mut stmt = conn.prepare(
-                    "SELECT height, cert_json FROM finality_certificates ORDER BY height ASC",
+                    "SELECT height, cert_json FROM finality_certificates ORDER BY height DESC LIMIT ?1",
                 )?;
-                let rows = stmt.query_map([], |r| {
+                let rows = stmt.query_map(params![MAX_RAM_FINALITY_CERTS as i64], |r| {
                     Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
                 })?;
                 for row in rows {
                     let (h, cj) = row?;
                     inner.finality_certs.insert(h, cj);
+                }
+            }
+
+            // Load durable signer identity init sentinels (`[A01]`).
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT chain_id, validator FROM validator_signer_identities",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
+                })?;
+                for row in rows {
+                    let (cid, val_b) = row?;
+                    if let Ok(val_arr) = <[u8; 32]>::try_from(val_b) {
+                        inner.initialized_signers.insert((cid, Address(val_arr)));
+                    }
                 }
             }
 
@@ -1345,6 +1641,7 @@ impl SqliteStateProvider {
                     if let (Ok(val_arr), Ok(hash_arr)) =
                         (<[u8; 32]>::try_from(val_b), <[u8; 32]>::try_from(hash_b))
                     {
+                        inner.initialized_signers.insert((cid, Address(val_arr)));
                         inner
                             .local_signer_watermarks
                             .entry((cid, Address(val_arr)))
@@ -1355,8 +1652,15 @@ impl SqliteStateProvider {
                 }
             }
             if let Some(ref sidecar_path) = signer_sidecar_path {
-                let (sidecar_map, lines) = SignerWatermarkSidecar::load(sidecar_path)?;
+                let (sidecar_map, sidecar_inits, lines) = SignerWatermarkSidecar::load(sidecar_path)?;
                 loaded_wal_lines = lines;
+                for (cid, addr) in sidecar_inits {
+                    inner.initialized_signers.insert((cid, addr));
+                    conn.execute(
+                        "INSERT OR IGNORE INTO validator_signer_identities (chain_id, validator) VALUES (?1, ?2)",
+                        params![cid as i64, addr.as_bytes().as_slice()],
+                    )?;
+                }
                 for ((cid, addr), heights) in sidecar_map {
                     {
                         let slot = inner.local_signer_watermarks.entry((cid, addr)).or_default();
@@ -1534,7 +1838,18 @@ impl StateProvider for SqliteStateProvider {
                 params![height as i64, cert_json],
             )?;
         }
-        self.cache.persist_finality_certificate(height, cert_json)
+        {
+            let mut guard = self.cache.inner.write().unwrap();
+            guard.finality_certs.insert(height, cert_json.to_string());
+            while guard.finality_certs.len() > MAX_RAM_FINALITY_CERTS {
+                if let Some(oldest) = guard.finality_certs.keys().next().copied() {
+                    guard.finality_certs.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn load_finality_certificate_json(&self, height: u64) -> Result<Option<String>> {
@@ -1568,6 +1883,45 @@ impl StateProvider for SqliteStateProvider {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    fn list_finality_certificate_jsons(&self) -> Result<Vec<(u64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT height, cert_json FROM finality_certificates ORDER BY height ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn is_signer_initialized(&self, chain_id: u64, validator: &Address) -> Result<bool> {
+        self.cache.is_signer_initialized(chain_id, validator)
+    }
+
+    fn mark_signer_initialized(&self, chain_id: u64, validator: &Address) -> Result<()> {
+        let mut guard = self.cache.inner.write().unwrap();
+        if guard.initialized_signers.contains(&(chain_id, *validator)) {
+            return Ok(());
+        }
+        if let Some(ref sidecar_path) = self.signer_sidecar_path {
+            SignerWatermarkSidecar::append_init(sidecar_path, chain_id, validator)?;
+            *self.signer_wal_lines.lock().unwrap() += 1;
+        }
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO validator_signer_identities (chain_id, validator) VALUES (?1, ?2)",
+                params![chain_id as i64, validator.as_bytes().as_slice()],
+            )?;
+        }
+        guard.initialized_signers.insert((chain_id, *validator));
+        Ok(())
     }
 
     fn record_signed_checkpoint(
@@ -1609,6 +1963,7 @@ impl StateProvider for SqliteStateProvider {
                 ],
             )?;
         }
+        guard.initialized_signers.insert((chain_id, *validator));
         guard
             .local_signer_watermarks
             .entry((chain_id, *validator))
@@ -1621,7 +1976,11 @@ impl StateProvider for SqliteStateProvider {
             let mut wal_lines = self.signer_wal_lines.lock().unwrap();
             *wal_lines += 1;
             if *wal_lines >= SIGNER_WAL_COMPACT_THRESHOLD {
-                let compacted = SignerWatermarkSidecar::compact(sidecar_path, &guard.local_signer_watermarks)?;
+                let compacted = SignerWatermarkSidecar::compact(
+                    sidecar_path,
+                    &guard.local_signer_watermarks,
+                    &guard.initialized_signers,
+                )?;
                 *wal_lines = compacted;
             }
         }
@@ -1632,9 +1991,86 @@ impl StateProvider for SqliteStateProvider {
         self.signer_sidecar_path.is_some() && self._signer_lock.is_some()
     }
 
+    fn set_note_tree_epoch_capacity(&self, capacity: u64) {
+        self.cache.set_note_tree_epoch_capacity(capacity);
+    }
+
+    fn note_tree_epoch_capacity(&self) -> u64 {
+        self.cache.note_tree_epoch_capacity()
+    }
+
+    fn list_epoch_notes(
+        &self,
+        epoch: u64,
+        from_index: u64,
+        limit: usize,
+    ) -> Result<Vec<ShieldedNoteRecord>> {
+        if epoch == self.note_tree_epoch() {
+            return self.list_notes(from_index, limit);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT local_index, commitment, encrypted_json FROM historical_epoch_notes WHERE epoch = ?1 AND local_index >= ?2 ORDER BY local_index ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![epoch as i64, from_index as i64, limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (leaf_index, cm_vec, enc_json) = row?;
+            let cm: [u8; 32] = cm_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("corrupt historical note commitment in SQLite"))?;
+            let encrypted_note: EncryptedNote = serde_json::from_str(&enc_json)?;
+            out.push(ShieldedNoteRecord {
+                leaf_index,
+                commitment: cm,
+                encrypted_note,
+            });
+        }
+        Ok(out)
+    }
+
+    fn historical_note_merkle_path(
+        &self,
+        epoch: u64,
+        local_index: u64,
+    ) -> Result<Option<(NoteMerklePath, [u8; 32])>> {
+        if epoch == self.note_tree_epoch() {
+            return self.cache.historical_note_merkle_path(epoch, local_index);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT commitment FROM historical_epoch_notes WHERE epoch = ?1 ORDER BY local_index ASC",
+        )?;
+        let rows = stmt.query_map(params![epoch as i64], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut leaves = Vec::new();
+        for row in rows {
+            let cm: [u8; 32] = row?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("corrupt historical note commitment in SQLite"))?;
+            leaves.push(cm);
+        }
+        if leaves.is_empty() {
+            return Ok(None);
+        }
+        let tree = NoteCommitmentTree::from_leaves(leaves);
+        let root = tree.root();
+        Ok(tree.merkle_path(local_index).map(|p| (p, root)))
+    }
+
     fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
         let mut guard = self.cache.inner.write().unwrap();
+        let archived_epoch = guard.meta.note_tree_epoch;
         let archived_root = guard.note_tree.root();
+        let archived_notes = guard.notes.clone();
         let mut next_meta = guard.meta.clone();
         if !next_meta.retained_epoch_note_roots.contains(&archived_root) {
             next_meta.retained_epoch_note_roots.push(archived_root);
@@ -1646,6 +2082,20 @@ impl StateProvider for SqliteStateProvider {
         {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
+            {
+                let mut hist_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for rec in &archived_notes {
+                    let enc_json = serde_json::to_string(&rec.encrypted_note)?;
+                    hist_stmt.execute(params![
+                        archived_epoch as i64,
+                        rec.leaf_index as i64,
+                        rec.commitment.as_slice(),
+                        enc_json
+                    ])?;
+                }
+            }
             tx.execute("DELETE FROM shielded_notes", [])?;
             tx.execute(
                 "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
@@ -1701,14 +2151,18 @@ impl StateProvider for SqliteStateProvider {
             nullifier_trie: guard.nullifier_trie.clone(),
             note_tree: guard.note_tree.clone(),
             notes: guard.notes.clone(),
+            historical_epoch_notes: BTreeMap::new(),
+            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: guard.known_note_roots.clone(),
             note_root_history: guard.note_root_history.clone(),
             roots: guard.roots,
             meta: guard.meta.clone(),
             finality_certs: guard.finality_certs.clone(),
             local_signer_watermarks: guard.local_signer_watermarks.clone(),
+            initialized_signers: guard.initialized_signers.clone(),
         };
-        let (roots, start_leaf_index, updated_accounts) = staged.apply_batch_incremental(&batch);
+        let applied = staged.apply_batch_incremental(&batch, false);
+        let roots = applied.roots;
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -1717,7 +2171,7 @@ impl StateProvider for SqliteStateProvider {
             let mut acct_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO accounts (address, account_json) VALUES (?1, ?2)",
             )?;
-            for (addr, acct) in &updated_accounts {
+            for (addr, acct) in &applied.updated_accounts {
                 let json = serde_json::to_string(acct)?;
                 acct_stmt.execute(params![addr.as_bytes().as_slice(), json])?;
             }
@@ -1759,14 +2213,37 @@ impl StateProvider for SqliteStateProvider {
                 nf_stmt.execute(params![nf.as_slice()])?;
             }
         }
+        if !applied.rollovers.is_empty() {
+            let mut hist_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut root_stmt =
+                tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
+            for (arch_epoch, arch_root, arch_notes) in &applied.rollovers {
+                for rec in arch_notes {
+                    let enc_json = serde_json::to_string(&rec.encrypted_note)?;
+                    hist_stmt.execute(params![
+                        *arch_epoch as i64,
+                        rec.leaf_index as i64,
+                        rec.commitment.as_slice(),
+                        enc_json
+                    ])?;
+                }
+                root_stmt.execute(params![arch_root.as_slice()])?;
+            }
+            tx.execute("DELETE FROM shielded_notes", [])?;
+        }
         {
             let mut note_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES (?1, ?2, ?3)",
             )?;
-            for (offset, (cm, enc)) in batch.new_notes.iter().enumerate() {
-                let idx = (start_leaf_index + offset as u64) as i64;
-                let enc_json = serde_json::to_string(enc)?;
-                note_stmt.execute(params![idx, cm.as_slice(), enc_json])?;
+            for rec in &applied.appended_active_notes {
+                let enc_json = serde_json::to_string(&rec.encrypted_note)?;
+                note_stmt.execute(params![
+                    rec.leaf_index as i64,
+                    rec.commitment.as_slice(),
+                    enc_json
+                ])?;
             }
         }
         {
@@ -1774,8 +2251,8 @@ impl StateProvider for SqliteStateProvider {
                 tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
             root_stmt.execute(params![roots.note_root.as_slice()])?;
         }
-        if let Some(ref meta) = batch.meta {
-            let meta_json = serde_json::to_string(meta)?;
+        if batch.meta.is_some() || !applied.rollovers.is_empty() {
+            let meta_json = serde_json::to_string(&staged.meta)?;
             tx.execute(
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![meta_json],
@@ -1823,7 +2300,9 @@ impl StateProvider for SqliteStateProvider {
         {
             let guard = self.cache.inner.read().unwrap();
             next_inner.local_signer_watermarks = guard.local_signer_watermarks.clone();
+            next_inner.initialized_signers = guard.initialized_signers.clone();
             next_inner.finality_certs = guard.finality_certs.clone();
+            next_inner.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
             let mut merged_signed = BTreeMap::new();
             for heights in guard.local_signer_watermarks.values() {
                 for (h, bh) in heights {

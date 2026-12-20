@@ -2,6 +2,7 @@ use crate::archive::{BlockArchiver, NoopArchiver};
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
     execute_block, execute_block_staged, parallel_pre_verify, BlockExecutionOutput,
+    ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
 use crate::types::{
@@ -53,6 +54,9 @@ pub struct NodeConfig {
     /// Explicit authenticated validator set (`[P0-02]`). Empty = single-authority local devnet mode.
     pub trusted_validators: Vec<Address>,
     pub validator_key: PqKeypair,
+    /// Optional shielded payment address to receive Protocol V6+ proposer priority tip notes (`[A16]`).
+    /// When `None` under V6+, 100% of priority tips are deterministically burned (zero public credit!).
+    pub proposer_shielded_address: Option<ShieldedPaymentAddress>,
 }
 
 impl NodeConfig {
@@ -72,6 +76,7 @@ impl NodeConfig {
             allow_shielded: true,
             trusted_validators: Vec::new(),
             validator_key: PqKeypair::generate(SigAlg::MlDsa65)?,
+            proposer_shielded_address: None,
         })
     }
 
@@ -391,8 +396,121 @@ impl FortNode {
         self.provider.is_durable_signer()
     }
 
+    /// Lists ALL persisted `FinalityCertificate`s in ascending height order (`[A02]`).
+    pub fn list_finality_certificates(&self) -> Result<Vec<FinalityCertificate>> {
+        let mut by_height: BTreeMap<u64, FinalityCertificate> = BTreeMap::new();
+        for (h, j) in self.provider.list_finality_certificate_jsons()? {
+            if let Ok(c) = serde_json::from_str::<FinalityCertificate>(&j) {
+                by_height.insert(h, c);
+            }
+        }
+        for (h, c) in &self.history.read().unwrap().finality_certs {
+            by_height.entry(*h).or_insert_with(|| c.clone());
+        }
+        Ok(by_height.into_values().collect())
+    }
+
+    /// Independently validates an externally provided historical `FinalityCertificate` against:
+    /// 1. Trusted validator roster, quorum threshold (`>= 2` when roster >= 3, else `>= 1`), chain ID, and genesis hash;
+    /// 2. Local canonical block header at `cert.height` (`block_hash`, `state_root`, `accounts_root`, `note_root`, `nullifier_root`);
+    /// 3. Parent linkage to canonical height `cert.height - 1` (or genesis at height 1) (`[A02]`).
+    /// Never recreates or synthesizes signatures; rejects unverified or mismatched certificates!
+    pub fn import_verified_finality_certificate(&self, cert: FinalityCertificate) -> Result<bool> {
+        let trusted = if self.config.trusted_validators.is_empty() {
+            None
+        } else {
+            Some(self.config.trusted_validators.as_slice())
+        };
+        let min_quorum = if self.config.trusted_validators.len() >= 3 {
+            2
+        } else {
+            1
+        };
+        if !cert.verify(
+            self.config.chain_id,
+            self.config.genesis_hash,
+            trusted,
+            min_quorum,
+        ) {
+            bail!(
+                "historical finality certificate at height {} failed roster/quorum/signature verification",
+                cert.height
+            );
+        }
+        let blk = self.get_block(cert.height).ok_or_else(|| {
+            anyhow!(
+                "cannot import finality certificate at height {}: canonical local block missing",
+                cert.height
+            )
+        })?;
+        if blk.header.chain_id != cert.chain_id || blk.header.height != cert.height {
+            bail!(
+                "historical finality certificate chain/height mismatch at height {}",
+                cert.height
+            );
+        }
+        if blk.header.block_hash() != cert.block_hash {
+            bail!(
+                "historical finality certificate block_hash {} != canonical block {}",
+                hex::encode(cert.block_hash),
+                hex::encode(blk.header.block_hash())
+            );
+        }
+        if blk.header.state_root != cert.roots.state_root
+            || blk.header.accounts_root != cert.roots.accounts_root
+            || blk.header.note_root != cert.roots.note_root
+            || blk.header.nullifier_root != cert.roots.nullifier_root
+        {
+            bail!(
+                "historical finality certificate roots do not match canonical block {} header",
+                cert.height
+            );
+        }
+        if cert.height > 1 {
+            if let Some(prev) = self.get_block(cert.height - 1) {
+                if blk.header.parent_hash != prev.header.block_hash() {
+                    bail!(
+                        "historical finality certificate parent linkage broken between height {} and {}",
+                        cert.height - 1,
+                        cert.height
+                    );
+                }
+            }
+        } else if blk.header.parent_hash != [0u8; 32]
+            && blk.header.parent_hash != self.config.genesis_hash
+        {
+            bail!("historical finality certificate height-1 parent_hash does not link to genesis");
+        }
+        if self.get_finality_certificate(cert.height).is_some() {
+            return Ok(false);
+        }
+        self.record_finality_certificate(cert)?;
+        Ok(true)
+    }
+
     pub fn note_tree_epoch(&self) -> u64 {
         self.provider.note_tree_epoch()
+    }
+
+    pub fn set_note_tree_epoch_capacity(&self, capacity: u64) {
+        self.provider.set_note_tree_epoch_capacity(capacity);
+    }
+
+    pub fn list_epoch_notes(
+        &self,
+        epoch: u64,
+        from_index: u64,
+        limit: usize,
+    ) -> Result<Vec<ShieldedNoteRecord>> {
+        self.provider.list_epoch_notes(epoch, from_index, limit)
+    }
+
+    pub fn historical_note_merkle_path(
+        &self,
+        epoch: u64,
+        local_index: u64,
+    ) -> Result<Option<(NoteMerklePath, [u8; 32])>> {
+        self.provider.historical_note_merkle_path(epoch, local_index)
     }
 
     pub fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
@@ -400,18 +518,50 @@ impl FortNode {
     }
 
     /// Startup signer continuity check (`[A01]`):
-    /// Verifies that if this validator identity has prior persisted signing watermarks on this
-    /// chain, the current ledger height & block hash are consistent with the highest signed
-    /// watermark (failing closed if local state is stale/absent or conflicts with prior decisions).
+    /// Distinguishes true first startup (`height == 0`, fresh identity -> writes durable `init` sentinel)
+    /// from lost/wiped signing records (`height > 0` with empty signing history -> fails closed unless
+    /// explicitly bootstrapping a newly attached durable volume via `verify_signer_continuity_with_mode`),
+    /// and rejects stale or conflicting local ledger state against the highest recorded decision!
     pub fn verify_signer_continuity(&self) -> Result<()> {
+        self.verify_signer_continuity_with_mode(false)
+    }
+
+    pub fn verify_signer_continuity_with_mode(&self, allow_initial_hydration: bool) -> Result<()> {
         let validator = self.validator_address();
         let recorded = self
             .provider
             .get_signed_checkpoint_hashes(self.config.chain_id, &validator)?;
-        let Some((&highest_h, &highest_hash)) = recorded.iter().next_back() else {
-            return Ok(());
-        };
         let local_h = self.latest_height();
+        let initialized = self
+            .provider
+            .is_signer_initialized(self.config.chain_id, &validator)?;
+
+        if recorded.is_empty() {
+            if local_h == 0 {
+                // True first startup on a clean genesis volume: persist durable identity sentinel.
+                if self.is_durable_signer() && !initialized {
+                    self.provider
+                        .mark_signer_initialized(self.config.chain_id, &validator)?;
+                }
+                return Ok(());
+            }
+            // Local ledger is at height > 0, yet this validator identity has ZERO signed watermarks!
+            // Unless explicitly performing a one-time initial hydration of a brand-new identity,
+            // treat missing signing records on a non-empty DB as lost/wiped WAL and fail closed!
+            if !allow_initial_hydration {
+                bail!(
+                    "signer continuity violation [A01]: local ledger is at height {local_h} > 0, but validator {} has no durable signing records on disk (refusing to sign with lost/wiped history)",
+                    validator.to_bech32m(),
+                );
+            }
+            if self.is_durable_signer() && !initialized {
+                self.provider
+                    .mark_signer_initialized(self.config.chain_id, &validator)?;
+            }
+            return Ok(());
+        }
+
+        let (&highest_h, &highest_hash) = recorded.iter().next_back().unwrap();
         if local_h < highest_h {
             bail!(
                 "signer continuity violation: validator {} previously signed height {highest_h} (block {}), but local ledger is at stale height {local_h}",
@@ -975,6 +1125,17 @@ impl FortNode {
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
         let allow_shielded = self.config.allow_shielded;
 
+        let tip_policy = if active_params.shielded_proposer_tips {
+            ProposerTipPolicy::V6Verify(block.proposer_tip_note.as_ref())
+        } else {
+            if block.proposer_tip_note.is_some() {
+                bail!(
+                    "delta block {expected_height} attached proposer_tip_note before protocol v6 activation"
+                );
+            }
+            ProposerTipPolicy::LegacyPublicAccount
+        };
+
         // Stage execution WITHOUT mutating SQLite or RAM, verify ALL roots/receipts/fees FIRST,
         // then commit ledger + ChainMeta + block + receipts in ONE atomic SQLite transaction (`[P0-03]`)!
         let (exec_out, mut batch) = execute_block_staged(
@@ -990,6 +1151,7 @@ impl FortNode {
             active_params.max_tx_gas,
             allow_shielded,
             active_params.shielded_only,
+            tip_policy,
         )
         .await?;
 
@@ -1164,6 +1326,10 @@ impl FortNode {
 
     pub fn validator_address(&self) -> Address {
         self.config.validator_key.address()
+    }
+
+    pub fn validator_key(&self) -> &PqKeypair {
+        &self.config.validator_key
     }
 
     pub fn vm(&self) -> &FortVm {
@@ -1532,6 +1698,12 @@ impl FortNode {
         }
         let proposer = self.validator_address();
 
+        let tip_policy = if active_params.shielded_proposer_tips {
+            ProposerTipPolicy::V6Produce(self.config.proposer_shielded_address.as_ref())
+        } else {
+            ProposerTipPolicy::LegacyPublicAccount
+        };
+
         // Stage execution WITHOUT committing yet so ledger + ChainMeta + block + receipts commit
         // in ONE single crash-safe atomic SQLite transaction (`[P0-03]`)!
         let (exec_out, mut batch) = execute_block_staged(
@@ -1547,6 +1719,7 @@ impl FortNode {
             active_params.max_tx_gas,
             allow_shielded,
             active_params.shielded_only,
+            tip_policy,
         )
         .await?;
 
@@ -1635,6 +1808,7 @@ impl FortNode {
             txs: tx_bodies,
             witnesses,
             receipts: exec_out.receipts,
+            proposer_tip_note: exec_out.proposer_tip_note,
         };
 
         // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts (`[P0-03]`)!

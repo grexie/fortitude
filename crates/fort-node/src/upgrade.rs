@@ -14,6 +14,7 @@ pub const PROTOCOL_VERSION_V2_TESTNET: u32 = 2;
 pub const PROTOCOL_VERSION_V3_020: u32 = 3;
 pub const PROTOCOL_VERSION_V4_030: u32 = 4;
 pub const PROTOCOL_VERSION_V5_040: u32 = 5;
+pub const PROTOCOL_VERSION_V6_042: u32 = 6;
 
 /// Consensus-critical parameters resolved deterministically BEFORE executing a block (`[U-02]`, `[P1-10]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,11 @@ pub struct ProtocolParams {
     /// admission, relay, proposal, and block validation/replay!
     #[serde(default)]
     pub shielded_only: bool,
+    /// When `true` (Protocol Version 6+, `[A16]`), proposer priority tips NEVER credit the proposer's
+    /// transparent public `Account.balance`; instead, tips settle as either a single verified shielded
+    /// proposer note (`Block.proposer_tip_note`) or a deterministic 100% protocol burn!
+    #[serde(default)]
+    pub shielded_proposer_tips: bool,
 }
 
 impl ProtocolParams {
@@ -40,6 +46,7 @@ impl ProtocolParams {
             min_base_fee: 10,
             require_stark_proofs: false,
             shielded_only: false,
+            shielded_proposer_tips: false,
         }
     }
 
@@ -51,6 +58,7 @@ impl ProtocolParams {
             min_base_fee: 10,
             require_stark_proofs: false,
             shielded_only: false,
+            shielded_proposer_tips: false,
         }
     }
 
@@ -62,6 +70,7 @@ impl ProtocolParams {
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: false,
+            shielded_proposer_tips: false,
         }
     }
 
@@ -73,6 +82,7 @@ impl ProtocolParams {
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: false,
+            shielded_proposer_tips: false,
         }
     }
 
@@ -84,6 +94,19 @@ impl ProtocolParams {
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: true,
+            shielded_proposer_tips: false,
+        }
+    }
+
+    pub fn v6_testnet_042_shielded_tips() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V6_042,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
         }
     }
 }
@@ -198,6 +221,14 @@ impl Default for ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: false,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.4.2-shielded-tips".into(),
+                    activation_height: 21,
+                    params: ProtocolParams::v6_testnet_042_shielded_tips(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -205,6 +236,32 @@ impl Default for ProtocolSchedule {
 }
 
 impl ProtocolSchedule {
+    /// Schedule starting at Protocol V5 and transitioning to Protocol V6 (shielded proposer tips / burn)
+    /// at `v6_height`, optionally gated by 2/3 FIP-1 validator signaling (`[A16]`).
+    pub fn v5_to_v6_at(v6_height: u64, require_signaling: bool) -> Self {
+        Self {
+            base: ProtocolParams::v1_devnet(),
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.4.0-shielded-only".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v5_testnet_040_shielded_only(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.4.2-shielded-tips".into(),
+                    activation_height: v6_height,
+                    params: ProtocolParams::v6_testnet_042_shielded_tips(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling,
+                },
+            ],
+            local_upgrade_signal: None,
+        }
+    }
     /// Historical v4-only schedule (for legacy replay & pre-V5 upgrade-boundary tests).
     pub fn legacy_v4() -> Self {
         Self {

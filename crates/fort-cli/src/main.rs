@@ -169,6 +169,17 @@ enum Commands {
         /// Optional local cache directory for resumable verified archive downloads (`[A03]`).
         #[arg(long, env = "FORT_ARCHIVE_CACHE_DIR")]
         archive_cache_dir: Option<PathBuf>,
+        /// Optional path to a JSON file or directory of historical `FinalityCertificate` backups to
+        /// independently verify and import into the local certificate index on startup (`[A02]`).
+        #[arg(long, env = "FORT_IMPORT_CERTIFICATES")]
+        import_certificates: Option<PathBuf>,
+        /// Optional path to a `ShieldedPaymentAddress` JSON file (or hex-encoded seed) receiving
+        /// Protocol V6+ shielded proposer tip notes (`[A16]`); omitted -> 100% deterministic tip burn.
+        #[arg(long, env = "FORT_PROPOSER_SHIELDED_SEED_HEX")]
+        proposer_shielded_seed_hex: Option<String>,
+        /// Optional FIP-1 target protocol version to sign and broadcast a readiness vote for on startup (`[A16]`).
+        #[arg(long, env = "FORT_SIGNAL_UPGRADE")]
+        signal_upgrade: Option<u32>,
         /// Optional validator seed hex (32 bytes = 64 hex chars) for deterministic root validator identity.
         #[arg(long, env = "FORT_VALIDATOR_SEED_HEX")]
         validator_seed_hex: Option<String>,
@@ -615,6 +626,9 @@ async fn main() -> Result<()> {
             hydrate_from_peers,
             archive_restore_cert,
             archive_cache_dir,
+            import_certificates,
+            proposer_shielded_seed_hex,
+            signal_upgrade,
             validator_seed_hex,
             enable_faucet,
             faucet_seed_hex,
@@ -668,6 +682,19 @@ async fn main() -> Result<()> {
             if let Some(seed_hex) = validator_seed_hex {
                 let seed = hex::decode(seed_hex.trim())?;
                 cfg.validator_key = PqKeypair::from_seed(SigAlg::MlDsa65, &seed)?;
+            }
+            if let Some(shielded_seed_hex) = proposer_shielded_seed_hex {
+                if !shielded_seed_hex.trim().is_empty() {
+                    let raw = hex::decode(shielded_seed_hex.trim())?;
+                    let seed32: [u8; 32] = raw
+                        .try_into()
+                        .map_err(|_| anyhow!("FORT_PROPOSER_SHIELDED_SEED_HEX must be 32 bytes (64 hex chars)"))?;
+                    let proposer_wallet = ShieldedWallet::from_master_seed(&seed32)?;
+                    cfg.proposer_shielded_address = Some(proposer_wallet.payment_address());
+                }
+            }
+            if let Some(target_ver) = signal_upgrade {
+                cfg.protocol_schedule.local_upgrade_signal = Some(target_ver);
             }
 
             let s3_archive_cfg = S3ArchiveConfig::from_env();
@@ -724,6 +751,7 @@ async fn main() -> Result<()> {
                 );
             }
 
+            let started_empty = node.latest_height() == 0;
             if !peers.is_empty() {
                 tracing::info!(
                     "Bootstrapping live state from {} consensus peer(s) (min_quorum={}, trusted_set={}, archive={})...",
@@ -797,10 +825,66 @@ async fn main() -> Result<()> {
                 );
             }
 
-            // Fail-closed startup signer continuity gate (`[A01]`): refuses stale or conflicting
-            // ledger state relative to prior persisted signing decisions!
+            // Optional verified historical finality certificate import from operator backup (`[A02]`).
+            if let Some(cert_src) = import_certificates {
+                let mut files = Vec::new();
+                if cert_src.is_dir() {
+                    for entry in std::fs::read_dir(&cert_src)? {
+                        let p = entry?.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                            files.push(p);
+                        }
+                    }
+                    files.sort();
+                } else if cert_src.is_file() {
+                    files.push(cert_src);
+                }
+                let mut imported = 0usize;
+                for p in files {
+                    let raw = std::fs::read(&p)?;
+                    let certs: Vec<FinalityCertificate> =
+                        if let Ok(list) = serde_json::from_slice(&raw) {
+                            list
+                        } else {
+                            vec![serde_json::from_slice(&raw)?]
+                        };
+                    for c in certs {
+                        if node.import_verified_finality_certificate(c)? {
+                            imported += 1;
+                        }
+                    }
+                }
+                tracing::info!("Verified and imported {imported} historical finality certificate(s) [A02]");
+            }
+
+            // Fail-closed startup signer continuity gate (`[A01]`): distinguishes true first startup
+            // from lost/wiped signing records and refuses stale or conflicting ledger state!
             if require_durable_signer || role_norm == "validator" {
-                node.verify_signer_continuity()?;
+                let allow_hydration = started_empty && (!peers.is_empty() || !hydrate_peers.is_empty());
+                node.verify_signer_continuity_with_mode(allow_hydration)?;
+            }
+
+            // Optional FIP-1 signed readiness vote broadcast for scheduled upgrades (e.g. V6 `[A16]`).
+            let mut local_signal_vote: Option<fort_node::SignedReadinessVote> = None;
+            if let Some(target_ver) = signal_upgrade {
+                if role_norm == "validator" || role_norm == "full" {
+                    let vote = fort_node::SignedReadinessVote::sign(
+                        node.chain_id(),
+                        target_ver,
+                        node.latest_height(),
+                        node.validator_key(),
+                    )?;
+                    let _ = node.record_readiness_vote(vote.clone());
+                    for peer in &peers {
+                        let _ = fort_node::relay_upgrade_vote_to_peer(peer, &vote).await;
+                    }
+                    local_signal_vote = Some(vote);
+                    tracing::info!(
+                        target_version = target_ver,
+                        validator = %node.validator_address().to_bech32m(),
+                        "Recorded & broadcast FIP-1 signed upgrade readiness vote"
+                    );
+                }
             }
 
             // Optional testnet genesis faucet funding + FIR1 token deployment!
@@ -1096,11 +1180,21 @@ async fn main() -> Result<()> {
                 let p = peers.clone();
                 let tv = trusted_opt.clone();
                 let arch = s3_archive_cfg.clone();
+                let vote_opt = local_signal_vote.clone();
                 Some(tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(Duration::from_millis(500));
                     let mut consecutive_errs = 0u32;
+                    let mut tick_count = 0u64;
                     loop {
                         ticker.tick().await;
+                        tick_count = tick_count.wrapping_add(1);
+                        if tick_count % 10 == 1 {
+                            if let Some(ref v) = vote_opt {
+                                for peer in &p {
+                                    let _ = fort_node::relay_upgrade_vote_to_peer(peer, v).await;
+                                }
+                            }
+                        }
                         match bootstrap_from_quorum_with_archive(
                             &n,
                             &p,

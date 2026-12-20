@@ -31,7 +31,7 @@ pub use p2p::{
 pub use rpc::{start_rpc_server, RpcQueueConfig, RpcServerHandle};
 pub use scheduler::{
     execute_block, execute_block_staged, parallel_pre_verify, partition_parallel_waves,
-    BlockExecutionOutput, PreVerifyOutcome,
+    BlockExecutionOutput, PreVerifyOutcome, ProposerTipPolicy,
 };
 pub use sync::{
     bootstrap_from_archive, bootstrap_from_quorum, bootstrap_from_quorum_with_archive,
@@ -40,13 +40,13 @@ pub use sync::{
     StateSyncBundle, SyncServerHandle,
 };
 pub use types::{
-    compute_list_root, default_genesis_hash, Block, BlockHeader, PublicTxBody, ShieldedTxBody,
-    StateKey, TxBody, TxEnvelope, TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS,
-    DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES, NATIVE_TRANSFER_FLAT_GAS,
-    SHIELDED_TRANSFER_FLAT_GAS,
+    compute_list_root, default_genesis_hash, Block, BlockHeader, ProposerTipNote, PublicTxBody,
+    ShieldedTxBody, StateKey, TxBody, TxEnvelope, TxKind, TxReceipt, TxWitness,
+    CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
+    NATIVE_TRANSFER_FLAT_GAS, SHIELDED_TRANSFER_FLAT_GAS,
 };
 pub use upgrade::{
     ProtocolParams, ProtocolSchedule, SignedReadinessVote, UpgradeActivation, PROTOCOL_VERSION_V1,
     PROTOCOL_VERSION_V2_TESTNET, PROTOCOL_VERSION_V3_020, PROTOCOL_VERSION_V4_030,
-    PROTOCOL_VERSION_V5_040,
+    PROTOCOL_VERSION_V5_040, PROTOCOL_VERSION_V6_042,
 };

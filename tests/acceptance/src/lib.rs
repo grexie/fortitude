@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod a17_audit_tests;
+#[cfg(test)]
+mod v042_r14_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2327,6 +2329,7 @@ mod tests {
         // --- [P1/10] Signaling-gated protocol upgrade ONLY activates once 2/3 distinct validators signal ---
         {
             let mut sched = ProtocolSchedule::default();
+            sched.upgrades.retain(|u| u.params.protocol_version < 6);
             sched.upgrades.push(UpgradeActivation {
                 name: "v6-signaled".into(),
                 activation_height: 2,
@@ -2337,6 +2340,7 @@ mod tests {
                     min_base_fee: 20,
                     require_stark_proofs: true,
                     shielded_only: true,
+                    shielded_proposer_tips: true,
                 },
                 quorum_num: 2,
                 quorum_den: 3,
@@ -2651,6 +2655,7 @@ mod tests {
         let roster = vec![k1.address(), k2.address(), k3.address()];
 
         let mut sched = ProtocolSchedule::default();
+        sched.upgrades.retain(|u| u.params.protocol_version < 6);
         sched.upgrades.push(UpgradeActivation {
             name: "test-v6-signaled".into(),
             activation_height: 2,
@@ -2661,6 +2666,7 @@ mod tests {
                 min_base_fee: 10,
                 require_stark_proofs: true,
                 shielded_only: true,
+                shielded_proposer_tips: true,
             },
             quorum_num: 2,
             quorum_den: 3,

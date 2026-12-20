@@ -200,6 +200,7 @@ struct StatusResponse {
     chain_id: u64,
     protocol_version: u32,
     shielded_only: bool,
+    shielded_proposer_tips: bool,
     height: u64,
     finalized_height: u64,
     history_complete: bool,
@@ -418,14 +419,16 @@ async fn handle_request(
     }
 
     if method == Method::GET && path == "/status" {
+        let next_params = node.active_protocol_params(node.latest_height() + 1);
         return match node.state_roots() {
             Ok(roots) => json_response(
                 StatusCode::OK,
                 serde_json::to_value(StatusResponse {
                     version: env!("CARGO_PKG_VERSION"),
                     chain_id: node.chain_id(),
-                    protocol_version: node.active_protocol_params(node.latest_height() + 1).protocol_version,
-                    shielded_only: node.active_protocol_params(node.latest_height() + 1).shielded_only,
+                    protocol_version: next_params.protocol_version,
+                    shielded_only: next_params.shielded_only,
+                    shielded_proposer_tips: next_params.shielded_proposer_tips,
                     height: node.latest_height(),
                     finalized_height: node.finalized_height(),
                     history_complete: node.is_history_complete(),
@@ -454,7 +457,22 @@ async fn handle_request(
         };
     }
 
-    // Verifiable multi-validator finality certificates (`[P0-02]`)!
+    // Verifiable multi-validator finality certificates (`[P0-02]`, `[A02]`)!
+    if method == Method::GET && path == "/finality/list" {
+        return match node.list_finality_certificates() {
+            Ok(certs) => {
+                let heights: Vec<u64> = certs.iter().map(|c| c.height).collect();
+                json_response(
+                    StatusCode::OK,
+                    json!({ "count": heights.len(), "heights": heights }),
+                )
+            }
+            Err(e) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
+            }
+        };
+    }
+
     if method == Method::GET && path == "/finality/latest" {
         return match node.latest_finality_certificate() {
             Some(cert) => json_response(StatusCode::OK, serde_json::to_value(cert).unwrap()),
@@ -667,6 +685,65 @@ async fn handle_request(
                     "height": height,
                     "state_root": roots.map(|r| hex::encode(r.state_root)),
                 }),
+            ),
+            Err(e) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
+            }
+        };
+    }
+
+    // Historical epoch notes & Merkle witness recovery across automatic note-tree rollovers (`[A07]`)
+    if method == Method::GET && path.starts_with("/notes/epoch/") {
+        let ep_str = &path["/notes/epoch/".len()..];
+        let Ok(epoch) = ep_str.parse::<u64>() else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid epoch" }));
+        };
+        let mut from = 0u64;
+        let mut limit = 100usize;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "from" {
+                    from = v.parse().unwrap_or(0);
+                } else if k == "limit" {
+                    limit = v.parse().unwrap_or(100).min(1000);
+                }
+            }
+        }
+        return match node.list_epoch_notes(epoch, from, limit) {
+            Ok(notes) => json_response(StatusCode::OK, serde_json::to_value(notes).unwrap()),
+            Err(e) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
+            }
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/note-path/epoch/") {
+        let rest = &path["/note-path/epoch/".len()..];
+        let mut parts = rest.splitn(2, '/');
+        let (Some(ep_s), Some(idx_s)) = (parts.next(), parts.next()) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "expected /note-path/epoch/<epoch>/<local_index>" }),
+            );
+        };
+        let (Ok(epoch), Ok(local_index)) = (ep_s.parse::<u64>(), idx_s.parse::<u64>()) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid epoch or leaf index" }),
+            );
+        };
+        return match node.historical_note_merkle_path(epoch, local_index) {
+            Ok(Some((path_obj, anchor_root))) => json_response(
+                StatusCode::OK,
+                json!({
+                    "epoch": epoch,
+                    "anchor_root": hex::encode(anchor_root),
+                    "merkle_path": path_obj,
+                }),
+            ),
+            Ok(None) => json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "historical note path not found" }),
             ),
             Err(e) => {
                 json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
