@@ -34,6 +34,7 @@ pub enum Type {
     Tag32,
     String,
     Bytes,
+    Array(Box<Type>),
     Mapping(Box<Type>, Box<Type>),
 }
 
@@ -61,6 +62,7 @@ impl Type {
             Type::Tag32 => "tag32".into(),
             Type::String => "string".into(),
             Type::Bytes => "bytes".into(),
+            Type::Array(inner) => format!("{}[]", inner.canonical_fip4()),
             Type::Mapping(k, v) => format!("mapping({}=>{})", k.canonical_fip4(), v.canonical_fip4()),
         }
     }

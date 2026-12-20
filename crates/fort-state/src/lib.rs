@@ -7,8 +7,8 @@ pub mod trie;
 
 pub use overlay::{AccessScope, BlockOverlay, StateSnapshot, TxOverlay};
 pub use provider::{
-    FullStateSnapshot, MemoryStateProvider, SqliteStateProvider, StateFuelSchedule, StateProvider,
-    StateRoots, StateWriteBatch, MAX_RETAINED_NOTE_ROOTS,
+    ChainMeta, FullStateSnapshot, MemoryStateProvider, SqliteStateProvider, StateFuelSchedule,
+    StateProvider, StateRoots, StateWriteBatch, MAX_RETAINED_NOTE_ROOTS,
 };
 pub use trie::{
     compute_accounts_root, compute_hash_set_root, compute_kv_merkle_root,

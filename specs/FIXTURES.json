@@ -1,0 +1,39 @@
+{
+  "version": "0.2.0",
+  "fip4_selectors": {
+    "supportsInterface(bytes4)": "0x80ada41b",
+    "name()": "0x07ba2a17",
+    "symbol()": "0x231782d8",
+    "decimals()": "0x5d1fb5f9",
+    "iconUrl()": "0x2ad397d8",
+    "totalSupply()": "0x1f1881f8",
+    "balanceOf(tag32)": "0x8dfff6ad",
+    "transfer(tag32,uint256)": "0x3b1f033a",
+    "approve(tag32,uint256)": "0x6572bdbb",
+    "allowance(tag32,tag32)": "0x9078e1e9",
+    "transferFrom(tag32,tag32,uint256)": "0xbfaf925b"
+  },
+  "frc165_interface_ids": {
+    "IFRC165": "0x80ada41b",
+    "IFRC20": "0xb03c3088"
+  },
+  "fip4337_v1_vectors": {
+    "prf_salt": "fortitude:webauthn:prf:v1",
+    "prf_secret_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "account_0_address": "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877",
+    "account_0_address_hex": "5860eb70a931945f46274a5dcbbd540f6b9cbc97a02cd81618f7dcba8db5c470",
+    "account_1_address": "fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5",
+    "account_1_address_hex": "bcc1940712d2179ca86bdc1831bf37ad862df93b39eda4fdf3fb68b25943c265"
+  },
+  "fip155_v3_public_tx": {
+    "domain": "fort:tx:body:v3:",
+    "chain_id": 4077,
+    "sender": "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877",
+    "to": "fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5",
+    "nonce": 0,
+    "value_base": "1500000000000000000",
+    "gas_limit": 100000,
+    "gas_price": 100,
+    "tx_hash_hex": "73bd535a16222358b8fc37fe4f251774285ac1598a6131443d0c95f15f3ed92d"
+  }
+}

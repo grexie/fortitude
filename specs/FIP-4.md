@@ -19,23 +19,24 @@ selector(sig) = SHA3-256(UTF8(sig))[0..4]
 | Type | Encoding | Size |
 |---|---|---|
 | `bool` | `0x00` (false) or `0x01` (true) | 1 byte |
-| `u8` / `uint8` | Unsigned 8-bit integer | 1 byte |
-| `s8` / `int8` | Signed two's-complement 8-bit integer | 1 byte |
-| `u16` / `uint16` | Little-endian unsigned 16-bit integer | 2 bytes |
-| `s16` / `int16` | Little-endian signed 16-bit integer | 2 bytes |
-| `u32` / `uint32` | Little-endian unsigned 32-bit integer | 4 bytes |
-| `s32` / `int32` | Little-endian signed 32-bit integer | 4 bytes |
-| `u64` / `uint64` | Little-endian unsigned 64-bit integer | 8 bytes |
-| `s64` / `int64` | Little-endian signed 64-bit integer | 8 bytes |
-| `u128` / `uint128` | Little-endian unsigned 128-bit integer | 16 bytes |
-| `s128` / `int128` | Little-endian signed two's-complement 128-bit integer | 16 bytes |
+| `u8` / `uint8` | Unsigned 8-bit integer (canonical selector name: `u8`) | 1 byte |
+| `i8` / `int8` | Signed two's-complement 8-bit integer (canonical selector name: `i8`) | 1 byte |
+| `u16` / `uint16` | Little-endian unsigned 16-bit integer (canonical: `u16`) | 2 bytes |
+| `i16` / `int16` | Little-endian signed 16-bit integer (canonical: `i16`) | 2 bytes |
+| `u32` / `uint32` | Little-endian unsigned 32-bit integer (canonical: `u32`) | 4 bytes |
+| `i32` / `int32` | Little-endian signed 32-bit integer (canonical: `i32`) | 4 bytes |
+| `u64` / `uint64` | Little-endian unsigned 64-bit integer (canonical: `u64`) | 8 bytes |
+| `i64` / `int64` | Little-endian signed 64-bit integer (canonical: `i64`) | 8 bytes |
+| `uint128` | Little-endian unsigned 128-bit integer | 16 bytes |
+| `int128` | Little-endian signed two's-complement 128-bit integer | 16 bytes |
 | `uint256` | Little-endian unsigned 256-bit integer (canonical token amount / ID type) | 32 bytes |
 | `int256` | Little-endian signed two's-complement 256-bit integer | 32 bytes |
-| `bytes4` | Raw 4-byte fixed array (e.g., selector / interface ID) | 4 bytes |
+| `bytes4` | Raw 4-byte fixed array (big-endian selector / FRC-165 interface ID) | 4 bytes |
+| `bytes32` | Raw 32-byte digest or commitment | 32 bytes |
 | `tag32` | 32-byte contract-scoped caller tag or Fortitude address payload | 32 bytes |
-| `string` | `u16` LE byte length followed by UTF-8 bytes | `2 + len` bytes |
-| `bytes` | `u32` LE byte length followed by raw bytes | `4 + len` bytes |
-| `T[]` | `u32` LE element count followed by concatenated encoded elements | `4 + sum(T)` |
+| `string` | `u16` LE byte length (0..65535) followed by UTF-8 bytes | `2 + len` bytes |
+| `bytes` | `u16` LE byte length (0..65535) followed by raw bytes | `2 + len` bytes |
+| `T[]` | `u16` LE element count followed by concatenated encoded elements | `2 + sum(T)` |
 
 ## Calldata Framing
 ```text

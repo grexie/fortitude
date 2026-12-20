@@ -7,7 +7,7 @@ use fort_crypto::{
     NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
-    bootstrap_from_quorum, default_genesis_hash, start_rpc_server, start_sync_server,
+    bootstrap_from_quorum, default_genesis_hash, start_rpc_server, start_sync_server_with_upstream,
     BlockArchiver, FaucetConfig, FortNode, NodeConfig, NoopArchiver, PublicTxBody, RpcQueueConfig,
     S3ArchiveConfig, S3RequesterPaysArchiver, ShieldedTxBody, TestnetFaucet, TxBody, TxEnvelope,
     TxKind, TxWitness, DEFAULT_CHAIN_ID,
@@ -158,9 +158,12 @@ enum Commands {
         /// Optional genesis faucet ML-DSA-65 seed hex (64 hex chars) funded at testnet genesis.
         #[arg(long, env = "FORT_FAUCET_SEED_HEX")]
         faucet_seed_hex: Option<String>,
-        /// Optional path to compiled FIR1 `.wasm`/`.solid` contract to deploy & initialize at testnet genesis.
+        /// Optional path to compiled FRC-20 / FIR1 `.wasm`/`.solid` contract to deploy & initialize at testnet genesis.
         #[arg(long, env = "FORT_FIR1_WASM")]
         fir1_wasm: Option<PathBuf>,
+        /// Comma-separated trusted validator `fort1...` addresses allowed to sign checkpoints & finality certs (`[P0-02]`).
+        #[arg(long, env = "FORT_TRUSTED_VALIDATORS", default_value = "")]
+        trusted_validators: String,
     },
 }
 
@@ -403,6 +406,7 @@ async fn main() -> Result<()> {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: Some(kp.address()),
                     nonce,
                     to: None,
                     value: 0,
@@ -535,17 +539,32 @@ async fn main() -> Result<()> {
             enable_faucet,
             faucet_seed_hex,
             fir1_wasm,
+            trusted_validators,
         } => {
             let role_norm = role.to_ascii_lowercase();
             let provider: Arc<dyn StateProvider> = match db {
                 Some(path) => Arc::new(SqliteStateProvider::open(path)?),
                 None => Arc::new(MemoryStateProvider::new()),
             };
-            let mut cfg = NodeConfig::devnet_default()?;
+            // Shared network roles (`validator`, `rpc`, `follower`) strictly disable mock shielded proofs (`[P0-01]`)!
+            let mut cfg = if role_norm == "full" {
+                NodeConfig::devnet_default()?
+            } else {
+                NodeConfig::shared_network_default()?
+            };
             cfg.slot_interval = Duration::from_millis(slot_ms);
             if stateless || role_norm == "validator" {
-                // Root consensus Fargate nodes do NOT retain historical blocks in RAM!
-                cfg.max_retained_blocks = 0;
+                // Keep a tiny 128-block ring (~2 MiB) for incremental `/sync/delta` followers (`[P1-13]`, `[P1-06]`),
+                // while S3 Requester-Pays archives full history off-node.
+                cfg.max_retained_blocks = 128;
+            }
+            if !trusted_validators.trim().is_empty() {
+                for s in trusted_validators.split(',') {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        cfg.trusted_validators.push(Address::parse(t)?);
+                    }
+                }
             }
             if let Some(seed_hex) = validator_seed_hex {
                 let seed = hex::decode(seed_hex.trim())?;
@@ -574,15 +593,23 @@ async fn main() -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .collect();
 
+            let trusted_opt: Option<Vec<Address>> = if node.trusted_validators().is_empty() {
+                None
+            } else {
+                Some(node.trusted_validators().to_vec())
+            };
             if !peers.is_empty() {
                 tracing::info!(
-                    "Bootstrapping live state from {} consensus peer(s) (min_quorum={})...",
+                    "Bootstrapping live state from {} consensus peer(s) (min_quorum={}, trusted_set={})...",
                     peers.len(),
-                    min_quorum
+                    min_quorum,
+                    trusted_opt.as_ref().map(|v| v.len()).unwrap_or(0)
                 );
                 let mut attempts = 0u32;
                 let ckpt = loop {
-                    match bootstrap_from_quorum(&node, &peers, None, min_quorum).await {
+                    match bootstrap_from_quorum(&node, &peers, trusted_opt.as_deref(), min_quorum)
+                        .await
+                    {
                         Ok(c) => break c,
                         Err(e) if attempts < 30 => {
                             attempts += 1;
@@ -640,6 +667,7 @@ async fn main() -> Result<()> {
                                 read_set: vec![],
                                 write_set: vec![],
                                 kind: TxKind::Public(PublicTxBody {
+                                    sender: Some(faucet_kp.address()),
                                     nonce: 0,
                                     to: None,
                                     value: 0,
@@ -650,6 +678,12 @@ async fn main() -> Result<()> {
                         )?;
                         node.submit_tx(deploy_tx)?;
                         let blk = node.produce_block_now().await?;
+                        if !blk.receipts.first().map(|r| r.success).unwrap_or(false) {
+                            anyhow::bail!(
+                                "genesis FRC-20 deployment failed: {:?}",
+                                blk.receipts.first().map(|r| &r.status)
+                            );
+                        }
                         if let Some(addr) = blk.receipts[0].deployed_contract {
                             // 1. Initialize core FRC-20 ("Fortitude Test Token", "tFRC20", 18 decimals, SVG iconUrl, 1M uint256 initial supply)
                             let mut init_pl = Vec::new();
@@ -682,6 +716,7 @@ async fn main() -> Result<()> {
                                     read_set: vec![],
                                     write_set: vec![],
                                     kind: TxKind::Public(PublicTxBody {
+                                        sender: Some(faucet_kp.address()),
                                         nonce: 1,
                                         to: Some(addr),
                                         value: 0,
@@ -691,7 +726,13 @@ async fn main() -> Result<()> {
                                 &faucet_kp,
                             )?;
                             node.submit_tx(init_tx)?;
-                            let _ = node.produce_block_now().await?;
+                            let init_blk = node.produce_block_now().await?;
+                            if !init_blk.receipts.first().map(|r| r.success).unwrap_or(false) {
+                                anyhow::bail!(
+                                    "genesis FRC-20 init failed: {:?}",
+                                    init_blk.receipts.first().map(|r| &r.status)
+                                );
+                            }
 
                             // 2. Configure separate non-standard Testnet Faucet extension (1,000 tFRC20 uint256 drip, 2-block cooldown)
                             let mut cfg_pl = Vec::with_capacity(44);
@@ -711,6 +752,7 @@ async fn main() -> Result<()> {
                                     read_set: vec![],
                                     write_set: vec![],
                                     kind: TxKind::Public(PublicTxBody {
+                                        sender: Some(faucet_kp.address()),
                                         nonce: 2,
                                         to: Some(addr),
                                         value: 0,
@@ -720,10 +762,17 @@ async fn main() -> Result<()> {
                                 &faucet_kp,
                             )?;
                             node.submit_tx(cfg_tx)?;
-                            let _ = node.produce_block_now().await?;
+                            let cfg_blk = node.produce_block_now().await?;
+                            if !cfg_blk.receipts.first().map(|r| r.success).unwrap_or(false) {
+                                anyhow::bail!(
+                                    "genesis FRC-20 configureFaucet failed: {:?}",
+                                    cfg_blk.receipts.first().map(|r| &r.status)
+                                );
+                            }
                             tracing::info!(
-                                "Deployed & initialized genesis FRC-20 (tFRC20) + testnet faucet ext at {}",
-                                addr.to_bech32m()
+                                "Deployed, verified & initialized genesis FRC-20 (tFRC20) + testnet faucet ext at {} (code_hash={})",
+                                addr.to_bech32m(),
+                                hex::encode(prepared.code_hash)
                             );
                             fir1_addr = Some(addr);
                         }
@@ -761,21 +810,31 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Start role-appropriate servers:
-            // - `validator`: Consensus sync ONLY + block producer (PUBLIC RPC STRICTLY OFF!)
-            // - `rpc`: Public rate-limited RPC + optional faucet + periodic follower sync from root peers!
-            // - `full`: Both sync + public RPC + block producer (devnet).
-            let producer = if role_norm == "validator" || role_norm == "full" {
+            // Start role-appropriate servers (`[P0-02]`):
+            // - Primary leader (`validator` with NO `bootstrap_peers`, or `full`): produces canonical blocks!
+            // - Attesting replica validator (`validator` WITH `bootstrap_peers`): does NOT run a conflicting
+            //   independent producer — streams verified delta blocks from the leader and co-signs checkpoints!
+            // - `rpc`: Public rate-limited RPC + optional faucet + incremental delta sync + upstream tx relay!
+            let is_primary_producer =
+                role_norm == "full" || (role_norm == "validator" && peers.is_empty());
+            let producer = if is_primary_producer {
                 Some(node.start_block_producer(false))
             } else {
                 None
             };
 
             let sync_srv = if role_norm == "validator" || role_norm == "full" {
-                let s = start_sync_server(node.clone(), sync_bind, 512).await?;
+                let upstream = if is_primary_producer {
+                    Vec::new()
+                } else {
+                    peers.clone()
+                };
+                let s =
+                    start_sync_server_with_upstream(node.clone(), sync_bind, 512, upstream).await?;
                 tracing::info!(
-                    "Fortitude v0.1.2 consensus sync listening on http://{} (public_rpc={})",
+                    "Fortitude v0.2.0 consensus sync listening on http://{} (leader={}, public_rpc={})",
                     s.local_addr(),
+                    is_primary_producer,
                     role_norm != "validator"
                 );
                 Some(s)
@@ -783,16 +842,30 @@ async fn main() -> Result<()> {
                 None
             };
 
-            // Spawn a lightweight follower sync task pulling verified checkpoints from upstream root peers
-            // (active for both `--role rpc` and replica `--role validator` nodes in a multi-node quorum).
+            // Incremental delta sync loop (with explicit error logging — `[P1-13]`):
             let follower_handle = if !peers.is_empty() {
                 let n = node.clone();
                 let p = peers.clone();
+                let tv = trusted_opt.clone();
                 Some(tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                    let mut consecutive_errs = 0u32;
                     loop {
                         ticker.tick().await;
-                        let _ = bootstrap_from_quorum(&n, &p, None, min_quorum).await;
+                        match bootstrap_from_quorum(&n, &p, tv.as_deref(), min_quorum).await {
+                            Ok(_) => {
+                                consecutive_errs = 0;
+                            }
+                            Err(e) => {
+                                consecutive_errs = consecutive_errs.saturating_add(1);
+                                if consecutive_errs == 1 || consecutive_errs % 20 == 0 {
+                                    tracing::warn!(
+                                        consecutive_errs,
+                                        "incremental follower sync error: {e}"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }))
             } else {
@@ -813,7 +886,7 @@ async fn main() -> Result<()> {
                 )
                 .await?;
                 tracing::info!(
-                    "Fortitude v0.1.2 public rate-limited RPC listening on http://{} (slot={}ms, validator={})",
+                    "Fortitude v0.2.0 public rate-limited RPC listening on http://{} (slot={}ms, validator={})",
                     r.local_addr(),
                     slot_ms,
                     node.validator_address().to_bech32m()
@@ -821,7 +894,8 @@ async fn main() -> Result<()> {
                 Some(r)
             } else {
                 tracing::info!(
-                    "Fortitude v0.1.2 ROOT VALIDATOR active (public RPC DISABLED, stateless=true, validator={})",
+                    "Fortitude v0.2.0 ROOT VALIDATOR active (public RPC DISABLED, leader={}, validator={})",
+                    is_primary_producer,
                     node.validator_address().to_bech32m()
                 );
                 None

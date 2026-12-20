@@ -64,7 +64,8 @@ impl S3ArchiveConfig {
         let secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default();
         let session_token = std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
         let endpoint_override = std::env::var("FORT_ARCHIVE_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
-        let prefix = std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.1.2".into());
+        let prefix =
+            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.2.0".into());
         Some(Self {
             bucket,
             region,
@@ -77,12 +78,22 @@ impl S3ArchiveConfig {
         })
     }
 
-    pub fn block_object_key(&self, chain_id: u64, height: u64) -> String {
-        format!("{}/blocks/{chain_id}/{height:012}.block.json.gz", self.prefix.trim_matches('/'))
+    /// Immutable content-addressed block object key binding `chain_id`, `height`, and `block_hash`
+    /// prefix so conflicting producers never overwrite each other's archived blocks (`[P1-13]`).
+    pub fn block_object_key(&self, chain_id: u64, height: u64, block_hash: &[u8; 32]) -> String {
+        let hash8 = hex::encode(&block_hash[..4]);
+        format!(
+            "{}/blocks/{chain_id}/{height:012}-{hash8}.block.json.gz",
+            self.prefix.trim_matches('/')
+        )
     }
 
-    pub fn header_object_key(&self, chain_id: u64, height: u64) -> String {
-        format!("{}/headers/{chain_id}/{height:012}.header.json", self.prefix.trim_matches('/'))
+    pub fn header_object_key(&self, chain_id: u64, height: u64, block_hash: &[u8; 32]) -> String {
+        let hash8 = hex::encode(&block_hash[..4]);
+        format!(
+            "{}/headers/{chain_id}/{height:012}-{hash8}.header.json",
+            self.prefix.trim_matches('/')
+        )
     }
 
     fn host_and_url(&self, key: &str) -> (String, String) {
@@ -100,33 +111,98 @@ impl S3ArchiveConfig {
     }
 }
 
-/// Asynchronous background S3 Requester-Pays block archiver with bounded channel backpressure
-/// so slow S3 uploads can never stall sub-second 250–500ms consensus slots.
+/// Asynchronous background S3 Requester-Pays block archiver with durable retry backlog
+/// (persists failed/pending blocks to `FORT_ARCHIVE_BACKLOG_DIR` if set and retries with backoff
+/// instead of silently dropping notifications — `[P1-13]`).
 pub struct S3RequesterPaysArchiver {
     tx: tokio::sync::mpsc::Sender<Block>,
+    backlog_dir: Option<std::path::PathBuf>,
 }
 
 impl S3RequesterPaysArchiver {
     pub fn spawn(cfg: S3ArchiveConfig) -> Arc<Self> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Block>(256);
+        let backlog_dir = std::env::var("FORT_ARCHIVE_BACKLOG_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        if let Some(ref dir) = backlog_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Block>(1024);
+        let worker_backlog = backlog_dir.clone();
         tokio::spawn(async move {
-            while let Some(block) = rx.recv().await {
-                if let Err(e) = upload_block_to_s3(&cfg, &block).await {
-                    tracing::warn!(
-                        height = block.header.height,
-                        "S3 block archive upload failed: {e}"
-                    );
+            let mut retry_queue: std::collections::VecDeque<(Block, u32)> =
+                std::collections::VecDeque::new();
+            // Replay any persisted backlog files from disk on restart!
+            if let Some(ref dir) = worker_backlog {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    let mut paths: Vec<std::path::PathBuf> =
+                        entries.flatten().map(|e| e.path()).collect();
+                    paths.sort();
+                    for p in paths {
+                        if let Ok(gz) = std::fs::read(&p) {
+                            if let Ok(blk) = decode_archived_block_gz(&gz) {
+                                retry_queue.push_back((blk, 0));
+                            }
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+            let mut retry_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    maybe_blk = rx.recv() => {
+                        let Some(block) = maybe_blk else { break };
+                        if let Err(e) = upload_block_to_s3(&cfg, &block).await {
+                            tracing::warn!(height = block.header.height, "S3 archive upload failed; queuing retry: {e}");
+                            if retry_queue.len() < 512 {
+                                retry_queue.push_back((block, 1));
+                            }
+                        } else if let Some(ref dir) = worker_backlog {
+                            let h = block.header.block_hash();
+                            let p = dir.join(format!("{:012}-{}.block.json.gz", block.header.height, hex::encode(&h[..4])));
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    _ = retry_tick.tick(), if !retry_queue.is_empty() => {
+                        if let Some((blk, attempts)) = retry_queue.pop_front() {
+                            if let Err(e) = upload_block_to_s3(&cfg, &blk).await {
+                                if attempts < 10 {
+                                    tracing::warn!(height = blk.header.height, attempts, "S3 archive retry failed: {e}");
+                                    retry_queue.push_back((blk, attempts + 1));
+                                } else {
+                                    tracing::error!(height = blk.header.height, "S3 archive exhausted retries; keeping backlog file if enabled");
+                                }
+                            } else if let Some(ref dir) = worker_backlog {
+                                let h = blk.header.block_hash();
+                                let p = dir.join(format!("{:012}-{}.block.json.gz", blk.header.height, hex::encode(&h[..4])));
+                                let _ = std::fs::remove_file(p);
+                            }
+                        }
+                    }
                 }
             }
         });
-        Arc::new(Self { tx })
+        Arc::new(Self { tx, backlog_dir })
     }
 }
 
 impl BlockArchiver for S3RequesterPaysArchiver {
     fn enqueue_block(&self, block: Block) {
+        if let Some(ref dir) = self.backlog_dir {
+            if let Ok(gz) = encode_archived_block_gz(&block) {
+                let h = block.header.block_hash();
+                let p = dir.join(format!(
+                    "{:012}-{}.block.json.gz",
+                    block.header.height,
+                    hex::encode(&h[..4])
+                ));
+                let _ = std::fs::write(p, gz);
+            }
+        }
         if let Err(e) = self.tx.try_send(block) {
-            tracing::warn!("S3 archive queue full; dropping block archival notification: {e}");
+            tracing::warn!("S3 archive channel full (persisted to backlog if configured): {e}");
         }
     }
 }
@@ -276,7 +352,8 @@ pub fn build_sigv4_s3_request(
 
 async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> {
     let gz = encode_archived_block_gz(block)?;
-    let key = cfg.block_object_key(block.header.chain_id, block.header.height);
+    let block_hash = block.header.block_hash();
+    let key = cfg.block_object_key(block.header.chain_id, block.header.height, &block_hash);
     // Note: HTTP/1 client works directly for local/HTTP S3-compatible endpoints;
     // for AWS HTTPS endpoints in Fargate, invoke `aws s3 cp` or TLS-enabled client.
     if cfg

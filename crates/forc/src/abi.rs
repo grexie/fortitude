@@ -66,6 +66,43 @@ pub fn public_getter_signature(sv: &StateVarDecl) -> (Vec<Type>, Type) {
     (keys, cur.clone())
 }
 
+/// Verifies that `contract` implements EVERY method declared in each base interface in `contract.bases`
+/// before advertising its FRC-165 interface ID (`[P1-07]`).
+pub fn verify_interface_conformance(unit: &SourceUnit, contract: &ContractDecl) -> anyhow::Result<()> {
+    let mut implemented_sigs = std::collections::HashSet::new();
+    // Auto-synthesized FRC-165
+    implemented_sigs.insert("supportsInterface(bytes4)".to_string());
+    for sv in &contract.state_vars {
+        if sv.visibility == Visibility::Public {
+            let (keys, _) = public_getter_signature(sv);
+            implemented_sigs.insert(canonical_signature(&sv.name, &keys));
+        }
+    }
+    for f in &contract.functions {
+        if matches!(f.sig.visibility, Visibility::External | Visibility::Public) {
+            let tys: Vec<Type> = f.sig.params.iter().map(|p| p.ty.clone()).collect();
+            implemented_sigs.insert(canonical_signature(&f.sig.name, &tys));
+        }
+    }
+    for base in &contract.bases {
+        if let Some(iface) = unit.interfaces.iter().find(|i| &i.name == base) {
+            for f in &iface.functions {
+                let tys: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+                let sig = canonical_signature(&f.name, &tys);
+                if !implemented_sigs.contains(&sig) {
+                    anyhow::bail!(
+                        "contract `{}` declares `is {}` but does not implement `{}`",
+                        contract.name,
+                        base,
+                        sig
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> ContractAbi {
     let mut entries = Vec::new();
 

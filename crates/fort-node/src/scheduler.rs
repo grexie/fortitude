@@ -77,14 +77,22 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             }
         }
         TxKind::Public(p) => {
-            if let TxWitness::PqSig { pubkey, .. } = &tx.witness {
+            if let Some(sender) = p.sender {
+                writes.insert(ResourceKey::Account(sender));
+            } else if let TxWitness::PqSig { pubkey, .. } = &tx.witness {
                 writes.insert(ResourceKey::Account(Address::from_pubkey(pubkey)));
             }
             if let Some(to) = p.to {
-                writes.insert(ResourceKey::Account(to));
-                if !p.data.is_empty() && tx.body.read_set.is_empty() && tx.body.write_set.is_empty()
-                {
+                if p.data.is_empty() || p.value > 0 {
+                    // Native value transfer or value-bearing call mutates target balance.
+                    writes.insert(ResourceKey::Account(to));
+                } else if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
+                    // Unrestricted contract call locks target storage & account conservatively.
                     writes.insert(ResourceKey::ContractWhole(to));
+                    writes.insert(ResourceKey::Account(to));
+                } else {
+                    // Zero-value key-scoped contract call only reads target contract metadata.
+                    reads.insert(ResourceKey::Account(to));
                 }
             }
         }
@@ -93,108 +101,94 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
     TxFootprint { reads, writes }
 }
 
-#[derive(Default)]
-struct ConflictIndex {
-    reads: HashSet<ResourceKey>,
-    writes: HashSet<ResourceKey>,
-    read_storage_contracts: HashSet<Address>,
-    write_storage_contracts: HashSet<Address>,
-    whole_contracts: HashSet<Address>,
-}
-
-impl ConflictIndex {
-    fn clear(&mut self) {
-        self.reads.clear();
-        self.writes.clear();
-        self.read_storage_contracts.clear();
-        self.write_storage_contracts.clear();
-        self.whole_contracts.clear();
-    }
-
-    fn conflicts_with(&self, fp: &TxFootprint) -> bool {
-        for w in &fp.writes {
-            if self.writes.contains(w) || self.reads.contains(w) {
-                return true;
-            }
-            match w {
-                ResourceKey::ContractWhole(c) => {
-                    if self.read_storage_contracts.contains(c)
-                        || self.write_storage_contracts.contains(c)
-                    {
-                        return true;
-                    }
-                }
-                ResourceKey::ContractStorage(c, _) => {
-                    if self.whole_contracts.contains(c) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        for r in &fp.reads {
-            if self.writes.contains(r) {
-                return true;
-            }
-            if let ResourceKey::ContractStorage(c, _) = r {
-                if self.whole_contracts.contains(c) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn insert(&mut self, fp: &TxFootprint) {
-        for r in &fp.reads {
-            if let ResourceKey::ContractStorage(c, _) = r {
-                self.read_storage_contracts.insert(*c);
-            }
-            self.reads.insert(r.clone());
-        }
-        for w in &fp.writes {
-            match w {
-                ResourceKey::ContractWhole(c) => {
-                    self.whole_contracts.insert(*c);
-                }
-                ResourceKey::ContractStorage(c, _) => {
-                    self.write_storage_contracts.insert(*c);
-                }
-                _ => {}
-            }
-            self.writes.insert(w.clone());
-        }
-    }
-}
-
 /// Partitions a list of transaction indices into conflict-free parallel execution waves
-/// in linear `O(T * K)` per-wave time via inverted conflict indices (`[P-06]`),
-/// preserving strict deterministic ordering for conflicting transactions.
+/// in single-pass `O(N * K)` time (eliminating quadratic rescanning on hot targets — `[P1-12]`),
+/// preserving strict deterministic ordering for every conflicting pair of transactions.
 pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
-    let footprints: Vec<TxFootprint> = txs.iter().map(compute_footprint).collect();
+    if txs.is_empty() {
+        return Vec::new();
+    }
     let mut waves: Vec<Vec<usize>> = Vec::new();
-    let mut unplaced: Vec<usize> = (0..txs.len()).collect();
-    let mut wave_idx = ConflictIndex::default();
-    let mut blocked_idx = ConflictIndex::default();
+    // Watermark maps track the latest wave index (1-based; 0 = none yet) that read/wrote each resource.
+    let mut last_write: HashMap<ResourceKey, usize> = HashMap::new();
+    let mut last_read: HashMap<ResourceKey, usize> = HashMap::new();
+    let mut contract_last_whole_write: HashMap<Address, usize> = HashMap::new();
+    let mut contract_last_key_write: HashMap<Address, usize> = HashMap::new();
+    let mut contract_last_key_read: HashMap<Address, usize> = HashMap::new();
 
-    while !unplaced.is_empty() {
-        wave_idx.clear();
-        blocked_idx.clear();
-        let mut wave: Vec<usize> = Vec::new();
-        let mut next_unplaced: Vec<usize> = Vec::new();
+    for (idx, tx) in txs.iter().enumerate() {
+        let fp = compute_footprint(tx);
+        let mut earliest_wave_1based: usize = 1;
 
-        for idx in unplaced {
-            let fp = &footprints[idx];
-            if !wave_idx.conflicts_with(fp) && !blocked_idx.conflicts_with(fp) {
-                wave_idx.insert(fp);
-                wave.push(idx);
-            } else {
-                blocked_idx.insert(fp);
-                next_unplaced.push(idx);
+        for r in &fp.reads {
+            if let Some(&w) = last_write.get(r) {
+                earliest_wave_1based = earliest_wave_1based.max(w + 1);
+            }
+            if let ResourceKey::ContractStorage(c, _) = r {
+                if let Some(&w) = contract_last_whole_write.get(c) {
+                    earliest_wave_1based = earliest_wave_1based.max(w + 1);
+                }
             }
         }
-        waves.push(wave);
-        unplaced = next_unplaced;
+
+        for w_key in &fp.writes {
+            if let Some(&w) = last_write.get(w_key) {
+                earliest_wave_1based = earliest_wave_1based.max(w + 1);
+            }
+            if let Some(&r) = last_read.get(w_key) {
+                earliest_wave_1based = earliest_wave_1based.max(r + 1);
+            }
+            match w_key {
+                ResourceKey::ContractWhole(c) => {
+                    if let Some(&w) = contract_last_key_write.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(w + 1);
+                    }
+                    if let Some(&r) = contract_last_key_read.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(r + 1);
+                    }
+                    if let Some(&w) = contract_last_whole_write.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(w + 1);
+                    }
+                }
+                ResourceKey::ContractStorage(c, _) => {
+                    if let Some(&w) = contract_last_whole_write.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(w + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let wave_idx = earliest_wave_1based - 1;
+        if wave_idx >= waves.len() {
+            waves.resize_with(wave_idx + 1, Vec::new);
+        }
+        waves[wave_idx].push(idx);
+
+        // Update watermarks in O(K) — each transaction is visited EXACTLY ONCE!
+        for r in fp.reads {
+            if let ResourceKey::ContractStorage(c, _) = &r {
+                let e = contract_last_key_read.entry(*c).or_insert(0);
+                *e = (*e).max(earliest_wave_1based);
+            }
+            let e = last_read.entry(r).or_insert(0);
+            *e = (*e).max(earliest_wave_1based);
+        }
+        for w_key in fp.writes {
+            match &w_key {
+                ResourceKey::ContractWhole(c) => {
+                    let e = contract_last_whole_write.entry(*c).or_insert(0);
+                    *e = (*e).max(earliest_wave_1based);
+                }
+                ResourceKey::ContractStorage(c, _) => {
+                    let e = contract_last_key_write.entry(*c).or_insert(0);
+                    *e = (*e).max(earliest_wave_1based);
+                }
+                _ => {}
+            }
+            let e = last_write.entry(w_key).or_insert(0);
+            *e = (*e).max(earliest_wave_1based);
+        }
     }
 
     waves
@@ -243,13 +237,19 @@ pub struct PreVerifyOutcome {
 }
 
 /// Batch-verifies all PQ signatures & shielded proofs concurrently across host CPU cores.
+///
+/// Rejects `TxKind::Shielded` whenever `allow_devnet_mock_shielded == false` (`[P0-01]`)
+/// and verifies sender binding on v3 `PublicTxBody` (`[P1-05]`).
 pub fn parallel_pre_verify(
     txs: &[TxEnvelope],
     expected_chain_id: u64,
     expected_genesis_hash: [u8; 32],
     pq_fuel: &PqFuelSchedule,
+    max_tx_gas: u64,
+    allow_devnet_mock_shielded: bool,
 ) -> Vec<PreVerifyOutcome> {
     let verifier = DevnetMockShieldedEngine;
+    let gas_cap = max_tx_gas.min(MAX_TX_GAS).max(1);
     txs.par_iter()
         .map(|env| {
             if env.body.chain_id != expected_chain_id {
@@ -263,11 +263,11 @@ pub fn parallel_pre_verify(
                     public_sender: None,
                 };
             }
-            if env.body.gas_limit == 0 || env.body.gas_limit > MAX_TX_GAS {
+            if env.body.gas_limit == 0 || env.body.gas_limit > gas_cap {
                 return PreVerifyOutcome {
                     valid: false,
                     reason: Some(format!(
-                        "gas_limit {} out of bounds (1..={MAX_TX_GAS})",
+                        "gas_limit {} out of bounds (1..={gas_cap})",
                         env.body.gas_limit
                     )),
                     pq_fuel: 0,
@@ -276,6 +276,16 @@ pub fn parallel_pre_verify(
             }
             match (&env.body.kind, &env.witness) {
                 (TxKind::Shielded(s), TxWitness::Shielded(proof)) => {
+                    if !allow_devnet_mock_shielded {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some(
+                                "shielded transactions are disabled on shared v0.2.0 networks until production PQ-ZK verifier is activated".into(),
+                            ),
+                            pq_fuel: 0,
+                            public_sender: None,
+                        };
+                    }
                     if s.output_commitments.len() != s.encrypted_notes.len() {
                         return PreVerifyOutcome {
                             valid: false,
@@ -322,7 +332,7 @@ pub fn parallel_pre_verify(
                     }
                 }
                 (
-                    TxKind::Public(_),
+                    TxKind::Public(pub_body),
                     TxWitness::PqSig {
                         sig_alg,
                         pubkey,
@@ -334,6 +344,21 @@ pub fn parallel_pre_verify(
                         SigAlg::MlDsa87 => pq_fuel.ml_dsa_87_verify,
                         SigAlg::SlhDsaShake128f => pq_fuel.slh_dsa_verify,
                     };
+                    let derived_sender = Address::from_pubkey(pubkey);
+                    if let Some(declared) = pub_body.sender {
+                        if declared != derived_sender {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some(format!(
+                                    "public tx sender {} does not match witness pubkey address {}",
+                                    declared.to_bech32m(),
+                                    derived_sender.to_bech32m()
+                                )),
+                                pq_fuel: cost,
+                                public_sender: Some(derived_sender),
+                            };
+                        }
+                    }
                     let hash = env.body.tx_hash();
                     let ok = verify_signature(*sig_alg, pubkey, &hash, signature);
                     PreVerifyOutcome {
@@ -344,7 +369,7 @@ pub fn parallel_pre_verify(
                             Some(format!("invalid {} signature", sig_alg.as_str()))
                         },
                         pq_fuel: cost,
-                        public_sender: Some(Address::from_pubkey(pubkey)),
+                        public_sender: Some(derived_sender),
                     }
                 }
                 _ => PreVerifyOutcome {
@@ -378,9 +403,18 @@ pub async fn execute_block(
     provider: Arc<dyn StateProvider>,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
+    max_tx_gas: u64,
+    allow_devnet_mock_shielded: bool,
 ) -> Result<BlockExecutionOutput> {
     // Stage 1: Parallel PQ signature & shielded proof pre-verification on host threads.
-    let pre_verified = parallel_pre_verify(txs, chain_id, genesis_hash, vm.pq_fuel());
+    let pre_verified = parallel_pre_verify(
+        txs,
+        chain_id,
+        genesis_hash,
+        vm.pq_fuel(),
+        max_tx_gas,
+        allow_devnet_mock_shielded,
+    );
 
     // Stage 2: Partition into conflict-free parallel execution waves.
     let waves = partition_parallel_waves(txs);

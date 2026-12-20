@@ -215,7 +215,7 @@ fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
         .header("access-control-allow-origin", "*")
         .header("access-control-allow-methods", "GET, POST, OPTIONS")
         .header("access-control-allow-headers", "content-type, x-api-key")
-        .header("x-powered-by", "fort-node/v0.1.2")
+        .header("x-powered-by", "fort-node/v0.2.0")
         .body(Full::new(Bytes::from(bytes)))
         .unwrap()
 }
@@ -347,7 +347,7 @@ async fn handle_request(
     if method == Method::GET && path == "/healthz" {
         return json_response(
             StatusCode::OK,
-            json!({ "ok": true, "service": "fort-node-rpc", "version": "0.1.2" }),
+            json!({ "ok": true, "service": "fort-node-rpc", "version": "0.2.0" }),
         );
     }
 
@@ -469,6 +469,33 @@ async fn handle_request(
         };
     }
 
+    if method == Method::GET && path.starts_with("/tx-status/") {
+        let hash_hex = path["/tx-status/".len()..].trim_start_matches("0x");
+        let Ok(bytes) = hex::decode(hash_hex) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid tx hash hex" }));
+        };
+        let Ok(arr) = <[u8; 32]>::try_from(bytes) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "tx hash must be 32 bytes" }),
+            );
+        };
+        if let Some(r) = node.get_receipt(&arr) {
+            let state = if !r.success {
+                "failed"
+            } else if r.block_height <= node.finalized_height() {
+                "finalized"
+            } else {
+                "included"
+            };
+            return json_response(StatusCode::OK, json!({ "status": state, "receipt": r }));
+        }
+        if node.is_tx_pending(&arr) {
+            return json_response(StatusCode::OK, json!({ "status": "pending" }));
+        }
+        return json_response(StatusCode::OK, json!({ "status": "unknown" }));
+    }
+
     if method == Method::GET && path.starts_with("/account/") {
         let addr_str = &path["/account/".len()..];
         let Ok(addr) = Address::parse(addr_str) else {
@@ -500,8 +527,17 @@ async fn handle_request(
         let Ok(key_bytes) = hex::decode(key_hex.trim_start_matches("0x")) else {
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid key hex" }));
         };
+        let roots = node.state_roots().ok();
+        let height = node.latest_height();
         return match node.get_storage(&addr, &key_bytes) {
-            Ok(val) => json_response(StatusCode::OK, json!({ "value_hex": val.map(hex::encode) })),
+            Ok(val) => json_response(
+                StatusCode::OK,
+                json!({
+                    "value_hex": val.map(hex::encode),
+                    "height": height,
+                    "state_root": roots.map(|r| hex::encode(r.state_root)),
+                }),
+            ),
             Err(e) => {
                 json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))
             }
@@ -567,6 +603,64 @@ async fn handle_request(
         };
     }
 
+    if method == Method::POST && path == "/call" {
+        let collected = match Limited::new(req.into_body(), 256 * 1024).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": "call payload too large" }),
+                );
+            }
+        };
+        let v: Value = match serde_json::from_slice(&collected) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("invalid call json: {e}") }),
+                );
+            }
+        };
+        let Some(to_s) = v.get("to").and_then(|x| x.as_str()) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "missing `to` contract address" }));
+        };
+        let Ok(contract) = Address::parse(to_s) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid `to` contract address" }));
+        };
+        let data_hex = v.get("data_hex").and_then(|x| x.as_str()).unwrap_or("");
+        let Ok(payload) = hex::decode(data_hex.trim_start_matches("0x")) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid `data_hex`" }));
+        };
+        let caller_tag: [u8; 32] = match v.get("caller_tag_hex").and_then(|x| x.as_str()) {
+            Some(h) if !h.is_empty() => {
+                let Ok(b) = hex::decode(h.trim_start_matches("0x")) else {
+                    return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid `caller_tag_hex`" }));
+                };
+                match <[u8; 32]>::try_from(b) {
+                    Ok(arr) => arr,
+                    Err(_) => {
+                        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "caller_tag_hex must be 32 bytes" }));
+                    }
+                }
+            }
+            _ => [0u8; 32],
+        };
+        let height = node.latest_height();
+        let state_root = node.state_roots().ok().map(|r| hex::encode(r.state_root));
+        return match node.call_contract_readonly(contract, caller_tag, payload).await {
+            Ok(out) => json_response(
+                StatusCode::OK,
+                json!({
+                    "output_hex": hex::encode(out),
+                    "height": height,
+                    "state_root": state_root,
+                }),
+            ),
+            Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+        };
+    }
+
     if method == Method::POST && (path == "/tx" || path == "/rpc") {
         // Streaming byte-capped body read (`[H-02]`): stops reading immediately once `max_body_bytes`
         // is exceeded instead of buffering multi-gigabyte bodies into RAM.
@@ -599,27 +693,12 @@ async fn handle_request(
                     );
                 }
             };
-            // In `--role rpc`, relay validated txs upstream to root consensus validators!
-            if !policy.upstream_sync_peers.is_empty() {
-                for peer in &policy.upstream_sync_peers {
-                    if let Ok(hash) = crate::sync::relay_tx_to_peer(peer, &env).await {
-                        return json_response(
-                            StatusCode::ACCEPTED,
-                            json!({ "tx_hash": hex::encode(hash), "relayed": true }),
-                        );
-                    }
-                }
-                return json_response(
-                    StatusCode::BAD_GATEWAY,
-                    json!({ "error": "failed to relay transaction to upstream consensus peers" }),
-                );
-            }
-            return match node.submit_tx(env) {
-                Ok(hash) => json_response(
+            return match submit_or_relay_tx(&node, &policy, env).await {
+                Ok((hash, relayed)) => json_response(
                     StatusCode::ACCEPTED,
-                    json!({ "tx_hash": hex::encode(hash) }),
+                    json!({ "tx_hash": hex::encode(hash), "relayed": relayed, "status": "pending" }),
                 ),
-                Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+                Err((status, msg)) => json_response(status, json!({ "error": msg })),
             };
         }
 
@@ -650,6 +729,35 @@ async fn handle_request(
     json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" }))
 }
 
+async fn submit_or_relay_tx(
+    node: &FortNode,
+    policy: &RpcRuntimePolicy,
+    env: TxEnvelope,
+) -> std::result::Result<([u8; 32], bool), (StatusCode, String)> {
+    // Always validate chain_id, gas bounds, size, sender binding, and mock-shielded gate locally first!
+    if !policy.upstream_sync_peers.is_empty() {
+        let active = node.active_protocol_params(node.latest_height() + 1);
+        let allow_shielded = node.allow_devnet_mock_shielded() && !active.require_stark_proofs;
+        if matches!(env.body.kind, crate::types::TxKind::Shielded(_)) && !allow_shielded {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "shielded transactions are disabled on shared v0.2.0 networks until production PQ-ZK verifier is activated".into(),
+            ));
+        }
+        let mut last_err = "failed to relay transaction to upstream consensus peers".to_string();
+        for peer in &policy.upstream_sync_peers {
+            match crate::sync::relay_tx_to_peer(peer, &env).await {
+                Ok(hash) => return Ok((hash, true)),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        return Err((StatusCode::BAD_GATEWAY, last_err));
+    }
+    node.submit_tx(env)
+        .map(|h| (h, false))
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 async fn dispatch_json_rpc(
     node: &FortNode,
     policy: &RpcRuntimePolicy,
@@ -677,8 +785,37 @@ async fn dispatch_json_rpc(
             };
             let env: TxEnvelope =
                 serde_json::from_value(tx_val).map_err(|e| format!("invalid tx: {e}"))?;
-            let hash = node.submit_tx(env).map_err(|e| e.to_string())?;
-            Ok(json!({ "tx_hash": hex::encode(hash) }))
+            // Use the EXACT same unified submission/relay service as REST `POST /tx` (`[P1-06]`)!
+            let (hash, relayed) = submit_or_relay_tx(node, policy, env)
+                .await
+                .map_err(|(_, msg)| msg)?;
+            Ok(json!({ "tx_hash": hex::encode(hash), "relayed": relayed, "status": "pending" }))
+        }
+        "fort_call" => {
+            let obj = if params.is_array() {
+                params.get(0).cloned().unwrap_or(Value::Null)
+            } else {
+                params
+            };
+            let to_s = obj
+                .get("to")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `to`".to_string())?;
+            let contract = Address::parse(to_s).map_err(|e| e.to_string())?;
+            let data_hex = obj.get("data_hex").and_then(|v| v.as_str()).unwrap_or("");
+            let payload = hex::decode(data_hex.trim_start_matches("0x")).map_err(|e| e.to_string())?;
+            let caller_tag: [u8; 32] = match obj.get("caller_tag_hex").and_then(|v| v.as_str()) {
+                Some(h) if !h.is_empty() => hex::decode(h.trim_start_matches("0x"))
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "caller_tag_hex must be 32 bytes".to_string())?,
+                _ => [0u8; 32],
+            };
+            let out = node
+                .call_contract_readonly(contract, caller_tag, payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "output_hex": hex::encode(out), "height": node.latest_height() }))
         }
         "fort_produceBlock" => {
             if !policy.enable_dev_produce_block {

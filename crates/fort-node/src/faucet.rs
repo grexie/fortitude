@@ -81,13 +81,20 @@ impl TestnetFaucet {
     }
 
     pub fn info(&self) -> serde_json::Value {
+        let code_hash_hex = self
+            .cfg
+            .fir1_contract
+            .and_then(|addr| self.node.get_account(&addr).ok())
+            .and_then(|acct| acct.code_hash)
+            .map(hex::encode);
         serde_json::json!({
             "enabled": true,
-            "network": "fortitude-testnet-v0.1.2",
+            "network": "fortitude-testnet-v0.2.0",
             "chain_id": self.node.chain_id(),
             "faucet_address": self.cfg.faucet_key.address().to_bech32m(),
             "fort_drip_amount": self.cfg.fort_drip_amount.to_string(),
             "frc20_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
+            "frc20_code_hash": code_hash_hex,
             "fir1_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
             "cooldown_seconds": self.cfg.cooldown.as_secs(),
         })
@@ -116,6 +123,13 @@ impl TestnetFaucet {
 
         match asset_upper.as_str() {
             "FORT_SHIELDED" | "SHIELDED" => {
+                // Followers MUST NEVER mutate local ledger state independently (`[P1-06]`),
+                // and shared builds disable mock shielded notes (`[P0-01]`).
+                if !self.cfg.upstream_sync_peers.is_empty() || !self.node.allow_devnet_mock_shielded() {
+                    bail!(
+                        "FORT_SHIELDED faucet is disabled on shared/follower nodes (mock shielded notes are local devnet-only; use asset \"FORT\" or \"FRC20\")"
+                    );
+                }
                 let pay_addr = req
                     .shielded_address
                     .ok_or_else(|| anyhow!("missing shielded_address JSON for FORT_SHIELDED drip"))?;
@@ -172,6 +186,7 @@ impl TestnetFaucet {
                         read_set: vec![],
                         write_set: vec![],
                         kind: TxKind::Public(PublicTxBody {
+                            sender: Some(self.cfg.faucet_key.address()),
                             nonce: acct.nonce,
                             to: Some(contract),
                             value: 0,
@@ -209,6 +224,7 @@ impl TestnetFaucet {
                         read_set: vec![],
                         write_set: vec![],
                         kind: TxKind::Public(PublicTxBody {
+                            sender: Some(self.cfg.faucet_key.address()),
                             nonce: acct.nonce,
                             to: Some(dest),
                             value: self.cfg.fort_drip_amount,

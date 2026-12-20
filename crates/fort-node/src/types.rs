@@ -76,9 +76,14 @@ pub struct ShieldedTxBody {
     pub payload: Vec<u8>,
 }
 
-/// Optional transparent account-based transaction body (used for validator/bootstrap/admin flows).
+/// Transparent account-based transaction body (v3 binds verified `sender` directly into the signed
+/// body & transaction ID so independent accounts never collide on tx_hash — `[P1-05]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicTxBody {
+    /// Verified sender address bound into `fort:tx:body:v3:` signing & lookup hash (`[P1-05]`).
+    /// `None` is only accepted for legacy v2 test fixtures where `TxEnvelope::tx_hash` still binds signer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Address>,
     pub nonce: u64,
     pub to: Option<Address>,
     pub value: u128,
@@ -114,9 +119,17 @@ impl TxBody {
 
     /// Computes canonical binary SHA3-256 signing & identifier digest of this transaction body
     /// (zero JSON serialization in consensus hashing — `[L-03]`).
+    ///
+    /// Public v3 transactions (`sender: Some(addr)`) use domain separator `fort:tx:body:v3:` and
+    /// bind `sender` directly into the signed hash & receipt ID (`[P1-05]`).
     pub fn tx_hash(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(b"fort:tx:body:v2:");
+        let mut buf = Vec::with_capacity(288);
+        let is_v3_public = matches!(&self.kind, TxKind::Public(p) if p.sender.is_some());
+        if is_v3_public {
+            buf.extend_from_slice(b"fort:tx:body:v3:");
+        } else {
+            buf.extend_from_slice(b"fort:tx:body:v2:");
+        }
         buf.extend_from_slice(&self.chain_id.to_le_bytes());
         buf.extend_from_slice(&self.gas_limit.to_le_bytes());
         buf.extend_from_slice(&self.gas_price.to_le_bytes());
@@ -163,6 +176,9 @@ impl TxBody {
             }
             TxKind::Public(p) => {
                 buf.push(2);
+                if let Some(sender) = p.sender {
+                    buf.extend_from_slice(sender.as_bytes());
+                }
                 buf.extend_from_slice(&p.nonce.to_le_bytes());
                 match p.to {
                     Some(addr) => {
@@ -262,8 +278,21 @@ pub struct TxEnvelope {
 }
 
 impl TxEnvelope {
+    /// Returns the unique sender-bound transaction ID (`[P1-05]`).
+    /// For v3 public transactions (`sender: Some(addr)`), `body.tx_hash()` already binds `sender`.
+    /// For legacy v2 envelopes without `sender`, binds `Address::from_pubkey(pubkey)` so two
+    /// distinct buyers can NEVER collide on tx_hash or receipt lookup.
     pub fn tx_hash(&self) -> [u8; 32] {
-        self.body.tx_hash()
+        match (&self.body.kind, &self.witness) {
+            (TxKind::Public(p), TxWitness::PqSig { pubkey, .. }) if p.sender.is_none() => {
+                let mut buf = Vec::with_capacity(80);
+                buf.extend_from_slice(b"fort:tx:env:v2:");
+                buf.extend_from_slice(&self.body.tx_hash());
+                buf.extend_from_slice(Address::from_pubkey(pubkey).as_bytes());
+                sha3_256(&buf)
+            }
+            _ => self.body.tx_hash(),
+        }
     }
 
     /// Computes exact wire byte size in `O(1)` without JSON allocation (`[P-04]`).
@@ -312,8 +341,14 @@ impl TxEnvelope {
         sz
     }
 
-    /// Signs a transparent `PublicTxBody` with `keypair` (ML-DSA-65 / ML-DSA-87 / SLH-DSA).
-    pub fn sign_public(body: TxBody, keypair: &PqKeypair) -> anyhow::Result<Self> {
+    /// Signs a transparent `PublicTxBody` with `keypair` (ML-DSA-65 / ML-DSA-87 / SLH-DSA),
+    /// binding `sender = Some(keypair.address())` into the canonical `fort:tx:body:v3:` digest (`[P1-05]`).
+    pub fn sign_public(mut body: TxBody, keypair: &PqKeypair) -> anyhow::Result<Self> {
+        if let TxKind::Public(ref mut p) = body.kind {
+            if p.sender.is_none() {
+                p.sender = Some(keypair.address());
+            }
+        }
         let hash = body.tx_hash();
         let signature = keypair.sign(&hash)?;
         Ok(Self {
@@ -434,6 +469,19 @@ impl BlockHeader {
 
     pub fn block_hash(&self) -> [u8; 32] {
         self.signing_digest()
+    }
+
+    pub fn verify_proposer_sig(&self) -> bool {
+        if Address::from_pubkey(&self.proposer_pubkey) != self.proposer {
+            return false;
+        }
+        let d = self.signing_digest();
+        fort_crypto::verify_signature(
+            self.proposer_sig_alg,
+            &self.proposer_pubkey,
+            &d,
+            &self.proposer_sig,
+        )
     }
 }
 

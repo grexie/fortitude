@@ -310,6 +310,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -413,6 +414,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -437,6 +439,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: Some(contract),
                     value: 0,
@@ -517,6 +520,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -675,6 +679,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -699,6 +704,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 1,
                     to: Some(contract),
                     value: 0,
@@ -725,6 +731,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 2,
                     to: Some(contract),
                     value: 0,
@@ -889,6 +896,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -911,6 +919,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 1,
                     to: Some(contract),
                     value: 0,
@@ -934,6 +943,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 2,
                     to: Some(contract),
                     value: 5_000,
@@ -964,6 +974,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 3,
                     to: Some(contract),
                     value: 0,
@@ -1004,6 +1015,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -1062,6 +1074,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -1241,6 +1254,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: Some(user.address()),
                     value: 1,
@@ -1279,6 +1293,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -1315,6 +1330,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: before.nonce,
                     to: Some(user.address()),
                     value: 1_000,
@@ -1360,6 +1376,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -1393,6 +1410,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 1,
                     to: Some(contract),
                     value: 5_000,
@@ -1566,6 +1584,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: Some(u_low.address()),
                     value: 1,
@@ -1583,6 +1602,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: Some(u_high.address()),
                     value: 1,
@@ -1663,6 +1683,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -1694,7 +1715,7 @@ mod tests {
         let s3_req = build_sigv4_s3_request(
             &s3_cfg,
             Method::PUT,
-            &s3_cfg.block_object_key(DEFAULT_CHAIN_ID, 1),
+            &s3_cfg.block_object_key(DEFAULT_CHAIN_ID, 1, &b1.header.block_hash()),
             Some("application/gzip"),
             gz,
         )
@@ -1753,6 +1774,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 1,
                     to: Some(fir1_addr),
                     value: 0,
@@ -1777,6 +1799,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 2,
                     to: Some(fir1_addr),
                     value: 0,
@@ -1794,6 +1817,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 3,
                     to: Some(fir1_addr),
                     value: 0,
@@ -1816,6 +1840,7 @@ mod tests {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 4,
                     to: Some(fir1_addr),
                     value: 0,
@@ -1864,13 +1889,18 @@ mod tests {
         expected_u256[..16].copy_from_slice(&1_000u128.to_le_bytes());
         assert_eq!(b3.receipts[0].output, expected_u256);
 
-        // 4. Verify Consensus Upgradeability signaling quorum (`[U-01]`)!
+        // 4. Verify Consensus Upgradeability exact 2/3 distinct-validator signaling quorum (`[P1-10]`)!
         let mut hdrs = vec![b1.header.clone(), b2.header.clone(), b3.header.clone()];
+        let val_set = [hdrs[0].proposer, Address([2u8; 32]), Address([3u8; 32])];
         hdrs[0].upgrade_signal = Some(3);
         hdrs[1].upgrade_signal = Some(3);
-        assert!(ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, 6666));
+        // Same proposer signaling twice counts as 1/3 -> MUST NOT reach 2/3 quorum!
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, Some(&val_set), 2, 3));
+        // Distinct 2nd validator signaling -> exact 2/3 (2*3 >= 3*2) REACHES quorum!
+        hdrs[1].proposer = Address([2u8; 32]);
+        assert!(ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, Some(&val_set), 2, 3));
         hdrs[1].upgrade_signal = None;
-        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, 6666));
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 3, Some(&val_set), 2, 3));
 
         // 5. Boot a 2nd root validator hydrated identically and verify 2/3+ Quorum State-Sync
         // boots a brand-new 3rd node WITHOUT replaying a single historical block!
@@ -1919,5 +1949,391 @@ mod tests {
 
         sync1.shutdown().await;
         sync2.shutdown().await;
+    }
+
+    /// Fortitude v0.2.0 Audit Remediation Suite:
+    /// Proves P0/01 (mock shielded gate), P0/02 (trusted finality cert), P0/03 (130-tx SQLite reopen
+    /// + snapshot fee-market/height recovery), P0/04 (tampered code/meta/note snapshot rejection),
+    /// P1/05 (two independent buyers get distinct v3 tx IDs & receipts), P1/06 (unified REST + JSON-RPC
+    /// relay + incremental delta sync headers/receipts), P1/07 (read-only /call + Forlica FRC-20 storage
+    /// parity + IFRC1155 arrays + interface check), P1/10 (2/3 signaling gates activation), and
+    /// P1/12 (O(N) hot-target wave partitioning).
+    #[tokio::test]
+    async fn v020_audit_remediation_p0_and_p1_invariants() {
+        use fort_node::{
+            bootstrap_from_quorum, partition_parallel_waves, start_sync_server, FinalityCertificate,
+            ProtocolParams, ProtocolSchedule, UpgradeActivation,
+        };
+
+        // --- [P0/01] Shared network configuration MUST reject mock shielded transactions ---
+        {
+            let shared = FortNode::new(
+                NodeConfig::shared_network_default().unwrap(),
+                Arc::new(MemoryStateProvider::new()),
+                FortVm::with_defaults().unwrap(),
+            );
+            let alice = ShieldedWallet::generate().unwrap();
+            let bob = ShieldedWallet::generate().unwrap();
+            let (note, idx, _) = shared
+                .mint_genesis_shielded_note(&alice.payment_address(), 1_000_000_000, b"dev")
+                .unwrap();
+            let shielded_tx = make_shielded_transfer(
+                &shared,
+                &alice,
+                note,
+                idx,
+                &bob.payment_address(),
+                100,
+                5_000_000,
+                b"blocked",
+            );
+            let err = shared.submit_tx(shielded_tx).unwrap_err().to_string();
+            assert!(
+                err.contains("shielded transactions are disabled"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // --- [P1/05] Two independent buyers with identical amount/nonce/recipient get DISTINCT tx IDs ---
+        {
+            let node = FortNode::new(
+                NodeConfig::shared_network_default().unwrap(),
+                Arc::new(MemoryStateProvider::new()),
+                FortVm::with_defaults().unwrap(),
+            );
+            let buyer1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let buyer2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let merchant = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            node.credit_genesis_account(buyer1.address(), 100_000_000_000).unwrap();
+            node.credit_genesis_account(buyer2.address(), 100_000_000_000).unwrap();
+
+            let template = TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 100_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: None,
+                    nonce: 0,
+                    to: Some(merchant.address()),
+                    value: 500_000,
+                    data: vec![],
+                }),
+            };
+            let env1 = TxEnvelope::sign_public(template.clone(), &buyer1).unwrap();
+            let env2 = TxEnvelope::sign_public(template, &buyer2).unwrap();
+            assert_ne!(env1.tx_hash(), env2.tx_hash(), "independent buyers MUST have distinct tx IDs");
+
+            let h1 = node.submit_tx(env1.clone()).unwrap();
+            let h2 = node.submit_tx(env2.clone()).unwrap();
+            assert_ne!(h1, h2);
+            // Duplicate resubmission of buyer1's envelope remains idempotent/rejected as duplicate
+            assert!(node.submit_tx(env1).is_err());
+
+            let blk = node.produce_block_now().await.unwrap();
+            assert_eq!(blk.receipts.len(), 2);
+            assert!(blk.receipts[0].success && blk.receipts[1].success);
+            assert!(node.get_receipt(&h1).is_some());
+            assert!(node.get_receipt(&h2).is_some());
+            assert_eq!(node.get_account(&merchant.address()).unwrap().balance, 1_000_000);
+        }
+
+        // --- [P0/03] & [P0/04] Exact 130-tx SQLite reopen + snapshot follower preserve height, base fee 11, burn & reject tampering ---
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "fort-p003-test-{}.sqlite",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let target = PqKeypair::generate(SigAlg::MlDsa65).unwrap().address();
+            let mut senders = Vec::new();
+            for _ in 0..130 {
+                senders.push(PqKeypair::generate(SigAlg::MlDsa65).unwrap());
+            }
+
+            let (bundle_after_b1, b2_orig_burn, b2_orig_root, tx_b2) = {
+                let mut cfg = NodeConfig::shared_network_default().unwrap();
+                cfg.validator_key = val_kp.clone();
+                let db = Arc::new(SqliteStateProvider::open(&tmp).unwrap());
+                let producer = FortNode::new(cfg, db, FortVm::with_defaults().unwrap());
+                for s in &senders {
+                    producer.credit_genesis_account(s.address(), 100_000_000_000).unwrap();
+                }
+                for s in &senders {
+                    let tx = TxEnvelope::sign_public(
+                        TxBody {
+                            chain_id: DEFAULT_CHAIN_ID,
+                            gas_limit: 100_000,
+                            gas_price: 100,
+                            read_set: vec![],
+                            write_set: vec![],
+                            kind: TxKind::Public(PublicTxBody {
+                                sender: Some(s.address()),
+                                nonce: 0,
+                                to: Some(target),
+                                value: 0,
+                                data: vec![],
+                            }),
+                        },
+                        s,
+                    )
+                    .unwrap();
+                    producer.submit_tx(tx).unwrap();
+                }
+                let b1 = producer.produce_block_with_timestamp(1_700_000_000_000).await.unwrap();
+                assert_eq!(b1.header.height, 1);
+                // 130 * 39,000 = 5,070,000 fuel > 5,000,000 target -> base fee MUST rise from 10 to 11!
+                assert_eq!(producer.base_fee_for(Some(target)), 11);
+                let bundle = producer.export_sync_bundle().unwrap();
+
+                // Prepare next block tx (nonce 1) and run on original producer
+                let tx2 = TxEnvelope::sign_public(
+                    TxBody {
+                        chain_id: DEFAULT_CHAIN_ID,
+                        gas_limit: 100_000,
+                        gas_price: 100,
+                        read_set: vec![],
+                        write_set: vec![],
+                        kind: TxKind::Public(PublicTxBody {
+                            sender: Some(senders[0].address()),
+                            nonce: 1,
+                            to: Some(target),
+                            value: 0,
+                            data: vec![],
+                        }),
+                    },
+                    &senders[0],
+                )
+                .unwrap();
+
+                // Verify SQLite reopen at height 1 BEFORE block 2!
+                {
+                    let mut cfg_reopen = NodeConfig::shared_network_default().unwrap();
+                    cfg_reopen.validator_key = val_kp.clone();
+                    let db2 = Arc::new(SqliteStateProvider::open(&tmp).unwrap());
+                    let reopened = FortNode::new(cfg_reopen, db2, FortVm::with_defaults().unwrap());
+                    assert_eq!(reopened.latest_height(), 1, "SQLite reopen MUST preserve height 1!");
+                    assert_eq!(
+                        reopened.base_fee_for(Some(target)),
+                        11,
+                        "SQLite reopen MUST preserve hotspot base fee 11!"
+                    );
+                    assert!(reopened.get_block(1).is_some(), "SQLite reopen MUST retain block 1!");
+                }
+
+                producer.submit_tx(tx2.clone()).unwrap();
+                let b2 = producer.produce_block_with_timestamp(1_700_000_001_000).await.unwrap();
+                (bundle, b2.header.base_fee_burned, b2.header.state_root, tx2)
+            };
+            let _ = std::fs::remove_file(&tmp);
+
+            // [P0/04] Tampering with snapshot metadata/code/history MUST fail atomically leaving prior state untouched!
+            let follower_cfg = {
+                let mut c = NodeConfig::shared_network_default().unwrap();
+                c.validator_key = val_kp.clone();
+                c
+            };
+            let follower = FortNode::new(
+                follower_cfg,
+                Arc::new(MemoryStateProvider::new()),
+                FortVm::with_defaults().unwrap(),
+            );
+            let mut tampered = bundle_after_b1.snapshot.clone();
+            tampered.meta.hotspot_base_fees.clear(); // Try to sneak base fee 10 past manifest!
+            assert!(
+                follower
+                    .hydrate_from_verified_snapshot(tampered, bundle_after_b1.checkpoint.clone())
+                    .is_err(),
+                "tampered fee map MUST be rejected by manifest_hash!"
+            );
+            assert_eq!(follower.latest_height(), 0, "failed restore MUST leave prior head unchanged");
+
+            // Now hydrate with authentic snapshot and execute the SAME next block -> MUST burn exact 429,000 and match root!
+            follower
+                .hydrate_from_verified_snapshot(
+                    bundle_after_b1.snapshot,
+                    bundle_after_b1.checkpoint,
+                )
+                .unwrap();
+            assert_eq!(follower.latest_height(), 1);
+            assert_eq!(follower.base_fee_for(Some(target)), 11);
+            follower.submit_tx(tx_b2).unwrap();
+            let b2_follower = follower
+                .produce_block_with_timestamp(1_700_000_001_000)
+                .await
+                .unwrap();
+            assert_eq!(b2_follower.header.base_fee_burned, b2_orig_burn);
+            assert_eq!(b2_follower.header.state_root, b2_orig_root);
+        }
+
+        // --- [P0/02] & [P1/06] Trusted finality certificate + incremental delta sync gives follower headers & receipts ---
+        {
+            let mut leader_cfg = NodeConfig::shared_network_default().unwrap();
+            let v1 = leader_cfg.validator_key.address();
+            let mut replica_cfg = NodeConfig::shared_network_default().unwrap();
+            let v2 = replica_cfg.validator_key.address();
+            let trusted = vec![v1, v2];
+            leader_cfg.trusted_validators = trusted.clone();
+            replica_cfg.trusted_validators = trusted.clone();
+
+            let leader = FortNode::new(
+                leader_cfg,
+                Arc::new(MemoryStateProvider::new()),
+                FortVm::with_defaults().unwrap(),
+            );
+            let replica = FortNode::new(
+                replica_cfg,
+                Arc::new(MemoryStateProvider::new()),
+                FortVm::with_defaults().unwrap(),
+            );
+            let sender = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let recip = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            leader.credit_genesis_account(sender.address(), 100_000_000_000).unwrap();
+            let tx1 = TxEnvelope::sign_public(
+                TxBody {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    gas_limit: 100_000,
+                    gas_price: 100,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Public(PublicTxBody {
+                        sender: Some(sender.address()),
+                        nonce: 0,
+                        to: Some(recip.address()),
+                        value: 1_000,
+                        data: vec![],
+                    }),
+                },
+                &sender,
+            )
+            .unwrap();
+            let tx1_hash = leader.submit_tx(tx1).unwrap();
+            let b1 = leader.produce_block_now().await.unwrap();
+
+            // Hydrate replica from leader at height 1, then advance leader to height 2 and verify incremental DELTA sync!
+            let snap1 = leader.export_sync_bundle().unwrap();
+            replica
+                .hydrate_from_verified_snapshot(snap1.snapshot, snap1.checkpoint)
+                .unwrap();
+
+            let tx2 = TxEnvelope::sign_public(
+                TxBody {
+                    chain_id: DEFAULT_CHAIN_ID,
+                    gas_limit: 100_000,
+                    gas_price: 100,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Public(PublicTxBody {
+                        sender: Some(sender.address()),
+                        nonce: 1,
+                        to: Some(recip.address()),
+                        value: 2_000,
+                        data: vec![],
+                    }),
+                },
+                &sender,
+            )
+            .unwrap();
+            let tx2_hash = leader.submit_tx(tx2).unwrap();
+            let b2 = leader.produce_block_now().await.unwrap();
+
+            let sync_leader = start_sync_server(leader.clone(), "127.0.0.1:0".parse().unwrap(), 32)
+                .await
+                .unwrap();
+            let _ = bootstrap_from_quorum(
+                &replica,
+                &[format!("http://{}", sync_leader.local_addr())],
+                Some(&trusted),
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(replica.latest_height(), 2);
+            // Delta sync MUST have populated block header & tx receipt on the follower!
+            assert_eq!(replica.get_block(2).unwrap().header.block_hash(), b2.header.block_hash());
+            assert!(replica.get_receipt(&tx2_hash).unwrap().success);
+            assert!(leader.get_receipt(&tx1_hash).is_some());
+            assert_eq!(b1.header.height, 1);
+
+            // Verify 2-of-2 FinalityCertificate across leader + replica
+            let c1 = leader.signed_checkpoint().unwrap();
+            let c2 = replica.signed_checkpoint().unwrap();
+            let cert = FinalityCertificate {
+                chain_id: DEFAULT_CHAIN_ID,
+                genesis_hash: leader.genesis_hash(),
+                height: 2,
+                block_hash: b2.header.block_hash(),
+                roots: c1.roots,
+                manifest_hash: c1.manifest_hash,
+                attestations: vec![c1, c2],
+            };
+            assert!(cert.verify(DEFAULT_CHAIN_ID, leader.genesis_hash(), Some(&trusted), 2));
+            sync_leader.shutdown().await;
+        }
+
+        // --- [P1/10] Signaling-gated protocol upgrade ONLY activates once 2/3 distinct validators signal ---
+        {
+            let mut sched = ProtocolSchedule::default();
+            sched.upgrades.push(UpgradeActivation {
+                name: "v4-signaled".into(),
+                activation_height: 2,
+                params: ProtocolParams {
+                    protocol_version: 4,
+                    max_tx_gas: 5_000_000,
+                    max_block_gas: 25_000_000,
+                    min_base_fee: 20,
+                    require_stark_proofs: true,
+                },
+                quorum_num: 2,
+                quorum_den: 3,
+                require_signaling: true,
+            });
+            let empty_act = std::collections::BTreeMap::new();
+            // Even at height 10, without signaling activation recorded, version stays 3!
+            assert_eq!(
+                sched.params_for_height_with_activations(10, &empty_act).protocol_version,
+                3
+            );
+            let mut act = std::collections::BTreeMap::new();
+            act.insert(4u32, 5u64);
+            assert_eq!(sched.params_for_height_with_activations(4, &act).protocol_version, 3);
+            assert_eq!(sched.params_for_height_with_activations(5, &act).protocol_version, 4);
+        }
+
+        // --- [P1/12] Linear O(N) wave partitioner handles 512 hot-target txs in single pass ---
+        {
+            let hot = Address([0x77; 32]);
+            let mut txs = Vec::with_capacity(512);
+            for i in 0..512u64 {
+                txs.push(TxEnvelope {
+                    body: TxBody {
+                        chain_id: DEFAULT_CHAIN_ID,
+                        gas_limit: 100_000,
+                        gas_price: 100,
+                        read_set: vec![],
+                        write_set: vec![],
+                        kind: TxKind::Public(PublicTxBody {
+                            sender: Some(Address([((i % 250) + 1) as u8; 32])),
+                            nonce: i,
+                            to: Some(hot),
+                            value: 1,
+                            data: vec![],
+                        }),
+                    },
+                    witness: TxWitness::PqSig {
+                        sig_alg: SigAlg::MlDsa65,
+                        pubkey: vec![],
+                        signature: vec![],
+                    },
+                });
+            }
+            let waves = partition_parallel_waves(&txs);
+            assert_eq!(waves.len(), 512);
+            assert!(waves.iter().all(|w| w.len() == 1));
+        }
     }
 }

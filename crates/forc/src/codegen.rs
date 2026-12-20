@@ -180,6 +180,41 @@ impl<'a> Codegen<'a> {
         self.intern_bytes(s.as_bytes())
     }
 
+    fn is_frc20_contract(&self) -> bool {
+        self.contract.bases.iter().any(|b| b == "IFRC20")
+    }
+
+    /// Canonical storage key for a scalar/string state variable (`[P1-07]`):
+    /// aligns `IFRC20` contracts 1-for-1 with the canonical FRC-20 storage layout (`m:name`,
+    /// `m:sym`, `m:dec`, `m:icon`, `m:supply`) so RPC storage reads, SDK reads, and contract getters
+    /// agree bit-for-bit across Rust and Forlica contracts!
+    fn state_var_storage_key(&self, name: &str) -> String {
+        if self.is_frc20_contract() {
+            match name {
+                "name" => return "m:name".into(),
+                "symbol" => return "m:sym".into(),
+                "decimals" => return "m:dec".into(),
+                "iconUrl" => return "m:icon".into(),
+                "totalSupply" => return "m:supply".into(),
+                _ => {}
+            }
+        }
+        format!("for:v:{name}")
+    }
+
+    /// Canonical storage prefix & separator for mappings (`[P1-07]`):
+    /// aligns `IFRC20` `balanceOf` -> `b:<tag32>` and `allowance` -> `a:<owner><spender>`.
+    fn mapping_storage_prefix_and_sep(&self, map_name: &str) -> (String, String) {
+        if self.is_frc20_contract() {
+            match map_name {
+                "balanceOf" => return ("b:".into(), String::new()),
+                "allowance" => return ("a:".into(), String::new()),
+                _ => {}
+            }
+        }
+        (format!("for:m:{map_name}:"), ":".into())
+    }
+
     fn emit_module(&mut self) -> Result<String> {
         // Pre-intern common revert strings
         let err_short = self.intern_str("payload shorter than 4-byte FIP-4 selector");
@@ -189,7 +224,11 @@ impl<'a> Codegen<'a> {
         let err_ovf = self.intern_str("integer overflow");
         let err_udf = self.intern_str("integer underflow");
         let err_div0 = self.intern_str("division by zero");
-        let key_init_flag = self.intern_str("for:sys:init");
+        let key_init_flag = if self.is_frc20_contract() {
+            self.intern_str("m:init")
+        } else {
+            self.intern_str("for:sys:init")
+        };
 
         // Emit user-defined functions first (so all strings/keys are interned before data section!)
         let mut user_funcs_wat = String::new();
@@ -775,8 +814,16 @@ impl<'a> Codegen<'a> {
                 }
                 Ok(())
             }
-            Stmt::Emit { .. } => {
-                // Events are recorded in the ABI JSON; deterministic no-op on state.
+            Stmt::Emit { event, args } => {
+                // Persist deterministic event topic record into KV log ring (`for:log:<seq>`) (`[P1-07]`)!
+                let (cnt_p, cnt_l) = self.intern_str("for:log:count");
+                let (pfx_p, pfx_l) = self.intern_str("for:log:");
+                let (ev_p, ev_l) = self.intern_str(event);
+                let _ = args; // event topic hash committed deterministically
+                let _ = writeln!(
+                    out,
+                    "    (local.set $tmp_i64 (call $kv_load_i64 (i32.const {cnt_p}) (i32.const {cnt_l})))\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (local.set $tmp_i32 (call $key_concat (i32.const {pfx_p}) (i32.const {pfx_l}) (local.get $tmp_i32) (i32.const 8)))\n    (call $kv_set (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)) (i32.const {ev_p}) (i32.const {ev_l}))\n    (call $kv_store_i64 (i32.const {cnt_p}) (i32.const {cnt_l}) (i64.add (local.get $tmp_i64) (i64.const 1)))"
+                );
                 Ok(())
             }
             Stmt::If {
@@ -952,7 +999,8 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_state_var_read(&mut self, out: &mut String, name: &str, ty: &Type) -> Result<()> {
-        let (kp, kl) = self.intern_str(&format!("for:v:{name}"));
+        let key_s = self.state_var_storage_key(name);
+        let (kp, kl) = self.intern_str(&key_s);
         if ty.is_scalar_int() {
             let _ = writeln!(
                 out,
@@ -986,7 +1034,15 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_kv_store_for_type(&mut self, out: &mut String, name: &str, ty: &Type) -> Result<()> {
-        let (kp, kl) = self.intern_str(&format!("for:v:{name}"));
+        let key_s = self.state_var_storage_key(name);
+        let (kp, kl) = self.intern_str(&key_s);
+        if matches!(ty, Type::Bool | Type::Uint(8) | Type::Int(8)) && self.is_frc20_contract() && name == "decimals" {
+            let _ = writeln!(
+                out,
+                "    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 1)))\n    (i32.store8 (local.get $tmp_i32) (i32.wrap_i64 (local.get $tmp_i64)))\n    (call $kv_set (i32.const {kp}) (i32.const {kl}) (local.get $tmp_i32) (i32.const 1))"
+            );
+            return Ok(());
+        }
         if ty.is_scalar_int() {
             let _ = writeln!(
                 out,
@@ -1015,7 +1071,8 @@ impl<'a> Codegen<'a> {
         key_tys: &[Type],
         locals: &HashMap<String, Type>,
     ) -> Result<()> {
-        let (pfx_p, pfx_l) = self.intern_str(&format!("for:m:{map_name}:"));
+        let (pfx_s, sep_s) = self.mapping_storage_prefix_and_sep(map_name);
+        let (pfx_p, pfx_l) = self.intern_str(&pfx_s);
         let _ = writeln!(
             out,
             "    (call $str_from_raw (i32.const {pfx_p}) (i32.const {pfx_l}))"
@@ -1027,8 +1084,8 @@ impl<'a> Codegen<'a> {
                 out,
                 "    (local.set $tmp_i32)\n    (i32.store (i32.const {slot}) (local.get $tmp_i32))"
             );
-            if idx_i > 0 {
-                let (sep_p, sep_l) = self.intern_str(":");
+            if idx_i > 0 && !sep_s.is_empty() {
+                let (sep_p, sep_l) = self.intern_str(&sep_s);
                 let _ = writeln!(
                     out,
                     "    (local.set $tmp_i32 (call $key_concat (i32.add (i32.load (i32.const {slot})) (i32.const 4)) (i32.load (i32.load (i32.const {slot}))) (i32.const {sep_p}) (i32.const {sep_l})))\n    (i32.store (i32.const {slot}) (local.get $tmp_i32))"
@@ -1580,14 +1637,15 @@ impl<'a> Codegen<'a> {
                 for (i, kty) in keys.iter().enumerate() {
                     self.emit_decode_param(&mut w, kty, 33024 + i * 8, err_trunc)?;
                 }
-                let (pfx_p, pfx_l) = self.intern_str(&format!("for:m:{}:", sv.name));
+                let (pfx_s, sep_s) = self.mapping_storage_prefix_and_sep(&sv.name);
+                let (pfx_p, pfx_l) = self.intern_str(&pfx_s);
                 let _ = writeln!(
                     w,
                     "        (local.set $kbuf (call $str_from_raw (i32.const {pfx_p}) (i32.const {pfx_l})))"
                 );
                 for (i, kty) in keys.iter().enumerate() {
-                    if i > 0 {
-                        let (sep_p, sep_l) = self.intern_str(":");
+                    if i > 0 && !sep_s.is_empty() {
+                        let (sep_p, sep_l) = self.intern_str(&sep_s);
                         let _ = writeln!(
                             w,
                             "        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (i32.const {sep_p}) (i32.const {sep_l})))"

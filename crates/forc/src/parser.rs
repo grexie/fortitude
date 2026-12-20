@@ -439,11 +439,18 @@ impl Parser {
             return Ok(Type::Mapping(Box::new(key), Box::new(val)));
         }
         let t = self.bump();
-        match t.kind {
+        let mut ty = match t.kind {
             TokenKind::Ident(ref s) => Self::parse_type_name(s)
-                .ok_or_else(|| anyhow!("line {}:{}: unknown type `{s}`", t.line, t.col)),
+                .ok_or_else(|| anyhow!("line {}:{}: unknown type `{s}`", t.line, t.col))?,
             other => bail!("line {}:{}: expected type, found {:?}", t.line, t.col, other),
+        };
+        // Support Solidity/Forlica dynamic array suffix `T[]` (required for IFRC1155, `[P1-07]`).
+        while *self.peek_kind() == TokenKind::LBracket {
+            self.bump();
+            self.expect(&TokenKind::RBracket)?;
+            ty = Type::Array(Box::new(ty));
         }
+        Ok(ty)
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>> {

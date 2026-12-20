@@ -19,7 +19,9 @@ pub use archive::{
 };
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;
-pub use node::{BlockEvent, BlockProducerHandle, FortNode, NodeConfig};
+pub use node::{
+    BlockEvent, BlockProducerHandle, FortNode, NodeConfig, DEFAULT_MAX_MEMPOOL_BYTES,
+};
 pub use p2p::{
     finalize_p2p_handshake, initiate_p2p_handshake, respond_p2p_handshake,
     CompactBlockAnnouncement, P2pAccept, P2pFrame, P2pHello, P2pSessionKey, P2pTransportChannel,
@@ -31,8 +33,8 @@ pub use scheduler::{
     PreVerifyOutcome,
 };
 pub use sync::{
-    bootstrap_from_quorum, relay_tx_to_peer, start_sync_server, StateCheckpoint, StateSyncBundle,
-    SyncServerHandle,
+    bootstrap_from_quorum, relay_tx_to_peer, start_sync_server, start_sync_server_with_upstream,
+    DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle, SyncServerHandle,
 };
 pub use types::{
     compute_list_root, default_genesis_hash, Block, BlockHeader, PublicTxBody, ShieldedTxBody,
@@ -42,5 +44,5 @@ pub use types::{
 };
 pub use upgrade::{
     ProtocolParams, ProtocolSchedule, UpgradeActivation, PROTOCOL_VERSION_V1,
-    PROTOCOL_VERSION_V2_TESTNET,
+    PROTOCOL_VERSION_V2_TESTNET, PROTOCOL_VERSION_V3_020,
 };

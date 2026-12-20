@@ -1,23 +1,26 @@
-//! Consensus Protocol Upgradeability & Height-Gated Activation Schedule (`[U-01]`–`[U-04]`).
+//! Consensus Protocol Upgradeability, Exact 2/3 Validator Signaling & Pre-Execution Policy (`[U-01]`–`[U-04]`, `[P1-10]`).
 //!
-//! Ensures every validator and historical block replay resolves the exact same gas caps,
-//! fee floor, and verifier ruleset for any block height, preventing accidental forks across
-//! runtime or cryptographic upgrades (e.g., transitioning from Phase 1 devnet to Phase 3 Plonky3 FRI).
+//! Ensures every validator, follower, and historical block replay resolves the exact same gas caps,
+//! fee floor, and verifier ruleset BEFORE processing a block, gated on BOTH height AND deduplicated
+//! distinct-validator 2/3 supermajority signaling (`unique_signers * 3 >= validator_set_size * 2`).
 
 use crate::types::{BlockHeader, MAX_TX_GAS};
+use fort_crypto::Address;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 
 pub const PROTOCOL_VERSION_V1: u32 = 1;
 pub const PROTOCOL_VERSION_V2_TESTNET: u32 = 2;
+pub const PROTOCOL_VERSION_V3_020: u32 = 3;
 
-/// Consensus-critical parameters resolved deterministically for a given block height (`[U-02]`).
+/// Consensus-critical parameters resolved deterministically BEFORE executing a block (`[U-02]`, `[P1-10]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolParams {
     pub protocol_version: u32,
     pub max_tx_gas: u64,
     pub max_block_gas: u64,
     pub min_base_fee: u128,
-    /// When `true`, blocks MUST carry full post-quantum Plonky3/FRI ZK proofs (mainnet gate).
+    /// When `true`, blocks MUST reject mock shielded proofs (production / shared-network gate — `[P0-01]`).
     pub require_stark_proofs: bool,
 }
 
@@ -41,19 +44,32 @@ impl ProtocolParams {
             require_stark_proofs: false,
         }
     }
+
+    pub fn v3_testnet_020() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V3_020,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+        }
+    }
 }
 
-/// Scheduled protocol upgrade activated deterministically at `activation_height` (`[U-01]`).
+/// Scheduled protocol upgrade gated by `activation_height` and optional distinct-validator signaling (`[P1-10]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpgradeActivation {
     pub name: String,
     pub activation_height: u64,
     pub params: ProtocolParams,
-    /// Optional validator signaling threshold in basis points (e.g. `6667` = 2/3 supermajority).
-    pub min_quorum_bps: u16,
+    /// Exact supermajority ratio numerator/denominator (default `2/3`: `votes * 3 >= total * 2`).
+    pub quorum_num: u64,
+    pub quorum_den: u64,
+    /// When `true`, upgrade ONLY activates after `signaling_quorum_reached` is persisted in `ChainMeta`!
+    pub require_signaling: bool,
 }
 
-/// Height-ordered upgrade schedule shared by all consensus validators (`[U-02]`).
+/// Height-ordered upgrade schedule shared by all consensus validators (`[U-02]`, `[P1-10]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProtocolSchedule {
     pub base: ProtocolParams,
@@ -66,51 +82,143 @@ impl Default for ProtocolSchedule {
     fn default() -> Self {
         Self {
             base: ProtocolParams::v1_devnet(),
-            upgrades: vec![UpgradeActivation {
-                name: "fortitude-v0.1.2-testnet".into(),
-                activation_height: 1,
-                params: ProtocolParams::v2_testnet(),
-                min_quorum_bps: 6667,
-            }],
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.1.2-testnet".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v2_testnet(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.2.0-testnet".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v3_testnet_020(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+            ],
             local_upgrade_signal: None,
         }
     }
 }
 
 impl ProtocolSchedule {
-    /// Resolves the exact active `ProtocolParams` for `block_height` deterministically.
-    pub fn params_for_height(&self, block_height: u64) -> &ProtocolParams {
+    /// Resolves the exact active `ProtocolParams` for `block_height` using persisted signaling
+    /// activation heights (`activated_upgrades: version -> activated_at_height`, `[P1-10]`).
+    pub fn params_for_height_with_activations(
+        &self,
+        block_height: u64,
+        activated_upgrades: &BTreeMap<u32, u64>,
+    ) -> &ProtocolParams {
         let mut active = &self.base;
         for u in &self.upgrades {
-            if block_height >= u.activation_height {
+            if block_height < u.activation_height {
+                continue;
+            }
+            if u.require_signaling {
+                match activated_upgrades.get(&u.params.protocol_version) {
+                    Some(&act_h) if block_height >= act_h => {
+                        active = &u.params;
+                    }
+                    _ => continue,
+                }
+            } else {
                 active = &u.params;
             }
         }
         active
     }
 
-    /// Checks whether a sliding window of recent `BlockHeader`s reached `min_quorum_bps`
-    /// signaling for `target_version` (`[U-01]` safe coordinated soft/hard-fork activation).
+    /// Convenience helper resolving height-only upgrades when no signaling-gated upgrades are pending.
+    pub fn params_for_height(&self, block_height: u64) -> &ProtocolParams {
+        let empty = BTreeMap::new();
+        self.params_for_height_with_activations(block_height, &empty)
+    }
+
+    /// Exact deduplicated distinct-validator signaling quorum check (`[P1-10]`):
+    /// - Counts **distinct `proposer` addresses** (a single proposer repeating headers counts ONCE!).
+    /// - If `trusted_validators` is non-empty, only counts signers in `trusted_validators` and uses
+    ///   `trusted_validators.len()` as denominator; otherwise uses distinct proposers seen in `recent_headers`.
+    /// - Uses exact integer cross-multiplication `votes * quorum_den >= total * quorum_num`
+    ///   (for 2/3 supermajority: 2 of 3 -> `2 * 3 >= 3 * 2` = `6 >= 6` TRUE; 1 of 3 -> `3 >= 6` FALSE!).
     pub fn signaling_quorum_reached(
         recent_headers: &[BlockHeader],
         target_version: u32,
-        min_quorum_bps: u16,
+        trusted_validators: Option<&[Address]>,
+        quorum_num: u64,
+        quorum_den: u64,
     ) -> bool {
-        if recent_headers.is_empty() {
+        if recent_headers.is_empty() || quorum_den == 0 || quorum_num == 0 {
             return false;
         }
-        let votes = recent_headers
-            .iter()
-            .filter(|h| h.upgrade_signal == Some(target_version) || h.protocol_version >= target_version)
-            .count();
-        // Integer-only basis-point check: votes * 10_000 >= total * min_quorum_bps
-        (votes as u128).saturating_mul(10_000)
-            >= (recent_headers.len() as u128).saturating_mul(min_quorum_bps as u128)
+        let trusted_set: Option<HashSet<Address>> =
+            trusted_validators.map(|vs| vs.iter().copied().collect());
+        let mut distinct_voters: HashSet<Address> = HashSet::new();
+        let mut distinct_all: HashSet<Address> = HashSet::new();
+
+        for h in recent_headers {
+            if let Some(ref set) = trusted_set {
+                if !set.contains(&h.proposer) {
+                    continue;
+                }
+            }
+            distinct_all.insert(h.proposer);
+            if h.upgrade_signal == Some(target_version) || h.protocol_version >= target_version {
+                distinct_voters.insert(h.proposer);
+            }
+        }
+
+        let total = match trusted_validators {
+            Some(vs) if !vs.is_empty() => vs.len() as u128,
+            _ => distinct_all.len() as u128,
+        };
+        if total == 0 {
+            return false;
+        }
+        let votes = distinct_voters.len() as u128;
+        votes.saturating_mul(quorum_den as u128) >= total.saturating_mul(quorum_num as u128)
+    }
+
+    /// Evaluates whether any `require_signaling` upgrades reached quorum on `recent_headers`
+    /// and records their activation height (`next_height`) into `activated_upgrades`.
+    pub fn evaluate_signaling_activations(
+        &self,
+        recent_headers: &[BlockHeader],
+        trusted_validators: Option<&[Address]>,
+        next_height: u64,
+        activated_upgrades: &mut BTreeMap<u32, u64>,
+    ) {
+        for u in &self.upgrades {
+            if !u.require_signaling
+                || next_height < u.activation_height
+                || activated_upgrades.contains_key(&u.params.protocol_version)
+            {
+                continue;
+            }
+            if Self::signaling_quorum_reached(
+                recent_headers,
+                u.params.protocol_version,
+                trusted_validators,
+                u.quorum_num,
+                u.quorum_den,
+            ) {
+                activated_upgrades.insert(u.params.protocol_version, next_height);
+            }
+        }
     }
 
     /// Validates that a peer's `BlockHeader.protocol_version` matches the expected height ruleset.
-    pub fn validate_header_version(&self, header: &BlockHeader) -> anyhow::Result<()> {
-        let expected = self.params_for_height(header.height).protocol_version;
+    pub fn validate_header_version(
+        &self,
+        header: &BlockHeader,
+        activated_upgrades: &BTreeMap<u32, u64>,
+    ) -> anyhow::Result<()> {
+        let expected = self
+            .params_for_height_with_activations(header.height, activated_upgrades)
+            .protocol_version;
         if header.protocol_version != expected {
             anyhow::bail!(
                 "consensus protocol_version mismatch at height {}: got {}, expected {}",

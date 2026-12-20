@@ -2,8 +2,8 @@ use crate::trie::{
     compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
     ShieldedNoteRecord, SparseMerkleTrie,
 };
-use anyhow::{Context, Result};
-use fort_crypto::{Address, EncryptedNote, NoteMerklePath};
+use anyhow::{bail, Context, Result};
+use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -58,8 +58,71 @@ pub struct StateRoots {
     pub nullifier_root: [u8; 32],
 }
 
-/// Complete portable state snapshot exchanged during consensus quorum bootstrap (`[U-03]`)
-/// so new low-RAM nodes sync current state directly without replaying historical blocks.
+/// Durable chain-head, fee-market, protocol-activation, and finality metadata committed atomically
+/// with every block and verified inside every snapshot manifest (`[P0-03]`, `[P0-04]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMeta {
+    pub height: u64,
+    pub last_block_hash: [u8; 32],
+    pub last_timestamp_ms: Option<u64>,
+    pub active_protocol_version: u32,
+    pub min_base_fee: u128,
+    pub hotspot_base_fees: BTreeMap<Address, u128>,
+    pub activated_upgrades: BTreeMap<u32, u64>,
+    pub finalized_height: u64,
+    pub finalized_block_hash: [u8; 32],
+}
+
+impl Default for ChainMeta {
+    fn default() -> Self {
+        Self {
+            height: 0,
+            last_block_hash: [0u8; 32],
+            last_timestamp_ms: None,
+            active_protocol_version: 1,
+            min_base_fee: 10,
+            hotspot_base_fees: BTreeMap::new(),
+            activated_upgrades: BTreeMap::new(),
+            finalized_height: 0,
+            finalized_block_hash: [0u8; 32],
+        }
+    }
+}
+
+impl ChainMeta {
+    /// Canonical binary SHA3-256 commitment over all execution-affecting metadata (`[P0-03]`).
+    pub fn commitment(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(256 + self.hotspot_base_fees.len() * 48);
+        buf.extend_from_slice(b"fort:meta:v2:");
+        buf.extend_from_slice(&self.height.to_le_bytes());
+        buf.extend_from_slice(&self.last_block_hash);
+        match self.last_timestamp_ms {
+            Some(ts) => {
+                buf.push(1);
+                buf.extend_from_slice(&ts.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&self.active_protocol_version.to_le_bytes());
+        buf.extend_from_slice(&self.min_base_fee.to_le_bytes());
+        buf.extend_from_slice(&(self.hotspot_base_fees.len() as u32).to_le_bytes());
+        for (addr, fee) in &self.hotspot_base_fees {
+            buf.extend_from_slice(addr.as_bytes());
+            buf.extend_from_slice(&fee.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.activated_upgrades.len() as u32).to_le_bytes());
+        for (ver, h) in &self.activated_upgrades {
+            buf.extend_from_slice(&ver.to_le_bytes());
+            buf.extend_from_slice(&h.to_le_bytes());
+        }
+        // Note: `finalized_height` / `finalized_block_hash` are local finality watermarks and
+        // intentionally excluded from the cross-validator deterministic state manifest commitment!
+        sha3_256(&buf)
+    }
+}
+
+/// Complete portable state snapshot exchanged during consensus quorum bootstrap (`[U-03]`, `[P0-04]`)
+/// with full cryptographic manifest covering code blobs, note encryption, history, and fee metadata.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FullStateSnapshot {
     pub accounts: Vec<(Address, Account)>,
@@ -68,6 +131,61 @@ pub struct FullStateSnapshot {
     pub nullifiers: Vec<[u8; 32]>,
     pub notes: Vec<ShieldedNoteRecord>,
     pub known_note_roots: Vec<[u8; 32]>,
+    #[serde(default)]
+    pub meta: ChainMeta,
+}
+
+impl FullStateSnapshot {
+    /// Computes the canonical immutable manifest hash binding every field of this snapshot
+    /// (tries + code blobs + encrypted note payloads + ordered note-root history + fee/chain meta).
+    pub fn compute_manifest_hash(&self, roots: &StateRoots) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(b"fort:snap:manifest:v2:");
+        buf.extend_from_slice(&roots.state_root);
+        buf.extend_from_slice(&roots.accounts_root);
+        buf.extend_from_slice(&roots.note_root);
+        buf.extend_from_slice(&roots.nullifier_root);
+
+        // Code map commitment (sorted deterministically by code_hash)
+        let mut sorted_code: Vec<([u8; 32], [u8; 32])> = self
+            .code
+            .iter()
+            .map(|(h, bytes)| (*h, sha3_256(bytes)))
+            .collect();
+        sorted_code.sort_by_key(|(h, _)| *h);
+        buf.extend_from_slice(&(sorted_code.len() as u32).to_le_bytes());
+        for (h, actual) in sorted_code {
+            buf.extend_from_slice(&h);
+            buf.extend_from_slice(&actual);
+        }
+
+        // Encrypted note records commitment (strict leaf_index order)
+        buf.extend_from_slice(&(self.notes.len() as u32).to_le_bytes());
+        for rec in &self.notes {
+            buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
+            buf.extend_from_slice(&rec.commitment);
+            let mut enc_buf = Vec::with_capacity(
+                36 + rec.encrypted_note.kem_ciphertext.len() + rec.encrypted_note.ciphertext.len(),
+            );
+            enc_buf.extend_from_slice(&rec.encrypted_note.ephemeral_tag);
+            enc_buf.extend_from_slice(&(rec.encrypted_note.kem_ciphertext.len() as u32).to_le_bytes());
+            enc_buf.extend_from_slice(&rec.encrypted_note.kem_ciphertext);
+            enc_buf.extend_from_slice(&rec.encrypted_note.mac);
+            enc_buf.extend_from_slice(&(rec.encrypted_note.ciphertext.len() as u32).to_le_bytes());
+            enc_buf.extend_from_slice(&rec.encrypted_note.ciphertext);
+            buf.extend_from_slice(&sha3_256(&enc_buf));
+        }
+
+        // Ordered note-root history commitment
+        buf.extend_from_slice(&(self.known_note_roots.len() as u32).to_le_bytes());
+        for r in &self.known_note_roots {
+            buf.extend_from_slice(r);
+        }
+
+        // Execution metadata commitment (tip, fee map, activation state, finality)
+        buf.extend_from_slice(&self.meta.commitment());
+        sha3_256(&buf)
+    }
 }
 
 /// Atomic changeset produced by a single transaction or block.
@@ -82,6 +200,8 @@ pub struct StateWriteBatch {
     pub nullifiers: Vec<[u8; 32]>,
     /// Newly created shielded notes `(commitment, encrypted_note)`.
     pub new_notes: Vec<([u8; 32], EncryptedNote)>,
+    /// Optional updated durable chain metadata committed in the SAME atomic transaction (`[P0-03]`).
+    pub meta: Option<ChainMeta>,
 }
 
 impl StateWriteBatch {
@@ -97,6 +217,9 @@ impl StateWriteBatch {
         }
         self.nullifiers.extend(other.nullifiers);
         self.new_notes.extend(other.new_notes);
+        if let Some(m) = other.meta {
+            self.meta = Some(m);
+        }
     }
 }
 
@@ -110,36 +233,52 @@ pub trait StateProvider: Send + Sync {
     fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>>;
     fn list_notes(&self, from_index: u64, limit: usize) -> Result<Vec<ShieldedNoteRecord>>;
     fn state_roots(&self) -> Result<StateRoots>;
+    fn get_chain_meta(&self) -> Result<ChainMeta>;
+    fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()>;
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots>;
-    /// Exports complete live state for quorum checkpoint sync (zero historical blocks needed).
+    /// Persists a serialized block JSON & receipt JSONs alongside the ledger (no-op if stateless).
+    fn persist_block_and_receipts(
+        &self,
+        _height: u64,
+        _block_json: &str,
+        _receipts: &[([u8; 32], String)],
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn load_persisted_block_json(&self, _height: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn load_persisted_receipt_json(&self, _tx_hash: &[u8; 32]) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Exports complete live state + execution metadata for quorum checkpoint sync.
     fn export_snapshot(&self) -> Result<FullStateSnapshot>;
-    /// Hydrates live state from `snapshot` and cryptographically verifies all 4 Merkle roots
-    /// match `expected_roots` before committing (`[U-03]` — rejects any tampered peer!).
+    /// Hydrates live state from `snapshot` and cryptographically validates ALL 4 Merkle roots,
+    /// every code blob's hash & account reference, strict note ordering, historical note roots,
+    /// and (when provided) the immutable `expected_manifest_hash` BEFORE a single atomic swap (`[P0-04]`).
     fn import_snapshot_verified(
         &self,
         snapshot: FullStateSnapshot,
         expected_roots: StateRoots,
+        expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots>;
 }
 
 #[derive(Default)]
 struct MemoryStateInner {
     accounts: BTreeMap<Address, Account>,
-    /// Storage partitioned per contract for `O(log K)` lookups & incremental trie updates (`[P-01]`).
     storage: BTreeMap<Address, BTreeMap<Vec<u8>, Vec<u8>>>,
-    /// Incremental per-contract storage SMTs (`[P-01]`).
     storage_tries: BTreeMap<Address, SparseMerkleTrie>,
-    /// Incremental global accounts SMT (`[P-01]`).
     accounts_trie: SparseMerkleTrie,
     code: BTreeMap<[u8; 32], Vec<u8>>,
     nullifiers: BTreeSet<[u8; 32]>,
-    /// Incremental spent nullifiers SMT (`[P-01]`).
     nullifier_trie: SparseMerkleTrie,
     note_tree: NoteCommitmentTree,
     notes: Vec<ShieldedNoteRecord>,
     known_note_roots: BTreeSet<[u8; 32]>,
     note_root_history: VecDeque<[u8; 32]>,
     roots: StateRoots,
+    meta: ChainMeta,
 }
 
 impl MemoryStateInner {
@@ -154,9 +293,6 @@ impl MemoryStateInner {
         }
     }
 
-    /// Incrementally commits a batch updating ONLY dirty storage keys, accounts, and nullifiers
-    /// in `O(K * log N)` time instead of full-state `O(N log N)` re-hashing (`[P-01]`).
-    /// Returns `(roots, start_leaf_index, updated_accounts)`.
     fn apply_batch_incremental(
         &mut self,
         batch: &StateWriteBatch,
@@ -212,7 +348,6 @@ impl MemoryStateInner {
             });
         }
 
-        // Update ONLY dirty accounts in `accounts_trie` (`O(|dirty| * log N)`).
         let mut updated_accounts = Vec::with_capacity(dirty_accounts.len());
         for addr in dirty_accounts {
             let sroot = self
@@ -240,7 +375,157 @@ impl MemoryStateInner {
             note_root,
             nullifier_root,
         };
+        if let Some(ref m) = batch.meta {
+            self.meta = m.clone();
+        }
         (self.roots, start_leaf_index, updated_accounts)
+    }
+
+    /// Validates every field of `snapshot` into an isolated `MemoryStateInner` BEFORE any swap (`[P0-04]`).
+    fn build_and_verify_snapshot(
+        snapshot: &FullStateSnapshot,
+        expected_roots: StateRoots,
+        expected_manifest_hash: Option<[u8; 32]>,
+    ) -> Result<(Self, StateRoots)> {
+        // 1. Verify every code blob's SHA3-256 hash matches its declared key (no code tampering!).
+        let mut next = MemoryStateInner::default();
+        for (declared_hash, bytes) in &snapshot.code {
+            let actual_hash = sha3_256(bytes);
+            if actual_hash != *declared_hash {
+                bail!(
+                    "snapshot code blob hash mismatch: key {} != actual sha3_256 {}",
+                    hex::encode(declared_hash),
+                    hex::encode(actual_hash)
+                );
+            }
+            if next.code.insert(*declared_hash, bytes.clone()).is_some() {
+                bail!(
+                    "duplicate code hash {} in snapshot",
+                    hex::encode(declared_hash)
+                );
+            }
+        }
+
+        // 2. Load accounts and ensure every referenced `code_hash` is present & verified in `code`.
+        for (addr, acct) in &snapshot.accounts {
+            if let Some(ch) = acct.code_hash {
+                if !next.code.contains_key(&ch) {
+                    bail!(
+                        "snapshot account {} references missing code_hash {}",
+                        addr.to_bech32m(),
+                        hex::encode(ch)
+                    );
+                }
+            }
+            if next.accounts.insert(*addr, acct.clone()).is_some() {
+                bail!("duplicate account {} in snapshot", addr.to_bech32m());
+            }
+        }
+
+        // 3. Load storage & rebuild per-contract SMTs.
+        for (addr, k, v) in &snapshot.storage {
+            next.storage_tries.entry(*addr).or_default().insert_kv(k, v);
+            next.storage
+                .entry(*addr)
+                .or_default()
+                .insert(k.clone(), v.clone());
+        }
+
+        // 4. Load nullifiers & rebuild nullifier SMT.
+        let present = smt_value_hash(&[1u8]);
+        for nf in &snapshot.nullifiers {
+            if next.nullifiers.insert(*nf) {
+                next.nullifier_trie.insert_hashed(*nf, present);
+            }
+        }
+
+        // 5. Verify notes are strictly ordered `0..N` with zero gaps or duplicates!
+        let mut leaves = Vec::with_capacity(snapshot.notes.len());
+        for (expected_idx, rec) in snapshot.notes.iter().enumerate() {
+            if rec.leaf_index != expected_idx as u64 {
+                bail!(
+                    "snapshot note order invalid at position {expected_idx}: got leaf_index {}",
+                    rec.leaf_index
+                );
+            }
+            leaves.push(rec.commitment);
+        }
+        next.note_tree = NoteCommitmentTree::from_leaves(leaves);
+        next.notes = snapshot.notes.clone();
+
+        // 6. Verify historical note-root window is bounded, non-empty, and terminates at current `note_root`.
+        let note_root = next.note_tree.root();
+        if snapshot.known_note_roots.len() > MAX_RETAINED_NOTE_ROOTS {
+            bail!(
+                "snapshot known_note_roots length {} exceeds cap {}",
+                snapshot.known_note_roots.len(),
+                MAX_RETAINED_NOTE_ROOTS
+            );
+        }
+        if !snapshot.known_note_roots.is_empty()
+            && snapshot.known_note_roots.last().copied() != Some(note_root)
+        {
+            bail!(
+                "snapshot historical note-root sequence does not end at computed note_root {}",
+                hex::encode(note_root)
+            );
+        }
+        for r in &snapshot.known_note_roots {
+            next.record_note_root(*r);
+        }
+        next.record_note_root(note_root);
+
+        // 7. Recompute per-account storage roots & global accounts SMT.
+        let mut all_addrs: BTreeSet<Address> = next.accounts.keys().copied().collect();
+        for addr in next.storage_tries.keys() {
+            all_addrs.insert(*addr);
+        }
+        for addr in all_addrs {
+            let sroot = next
+                .storage_tries
+                .get(&addr)
+                .map(|t| t.root())
+                .unwrap_or([0u8; 32]);
+            let acct = next.accounts.entry(addr).or_default();
+            acct.storage_root = sroot;
+            let cm = acct.commitment();
+            next.accounts_trie
+                .insert_hashed(smt_key_hash(addr.as_bytes()), cm);
+        }
+
+        let accounts_root = next.accounts_trie.root();
+        let nullifier_root = next.nullifier_trie.root();
+        let state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
+        let computed = StateRoots {
+            state_root,
+            accounts_root,
+            note_root,
+            nullifier_root,
+        };
+
+        if computed != expected_roots {
+            bail!(
+                "state snapshot verification failed: computed state_root {} != expected {}",
+                hex::encode(computed.state_root),
+                hex::encode(expected_roots.state_root)
+            );
+        }
+
+        // 8. Verify immutable snapshot manifest hash (binds code, encrypted notes, note-root history & fee/chain meta!).
+        if let Some(expected_manifest) = expected_manifest_hash {
+            let computed_manifest = snapshot.compute_manifest_hash(&computed);
+            if computed_manifest != expected_manifest {
+                bail!(
+                    "snapshot manifest hash mismatch: computed {} != checkpoint {}",
+                    hex::encode(computed_manifest),
+                    hex::encode(expected_manifest)
+                );
+            }
+        }
+
+        next.roots = computed;
+        next.meta = snapshot.meta.clone();
+        Ok((next, computed))
     }
 }
 
@@ -319,6 +604,15 @@ impl StateProvider for MemoryStateProvider {
         Ok(self.inner.read().unwrap().roots)
     }
 
+    fn get_chain_meta(&self) -> Result<ChainMeta> {
+        Ok(self.inner.read().unwrap().meta.clone())
+    }
+
+    fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
+        self.inner.write().unwrap().meta = meta;
+        Ok(())
+    }
+
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
         let mut guard = self.inner.write().unwrap();
         let (roots, _, _) = guard.apply_batch_incremental(&batch);
@@ -327,7 +621,11 @@ impl StateProvider for MemoryStateProvider {
 
     fn export_snapshot(&self) -> Result<FullStateSnapshot> {
         let guard = self.inner.read().unwrap();
-        let accounts = guard.accounts.iter().map(|(a, acct)| (*a, acct.clone())).collect();
+        let accounts = guard
+            .accounts
+            .iter()
+            .map(|(a, acct)| (*a, acct.clone()))
+            .collect();
         let mut storage = Vec::new();
         for (addr, kv) in &guard.storage {
             for (k, v) in kv {
@@ -345,6 +643,7 @@ impl StateProvider for MemoryStateProvider {
             nullifiers,
             notes,
             known_note_roots,
+            meta: guard.meta.clone(),
         })
     }
 
@@ -352,70 +651,13 @@ impl StateProvider for MemoryStateProvider {
         &self,
         snapshot: FullStateSnapshot,
         expected_roots: StateRoots,
+        expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots> {
-        let mut next = MemoryStateInner::default();
-        for (addr, acct) in snapshot.accounts {
-            next.accounts.insert(addr, acct);
-        }
-        for (addr, k, v) in snapshot.storage {
-            next.storage_tries.entry(addr).or_default().insert_kv(&k, &v);
-            next.storage.entry(addr).or_default().insert(k, v);
-        }
-        for (h, b) in snapshot.code {
-            next.code.insert(h, b);
-        }
-        let present = smt_value_hash(&[1u8]);
-        for nf in snapshot.nullifiers {
-            if next.nullifiers.insert(nf) {
-                next.nullifier_trie.insert_hashed(nf, present);
-            }
-        }
-        let mut notes = snapshot.notes;
-        notes.sort_by_key(|n| n.leaf_index);
-        let leaves: Vec<[u8; 32]> = notes.iter().map(|n| n.commitment).collect();
-        next.note_tree = NoteCommitmentTree::from_leaves(leaves);
-        next.notes = notes;
-        for r in snapshot.known_note_roots {
-            next.record_note_root(r);
-        }
-
-        let mut all_addrs: BTreeSet<Address> = next.accounts.keys().copied().collect();
-        for addr in next.storage_tries.keys() {
-            all_addrs.insert(*addr);
-        }
-        for addr in all_addrs {
-            let sroot = next
-                .storage_tries
-                .get(&addr)
-                .map(|t| t.root())
-                .unwrap_or([0u8; 32]);
-            let acct = next.accounts.entry(addr).or_default();
-            acct.storage_root = sroot;
-            let cm = acct.commitment();
-            next.accounts_trie
-                .insert_hashed(smt_key_hash(addr.as_bytes()), cm);
-        }
-
-        let accounts_root = next.accounts_trie.root();
-        let note_root = next.note_tree.root();
-        next.record_note_root(note_root);
-        let nullifier_root = next.nullifier_trie.root();
-        let state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
-        let computed = StateRoots {
-            state_root,
-            accounts_root,
-            note_root,
-            nullifier_root,
-        };
-
-        if computed != expected_roots {
-            anyhow::bail!(
-                "state snapshot verification failed: computed state_root {} != quorum expected {}",
-                hex::encode(computed.state_root),
-                hex::encode(expected_roots.state_root)
-            );
-        }
-        next.roots = computed;
+        let (next, computed) = MemoryStateInner::build_and_verify_snapshot(
+            &snapshot,
+            expected_roots,
+            expected_manifest_hash,
+        )?;
         *self.inner.write().unwrap() = next;
         Ok(computed)
     }
@@ -423,8 +665,9 @@ impl StateProvider for MemoryStateProvider {
 
 /// Embedded SQLite-backed `StateProvider` for `node-1` and local persistent devnets.
 ///
-/// Uses `O(K log N)` incremental Sparse Merkle Tries in RAM + prepared-statement SQLite
-/// transactions with zero batch cloning (`[P-01]`, `[P-02]`).
+/// Commits accounts, storage, code, nullifiers, shielded notes, ordered note-root history,
+/// chain metadata (height, parent hash, timestamp, fee map, protocol activation), blocks, and
+/// receipts durably BEFORE exposing replacement caches (`[P0-03]`, `[P0-04]`).
 pub struct SqliteStateProvider {
     conn: Mutex<Connection>,
     cache: MemoryStateProvider,
@@ -445,7 +688,7 @@ impl SqliteStateProvider {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
+            PRAGMA synchronous = FULL;
             CREATE TABLE IF NOT EXISTS accounts (
                 address BLOB PRIMARY KEY,
                 account_json TEXT NOT NULL
@@ -469,22 +712,33 @@ impl SqliteStateProvider {
                 encrypted_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS note_roots (
-                root BLOB PRIMARY KEY
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                root BLOB UNIQUE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chain_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                meta_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS blocks (
+                height INTEGER PRIMARY KEY,
+                block_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS receipts (
+                tx_hash BLOB PRIMARY KEY,
+                block_height INTEGER NOT NULL,
+                receipt_json TEXT NOT NULL
             );
             "#,
         )
         .context("failed to initialize SQLite state tables")?;
 
-        // Hydrate deterministic in-memory incremental SMT cache from SQLite on boot.
         let cache = MemoryStateProvider::new();
         {
             let mut inner = cache.inner.write().unwrap();
 
             let mut stmt = conn.prepare("SELECT address, account_json FROM accounts")?;
             let rows = stmt.query_map([], |row| {
-                let addr_bytes: Vec<u8> = row.get(0)?;
-                let json: String = row.get(1)?;
-                Ok((addr_bytes, json))
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in rows {
                 let (addr_bytes, json) = row?;
@@ -496,10 +750,11 @@ impl SqliteStateProvider {
 
             let mut stmt = conn.prepare("SELECT contract, key, value FROM storage")?;
             let rows = stmt.query_map([], |row| {
-                let c: Vec<u8> = row.get(0)?;
-                let k: Vec<u8> = row.get(1)?;
-                let v: Vec<u8> = row.get(2)?;
-                Ok((c, k, v))
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
             })?;
             for row in rows {
                 let (c, k, v) = row?;
@@ -516,13 +771,14 @@ impl SqliteStateProvider {
 
             let mut stmt = conn.prepare("SELECT code_hash, bytecode FROM code")?;
             let rows = stmt.query_map([], |row| {
-                let h: Vec<u8> = row.get(0)?;
-                let b: Vec<u8> = row.get(1)?;
-                Ok((h, b))
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
             })?;
             for row in rows {
                 let (h, b) = row?;
                 if let Ok(arr) = <[u8; 32]>::try_from(h) {
+                    if sha3_256(&b) != arr {
+                        bail!("corrupt code blob in SQLite for {}", hex::encode(arr));
+                    }
                     inner.code.insert(arr, b);
                 }
             }
@@ -542,10 +798,11 @@ impl SqliteStateProvider {
                 "SELECT leaf_index, commitment, encrypted_json FROM shielded_notes ORDER BY leaf_index ASC",
             )?;
             let rows = stmt.query_map([], |row| {
-                let idx: i64 = row.get(0)?;
-                let cm: Vec<u8> = row.get(1)?;
-                let enc: String = row.get(2)?;
-                Ok((idx as u64, cm, enc))
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?;
             let mut leaves = Vec::new();
             for row in rows {
@@ -563,7 +820,10 @@ impl SqliteStateProvider {
             }
             inner.note_tree = NoteCommitmentTree::from_leaves(leaves);
 
-            let mut stmt = conn.prepare("SELECT root FROM note_roots")?;
+            // Preserve chronological insertion order for `note_roots`!
+            inner.known_note_roots.clear();
+            inner.note_root_history.clear();
+            let mut stmt = conn.prepare("SELECT root FROM note_roots ORDER BY rowid ASC")?;
             let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
             for row in rows {
                 if let Ok(arr) = <[u8; 32]>::try_from(row?) {
@@ -571,7 +831,16 @@ impl SqliteStateProvider {
                 }
             }
 
-            // Build incremental accounts SMT from hydrated accounts + storage_tries.
+            // Load persisted ChainMeta (height, parent_hash, timestamp, fee map, protocol activation!)
+            let meta_opt: Option<String> = conn
+                .query_row("SELECT meta_json FROM chain_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(mjson) = meta_opt {
+                inner.meta = serde_json::from_str(&mjson)?;
+            }
+
             let mut all_addrs: BTreeSet<Address> = inner.accounts.keys().copied().collect();
             for addr in inner.storage_tries.keys() {
                 all_addrs.insert(*addr);
@@ -604,21 +873,11 @@ impl SqliteStateProvider {
             };
         }
 
-        // Persist initial empty note root if absent.
         let initial_note_root = cache.state_roots()?.note_root;
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM note_roots WHERE root = ?1",
-                params![initial_note_root.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            conn.execute(
-                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
-                params![initial_note_root.as_slice()],
-            )?;
-        }
+        conn.execute(
+            "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
+            params![initial_note_root.as_slice()],
+        )?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -660,12 +919,72 @@ impl StateProvider for SqliteStateProvider {
         self.cache.state_roots()
     }
 
+    fn get_chain_meta(&self) -> Result<ChainMeta> {
+        self.cache.get_chain_meta()
+    }
+
+    fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
+        let json = serde_json::to_string(&meta)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
+                params![json],
+            )?;
+        }
+        self.cache.commit_chain_meta(meta)
+    }
+
+    fn persist_block_and_receipts(
+        &self,
+        height: u64,
+        block_json: &str,
+        receipts: &[([u8; 32], String)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO blocks (height, block_json) VALUES (?1, ?2)",
+            params![height as i64, block_json],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
+            )?;
+            for (h, rj) in receipts {
+                stmt.execute(params![h.as_slice(), height as i64, rj])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn load_persisted_block_json(&self, height: u64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT block_json FROM blocks WHERE height = ?1",
+            params![height as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn load_persisted_receipt_json(&self, tx_hash: &[u8; 32]) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT receipt_json FROM receipts WHERE tx_hash = ?1",
+            params![tx_hash.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
-        // Apply incrementally to in-memory SMT without cloning `batch` (`[P-01]`, `[P-02]`).
-        let (roots, start_leaf_index, updated_accounts) = {
-            let mut guard = self.cache.inner.write().unwrap();
-            guard.apply_batch_incremental(&batch)
-        };
+        // Hold write lock across SQLite durable commit so no reader observes uncommitted state (`[P0-03]`)!
+        let mut guard = self.cache.inner.write().unwrap();
+        let (roots, start_leaf_index, updated_accounts) = guard.apply_batch_incremental(&batch);
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -695,14 +1014,16 @@ impl StateProvider for SqliteStateProvider {
                         ])?;
                     }
                     None => {
-                        del_stmt.execute(params![contract.as_bytes().as_slice(), key.as_slice()])?;
+                        del_stmt
+                            .execute(params![contract.as_bytes().as_slice(), key.as_slice()])?;
                     }
                 }
             }
         }
         {
-            let mut code_stmt = tx
-                .prepare_cached("INSERT OR IGNORE INTO code (code_hash, bytecode) VALUES (?1, ?2)")?;
+            let mut code_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO code (code_hash, bytecode) VALUES (?1, ?2)",
+            )?;
             for (h, bytes) in &batch.code {
                 code_stmt.execute(params![h.as_slice(), bytes.as_slice()])?;
             }
@@ -729,6 +1050,13 @@ impl StateProvider for SqliteStateProvider {
                 tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
             root_stmt.execute(params![roots.note_root.as_slice()])?;
         }
+        if let Some(ref meta) = batch.meta {
+            let meta_json = serde_json::to_string(meta)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
+                params![meta_json],
+            )?;
+        }
 
         tx.commit()?;
         Ok(roots)
@@ -742,66 +1070,90 @@ impl StateProvider for SqliteStateProvider {
         &self,
         snapshot: FullStateSnapshot,
         expected_roots: StateRoots,
+        expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots> {
-        // Verify cryptographically in RAM first before touching SQLite!
-        let roots = self
-            .cache
-            .import_snapshot_verified(snapshot.clone(), expected_roots)?;
-
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots;",
+        // 1. Validate EVERY code hash, account ref, note order, root history, trie root, and manifest
+        //    into an isolated candidate cache FIRST without touching either live cache or SQLite (`[P0-04]`).
+        let (next_inner, roots) = MemoryStateInner::build_and_verify_snapshot(
+            &snapshot,
+            expected_roots,
+            expected_manifest_hash,
         )?;
+
+        // 2. Commit durably to SQLite in ONE atomic transaction BEFORE exposing replacement cache (`[P0-03]`)!
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO accounts (address, account_json) VALUES (?1, ?2)",
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta;",
             )?;
-            for (addr, acct) in &snapshot.accounts {
-                let json = serde_json::to_string(acct)?;
-                stmt.execute(params![addr.as_bytes().as_slice(), json])?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO accounts (address, account_json) VALUES (?1, ?2)",
+                )?;
+                for (addr, acct) in &next_inner.accounts {
+                    let json = serde_json::to_string(acct)?;
+                    stmt.execute(params![addr.as_bytes().as_slice(), json])?;
+                }
             }
-        }
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO storage (contract, key, value) VALUES (?1, ?2, ?3)",
-            )?;
-            for (addr, k, v) in &snapshot.storage {
-                stmt.execute(params![addr.as_bytes().as_slice(), k.as_slice(), v.as_slice()])?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO storage (contract, key, value) VALUES (?1, ?2, ?3)",
+                )?;
+                for (addr, k, v) in &snapshot.storage {
+                    stmt.execute(params![
+                        addr.as_bytes().as_slice(),
+                        k.as_slice(),
+                        v.as_slice()
+                    ])?;
+                }
             }
-        }
-        {
-            let mut stmt =
-                tx.prepare_cached("INSERT INTO code (code_hash, bytecode) VALUES (?1, ?2)")?;
-            for (h, b) in &snapshot.code {
-                stmt.execute(params![h.as_slice(), b.as_slice()])?;
+            {
+                let mut stmt =
+                    tx.prepare_cached("INSERT INTO code (code_hash, bytecode) VALUES (?1, ?2)")?;
+                for (h, b) in &snapshot.code {
+                    stmt.execute(params![h.as_slice(), b.as_slice()])?;
+                }
             }
-        }
-        {
-            let mut stmt =
-                tx.prepare_cached("INSERT INTO nullifiers (nullifier) VALUES (?1)")?;
-            for nf in &snapshot.nullifiers {
-                stmt.execute(params![nf.as_slice()])?;
+            {
+                let mut stmt =
+                    tx.prepare_cached("INSERT INTO nullifiers (nullifier) VALUES (?1)")?;
+                for nf in &snapshot.nullifiers {
+                    stmt.execute(params![nf.as_slice()])?;
+                }
             }
-        }
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES (?1, ?2, ?3)",
-            )?;
-            for rec in &snapshot.notes {
-                let json = serde_json::to_string(&rec.encrypted_note)?;
-                stmt.execute(params![rec.leaf_index as i64, rec.commitment.as_slice(), json])?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES (?1, ?2, ?3)",
+                )?;
+                for rec in &snapshot.notes {
+                    let json = serde_json::to_string(&rec.encrypted_note)?;
+                    stmt.execute(params![
+                        rec.leaf_index as i64,
+                        rec.commitment.as_slice(),
+                        json
+                    ])?;
+                }
             }
-        }
-        {
-            let mut stmt =
-                tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
-            for r in &snapshot.known_note_roots {
-                stmt.execute(params![r.as_slice()])?;
+            {
+                let mut stmt =
+                    tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
+                for r in &next_inner.note_root_history {
+                    stmt.execute(params![r.as_slice()])?;
+                }
             }
-            stmt.execute(params![roots.note_root.as_slice()])?;
+            {
+                let meta_json = serde_json::to_string(&next_inner.meta)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
+                    params![meta_json],
+                )?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
+
+        // 3. Only after durable SQLite commit succeeds, swap the live in-memory cache atomically!
+        *self.cache.inner.write().unwrap() = next_inner;
         Ok(roots)
     }
 }

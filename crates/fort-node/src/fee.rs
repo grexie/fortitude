@@ -26,6 +26,26 @@ impl Default for LocalFeeMarket {
 }
 
 impl LocalFeeMarket {
+    /// Reconstructs a `LocalFeeMarket` from persisted durable `ChainMeta` (`[P0-03]`).
+    pub fn from_persisted(min_base_fee: u128, hotspot_base_fees: BTreeMap<Address, u128>) -> Self {
+        Self {
+            min_base_fee: min_base_fee.max(1),
+            hotspot_base_fees,
+            ..Self::default()
+        }
+    }
+
+    /// Returns a cloned sorted map of active hotspot base fees for durable persistence.
+    pub fn hotspot_base_fees(&self) -> BTreeMap<Address, u128> {
+        self.hotspot_base_fees.clone()
+    }
+
+    /// Applies an activated protocol upgrade's minimum base fee floor.
+    pub fn set_min_base_fee(&mut self, min_base_fee: u128) {
+        self.min_base_fee = min_base_fee.max(1);
+        self.hotspot_base_fees.retain(|_, fee| *fee > self.min_base_fee);
+    }
+
     /// Returns the current base fee per gas unit for `target` (or global minimum if cold).
     pub fn base_fee_for(&self, target: Option<Address>) -> u128 {
         match target {

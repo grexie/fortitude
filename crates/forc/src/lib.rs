@@ -46,6 +46,7 @@ pub fn compile_source(src: &str, contract_name: Option<&str>) -> Result<CompileO
             .ok_or_else(|| anyhow!("no concrete `contract` declaration found in .for source"))?,
     };
 
+    abi::verify_interface_conformance(&unit, contract)?;
     let abi = build_contract_abi(&unit, contract);
     let gen = codegen::generate_component(&unit, contract)?;
     let solid_bytes =
@@ -196,6 +197,7 @@ contract FRC20 is IFRC20, IFRC165 {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 0,
                     to: None,
                     value: 0,
@@ -236,6 +238,7 @@ contract FRC20 is IFRC20, IFRC165 {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 1,
                     to: Some(contract),
                     value: 0,
@@ -264,6 +267,7 @@ contract FRC20 is IFRC20, IFRC165 {
                 read_set: vec![],
                 write_set: vec![],
                 kind: TxKind::Public(PublicTxBody {
+                    sender: None,
                     nonce: 2,
                     to: Some(contract),
                     value: 0,
@@ -302,6 +306,7 @@ contract FRC20 is IFRC20, IFRC165 {
                     read_set: vec![],
                     write_set: vec![],
                     kind: TxKind::Public(PublicTxBody {
+                        sender: None,
                         nonce: 3 + i as u64,
                         to: Some(contract),
                         value: 0,
@@ -321,5 +326,58 @@ contract FRC20 is IFRC20, IFRC165 {
         let mut expected_bob = [0u8; 32];
         expected_bob[..16].copy_from_slice(&transfer_amt.to_le_bytes());
         assert_eq!(b4.receipts[4].output, expected_bob);
+
+        // [P1-07] Verify canonical FRC-20 storage key parity (`m:name`, `m:sym`, `m:dec`, `b:<tag32>`)
+        // AND read-only `call_contract_readonly` match 1-for-1 with the contract getters!
+        assert_eq!(
+            node.get_storage(&contract, b"m:name").unwrap().as_deref(),
+            Some(b"Forlica Token".as_slice())
+        );
+        assert_eq!(
+            node.get_storage(&contract, b"m:dec").unwrap().as_deref(),
+            Some(&[18u8][..])
+        );
+        let mut bob_key = b"b:".to_vec();
+        bob_key.extend_from_slice(&bob_tag);
+        assert_eq!(
+            node.get_storage(&contract, &bob_key).unwrap().as_deref(),
+            Some(expected_bob.as_slice())
+        );
+        let mut bal_call = Vec::from(fip4_selector("balanceOf(tag32)"));
+        bal_call.extend_from_slice(&bob_tag);
+        let ro_out = node
+            .call_contract_readonly(contract, [0u8; 32], bal_call)
+            .await
+            .expect("read-only balanceOf");
+        assert_eq!(ro_out, expected_bob);
+    }
+
+    #[test]
+    fn parses_ifrc1155_arrays_and_rejects_incomplete_interface_impl() {
+        // [P1-07] IFRC1155 dynamic array parameters MUST parse cleanly!
+        let ifrc1155 = r#"
+pragma forlica ^0.1.0;
+interface IFRC1155 {
+    function balanceOf(tag32 account, uint256 id) external view returns (uint256);
+    function balanceOfBatch(tag32[] memory accounts, uint256[] memory ids) external view returns (uint256[] memory);
+    function setApprovalForAll(tag32 operator, bool approved) external returns (bool);
+}
+"#;
+        let unit = parser::parse(ifrc1155).expect("IFRC1155 array syntax must parse");
+        assert_eq!(unit.interfaces[0].functions.len(), 3);
+
+        // [P1-07] Declaring `is IFRC20` without implementing required methods MUST fail compile!
+        let incomplete = r#"
+pragma forlica ^0.1.0;
+interface IFRC20 {
+    function name() external view returns (string memory);
+    function transfer(tag32 to, uint256 amount) external returns (bool);
+}
+contract FakeToken is IFRC20 {
+    string public name;
+}
+"#;
+        let err = compile_source(incomplete, None).unwrap_err().to_string();
+        assert!(err.contains("transfer(tag32,uint256)"), "unexpected error: {err}");
     }
 }
