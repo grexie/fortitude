@@ -21,7 +21,8 @@ pub use archive::{
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;
 pub use node::{
-    BlockEvent, BlockProducerHandle, FortNode, NodeConfig, DEFAULT_MAX_MEMPOOL_BYTES,
+    BlockEvent, BlockProducerHandle, FortNode, NodeConfig, SignerStatusSummary,
+    DEFAULT_MAX_MEMPOOL_BYTES,
 };
 pub use p2p::{
     finalize_p2p_handshake, initiate_p2p_handshake, respond_p2p_handshake,

@@ -457,14 +457,41 @@ async fn handle_request(
         };
     }
 
-    // Verifiable multi-validator finality certificates (`[P0-02]`, `[A02]`)!
+    // Verifiable multi-validator finality certificates (`[P0-02]`, `[A02]`, paged `[A07]`)!
     if method == Method::GET && path == "/finality/list" {
-        return match node.list_finality_certificates() {
-            Ok(certs) => {
-                let heights: Vec<u64> = certs.iter().map(|c| c.height).collect();
+        let mut after_height = 0u64;
+        let mut limit = 256usize;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "after" || k == "after_height" {
+                    after_height = v.parse().unwrap_or(0);
+                } else if k == "limit" {
+                    limit = v.parse().unwrap_or(256).clamp(1, 1000);
+                }
+            }
+        }
+        return match node.list_finality_certificate_heights_paged(after_height, limit) {
+            Ok((heights, total_count)) => {
+                let next_after = heights.last().copied();
+                let has_more = next_after
+                    .map(|last| {
+                        // Accurate check without loading full table: ask for 1 item above `last`.
+                        node.list_finality_certificate_heights_paged(last, 1)
+                            .map(|(nxt, _)| !nxt.is_empty())
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
                 json_response(
                     StatusCode::OK,
-                    json!({ "count": heights.len(), "heights": heights }),
+                    json!({
+                        "count": total_count,
+                        "returned": heights.len(),
+                        "after": after_height,
+                        "limit": limit,
+                        "next_after": next_after,
+                        "has_more": has_more,
+                        "heights": heights,
+                    }),
                 )
             }
             Err(e) => {

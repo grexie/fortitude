@@ -280,6 +280,7 @@ async fn handle_sync_req(
     let query = req.uri().query().unwrap_or("").to_string();
 
     if method == Method::GET && path == "/sync/healthz" {
+        let signer = node.signer_status_summary().ok();
         return json_resp(
             StatusCode::OK,
             json!({
@@ -291,6 +292,12 @@ async fn handle_sync_req(
                 "history_complete": node.is_history_complete(),
                 "history_synced_floor": node.history_synced_floor(),
                 "durable_signer": node.is_durable_signer(),
+                "signer_initialized": signer.as_ref().map(|s| s.signer_initialized),
+                "signed_count": signer.as_ref().map(|s| s.signed_count),
+                "highest_signed_height": signer.as_ref().and_then(|s| s.highest_signed_height),
+                "highest_signed_block_hash": signer.as_ref().and_then(|s| s.highest_signed_block_hash.clone()),
+                "build_git_sha": signer.as_ref().and_then(|s| s.build_git_sha.clone()),
+                "image_digest": signer.as_ref().and_then(|s| s.image_digest.clone()),
                 "note_tree_epoch": node.note_tree_epoch(),
                 "validator": node.validator_address().to_bech32m(),
             }),
@@ -346,9 +353,20 @@ async fn handle_sync_req(
         return json_resp(StatusCode::OK, node.pending_readiness_votes());
     }
 
-    // Historical finality certificate index replication (`[A02]`)
+    // Historical finality certificate index replication (`[A02]`, paged `[A07]`)
     if method == Method::GET && path == "/sync/certificates" {
-        return match node.list_finality_certificates() {
+        let mut after_height = 0u64;
+        let mut limit = 64usize;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "after" || k == "after_height" {
+                    after_height = v.parse().unwrap_or(0);
+                } else if k == "limit" {
+                    limit = v.parse().unwrap_or(64).clamp(1, 256);
+                }
+            }
+        }
+        return match node.list_finality_certificates_paged(after_height, limit) {
             Ok(certs) => json_resp(StatusCode::OK, certs),
             Err(e) => json_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -795,18 +813,38 @@ async fn sync_upgrade_votes_from_peers(node: &FortNode, peer_urls: &[String]) {
     }
 }
 
-/// Replicates and independently validates the full historical finality certificate index from
-/// agreeing consensus peers so followers, replicas, and RPCs preserve all historical signed
-/// checkpoints across bootstrap, migration, reopen, and task replacement (`[A02]`).
+/// Replicates and independently validates the historical finality certificate index from
+/// agreeing consensus peers using bounded cursor pagination so followers, replicas, and RPCs
+/// preserve all historical signed checkpoints across bootstrap, migration, reopen, and task
+/// replacement (`[A02]`, `[A07]`).
 async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[String]) {
+    const PAGE_LIMIT: usize = 64;
+    const MAX_PAGES_PER_TICK: usize = 16;
     for peer_url in peer_urls {
-        let ep = format!("{}/sync/certificates", peer_url.trim_end_matches('/'));
-        if let Ok(certs) =
-            fetch_json_bounded::<Vec<FinalityCertificate>>(&ep, 4 * 1024 * 1024).await
-        {
+        let base = peer_url.trim_end_matches('/');
+        let mut after = 0u64;
+        for _ in 0..MAX_PAGES_PER_TICK {
+            let ep = format!("{base}/sync/certificates?after={after}&limit={PAGE_LIMIT}");
+            let Ok(certs) =
+                fetch_json_bounded::<Vec<FinalityCertificate>>(&ep, 4 * 1024 * 1024).await
+            else {
+                break;
+            };
+            if certs.is_empty() {
+                break;
+            }
+            let page_len = certs.len();
+            let mut max_h = after;
             for c in certs {
+                if c.height > max_h {
+                    max_h = c.height;
+                }
                 let _ = node.import_verified_finality_certificate(c);
             }
+            if page_len < PAGE_LIMIT || max_h <= after {
+                break;
+            }
+            after = max_h;
         }
     }
 }

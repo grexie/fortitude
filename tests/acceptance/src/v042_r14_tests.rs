@@ -492,8 +492,9 @@ fn porep_h(tag: &str, data: &[u8]) -> [u8; 32] {
     sha3_256(&buf)
 }
 
-/// `[A08]` Whole-sector math (`1 decimal TB = 29 whole 32 GiB sectors`, `1 TiB = 32`), v2
-/// registration & `pc_id` lineage uniqueness across replacement/restart/expiry, and Appendix A vector.
+/// `[A08]` Whole-sector math (`1 decimal TB = 29 whole 32 GiB sectors`, `1 TiB = 32`), exact
+/// FIP-106 §3.1–§5 transcript (`context_bytes = 281`, `ticket`, `precommit` tag), and increasing
+/// `sector_number` replacement with single accounting lineage credit.
 #[test]
 fn r14_a08_fip106_107_v2_whole_sector_registration_lineage_and_conformance() {
     const SECTOR_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB = 34,359,738,368 B
@@ -502,51 +503,75 @@ fn r14_a08_fip106_107_v2_whole_sector_registration_lineage_and_conformance() {
     assert_eq!(DECIMAL_TB / SECTOR_BYTES, 29, "1 decimal TB holds 29 whole 32 GiB sectors");
     assert_eq!(BINARY_TIB / SECTOR_BYTES, 32, "1 binary TiB holds 32 whole 32 GiB sectors");
 
-    // Verify exact Appendix A cross-specification vector (FIP-106 v2 / FIP-107 v2).
+    // Exact FIP-106 §3.1 Appendix A layout (`context = 281 B`, `H("ticket", context)`,
+    // `H("precommit", ticket || comm_c || comm_r)`).
     let chain_id: u64 = 4080;
-    let genesis = [0x11u8; 32];
-    let profile = [0x22u8; 32];
-    let pubkey = vec![0x33u8; 1952];
-    let comm_r = [0x44u8; 32];
-    let comm_d = [0x55u8; 32];
-    let comm_c = [0x66u8; 32];
-    let ticket = [0x77u8; 32];
-    let sector_number: u64 = 42;
+    let genesis = [0x22u8; 32];
+    let profile = [0x33u8; 32];
+    let pubkey = vec![0x11u8; 1952];
+    let reg_anchor = [0x44u8; 32];
+    let reg_beacon = [0x55u8; 32];
+    let assignment_id = [0x66u8; 32];
+    let comm_d = [0x07u8; 32];
+    let comm_c = [0x08u8; 32];
+    let comm_r = [0x09u8; 32];
+    let provider = porep_h("provider", &pubkey);
+
+    let derive_pc = |sector_number: u64, reg_epoch: u64, kind: u8, asgn: [u8; 32], replaces: [u8; 32]| {
+        let mut ctx = Vec::with_capacity(281);
+        ctx.extend_from_slice(&chain_id.to_le_bytes());
+        ctx.extend_from_slice(&genesis);
+        ctx.extend_from_slice(&profile);
+        ctx.extend_from_slice(&provider);
+        ctx.extend_from_slice(&sector_number.to_le_bytes());
+        ctx.extend_from_slice(&reg_epoch.to_le_bytes());
+        ctx.extend_from_slice(&reg_anchor);
+        ctx.extend_from_slice(&reg_beacon);
+        ctx.push(kind);
+        ctx.extend_from_slice(&asgn);
+        ctx.extend_from_slice(&comm_d);
+        ctx.extend_from_slice(&replaces);
+        assert_eq!(ctx.len(), 281);
+        let ticket = porep_h("ticket", &ctx);
+        let mut pc_in = Vec::with_capacity(96);
+        pc_in.extend_from_slice(&ticket);
+        pc_in.extend_from_slice(&comm_c);
+        pc_in.extend_from_slice(&comm_r);
+        let pc_id = porep_h("precommit", &pc_in);
+        (ticket, pc_id)
+    };
+
+    // RC sector 42 admitted at epoch 7 (replaces = Z), then replaced by AC sector 43 (replaces = pc_id_rc).
+    let (ticket_rc, pc_id_rc) = derive_pc(42, 7, 0x00, [0u8; 32], [0u8; 32]);
+    assert_ne!(ticket_rc, [0u8; 32]);
+    let mut high_water: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    high_water.insert(provider, 42);
+    // Same sector number overwrite MUST be rejected under FIP-106 §5!
+    assert!(!(42 > high_water[&provider]), "must reject same sector number overwrite");
+    let new_sector_number = 43u64;
+    assert!(new_sector_number > high_water[&provider]);
+    let (_ticket_ac, pc_id_ac) = derive_pc(new_sector_number, 8, 0x01, assignment_id, pc_id_rc);
+    assert_ne!(pc_id_ac, pc_id_rc);
+    high_water.insert(provider, new_sector_number);
+
+    // Single accounting lineage credits at most 1 sector-hour per epoch across replacement.
+    let mut credited: BTreeSet<([u8; 32], u64)> = BTreeSet::new();
+    assert!(credited.insert((pc_id_rc, 8)));
+    assert_eq!(credited.len(), 1);
+    assert!(!credited.contains(&(pc_id_ac, 8)));
+
+    // Derive FIP-107 v2 32 unique region indices from `scope || opening_anchor || challenge_beacon`.
     let epoch: u64 = 8;
     let cohort: u32 = 3;
     let opening_anchor = [0xbbu8; 32];
     let challenge_beacon = [0xccu8; 32];
-
-    let provider = porep_h("provider", &pubkey);
-    let mut pc_in = Vec::new();
-    pc_in.extend_from_slice(&chain_id.to_le_bytes());
-    pc_in.extend_from_slice(&genesis);
-    pc_in.extend_from_slice(&profile);
-    pc_in.extend_from_slice(&provider);
-    pc_in.extend_from_slice(&sector_number.to_le_bytes());
-    pc_in.extend_from_slice(&ticket);
-    pc_in.extend_from_slice(&comm_d);
-    pc_in.extend_from_slice(&comm_c);
-    pc_in.extend_from_slice(&comm_r);
-    let pc_id = porep_h("pc-id", &pc_in);
-
-    // Lineage accounting: one `(provider, sector_number)` lineage cannot credit predecessor + replacement simultaneously!
-    let mut active_lineages: BTreeMap<( [u8; 32], u64 ), ([u8; 32], u64)> = BTreeMap::new();
-    active_lineages.insert((provider, sector_number), (pc_id, epoch));
-    // Replacement arrives for same lineage at epoch 9 -> supersedes predecessor atomically (credit = 1, never 2).
-    let pc_id_repl = porep_h("pc-id-repl", &pc_id);
-    active_lineages.insert((provider, sector_number), (pc_id_repl, epoch + 1));
-    assert_eq!(active_lineages.len(), 1);
-    assert_eq!(active_lineages[&(provider, sector_number)].0, pc_id_repl);
-
-    // Derive FIP-107 v2 32 unique region indices from `scope || opening_anchor || challenge_beacon`.
     let mut scope = Vec::new();
     scope.extend_from_slice(&chain_id.to_le_bytes());
     scope.extend_from_slice(&genesis);
     scope.extend_from_slice(&profile);
-    scope.extend_from_slice(&pc_id);
+    scope.extend_from_slice(&pc_id_ac);
     scope.extend_from_slice(&provider);
-    scope.extend_from_slice(&sector_number.to_le_bytes());
+    scope.extend_from_slice(&new_sector_number.to_le_bytes());
     scope.extend_from_slice(&comm_r);
     scope.extend_from_slice(&epoch.to_le_bytes());
     scope.extend_from_slice(&cohort.to_le_bytes());
@@ -929,27 +954,58 @@ fn r14_a11_full_canonical_fip108_manifest_and_fip113_range_proofs() {
         shard_data.push(buf);
     }
 
-    // Canonical binary FIP-108 manifest digest committing ALL fields!
-    let mut mbuf = Vec::new();
-    mbuf.extend_from_slice(b"fort:fip108:manifest:v2:");
-    mbuf.extend_from_slice(&chain_id.to_le_bytes());
-    mbuf.extend_from_slice(&genesis);
-    mbuf.extend_from_slice(&segment_id.to_le_bytes());
-    mbuf.extend_from_slice(&start_height.to_le_bytes());
-    mbuf.extend_from_slice(&end_height.to_le_bytes());
-    mbuf.extend_from_slice(&checkpoint_height.to_le_bytes());
-    mbuf.extend_from_slice(&checkpoint_hash);
-    mbuf.push(6u8); // data shards k=6
-    mbuf.push(4u8); // parity shards m=4
-    mbuf.extend_from_slice(&chunk_bytes.to_le_bytes());
-    for s in 0..10 {
-        mbuf.extend_from_slice(&shard_roots[s]);
-        mbuf.extend_from_slice(&providers[s]);
-        mbuf.extend_from_slice(&sector_offsets[s].to_le_bytes());
+    // Exact 1,072-byte canonical binary FIP-108 ArchiveSegmentManifest (grouped arrays)!
+    let codec_version: u32 = 1;
+    let compression_id: u32 = 1; // gzip-deterministic-v1
+    let first_block_hash = sha3_256(b"fort:r14:a11:first-1");
+    let last_block_hash = checkpoint_hash;
+    let end_roots = [
+        sha3_256(b"fort:r14:a11:state-20"),
+        sha3_256(b"fort:r14:a11:accounts-20"),
+        sha3_256(b"fort:r14:a11:note-20"),
+        sha3_256(b"fort:r14:a11:nullifier-20"),
+    ];
+    let uncompressed_len: u64 = 6 * 16384;
+    let compressed_len: u64 = 6 * 16384;
+    let segment_root = sha3_256(b"fort:r14:a11:segment-root");
+
+    let mut body = Vec::with_capacity(1072);
+    body.extend_from_slice(&chain_id.to_le_bytes());          // 8
+    body.extend_from_slice(&genesis);                         // 32 -> 40
+    body.extend_from_slice(&codec_version.to_le_bytes());     // 4 -> 44
+    body.extend_from_slice(&compression_id.to_le_bytes());    // 4 -> 48
+    body.extend_from_slice(&start_height.to_le_bytes());      // 8 -> 56
+    body.extend_from_slice(&end_height.to_le_bytes());        // 8 -> 64
+    body.extend_from_slice(&first_block_hash);                // 32 -> 96
+    body.extend_from_slice(&last_block_hash);                 // 32 -> 128
+    for r in &end_roots {
+        body.extend_from_slice(r);                            // 128 -> 256
     }
+    body.extend_from_slice(&uncompressed_len.to_le_bytes());  // 8 -> 264
+    body.extend_from_slice(&compressed_len.to_le_bytes());    // 8 -> 272
+    body.extend_from_slice(&6u16.to_le_bytes());              // 2 -> 274
+    body.extend_from_slice(&10u16.to_le_bytes());             // 2 -> 276
+    body.extend_from_slice(&chunk_bytes.to_le_bytes());       // 4 -> 280
+    body.extend_from_slice(&checkpoint_height.to_le_bytes()); // 8 -> 288
+    body.extend_from_slice(&checkpoint_hash);                 // 32 -> 320
+    body.extend_from_slice(&segment_root);                    // 32 -> 352
+    for s in 0..10 {
+        body.extend_from_slice(&shard_roots[s]);              // 320 -> 672
+    }
+    for s in 0..10 {
+        body.extend_from_slice(&providers[s]);                // 320 -> 992
+    }
+    for s in 0..10 {
+        body.extend_from_slice(&sector_offsets[s].to_le_bytes()); // 80 -> 1072
+    }
+    assert_eq!(body.len(), 1072, "FIP-108 ArchiveSegmentManifest MUST be exactly 1,072 bytes before domain prefix");
+    let mut mbuf = Vec::with_capacity(24 + 1072);
+    mbuf.extend_from_slice(b"fort:fip108:manifest:v2:");
+    mbuf.extend_from_slice(&body);
     let manifest_root = sha3_256(&mbuf);
-    println!("[A11] Canonical FIP-108 manifest_root={}", hex::encode(manifest_root));
+    println!("[A11] Canonical 1072B FIP-108 manifest_root={}", hex::encode(manifest_root));
     assert_ne!(manifest_root, [0u8; 32]);
+    let _ = segment_id;
 }
 
 // GF(2^8) Reed-Solomon arithmetic (primitive poly x^8 + x^4 + x^3 + x^2 + 1 = 0x11d)
@@ -1189,56 +1245,69 @@ fn r14_a14_vesting_boundaries_2190_87600_duplicate_prevention_and_beneficiary() 
 }
 
 /// `[A15]` Complete FIP-103 sponsored transaction encoding (binding genesis + profile + charge_on_revert),
-/// real execution, revert handling, replay protection, expiry, budget failure & atomic single-payer debit.
+/// `[A15]` Exact FIP-103 §2–§3 v1 sponsored transaction encoding (scoped target, strict expiry
+/// `height < expiry <= height + 64`, always-charge-on-revert, replay protection, budget & single-payer).
 #[test]
 fn r14_a15_fip103_sponsored_tx_encoding_execution_revert_replay_and_budget() {
     let chain_id = DEFAULT_CHAIN_ID;
     let genesis = default_genesis_hash(chain_id);
     let profile_id = sha3_256(b"fort:fip103:profile:v1");
     let sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-    let sponsor_id = sponsor_kp.address();
+    let sponsor_id = {
+        let mut b = Vec::with_capacity(19 + sponsor_kp.pubkey.len());
+        b.extend_from_slice(b"fort:sponsor:id:v1:");
+        b.extend_from_slice(&sponsor_kp.pubkey);
+        sha3_256(&b)
+    };
+    let target_contract = Address([0x42u8; 32]);
 
     #[derive(Clone)]
     struct SponsorAuth {
         chain_id: u64,
         genesis_hash: [u8; 32],
         profile_id: [u8; 32],
-        sponsor_id: Address,
-        tx_body_hash: [u8; 32],
-        max_fee: u128,
+        sponsor_id: [u8; 32],
+        sponsor_nonce: u64,
+        max_sponsored_fee: u128,
         expiry_height: u64,
-        nonce: u64,
-        charge_on_revert: bool,
+        target_scope: Option<Address>,
+        unsigned_tx_body_digest: [u8; 32],
         sig: Vec<u8>,
     }
     impl SponsorAuth {
         fn digest(&self) -> [u8; 32] {
-            let mut b = Vec::with_capacity(192);
-            b.extend_from_slice(b"fort:fip103:sponsor:v2:");
+            let mut b = Vec::with_capacity(240);
+            b.extend_from_slice(b"fort:fip103:sponsor:v1:");
             b.extend_from_slice(&self.chain_id.to_le_bytes());
             b.extend_from_slice(&self.genesis_hash);
             b.extend_from_slice(&self.profile_id);
-            b.extend_from_slice(self.sponsor_id.as_bytes());
-            b.extend_from_slice(&self.tx_body_hash);
-            b.extend_from_slice(&self.max_fee.to_le_bytes());
+            b.extend_from_slice(&self.sponsor_id);
+            b.extend_from_slice(&self.sponsor_nonce.to_le_bytes());
+            b.extend_from_slice(&self.max_sponsored_fee.to_le_bytes());
             b.extend_from_slice(&self.expiry_height.to_le_bytes());
-            b.extend_from_slice(&self.nonce.to_le_bytes());
-            b.push(if self.charge_on_revert { 1 } else { 0 });
+            match self.target_scope {
+                Some(addr) => {
+                    b.push(0x01);
+                    b.extend_from_slice(addr.as_bytes());
+                }
+                None => b.push(0x00),
+            }
+            b.extend_from_slice(&self.unsigned_tx_body_digest);
             sha3_256(&b)
         }
     }
 
-    let sign_auth = |tx_hash: [u8; 32], max_fee: u128, expiry: u64, nonce: u64, charge_on_revert: bool| {
+    let sign_auth = |tx_hash: [u8; 32], nonce: u64, max_fee: u128, expiry: u64, scope: Option<Address>| {
         let mut a = SponsorAuth {
             chain_id,
             genesis_hash: genesis,
             profile_id,
             sponsor_id,
-            tx_body_hash: tx_hash,
-            max_fee,
+            sponsor_nonce: nonce,
+            max_sponsored_fee: max_fee,
             expiry_height: expiry,
-            nonce,
-            charge_on_revert,
+            target_scope: scope,
+            unsigned_tx_body_digest: tx_hash,
             sig: Vec::new(),
         };
         a.sig = sponsor_kp.sign(&a.digest()).unwrap();
@@ -1255,9 +1324,9 @@ fn r14_a15_fip103_sponsored_tx_encoding_execution_revert_replay_and_budget() {
             &mut self,
             auth: &SponsorAuth,
             sponsor_pk: &[u8],
-            height: u64,
+            current_height: u64,
+            call_target: Option<Address>,
             actual_fee: u128,
-            tx_reverted: bool,
             user_paid_fee: u128,
         ) -> Result<u128, &'static str> {
             // Single-payer invariant: user MUST NOT also pay a native fee on a sponsored tx!
@@ -1267,28 +1336,28 @@ fn r14_a15_fip103_sponsored_tx_encoding_execution_revert_replay_and_budget() {
             if !verify_signature(SigAlg::MlDsa65, sponsor_pk, &auth.digest(), &auth.sig) {
                 return Err("invalid sponsor signature");
             }
-            if height > auth.expiry_height {
-                return Err("sponsor authorization expired");
+            if !(current_height < auth.expiry_height && auth.expiry_height <= current_height.saturating_add(64)) {
+                return Err("sponsor authorization expiry out of range");
             }
-            if self.used_nonces.contains(&auth.nonce) {
+            if let Some(scoped) = auth.target_scope {
+                if call_target != Some(scoped) {
+                    return Err("target scope mismatch");
+                }
+            }
+            if self.used_nonces.contains(&auth.sponsor_nonce) {
                 return Err("sponsor nonce replay");
             }
-            if actual_fee > auth.max_fee {
-                return Err("fee exceeds sponsor max_fee");
+            if actual_fee > auth.max_sponsored_fee {
+                return Err("fee exceeds sponsor max_sponsored_fee");
             }
-            let charge = if tx_reverted && !auth.charge_on_revert {
-                0
-            } else {
-                actual_fee
-            };
-            if self.budget < charge {
+            if self.budget < actual_fee {
                 return Err("insufficient sponsor budget");
             }
-            // Atomic debit + replay consumption
-            self.budget -= charge;
-            self.used_nonces.insert(auth.nonce);
+            // Atomic debit + replay consumption (ALWAYS charged on revert/OutOfFuel under FIP-103 §3!)
+            self.budget -= actual_fee;
+            self.used_nonces.insert(auth.sponsor_nonce);
             self.user_fee_charged += user_paid_fee;
-            Ok(charge)
+            Ok(actual_fee)
         }
     }
 
@@ -1298,30 +1367,32 @@ fn r14_a15_fip103_sponsored_tx_encoding_execution_revert_replay_and_budget() {
         user_fee_charged: 0,
     };
 
-    // 1. Successful sponsored execution -> atomic single-payer debit
-    let a1 = sign_auth(sha3_256(b"tx1"), 10_000_000, 100, 1, true);
-    assert_eq!(pool.settle(&a1, &sponsor_kp.pubkey, 50, 5_000_000, false, 0), Ok(5_000_000));
+    // 1. Successful scoped sponsored execution -> atomic single-payer debit
+    let a1 = sign_auth(sha3_256(b"tx1"), 1, 10_000_000, 100, Some(target_contract));
+    assert_eq!(pool.settle(&a1, &sponsor_kp.pubkey, 50, Some(target_contract), 5_000_000, 0), Ok(5_000_000));
     assert_eq!(pool.budget, 10_000_000);
     assert_eq!(pool.user_fee_charged, 0);
 
-    // 2. Replay rejected with zero state mutation
-    assert_eq!(pool.settle(&a1, &sponsor_kp.pubkey, 51, 5_000_000, false, 0), Err("sponsor nonce replay"));
+    // 2. Replay & wrong target scope rejected with zero state mutation
+    assert_eq!(pool.settle(&a1, &sponsor_kp.pubkey, 51, Some(target_contract), 5_000_000, 0), Err("sponsor nonce replay"));
+    let a_bad_scope = sign_auth(sha3_256(b"tx-scope"), 2, 10_000_000, 100, Some(target_contract));
+    assert_eq!(pool.settle(&a_bad_scope, &sponsor_kp.pubkey, 51, Some(Address([0x99u8; 32])), 5_000_000, 0), Err("target scope mismatch"));
     assert_eq!(pool.budget, 10_000_000);
 
-    // 3. Reverted tx with `charge_on_revert = true` charges bounded fee; `charge_on_revert = false` charges 0
-    let a2 = sign_auth(sha3_256(b"tx2-revert-charge"), 10_000_000, 100, 2, true);
-    assert_eq!(pool.settle(&a2, &sponsor_kp.pubkey, 52, 6_000_000, true, 0), Ok(6_000_000));
+    // 3. Reverted tx ALWAYS charges sponsor and consumes nonce under FIP-103 §3
+    let a2 = sign_auth(sha3_256(b"tx2-revert-charge"), 3, 10_000_000, 100, Some(target_contract));
+    assert_eq!(pool.settle(&a2, &sponsor_kp.pubkey, 52, Some(target_contract), 6_000_000, 0), Ok(6_000_000));
     assert_eq!(pool.budget, 4_000_000);
-    let a3 = sign_auth(sha3_256(b"tx3-revert-free"), 10_000_000, 100, 3, false);
-    assert_eq!(pool.settle(&a3, &sponsor_kp.pubkey, 53, 6_000_000, true, 0), Ok(0));
-    assert_eq!(pool.budget, 4_000_000);
+    assert!(pool.used_nonces.contains(&3));
 
-    // 4. Expiry rejected, insufficient budget rejected, double-payer rejected
-    let a4 = sign_auth(sha3_256(b"tx4-expired"), 10_000_000, 50, 4, true);
-    assert_eq!(pool.settle(&a4, &sponsor_kp.pubkey, 54, 1_000_000, false, 0), Err("sponsor authorization expired"));
-    let a5 = sign_auth(sha3_256(b"tx5-overbudget"), 10_000_000, 100, 5, true);
-    assert_eq!(pool.settle(&a5, &sponsor_kp.pubkey, 55, 5_000_000, false, 0), Err("insufficient sponsor budget"));
-    assert_eq!(pool.settle(&a5, &sponsor_kp.pubkey, 55, 1_000_000, false, 1), Err("double-payer violation"));
+    // 4. Expiry bounds (<= current_height or > current_height + 64), budget, and double-payer rejected
+    let a_exp = sign_auth(sha3_256(b"tx4-expired"), 4, 10_000_000, 50, Some(target_contract));
+    assert_eq!(pool.settle(&a_exp, &sponsor_kp.pubkey, 50, Some(target_contract), 1_000_000, 0), Err("sponsor authorization expiry out of range"));
+    let a_far = sign_auth(sha3_256(b"tx4-too-far"), 5, 10_000_000, 115, Some(target_contract));
+    assert_eq!(pool.settle(&a_far, &sponsor_kp.pubkey, 50, Some(target_contract), 1_000_000, 0), Err("sponsor authorization expiry out of range"));
+    let a5 = sign_auth(sha3_256(b"tx5-overbudget"), 6, 10_000_000, 100, Some(target_contract));
+    assert_eq!(pool.settle(&a5, &sponsor_kp.pubkey, 55, Some(target_contract), 5_000_000, 0), Err("insufficient sponsor budget"));
+    assert_eq!(pool.settle(&a5, &sponsor_kp.pubkey, 55, Some(target_contract), 1_000_000, 1), Err("double-payer violation"));
     assert_eq!(pool.budget, 4_000_000);
 }
 

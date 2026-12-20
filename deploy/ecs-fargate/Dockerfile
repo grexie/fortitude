@@ -2,6 +2,8 @@
 # Ultra-slim multi-stage build for Fortitude v0.1.2 ECS Fargate nodes (root validator & public RPC/faucet)
 
 FROM rust:1-bookworm AS builder
+ARG FORT_GIT_SHA=unknown
+ENV FORT_GIT_SHA=${FORT_GIT_SHA}
 WORKDIR /src
 
 # Copy Fortitude workspace and upstream Solid dependency

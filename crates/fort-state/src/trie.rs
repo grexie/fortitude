@@ -367,6 +367,17 @@ impl NoteCommitmentTree {
         self.levels[0].is_empty()
     }
 
+    /// Exposes cached node levels (`levels[0]` = leaves, `levels[NOTE_TREE_DEPTH][0]` = root)
+    /// for atomic SQLite epoch indexing (`[A07]`).
+    pub fn levels(&self) -> &[Vec<[u8; 32]>] {
+        &self.levels
+    }
+
+    /// Exposes precomputed zero hashes for `depth = 0..=NOTE_TREE_DEPTH`.
+    pub fn zero_hashes(&self) -> &[[u8; 32]] {
+        &self.zero_hashes
+    }
+
     /// Appends `commitment` and incrementally updates only the 32 ancestor nodes (`O(depth)`).
     pub fn append(&mut self, commitment: [u8; 32]) -> u64 {
         let idx = self.levels[0].len();

@@ -637,6 +637,10 @@ async fn main() -> Result<()> {
             chain_id,
         } => {
             let role_norm = role.to_ascii_lowercase();
+            let db_label = db
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ":memory:".to_string());
             let provider: Arc<dyn StateProvider> = match db {
                 Some(path) => {
                     if let Some(parent) = path.parent() {
@@ -862,6 +866,22 @@ async fn main() -> Result<()> {
             if require_durable_signer || role_norm == "validator" {
                 let allow_hydration = started_empty && (!peers.is_empty() || !hydrate_peers.is_empty());
                 node.verify_signer_continuity_with_mode(allow_hydration)?;
+                if let Ok(att) = node.signer_status_summary() {
+                    tracing::info!(
+                        version = att.build_version,
+                        build_git_sha = att.build_git_sha.as_deref().unwrap_or("unknown"),
+                        image_digest = att.image_digest.as_deref().unwrap_or("unset"),
+                        validator = %att.validator,
+                        db_path = %db_label,
+                        durable_signer = att.durable_signer,
+                        signer_initialized = att.signer_initialized,
+                        signed_count = att.signed_count,
+                        highest_signed_height = ?att.highest_signed_height,
+                        highest_signed_block_hash = att.highest_signed_block_hash.as_deref().unwrap_or("none"),
+                        lock_fenced = att.durable_signer,
+                        "A01 SIGNER ATTESTATION"
+                    );
+                }
             }
 
             // Optional FIP-1 signed readiness vote broadcast for scheduled upgrades (e.g. V6 `[A16]`).

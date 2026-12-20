@@ -5,6 +5,8 @@
 mod a17_audit_tests;
 #[cfg(test)]
 mod v042_r14_tests;
+#[cfg(test)]
+mod v043_r11_tests;
 
 #[cfg(test)]
 mod tests {

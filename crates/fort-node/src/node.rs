@@ -28,6 +28,20 @@ use tokio::sync::oneshot;
 /// Default hard byte budget for the in-memory mempool (32 MiB — fits safely in 512 MiB Fargate tasks, `[P1-13]`).
 pub const DEFAULT_MAX_MEMPOOL_BYTES: usize = 32 * 1024 * 1024;
 
+/// Structured per-root signer continuity and build attestation summary (`[A01]`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SignerStatusSummary {
+    pub validator: String,
+    pub durable_signer: bool,
+    pub signer_initialized: bool,
+    pub signed_count: usize,
+    pub highest_signed_height: Option<u64>,
+    pub highest_signed_block_hash: Option<String>,
+    pub build_version: String,
+    pub build_git_sha: Option<String>,
+    pub image_digest: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     pub chain_id: u64,
@@ -394,6 +408,91 @@ impl FortNode {
 
     pub fn is_durable_signer(&self) -> bool {
         self.provider.is_durable_signer()
+    }
+
+    /// Returns a structured per-root signer continuity & build attestation summary (`[A01]`).
+    pub fn signer_status_summary(&self) -> Result<SignerStatusSummary> {
+        let validator = self.validator_address();
+        let durable_signer = self.provider.is_durable_signer();
+        let signer_initialized = self
+            .provider
+            .is_signer_initialized(self.config.chain_id, &validator)?;
+        let recorded = self
+            .provider
+            .get_signed_checkpoint_hashes(self.config.chain_id, &validator)?;
+        let signed_count = recorded.len();
+        let last = recorded.iter().next_back();
+        Ok(SignerStatusSummary {
+            validator: validator.to_bech32m(),
+            durable_signer,
+            signer_initialized,
+            signed_count,
+            highest_signed_height: last.map(|(h, _)| *h),
+            highest_signed_block_hash: last.map(|(_, hash)| hex::encode(hash)),
+            build_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_git_sha: option_env!("FORT_GIT_SHA").map(str::to_string),
+            image_digest: std::env::var("FORT_IMAGE_DIGEST").ok().filter(|s| !s.trim().is_empty()),
+        })
+    }
+
+    /// Returns a bounded page of persisted finality certificate heights strictly above `after_height`
+    /// plus the total indexed count (`[A07]`).
+    pub fn list_finality_certificate_heights_paged(
+        &self,
+        after_height: u64,
+        limit: usize,
+    ) -> Result<(Vec<u64>, u64)> {
+        let capped = limit.clamp(1, 1000);
+        let (mut page, total) = self
+            .provider
+            .list_finality_certificate_heights_paged(after_height, capped)?;
+        // Include any in-memory certificates not yet persisted above `after_height`, bounded by `capped`.
+        let mem_heights: Vec<u64> = self
+            .history
+            .read()
+            .unwrap()
+            .finality_certs
+            .keys()
+            .copied()
+            .filter(|h| *h > after_height)
+            .collect();
+        let mut extra = 0u64;
+        for h in mem_heights {
+            if !page.contains(&h) {
+                page.push(h);
+                if page.len() <= capped {
+                    extra += 1;
+                }
+            }
+        }
+        page.sort_unstable();
+        page.dedup();
+        page.truncate(capped);
+        Ok((page, total.max(total.saturating_add(extra))))
+    }
+
+    /// Returns a bounded page of full `FinalityCertificate` objects strictly above `after_height` (`[A07]`).
+    pub fn list_finality_certificates_paged(
+        &self,
+        after_height: u64,
+        limit: usize,
+    ) -> Result<Vec<FinalityCertificate>> {
+        let capped = limit.clamp(1, 256);
+        let mut by_height: BTreeMap<u64, FinalityCertificate> = BTreeMap::new();
+        for (h, j) in self
+            .provider
+            .list_finality_certificate_jsons_paged(after_height, capped)?
+        {
+            if let Ok(c) = serde_json::from_str::<FinalityCertificate>(&j) {
+                by_height.insert(h, c);
+            }
+        }
+        for (h, c) in &self.history.read().unwrap().finality_certs {
+            if *h > after_height {
+                by_height.entry(*h).or_insert_with(|| c.clone());
+            }
+        }
+        Ok(by_height.into_values().take(capped).collect())
     }
 
     /// Lists ALL persisted `FinalityCertificate`s in ascending height order (`[A02]`).
