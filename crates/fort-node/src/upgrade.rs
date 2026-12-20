@@ -223,7 +223,7 @@ impl Default for ProtocolSchedule {
                 },
                 UpgradeActivation {
                     name: "fortitude-v0.4.2-shielded-tips".into(),
-                    activation_height: 21,
+                    activation_height: 24,
                     params: ProtocolParams::v6_testnet_042_shielded_tips(),
                     quorum_num: 2,
                     quorum_den: 3,
