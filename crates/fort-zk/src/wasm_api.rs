@@ -1,5 +1,5 @@
 //! Clean JSON-over-linear-memory WebAssembly ABI (`wasm32-unknown-unknown`) so `libfortitude`
-//! and `demo.fortitude.grexie.com` execute the exact same Rust `fort-zk` Winterfell STARK prover
+//! and `honeypot.grexie.com` execute the exact same Rust `fort-zk` Winterfell STARK prover
 //! and Rescue-Prime `Rp64_256` hash functions client-side with zero JS re-implementation drift.
 
 use crate::air::ShieldedStarkPublicInputs;
