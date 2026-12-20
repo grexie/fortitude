@@ -285,6 +285,31 @@ pub trait StateProvider: Send + Sync {
     fn load_latest_finality_certificate_json(&self) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Returns the persisted `FinalityCertificate` at the smallest height `>= min_height` (`[P1-06]`),
+    /// enabling clients to verify historical receipts far behind the current chain tip!
+    fn load_nearest_finality_certificate_json(&self, _min_height: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Durably records that local `validator` signed `block_hash` at `(chain_id, height)` in an
+    /// isolated watermark store preserved across snapshot import, restart, and DB replacement (`[P0-02]`).
+    /// Fails if a conflicting `block_hash` was already signed at `(chain_id, validator, height)`.
+    fn record_signed_checkpoint(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+        _height: u64,
+        _block_hash: [u8; 32],
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Returns ALL locally recorded `(height -> block_hash)` watermarks for `(chain_id, validator)` (`[P0-02]`).
+    fn get_signed_checkpoint_hashes(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+    ) -> Result<BTreeMap<u64, [u8; 32]>> {
+        Ok(BTreeMap::new())
+    }
     /// Exports complete live state + execution metadata for quorum checkpoint sync.
     fn export_snapshot(&self) -> Result<FullStateSnapshot>;
     /// Hydrates live state from `snapshot` and cryptographically validates ALL 4 Merkle roots,
@@ -314,6 +339,10 @@ struct MemoryStateInner {
     roots: StateRoots,
     meta: ChainMeta,
     finality_certs: BTreeMap<u64, String>,
+    /// Local validator signing watermarks keyed by `(chain_id, validator_addr)` -> `(height -> block_hash)`.
+    /// Stored strictly independently of imported ledger snapshots so `import_snapshot_verified` NEVER erases
+    /// a validator's local signing history (`[P0-02]`).
+    local_signer_watermarks: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
 }
 
 impl MemoryStateInner {
@@ -684,6 +713,61 @@ impl StateProvider for MemoryStateProvider {
             .cloned())
     }
 
+    fn load_nearest_finality_certificate_json(&self, min_height: u64) -> Result<Option<String>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .finality_certs
+            .range(min_height..)
+            .next()
+            .map(|(_, v)| v.clone()))
+    }
+
+    fn record_signed_checkpoint(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        let entry = guard
+            .local_signer_watermarks
+            .entry((chain_id, *validator))
+            .or_default();
+        if let Some(&prev) = entry.get(&height) {
+            if prev != block_hash {
+                bail!(
+                    "equivocation guard: validator {} already signed block {} at height {}, refusing conflicting block {}",
+                    validator.to_bech32m(),
+                    hex::encode(prev),
+                    height,
+                    hex::encode(block_hash)
+                );
+            }
+            return Ok(());
+        }
+        entry.insert(height, block_hash);
+        guard.meta.signed_checkpoint_hashes.insert(height, block_hash);
+        Ok(())
+    }
+
+    fn get_signed_checkpoint_hashes(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+    ) -> Result<BTreeMap<u64, [u8; 32]>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .local_signer_watermarks
+            .get(&(chain_id, *validator))
+            .cloned()
+            .unwrap_or_default())
+    }
+
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
         let guard = self.inner.read().unwrap();
         let mut cloned = MemoryStateInner {
@@ -701,6 +785,7 @@ impl StateProvider for MemoryStateProvider {
             roots: guard.roots,
             meta: guard.meta.clone(),
             finality_certs: BTreeMap::new(),
+            local_signer_watermarks: BTreeMap::new(),
         };
         let (roots, _, _) = cloned.apply_batch_incremental(batch);
         Ok(roots)
@@ -746,13 +831,76 @@ impl StateProvider for MemoryStateProvider {
         expected_roots: StateRoots,
         expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots> {
-        let (next, computed) = MemoryStateInner::build_and_verify_snapshot(
+        let (mut next, computed) = MemoryStateInner::build_and_verify_snapshot(
             &snapshot,
             expected_roots,
             expected_manifest_hash,
         )?;
-        *self.inner.write().unwrap() = next;
+        // Preserve local validator signing history & locally verified finality certs independently
+        // of imported ledger snapshots (`[P0-02]`)!
+        let mut guard = self.inner.write().unwrap();
+        next.local_signer_watermarks = guard.local_signer_watermarks.clone();
+        next.finality_certs = guard.finality_certs.clone();
+        next.meta.signed_checkpoint_hashes = guard.meta.signed_checkpoint_hashes.clone();
+        *guard = next;
         Ok(computed)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SignerWatermarkSidecar {
+    /// Keyed by `"{chain_id}:{validator_bech32m}"` -> `height -> hex_block_hash`.
+    entries: BTreeMap<String, BTreeMap<u64, String>>,
+}
+
+impl SignerWatermarkSidecar {
+    fn load(path: &Path) -> Result<BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>> {
+        let mut out: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+        if !path.exists() {
+            return Ok(out);
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read signer watermark sidecar {}", path.display()))?;
+        let parsed: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("corrupt signer watermark sidecar {}", path.display()))?;
+        for (k, heights) in parsed.entries {
+            let Some((cid_s, addr_s)) = k.split_once(':') else {
+                continue;
+            };
+            let cid: u64 = cid_s.parse().context("invalid chain_id in signer sidecar")?;
+            let addr = Address::parse(addr_s).context("invalid validator address in signer sidecar")?;
+            let slot = out.entry((cid, addr)).or_default();
+            for (h, hash_hex) in heights {
+                let bytes = hex::decode(&hash_hex).context("invalid hash hex in signer sidecar")?;
+                let arr: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid 32-byte hash in signer sidecar"))?;
+                slot.insert(h, arr);
+            }
+        }
+        Ok(out)
+    }
+
+    fn save(path: &Path, map: &BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>) -> Result<()> {
+        let mut sidecar = Self::default();
+        for ((cid, addr), heights) in map {
+            let key = format!("{cid}:{}", addr.to_bech32m());
+            let mut inner = BTreeMap::new();
+            for (h, hash) in heights {
+                inner.insert(*h, hex::encode(hash));
+            }
+            sidecar.entries.insert(key, inner);
+        }
+        let json = serde_json::to_string_pretty(&sidecar)?;
+        let tmp = path.with_extension("signer.json.tmp");
+        std::fs::write(&tmp, json.as_bytes())
+            .with_context(|| format!("failed to write temp signer sidecar {}", tmp.display()))?;
+        if let Ok(f) = std::fs::OpenOptions::new().read(true).open(&tmp) {
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("failed to atomically replace signer sidecar {}", path.display()))?;
+        Ok(())
     }
 }
 
@@ -761,23 +909,30 @@ impl StateProvider for MemoryStateProvider {
 /// Commits accounts, storage, code, nullifiers, shielded notes, ordered note-root history,
 /// chain metadata (height, parent hash, timestamp, fee map, protocol activation), blocks, and
 /// receipts durably BEFORE exposing replacement caches (`[P0-03]`, `[P0-04]`).
+///
+/// Maintains an independent durable signer watermark store (dedicated untouched SQLite table +
+/// atomic sidecar file `<db>.signer.json`) that survives snapshot import, restart, AND ledger
+/// database replacement (`[P0-02]`).
 pub struct SqliteStateProvider {
     conn: Mutex<Connection>,
     cache: MemoryStateProvider,
+    signer_sidecar_path: Option<std::path::PathBuf>,
 }
 
 impl SqliteStateProvider {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path).context("failed to open SQLite state DB")?;
-        Self::init_with_conn(conn)
+        let p = path.as_ref();
+        let conn = Connection::open(p).context("failed to open SQLite state DB")?;
+        let sidecar = std::path::PathBuf::from(format!("{}.signer.json", p.display()));
+        Self::init_with_conn(conn, Some(sidecar))
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
-        Self::init_with_conn(conn)
+        Self::init_with_conn(conn, None)
     }
 
-    fn init_with_conn(conn: Connection) -> Result<Self> {
+    fn init_with_conn(conn: Connection, signer_sidecar_path: Option<std::path::PathBuf>) -> Result<Self> {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -824,6 +979,13 @@ impl SqliteStateProvider {
             CREATE TABLE IF NOT EXISTS finality_certificates (
                 height INTEGER PRIMARY KEY,
                 cert_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS validator_signer_watermarks (
+                chain_id INTEGER NOT NULL,
+                validator BLOB NOT NULL,
+                height INTEGER NOT NULL,
+                block_hash BLOB NOT NULL,
+                PRIMARY KEY (chain_id, validator, height)
             );
             "#,
         )
@@ -938,6 +1100,75 @@ impl SqliteStateProvider {
                 inner.meta = serde_json::from_str(&mjson)?;
             }
 
+            // Load persisted finality certificates into RAM cache so nearest lookups are instant.
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT height, cert_json FROM finality_certificates ORDER BY height ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (h, cj) = row?;
+                    inner.finality_certs.insert(h, cj);
+                }
+            }
+
+            // Load independent durable signer watermarks from BOTH dedicated SQLite table AND sidecar file
+            // (`[P0-02]`): preserved across snapshot import, restart, AND ledger database replacement!
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT chain_id, validator, height, block_hash FROM validator_signer_watermarks",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (cid, val_b, h, hash_b) = row?;
+                    if let (Ok(val_arr), Ok(hash_arr)) =
+                        (<[u8; 32]>::try_from(val_b), <[u8; 32]>::try_from(hash_b))
+                    {
+                        inner
+                            .local_signer_watermarks
+                            .entry((cid, Address(val_arr)))
+                            .or_default()
+                            .insert(h, hash_arr);
+                        inner.meta.signed_checkpoint_hashes.insert(h, hash_arr);
+                    }
+                }
+            }
+            if let Some(ref sidecar_path) = signer_sidecar_path {
+                let sidecar_map = SignerWatermarkSidecar::load(sidecar_path)?;
+                for ((cid, addr), heights) in sidecar_map {
+                    {
+                        let slot = inner.local_signer_watermarks.entry((cid, addr)).or_default();
+                        for (&h, &hash) in &heights {
+                            if let Some(&existing) = slot.get(&h) {
+                                if existing != hash {
+                                    bail!(
+                                        "signer watermark conflict between SQLite and sidecar at chain {cid} height {h}"
+                                    );
+                                }
+                            } else {
+                                slot.insert(h, hash);
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO validator_signer_watermarks (chain_id, validator, height, block_hash) VALUES (?1, ?2, ?3, ?4)",
+                                    params![cid as i64, addr.as_bytes().as_slice(), h as i64, hash.as_slice()],
+                                )?;
+                            }
+                        }
+                    }
+                    for (h, hash) in heights {
+                        inner.meta.signed_checkpoint_hashes.insert(h, hash);
+                    }
+                }
+            }
+
             let mut all_addrs: BTreeSet<Address> = inner.accounts.keys().copied().collect();
             for addr in inner.storage_tries.keys() {
                 all_addrs.insert(*addr);
@@ -979,6 +1210,7 @@ impl SqliteStateProvider {
         Ok(Self {
             conn: Mutex::new(conn),
             cache,
+            signer_sidecar_path,
         })
     }
 }
@@ -1111,6 +1343,75 @@ impl StateProvider for SqliteStateProvider {
         .map_err(Into::into)
     }
 
+    fn load_nearest_finality_certificate_json(&self, min_height: u64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT cert_json FROM finality_certificates WHERE height >= ?1 ORDER BY height ASC LIMIT 1",
+            params![min_height as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn record_signed_checkpoint(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        let mut guard = self.cache.inner.write().unwrap();
+        // Check existing local watermark BEFORE mutating disk or RAM (`[P0-02]`)!
+        if let Some(existing_map) = guard.local_signer_watermarks.get(&(chain_id, *validator)) {
+            if let Some(&prev) = existing_map.get(&height) {
+                if prev != block_hash {
+                    bail!(
+                        "equivocation guard: validator {} already signed block {} at height {}, refusing conflicting block {}",
+                        validator.to_bech32m(),
+                        hex::encode(prev),
+                        height,
+                        hex::encode(block_hash)
+                    );
+                }
+                return Ok(());
+            }
+        }
+        // Build updated watermark map for atomic sidecar write FIRST so any storage failure aborts
+        // BEFORE mutating in-memory state (`[P0-03]`)!
+        let mut next_watermarks = guard.local_signer_watermarks.clone();
+        next_watermarks
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(height, block_hash);
+        if let Some(ref sidecar_path) = self.signer_sidecar_path {
+            SignerWatermarkSidecar::save(sidecar_path, &next_watermarks)?;
+        }
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO validator_signer_watermarks (chain_id, validator, height, block_hash) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    chain_id as i64,
+                    validator.as_bytes().as_slice(),
+                    height as i64,
+                    block_hash.as_slice()
+                ],
+            )?;
+        }
+        guard.local_signer_watermarks = next_watermarks;
+        guard.meta.signed_checkpoint_hashes.insert(height, block_hash);
+        Ok(())
+    }
+
+    fn get_signed_checkpoint_hashes(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+    ) -> Result<BTreeMap<u64, [u8; 32]>> {
+        self.cache.get_signed_checkpoint_hashes(chain_id, validator)
+    }
+
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
         self.cache.preview_batch_roots(batch)
     }
@@ -1134,6 +1435,7 @@ impl StateProvider for SqliteStateProvider {
             roots: guard.roots,
             meta: guard.meta.clone(),
             finality_certs: guard.finality_certs.clone(),
+            local_signer_watermarks: guard.local_signer_watermarks.clone(),
         };
         let (roots, start_leaf_index, updated_accounts) = staged.apply_batch_incremental(&batch);
 
@@ -1239,11 +1541,26 @@ impl StateProvider for SqliteStateProvider {
     ) -> Result<StateRoots> {
         // 1. Validate EVERY code hash, account ref, note order, root history, trie root, and manifest
         //    into an isolated candidate cache FIRST without touching either live cache or SQLite (`[P0-04]`).
-        let (next_inner, roots) = MemoryStateInner::build_and_verify_snapshot(
+        let (mut next_inner, roots) = MemoryStateInner::build_and_verify_snapshot(
             &snapshot,
             expected_roots,
             expected_manifest_hash,
         )?;
+
+        // Preserve local validator signing history & locally verified finality certificates INDEPENDENTLY
+        // of imported ledger snapshots (`[P0-02]`): NEVER erase `validator_signer_watermarks` or sidecar!
+        {
+            let guard = self.cache.inner.read().unwrap();
+            next_inner.local_signer_watermarks = guard.local_signer_watermarks.clone();
+            next_inner.finality_certs = guard.finality_certs.clone();
+            let mut merged_signed = BTreeMap::new();
+            for heights in guard.local_signer_watermarks.values() {
+                for (h, bh) in heights {
+                    merged_signed.insert(*h, *bh);
+                }
+            }
+            next_inner.meta.signed_checkpoint_hashes = merged_signed;
+        }
 
         // 2. Commit durably to SQLite in ONE atomic transaction BEFORE exposing replacement cache (`[P0-03]`)!
         {

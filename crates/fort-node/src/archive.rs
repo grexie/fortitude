@@ -65,7 +65,7 @@ impl S3ArchiveConfig {
         let session_token = std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
         let endpoint_override = std::env::var("FORT_ARCHIVE_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
         let prefix =
-            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.3.2".into());
+            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.4.0".into());
         Some(Self {
             bucket,
             region,
@@ -430,4 +430,104 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
         Ok(s) => bail!("aws s3api put-object exited with {s}"),
         Err(e) => bail!("failed to invoke aws CLI for S3 archival: {e}"),
     }
+}
+
+/// Downloads and verifies a content-addressed archived `Block` from S3 / HTTP object storage (`[P1-13]`).
+/// Verifies `block.header.chain_id == chain_id`, `block.header.height == height`, and exact
+/// `block.header.block_hash() == *expected_block_hash` before returning!
+pub async fn fetch_archived_block_from_s3(
+    cfg: &S3ArchiveConfig,
+    chain_id: u64,
+    height: u64,
+    expected_block_hash: &[u8; 32],
+) -> Result<Block> {
+    let key = cfg.block_object_key(chain_id, height, expected_block_hash);
+    let gz_bytes = if cfg
+        .endpoint_override
+        .as_deref()
+        .map(|s| s.starts_with("http://"))
+        .unwrap_or(false)
+    {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let req = build_sigv4_s3_request(cfg, Method::GET, &key, None, Vec::new())?;
+        let resp = client.request(req).await?;
+        if !resp.status().is_success() {
+            bail!("S3 GET {key} failed with HTTP {}", resp.status());
+        }
+        resp.into_body().collect().await?.to_bytes().to_vec()
+    } else {
+        let tmp = std::env::temp_dir().join(format!(
+            "fort-fetch-{chain_id}-{height}-{}.json.gz",
+            hex::encode(&expected_block_hash[..4])
+        ));
+        let mut cmd = tokio::process::Command::new("aws");
+        cmd.args([
+            "s3api",
+            "get-object",
+            "--region",
+            &cfg.region,
+            "--bucket",
+            &cfg.bucket,
+            "--key",
+            &key,
+            "--request-payer",
+            "requester",
+            tmp.to_str().ok_or_else(|| anyhow!("invalid temp path"))?,
+        ]);
+        let status = cmd.status().await?;
+        if !status.success() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            bail!("aws s3api get-object {key} exited with {status}");
+        }
+        let bytes = tokio::fs::read(&tmp).await?;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bytes
+    };
+
+    let block = decode_archived_block_gz(&gz_bytes)?;
+    if block.header.chain_id != chain_id || block.header.height != height {
+        bail!(
+            "archived block metadata mismatch: expected chain {chain_id} height {height}, got {} {}",
+            block.header.chain_id,
+            block.header.height
+        );
+    }
+    let actual_hash = block.header.block_hash();
+    if actual_hash != *expected_block_hash {
+        bail!(
+            "archived block hash mismatch at height {height}: expected {}, got {}",
+            hex::encode(expected_block_hash),
+            hex::encode(actual_hash)
+        );
+    }
+    Ok(block)
+}
+
+/// Walks backwards from `(tip_height, tip_block_hash)` down to `min_height` (inclusive) against
+/// a remote S3/HTTP block archive, verifying every `parent_hash` link and returning ascending blocks (`[P1-13]`).
+pub async fn fetch_archived_chain_range(
+    cfg: &S3ArchiveConfig,
+    chain_id: u64,
+    min_height: u64,
+    tip_height: u64,
+    tip_block_hash: [u8; 32],
+) -> Result<Vec<Block>> {
+    if min_height == 0 || tip_height < min_height {
+        return Ok(Vec::new());
+    }
+    let mut rev_blocks = Vec::with_capacity((tip_height - min_height + 1) as usize);
+    let mut cur_h = tip_height;
+    let mut cur_hash = tip_block_hash;
+    while cur_h >= min_height {
+        let blk = fetch_archived_block_from_s3(cfg, chain_id, cur_h, &cur_hash).await?;
+        let parent = blk.header.parent_hash;
+        rev_blocks.push(blk);
+        if cur_h == min_height {
+            break;
+        }
+        cur_h -= 1;
+        cur_hash = parent;
+    }
+    rev_blocks.reverse();
+    Ok(rev_blocks)
 }

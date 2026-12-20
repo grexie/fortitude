@@ -307,6 +307,27 @@ impl FortNode {
             .and_then(|j| serde_json::from_str::<FinalityCertificate>(&j).ok())
     }
 
+    /// Returns the persisted `FinalityCertificate` at the smallest height `>= min_height` (`[P1-06]`),
+    /// enabling clients to verify historical receipts more than 64 blocks behind the latest tip!
+    pub fn get_nearest_finality_certificate(&self, min_height: u64) -> Option<FinalityCertificate> {
+        if let Some((_, c)) = self
+            .history
+            .read()
+            .unwrap()
+            .finality_certs
+            .iter()
+            .filter(|(&h, _)| h >= min_height)
+            .min_by_key(|(&h, _)| h)
+        {
+            return Some(c.clone());
+        }
+        self.provider
+            .load_nearest_finality_certificate_json(min_height)
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<FinalityCertificate>(&j).ok())
+    }
+
     /// Subscribes to real-time `BlockEvent` notifications for WebSocket clients.
     pub fn subscribe_blocks(&self) -> tokio::sync::broadcast::Receiver<BlockEvent> {
         self.events_tx.subscribe()
@@ -384,28 +405,96 @@ impl FortNode {
         if let Some(ck) = cached {
             return Ok(ck);
         }
-        // Durable anti-equivocation guard (`[P0-02]`): NEVER sign a conflicting block_hash at any
-        // height this validator has previously signed under this chain_id!
+        // Isolated durable anti-equivocation & signer-continuity guard (`[P0-02]`):
+        // Uses the dedicated `validator_signer_watermarks` store (independent of ledger snapshot
+        // imports & DB replacement) so local signing history can NEVER be erased or bypassed!
         if height > 0 {
-            let mut meta = self.provider.get_chain_meta()?;
-            if let Some(&prev_hash) = meta.signed_checkpoint_hashes.get(&height) {
+            let validator = self.validator_address();
+            let recorded = self
+                .provider
+                .get_signed_checkpoint_hashes(self.config.chain_id, &validator)?;
+            if let Some(&prev_hash) = recorded.get(&height) {
                 if prev_hash != block_hash {
                     bail!(
                         "equivocation guard: validator {} already signed block {} at height {}, refusing conflicting block {}",
-                        self.validator_address().to_bech32m(),
+                        validator.to_bech32m(),
                         hex::encode(prev_hash),
                         height,
                         hex::encode(block_hash)
                     );
                 }
             } else {
-                meta.signed_checkpoint_hashes.insert(height, block_hash);
-                while meta.signed_checkpoint_hashes.len() > 1024 {
-                    if let Some(&oldest) = meta.signed_checkpoint_hashes.keys().next() {
-                        meta.signed_checkpoint_hashes.remove(&oldest);
+                if let Some((&highest_h, &highest_hash)) = recorded.iter().next_back() {
+                    if height < highest_h {
+                        bail!(
+                            "signer continuity guard: validator {} previously signed height {highest_h} ({}), refusing to regress and sign lower height {height}",
+                            validator.to_bech32m(),
+                            hex::encode(highest_hash),
+                        );
+                    }
+                    // Verify continuity from `highest_h` to `height`:
+                    // 1. If we retain block `height` locally and `height == highest_h + 1`, its `parent_hash`
+                    //    MUST equal `highest_hash`.
+                    // 2. Otherwise require local block history at `highest_h` matching `highest_hash`
+                    //    (and when `height` is retained, verify its `parent_hash` chain links back!).
+                    if self.config.max_retained_blocks > 0 {
+                        let continuity_ok = if height == highest_h + 1 {
+                            match self.get_block(height) {
+                                Some(b) => b.header.parent_hash == highest_hash,
+                                None => self
+                                    .get_block(highest_h)
+                                    .map(|b| b.header.block_hash() == highest_hash)
+                                    .unwrap_or(false),
+                            }
+                        } else {
+                            // Verify block at `highest_h` matches recorded hash AND if block `height`
+                            // is present, walk parent links back to `highest_h` (up to retained window).
+                            let anchor_matches = self
+                                .get_block(highest_h)
+                                .map(|b| b.header.block_hash() == highest_hash)
+                                .unwrap_or(false);
+                            if !anchor_matches {
+                                false
+                            } else if let Some(tip_blk) = self.get_block(height) {
+                                let mut cur_h = height;
+                                let mut cur_parent = tip_blk.header.parent_hash;
+                                let mut linked = false;
+                                while cur_h > highest_h {
+                                    let prev_h = cur_h - 1;
+                                    if prev_h == highest_h {
+                                        linked = cur_parent == highest_hash;
+                                        break;
+                                    }
+                                    match self.get_block(prev_h) {
+                                        Some(prev_blk) if prev_blk.header.block_hash() == cur_parent => {
+                                            cur_parent = prev_blk.header.parent_hash;
+                                            cur_h = prev_h;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                linked
+                            } else {
+                                // Snapshot jumped ahead without backfilling `highest_h..=height` yet:
+                                // refuse to sign until continuity blocks are backfilled!
+                                false
+                            }
+                        };
+                        if !continuity_ok {
+                            bail!(
+                                "signer continuity guard: validator {} cannot verify canonical chain continuity from previously signed height {highest_h} ({}) to height {height}",
+                                validator.to_bech32m(),
+                                hex::encode(highest_hash),
+                            );
+                        }
                     }
                 }
-                self.provider.commit_chain_meta(meta)?;
+                self.provider.record_signed_checkpoint(
+                    self.config.chain_id,
+                    &validator,
+                    height,
+                    block_hash,
+                )?;
             }
         }
         let roots = self.provider.state_roots()?;
@@ -832,6 +921,7 @@ impl FortNode {
             &fm_snapshot,
             active_params.max_tx_gas,
             allow_shielded,
+            active_params.shielded_only,
         )
         .await?;
 
@@ -1054,6 +1144,23 @@ impl FortNode {
         }
         let next_height = self.latest_height() + 1;
         let active_params = self.active_protocol_params(next_height);
+        // Hard network-level shielded-only gate (`[P0-14]`): reject ALL non-anonymous transactions
+        // and any positive `disclosed_value` immediately at admission BEFORE entering the mempool!
+        if active_params.shielded_only {
+            match &tx.body.kind {
+                TxKind::Public(_) => {
+                    return Err(anyhow!(
+                        "non-anonymous public transactions are disabled at protocol v5+ (P0-14)"
+                    ));
+                }
+                TxKind::Shielded(s) if s.disclosed_value.unwrap_or(0) > 0 => {
+                    return Err(anyhow!(
+                        "positive disclosed_value on shielded transactions is prohibited at protocol v5+ (P0-14)"
+                    ));
+                }
+                TxKind::Shielded(_) => {}
+            }
+        }
         let gas_cap = active_params.max_tx_gas.min(MAX_TX_GAS);
         if tx.body.gas_limit == 0 || tx.body.gas_limit > gas_cap {
             return Err(anyhow!(
@@ -1079,6 +1186,7 @@ impl FortNode {
             self.vm.pq_fuel(),
             gas_cap,
             allow_shielded,
+            active_params.shielded_only,
         );
         if let Some(out) = outcomes.first() {
             if !out.valid {
@@ -1326,6 +1434,18 @@ impl FortNode {
                 let mut block_gas_used: u64 = 0;
                 let mut deferred: Vec<(usize, TxEnvelope, usize)> = Vec::new();
                 for (arrival_idx, _prio, tx, wire_sz) in candidates {
+                    // Drop any mempool tx that became prohibited across a V4 -> V5 activation boundary (`[P0-14]`)!
+                    if active_params.shielded_only {
+                        let prohibited = match &tx.body.kind {
+                            TxKind::Public(_) => true,
+                            TxKind::Shielded(s) => s.disclosed_value.unwrap_or(0) > 0,
+                        };
+                        if prohibited {
+                            mp.seen_hashes.remove(&tx.tx_hash());
+                            mp.total_bytes = mp.total_bytes.saturating_sub(wire_sz);
+                            continue;
+                        }
+                    }
                     let gas = tx.body.gas_limit;
                     let fits_gas = drained.is_empty()
                         || block_gas_used.saturating_add(gas) <= effective_block_gas;
@@ -1360,6 +1480,7 @@ impl FortNode {
             &fm_snapshot,
             active_params.max_tx_gas,
             allow_shielded,
+            active_params.shielded_only,
         )
         .await?;
 
@@ -1606,6 +1727,7 @@ impl FortNode {
             fee_market,
             active_params.max_tx_gas,
             allow_shielded,
+            active_params.shielded_only,
         )
         .await?;
 

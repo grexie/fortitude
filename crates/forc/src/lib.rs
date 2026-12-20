@@ -177,12 +177,10 @@ contract FRC20 is IFRC20, IFRC165 {
             .prepare_contract(&out.solid_bytes)
             .expect("Forlica component must pass FortVm integer-only validation gate");
 
-        // Deploy & execute end-to-end on a live FortNode!
-        let node = FortNode::new(
-            NodeConfig::devnet_default().unwrap(),
-            Arc::new(MemoryStateProvider::new()),
-            vm,
-        );
+        // Deploy & execute end-to-end on a live FortNode (using legacy_v4 for fast unit-test dispatch)!
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.protocol_schedule = fort_node::ProtocolSchedule::legacy_v4();
+        let node = FortNode::new(cfg, Arc::new(MemoryStateProvider::new()), vm);
         let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         node.credit_genesis_account(alice.address(), 1_000_000_000_000)

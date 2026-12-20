@@ -198,6 +198,8 @@ struct JsonRpcReq {
 struct StatusResponse {
     version: &'static str,
     chain_id: u64,
+    protocol_version: u32,
+    shielded_only: bool,
     height: u64,
     finalized_height: u64,
     history_complete: bool,
@@ -420,6 +422,8 @@ async fn handle_request(
                 serde_json::to_value(StatusResponse {
                     version: env!("CARGO_PKG_VERSION"),
                     chain_id: node.chain_id(),
+                    protocol_version: node.active_protocol_params(node.latest_height() + 1).protocol_version,
+                    shielded_only: node.active_protocol_params(node.latest_height() + 1).shielded_only,
                     height: node.latest_height(),
                     finalized_height: node.finalized_height(),
                     history_complete: node.is_history_complete(),
@@ -453,6 +457,20 @@ async fn handle_request(
             None => json_response(
                 StatusCode::NOT_FOUND,
                 json!({ "error": "no multi-validator finality certificate recorded yet" }),
+            ),
+        };
+    }
+
+    if method == Method::GET && path.starts_with("/finality/at/") {
+        let h_str = &path["/finality/at/".len()..];
+        let Ok(min_height) = h_str.parse::<u64>() else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid block height" }));
+        };
+        return match node.get_nearest_finality_certificate(min_height) {
+            Some(cert) => json_response(StatusCode::OK, serde_json::to_value(cert).unwrap()),
+            None => json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "no finality certificate found at or above height" }),
             ),
         };
     }
@@ -852,6 +870,7 @@ async fn submit_or_relay_tx(
             node.vm().pq_fuel(),
             active.max_tx_gas,
             node.allow_shielded(),
+            active.shielded_only,
         );
         if let Some(out) = outcomes.first() {
             if !out.valid {

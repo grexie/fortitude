@@ -236,7 +236,8 @@ pub struct PreVerifyOutcome {
 }
 
 /// Batch-verifies all PQ signatures & real Winterfell FRI ZK-STARK shielded proofs concurrently
-/// across host CPU cores, enforcing v3 sender binding (`[P1-05]`) and 100+ bit PQ soundness (`[P0-01]`).
+/// across host CPU cores, enforcing v3 sender binding (`[P1-05]`), 100+ bit PQ soundness (`[P0-01]`),
+/// and Protocol V5+ network-level shielded-only privacy (`[P0-14]`).
 pub fn parallel_pre_verify(
     txs: &[TxEnvelope],
     expected_chain_id: u64,
@@ -244,6 +245,7 @@ pub fn parallel_pre_verify(
     pq_fuel: &PqFuelSchedule,
     max_tx_gas: u64,
     allow_shielded: bool,
+    shielded_only: bool,
 ) -> Vec<PreVerifyOutcome> {
     let verifier = StarkShieldedEngine;
     let gas_cap = max_tx_gas.min(MAX_TX_GAS).max(1);
@@ -277,6 +279,17 @@ pub fn parallel_pre_verify(
                         return PreVerifyOutcome {
                             valid: false,
                             reason: Some("shielded transactions are disabled by node configuration".into()),
+                            pq_fuel: 0,
+                            public_sender: None,
+                        };
+                    }
+                    if shielded_only && s.disclosed_value.unwrap_or(0) > 0 {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some(
+                                "positive disclosed_value on shielded transactions is prohibited at protocol v5+ (P0-14)"
+                                    .into(),
+                            ),
                             pq_fuel: 0,
                             public_sender: None,
                         };
@@ -332,6 +345,17 @@ pub fn parallel_pre_verify(
                         signature,
                     },
                 ) => {
+                    if shielded_only {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some(
+                                "non-anonymous public transactions are disabled at protocol v5+ (P0-14)"
+                                    .into(),
+                            ),
+                            pq_fuel: 0,
+                            public_sender: None,
+                        };
+                    }
                     let cost = match sig_alg {
                         SigAlg::MlDsa65 => pq_fuel.ml_dsa_65_verify,
                         SigAlg::MlDsa87 => pq_fuel.ml_dsa_87_verify,
@@ -397,6 +421,7 @@ pub async fn execute_block(
     fee_market: &LocalFeeMarket,
     max_tx_gas: u64,
     allow_shielded: bool,
+    shielded_only: bool,
 ) -> Result<BlockExecutionOutput> {
     let (out, batch) = execute_block_staged(
         chain_id,
@@ -410,6 +435,7 @@ pub async fn execute_block(
         fee_market,
         max_tx_gas,
         allow_shielded,
+        shielded_only,
     )
     .await?;
     provider.commit_batch(batch)?;
@@ -433,7 +459,29 @@ pub async fn execute_block_staged(
     fee_market: &LocalFeeMarket,
     max_tx_gas: u64,
     allow_shielded: bool,
+    shielded_only: bool,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    // Hard consensus gate (`[P0-14]`): when `shielded_only` is active (Protocol V5+), ANY block
+    // containing a non-anonymous `TxKind::Public` transaction or positive `disclosed_value` MUST
+    // fail validation completely leaving ledger state 100% unchanged!
+    if shielded_only {
+        for (idx, env) in txs.iter().enumerate() {
+            match &env.body.kind {
+                TxKind::Public(_) => {
+                    anyhow::bail!(
+                        "block {block_height} tx #{idx} violates protocol v5+ shielded-only rule: non-anonymous public transactions are prohibited (P0-14)"
+                    );
+                }
+                TxKind::Shielded(s) if s.disclosed_value.unwrap_or(0) > 0 => {
+                    anyhow::bail!(
+                        "block {block_height} tx #{idx} violates protocol v5+ shielded-only rule: positive disclosed_value is prohibited (P0-14)"
+                    );
+                }
+                TxKind::Shielded(_) => {}
+            }
+        }
+    }
+
     // Stage 1: Parallel PQ signature & Winterfell STARK proof pre-verification on host threads.
     let pre_verified = parallel_pre_verify(
         txs,
@@ -442,6 +490,7 @@ pub async fn execute_block_staged(
         vm.pq_fuel(),
         max_tx_gas,
         allow_shielded,
+        shielded_only,
     );
 
     // Stage 2: Partition into conflict-free parallel execution waves.

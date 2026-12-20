@@ -25,6 +25,18 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    fn legacy_v4_devnet_config() -> NodeConfig {
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.protocol_schedule = fort_node::ProtocolSchedule::legacy_v4();
+        cfg
+    }
+
+    fn legacy_v4_shared_config() -> NodeConfig {
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.protocol_schedule = fort_node::ProtocolSchedule::legacy_v4();
+        cfg
+    }
+
     fn counter_contract_wasm() -> Vec<u8> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/counter-contract/target/wasm32-wasip2/release/counter_contract.wasm");
@@ -289,7 +301,7 @@ mod tests {
     async fn criterion_2_deterministic_block_replay() {
         let vm1 = FortVm::with_defaults().unwrap();
         let provider1 = Arc::new(MemoryStateProvider::new());
-        let cfg = NodeConfig::devnet_default().unwrap();
+        let cfg = legacy_v4_devnet_config();
         let node = FortNode::new(cfg.clone(), provider1.clone(), vm1);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
@@ -338,13 +350,16 @@ mod tests {
             .push((genesis_rec.commitment, genesis_rec.encrypted_note));
         provider2.commit_batch(init_batch).unwrap();
 
-        // Replay block 1 onto provider2.
-        let replay1 = FortNode::replay_block(
+        // Replay block 1 onto provider2 (historical V4 schedule).
+        let replay1 = FortNode::replay_block_with_policy(
             &blk1,
             node.genesis_hash(),
             provider2.clone(),
             node2.vm(),
             &LocalFeeMarket::default(),
+            &fort_node::ProtocolSchedule::legacy_v4(),
+            &std::collections::BTreeMap::new(),
+            true,
         )
         .await
         .unwrap();
@@ -373,12 +388,15 @@ mod tests {
         // Replay block 2 on an independent VM & provider and assert bit-for-bit equality!
         let mut fm2 = LocalFeeMarket::default();
         fm2.update_after_block(&replay1.gas_by_target);
-        let replay2 = FortNode::replay_block(
+        let replay2 = FortNode::replay_block_with_policy(
             &blk2,
             node.genesis_hash(),
             provider2.clone(),
             node2.vm(),
             &fm2,
+            &fort_node::ProtocolSchedule::legacy_v4(),
+            &std::collections::BTreeMap::new(),
+            true,
         )
         .await
         .unwrap();
@@ -396,7 +414,7 @@ mod tests {
     async fn criterion_3_post_quantum_auth_and_fuel_deduction() {
         let vm = FortVm::with_defaults().unwrap();
         let provider = Arc::new(MemoryStateProvider::new());
-        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+        let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let user_mldsa = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let user_slh = PqKeypair::generate(SigAlg::SlhDsaShake128f).unwrap();
@@ -481,7 +499,7 @@ mod tests {
     async fn criterion_4_parallelism_witness_separation_and_unlinkable_privacy() {
         let vm = FortVm::with_defaults().unwrap();
         let provider = Arc::new(MemoryStateProvider::new());
-        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+        let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         node.credit_genesis_account(deployer.address(), 100_000_000_000)
@@ -664,7 +682,7 @@ mod tests {
     async fn criterion_5_revert_on_trap_and_out_of_fuel() {
         let vm = FortVm::with_defaults().unwrap();
         let provider = Arc::new(MemoryStateProvider::new());
-        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+        let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let user = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         node.credit_genesis_account(user.address(), 100_000_000_000)
@@ -756,7 +774,7 @@ mod tests {
     #[tokio::test]
     async fn criterion_6_hosted_rpc_sqlite_slots_and_429_backpressure() {
         let provider = Arc::new(SqliteStateProvider::open_in_memory().unwrap());
-        let mut cfg = NodeConfig::devnet_default().unwrap();
+        let mut cfg = legacy_v4_devnet_config();
         cfg.slot_interval = Duration::from_millis(250);
         let node = FortNode::new(cfg, provider, FortVm::with_defaults().unwrap());
 
@@ -880,7 +898,7 @@ mod tests {
     async fn security_c02_contract_shielded_payout_conservation() {
         let vm = FortVm::with_defaults().unwrap();
         let provider = Arc::new(MemoryStateProvider::new());
-        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+        let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let bob = ShieldedWallet::generate().unwrap();
@@ -997,7 +1015,7 @@ mod tests {
     async fn security_c03_undeclared_parallel_storage_access_traps() {
         let vm = FortVm::with_defaults().unwrap();
         let provider = Arc::new(MemoryStateProvider::new());
-        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+        let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let alice = ShieldedWallet::generate().unwrap();
@@ -1056,7 +1074,7 @@ mod tests {
     async fn security_c04_zero_fee_shielded_call_and_deploy_rejected() {
         let vm = FortVm::with_defaults().unwrap();
         let provider = Arc::new(MemoryStateProvider::new());
-        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+        let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let alice = ShieldedWallet::generate().unwrap();
@@ -1117,7 +1135,7 @@ mod tests {
     async fn security_h01_h02_rpc_hardening() {
         let provider = Arc::new(MemoryStateProvider::new());
         let node = FortNode::new(
-            NodeConfig::devnet_default().unwrap(),
+            legacy_v4_devnet_config(),
             provider,
             FortVm::with_defaults().unwrap(),
         );
@@ -1207,7 +1225,7 @@ mod tests {
     async fn security_h04_h05_malleability_and_mempool_ingress() {
         let vm = FortVm::with_defaults().unwrap();
         let provider = Arc::new(MemoryStateProvider::new());
-        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider, vm);
+        let node = FortNode::new(legacy_v4_devnet_config(), provider, vm);
 
         let alice = ShieldedWallet::generate().unwrap();
         let bob = ShieldedWallet::generate().unwrap();
@@ -1278,7 +1296,7 @@ mod tests {
     async fn security_m03_m04_raw_wat_rejected_and_self_call_gas() {
         let vm = FortVm::with_defaults().unwrap();
         let provider = Arc::new(MemoryStateProvider::new());
-        let node = FortNode::new(NodeConfig::devnet_default().unwrap(), provider.clone(), vm);
+        let node = FortNode::new(legacy_v4_devnet_config(), provider.clone(), vm);
 
         let user = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         node.credit_genesis_account(user.address(), 100_000_000_000)
@@ -1357,7 +1375,7 @@ mod tests {
     /// MUST be 100% bit-for-bit deterministic across independent validator block replays!
     #[tokio::test]
     async fn security_s02_deterministic_contract_shielded_payout_replay() {
-        let cfg = NodeConfig::devnet_default().unwrap();
+        let cfg = legacy_v4_devnet_config();
         let p1 = Arc::new(MemoryStateProvider::new());
         let p2 = Arc::new(MemoryStateProvider::new());
         let node1 = FortNode::new(cfg.clone(), p1.clone(), FortVm::with_defaults().unwrap());
@@ -1390,12 +1408,15 @@ mod tests {
         let blk1 = node1.produce_block_with_timestamp(1_700_000_010_000).await.unwrap();
         let contract = blk1.receipts[0].deployed_contract.unwrap();
 
-        let replay1 = FortNode::replay_block(
+        let replay1 = FortNode::replay_block_with_policy(
             &blk1,
             cfg.genesis_hash,
             p2.clone(),
             node2.vm(),
             &LocalFeeMarket::default(),
+            &fort_node::ProtocolSchedule::legacy_v4(),
+            &std::collections::BTreeMap::new(),
+            true,
         )
         .await
         .unwrap();
@@ -1426,7 +1447,16 @@ mod tests {
 
         let mut fm2 = LocalFeeMarket::default();
         fm2.update_after_block(&replay1.gas_by_target);
-        let replay2 = FortNode::replay_block(&blk2, cfg.genesis_hash, p2.clone(), node2.vm(), &fm2)
+        let replay2 = FortNode::replay_block_with_policy(
+            &blk2,
+            cfg.genesis_hash,
+            p2.clone(),
+            node2.vm(),
+            &fm2,
+            &fort_node::ProtocolSchedule::legacy_v4(),
+            &std::collections::BTreeMap::new(),
+            true,
+        )
             .await
             .unwrap();
 
@@ -1564,7 +1594,7 @@ mod tests {
         assert!(ch_b.open_frame(&frame1).is_err());
 
         // 2. [N-02] Block gas cap + fee-priority selection
-        let mut cfg = NodeConfig::devnet_default().unwrap();
+        let mut cfg = legacy_v4_devnet_config();
         cfg.max_block_gas = 150_000; // Fits ONLY 1 tx of gas_limit=100_000 per block!
         let node = FortNode::new(
             cfg,
@@ -1662,7 +1692,7 @@ mod tests {
             .unwrap();
 
         // 2. Spin up 2 stateless root consensus nodes (public RPC OFF, max_retained_blocks = 0!)
-        let mut cfg1 = NodeConfig::devnet_default().unwrap();
+        let mut cfg1 = legacy_v4_devnet_config();
         cfg1.max_retained_blocks = 0; // Stateless runtime: 0 historical blocks kept in RAM!
         let root1 = FortNode::new(
             cfg1.clone(),
@@ -1858,7 +1888,12 @@ mod tests {
         assert_eq!(&b_meta.receipts[1].output[2..], icon_url, "iconUrl() must return SVG URL");
         assert!(b_meta.receipts[2].success, "configureFaucet failed");
 
-        // 3. Testnet Faucet drip for FRC-20 + FORT!
+        // 3. Testnet Faucet drip for FRC-20 (now executed via canonical Winterfell PQ FRI STARK tx)!
+        let faucet_seed32: [u8; 32] = deployer.seed.as_slice().try_into().unwrap();
+        let faucet_wallet = ShieldedWallet::from_master_seed(&faucet_seed32).unwrap();
+        root1
+            .mint_genesis_shielded_note(&faucet_wallet.payment_address(), 100_000_000_000, b"faucet-treasury")
+            .unwrap();
         let faucet = TestnetFaucet::new(
             root1.clone(),
             FaucetConfig {
@@ -1904,7 +1939,7 @@ mod tests {
 
         // 5. Boot a 2nd root validator hydrated identically and verify 2/3+ Quorum State-Sync
         // boots a brand-new 3rd node WITHOUT replaying a single historical block!
-        let mut cfg2 = NodeConfig::devnet_default().unwrap();
+        let mut cfg2 = legacy_v4_devnet_config();
         cfg2.max_retained_blocks = 0;
         let root2 = FortNode::new(
             cfg2,
@@ -1924,7 +1959,7 @@ mod tests {
             .unwrap();
 
         let joiner = FortNode::new(
-            NodeConfig::devnet_default().unwrap(),
+            legacy_v4_devnet_config(),
             Arc::new(MemoryStateProvider::new()),
             FortVm::with_defaults().unwrap(),
         );
@@ -1968,7 +2003,7 @@ mod tests {
         // --- [P0/01] Shared network configuration MUST reject mock shielded transactions ---
         {
             let shared = FortNode::new(
-                NodeConfig::shared_network_default().unwrap(),
+                legacy_v4_shared_config(),
                 Arc::new(MemoryStateProvider::new()),
                 FortVm::with_defaults().unwrap(),
             );
@@ -2007,7 +2042,7 @@ mod tests {
         // --- [P1/05] Two independent buyers with identical amount/nonce/recipient get DISTINCT tx IDs ---
         {
             let node = FortNode::new(
-                NodeConfig::shared_network_default().unwrap(),
+                legacy_v4_shared_config(),
                 Arc::new(MemoryStateProvider::new()),
                 FortVm::with_defaults().unwrap(),
             );
@@ -2066,7 +2101,7 @@ mod tests {
             }
 
             let (bundle_after_b1, b2_orig_burn, b2_orig_root, tx_b2) = {
-                let mut cfg = NodeConfig::shared_network_default().unwrap();
+                let mut cfg = legacy_v4_shared_config();
                 cfg.validator_key = val_kp.clone();
                 let db = Arc::new(SqliteStateProvider::open(&tmp).unwrap());
                 let producer = FortNode::new(cfg, db, FortVm::with_defaults().unwrap());
@@ -2122,7 +2157,7 @@ mod tests {
 
                 // Verify SQLite reopen at height 1 BEFORE block 2!
                 {
-                    let mut cfg_reopen = NodeConfig::shared_network_default().unwrap();
+                    let mut cfg_reopen = legacy_v4_shared_config();
                     cfg_reopen.validator_key = val_kp.clone();
                     let db2 = Arc::new(SqliteStateProvider::open(&tmp).unwrap());
                     let reopened = FortNode::new(cfg_reopen, db2, FortVm::with_defaults().unwrap());
@@ -2143,7 +2178,7 @@ mod tests {
 
             // [P0/04] Tampering with snapshot metadata/code/history MUST fail atomically leaving prior state untouched!
             let follower_cfg = {
-                let mut c = NodeConfig::shared_network_default().unwrap();
+                let mut c = legacy_v4_shared_config();
                 c.validator_key = val_kp.clone();
                 c
             };
@@ -2182,9 +2217,9 @@ mod tests {
 
         // --- [P0/02] & [P1/06] Trusted finality certificate + incremental delta sync gives follower headers & receipts ---
         {
-            let mut leader_cfg = NodeConfig::shared_network_default().unwrap();
+            let mut leader_cfg = legacy_v4_shared_config();
             let v1 = leader_cfg.validator_key.address();
-            let mut replica_cfg = NodeConfig::shared_network_default().unwrap();
+            let mut replica_cfg = legacy_v4_shared_config();
             let v2 = replica_cfg.validator_key.address();
             let trusted = vec![v1, v2];
             leader_cfg.trusted_validators = trusted.clone();
@@ -2289,29 +2324,30 @@ mod tests {
         {
             let mut sched = ProtocolSchedule::default();
             sched.upgrades.push(UpgradeActivation {
-                name: "v5-signaled".into(),
+                name: "v6-signaled".into(),
                 activation_height: 2,
                 params: ProtocolParams {
-                    protocol_version: 5,
+                    protocol_version: 6,
                     max_tx_gas: 5_000_000,
                     max_block_gas: 25_000_000,
                     min_base_fee: 20,
                     require_stark_proofs: true,
+                    shielded_only: true,
                 },
                 quorum_num: 2,
                 quorum_den: 3,
                 require_signaling: true,
             });
             let empty_act = std::collections::BTreeMap::new();
-            // Even at height 10, without signaling activation recorded, version stays 4!
+            // Even at height 10, without signaling activation recorded, version stays 5!
             assert_eq!(
                 sched.params_for_height_with_activations(10, &empty_act).protocol_version,
-                4
+                5
             );
             let mut act = std::collections::BTreeMap::new();
-            act.insert(5u32, 5u64);
-            assert_eq!(sched.params_for_height_with_activations(4, &act).protocol_version, 4);
-            assert_eq!(sched.params_for_height_with_activations(5, &act).protocol_version, 5);
+            act.insert(6u32, 5u64);
+            assert_eq!(sched.params_for_height_with_activations(4, &act).protocol_version, 5);
+            assert_eq!(sched.params_for_height_with_activations(5, &act).protocol_version, 6);
 
             // Signed readiness votes from a 3-validator pinned roster: 1/3 fails, 2/3 succeeds!
             let v1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
@@ -2383,7 +2419,7 @@ mod tests {
         let roster = vec![k1.address(), k2.address(), k3.address()];
 
         let mk_cfg = |kp: PqKeypair| {
-            let mut c = NodeConfig::shared_network_default().unwrap();
+            let mut c = legacy_v4_shared_config();
             c.validator_key = kp;
             c.trusted_validators = roster.clone();
             c
@@ -2498,10 +2534,10 @@ mod tests {
         let k1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let k2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let roster = vec![k1.address(), k2.address()];
-        let mut c1 = NodeConfig::shared_network_default().unwrap();
+        let mut c1 = legacy_v4_shared_config();
         c1.validator_key = k1.clone();
         c1.trusted_validators = roster.clone();
-        let mut c2 = NodeConfig::shared_network_default().unwrap();
+        let mut c2 = legacy_v4_shared_config();
         c2.validator_key = k2.clone();
         c2.trusted_validators = roster.clone();
 
@@ -2612,14 +2648,15 @@ mod tests {
 
         let mut sched = ProtocolSchedule::default();
         sched.upgrades.push(UpgradeActivation {
-            name: "test-v5-signaled".into(),
+            name: "test-v6-signaled".into(),
             activation_height: 2,
             params: ProtocolParams {
-                protocol_version: 5,
+                protocol_version: 6,
                 max_tx_gas: 5_000_000,
                 max_block_gas: 25_000_000,
                 min_base_fee: 10,
                 require_stark_proofs: true,
+                shielded_only: true,
             },
             quorum_num: 2,
             quorum_den: 3,
@@ -2639,13 +2676,13 @@ mod tests {
             fort_crypto::random_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
         ));
 
-        // Phase A: Leader produces block 1 (v4), records Vote #1 from k1, then restarts!
-        let vote1 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &k1).unwrap();
+        // Phase A: Leader produces block 1 (v5), records Vote #1 from k1, then restarts!
+        let vote1 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 6, 1, &k1).unwrap();
         {
             let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
             let leader = FortNode::new(mk_cfg(k1.clone()), prov, FortVm::with_defaults().unwrap());
             let b1 = leader.produce_block_now().await.unwrap();
-            assert_eq!(b1.header.protocol_version, 4);
+            assert_eq!(b1.header.protocol_version, 5);
             leader.record_readiness_vote(vote1).unwrap();
         }
 
@@ -2663,18 +2700,18 @@ mod tests {
         assert_eq!(replica.pending_readiness_votes().len(), 1, "replica pulled Vote #1 over /sync/upgrade-votes");
 
         // k2 sends Vote #2 to leader over HTTP `/sync/upgrade-vote`
-        let vote2 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &k2).unwrap();
+        let vote2 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 6, 1, &k2).unwrap();
         relay_upgrade_vote_to_peer(&peer_url, &vote2).await.unwrap();
         assert_eq!(leader.pending_readiness_votes().len(), 2);
 
-        // Leader produces block 2 -> MUST activate protocol version 5!
+        // Leader produces block 2 -> MUST activate protocol version 6!
         let b2 = leader.produce_block_now().await.unwrap();
-        assert_eq!(b2.header.protocol_version, 5, "2/3 signed votes across restart MUST activate version 5!");
+        assert_eq!(b2.header.protocol_version, 6, "2/3 signed votes across restart MUST activate version 6!");
 
-        // Replica syncs via bootstrap_from_quorum (pulls Vote #2 + block 2) and agrees on version 5!
+        // Replica syncs via bootstrap_from_quorum (pulls Vote #2 + block 2) and agrees on version 6!
         bootstrap_from_quorum(&replica, &[peer_url], Some(&roster), 1).await.unwrap();
         assert_eq!(replica.latest_height(), 2);
-        assert_eq!(replica.get_block(2).unwrap().header.protocol_version, 5);
+        assert_eq!(replica.get_block(2).unwrap().header.protocol_version, 6);
         assert_eq!(replica.state_roots().unwrap(), leader.state_roots().unwrap());
 
         srv.shutdown().await;
@@ -2692,7 +2729,7 @@ mod tests {
         let wasm = forc::compile_source(&frc20_src, None).unwrap().component_wasm;
 
         let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        let mut cfg = legacy_v4_shared_config();
         cfg.validator_key = kp;
         let node = FortNode::new(
             cfg,
@@ -2924,61 +2961,42 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 
-    /// [v0.3.2 P1/10] Full one-way contract migration: changed schema (V1 -> V2), nonzero V1 allowance,
-    /// ML-DSA-65 signed migration manifest, V1 source freeze (old spend FAILS), idempotent V2 credit
-    /// (repeat execution FAILS), allowance reset to 0 on V2, and exact spendable supply conservation!
+    /// [v0.4.0 P1/10] Full one-way contract migration cutover on the ACTUAL reference `examples/forlica/FRC20.for`:
+    /// - Compiles `examples/forlica/FRC20.for` (with owner-authorized `freeze()`) as V1 and a distinct V2 successor
+    /// - Sets a nonzero allowance (`250`) on V1 before cutover
+    /// - Signs an ML-DSA-65 MigrationManifest binding `schema_id`, `v1`, `v1_code_hash`, `v2`, `v2_code_hash`,
+    ///   `snapshot_height`, `total_supply`, AND canonical `allocations_root` (SHA3-256 over sorted `(old_tag, new_tag, amount)`)
+    /// - Freezes V1 (`freeze()`), verifies V1 spend REVERTS, verifies V2 checks `schema_id` & `allocations_root`
+    ///   on-chain and credits remapped tags idempotently, verifies V2 allowance is reset to `0`, and reconciles
+    ///   exact spendable supply conservation across V1 (`0`) + V2 (`1,000`) == `1,000`!
     #[tokio::test]
     async fn v032_p1_10_one_way_freeze_allowance_reset_signed_manifest_cutover() {
-        let v1_src = r#"
-            pragma forlica ^0.1.0;
-            contract TokenV1 {
-                tag32 public admin;
-                uint8 public frozen;
-                uint256 public totalSupply;
-                mapping(tag32 => uint256) public balanceOf;
-                mapping(tag32 => mapping(tag32 => uint256)) public allowance;
-
-                constructor(tag32 _admin, uint256 _supply, tag32 _holder) {
-                    admin = _admin;
-                    frozen = 0;
-                    totalSupply = _supply;
-                    balanceOf[_holder] = _supply;
-                }
-                function freeze() external returns (bool) {
-                    require(msg.sender == admin, "only admin");
-                    frozen = 1;
-                    return true;
-                }
-                function approve(tag32 spender, uint256 amount) external returns (bool) {
-                    require(frozen == 0, "frozen");
-                    allowance[msg.sender][spender] = amount;
-                    return true;
-                }
-                function transfer(tag32 to, uint256 amount) external returns (bool) {
-                    require(frozen == 0, "frozen");
-                    require(balanceOf[msg.sender] >= amount, "insufficient");
-                    balanceOf[msg.sender] -= amount;
-                    balanceOf[to] += amount;
-                    return true;
-                }
-            }
-        "#;
+        let v1_src = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/forlica/FRC20.for"),
+        )
+        .unwrap();
         let v2_src = r#"
             pragma forlica ^0.1.0;
             contract TokenV2 {
                 tag32 public admin;
                 uint8 public migrated;
+                bytes32 public schemaId;
+                bytes32 public allocationsRoot;
                 bytes32 public manifestHash;
                 uint256 public totalSupply;
                 mapping(tag32 => uint256) public balanceOf;
                 mapping(tag32 => mapping(tag32 => uint256)) public allowance;
 
-                constructor(tag32 _admin) {
+                constructor(tag32 _admin, bytes32 _expectedSchemaId, bytes32 _expectedAllocationsRoot) {
                     admin = _admin;
                     migrated = 0;
+                    schemaId = _expectedSchemaId;
+                    allocationsRoot = _expectedAllocationsRoot;
                     totalSupply = 0;
                 }
                 function finalizeMigration(
+                    bytes32 _schemaId,
+                    bytes32 _allocationsRoot,
                     bytes32 _manifestHash,
                     tag32 h1,
                     uint256 a1,
@@ -2987,6 +3005,8 @@ mod tests {
                 ) external returns (bool) {
                     require(msg.sender == admin, "only admin");
                     require(migrated == 0, "already migrated");
+                    require(_schemaId == schemaId, "schema mismatch");
+                    require(_allocationsRoot == allocationsRoot, "allocations root mismatch");
                     migrated = 1;
                     manifestHash = _manifestHash;
                     balanceOf[h1] = a1;
@@ -3003,12 +3023,12 @@ mod tests {
             }
         "#;
 
-        let w1 = forc::compile_source(v1_src, None).unwrap().component_wasm;
+        let w1 = forc::compile_source(&v1_src, None).unwrap().component_wasm;
         let w2 = forc::compile_source(v2_src, None).unwrap().component_wasm;
         assert_ne!(fort_crypto::sha3_256(&w1), fort_crypto::sha3_256(&w2), "distinct schemas/code_hashes");
 
         let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        let mut cfg = legacy_v4_shared_config();
         cfg.validator_key = kp;
         let node = FortNode::new(cfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
         let owner = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
@@ -3043,22 +3063,28 @@ mod tests {
             ).unwrap()
         };
 
-        // 1. Deploy V1 & V2
+        // 1. Deploy ACTUAL reference `examples/forlica/FRC20.for` (V1) & TokenV2 successor
         node.submit_tx(exec(&owner, 0, None, w1.clone())).unwrap();
         let v1 = node.produce_block_now().await.unwrap().receipts[0].deployed_contract.unwrap();
         node.submit_tx(exec(&owner, 1, None, w2.clone())).unwrap();
         let v2 = node.produce_block_now().await.unwrap().receipts[0].deployed_contract.unwrap();
 
-        let owner_v1 = tag_for(owner.address(), v1);
         let alice_v1 = tag_for(alice.address(), v1);
         let bob_v1 = tag_for(bob.address(), v1);
         let owner_v2 = tag_for(owner.address(), v2);
         let alice_v2 = tag_for(alice.address(), v2);
         let bob_v2 = tag_for(bob.address(), v2);
 
-        // 2. Init V1 (supply 1,000 -> Alice), Alice sends 300 -> Bob, Alice approves Bob = 250 (nonzero allowance!)
-        let mut init1 = fort_crypto::fip4_selector("init(tag32,uint256,tag32)").to_vec();
-        init1.extend_from_slice(&owner_v1);
+        // 2. Init ACTUAL FRC20.for V1 (supply 1,000 -> Alice; owner = msg.sender = owner_v1)
+        let mut init1 = fort_crypto::fip4_selector("init(string,string,u8,string,uint256,tag32)").to_vec();
+        for s in ["RefToken", "RFT"] {
+            init1.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            init1.extend_from_slice(s.as_bytes());
+        }
+        init1.push(18u8);
+        let icon = "https://fortitude.grexie.com/tokens/tfrc20.svg";
+        init1.extend_from_slice(&(icon.len() as u16).to_le_bytes());
+        init1.extend_from_slice(icon.as_bytes());
         init1.extend_from_slice(&u256(1_000));
         init1.extend_from_slice(&alice_v1);
         node.submit_tx(exec(&owner, 2, Some(v1), init1)).unwrap();
@@ -3082,20 +3108,35 @@ mod tests {
         let allow1_val = u128::from_le_bytes(node.call_contract_readonly(v1, [0; 32], q_allow1).await.unwrap()[..16].try_into().unwrap());
         assert_eq!(allow1_val, 250, "V1 nonzero allowance set before cutover");
 
-        // 3. Owner signs ML-DSA-65 MigrationManifest binding V1 -> V2 code hashes, snapshot height, total supply & remapped tags
+        // 3. Build FIP-1 canonical `schema_id` + `allocations_root` (committing EVERY (old_tag, new_tag, amount) tuple!)
+        //    and sign the complete MigrationManifest with ML-DSA-65!
+        let schema_id = fort_crypto::sha3_256(b"fort:schema:frc20:v1->v2:allowance-reset-0");
+        let mut allocs = vec![(alice_v1, alice_v2, 700u128), (bob_v1, bob_v2, 300u128)];
+        allocs.sort_by_key(|(old_t, _, _)| *old_t);
+        let mut alloc_buf = Vec::from(b"fort:migration:allocations:v1:".as_slice());
+        alloc_buf.extend_from_slice(&(allocs.len() as u32).to_le_bytes());
+        for (old_t, new_t, amt) in &allocs {
+            alloc_buf.extend_from_slice(old_t);
+            alloc_buf.extend_from_slice(new_t);
+            alloc_buf.extend_from_slice(&u256(*amt));
+        }
+        let allocations_root = fort_crypto::sha3_256(&alloc_buf);
+
         let mut manifest_bytes = Vec::new();
-        manifest_bytes.extend_from_slice(b"fort:migration:v1:");
+        manifest_bytes.extend_from_slice(b"fort:migration:v2:");
+        manifest_bytes.extend_from_slice(&schema_id);
         manifest_bytes.extend_from_slice(v1.as_bytes());
         manifest_bytes.extend_from_slice(&fort_crypto::sha3_256(&w1));
         manifest_bytes.extend_from_slice(v2.as_bytes());
         manifest_bytes.extend_from_slice(&fort_crypto::sha3_256(&w2));
         manifest_bytes.extend_from_slice(&node.latest_height().to_le_bytes());
         manifest_bytes.extend_from_slice(&1_000u128.to_le_bytes());
+        manifest_bytes.extend_from_slice(&allocations_root);
         let manifest_hash = fort_crypto::sha3_256(&manifest_bytes);
         let manifest_sig = owner.sign(&manifest_hash).unwrap();
         assert!(fort_crypto::verify_signature(owner.alg, &owner.pubkey, &manifest_hash, &manifest_sig));
 
-        // 4. ONE-WAY CUTOVER: Freeze V1 FIRST and verify old V1 spend FAILS!
+        // 4. ONE-WAY CUTOVER: Freeze ACTUAL reference FRC20.for V1 FIRST and verify old V1 spend FAILS!
         node.submit_tx(exec(&owner, 3, Some(v1), fort_crypto::fip4_selector("freeze()").to_vec())).unwrap();
         assert!(node.produce_block_now().await.unwrap().receipts[0].success);
 
@@ -3104,25 +3145,40 @@ mod tests {
         old_spend.extend_from_slice(&u256(10));
         node.submit_tx(exec(&alice, 2, Some(v1), old_spend)).unwrap();
         let old_rcpt = &node.produce_block_now().await.unwrap().receipts[0];
-        assert!(!old_rcpt.success, "V1 spend MUST revert after source freeze!");
+        assert!(!old_rcpt.success, "V1 FRC20.for spend MUST revert after source freeze!");
 
-        // 5. Init V2 & execute idempotent migration with remapped tags (700 -> alice_v2, 300 -> bob_v2)
-        let mut init2 = fort_crypto::fip4_selector("init(tag32)").to_vec();
+        // 5. Init V2 pinned to exact `(schema_id, allocations_root)` & verify mismatched root REVERTS!
+        let mut init2 = fort_crypto::fip4_selector("init(tag32,bytes32,bytes32)").to_vec();
         init2.extend_from_slice(&owner_v2);
+        init2.extend_from_slice(&schema_id);
+        init2.extend_from_slice(&allocations_root);
         node.submit_tx(exec(&owner, 4, Some(v2), init2)).unwrap();
         assert!(node.produce_block_now().await.unwrap().receipts[0].success);
 
-        let mut mig2 = fort_crypto::fip4_selector("finalizeMigration(bytes32,tag32,uint256,tag32,uint256)").to_vec();
+        let mut bad_mig = fort_crypto::fip4_selector("finalizeMigration(bytes32,bytes32,bytes32,tag32,uint256,tag32,uint256)").to_vec();
+        bad_mig.extend_from_slice(&schema_id);
+        bad_mig.extend_from_slice(&[0xFFu8; 32]); // tampered allocations_root!
+        bad_mig.extend_from_slice(&manifest_hash);
+        bad_mig.extend_from_slice(&alice_v2);
+        bad_mig.extend_from_slice(&u256(700));
+        bad_mig.extend_from_slice(&bob_v2);
+        bad_mig.extend_from_slice(&u256(300));
+        node.submit_tx(exec(&owner, 5, Some(v2), bad_mig)).unwrap();
+        assert!(!node.produce_block_now().await.unwrap().receipts[0].success, "tampered allocations_root MUST revert!");
+
+        let mut mig2 = fort_crypto::fip4_selector("finalizeMigration(bytes32,bytes32,bytes32,tag32,uint256,tag32,uint256)").to_vec();
+        mig2.extend_from_slice(&schema_id);
+        mig2.extend_from_slice(&allocations_root);
         mig2.extend_from_slice(&manifest_hash);
         mig2.extend_from_slice(&alice_v2);
         mig2.extend_from_slice(&u256(700));
         mig2.extend_from_slice(&bob_v2);
         mig2.extend_from_slice(&u256(300));
-        node.submit_tx(exec(&owner, 5, Some(v2), mig2.clone())).unwrap();
+        node.submit_tx(exec(&owner, 6, Some(v2), mig2.clone())).unwrap();
         assert!(node.produce_block_now().await.unwrap().receipts[0].success);
 
         // Repeat migration execution MUST fail (idempotency guard prevents double mint!)
-        node.submit_tx(exec(&owner, 6, Some(v2), mig2)).unwrap();
+        node.submit_tx(exec(&owner, 7, Some(v2), mig2)).unwrap();
         assert!(!node.produce_block_now().await.unwrap().receipts[0].success, "repeat migration MUST revert");
 
         // Verify V2 allowance is reset to 0 (policy) AND both holders spend cleanly on V2 with exact conservation!
@@ -3145,20 +3201,20 @@ mod tests {
         let bal_a2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], q_a2).await.unwrap()[..16].try_into().unwrap());
         let bal_b2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], q_b2).await.unwrap()[..16].try_into().unwrap());
         let frozen_flag = node.call_contract_readonly(v1, [0; 32], fort_crypto::fip4_selector("frozen()").to_vec()).await.unwrap()[0];
-        assert_eq!(frozen_flag, 1, "V1 remains permanently frozen (0 spendable supply)");
+        assert_eq!(frozen_flag, 1, "V1 reference FRC20.for remains permanently frozen (0 spendable supply)");
         assert_eq!((bal_a2, bal_b2), (650, 350));
         assert_eq!(bal_a2 + bal_b2, 1_000, "exact total spendable supply conserved across V1 (0) + V2 (1,000)");
     }
 
-    /// [v0.3.2 P1/11] Verifies Rust DEFAULT_CHAIN_ID == 4079, exact parity with published FIXTURES.json
-    /// for chain 4079, AND rejection of historical chain 4078 & 4077 envelopes on a 4079 node!
+    /// [v0.4.0 P1/11] Verifies Rust DEFAULT_CHAIN_ID == 4080, exact parity with historical 4077/4078/4079
+    /// digests, AND rejection of ALL historical chains AND public v5 transactions on a 4080 node!
     #[tokio::test]
-    async fn v032_p1_11_chain_4079_golden_fixture_parity() {
-        assert_eq!(DEFAULT_CHAIN_ID, 4079);
+    async fn v040_p1_11_chain_4080_golden_fixture_parity() {
+        assert_eq!(DEFAULT_CHAIN_ID, 4080);
         let sender = Address::parse("fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877").unwrap();
         let to = Address::parse("fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5").unwrap();
 
-        let body_4079 = TxBody {
+        let body_4080 = TxBody {
             chain_id: DEFAULT_CHAIN_ID,
             gas_limit: 100_000,
             gas_price: 100,
@@ -3172,25 +3228,25 @@ mod tests {
                 data: vec![],
             }),
         };
-        let mut body_4078 = body_4079.clone();
+        let mut body_4079 = body_4080.clone();
+        body_4079.chain_id = 4079;
+        assert_eq!(
+            hex::encode(body_4079.tx_hash()),
+            "57eaf089732913c42c7e27ff3abf16a20911f91cbcaaa7c4a2a28b833014f1b9"
+        );
+        let mut body_4078 = body_4080.clone();
         body_4078.chain_id = 4078;
         assert_eq!(
             hex::encode(body_4078.tx_hash()),
             "a3a3a6cae48e9c73c6c4894961786217a81a2453a91c9d8b87b710c6f16117b1"
         );
-        let mut body_4077 = body_4079.clone();
+        let mut body_4077 = body_4080.clone();
         body_4077.chain_id = 4077;
         assert_eq!(
             hex::encode(body_4077.tx_hash()),
             "73bd535a16222358b8fc37fe4f251774285ac1598a6131443d0c95f15f3ed92d"
         );
-        let h4079 = hex::encode(body_4079.tx_hash());
-        assert_eq!(
-            h4079,
-            "57eaf089732913c42c7e27ff3abf16a20911f91cbcaaa7c4a2a28b833014f1b9"
-        );
 
-        // Node on chain 4079 rejects historical 4078 & 4077 envelopes
         let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let mut cfg = NodeConfig::shared_network_default().unwrap();
         cfg.validator_key = kp.clone();
@@ -3199,10 +3255,10 @@ mod tests {
             Arc::new(MemoryStateProvider::new()),
             FortVm::with_defaults().unwrap(),
         );
-        for old_cid in [4077u64, 4078u64] {
-            let env_old = TxEnvelope::sign_public(
+        for cid in [4077u64, 4078u64, 4079u64, 4080u64] {
+            let env = TxEnvelope::sign_public(
                 TxBody {
-                    chain_id: old_cid,
+                    chain_id: cid,
                     gas_limit: 100_000,
                     gas_price: 100,
                     read_set: vec![],
@@ -3218,7 +3274,517 @@ mod tests {
                 &kp,
             )
             .unwrap();
-            assert!(node.submit_tx(env_old).is_err());
+            assert!(node.submit_tx(env).is_err(), "chain {cid} public tx MUST be rejected on V5 chain 4080!");
         }
+    }
+
+    /// [v0.4.0 P0/14] Network-level shielded-only enforcement (Protocol Version 5):
+    /// - Activates V5 at height 2 (`ProtocolSchedule::v4_to_v5_at(2)`) so historical V4 block 1 replays cleanly
+    /// - At V5 height 2+, strictly rejects ALL non-anonymous transactions (public native FORT sends, public
+    ///   deploys, public calls) AND shielded calls with positive `disclosed_value > 0` across:
+    ///   direct admission, REST `POST /tx`, JSON-RPC `fort_submitTx`, P2P `/sync/tx` relay, block production,
+    ///   and follower block validation/replay (leaving follower state roots & recipient balance unchanged!)
+    /// - Proves real Winterfell PQ FRI ZK-STARK shielded FORT transfers settle cleanly at V5 height 2!
+    #[tokio::test]
+    async fn v040_p0_14_shielded_only_network_enforcement() {
+        use fort_node::{relay_tx_to_peer, start_sync_server, ProtocolSchedule};
+
+        let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let sched = ProtocolSchedule::v4_to_v5_at(2);
+        let mk_node = |kp: PqKeypair| {
+            let mut c = NodeConfig::shared_network_default().unwrap();
+            c.validator_key = kp;
+            c.protocol_schedule = sched.clone();
+            FortNode::new(c, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap())
+        };
+        let leader = mk_node(val_kp.clone());
+        let follower = mk_node(PqKeypair::generate(SigAlg::MlDsa65).unwrap());
+
+        let alice_pub = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let bob_pub = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let alice_sh = ShieldedWallet::generate().unwrap();
+        let bob_sh = ShieldedWallet::generate().unwrap();
+
+        leader.credit_genesis_account(alice_pub.address(), 100_000_000_000).unwrap();
+        follower.credit_genesis_account(alice_pub.address(), 100_000_000_000).unwrap();
+        let (genesis_note, genesis_leaf, _) = leader
+            .mint_genesis_shielded_note(&alice_sh.payment_address(), 5_000_000_000_000_000_000, b"g")
+            .unwrap();
+        let g_rec = leader.list_notes(0, 1).unwrap().pop().unwrap();
+        let mut fb = fort_state::StateWriteBatch::default();
+        fb.new_notes.push((g_rec.commitment, g_rec.encrypted_note));
+        follower.provider().commit_batch(fb).unwrap();
+
+        // Height 1 (Protocol V4): historical public transfer works & replays on follower!
+        let v4_tx = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 100_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(alice_pub.address()),
+                    nonce: 0,
+                    to: Some(bob_pub.address()),
+                    value: 1,
+                    data: vec![],
+                }),
+            },
+            &alice_pub,
+        )
+        .unwrap();
+        leader.submit_tx(v4_tx).unwrap();
+        let b1 = leader.produce_block_now().await.unwrap();
+        assert_eq!(b1.header.protocol_version, 4);
+        follower.apply_verified_block(b1.clone()).await.unwrap();
+        assert_eq!(follower.get_account(&bob_pub.address()).unwrap().balance, 1);
+
+        // Height 2 (Protocol V5 shielded-only): EVERY non-anonymous tx MUST be rejected everywhere!
+        let v5_pub_send = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 100_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(alice_pub.address()),
+                    nonce: 1,
+                    to: Some(bob_pub.address()),
+                    value: 500,
+                    data: vec![],
+                }),
+            },
+            &alice_pub,
+        )
+        .unwrap();
+        let v5_pub_deploy = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 2_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(alice_pub.address()),
+                    nonce: 1,
+                    to: None,
+                    value: 0,
+                    data: counter_contract_wasm(),
+                }),
+            },
+            &alice_pub,
+        )
+        .unwrap();
+        let v5_pub_call = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 500_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(alice_pub.address()),
+                    nonce: 1,
+                    to: Some(bob_pub.address()),
+                    value: 0,
+                    data: vec![1, 2, 3, 4],
+                }),
+            },
+            &alice_pub,
+        )
+        .unwrap();
+        assert!(leader.submit_tx(v5_pub_send.clone()).is_err(), "V5 direct admission MUST reject public send");
+        assert!(leader.submit_tx(v5_pub_deploy).is_err(), "V5 direct admission MUST reject public deploy");
+        assert!(leader.submit_tx(v5_pub_call).is_err(), "V5 direct admission MUST reject public call");
+
+        let mut disclosed_tx = make_shielded_transfer(
+            &leader,
+            &alice_sh,
+            genesis_note.clone(),
+            genesis_leaf,
+            &bob_sh.payment_address(),
+            100,
+            5_000_000,
+            b"disclosed",
+        );
+        if let TxKind::Shielded(ref mut s) = disclosed_tx.body.kind {
+            s.disclosed_value = Some(100);
+        }
+        assert!(leader.submit_tx(disclosed_tx).is_err(), "V5 MUST reject positive disclosed_value");
+
+        let rpc_srv = start_rpc_server(
+            leader.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            RpcQueueConfig::default(),
+        )
+        .await
+        .unwrap();
+        let sync_srv = start_sync_server(leader.clone(), "127.0.0.1:0".parse().unwrap(), 32)
+            .await
+            .unwrap();
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+
+        let rest_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/tx", rpc_srv.local_addr()))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&v5_pub_send).unwrap())))
+            .unwrap();
+        let rest_resp = client.request(rest_req).await.unwrap();
+        assert_eq!(rest_resp.status(), StatusCode::BAD_REQUEST, "REST /tx MUST reject public tx on V5");
+
+        let jrpc_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "fort_submitTx",
+            "params": [v5_pub_send]
+        });
+        let jrpc_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/", rpc_srv.local_addr()))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&jrpc_body).unwrap())))
+            .unwrap();
+        let jrpc_resp = client.request(jrpc_req).await.unwrap();
+        let jrpc_json: serde_json::Value =
+            serde_json::from_slice(&jrpc_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(jrpc_json.get("error").is_some(), "JSON-RPC fort_submitTx MUST reject public tx on V5");
+
+        assert!(
+            relay_tx_to_peer(&format!("http://{}", sync_srv.local_addr()), &v5_pub_send)
+                .await
+                .is_err(),
+            "P2P /sync/tx relay MUST reject public tx on V5"
+        );
+
+        let follower_roots_before = follower.state_roots().unwrap();
+        let mut forged_v5_blk = b1.clone();
+        forged_v5_blk.header.height = 2;
+        forged_v5_blk.header.protocol_version = 5;
+        forged_v5_blk.header.parent_hash = b1.header.block_hash();
+        forged_v5_blk.header.timestamp_ms = b1.header.timestamp_ms + 500;
+        forged_v5_blk.txs = vec![v5_pub_send.body.clone()];
+        forged_v5_blk.witnesses = vec![v5_pub_send.witness.clone()];
+        forged_v5_blk.header.txs_root = fort_node::compute_list_root(&[v5_pub_send.tx_hash()]);
+        forged_v5_blk.header.witness_root = fort_node::compute_list_root(&[v5_pub_send.witness.digest()]);
+        forged_v5_blk.header.proposer_sig = val_kp.sign(&forged_v5_blk.header.signing_digest()).unwrap();
+        assert!(
+            follower.apply_verified_block(forged_v5_blk.clone()).await.is_err(),
+            "follower apply_block MUST reject V5 block containing public tx"
+        );
+        assert!(
+            FortNode::replay_block_with_policy(
+                &forged_v5_blk,
+                leader.genesis_hash(),
+                follower.provider().clone(),
+                follower.vm(),
+                &LocalFeeMarket::default(),
+                &sched,
+                &std::collections::BTreeMap::new(),
+                true,
+            )
+            .await
+            .is_err(),
+            "independent replay MUST reject V5 block containing public tx"
+        );
+        assert_eq!(follower.state_roots().unwrap(), follower_roots_before, "state MUST stay unchanged!");
+        assert_eq!(follower.get_account(&bob_pub.address()).unwrap().balance, 1, "zero recipient credit on rejection!");
+
+        let shielded_tx = make_shielded_transfer(
+            &leader,
+            &alice_sh,
+            genesis_note,
+            genesis_leaf,
+            &bob_sh.payment_address(),
+            1_000_000_000_000_000_000,
+            5_000_000,
+            b"v5-shielded",
+        );
+        leader.submit_tx(shielded_tx).unwrap();
+        let b2 = leader.produce_block_now().await.unwrap();
+        assert_eq!(b2.header.protocol_version, 5);
+        assert!(b2.receipts[0].success, "shielded transfer MUST succeed under V5");
+        follower.apply_verified_block(b2).await.unwrap();
+        assert_eq!(follower.state_roots().unwrap(), leader.state_roots().unwrap());
+
+        rpc_srv.shutdown().await;
+        sync_srv.shutdown().await;
+    }
+
+    /// [v0.4.0 P0/02] Exact reproduction of v0.3.2 audit scenario:
+    /// sign height 1 -> reopen -> apply & sign block 2 -> import verified height-3 snapshot -> reopen again
+    /// -> heights {1, 2} MUST remain on record! Then delete/replace entire SQLite DB -> sidecar preserves
+    /// {1, 2} and refuses conflicting/regressed signing!
+    #[tokio::test]
+    async fn v040_p0_02_isolated_signer_watermark_survives_snapshot_and_db_replacement() {
+        let leader_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let follower_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+
+        let mut lcfg = NodeConfig::shared_network_default().unwrap();
+        lcfg.validator_key = leader_kp.clone();
+        let leader = FortNode::new(lcfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        let b1 = leader.produce_block_with_timestamp(1_700_000_001_000).await.unwrap();
+        let b2 = leader.produce_block_with_timestamp(1_700_000_002_000).await.unwrap();
+        let _b3 = leader.produce_block_with_timestamp(1_700_000_003_000).await.unwrap();
+        let snap3 = leader.export_sync_bundle().unwrap();
+
+        let db_path = std::env::temp_dir().join(format!(
+            "fort-v040-signer-wm-{}.sqlite",
+            fort_crypto::random_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        let sidecar_path = std::path::PathBuf::from(format!("{}.signer.json", db_path.display()));
+
+        let mk_follower = |prov: Arc<SqliteStateProvider>| {
+            let mut fc = NodeConfig::shared_network_default().unwrap();
+            fc.validator_key = follower_kp.clone();
+            FortNode::new(fc, prov, FortVm::with_defaults().unwrap())
+        };
+
+        {
+            let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let f = mk_follower(prov.clone());
+            f.apply_verified_block(b1.clone()).await.unwrap();
+            f.signed_checkpoint().unwrap();
+            let wm = prov.get_signed_checkpoint_hashes(DEFAULT_CHAIN_ID, &follower_kp.address()).unwrap();
+            assert_eq!(wm.keys().copied().collect::<Vec<_>>(), vec![1]);
+        }
+
+        {
+            let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let f = mk_follower(prov.clone());
+            assert_eq!(
+                prov.get_signed_checkpoint_hashes(DEFAULT_CHAIN_ID, &follower_kp.address())
+                    .unwrap()
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![1]
+            );
+            f.apply_verified_block(b2.clone()).await.unwrap();
+            f.signed_checkpoint().unwrap();
+            assert_eq!(
+                prov.get_signed_checkpoint_hashes(DEFAULT_CHAIN_ID, &follower_kp.address())
+                    .unwrap()
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+
+            f.hydrate_from_verified_snapshot(snap3.snapshot.clone(), snap3.checkpoint.clone()).unwrap();
+            assert_eq!(f.latest_height(), 3);
+            let wm_after = prov.get_signed_checkpoint_hashes(DEFAULT_CHAIN_ID, &follower_kp.address()).unwrap();
+            assert_eq!(
+                wm_after.keys().copied().collect::<Vec<_>>(),
+                vec![1, 2],
+                "import_snapshot_verified MUST NEVER erase local signing history!"
+            );
+        }
+
+        {
+            let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let wm = prov.get_signed_checkpoint_hashes(DEFAULT_CHAIN_ID, &follower_kp.address()).unwrap();
+            assert_eq!(wm.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
+            assert!(prov.record_signed_checkpoint(DEFAULT_CHAIN_ID, &follower_kp.address(), 1, [0xEE; 32]).is_err());
+            assert!(prov.record_signed_checkpoint(DEFAULT_CHAIN_ID, &follower_kp.address(), 2, [0xEE; 32]).is_err());
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+        {
+            let fresh_prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+            let wm = fresh_prov.get_signed_checkpoint_hashes(DEFAULT_CHAIN_ID, &follower_kp.address()).unwrap();
+            assert_eq!(
+                wm.keys().copied().collect::<Vec<_>>(),
+                vec![1, 2],
+                "signer sidecar MUST survive complete SQLite database replacement!"
+            );
+            let f_replaced = mk_follower(fresh_prov);
+            let alt_leader_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+            let mut acfg = NodeConfig::shared_network_default().unwrap();
+            acfg.validator_key = alt_leader_kp;
+            let alt = FortNode::new(acfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+            let alt_b1 = alt.produce_block_with_timestamp(1_700_000_099_000).await.unwrap();
+            f_replaced.apply_verified_block(alt_b1).await.unwrap();
+            assert!(
+                f_replaced.signed_checkpoint().is_err(),
+                "replaced DB MUST refuse signing conflicting / regressed height 1!"
+            );
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&sidecar_path);
+    }
+
+    /// [v0.4.0 P1/06] Verifies `/finality/at/:height` returns nearest persisted FinalityCertificate
+    /// at or above an older receipt height even when chain tip is >64 blocks ahead!
+    #[tokio::test]
+    async fn v040_p1_06_historical_finality_at_height_beyond_64_blocks() {
+        use fort_node::FinalityCertificate;
+
+        let kp1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let kp2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.validator_key = kp1.clone();
+        cfg.trusted_validators = vec![kp1.address(), kp2.address()];
+        let node = FortNode::new(cfg, Arc::new(SqliteStateProvider::open_in_memory().unwrap()), FortVm::with_defaults().unwrap());
+
+        let mk_cert = |height: u64| -> FinalityCertificate {
+            let roots = node.state_roots().unwrap();
+            let bh = [height as u8; 32];
+            let mh = [0xAA; 32];
+            let c1 = fort_node::StateCheckpoint {
+                chain_id: DEFAULT_CHAIN_ID,
+                genesis_hash: node.genesis_hash(),
+                protocol_version: 5,
+                height,
+                timestamp_ms: 1_700_000_000_000 + height * 1000,
+                block_hash: bh,
+                roots,
+                manifest_hash: mh,
+                validator: kp1.address(),
+                sig_alg: kp1.alg,
+                pubkey: vec![],
+                signature: vec![],
+            }
+            .sign(&kp1)
+            .unwrap();
+            let c2 = fort_node::StateCheckpoint {
+                validator: kp2.address(),
+                sig_alg: kp2.alg,
+                ..c1.clone()
+            }
+            .sign(&kp2)
+            .unwrap();
+            FinalityCertificate {
+                chain_id: DEFAULT_CHAIN_ID,
+                genesis_hash: node.genesis_hash(),
+                height,
+                block_hash: bh,
+                roots,
+                manifest_hash: mh,
+                attestations: vec![c1, c2],
+            }
+        };
+
+        node.record_finality_certificate(mk_cert(10)).unwrap();
+        node.record_finality_certificate(mk_cert(100)).unwrap();
+
+        let srv = start_rpc_server(node.clone(), "127.0.0.1:0".parse().unwrap(), RpcQueueConfig::default())
+            .await
+            .unwrap();
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("http://{}/finality/at/7", srv.local_addr()))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cert: FinalityCertificate =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(cert.height, 10);
+
+        srv.shutdown().await;
+    }
+
+    /// [v0.4.0 P1/13] Remote HTTP S3-compatible archive recovery beyond 128-block retention window!
+    #[tokio::test]
+    async fn v040_p1_13_remote_http_archive_recovery_beyond_retention() {
+        use fort_node::{encode_archived_block_gz, fetch_archived_chain_range, S3ArchiveConfig};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::collections::HashMap;
+        use tokio::net::TcpListener;
+
+        let leader_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut lcfg = NodeConfig::shared_network_default().unwrap();
+        lcfg.validator_key = leader_kp.clone();
+        lcfg.max_retained_blocks = 128;
+        let leader = FortNode::new(lcfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+
+        let mut store: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut tip_hash = [0u8; 32];
+        for h in 1..=135u64 {
+            let blk = leader.produce_block_with_timestamp(1_700_000_000_000 + h * 1000).await.unwrap();
+            tip_hash = blk.header.block_hash();
+            let key = format!(
+                "/test-bucket/testnet-v0.4.0/blocks/{}/{:012}-{}.block.json.gz",
+                DEFAULT_CHAIN_ID,
+                h,
+                hex::encode(&tip_hash[..4])
+            );
+            store.insert(key, encode_archived_block_gz(&blk).unwrap());
+        }
+        assert!(leader.get_block(1).is_none(), "block 1 evicted from 128-block RAM ring");
+
+        let store = Arc::new(store);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let s = store.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let s = s.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let resp = match s.get(&path) {
+                                Some(bytes) => hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(bytes.clone())))
+                                    .unwrap(),
+                                None => hyper::Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from_static(b"not found")))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let archive_cfg = S3ArchiveConfig {
+            bucket: "test-bucket".into(),
+            region: "eu-west-2".into(),
+            endpoint_override: Some(format!("http://{addr}")),
+            prefix: "testnet-v0.4.0".into(),
+            access_key_id: "AKIA_TEST".into(),
+            secret_access_key: "SECRET_TEST".into(),
+            session_token: None,
+            requester_pays: true,
+        };
+        let fetched = fetch_archived_chain_range(&archive_cfg, DEFAULT_CHAIN_ID, 1, 135, tip_hash)
+            .await
+            .unwrap();
+        assert_eq!(fetched.len(), 135);
+
+        let mut fcfg = NodeConfig::shared_network_default().unwrap();
+        fcfg.validator_key = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        fcfg.max_retained_blocks = 200;
+        let fresh = FortNode::new(fcfg, Arc::new(SqliteStateProvider::open_in_memory().unwrap()), FortVm::with_defaults().unwrap());
+        for blk in fetched {
+            fresh.apply_verified_block(blk).await.unwrap();
+        }
+        assert_eq!(fresh.latest_height(), 135);
+        assert_eq!(fresh.state_roots().unwrap(), leader.state_roots().unwrap());
+        assert!(fresh.get_block(1).is_some());
+        assert!(fresh.get_block(135).is_some());
+
+        srv_handle.abort();
     }
 }

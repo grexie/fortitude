@@ -14,8 +14,9 @@ pub mod types;
 pub mod upgrade;
 
 pub use archive::{
-    build_sigv4_s3_request, decode_archived_block_gz, encode_archived_block_gz, load_archive_dir,
-    BlockArchiver, NoopArchiver, S3ArchiveConfig, S3RequesterPaysArchiver,
+    build_sigv4_s3_request, decode_archived_block_gz, encode_archived_block_gz,
+    fetch_archived_block_from_s3, fetch_archived_chain_range, load_archive_dir, BlockArchiver,
+    NoopArchiver, S3ArchiveConfig, S3RequesterPaysArchiver,
 };
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;
@@ -46,4 +47,5 @@ pub use types::{
 pub use upgrade::{
     ProtocolParams, ProtocolSchedule, SignedReadinessVote, UpgradeActivation, PROTOCOL_VERSION_V1,
     PROTOCOL_VERSION_V2_TESTNET, PROTOCOL_VERSION_V3_020, PROTOCOL_VERSION_V4_030,
+    PROTOCOL_VERSION_V5_040,
 };

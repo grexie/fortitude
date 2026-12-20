@@ -4,7 +4,7 @@ use fort_crypto::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_CHAIN_ID: u64 = 4079;
+pub const DEFAULT_CHAIN_ID: u64 = 4080;
 pub const NATIVE_TRANSFER_FLAT_GAS: u64 = 21_000;
 pub const SHIELDED_TRANSFER_FLAT_GAS: u64 = 32_000;
 pub const CONTRACT_DEPLOY_BASE_GAS: u64 = 55_000;

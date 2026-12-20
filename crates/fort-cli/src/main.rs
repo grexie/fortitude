@@ -2,13 +2,13 @@ use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use fort_crypto::{
-    compute_value_commitment, random_bytes, Address, EncryptedNote, NoteMerklePath, PqKeypair,
-    ShieldedPaymentAddress, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
+    compute_value_commitment, random_bytes, sha3_256, Address, EncryptedNote, NoteMerklePath,
+    PqKeypair, ShieldedPaymentAddress, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
     NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
     bootstrap_from_quorum, default_genesis_hash, start_rpc_server, start_sync_server_with_upstream,
-    BlockArchiver, FaucetConfig, FortNode, NodeConfig, NoopArchiver, PublicTxBody, RpcQueueConfig,
+    BlockArchiver, FaucetConfig, FortNode, NodeConfig, NoopArchiver, RpcQueueConfig,
     S3ArchiveConfig, S3RequesterPaysArchiver, ShieldedTxBody, TestnetFaucet, TxBody, TxEnvelope,
     TxKind, TxWitness, DEFAULT_CHAIN_ID,
 };
@@ -76,18 +76,18 @@ enum Commands {
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
     },
-    /// Validate (integer-only gate), sign, and deploy a `.solid` / `.wasm` / `.wat` contract.
+    /// Validate (integer-only gate) and deploy a `.solid` / `.wasm` contract anonymously via ZK-STARK (`[P0-14]`).
     Deploy {
         #[arg(long)]
-        key: PathBuf,
+        wallet: PathBuf,
         #[arg(long)]
         contract: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        nonce: u64,
-        #[arg(long, default_value_t = 2_000_000)]
+        #[arg(long)]
+        leaf_index: u64,
+        #[arg(long, default_value_t = 50_000_000)]
+        fee: u128,
+        #[arg(long, default_value_t = 5_000_000)]
         gas_limit: u64,
-        #[arg(long, default_value_t = 100)]
-        gas_price: u128,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
@@ -128,7 +128,7 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
     },
-    /// Start a Fortitude v0.1.2 node (`--role validator` disables public RPC; `--role rpc` runs rate-limited RPC & optional faucet).
+    /// Start a Fortitude node (`--role validator` disables public RPC; `--role rpc` runs rate-limited RPC & optional shielded faucet).
     Node {
         /// Node role: `validator` (root consensus node, public RPC OFF!), `rpc` (public rate-limited RPC + optional faucet), or `full` (devnet all-in-one).
         #[arg(long, default_value = "full")]
@@ -392,15 +392,15 @@ async fn main() -> Result<()> {
         }
 
         Commands::Deploy {
-            key,
+            wallet,
             contract,
-            nonce,
+            leaf_index,
+            fee,
             gas_limit,
-            gas_price,
             rpc,
             chain_id,
         } => {
-            let kp: PqKeypair = serde_json::from_slice(&std::fs::read(&key)?)?;
+            let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
             let raw = std::fs::read(&contract)?;
             // Pre-validate locally via FortVm integer-only gate before paying gas!
             let vm = FortVm::with_defaults()?;
@@ -410,21 +410,71 @@ async fn main() -> Result<()> {
                 hex::encode(prepared.code_hash)
             );
 
+            let notes_val = http_get_json(&format!("{rpc}/notes?from={leaf_index}&limit=1")).await?;
+            let recs: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
+            let rec = recs
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("note leaf {leaf_index} not found"))?;
+            let spend_note = w
+                .try_open_note(&rec.commitment, &rec.encrypted_note)
+                .ok_or_else(|| anyhow!("wallet does not own note leaf {leaf_index}"))?;
+            let path_val = http_get_json(&format!("{rpc}/note-path/{leaf_index}")).await?;
+            let anchor_root: [u8; 32] = hex::decode(path_val["note_root"].as_str().unwrap_or(""))?
+                .try_into()
+                .map_err(|_| anyhow!("invalid note_root"))?;
+            let merkle_path: NoteMerklePath = serde_json::from_value(path_val["path"].clone())?;
+            let change = spend_note
+                .value
+                .checked_sub(fee)
+                .ok_or_else(|| anyhow!("insufficient shielded note value for deploy fee"))?;
+            let (out_change, enc_change) =
+                EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"deploy-change")?;
+            let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
+            let (dummy_sw, nf1) = w.dummy_spend()?;
+            let nf = w.nullifier_for(&spend_note);
+            let val_blinding = random_bytes::<32>()?;
+            let val_cm = compute_value_commitment(0, &val_blinding);
+            let deploy_salt = random_bytes::<32>()?;
+            let tag_salt = random_bytes::<32>()?;
+            let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
+
             let body = TxBody {
                 chain_id,
                 gas_limit,
-                gas_price,
+                gas_price: 100,
                 read_set: vec![],
                 write_set: vec![],
-                kind: TxKind::Public(PublicTxBody {
-                    sender: Some(kp.address()),
-                    nonce,
-                    to: None,
-                    value: 0,
-                    data: prepared.component_bytes,
+                kind: TxKind::Shielded(ShieldedTxBody {
+                    anchor_root,
+                    nullifiers: vec![nf, nf1],
+                    output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
+                    encrypted_notes: vec![enc_change, enc_decoy],
+                    attached_value_commitment: val_cm,
+                    disclosed_value: None,
+                    fee,
+                    caller_tag,
+                    target_contract: None,
+                    deploy_salt: Some(deploy_salt),
+                    payload: prepared.component_bytes,
                 }),
             };
-            let env = TxEnvelope::sign_public(body, &kp)?;
+            let pub_inputs = body
+                .shielded_public_inputs(default_genesis_hash(chain_id))
+                .unwrap();
+            let proof = StarkShieldedEngine::prove(
+                &w,
+                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                &[out_change, out_decoy],
+                0,
+                &val_blinding,
+                Some(tag_salt),
+                &pub_inputs,
+            )?;
+            let env = TxEnvelope {
+                body,
+                witness: TxWitness::Shielded(proof),
+            };
             let resp = http_post_json(&format!("{rpc}/tx"), &env).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -659,64 +709,139 @@ async fn main() -> Result<()> {
 
             let mut fir1_addr: Option<Address> = None;
             if let Some(faucet_kp) = faucet_kp_opt {
-                // Strictly ONE-TIME genesis faucet funding (`[P0-03]`): only execute on a fresh height-0
-                // database so restarting a populated SQLite node NEVER double-credits the faucet!
+                let faucet_seed32: [u8; 32] = faucet_kp
+                    .seed
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("faucet key must have a 32-byte seed"))?;
+                let faucet_shielded = ShieldedWallet::from_master_seed(&faucet_seed32)?;
+                let genesis_deploy_salt = sha3_256(b"fort:genesis:frc20:deploy:v040:");
+                let genesis_caller_salt = sha3_256(b"fort:genesis:frc20:caller:v040:");
+                let deploy_caller_tag =
+                    faucet_shielded.derive_caller_tag(&Address::ZERO, Some(genesis_caller_salt));
+
+                // Strictly ONE-TIME genesis shielded treasury funding (`[P0-03]`, `[P0-14]`):
+                // Under Protocol V5 shielded-only mode, ZERO transparent public accounts are funded!
+                // Seed 4 parallel 250,000 FORT shielded treasury notes (1,000,000 FORT total).
                 let is_fresh_genesis =
-                    peers.is_empty() && node.latest_height() == 0 && node.get_account(&faucet_kp.address())?.balance == 0;
+                    peers.is_empty() && node.latest_height() == 0 && node.list_notes(0, 1)?.is_empty();
                 if is_fresh_genesis {
-                    node.credit_genesis_account(
-                        faucet_kp.address(),
-                        1_000_000_000_000_000_000_000_000,
-                    )?;
-                    // Also seed the genesis Shielded Faucet Treasury note (500,000 FORT) so `FORT_SHIELDED`
-                    // faucet drips execute as real canonical Winterfell PQ FRI STARK transactions on-chain!
-                    if let Ok(seed32) = <[u8; 32]>::try_from(faucet_kp.seed.as_slice()) {
-                        let faucet_shielded = ShieldedWallet::from_master_seed(&seed32)?;
+                    for slot in 0..4u8 {
+                        let memo = format!("fortitude-v0.4.0-shielded-treasury-{slot}");
                         let (_, leaf, _) = node.mint_genesis_shielded_note(
                             &faucet_shielded.payment_address(),
-                            500_000_000_000_000_000_000_000,
-                            b"fortitude-v0.3.0-shielded-treasury",
+                            250_000_000_000_000_000_000_000,
+                            memo.as_bytes(),
                         )?;
                         tracing::info!(
-                            "Seeded genesis shielded faucet treasury note at leaf #{leaf} (500,000 FORT)"
+                            "Seeded genesis shielded faucet treasury note #{slot} at leaf #{leaf} (250,000 FORT)"
                         );
                     }
-                    tracing::info!(
-                        "Credited genesis faucet account {} with 1,000,000 FORT (18 decimals)",
-                        faucet_kp.address().to_bech32m()
-                    );
                 }
                 if let Some(wasm_path) = fir1_wasm {
                     let raw = std::fs::read(&wasm_path)?;
                     let prepared = node.vm().prepare_contract(&raw)?;
                     if is_fresh_genesis {
-                        let deploy_tx = TxEnvelope::sign_public(
-                            TxBody {
+                        // Helper to spend the latest unspent shielded treasury note in a canonical V5 STARK tx!
+                        let build_shielded_tx = |target_contract: Option<Address>,
+                                                 deploy_salt: Option<[u8; 32]>,
+                                                 tag_salt: Option<[u8; 32]>,
+                                                 gas_limit: u64,
+                                                 fee: u128,
+                                                 payload: Vec<u8>|
+                         -> Result<TxEnvelope> {
+                            let notes = node.list_notes(0, 1000)?;
+                            let mut chosen = None;
+                            for rec in notes.iter().rev() {
+                                if let Some(n) =
+                                    faucet_shielded.try_open_note(&rec.commitment, &rec.encrypted_note)
+                                {
+                                    let nf = faucet_shielded.nullifier_for(&n);
+                                    if n.value >= fee && !node.provider().has_nullifier(&nf)? {
+                                        chosen = Some((rec.leaf_index, n, nf));
+                                        break;
+                                    }
+                                }
+                            }
+                            let (leaf_idx, spend_note, nf0) =
+                                chosen.ok_or_else(|| anyhow!("missing unspent genesis treasury note"))?;
+                            let merkle_path = node
+                                .note_merkle_path(leaf_idx)?
+                                .ok_or_else(|| anyhow!("missing Merkle path for leaf {leaf_idx}"))?;
+                            let anchor_root = node.state_roots()?.note_root;
+                            let change = spend_note.value - fee;
+                            let (out_change, enc_change) = EncryptedNote::seal(
+                                &faucet_shielded.payment_address(),
+                                change,
+                                NATIVE_FORT_ASSET_ID,
+                                b"genesis-bootstrap-change",
+                            )?;
+                            let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
+                            let (dummy_sw, nf1) = faucet_shielded.dummy_spend()?;
+                            let val_blinding = random_bytes::<32>()?;
+                            let val_cm = compute_value_commitment(0, &val_blinding);
+                            let scope_addr = target_contract.unwrap_or(Address::ZERO);
+                            let caller_tag = faucet_shielded.derive_caller_tag(&scope_addr, tag_salt);
+                            let body = TxBody {
                                 chain_id: node.chain_id(),
-                                gas_limit: 5_000_000,
+                                gas_limit,
                                 gas_price: 100,
                                 read_set: vec![],
                                 write_set: vec![],
-                                kind: TxKind::Public(PublicTxBody {
-                                    sender: Some(faucet_kp.address()),
-                                    nonce: 0,
-                                    to: None,
-                                    value: 0,
-                                    data: prepared.component_bytes,
+                                kind: TxKind::Shielded(ShieldedTxBody {
+                                    anchor_root,
+                                    nullifiers: vec![nf0, nf1],
+                                    output_commitments: vec![
+                                        out_change.commitment(),
+                                        out_decoy.commitment(),
+                                    ],
+                                    encrypted_notes: vec![enc_change, enc_decoy],
+                                    attached_value_commitment: val_cm,
+                                    disclosed_value: None,
+                                    fee,
+                                    caller_tag,
+                                    target_contract,
+                                    deploy_salt,
+                                    payload,
                                 }),
-                            },
-                            &faucet_kp,
+                            };
+                            let pub_inputs = body
+                                .shielded_public_inputs(node.genesis_hash())
+                                .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
+                            let proof = StarkShieldedEngine::prove(
+                                &faucet_shielded,
+                                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                                &[out_change, out_decoy],
+                                0,
+                                &val_blinding,
+                                tag_salt,
+                                &pub_inputs,
+                            )?;
+                            Ok(TxEnvelope {
+                                body,
+                                witness: TxWitness::Shielded(proof),
+                            })
+                        };
+
+                        // 1. Deploy FRC-20 contract anonymously via Winterfell PQ FRI STARK tx!
+                        let deploy_tx = build_shielded_tx(
+                            None,
+                            Some(genesis_deploy_salt),
+                            Some(genesis_caller_salt),
+                            5_000_000,
+                            50_000_000,
+                            prepared.component_bytes,
                         )?;
                         node.submit_tx(deploy_tx)?;
                         let blk = node.produce_block_now().await?;
                         if !blk.receipts.first().map(|r| r.success).unwrap_or(false) {
                             anyhow::bail!(
-                                "genesis FRC-20 deployment failed: {:?}",
+                                "genesis shielded FRC-20 deployment failed: {:?}",
                                 blk.receipts.first().map(|r| &r.status)
                             );
                         }
                         if let Some(addr) = blk.receipts[0].deployed_contract {
-                            // 1. Initialize core FRC-20 ("Fortitude Test Token", "tFRC20", 18 decimals, SVG iconUrl, 1M uint256 initial supply)
+                            // 2. Initialize core FRC-20 via shielded STARK call!
                             let mut init_pl = Vec::new();
                             init_pl.extend_from_slice(&fort_crypto::fip4_selector(
                                 "init(string,string,u8,string,uint256,tag32)",
@@ -731,41 +856,30 @@ async fn main() -> Result<()> {
                             let icon_url = b"https://fortitude.grexie.com/tokens/tfrc20.svg";
                             init_pl.extend_from_slice(&(icon_url.len() as u16).to_le_bytes());
                             init_pl.extend_from_slice(icon_url);
-                            // uint256 LE (32 bytes): 1,000,000 * 10^18
                             init_pl.extend_from_slice(
                                 &1_000_000_000_000_000_000_000_000u128.to_le_bytes(),
                             );
                             init_pl.extend_from_slice(&[0u8; 16]);
-                            let holder_tag =
-                                fort_crypto::derive_public_caller_tag(&faucet_kp.address(), &addr);
+                            let holder_tag = faucet_shielded.derive_caller_tag(&addr, None);
                             init_pl.extend_from_slice(&holder_tag);
-                            let init_tx = TxEnvelope::sign_public(
-                                TxBody {
-                                    chain_id: node.chain_id(),
-                                    gas_limit: 1_500_000,
-                                    gas_price: 100,
-                                    read_set: vec![],
-                                    write_set: vec![],
-                                    kind: TxKind::Public(PublicTxBody {
-                                        sender: Some(faucet_kp.address()),
-                                        nonce: 1,
-                                        to: Some(addr),
-                                        value: 0,
-                                        data: init_pl,
-                                    }),
-                                },
-                                &faucet_kp,
+                            let init_tx = build_shielded_tx(
+                                Some(addr),
+                                None,
+                                None,
+                                1_500_000,
+                                20_000_000,
+                                init_pl,
                             )?;
                             node.submit_tx(init_tx)?;
                             let init_blk = node.produce_block_now().await?;
                             if !init_blk.receipts.first().map(|r| r.success).unwrap_or(false) {
                                 anyhow::bail!(
-                                    "genesis FRC-20 init failed: {:?}",
+                                    "genesis shielded FRC-20 init failed: {:?}",
                                     init_blk.receipts.first().map(|r| &r.status)
                                 );
                             }
 
-                            // 2. Configure separate non-standard Testnet Faucet extension (1,000 tFRC20 uint256 drip, 2-block cooldown)
+                            // 3. Configure separate non-standard Testnet Faucet extension via shielded STARK call!
                             let mut cfg_pl = Vec::with_capacity(44);
                             cfg_pl.extend_from_slice(&fort_crypto::fip4_selector(
                                 "configureFaucet(uint256,u64)",
@@ -775,48 +889,39 @@ async fn main() -> Result<()> {
                             );
                             cfg_pl.extend_from_slice(&[0u8; 16]); // 1,000 tFRC20 (18 decimals, uint256 LE)
                             cfg_pl.extend_from_slice(&2u64.to_le_bytes());
-                            let cfg_tx = TxEnvelope::sign_public(
-                                TxBody {
-                                    chain_id: node.chain_id(),
-                                    gas_limit: 1_500_000,
-                                    gas_price: 100,
-                                    read_set: vec![],
-                                    write_set: vec![],
-                                    kind: TxKind::Public(PublicTxBody {
-                                        sender: Some(faucet_kp.address()),
-                                        nonce: 2,
-                                        to: Some(addr),
-                                        value: 0,
-                                        data: cfg_pl,
-                                    }),
-                                },
-                                &faucet_kp,
+                            let cfg_tx = build_shielded_tx(
+                                Some(addr),
+                                None,
+                                None,
+                                1_500_000,
+                                20_000_000,
+                                cfg_pl,
                             )?;
                             node.submit_tx(cfg_tx)?;
                             let cfg_blk = node.produce_block_now().await?;
                             if !cfg_blk.receipts.first().map(|r| r.success).unwrap_or(false) {
                                 anyhow::bail!(
-                                    "genesis FRC-20 configureFaucet failed: {:?}",
+                                    "genesis shielded FRC-20 configureFaucet failed: {:?}",
                                     cfg_blk.receipts.first().map(|r| &r.status)
                                 );
                             }
                             tracing::info!(
-                                "Deployed, verified & initialized genesis FRC-20 (tFRC20) + testnet faucet ext at {} (code_hash={})",
+                                "Deployed, verified & initialized genesis shielded FRC-20 (tFRC20) at {} (code_hash={})",
                                 addr.to_bech32m(),
                                 hex::encode(prepared.code_hash)
                             );
                             fir1_addr = Some(addr);
                         }
                     } else {
-                        // Synced from root validator: derive deterministic nonce-0 FIR1 address
+                        // Synced from root validator: derive deterministic shielded genesis FRC-20 address!
                         let derived = Address::derive_contract(
-                            faucet_kp.address().as_bytes(),
-                            &[0u8; 32],
+                            &deploy_caller_tag,
+                            &genesis_deploy_salt,
                             &prepared.code_hash,
                         );
                         if node.get_account(&derived)?.code_hash.is_some() {
                             tracing::info!(
-                                "Detected genesis FIR1 token contract from synced state at {}",
+                                "Detected genesis shielded FRC-20 token contract from synced state at {}",
                                 derived.to_bech32m()
                             );
                             fir1_addr = Some(derived);

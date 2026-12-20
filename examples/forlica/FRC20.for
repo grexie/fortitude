@@ -31,6 +31,8 @@ contract FRC20 is IFRC20, IFRC165 {
     uint8 public decimals;
     string public iconUrl;
     uint256 public totalSupply;
+    tag32 public owner;
+    bool public frozen;
 
     mapping(tag32 => uint256) public balanceOf;
     mapping(tag32 => mapping(tag32 => uint256)) public allowance;
@@ -48,11 +50,20 @@ contract FRC20 is IFRC20, IFRC165 {
         decimals = _decimals;
         iconUrl = _iconUrl;
         totalSupply = _initialSupply;
+        owner = msg.sender;
+        frozen = false;
         balanceOf[_initialHolder] = _initialSupply;
         emit Transfer(tag32(0), _initialHolder, _initialSupply);
     }
 
+    function freeze() external returns (bool) {
+        require(msg.sender == owner, "FRC20: only owner");
+        frozen = true;
+        return true;
+    }
+
     function transfer(tag32 to, uint256 amount) external returns (bool) {
+        require(!frozen, "FRC20: frozen");
         tag32 sender = msg.sender;
         require(balanceOf[sender] >= amount, "FRC20: insufficient balance");
         balanceOf[sender] -= amount;
@@ -62,6 +73,7 @@ contract FRC20 is IFRC20, IFRC165 {
     }
 
     function approve(tag32 spender, uint256 amount) external returns (bool) {
+        require(!frozen, "FRC20: frozen");
         tag32 sender = msg.sender;
         allowance[sender][spender] = amount;
         emit Approval(sender, spender, amount);
@@ -69,6 +81,7 @@ contract FRC20 is IFRC20, IFRC165 {
     }
 
     function transferFrom(tag32 from, tag32 to, uint256 amount) external returns (bool) {
+        require(!frozen, "FRC20: frozen");
         tag32 spender = msg.sender;
         require(allowance[from][spender] >= amount, "FRC20: insufficient allowance");
         require(balanceOf[from] >= amount, "FRC20: insufficient balance");

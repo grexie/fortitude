@@ -21,7 +21,7 @@
         "--stateless",
         "--sync-bind", "0.0.0.0:9090",
         "--slot-ms", "400",
-        "--chain-id", "4079",
+        "--chain-id", "4080",
         "--bootstrap-peers", "${FORT_LEADER_SYNC_URL}",
         "--min-quorum", "1"
       ],
@@ -33,7 +33,7 @@
       ],
       "environment": [
         { "name": "RUST_LOG", "value": "info" },
-        { "name": "FORT_CHAIN_ID", "value": "4079" },
+        { "name": "FORT_CHAIN_ID", "value": "4080" },
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
         { "name": "FORT_MIN_QUORUM", "value": "1" },
         { "name": "AWS_REGION", "value": "eu-west-2" }

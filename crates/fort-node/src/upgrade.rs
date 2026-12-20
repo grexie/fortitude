@@ -13,6 +13,7 @@ pub const PROTOCOL_VERSION_V1: u32 = 1;
 pub const PROTOCOL_VERSION_V2_TESTNET: u32 = 2;
 pub const PROTOCOL_VERSION_V3_020: u32 = 3;
 pub const PROTOCOL_VERSION_V4_030: u32 = 4;
+pub const PROTOCOL_VERSION_V5_040: u32 = 5;
 
 /// Consensus-critical parameters resolved deterministically BEFORE executing a block (`[U-02]`, `[P1-10]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +24,11 @@ pub struct ProtocolParams {
     pub min_base_fee: u128,
     /// When `true`, blocks MUST reject mock shielded proofs (production / shared-network gate — `[P0-01]`).
     pub require_stark_proofs: bool,
+    /// When `true` (Protocol Version 5+, `[P0-14]`), ALL non-anonymous (`TxKind::Public`) transactions
+    /// AND any shielded transaction with positive `disclosed_value > 0` are strictly prohibited at
+    /// admission, relay, proposal, and block validation/replay!
+    #[serde(default)]
+    pub shielded_only: bool,
 }
 
 impl ProtocolParams {
@@ -33,6 +39,7 @@ impl ProtocolParams {
             max_block_gas: 50_000_000,
             min_base_fee: 10,
             require_stark_proofs: false,
+            shielded_only: false,
         }
     }
 
@@ -43,6 +50,7 @@ impl ProtocolParams {
             max_block_gas: 50_000_000,
             min_base_fee: 10,
             require_stark_proofs: false,
+            shielded_only: false,
         }
     }
 
@@ -53,6 +61,7 @@ impl ProtocolParams {
             max_block_gas: 50_000_000,
             min_base_fee: 10,
             require_stark_proofs: true,
+            shielded_only: false,
         }
     }
 
@@ -63,6 +72,18 @@ impl ProtocolParams {
             max_block_gas: 50_000_000,
             min_base_fee: 10,
             require_stark_proofs: true,
+            shielded_only: false,
+        }
+    }
+
+    pub fn v5_testnet_040_shielded_only() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V5_040,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
         }
     }
 }
@@ -169,6 +190,14 @@ impl Default for ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: false,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.4.0-shielded-only".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v5_testnet_040_shielded_only(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -176,6 +205,47 @@ impl Default for ProtocolSchedule {
 }
 
 impl ProtocolSchedule {
+    /// Historical v4-only schedule (for legacy replay & pre-V5 upgrade-boundary tests).
+    pub fn legacy_v4() -> Self {
+        Self {
+            base: ProtocolParams::v1_devnet(),
+            upgrades: vec![UpgradeActivation {
+                name: "fortitude-v0.3.0-zk-stark".into(),
+                activation_height: 1,
+                params: ProtocolParams::v4_testnet_030_stark(),
+                quorum_num: 2,
+                quorum_den: 3,
+                require_signaling: false,
+            }],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Schedule starting at Protocol V4 and activating Shielded-Only V5 at `v5_height` (`[P0-14]`).
+    pub fn v4_to_v5_at(v5_height: u64) -> Self {
+        Self {
+            base: ProtocolParams::v1_devnet(),
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.3.0-zk-stark".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v4_testnet_030_stark(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.4.0-shielded-only".into(),
+                    activation_height: v5_height,
+                    params: ProtocolParams::v5_testnet_040_shielded_only(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+            ],
+            local_upgrade_signal: None,
+        }
+    }
     /// Resolves the exact active `ProtocolParams` for `block_height` using persisted signaling
     /// activation heights (`activated_upgrades: version -> activated_at_height`, `[P1-10]`).
     pub fn params_for_height_with_activations(

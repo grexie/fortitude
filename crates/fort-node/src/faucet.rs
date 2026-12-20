@@ -4,7 +4,7 @@
 //! (NEVER on root consensus validators or mainnet!).
 
 use crate::node::FortNode;
-use crate::types::{PublicTxBody, ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness};
+use crate::types::{ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness};
 use anyhow::{anyhow, bail, Result};
 use fort_crypto::{
     compute_value_commitment, random_bytes, Address, EncryptedNote, PqKeypair,
@@ -43,7 +43,7 @@ pub struct FaucetRequest {
 }
 
 fn default_asset() -> String {
-    "FORT".to_string()
+    "FORT_SHIELDED".to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,7 +96,10 @@ impl TestnetFaucet {
             "network": format!("fortitude-testnet-v{}", env!("CARGO_PKG_VERSION")),
             "version": env!("CARGO_PKG_VERSION"),
             "chain_id": self.node.chain_id(),
+            "protocol_version": self.node.active_protocol_params(self.node.latest_height() + 1).protocol_version,
+            "shielded_only": self.node.active_protocol_params(self.node.latest_height() + 1).shielded_only,
             "shielded_faucet_enabled": true,
+            "public_faucet_disabled": true,
             "shielded_verifier": "winterfell-fri-stark-v2",
             "faucet_address": self.cfg.faucet_key.address().to_bech32m(),
             "fort_drip_amount": self.cfg.fort_drip_amount.to_string(),
@@ -129,13 +132,14 @@ impl TestnetFaucet {
         self.check_and_record_cooldown(&format!("ip:{client_ip}:{asset_upper}"))?;
 
         match asset_upper.as_str() {
-            "FORT_SHIELDED" | "SHIELDED" => {
-                // Canonical on-chain Winterfell PQ FRI ZK-STARK shielded faucet drip (`v0.3.0`, `[P0-01]`, `[P1-06]`):
-                // Spends an unspent faucet shielded treasury note in a real STARK-proven transaction relayed
-                // to the consensus leader — NEVER mutates follower ledger state locally!
-                let pay_addr = req
-                    .shielded_address
-                    .ok_or_else(|| anyhow!("missing shielded_address JSON for FORT_SHIELDED drip"))?;
+            "FORT_SHIELDED" | "SHIELDED" | "FORT" => {
+                // Canonical on-chain Winterfell PQ FRI ZK-STARK shielded faucet drip (`v0.4.0`, `[P0-14]`):
+                // Non-anonymous public `fort1...` drips are strictly disabled at Protocol V5+!
+                let pay_addr = req.shielded_address.ok_or_else(|| {
+                    anyhow!(
+                        "non-anonymous public FORT transfers are disabled at protocol v5+ (P0-14); supply shielded_address (forts1...)"
+                    )
+                })?;
                 let target_key = format!("shielded:{}", pay_addr.display_id.to_bech32m());
                 self.check_and_record_cooldown(&target_key)?;
 
@@ -178,7 +182,7 @@ impl TestnetFaucet {
                     &pay_addr,
                     self.cfg.fort_drip_amount,
                     NATIVE_FORT_ASSET_ID,
-                    b"fortitude-v0.3.0-shielded-faucet",
+                    b"fortitude-v0.4.0-shielded-faucet",
                 )?;
                 let (out_change, enc_change) = if change > 0 {
                     EncryptedNote::seal(
@@ -248,17 +252,15 @@ impl TestnetFaucet {
                 let contract = self.cfg.fir1_contract.ok_or_else(|| {
                     anyhow!("FRC-20 testnet token contract is not configured on this node")
                 })?;
-                let owner_tag: [u8; 32] = if let Some(ref hex_str) = req.owner_tag_hex {
-                    let bytes = hex::decode(hex_str.trim_start_matches("0x"))?;
-                    bytes
-                        .try_into()
-                        .map_err(|_| anyhow!("owner_tag_hex must be 32 bytes (64 hex chars)"))?
-                } else if let Some(ref addr_s) = req.address {
-                    let addr = Address::parse(addr_s)?;
-                    fort_crypto::derive_public_caller_tag(&addr, &contract)
-                } else {
-                    bail!("provide either owner_tag_hex (32-byte anonymous tag) or address (fort1...)");
-                };
+                let hex_str = req.owner_tag_hex.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "non-anonymous public FRC-20 drips are disabled at protocol v5+ (P0-14); supply owner_tag_hex (32-byte shielded contract tag)"
+                    )
+                })?;
+                let bytes = hex::decode(hex_str.trim_start_matches("0x"))?;
+                let owner_tag: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow!("owner_tag_hex must be 32 bytes (64 hex chars)"))?;
                 self.check_and_record_cooldown(&format!("frc20:{}", hex::encode(owner_tag)))?;
 
                 // Encode FIP-4 4-byte selector for non-standard testnet extension `faucetDrip(tag32)`
@@ -267,25 +269,90 @@ impl TestnetFaucet {
                 payload.extend_from_slice(&sel);
                 payload.extend_from_slice(&owner_tag);
 
+                let seed32: [u8; 32] = self
+                    .cfg
+                    .faucet_key
+                    .seed
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("faucet key must have a 32-byte seed for shielded treasury"))?;
+                let faucet_wallet = ShieldedWallet::from_master_seed(&seed32)?;
+
                 let _guard = self.nonce_lock.lock().await;
-                let acct = self.node.get_account(&self.cfg.faucet_key.address())?;
-                let tx = TxEnvelope::sign_public(
-                    TxBody {
-                        chain_id: self.node.chain_id(),
-                        gas_limit: 1_500_000,
-                        gas_price: 100,
-                        read_set: vec![],
-                        write_set: vec![],
-                        kind: TxKind::Public(PublicTxBody {
-                            sender: Some(self.cfg.faucet_key.address()),
-                            nonce: acct.nonce,
-                            to: Some(contract),
-                            value: 0,
-                            data: payload,
-                        }),
-                    },
-                    &self.cfg.faucet_key,
+                let notes = self.node.list_notes(0, 100_000)?;
+                let fee: u128 = 20_000_000;
+                let mut chosen: Option<(u64, fort_crypto::ShieldedNote, [u8; 32])> = None;
+                for rec in notes.iter().rev() {
+                    if let Some(note) = faucet_wallet.try_open_note(&rec.commitment, &rec.encrypted_note) {
+                        let nf = faucet_wallet.nullifier_for(&note);
+                        if note.value >= fee && !self.node.provider().has_nullifier(&nf)? {
+                            chosen = Some((rec.leaf_index, note, nf));
+                            break;
+                        }
+                    }
+                }
+                let (leaf_idx, spend_note, nf0) = chosen.ok_or_else(|| {
+                    anyhow!("shielded faucet treasury note currently settling; retry in 1 second")
+                })?;
+
+                let merkle_path = self
+                    .node
+                    .note_merkle_path(leaf_idx)?
+                    .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
+                let anchor_root = self.node.state_roots()?.note_root;
+                let change = spend_note.value - fee;
+                let (out_change, enc_change) = if change > 0 {
+                    EncryptedNote::seal(
+                        &faucet_wallet.payment_address(),
+                        change,
+                        NATIVE_FORT_ASSET_ID,
+                        b"faucet-frc20-change",
+                    )?
+                } else {
+                    EncryptedNote::seal_decoy()?
+                };
+                let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
+                let (dummy_sw, nf1) = faucet_wallet.dummy_spend()?;
+                let val_blinding = random_bytes::<32>()?;
+                let val_cm = compute_value_commitment(0, &val_blinding);
+                let caller_tag = faucet_wallet.derive_caller_tag(&contract, None);
+
+                let body = TxBody {
+                    chain_id: self.node.chain_id(),
+                    gas_limit: 1_500_000,
+                    gas_price: 100,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Shielded(ShieldedTxBody {
+                        anchor_root,
+                        nullifiers: vec![nf0, nf1],
+                        output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
+                        encrypted_notes: vec![enc_change, enc_decoy],
+                        attached_value_commitment: val_cm,
+                        disclosed_value: None,
+                        fee,
+                        caller_tag,
+                        target_contract: Some(contract),
+                        deploy_salt: None,
+                        payload,
+                    }),
+                };
+                let pub_inputs = body
+                    .shielded_public_inputs(self.node.genesis_hash())
+                    .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
+                let proof = StarkShieldedEngine::prove(
+                    &faucet_wallet,
+                    &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                    &[out_change, out_decoy],
+                    0,
+                    &val_blinding,
+                    None,
+                    &pub_inputs,
                 )?;
+                let tx = TxEnvelope {
+                    body,
+                    witness: TxWitness::Shielded(proof),
+                };
                 let hash = self.submit_or_relay(tx).await?;
                 Ok(FaucetResponse {
                     ok: true,
@@ -294,46 +361,11 @@ impl TestnetFaucet {
                     tx_hash: Some(hex::encode(hash)),
                     note_leaf_index: None,
                     fir1_contract: Some(contract.to_bech32m()),
-                    message: "Submitted testnet FRC-20 faucetDrip transaction".into(),
+                    message: "Submitted anonymous Winterfell STARK FRC-20 faucetDrip transaction".into(),
                 })
             }
-            _ => {
-                // Default: native public FORT transfer to `fort1...` address
-                let addr_s = req
-                    .address
-                    .ok_or_else(|| anyhow!("missing fort1... recipient address"))?;
-                let dest = Address::parse(&addr_s)?;
-                self.check_and_record_cooldown(&format!("fort:{}", dest.to_bech32m()))?;
-
-                let _guard = self.nonce_lock.lock().await;
-                let acct = self.node.get_account(&self.cfg.faucet_key.address())?;
-                let tx = TxEnvelope::sign_public(
-                    TxBody {
-                        chain_id: self.node.chain_id(),
-                        gas_limit: 100_000,
-                        gas_price: 100,
-                        read_set: vec![],
-                        write_set: vec![],
-                        kind: TxKind::Public(PublicTxBody {
-                            sender: Some(self.cfg.faucet_key.address()),
-                            nonce: acct.nonce,
-                            to: Some(dest),
-                            value: self.cfg.fort_drip_amount,
-                            data: vec![],
-                        }),
-                    },
-                    &self.cfg.faucet_key,
-                )?;
-                let hash = self.submit_or_relay(tx).await?;
-                Ok(FaucetResponse {
-                    ok: true,
-                    asset: "FORT".into(),
-                    amount: self.cfg.fort_drip_amount.to_string(),
-                    tx_hash: Some(hex::encode(hash)),
-                    note_leaf_index: None,
-                    fir1_contract: self.cfg.fir1_contract.map(|a| a.to_bech32m()),
-                    message: format!("Submitted native FORT testnet drip to {}", dest.to_bech32m()),
-                })
+            other => {
+                bail!("unsupported faucet asset '{other}'; supported shielded assets are FORT_SHIELDED and FRC20")
             }
         }
     }

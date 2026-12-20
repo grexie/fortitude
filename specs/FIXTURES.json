@@ -1,5 +1,11 @@
 {
-  "version": "0.3.2",
+  "version": "0.4.0",
+  "active_network": {
+    "chain_id": 4080,
+    "protocol_version": 5,
+    "shielded_only": true,
+    "archive_prefix": "testnet-v0.4.0"
+  },
   "fip4_selectors": {
     "supportsInterface(bytes4)": "0x80ada41b",
     "name()": "0x07ba2a17",

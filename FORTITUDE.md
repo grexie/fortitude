@@ -1,8 +1,8 @@
 # Fortitude (FORT) — Quantum-Resistant, Privacy-Preserving Solid Chain Brief
 
 **Companion to:** `SPEC.md`, `HOSTED.md` (`github.com:grexie/solid`), & `specs/FRC-20.md` (`FRC-20` Token Standard)  
-**Release:** `v0.3.2` (Post-Quantum FRI ZK-STARK Privacy, Anti-Equivocation Guard, Pinned-Roster Client Receipt Verification & Clean Chain `4079` Reset)  
-**Testnet Network Identity:** `chain_id = 4079` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4079u64_le)`, S3 archive prefix `testnet-v0.3.2`; clean intentional reset isolating `v0.3.2` from superseded Chain `4078` where the stateless ECS rollout between `v0.3.0` [height 7 hash `383c4532572f…`, tip height 9] and `v0.3.1` [height 7 hash `a9cf2419e651…`] produced two distinct histories under `4078`; disposable testnet balances are NOT carried across resets)  
+**Release:** `v0.4.0` (Protocol V5 Network-Level Shielded-Only Privacy, Isolated Validator Signer Watermarks, Historical `/finality/at/:height`, Remote Archive Recovery & Clean Chain `4080` Reset)  
+**Testnet Network Identity:** `chain_id = 4080` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4080u64_le)`, S3 archive prefix `testnet-v0.4.0`; clean intentional reset for Protocol V5 shielded-only mode isolating `v0.4.0` from superseded Chain `4079` [`v0.3.2`] and Chain `4078` [`v0.3.0`/`v0.3.1`, where stateless ECS rollout produced conflicting height-7 hashes `383c4532572f…` vs `a9cf2419e651…`]; disposable testnet balances are NOT carried across resets)  
 **Public Testnet RPC:** `https://rpc-testnet-v0.1.2.fortitude.grexie.com` (rate-limited ECS Fargate; root validators disable public RPC)  
 **Active Testnet Validator Roster (2-of-3 Quorum):**
 - `root-1` (Leader): `fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3`
@@ -72,7 +72,7 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 
 ### 3.2 Post-Quantum Shielded ZK-STARK Circuit (`fort-zk` · Winterfell 0.13 FRI STARK)
 
-> **v0.3.0 Production Cryptographic Proof System:** As of `v0.3.0`, `DevnetMockShieldedEngine` has been **completely removed** from the codebase. Every shielded transaction on every node role is proven and verified by **`StarkShieldedEngine`** (`crates/fort-zk`, Winterfell 0.13.1 FRI STARK over Goldilocks `f64` with `QuadExtension`, Blake3-256 Merkle commitments, Rescue-Prime `Rp64_256` algebraic hashing, 536 rows of random ZK blinding, `>= 100-bit` post-quantum security, zero trusted setup). Proofs are ~61 KB, prove in ~80 ms native / ~200 ms client-side in browser `fort_zk.wasm`, and verify in ~2 ms. Independent external cryptographic review remains required before real-value mainnet use.
+> **v0.4.0 Protocol V5 Shielded-Only Enforcement (`[P0-14]`):** Starting at Protocol Version 5 (`height >= 1` on Chain `4080`), **ALL non-anonymous (`TxKind::Public`) transactions** (transparent native FORT transfers, public contract deploys, and public calls) **AND** any shielded transaction with positive `disclosed_value > 0` are strictly prohibited at the consensus level across direct mempool admission, REST `POST /tx`, JSON-RPC `fort_submitTx`, P2P `/sync/tx` relay, block production, and follower block validation/replay (leaving follower state unchanged). Every transaction on Chain `4080` is proven and verified by **`StarkShieldedEngine`** (`crates/fort-zk`, Winterfell 0.13.1 FRI STARK over Goldilocks `f64` with `QuadExtension`, Blake3-256 Merkle commitments, Rescue-Prime `Rp64_256` algebraic hashing, 536 rows of random ZK blinding, `>= 100-bit` post-quantum security, zero trusted setup). Proofs are ~61 KB, prove in ~80 ms native / ~230 ms client-side in browser `fort_zk.wasm`, and verify in ~2 ms. Independent external cryptographic review remains required before real-value mainnet use.
 
 #### Public Inputs (`ShieldedPublicInputs` — All Bound via Canonical Binary Digest)
 1. `chain_id: u64`, `genesis_hash: [u8; 32]` (cross-chain & cross-fork replay protection)
@@ -103,11 +103,11 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 8. **Unforgeable Anonymous `caller_tag`:** `caller_tag == Rp64_256(DOM_CALLER_TAG || spend_key || target_contract || tag_salt)` (scoped when `tag_salt == None`, ephemeral when `tag_salt == Some(r)`).
 9. **Transcript Binding:** `ShieldedPublicInputs::digest()` is bound as an AIR public input into the Winterfell Fiat-Shamir transcript, preventing any third-party proof or transaction malleation.
 
-#### Testnet Token Contract Provenance (`v0.3.2`)
+#### Testnet Token Contract Provenance (`v0.4.0`)
 | Component | Source & Compiler | Wasm Size | SHA3-256 Digest | Role |
 |---|---|---|---|---|
 | `fir1-token` (Rust) | `examples/fir1-token` (`rustc` WASI P2) | 17,249 bytes | `431cb73ed35dc58ff036d582622f05dde122d7fbb1bcaa049286d5491a426ccf` | Deployed Testnet `tFRC20` faucet contract |
-| `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc v0.3.2`) | 10,908 bytes | `02910b91320bceabc1800f8500773f8142f0fb371f36a0d1e8de67aa140209c7` | Canonical Forlica FRC-20 reference contract |
+| `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc v0.4.0`, with `freeze()`) | 11,283 bytes | `efc631a000635842a5200c365aff36de4a6ae30ed00bea87b3490d293128488f` | Canonical Forlica FRC-20 reference contract |
 
 > **Wallet Privacy Note (`[L-04]`):** Wallets that want to hide leaf indices from untrusted RPC nodes should sync note commitments locally and compute `NoteMerklePath` on-device rather than querying `/note-path/<leaf_index>`.
 
@@ -193,6 +193,6 @@ Following the Phase 1 security audit, the following hard invariants are enforced
   - **Network Scalability & Bandwidth Protection (`[N-01]`–`[N-04]`):** `CompactBlockAnnouncement` propagates signed headers + 8-byte short tx IDs (slashing PQ witness gossip >99%); `GET /block/{h}?witnesses=false`, `GET /block-header/{h}`, and `GET /notes?compact=1` enable 30× lighter light-client sync and local on-device Merkle proofs; `max_block_gas` + fee-priority mempool ordering protect 250–500ms slot liveness under congestion; RPC enforces bounded concurrent TCP connections (`max_concurrent_connections`) with 5s HTTP/1 header read timeouts; `P2pTransportChannel` adds replay-protected SHAKE256-CTR + SHA3-256 MAC framing capped at 4 MiB.
   - **v0.1.2 Consensus Upgradeability, Stateless Fargate Root Nodes & FIR1 (`[U-01]`–`[U-04]`):**
     - `BlockHeader` commits to `protocol_version: u32` and `upgrade_signal: Option<u32>` inside canonical binary `signing_digest()` (`fort:blk:hdr:v3:`), paired with a height-gated `ProtocolSchedule` & 2/3 supermajority signaling checks (`upgrade.rs`).
-    - Root consensus validators run on low-RAM ECS Fargate (`0.25 vCPU / 512 MiB`, `--role validator --stateless`), with **public RPC disabled** (`max_retained_blocks = 0`), exposing ONLY internal `/sync/*` consensus endpoints and archiving finalized gzip blocks asynchronously to a public **Requester-Pays S3 bucket** (`archive.rs`).
+    - Root consensus validators run on low-RAM ECS Fargate (`0.25 vCPU / 512 MiB`, `--role validator --stateless`), with **public RPC disabled**, retaining a bounded 128-block in-memory ring (`max_retained_blocks = 128` for fast warm delta catch-up) while exposing ONLY internal `/sync/*` consensus endpoints and archiving finalized gzip blocks asynchronously (with ack-gated `FORT_ARCHIVE_BACKLOG_DIR` retry & remote `fetch_archived_chain_range` recovery beyond 128 blocks) to a public **Requester-Pays S3 bucket** (`archive.rs`). Validators with persistent SQLite also isolate local signing watermarks in both a dedicated `validator_signer_watermarks` table and an independent `<db>.signer.json` sidecar that survives snapshot imports, restarts, and database replacement (`[P0-02]`).
     - New nodes bootstrap directly via `bootstrap_from_quorum` (`sync.rs`): verifying 2/3+ validator-signed `StateCheckpoint`s, downloading `FullStateSnapshot`, independently recomputing all 4 Merkle roots locally, and immediately mining from `height + 1` without historical block replay.
     - Dedicated public rate-limited RPC + Testnet Faucet nodes (`--role rpc --enable-faucet`, `rpc-testnet-v0.1.2.fortitude.grexie.com`) serve `FORT` & `FIR1` drips and relay user transactions upstream to root validators.
