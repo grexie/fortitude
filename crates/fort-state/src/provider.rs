@@ -1486,8 +1486,10 @@ impl SqliteStateProvider {
     ) -> Result<Self> {
         conn.execute_batch(
             r#"
-            PRAGMA journal_mode = WAL;
+            PRAGMA journal_mode = DELETE;
             PRAGMA synchronous = FULL;
+            PRAGMA busy_timeout = 10000;
+            PRAGMA locking_mode = EXCLUSIVE;
             CREATE TABLE IF NOT EXISTS accounts (
                 address BLOB PRIMARY KEY,
                 account_json TEXT NOT NULL
