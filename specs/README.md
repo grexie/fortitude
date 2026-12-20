@@ -31,8 +31,8 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-103](./FIP-103.md) | Application-Sponsored Transaction Fees (Shielded Paymaster for Honeypot & dApps) | `v0.7`–`v1.0` | Draft |
 | [FIP-104](./FIP-104.md) | Publicly Verifiable Aggregate Supply, Emissions & Burns (`BlockHeader.supply_root`) | `v0.7`–`v1.0` | Draft |
 | [FIP-105](./FIP-105.md) | Proof of Storage & Committed Capacity (`32 GiB` Sectors, Atomic Archive Replacement) | `v0.6`–`v1.0` | Draft (Research) |
-| [FIP-106](./FIP-106.md) | Proof of Replication (`PoRep` — Unique Provider-Bound Replicas, Post-Quantum Criteria) | `v0.6`–`v0.9` | Draft (Research) |
-| [FIP-107](./FIP-107.md) | Proof of Spacetime (`PoSt` — Asynchronous Windowed Storage Challenges) | `v0.6`–`v0.9` | Draft (Research) |
+| [FIP-106](./FIP-106.md) | Proof of Replication (`PoRep`) with Stacked DRG and Winterfell (Transcript v2) | `v0.6`–`v0.9` | Draft (Research Programme) |
+| [FIP-107](./FIP-107.md) | Proof of Spacetime (`PoSt`) for Sealed Fortitude Sectors (32-Region Observation Profile, Transcript v2) | `v0.6`–`v0.9` | Draft (Research Programme) |
 | [FIP-108](./FIP-108.md) | Distributed Historical Archive & Erasure Coding (`6`-of-`10` Immutable Segments) | `v0.5`–`v1.0` | Draft |
 | [FIP-109](./FIP-109.md) | Storage-Weighted BFT Committee Selection, Uniform `1×` Weight & Leader Recovery | `v0.8`–`v1.0` | Draft (Research) |
 | [FIP-110](./FIP-110.md) | Shielded Validator Rewards, Coinbase Issuance & `7`-Day Maturity | `v0.7`–`v1.0` | Draft |
