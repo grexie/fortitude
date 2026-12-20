@@ -15,7 +15,7 @@
 1. **Bit-for-Bit Determinism (Integer Only):** `solid-core` Chain Mode enforces a `wasmparser` validation gate rejecting all `f32.*` / `f64.*` instructions, float types, SIMD/relaxed-SIMD, threads, and unbounded linear memory at deploy time.
 2. **NIST Post-Quantum Native (`solid:crypto-pq`):** Pure-Rust FIPS 204 **ML-DSA-65 / ML-DSA-87**, FIPS 205 **SLH-DSA (SHAKE-128f)**, FIPS 203 **ML-KEM-768**, **SHA3-256**, **SHAKE256**, and **BLAKE3**.
 3. **Unlinkable Privacy by Default:**
-   - Balances and transfers live in a depth-32 shielded note commitment tree (`note_root`) + unlinkable nullifier set (`nullifier_root`).
+   - Balances and transfers live in a versioned depth-20 shielded note commitment tree (`note_root`, with epoch rollover retaining archived roots) + unlinkable nullifier set (`nullifier_root`).
    - Every output uses a fresh ML-KEM-768 encapsulation + one-time stealth owner hash + fixed-size 144-byte ciphertext padded to `>= 2` outputs, and signs with a fresh throwaway ephemeral ML-DSA-65 keypair—a transaction to one user cannot be correlated with a transaction to another user.
    - Smart contracts never see a user's persistent `fort1...` address; `solid:chain-ctx` provides only an anonymous 32-byte `caller-tag` and a hiding `attached-value-commitment`.
 4. **Sub-Second Parallel Execution:** Conflict-free parallel wave scheduler executing non-overlapping transactions concurrently across pooled zero-JIT `.cwasm` Wasmtime slots, with witness-separated blocks, 250ms–500ms PoA slots, and per-hotspot `u128` local fee markets.
@@ -29,7 +29,7 @@
 wit/                        # WIT contracts: fort:contract, solid:chain-state, solid:crypto-pq, solid:chain-ctx
 crates/
 ├── fort-crypto/            # ML-DSA-65/87, SLH-DSA, ML-KEM-768, fort1... Bech32m, shielded notes & proofs
-├── fort-state/             # SHA3-256 Merkle trie, depth-32 note tree, nullifiers, overlays & SqliteStateProvider
+├── fort-state/             # SHA3-256 Merkle trie, versioned depth-20 note tree (epoch rollover), nullifiers, fenced signer WAL & SqliteStateProvider
 ├── fort-vm/                # solid-core Chain Mode wrapper, integer-only gate, .cwasm cache, atomic revert
 ├── fort-node/              # Parallel scheduler, witness-separated PoA producer, local fee market, PQ P2P & RPC
 └── fort-cli/               # `fort` CLI (keygen, wallet-init, scan, shielded-send, deploy, call, node)

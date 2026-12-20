@@ -88,6 +88,10 @@ struct MempoolState {
     total_bytes: usize,
 }
 
+/// Maximum number of `FinalityCertificate` records retained in the hot in-memory `BTreeMap` cache (`[A07]`).
+/// Older persisted certificates remain indexed in SQLite and are queried directly via `load_nearest_finality_certificate_json`.
+const MAX_CACHED_FINALITY_CERTS: usize = 256;
+
 struct BlockHistory {
     latest_height: u64,
     last_block_hash: [u8; 32],
@@ -102,7 +106,7 @@ struct BlockHistory {
     block_order: VecDeque<u64>,
     receipts: HashMap<[u8; 32], TxReceipt>,
     receipt_order: VecDeque<[u8; 32]>,
-    finality_certs: HashMap<u64, FinalityCertificate>,
+    finality_certs: BTreeMap<u64, FinalityCertificate>,
     latest_finality_cert: Option<FinalityCertificate>,
     cached_checkpoint: Option<(u64, [u8; 32], StateCheckpoint)>,
 }
@@ -168,7 +172,7 @@ impl FortNode {
             }
         }
         // Hydrate latest persisted finality certificate across restarts (`[P0-02]`, `[P0-04]`)
-        let mut finality_certs = HashMap::new();
+        let mut finality_certs = BTreeMap::new();
         let latest_finality_cert = provider
             .load_latest_finality_certificate_json()
             .ok()
@@ -277,6 +281,13 @@ impl FortNode {
         }
         let mut hist = self.history.write().unwrap();
         hist.finality_certs.insert(h, cert.clone());
+        while hist.finality_certs.len() > MAX_CACHED_FINALITY_CERTS {
+            if let Some(oldest) = hist.finality_certs.keys().next().copied() {
+                hist.finality_certs.remove(&oldest);
+            } else {
+                break;
+            }
+        }
         if h >= hist.finalized_height {
             hist.finalized_height = h;
             hist.finalized_block_hash = bh;
@@ -307,25 +318,36 @@ impl FortNode {
             .and_then(|j| serde_json::from_str::<FinalityCertificate>(&j).ok())
     }
 
-    /// Returns the persisted `FinalityCertificate` at the smallest height `>= min_height` (`[P1-06]`),
-    /// enabling clients to verify historical receipts more than 64 blocks behind the latest tip!
+    /// Returns the `FinalityCertificate` at the smallest height `>= min_height` across BOTH
+    /// the bounded in-memory `BTreeMap` cache AND the indexed SQLite store (`[A02]`, `[P1-06]`),
+    /// ensuring restarts/evictions always return the true nearest checkpoint!
     pub fn get_nearest_finality_certificate(&self, min_height: u64) -> Option<FinalityCertificate> {
-        if let Some((_, c)) = self
+        let mem_candidate = self
             .history
             .read()
             .unwrap()
             .finality_certs
-            .iter()
-            .filter(|(&h, _)| h >= min_height)
-            .min_by_key(|(&h, _)| h)
-        {
-            return Some(c.clone());
-        }
-        self.provider
+            .range(min_height..)
+            .next()
+            .map(|(_, c)| c.clone());
+        let disk_candidate = self
+            .provider
             .load_nearest_finality_certificate_json(min_height)
             .ok()
             .flatten()
-            .and_then(|j| serde_json::from_str::<FinalityCertificate>(&j).ok())
+            .and_then(|j| serde_json::from_str::<FinalityCertificate>(&j).ok());
+        match (mem_candidate, disk_candidate) {
+            (Some(m), Some(d)) => {
+                if d.height <= m.height {
+                    Some(d)
+                } else {
+                    Some(m)
+                }
+            }
+            (Some(m), None) => Some(m),
+            (None, Some(d)) => Some(d),
+            (None, None) => None,
+        }
     }
 
     /// Subscribes to real-time `BlockEvent` notifications for WebSocket clients.
@@ -363,6 +385,52 @@ impl FortNode {
             .protocol_schedule
             .params_for_height_with_activations(height, &act)
             .clone()
+    }
+
+    pub fn is_durable_signer(&self) -> bool {
+        self.provider.is_durable_signer()
+    }
+
+    pub fn note_tree_epoch(&self) -> u64 {
+        self.provider.note_tree_epoch()
+    }
+
+    pub fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
+        self.provider.rollover_note_tree_epoch()
+    }
+
+    /// Startup signer continuity check (`[A01]`):
+    /// Verifies that if this validator identity has prior persisted signing watermarks on this
+    /// chain, the current ledger height & block hash are consistent with the highest signed
+    /// watermark (failing closed if local state is stale/absent or conflicts with prior decisions).
+    pub fn verify_signer_continuity(&self) -> Result<()> {
+        let validator = self.validator_address();
+        let recorded = self
+            .provider
+            .get_signed_checkpoint_hashes(self.config.chain_id, &validator)?;
+        let Some((&highest_h, &highest_hash)) = recorded.iter().next_back() else {
+            return Ok(());
+        };
+        let local_h = self.latest_height();
+        if local_h < highest_h {
+            bail!(
+                "signer continuity violation: validator {} previously signed height {highest_h} (block {}), but local ledger is at stale height {local_h}",
+                validator.to_bech32m(),
+                hex::encode(highest_hash),
+            );
+        }
+        if let Some(blk) = self.get_block(highest_h) {
+            let actual = blk.header.block_hash();
+            if actual != highest_hash {
+                bail!(
+                    "signer continuity violation: validator {} previously signed block {} at height {highest_h}, but local ledger contains conflicting block {}",
+                    validator.to_bech32m(),
+                    hex::encode(highest_hash),
+                    hex::encode(actual),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn finalized_height(&self) -> u64 {
@@ -954,11 +1022,7 @@ impl FortNode {
                 hist.history_synced_floor,
             )
         };
-        let prev_signed = self
-            .provider
-            .get_chain_meta()
-            .map(|m| m.signed_checkpoint_hashes)
-            .unwrap_or_default();
+        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
         let new_meta = ChainMeta {
             height: block.header.height,
             last_block_hash: block_hash,
@@ -971,7 +1035,9 @@ impl FortNode {
             finalized_block_hash,
             pending_upgrade_votes_json: pending_votes_json,
             history_synced_floor,
-            signed_checkpoint_hashes: prev_signed,
+            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
+            note_tree_epoch: prev_meta.note_tree_epoch,
+            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
         };
         batch.meta = Some(new_meta);
         if self.config.max_retained_blocks > 0 {
@@ -1546,11 +1612,7 @@ impl FortNode {
                 )
             }
         };
-        let prev_signed = self
-            .provider
-            .get_chain_meta()
-            .map(|m| m.signed_checkpoint_hashes)
-            .unwrap_or_default();
+        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
         let next_meta = ChainMeta {
             height,
             last_block_hash: block_hash,
@@ -1563,7 +1625,9 @@ impl FortNode {
             finalized_block_hash,
             pending_upgrade_votes_json: pending_votes_json,
             history_synced_floor,
-            signed_checkpoint_hashes: prev_signed,
+            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
+            note_tree_epoch: prev_meta.note_tree_epoch,
+            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
         };
 
         let block = Block {

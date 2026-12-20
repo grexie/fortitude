@@ -2,6 +2,9 @@
 //! plus Post-Quantum Privacy & Strict Transaction Unlinkability.
 
 #[cfg(test)]
+mod a17_audit_tests;
+
+#[cfg(test)]
 mod tests {
     use bytes::Bytes;
     use fort_crypto::{
@@ -1679,7 +1682,7 @@ mod tests {
         use fort_node::{
             bootstrap_from_quorum, build_sigv4_s3_request, decode_archived_block_gz,
             encode_archived_block_gz, start_sync_server, FaucetConfig, ProtocolSchedule,
-            S3ArchiveConfig, TestnetFaucet, PROTOCOL_VERSION_V2_TESTNET,
+            S3ArchiveConfig, TestnetFaucet,
         };
 
         // 1. Load compiled FIR1 wasm32-wasip2 contract and verify it passes integer-only gate!
@@ -2155,26 +2158,27 @@ mod tests {
                 )
                 .unwrap();
 
-                // Verify SQLite reopen at height 1 BEFORE block 2!
-                {
-                    let mut cfg_reopen = legacy_v4_shared_config();
-                    cfg_reopen.validator_key = val_kp.clone();
-                    let db2 = Arc::new(SqliteStateProvider::open(&tmp).unwrap());
-                    let reopened = FortNode::new(cfg_reopen, db2, FortVm::with_defaults().unwrap());
-                    assert_eq!(reopened.latest_height(), 1, "SQLite reopen MUST preserve height 1!");
-                    assert_eq!(
-                        reopened.base_fee_for(Some(target)),
-                        11,
-                        "SQLite reopen MUST preserve hotspot base fee 11!"
-                    );
-                    assert!(reopened.get_block(1).is_some(), "SQLite reopen MUST retain block 1!");
-                }
+                // Drop original producer before reopening so exclusive single-writer signer lock releases cleanly (`[A01]`)!
+                drop(producer);
+                let mut cfg_reopen = legacy_v4_shared_config();
+                cfg_reopen.validator_key = val_kp.clone();
+                let db2 = Arc::new(SqliteStateProvider::open(&tmp).unwrap());
+                let reopened = FortNode::new(cfg_reopen, db2, FortVm::with_defaults().unwrap());
+                assert_eq!(reopened.latest_height(), 1, "SQLite reopen MUST preserve height 1!");
+                assert_eq!(
+                    reopened.base_fee_for(Some(target)),
+                    11,
+                    "SQLite reopen MUST preserve hotspot base fee 11!"
+                );
+                assert!(reopened.get_block(1).is_some(), "SQLite reopen MUST retain block 1!");
 
-                producer.submit_tx(tx2.clone()).unwrap();
-                let b2 = producer.produce_block_with_timestamp(1_700_000_001_000).await.unwrap();
+                reopened.submit_tx(tx2.clone()).unwrap();
+                let b2 = reopened.produce_block_with_timestamp(1_700_000_001_000).await.unwrap();
                 (bundle, b2.header.base_fee_burned, b2.header.state_root, tx2)
             };
             let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(format!("{}.signer.lock", tmp.display()));
+            let _ = std::fs::remove_file(format!("{}.signer.json", tmp.display()));
 
             // [P0/04] Tampering with snapshot metadata/code/history MUST fail atomically leaving prior state untouched!
             let follower_cfg = {

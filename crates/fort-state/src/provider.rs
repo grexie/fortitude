@@ -83,6 +83,13 @@ pub struct ChainMeta {
     /// signed by this validator so it refuses to double-sign conflicting histories (`[P0-02]`).
     #[serde(default)]
     pub signed_checkpoint_hashes: BTreeMap<u64, [u8; 32]>,
+    /// Current shielded note-tree epoch (`0` initially, incremented on depth-20 capacity rollover `[A07]`).
+    #[serde(default)]
+    pub note_tree_epoch: u64,
+    /// Permanently retained finalized `note_root` anchors from filled prior note-tree epochs (`[A07]`),
+    /// ensuring notes created in earlier epochs remain spendable after rollover.
+    #[serde(default)]
+    pub retained_epoch_note_roots: Vec<[u8; 32]>,
 }
 
 impl Default for ChainMeta {
@@ -100,6 +107,8 @@ impl Default for ChainMeta {
             pending_upgrade_votes_json: Vec::new(),
             history_synced_floor: 0,
             signed_checkpoint_hashes: BTreeMap::new(),
+            note_tree_epoch: 0,
+            retained_epoch_note_roots: Vec::new(),
         }
     }
 }
@@ -132,6 +141,16 @@ impl ChainMeta {
         }
         // Note: `finalized_height` / `finalized_block_hash` are local finality watermarks and
         // intentionally excluded from the cross-validator deterministic state manifest commitment!
+        // Bind versioned note-tree rollover state only once rollover has occurred so Chain 4080
+        // epoch-0 manifest hashes remain bit-for-bit identical (`[A07]`).
+        if self.note_tree_epoch > 0 || !self.retained_epoch_note_roots.is_empty() {
+            buf.extend_from_slice(b"fort:note-epoch:v1:");
+            buf.extend_from_slice(&self.note_tree_epoch.to_le_bytes());
+            buf.extend_from_slice(&(self.retained_epoch_note_roots.len() as u32).to_le_bytes());
+            for r in &self.retained_epoch_note_roots {
+                buf.extend_from_slice(r);
+            }
+        }
         sha3_256(&buf)
     }
 }
@@ -309,6 +328,19 @@ pub trait StateProvider: Send + Sync {
         _validator: &Address,
     ) -> Result<BTreeMap<u64, [u8; 32]>> {
         Ok(BTreeMap::new())
+    }
+    /// Returns `true` when this provider is backed by a durable on-disk fenced signer watermark store (`[A01]`).
+    fn is_durable_signer(&self) -> bool {
+        false
+    }
+    /// Current versioned note-tree epoch (`[A07]`).
+    fn note_tree_epoch(&self) -> u64 {
+        self.get_chain_meta().map(|m| m.note_tree_epoch).unwrap_or(0)
+    }
+    /// Archives the current note-tree root into `retained_epoch_note_roots`, increments `note_tree_epoch`,
+    /// and resets the active depth-20 tree for new leaves while preserving spendability of prior-epoch notes (`[A07]`).
+    fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
+        bail!("note-tree epoch rollover unsupported by this provider")
     }
     /// Exports complete live state + execution metadata for quorum checkpoint sync.
     fn export_snapshot(&self) -> Result<FullStateSnapshot>;
@@ -659,7 +691,9 @@ impl StateProvider for MemoryStateProvider {
     }
 
     fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
-        Ok(self.inner.read().unwrap().known_note_roots.contains(root))
+        let guard = self.inner.read().unwrap();
+        Ok(guard.known_note_roots.contains(root)
+            || guard.meta.retained_epoch_note_roots.contains(root))
     }
 
     fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>> {
@@ -797,6 +831,25 @@ impl StateProvider for MemoryStateProvider {
         Ok(roots)
     }
 
+    fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
+        let mut guard = self.inner.write().unwrap();
+        let archived_root = guard.note_tree.root();
+        if !guard.meta.retained_epoch_note_roots.contains(&archived_root) {
+            guard.meta.retained_epoch_note_roots.push(archived_root);
+        }
+        guard.meta.note_tree_epoch = guard.meta.note_tree_epoch.saturating_add(1);
+        guard.note_tree = NoteCommitmentTree::default();
+        let new_root = guard.note_tree.root();
+        guard.record_note_root(new_root);
+        guard.roots.note_root = new_root;
+        guard.roots.state_root = compute_unified_state_root(
+            &guard.roots.accounts_root,
+            &guard.roots.note_root,
+            &guard.roots.nullifier_root,
+        );
+        Ok((guard.meta.note_tree_epoch, archived_root))
+    }
+
     fn export_snapshot(&self) -> Result<FullStateSnapshot> {
         let guard = self.inner.read().unwrap();
         let accounts = guard
@@ -847,92 +900,250 @@ impl StateProvider for MemoryStateProvider {
     }
 }
 
+/// Maximum lines appended to the durable signer WAL before atomic compaction (`[A01]`, `[A07]`).
+const SIGNER_WAL_COMPACT_THRESHOLD: usize = 4_096;
+/// Number of latest heights per `(chain_id, validator)` retained during signer WAL compaction (`[A07]`).
+const SIGNER_WAL_RETAIN_PER_VALIDATOR: usize = 1_024;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct SignerWatermarkSidecar {
+struct LegacySignerWatermarkSidecar {
     /// Keyed by `"{chain_id}:{validator_bech32m}"` -> `height -> hex_block_hash`.
     entries: BTreeMap<String, BTreeMap<u64, String>>,
 }
 
+/// Compact O(1) append-only NDJSON record for durable validator signing decisions (`[A01]`, `[A07]`, `[A13]`).
+/// Supports height-level checkpoints (`e=0, r=0, t="checkpoint"`) as well as rotating committee votes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignerWalEntry {
+    v: u8,
+    c: u64,
+    a: String,
+    #[serde(default)]
+    e: u64,
+    h: u64,
+    #[serde(default)]
+    r: u32,
+    #[serde(default = "default_vote_type")]
+    t: String,
+    b: String,
+}
+
+fn default_vote_type() -> String {
+    "checkpoint".to_string()
+}
+
+struct SignerWatermarkSidecar;
+
 impl SignerWatermarkSidecar {
-    fn load(path: &Path) -> Result<BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>> {
+    /// Loads durable signer watermarks from either the v2 append-only NDJSON WAL or the legacy JSON map.
+    /// Returns `(watermarks_map, line_count)`.
+    fn load(
+        path: &Path,
+    ) -> Result<(BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>, usize)> {
         let mut out: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
         if !path.exists() {
-            return Ok(out);
+            return Ok((out, 0));
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read signer watermark sidecar {}", path.display()))?;
-        let parsed: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("corrupt signer watermark sidecar {}", path.display()))?;
-        for (k, heights) in parsed.entries {
-            let Some((cid_s, addr_s)) = k.split_once(':') else {
-                continue;
-            };
-            let cid: u64 = cid_s.parse().context("invalid chain_id in signer sidecar")?;
-            let addr = Address::parse(addr_s).context("invalid validator address in signer sidecar")?;
-            let slot = out.entry((cid, addr)).or_default();
-            for (h, hash_hex) in heights {
-                let bytes = hex::decode(&hash_hex).context("invalid hash hex in signer sidecar")?;
-                let arr: [u8; 32] = bytes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid 32-byte hash in signer sidecar"))?;
-                slot.insert(h, arr);
-            }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok((out, 0));
         }
-        Ok(out)
+        // Backward compatibility with legacy pretty-printed JSON map (`{"entries": ...}`).
+        if trimmed.contains("\"entries\"") && serde_json::from_str::<LegacySignerWatermarkSidecar>(trimmed).is_ok() {
+            let parsed: LegacySignerWatermarkSidecar = serde_json::from_str(trimmed)
+                .with_context(|| format!("corrupt legacy signer sidecar {}", path.display()))?;
+            let mut count = 0usize;
+            for (k, heights) in parsed.entries {
+                let Some((cid_s, addr_s)) = k.split_once(':') else {
+                    continue;
+                };
+                let cid: u64 = cid_s.parse().context("invalid chain_id in signer sidecar")?;
+                let addr = Address::parse(addr_s).context("invalid validator address in signer sidecar")?;
+                let slot = out.entry((cid, addr)).or_default();
+                for (h, hash_hex) in heights {
+                    let bytes = hex::decode(&hash_hex).context("invalid hash hex in signer sidecar")?;
+                    let arr: [u8; 32] = bytes
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid 32-byte hash in signer sidecar"))?;
+                    slot.insert(h, arr);
+                    count += 1;
+                }
+            }
+            return Ok((out, count));
+        }
+
+        // v2 append-only NDJSON WAL
+        let mut lines = 0usize;
+        for (idx, line) in raw.lines().enumerate() {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            let entry: SignerWalEntry = serde_json::from_str(l).with_context(|| {
+                format!(
+                    "corrupt signer WAL entry at line {} in {}",
+                    idx + 1,
+                    path.display()
+                )
+            })?;
+            let addr = Address::parse(&entry.a).context("invalid validator address in signer WAL")?;
+            let bytes = hex::decode(&entry.b).context("invalid block hash hex in signer WAL")?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid 32-byte hash in signer WAL"))?;
+            let slot = out.entry((entry.c, addr)).or_default();
+            if let Some(&prev) = slot.get(&entry.h) {
+                if prev != arr {
+                    bail!(
+                        "conflicting signer WAL entries for validator {} at chain {} height {}",
+                        entry.a,
+                        entry.c,
+                        entry.h
+                    );
+                }
+            }
+            slot.insert(entry.h, arr);
+            lines += 1;
+        }
+        Ok((out, lines))
     }
 
-    fn save(path: &Path, map: &BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>) -> Result<()> {
-        let mut sidecar = Self::default();
-        for ((cid, addr), heights) in map {
-            let key = format!("{cid}:{}", addr.to_bech32m());
-            let mut inner = BTreeMap::new();
-            for (h, hash) in heights {
-                inner.insert(*h, hex::encode(hash));
+    /// O(1) durable append of a single signed decision to `<db>.signer.json` (`[A01]`, `[A07]`).
+    fn append(
+        path: &Path,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<usize> {
+        use std::io::Write;
+        let entry = SignerWalEntry {
+            v: 2,
+            c: chain_id,
+            a: validator.to_bech32m(),
+            e: 0,
+            h: height,
+            r: 0,
+            t: "checkpoint".to_string(),
+            b: hex::encode(block_hash),
+        };
+        let mut line = serde_json::to_string(&entry)?;
+        line.push('\n');
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("failed to open signer WAL {}", path.display()))?;
+        f.write_all(line.as_bytes())
+            .with_context(|| format!("failed to append signer WAL {}", path.display()))?;
+        f.sync_data()
+            .with_context(|| format!("failed to fsync signer WAL {}", path.display()))?;
+        Ok(line.len())
+    }
+
+    /// Crash-safe atomic compaction retaining the latest `SIGNER_WAL_RETAIN_PER_VALIDATOR` heights
+    /// per `(chain_id, validator)` so steady-state disk size stays strictly bounded (`[A07]`).
+    fn compact(
+        path: &Path,
+        map: &BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+    ) -> Result<usize> {
+        use std::io::Write;
+        let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+        let mut count = 0usize;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)
+                .with_context(|| format!("failed to open temp compacted signer WAL {}", tmp.display()))?;
+            for ((cid, addr), heights) in map {
+                let skip = heights.len().saturating_sub(SIGNER_WAL_RETAIN_PER_VALIDATOR);
+                let addr_str = addr.to_bech32m();
+                for (&h, &hash) in heights.iter().skip(skip) {
+                    let entry = SignerWalEntry {
+                        v: 2,
+                        c: *cid,
+                        a: addr_str.clone(),
+                        e: 0,
+                        h,
+                        r: 0,
+                        t: "checkpoint".to_string(),
+                        b: hex::encode(hash),
+                    };
+                    let mut line = serde_json::to_string(&entry)?;
+                    line.push('\n');
+                    f.write_all(line.as_bytes())?;
+                    count += 1;
+                }
             }
-            sidecar.entries.insert(key, inner);
-        }
-        let json = serde_json::to_string_pretty(&sidecar)?;
-        let tmp = path.with_extension("signer.json.tmp");
-        std::fs::write(&tmp, json.as_bytes())
-            .with_context(|| format!("failed to write temp signer sidecar {}", tmp.display()))?;
-        if let Ok(f) = std::fs::OpenOptions::new().read(true).open(&tmp) {
-            let _ = f.sync_all();
+            f.sync_all()?;
         }
         std::fs::rename(&tmp, path)
-            .with_context(|| format!("failed to atomically replace signer sidecar {}", path.display()))?;
-        Ok(())
+            .with_context(|| format!("failed to atomically compact signer WAL {}", path.display()))?;
+        Ok(count)
     }
 }
 
-/// Embedded SQLite-backed `StateProvider` for `node-1` and local persistent devnets.
+/// Embedded SQLite-backed `StateProvider` for persistent validators, RPC nodes, and local devnets.
 ///
 /// Commits accounts, storage, code, nullifiers, shielded notes, ordered note-root history,
 /// chain metadata (height, parent hash, timestamp, fee map, protocol activation), blocks, and
 /// receipts durably BEFORE exposing replacement caches (`[P0-03]`, `[P0-04]`).
 ///
-/// Maintains an independent durable signer watermark store (dedicated untouched SQLite table +
-/// atomic sidecar file `<db>.signer.json`) that survives snapshot import, restart, AND ledger
-/// database replacement (`[P0-02]`).
+/// Maintains an independent, single-writer-fenced (`<db>.signer.lock`) durable signer watermark
+/// store (dedicated untouched SQLite table + O(1) append-only NDJSON WAL `<db>.signer.json` with
+/// crash-safe compaction) that survives snapshot import, restart, AND ledger database replacement (`[A01]`, `[A07]`).
 pub struct SqliteStateProvider {
     conn: Mutex<Connection>,
     cache: MemoryStateProvider,
     signer_sidecar_path: Option<std::path::PathBuf>,
+    signer_wal_lines: Mutex<usize>,
+    /// Exclusive OS file lock fencing a single active writer per validator DB (`[A01]`).
+    _signer_lock: Option<std::fs::File>,
 }
 
 impl SqliteStateProvider {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create state directory {}", parent.display())
+                })?;
+            }
+        }
+        // Acquire exclusive single-writer OS lock BEFORE opening SQLite or signer WAL (`[A01]`).
+        let lock_path = std::path::PathBuf::from(format!("{}.signer.lock", p.display()));
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open signer lockfile {}", lock_path.display()))?;
+        lock_file.try_lock().map_err(|e| {
+            anyhow::anyhow!(
+                "fenced signer lock already held by another active writer at {}: {e}",
+                lock_path.display()
+            )
+        })?;
         let conn = Connection::open(p).context("failed to open SQLite state DB")?;
         let sidecar = std::path::PathBuf::from(format!("{}.signer.json", p.display()));
-        Self::init_with_conn(conn, Some(sidecar))
+        Self::init_with_conn(conn, Some(sidecar), Some(lock_file))
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
-        Self::init_with_conn(conn, None)
+        Self::init_with_conn(conn, None, None)
     }
 
-    fn init_with_conn(conn: Connection, signer_sidecar_path: Option<std::path::PathBuf>) -> Result<Self> {
+    fn init_with_conn(
+        conn: Connection,
+        signer_sidecar_path: Option<std::path::PathBuf>,
+        signer_lock: Option<std::fs::File>,
+    ) -> Result<Self> {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -992,6 +1203,7 @@ impl SqliteStateProvider {
         .context("failed to initialize SQLite state tables")?;
 
         let cache = MemoryStateProvider::new();
+        let mut loaded_wal_lines = 0usize;
         {
             let mut inner = cache.inner.write().unwrap();
 
@@ -1143,7 +1355,8 @@ impl SqliteStateProvider {
                 }
             }
             if let Some(ref sidecar_path) = signer_sidecar_path {
-                let sidecar_map = SignerWatermarkSidecar::load(sidecar_path)?;
+                let (sidecar_map, lines) = SignerWatermarkSidecar::load(sidecar_path)?;
+                loaded_wal_lines = lines;
                 for ((cid, addr), heights) in sidecar_map {
                     {
                         let slot = inner.local_signer_watermarks.entry((cid, addr)).or_default();
@@ -1199,18 +1412,21 @@ impl SqliteStateProvider {
                 note_root,
                 nullifier_root,
             };
-        }
 
-        let initial_note_root = cache.state_roots()?.note_root;
-        conn.execute(
-            "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
-            params![initial_note_root.as_slice()],
-        )?;
+            let initial_note_root = inner.roots.note_root;
+            drop(inner);
+            conn.execute(
+                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
+                params![initial_note_root.as_slice()],
+            )?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
             cache,
             signer_sidecar_path,
+            signer_wal_lines: Mutex::new(loaded_wal_lines),
+            _signer_lock: signer_lock,
         })
     }
 }
@@ -1377,15 +1593,9 @@ impl StateProvider for SqliteStateProvider {
                 return Ok(());
             }
         }
-        // Build updated watermark map for atomic sidecar write FIRST so any storage failure aborts
-        // BEFORE mutating in-memory state (`[P0-03]`)!
-        let mut next_watermarks = guard.local_signer_watermarks.clone();
-        next_watermarks
-            .entry((chain_id, *validator))
-            .or_default()
-            .insert(height, block_hash);
+        // O(1) durable append to WAL FIRST so any storage failure aborts BEFORE mutating RAM (`[A01]`, `[A07]`)!
         if let Some(ref sidecar_path) = self.signer_sidecar_path {
-            SignerWatermarkSidecar::save(sidecar_path, &next_watermarks)?;
+            SignerWatermarkSidecar::append(sidecar_path, chain_id, validator, height, block_hash)?;
         }
         {
             let conn = self.conn.lock().unwrap();
@@ -1399,9 +1609,70 @@ impl StateProvider for SqliteStateProvider {
                 ],
             )?;
         }
-        guard.local_signer_watermarks = next_watermarks;
+        guard
+            .local_signer_watermarks
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(height, block_hash);
         guard.meta.signed_checkpoint_hashes.insert(height, block_hash);
+
+        // Periodic bounded crash-safe WAL compaction so steady-state disk size stays O(1) (`[A07]`).
+        if let Some(ref sidecar_path) = self.signer_sidecar_path {
+            let mut wal_lines = self.signer_wal_lines.lock().unwrap();
+            *wal_lines += 1;
+            if *wal_lines >= SIGNER_WAL_COMPACT_THRESHOLD {
+                let compacted = SignerWatermarkSidecar::compact(sidecar_path, &guard.local_signer_watermarks)?;
+                *wal_lines = compacted;
+            }
+        }
         Ok(())
+    }
+
+    fn is_durable_signer(&self) -> bool {
+        self.signer_sidecar_path.is_some() && self._signer_lock.is_some()
+    }
+
+    fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
+        let mut guard = self.cache.inner.write().unwrap();
+        let archived_root = guard.note_tree.root();
+        let mut next_meta = guard.meta.clone();
+        if !next_meta.retained_epoch_note_roots.contains(&archived_root) {
+            next_meta.retained_epoch_note_roots.push(archived_root);
+        }
+        next_meta.note_tree_epoch = next_meta.note_tree_epoch.saturating_add(1);
+        let new_tree = NoteCommitmentTree::default();
+        let new_root = new_tree.root();
+        let meta_json = serde_json::to_string(&next_meta)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM shielded_notes", [])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
+                params![archived_root.as_slice()],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
+                params![new_root.as_slice()],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
+                params![meta_json],
+            )?;
+            tx.commit()?;
+        }
+        guard.meta = next_meta;
+        guard.notes.clear();
+        guard.note_tree = new_tree;
+        guard.record_note_root(archived_root);
+        guard.record_note_root(new_root);
+        guard.roots.note_root = new_root;
+        guard.roots.state_root = compute_unified_state_root(
+            &guard.roots.accounts_root,
+            &guard.roots.note_root,
+            &guard.roots.nullifier_root,
+        );
+        Ok((guard.meta.note_tree_epoch, archived_root))
     }
 
     fn get_signed_checkpoint_hashes(

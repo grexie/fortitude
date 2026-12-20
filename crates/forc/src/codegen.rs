@@ -656,6 +656,15 @@ impl<'a> Codegen<'a> {
     (local.get $out)
   )
 
+  ;; SHA3-256 over two concatenated 32-byte values (a || b) -> 32-byte heap ptr
+  (func $hash_sha3_pair (param $a i32) (param $b i32) (result i32)
+    (local $buf i32)
+    (local.set $buf (call $alloc (i32.const 64)))
+    (call $memcpy (local.get $buf) (local.get $a) (i32.const 32))
+    (call $memcpy (i32.add (local.get $buf) (i32.const 32)) (local.get $b) (i32.const 32))
+    (call $hash_sha3 (local.get $buf) (i32.const 64))
+  )
+
 "#,
             ovf_p = err_ovf.0,
             ovf_l = err_ovf.1,
@@ -1301,6 +1310,15 @@ impl<'a> Codegen<'a> {
                         out.push_str("    (call $ctx_gas_remaining)\n");
                         return Ok(Type::Uint(64));
                     }
+                    "sha3_pair" => {
+                        if args.len() != 2 {
+                            bail!("sha3_pair expects 2 32-byte arguments");
+                        }
+                        let _t0 = self.emit_expr(out, &args[0], locals, None)?;
+                        let _t1 = self.emit_expr(out, &args[1], locals, None)?;
+                        out.push_str("    (call $hash_sha3_pair)\n");
+                        return Ok(Type::Bytes32);
+                    }
                     "sha3" | "sha3_256" => {
                         if args.len() != 1 {
                             bail!("sha3 expects 1 argument");
@@ -1441,7 +1459,7 @@ impl<'a> Codegen<'a> {
                 "uint256" | "uint" => Some(Type::Uint(256)),
                 "int256" | "int" => Some(Type::Int(256)),
                 "bytes4" => Some(Type::Bytes4),
-                "sha3" | "sha3_256" => Some(Type::Bytes32),
+                "sha3" | "sha3_256" | "sha3_pair" => Some(Type::Bytes32),
                 "gasleft" => Some(Type::Uint(64)),
                 _ => self.func_sigs.get(callee).and_then(|s| s.returns.clone()),
             },

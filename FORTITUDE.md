@@ -1,8 +1,8 @@
 # Fortitude (FORT) — Quantum-Resistant, Privacy-Preserving Solid Chain Brief
 
 **Companion to:** `SPEC.md`, `HOSTED.md` (`github.com:grexie/solid`), & `specs/FRC-20.md` (`FRC-20` Token Standard)  
-**Release:** `v0.4.0` (Protocol V5 Network-Level Shielded-Only Privacy, Isolated Validator Signer Watermarks, Historical `/finality/at/:height`, Remote Archive Recovery & Clean Chain `4080` Reset)  
-**Testnet Network Identity:** `chain_id = 4080` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4080u64_le)`, S3 archive prefix `testnet-v0.4.0`; clean intentional reset for Protocol V5 shielded-only mode isolating `v0.4.0` from superseded Chain `4079` [`v0.3.2`] and Chain `4078` [`v0.3.0`/`v0.3.1`, where stateless ECS rollout produced conflicting height-7 hashes `383c4532572f…` vs `a9cf2419e651…`]; disposable testnet balances are NOT carried across resets)  
+**Release:** `v0.4.1` (In-Place Durable Chain `4080` Upgrade: EFS Single-Writer Fenced Signer WAL, Fixed Nearest-Certificate Lookup, Peerless Verified Archive Bootstrap, V5 Shielded Token Migration & Note-Tree Epoch Rollover — `FORT-4080-A17`)  
+**Testnet Network Identity:** `chain_id = 4080` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4080u64_le)`, S3 archive prefix `testnet-v0.4.0`; `v0.4.1` upgrades Chain `4080` in place without resetting history or balances, isolating `4080` from superseded Chains `4079` [`v0.3.2`] and `4078` [`v0.3.0`/`v0.3.1`]; disposable testnet balances are NOT carried across resets or converted to mainnet)  
 **Public Testnet RPC:** `https://rpc-testnet-v0.1.2.fortitude.grexie.com` (rate-limited ECS Fargate; root validators disable public RPC)  
 **Active Testnet Validator Roster (2-of-3 Quorum):**
 - `root-1` (Leader): `fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3`
@@ -60,7 +60,7 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 | **Validator / Block Signatures** | **ML-DSA-65** (or **ML-DSA-87** for higher security margin) | Used by validators to sign block headers and finality votes. |
 | **Long-Lived / Fallback Signatures** | **SLH-DSA** (FIPS 205 / SPHINCS+) | Optional stateless hash-based option for high-value multisig/treasury accounts (zero lattice assumption). |
 | **Key Encapsulation (Shielded Notes & P2P)** | **ML-KEM-768** (FIPS 203 / Kyber) | Used for unlinkable one-time stealth note encryption and post-quantum validator P2P transport. |
-| **Hashing & Merkle Trees** | **SHA-3 (SHA3-256 / SHAKE256)** or **BLAKE3** | Quantum-resistant collision/preimage resistance (256-bit security against Grover's algorithm). |
+| **Hashing & Merkle Trees** | **SHA-3 (SHA3-256 / SHAKE256)** (NIST FIPS 202); optional host **BLAKE3** (non-NIST) | 256-bit quantum-resistant collision/preimage resistance; consensus SMTs & transcripts use FIPS 202 SHA-3/SHAKE256. |
 
 - **Address Derivation:** `addr = SHA3-256(domain_sep || pubkey_bytes)[0..32]` (32-byte address, hex-encoded with a `fort1...` Bech32m display prefix).
 - **Shielded Notes & Unlinkability:**
@@ -72,7 +72,7 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 
 ### 3.2 Post-Quantum Shielded ZK-STARK Circuit (`fort-zk` · Winterfell 0.13 FRI STARK)
 
-> **v0.4.0 Protocol V5 Shielded-Only Enforcement (`[P0-14]`):** Starting at Protocol Version 5 (`height >= 1` on Chain `4080`), **ALL non-anonymous (`TxKind::Public`) transactions** (transparent native FORT transfers, public contract deploys, and public calls) **AND** any shielded transaction with positive `disclosed_value > 0` are strictly prohibited at the consensus level across direct mempool admission, REST `POST /tx`, JSON-RPC `fort_submitTx`, P2P `/sync/tx` relay, block production, and follower block validation/replay (leaving follower state unchanged). Every transaction on Chain `4080` is proven and verified by **`StarkShieldedEngine`** (`crates/fort-zk`, Winterfell 0.13.1 FRI STARK over Goldilocks `f64` with `QuadExtension`, Blake3-256 Merkle commitments, Rescue-Prime `Rp64_256` algebraic hashing, 536 rows of random ZK blinding, `>= 100-bit` post-quantum security, zero trusted setup). Proofs are ~61 KB, prove in ~80 ms native / ~230 ms client-side in browser `fort_zk.wasm`, and verify in ~2 ms. Independent external cryptographic review remains required before real-value mainnet use.
+> **Protocol V5 Shielded-Only Enforcement (`v0.4.0`–`v0.4.1`, `[P0-14]`):** Starting at Protocol Version 5 (`height >= 1` on Chain `4080`), **ALL non-anonymous (`TxKind::Public`) transactions** (transparent native FORT transfers, public contract deploys, and public calls) **AND** any shielded transaction with positive `disclosed_value > 0` are strictly prohibited at the consensus level across direct mempool admission, REST `POST /tx`, JSON-RPC `fort_submitTx`, P2P `/sync/tx` relay, block production, and follower block validation/replay (leaving follower state unchanged). Every transaction on Chain `4080` is proven and verified by **`StarkShieldedEngine`** (`crates/fort-zk`, Winterfell 0.13.1 FRI STARK over Goldilocks `f64` with `QuadExtension`, Blake3-256 Merkle commitments, Rescue-Prime `Rp64_256` algebraic hashing, 536 rows of random ZK blinding, configured with `min_conjectured_security = 96` conjectured setting, zero trusted setup). Proofs are ~60 KB, prove in ~80 ms native / ~230 ms client-side in browser `fort_zk.wasm` (SHA-256 `6118f14fb52e3d2c25d077f289ff4a4b6629848e2eaec750ece6b85778a7710d`), and warm-verify in ~1.2 ms (`p50 = 1.13 ms, p99 = 1.30 ms`). Note that `FRC-20` contract calls carry visible calldata (selector, recipient `tag32`, `uint256` amount) linkable within that contract; independent external cryptographic and post-quantum security review remains required before real-value mainnet use.
 
 #### Public Inputs (`ShieldedPublicInputs` — All Bound via Canonical Binary Digest)
 1. `chain_id: u64`, `genesis_hash: [u8; 32]` (cross-chain & cross-fork replay protection)
@@ -103,11 +103,12 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 8. **Unforgeable Anonymous `caller_tag`:** `caller_tag == Rp64_256(DOM_CALLER_TAG || spend_key || target_contract || tag_salt)` (scoped when `tag_salt == None`, ephemeral when `tag_salt == Some(r)`).
 9. **Transcript Binding:** `ShieldedPublicInputs::digest()` is bound as an AIR public input into the Winterfell Fiat-Shamir transcript, preventing any third-party proof or transaction malleation.
 
-#### Testnet Token Contract Provenance (`v0.4.0`)
-| Component | Source & Compiler | Wasm Size | SHA3-256 Digest | Role |
+#### Testnet Token & Prover Artifact Provenance (`v0.4.1`)
+| Component | Source & Compiler | Size | Digest | Role |
 |---|---|---|---|---|
-| `fir1-token` (Rust) | `examples/fir1-token` (`rustc` WASI P2) | 17,249 bytes | `431cb73ed35dc58ff036d582622f05dde122d7fbb1bcaa049286d5491a426ccf` | Deployed Testnet `tFRC20` faucet contract |
-| `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc v0.4.0`, with `freeze()`) | 11,283 bytes | `efc631a000635842a5200c365aff36de4a6ae30ed00bea87b3490d293128488f` | Canonical Forlica FRC-20 reference contract |
+| `fir1-token` (Rust) | `examples/fir1-token` (`rustc` WASI P2) | 17,249 bytes | SHA3-256 `431cb73ed35dc58ff036d582622f05dde122d7fbb1bcaa049286d5491a426ccf` | Live deployed Testnet `tFRC20` faucet contract (immutable; burn-and-claim V5 migration verified in `A06`) |
+| `FRC20.for` (Forlica) | `examples/forlica/FRC20.for` (`forc v0.4.1`, with `freeze()`) | 11,351 bytes | SHA3-256 `d5d2901731766f187e8470d48aa65699008358de2227f404ac3359c7942e4a09` | Canonical Forlica FRC-20 reference contract (`freeze()` V5 migration verified in `A06`) |
+| `fort_zk.wasm` (Browser Prover) | `crates/fort-zk` (`libfortitude/wasm/fort_zk.wasm`) | 1,369,454 bytes | SHA-256 `6118f14fb52e3d2c25d077f289ff4a4b6629848e2eaec750ece6b85778a7710d` | Client-side Winterfell FRI STARK browser prover (`Chain 4080` V5) |
 
 > **Wallet Privacy Note (`[L-04]`):** Wallets that want to hide leaf indices from untrusted RPC nodes should sync note commitments locally and compute `NoteMerklePath` on-device rather than querying `/note-path/<leaf_index>`.
 
@@ -135,7 +136,7 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 ## 5. State Layer & Consensus
 
 ### 5.1 Transactional Merkleized State (`solid:chain-state`)
-- **Data Model:** Key-value storage scoped per contract address (`(contract_addr, key) -> value`), plus depth-32 append-only shielded note commitment tree (`note_root`) and spent nullifier set (`nullifier_root`), with atomic snapshots and revert-on-trap semantics.
+- **Data Model:** Key-value storage scoped per contract address (`(contract_addr, key) -> value`), plus a **versioned depth-20 append-only shielded note commitment tree** (`note_root`, `1,048,576` leaves per epoch with `rollover_note_tree_epoch` retaining archived epoch roots permanently so old notes remain spendable across rollover) and spent nullifier set (`nullifier_root`), with atomic snapshots and revert-on-trap semantics.
 - **State Commitment:** Unified SHA3-256 `state_root` committing to `(accounts_root, note_root, nullifier_root)`.
 - **Storage Backend:** Embedded SQLite (`SqliteStateProvider`) & in-memory (`MemoryStateProvider`) behind a swappable `StateProvider` trait.
 
@@ -150,7 +151,7 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 ```text
 crates/
 ├── fort-crypto/        # ML-DSA, SLH-DSA, ML-KEM, SHA3/BLAKE3, shielded notes & proofs + fuel schedule
-├── fort-state/         # Transactional SMT, depth-32 note tree, nullifier set, Block/Tx overlays, SqliteProvider
+├── fort-state/         # Transactional SMT, versioned depth-20 note tree (epoch rollover), nullifier set, fenced signer WAL, SqliteProvider
 ├── fort-vm/            # solid-core Chain Mode wrapper + integer-only wasmparser gate + .cwasm cache
 ├── fort-node/          # Parallel scheduler, PoA block producer, mempool, PQ P2P, bounded-queue JSON-RPC
 └── fort-cli/           # Keygen, shielded wallet-init/scan/send, deploy (.solid), anonymous call, node
@@ -201,7 +202,7 @@ Following the Phase 1 security audit, the following hard invariants are enforced
 
 ## 9. Mainnet Monetary Policy & Proof-of-Storage Consensus Roadmap (`FIP-100`–`FIP-113`, Draft)
 
-> **Status Note:** Live testnet **`v0.4.0`** (`Chain 4080`, Protocol V5 shielded-only) operates with three pinned trusted validators and disposable testnet balances that do **not** convert to mainnet `FORT`. The specifications below define the **Draft `v0.5` → `v1.0`** economics and permissionless Proof-of-Storage roadmap; storage-weighted consensus remains disabled until independent post-quantum cryptographic and economic review is completed.
+> **Status Note:** Live testnet **`v0.4.1`** (`Chain 4080`, Protocol V5 shielded-only) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do **not** convert to mainnet `FORT`. The specifications below define the **proposed Draft `v0.5` → `v1.0`** economics and permissionless Proof-of-Storage research programme; storage-proof credits, penalties, issuance, and storage-weighted consensus remain disabled / observation-only until independent post-quantum cryptographic, timing, and economic reviews are completed.
 
 - **No-ICO, Hard-Capped Supply ([FIP-100](./specs/FIP-100.md), [FIP-101](./specs/FIP-101.md), [FIP-104](./specs/FIP-104.md), [FIP-112](./specs/FIP-112.md)):**
   - Fixed maximum supply of **`100,000,000 FORT`** (`10^18` base units per `FORT`): `60%` (`60M`) protocol validator & storage rewards over 20+ years (4-year halvings starting at `7.5M/yr`), `15%` (`15M`) ecosystem grants, `10%` (`10M`) community adoption & `FIP-103` application fee sponsorship (e.g., Honeypot onboarding without open faucets), `10%` (`10M`) **Grexie Development Treasury** (10-year consensus-enforced vesting to pinned shielded address `fort1tp35kst9k8qc8qd3hguqyjxzgxlcccrrl2aa8n9dngg4src66aksvdph3m` / `forts1:VTJfjustLlL3bX...JOs-w`), and `5%` (`5M`) security & research.

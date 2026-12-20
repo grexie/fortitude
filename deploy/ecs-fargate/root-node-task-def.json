@@ -1,5 +1,5 @@
 {
-  "family": "fortitude-testnet-v0-4-0-root",
+  "family": "fortitude-testnet-v0-4-1-root",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "256",
@@ -10,6 +10,19 @@
   },
   "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
   "taskRoleArn": "${FORT_ROOT_TASK_ROLE_ARN}",
+  "volumes": [
+    {
+      "name": "fort-data",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "${FORT_EFS_FILE_SYSTEM_ID}",
+        "transitEncryption": "ENABLED",
+        "authorizationConfig": {
+          "accessPointId": "${FORT_ROOT_EFS_ACCESS_POINT_ID}",
+          "iam": "DISABLED"
+        }
+      }
+    }
+  ],
   "containerDefinitions": [
     {
       "name": "fort-root-validator",
@@ -18,10 +31,19 @@
       "command": [
         "node",
         "--role", "validator",
+        "--db", "/data/fort.sqlite",
+        "--require-durable-signer",
         "--stateless",
         "--sync-bind", "0.0.0.0:9090",
         "--slot-ms", "400",
         "--chain-id", "4080"
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "fort-data",
+          "containerPath": "/data",
+          "readOnly": false
+        }
       ],
       "portMappings": [
         {
@@ -32,11 +54,12 @@
       "environment": [
         { "name": "RUST_LOG", "value": "info" },
         { "name": "FORT_CHAIN_ID", "value": "4080" },
+        { "name": "FORT_REQUIRE_DURABLE_SIGNER", "value": "true" },
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
         { "name": "FORT_MIN_QUORUM", "value": "2" },
         { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
         { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.4.0" },
-        { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/tmp/fort-archive-backlog" },
+        { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/data/archive-backlog" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {
@@ -51,7 +74,7 @@
         "options": {
           "awslogs-group": "/ecs/fortitude-testnet-v0.1.2",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "root-v030"
+          "awslogs-stream-prefix": "root-v041"
         }
       }
     }

@@ -7,6 +7,10 @@
 //! - `GET /sync/snapshot` — Authenticated full state snapshot (for initial bootstrap or deep catch-up only)
 //! - `POST /sync/tx` — Relayed transaction ingress from public RPC followers
 
+use crate::archive::{
+    decode_archived_block_gz, encode_archived_block_gz, fetch_archived_block_from_s3,
+    S3ArchiveConfig,
+};
 use crate::node::FortNode;
 use crate::types::{Block, TxEnvelope};
 use crate::upgrade::SignedReadinessVote;
@@ -286,6 +290,8 @@ async fn handle_sync_req(
                 "height": node.latest_height(),
                 "history_complete": node.is_history_complete(),
                 "history_synced_floor": node.history_synced_floor(),
+                "durable_signer": node.is_durable_signer(),
+                "note_tree_epoch": node.note_tree_epoch(),
                 "validator": node.validator_address().to_bech32m(),
             }),
         );
@@ -470,15 +476,19 @@ pub async fn relay_upgrade_vote_to_peer(peer_base_url: &str, vote: &SignedReadin
         .map_err(|_| anyhow!("timeout relaying upgrade vote to {peer_base_url}"))?
 }
 
-/// Newest-first verified reverse history backfill (`[P1-06]`, `[P1-13]`):
-/// - Always anchors page 1 to `certified_tip_hash` (or to the already-verified `block[floor].parent_hash`
+/// Newest-first verified reverse history backfill with automatic verified S3/HTTP archive
+/// fallback (`[A03]`, `[P1-06]`, `[P1-13]`):
+/// - Anchors page 1 to `certified_tip_hash` (or to the already-verified `block[floor].parent_hash`
 ///   when resuming after an interruption/restart!).
-/// - Walks backwards in `<= 8 MiB` byte-bounded pages all the way to height `1` with NO 16-page cutoff!
-/// - Persists each verified page & updates `history_synced_floor` in SQLite immediately so restarts
-///   resume cleanly without losing progress.
+/// - First pulls `<= 8 MiB` byte-bounded pages from live agreeing peers.
+/// - When peers exhaust their retained block ring (e.g. >128 blocks), automatically falls back to
+///   fetching content-addressed blocks from `archive_cfg` in verified 32-block chunks, persisting
+///   each verified chunk & updating `history_synced_floor` in SQLite immediately so partial
+///   downloads resume cleanly!
 async fn backfill_history_reverse(
     node: &FortNode,
     peer_urls: &[String],
+    archive_cfg: Option<&S3ArchiveConfig>,
     certified_height: u64,
     certified_tip_hash: [u8; 32],
 ) {
@@ -525,10 +535,199 @@ async fn backfill_history_reverse(
                 break;
             }
         }
+        // Automatic verified archive fallback once live peers exhaust their 128-block ring (`[A03]`).
+        if !progressed {
+            if let Some(cfg) = archive_cfg {
+                const ARCHIVE_CHUNK: u64 = 32;
+                let mut rev_chunk = Vec::with_capacity(ARCHIVE_CHUNK as usize);
+                let mut cur_h = target_to;
+                let mut cur_hash = expected_hash;
+                let stop_h = target_to.saturating_sub(ARCHIVE_CHUNK - 1).max(1);
+                while cur_h >= stop_h {
+                    match fetch_archived_block_from_s3(cfg, node.chain_id(), cur_h, &cur_hash).await
+                    {
+                        Ok(blk) => {
+                            let parent = blk.header.parent_hash;
+                            rev_chunk.push(blk);
+                            if cur_h == stop_h {
+                                break;
+                            }
+                            cur_h -= 1;
+                            cur_hash = parent;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                height = cur_h,
+                                "archive reverse backfill stopped on missing/invalid block: {e}"
+                            );
+                            break;
+                        }
+                    }
+                }
+                if !rev_chunk.is_empty() {
+                    rev_chunk.reverse();
+                    if let Some((lowest, _)) =
+                        node.import_verified_history_blocks(rev_chunk, expected_hash)
+                    {
+                        progressed = true;
+                        if lowest <= 1 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         if !progressed {
             break;
         }
     }
+}
+
+/// Peerless cold bootstrap directly from a verified S3/HTTP block archive up to a trusted
+/// `FinalityCertificate` (`[A03]`):
+/// - Verifies `trusted_cert` against `trusted_validators` and `min_quorum`.
+/// - Walks backwards from `(trusted_cert.height, trusted_cert.block_hash)` down to
+///   `node.latest_height() + 1` with ZERO live peers required.
+/// - Supports resuming interrupted partial downloads via an optional local `cache_dir` (content-
+///   addressed gzip files) AND resumes mid-replay cleanly from `node.latest_height() + 1`.
+/// - Explicitly identifies any missing height or broken `parent_hash` link as an archive gap error
+///   before modifying state, and requires the final replayed `StateRoots` to match `trusted_cert`.
+pub async fn bootstrap_from_archive(
+    node: &FortNode,
+    archive_cfg: &S3ArchiveConfig,
+    trusted_cert: &FinalityCertificate,
+    trusted_validators: Option<&[Address]>,
+    min_quorum: usize,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<u64> {
+    if !trusted_cert.verify(
+        node.chain_id(),
+        node.genesis_hash(),
+        trusted_validators,
+        min_quorum,
+    ) {
+        bail!("trusted finality certificate failed independent quorum verification");
+    }
+    if trusted_cert.height == 0 {
+        return Ok(0);
+    }
+    let start_h = node.latest_height() + 1;
+    if start_h > trusted_cert.height {
+        if node.state_roots()? != trusted_cert.roots {
+            bail!(
+                "local state roots at height {} do not match trusted checkpoint roots at height {}",
+                node.latest_height(),
+                trusted_cert.height
+            );
+        }
+        node.record_finality_certificate(trusted_cert.clone())?;
+        return Ok(trusted_cert.height);
+    }
+
+    if let Some(dir) = cache_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let mut rev_blocks: Vec<Block> =
+        Vec::with_capacity((trusted_cert.height - start_h + 1) as usize);
+    let mut cur_h = trusted_cert.height;
+    let mut cur_hash = trusted_cert.block_hash;
+    while cur_h >= start_h {
+        let cache_path = cache_dir.map(|d| {
+            d.join(format!(
+                "{}-{cur_h:012}-{}.block.json.gz",
+                node.chain_id(),
+                hex::encode(&cur_hash[..4])
+            ))
+        });
+
+        let cached_blk = cache_path.as_ref().and_then(|p| {
+            let bytes = std::fs::read(p).ok()?;
+            let blk = decode_archived_block_gz(&bytes).ok()?;
+            if blk.header.chain_id == node.chain_id()
+                && blk.header.height == cur_h
+                && blk.header.block_hash() == cur_hash
+            {
+                Some(blk)
+            } else {
+                None
+            }
+        });
+
+        let blk = match cached_blk {
+            Some(b) => b,
+            None => {
+                let fetched = fetch_archived_block_from_s3(
+                    archive_cfg,
+                    node.chain_id(),
+                    cur_h,
+                    &cur_hash,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "archive gap or fetch failure at height {cur_h} (expected block {}): {e}",
+                        hex::encode(cur_hash)
+                    )
+                })?;
+                if let Some(ref p) = cache_path {
+                    if let Ok(gz) = encode_archived_block_gz(&fetched) {
+                        let tmp = p.with_extension("gz.tmp");
+                        if std::fs::write(&tmp, &gz).is_ok() {
+                            let _ = std::fs::rename(&tmp, p);
+                        }
+                    }
+                }
+                fetched
+            }
+        };
+
+        let parent = blk.header.parent_hash;
+        if cur_h == 1 && parent != [0u8; 32] && parent != node.genesis_hash() {
+            bail!(
+                "archive gap at height 1: parent_hash {} does not match genesis root",
+                hex::encode(parent),
+            );
+        }
+        if cur_h == start_h && start_h > 1 {
+            if let Some(prev_blk) = node.get_block(start_h - 1) {
+                if parent != prev_blk.header.block_hash() {
+                    bail!(
+                        "archive discontinuity at height {start_h}: parent_hash {} does not match local block {} hash {}",
+                        hex::encode(parent),
+                        start_h - 1,
+                        hex::encode(prev_blk.header.block_hash())
+                    );
+                }
+            }
+        }
+        rev_blocks.push(blk);
+        if cur_h == start_h {
+            break;
+        }
+        cur_h -= 1;
+        cur_hash = parent;
+    }
+
+    rev_blocks.reverse();
+    for blk in rev_blocks {
+        let bh = blk.header.height;
+        node.apply_verified_block(blk).await.map_err(|e| {
+            anyhow!("archive replay failed at height {bh}: {e}")
+        })?;
+    }
+
+    let final_roots = node.state_roots()?;
+    if final_roots != trusted_cert.roots {
+        bail!(
+            "archive replay state_roots mismatch at height {}: got {}, expected {}",
+            trusted_cert.height,
+            hex::encode(final_roots.state_root),
+            hex::encode(trusted_cert.roots.state_root)
+        );
+    }
+    node.record_finality_certificate(trusted_cert.clone())?;
+    Ok(trusted_cert.height)
 }
 
 /// Pulls active signed upgrade readiness votes from agreeing peers so every replica obtains the
@@ -588,6 +787,18 @@ pub async fn bootstrap_from_quorum(
     peer_urls: &[String],
     trusted_validators: Option<&[Address]>,
     min_quorum: usize,
+) -> Result<StateCheckpoint> {
+    bootstrap_from_quorum_with_archive(node, peer_urls, trusted_validators, min_quorum, None).await
+}
+
+/// Quorum bootstrap / incremental delta sync with optional verified S3/HTTP archive fallback
+/// for reverse historical backfill beyond peers' retained 128-block ring (`[A03]`).
+pub async fn bootstrap_from_quorum_with_archive(
+    node: &FortNode,
+    peer_urls: &[String],
+    trusted_validators: Option<&[Address]>,
+    min_quorum: usize,
+    archive_cfg: Option<&S3ArchiveConfig>,
 ) -> Result<StateCheckpoint> {
     if peer_urls.is_empty() || min_quorum == 0 {
         bail!("bootstrap_from_quorum requires at least 1 peer URL and min_quorum >= 1");
@@ -685,7 +896,14 @@ pub async fn bootstrap_from_quorum(
     if winning_height <= local_height && local_height > 0 {
         // Resume interrupted reverse history backfill even when tip height already matches (`[P1-06]`, `[P1-13]`)!
         if !node.is_history_complete() {
-            backfill_history_reverse(node, &agreeing_urls, winning_height, winning_hash).await;
+            backfill_history_reverse(
+                node,
+                &agreeing_urls,
+                archive_cfg,
+                winning_height,
+                winning_hash,
+            )
+            .await;
         }
         node.record_finality_certificate(cert)?;
         return Ok(agreeing_peers[0].1.clone());
@@ -749,6 +967,7 @@ pub async fn bootstrap_from_quorum(
                             backfill_history_reverse(
                                 node,
                                 &agreeing_urls,
+                                archive_cfg,
                                 winning_height,
                                 winning_hash,
                             )
@@ -787,6 +1006,7 @@ pub async fn bootstrap_from_quorum(
                         backfill_history_reverse(
                             node,
                             &agreeing_urls,
+                            archive_cfg,
                             winning_height,
                             winning_hash,
                         )

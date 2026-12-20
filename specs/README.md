@@ -8,7 +8,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 ## Language & Compiler
 - **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling directly to Fortitude WASI Preview 2 `.wasm`/`.solid` components.
 
-## Core Protocol Standards (FIPs — Implemented in `v0.4.0` / Active)
+## Core Protocol Standards (FIPs — Implemented in `v0.4.1` / Active)
 
 | Spec | Title | Ethereum Analog | Status |
 |---|---|---|---|
@@ -21,7 +21,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 
 ## Economics, Proof-of-Storage & Permissionless Consensus Roadmap (`FIP-100`–`FIP-113`, `v0.5`–`v1.0`)
 
-> **Implementation Posture:** `FIP-100`–`FIP-113` are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.4.0` Testnet (`Chain 4080`, Protocol V5 shielded-only) operates with three pinned trusted validators and disposable testnet balances that do not convert to mainnet `FORT`.
+> **Implementation Posture:** `FIP-100`–`FIP-113` are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.4.1` Testnet (`Chain 4080`, Protocol V5 shielded-only) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. Storage-proof credits, penalties, and storage-weighted governance remain disabled / observation-only.
 
 | Spec | Title | Target Phase | Status |
 |---|---|---|---|
@@ -44,9 +44,9 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 
 | Spec | Title | Ethereum Analog | Interface ID (`FRC-165`) | Status |
 |---|---|---|---|---|
-| [FRC-20](./FRC-20.md) | Private Fungible Token Standard (`uint256`, SVG `iconUrl()`, no core faucet) | ERC-20 *(supersedes FIR1)* | `0xb03c3088` | Final |
+| [FRC-20](./FRC-20.md) | Fungible Token Standard (`uint256`, SVG `iconUrl()`, pseudonymous `tag32` balances, visible calldata; no core faucet) | ERC-20 *(supersedes archived FIR1 / retired ID `0x786fdb69`)* | `0xb03c3088` | Final |
 | [FRC-165](./FRC-165.md) | Standard Interface Detection (`supportsInterface(bytes4)`) | ERC-165 | `0x80ada41b` | Final |
-| [FRC-721](./FRC-721.md) | Private Non-Fungible Token (NFT) Standard (`uint256`) | ERC-721 | `0x7e275a3a` | Draft |
-| [FRC-1155](./FRC-1155.md) | Multi-Token Batch Standard (`uint256`, Integer-Only) | ERC-1155 | `0x08726523` | Draft |
+| [FRC-721](./FRC-721.md) | Non-Fungible Token (NFT) Interface (`uint256` over `tag32`) | ERC-721 | `0x7e275a3a` | Draft |
+| [FRC-1155](./FRC-1155.md) | Multi-Token Batch Interface (`uint256`, Integer-Only) | ERC-1155 | `0x08726523` | Draft |
 | [FRC-2612](./FRC-2612.md) | ML-DSA-65 Gasless `permit()` Token Approvals (`uint256`) | ERC-2612 | `0x5e0c8e99` | Draft |
-| [FRC-4626](./FRC-4626.md) | Tokenized Vault Standard (`uint256`, Deterministic Integer Math) | ERC-4626 | `0x8f78cd9b` | Draft |
+| [FRC-4626](./FRC-4626.md) | Tokenized Vault Interface (`uint256`, nested asset calls await cross-contract host support) | ERC-4626 | `0x8f78cd9b` | Draft |

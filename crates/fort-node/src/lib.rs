@@ -34,7 +34,8 @@ pub use scheduler::{
     BlockExecutionOutput, PreVerifyOutcome,
 };
 pub use sync::{
-    bootstrap_from_quorum, relay_tx_to_peer, relay_upgrade_vote_to_peer, start_sync_server,
+    bootstrap_from_archive, bootstrap_from_quorum, bootstrap_from_quorum_with_archive,
+    relay_tx_to_peer, relay_upgrade_vote_to_peer, start_sync_server,
     start_sync_server_with_upstream, DeltaSyncBundle, FinalityCertificate, StateCheckpoint,
     StateSyncBundle, SyncServerHandle,
 };

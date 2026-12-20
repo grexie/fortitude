@@ -1,5 +1,5 @@
 {
-  "family": "fortitude-testnet-v0-3-2-rpc",
+  "family": "fortitude-testnet-v0-4-1-rpc",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "256",
@@ -10,6 +10,19 @@
   },
   "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
   "taskRoleArn": "${FORT_RPC_TASK_ROLE_ARN}",
+  "volumes": [
+    {
+      "name": "fort-data",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "${FORT_EFS_FILE_SYSTEM_ID}",
+        "transitEncryption": "ENABLED",
+        "authorizationConfig": {
+          "accessPointId": "${FORT_RPC_EFS_ACCESS_POINT_ID}",
+          "iam": "DISABLED"
+        }
+      }
+    }
+  ],
   "containerDefinitions": [
     {
       "name": "fort-public-rpc",
@@ -18,6 +31,7 @@
       "command": [
         "node",
         "--role", "rpc",
+        "--db", "/data/fort.sqlite",
         "--bind", "0.0.0.0:8545",
         "--chain-id", "4080",
         "--bootstrap-peers", "${FORT_ROOT_SYNC_PEERS}",
@@ -26,6 +40,13 @@
         "--max-per-client", "8",
         "--enable-faucet",
         "--fir1-wasm", "/etc/fortitude/fir1_token.wasm"
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "fort-data",
+          "containerPath": "/data",
+          "readOnly": false
+        }
       ],
       "portMappings": [
         {
@@ -37,8 +58,9 @@
         { "name": "RUST_LOG", "value": "info" },
         { "name": "FORT_CHAIN_ID", "value": "4080" },
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
+        { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
         { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.4.0" },
-        { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/tmp/fort-archive-backlog" },
+        { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/data/archive-backlog" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {
@@ -53,7 +75,7 @@
         "options": {
           "awslogs-group": "/ecs/fortitude-testnet-v0.1.2",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "rpc-v030"
+          "awslogs-stream-prefix": "rpc-v041"
         }
       }
     }

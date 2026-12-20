@@ -7,10 +7,11 @@ use fort_crypto::{
     NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
-    bootstrap_from_quorum, default_genesis_hash, start_rpc_server, start_sync_server_with_upstream,
-    BlockArchiver, FaucetConfig, FortNode, NodeConfig, NoopArchiver, RpcQueueConfig,
-    S3ArchiveConfig, S3RequesterPaysArchiver, ShieldedTxBody, TestnetFaucet, TxBody, TxEnvelope,
-    TxKind, TxWitness, DEFAULT_CHAIN_ID,
+    bootstrap_from_archive, bootstrap_from_quorum_with_archive, default_genesis_hash,
+    start_rpc_server, start_sync_server_with_upstream, BlockArchiver, FaucetConfig,
+    FinalityCertificate, FortNode, NodeConfig, NoopArchiver, RpcQueueConfig, S3ArchiveConfig,
+    S3RequesterPaysArchiver, ShieldedTxBody, TestnetFaucet, TxBody, TxEnvelope, TxKind, TxWitness,
+    DEFAULT_CHAIN_ID,
 };
 use fort_state::{MemoryStateProvider, ShieldedNoteRecord, SqliteStateProvider, StateProvider};
 use fort_vm::FortVm;
@@ -152,9 +153,22 @@ enum Commands {
         /// Minimum agreeing validators required for quorum state bootstrap & finality (`[P0-02]`).
         #[arg(long, env = "FORT_MIN_QUORUM", default_value_t = 1)]
         min_quorum: usize,
-        /// Stateless runtime mode: retain 0 historical blocks in RAM (blocks archived to public Requester-Pays S3).
+        /// Stateless runtime mode: retain a bounded 128-block ring in RAM (full history archived to Requester-Pays S3).
         #[arg(long, default_value_t = false)]
         stateless: bool,
+        /// Fail closed on startup if durable single-writer SQLite + signer WAL persistence is unavailable or stale (`[A01]`).
+        #[arg(long, env = "FORT_REQUIRE_DURABLE_SIGNER", default_value_t = false)]
+        require_durable_signer: bool,
+        /// Optional one-shot peer sync URLs used ONLY when a leader starts on an empty DB (height 0)
+        /// to hydrate an existing live chain onto durable storage without resetting genesis (`[A01]`).
+        #[arg(long, env = "FORT_HYDRATE_FROM_PEERS", default_value = "")]
+        hydrate_from_peers: String,
+        /// Optional path to a trusted `FinalityCertificate` JSON file for peerless cold restore from S3/HTTP archive (`[A03]`).
+        #[arg(long, env = "FORT_ARCHIVE_RESTORE_CERT")]
+        archive_restore_cert: Option<PathBuf>,
+        /// Optional local cache directory for resumable verified archive downloads (`[A03]`).
+        #[arg(long, env = "FORT_ARCHIVE_CACHE_DIR")]
+        archive_cache_dir: Option<PathBuf>,
         /// Optional validator seed hex (32 bytes = 64 hex chars) for deterministic root validator identity.
         #[arg(long, env = "FORT_VALIDATOR_SEED_HEX")]
         validator_seed_hex: Option<String>,
@@ -170,7 +184,7 @@ enum Commands {
         /// Comma-separated trusted validator `fort1...` addresses allowed to sign checkpoints & finality certs (`[P0-02]`).
         #[arg(long, env = "FORT_TRUSTED_VALIDATORS", default_value = "")]
         trusted_validators: String,
-        /// Network chain ID (default `4079` for Fortitude v0.3.2 Testnet; set via `--chain-id` or `FORT_CHAIN_ID`).
+        /// Network chain ID (default `4080` for Fortitude v0.4.x Testnet; set via `--chain-id` or `FORT_CHAIN_ID`).
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
     },
@@ -597,6 +611,10 @@ async fn main() -> Result<()> {
             bootstrap_peers,
             min_quorum,
             stateless,
+            require_durable_signer,
+            hydrate_from_peers,
+            archive_restore_cert,
+            archive_cache_dir,
             validator_seed_hex,
             enable_faucet,
             faucet_seed_hex,
@@ -606,9 +624,26 @@ async fn main() -> Result<()> {
         } => {
             let role_norm = role.to_ascii_lowercase();
             let provider: Arc<dyn StateProvider> = match db {
-                Some(path) => Arc::new(SqliteStateProvider::open(path)?),
-                None => Arc::new(MemoryStateProvider::new()),
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    Arc::new(SqliteStateProvider::open(path)?)
+                }
+                None => {
+                    if require_durable_signer {
+                        anyhow::bail!(
+                            "--require-durable-signer / FORT_REQUIRE_DURABLE_SIGNER=1 requires a persistent --db path; refusing in-memory validator startup"
+                        );
+                    }
+                    Arc::new(MemoryStateProvider::new())
+                }
             };
+            if require_durable_signer && !provider.is_durable_signer() {
+                anyhow::bail!("state provider does not guarantee durable fenced signer persistence");
+            }
             let mut cfg = if role_norm == "full" {
                 NodeConfig::devnet_default()?
             } else {
@@ -635,7 +670,8 @@ async fn main() -> Result<()> {
                 cfg.validator_key = PqKeypair::from_seed(SigAlg::MlDsa65, &seed)?;
             }
 
-            let archiver: Arc<dyn BlockArchiver> = match S3ArchiveConfig::from_env() {
+            let s3_archive_cfg = S3ArchiveConfig::from_env();
+            let archiver: Arc<dyn BlockArchiver> = match s3_archive_cfg.clone() {
                 Some(s3_cfg) => {
                     tracing::info!(
                         "Enabling async S3 Requester-Pays block archiver -> s3://{}/{}",
@@ -656,23 +692,56 @@ async fn main() -> Result<()> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            let hydrate_peers: Vec<String> = hydrate_from_peers
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
 
             let trusted_opt: Option<Vec<Address>> = if node.trusted_validators().is_empty() {
                 None
             } else {
                 Some(node.trusted_validators().to_vec())
             };
+
+            // Optional peerless cold restore from verified archive (`[A03]`).
+            if let Some(cert_path) = archive_restore_cert {
+                let archive_cfg = s3_archive_cfg.as_ref().ok_or_else(|| {
+                    anyhow!("--archive-restore-cert requires FORT_ARCHIVE_S3_BUCKET to be configured")
+                })?;
+                let cert: FinalityCertificate = serde_json::from_slice(&std::fs::read(&cert_path)?)?;
+                let restored_h = bootstrap_from_archive(
+                    &node,
+                    archive_cfg,
+                    &cert,
+                    trusted_opt.as_deref(),
+                    min_quorum,
+                    archive_cache_dir.as_deref(),
+                )
+                .await?;
+                tracing::info!(
+                    "Verified peerless archive restore complete at height={restored_h}"
+                );
+            }
+
             if !peers.is_empty() {
                 tracing::info!(
-                    "Bootstrapping live state from {} consensus peer(s) (min_quorum={}, trusted_set={})...",
+                    "Bootstrapping live state from {} consensus peer(s) (min_quorum={}, trusted_set={}, archive={})...",
                     peers.len(),
                     min_quorum,
-                    trusted_opt.as_ref().map(|v| v.len()).unwrap_or(0)
+                    trusted_opt.as_ref().map(|v| v.len()).unwrap_or(0),
+                    s3_archive_cfg.is_some(),
                 );
                 let mut attempts = 0u32;
                 let ckpt = loop {
-                    match bootstrap_from_quorum(&node, &peers, trusted_opt.as_deref(), min_quorum)
-                        .await
+                    match bootstrap_from_quorum_with_archive(
+                        &node,
+                        &peers,
+                        trusted_opt.as_deref(),
+                        min_quorum,
+                        s3_archive_cfg.as_ref(),
+                    )
+                    .await
                     {
                         Ok(c) => break c,
                         Err(e) if attempts < 30 => {
@@ -691,6 +760,47 @@ async fn main() -> Result<()> {
                     ckpt.height,
                     hex::encode(ckpt.roots.state_root)
                 );
+            } else if !hydrate_peers.is_empty() && node.latest_height() == 0 {
+                // One-shot zero-reset leader hydration onto fresh durable EFS storage (`[A01]`).
+                tracing::info!(
+                    "Hydrating empty leader database from {} peer(s) (min_quorum={})...",
+                    hydrate_peers.len(),
+                    min_quorum,
+                );
+                let mut attempts = 0u32;
+                let ckpt = loop {
+                    match bootstrap_from_quorum_with_archive(
+                        &node,
+                        &hydrate_peers,
+                        trusted_opt.as_deref(),
+                        min_quorum,
+                        s3_archive_cfg.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(c) => break c,
+                        Err(e) if attempts < 30 => {
+                            attempts += 1;
+                            tracing::warn!(
+                                attempt = attempts,
+                                "Waiting for hydration peer(s) to become ready: {e}"
+                            );
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                tracing::info!(
+                    "Leader zero-reset hydration complete at height={} state_root={}",
+                    ckpt.height,
+                    hex::encode(ckpt.roots.state_root)
+                );
+            }
+
+            // Fail-closed startup signer continuity gate (`[A01]`): refuses stale or conflicting
+            // ledger state relative to prior persisted signing decisions!
+            if require_durable_signer || role_norm == "validator" {
+                node.verify_signer_continuity()?;
             }
 
             // Optional testnet genesis faucet funding + FIR1 token deployment!
@@ -980,17 +1090,26 @@ async fn main() -> Result<()> {
                 None
             };
 
-            // Incremental delta sync loop (with explicit error logging — `[P1-13]`):
+            // Incremental delta sync loop with automatic verified archive fallback (`[A03]`, `[P1-13]`):
             let follower_handle = if !peers.is_empty() {
                 let n = node.clone();
                 let p = peers.clone();
                 let tv = trusted_opt.clone();
+                let arch = s3_archive_cfg.clone();
                 Some(tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(Duration::from_millis(500));
                     let mut consecutive_errs = 0u32;
                     loop {
                         ticker.tick().await;
-                        match bootstrap_from_quorum(&n, &p, tv.as_deref(), min_quorum).await {
+                        match bootstrap_from_quorum_with_archive(
+                            &n,
+                            &p,
+                            tv.as_deref(),
+                            min_quorum,
+                            arch.as_ref(),
+                        )
+                        .await
+                        {
                             Ok(_) => {
                                 consecutive_errs = 0;
                             }
