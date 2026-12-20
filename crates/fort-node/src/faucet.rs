@@ -87,6 +87,7 @@ impl TestnetFaucet {
             "chain_id": self.node.chain_id(),
             "faucet_address": self.cfg.faucet_key.address().to_bech32m(),
             "fort_drip_amount": self.cfg.fort_drip_amount.to_string(),
+            "frc20_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
             "fir1_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
             "cooldown_seconds": self.cfg.cooldown.as_secs(),
         })
@@ -138,9 +139,9 @@ impl TestnetFaucet {
                     ),
                 })
             }
-            "FIR1" | "TFIR1" => {
+            "FRC20" | "TFRC20" | "FIR1" | "TFIR1" => {
                 let contract = self.cfg.fir1_contract.ok_or_else(|| {
-                    anyhow!("FIR1 testnet token contract is not configured on this node")
+                    anyhow!("FRC-20 testnet token contract is not configured on this node")
                 })?;
                 let owner_tag: [u8; 32] = if let Some(ref hex_str) = req.owner_tag_hex {
                     let bytes = hex::decode(hex_str.trim_start_matches("0x"))?;
@@ -149,15 +150,16 @@ impl TestnetFaucet {
                         .map_err(|_| anyhow!("owner_tag_hex must be 32 bytes (64 hex chars)"))?
                 } else if let Some(ref addr_s) = req.address {
                     let addr = Address::parse(addr_s)?;
-                    *addr.as_bytes()
+                    fort_crypto::derive_public_caller_tag(&addr, &contract)
                 } else {
                     bail!("provide either owner_tag_hex (32-byte anonymous tag) or address (fort1...)");
                 };
-                self.check_and_record_cooldown(&format!("fir1:{}", hex::encode(owner_tag)))?;
+                self.check_and_record_cooldown(&format!("frc20:{}", hex::encode(owner_tag)))?;
 
-                // Encode FIR1 opcode 0x07 `faucet_drip(to_tag: [u8; 32])`
-                let mut payload = Vec::with_capacity(33);
-                payload.push(0x07);
+                // Encode FIP-4 4-byte selector for non-standard testnet extension `faucetDrip(tag32)`
+                let sel = fort_crypto::fip4_selector("faucetDrip(tag32)");
+                let mut payload = Vec::with_capacity(36);
+                payload.extend_from_slice(&sel);
                 payload.extend_from_slice(&owner_tag);
 
                 let _guard = self.nonce_lock.lock().await;
@@ -181,12 +183,12 @@ impl TestnetFaucet {
                 let hash = self.submit_or_relay(tx).await?;
                 Ok(FaucetResponse {
                     ok: true,
-                    asset: "FIR1".into(),
-                    amount: "1000000000000000000000".into(), // 1,000 tFIR1 (18 decimals)
+                    asset: "FRC20".into(),
+                    amount: "1000000000000000000000".into(), // 1,000 tFRC20 (18 decimals)
                     tx_hash: Some(hex::encode(hash)),
                     note_leaf_index: None,
                     fir1_contract: Some(contract.to_bech32m()),
-                    message: "Submitted FIR1 faucet_drip transaction to testnet".into(),
+                    message: "Submitted testnet FRC-20 faucetDrip transaction".into(),
                 })
             }
             _ => {

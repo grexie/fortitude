@@ -20,6 +20,34 @@ pub use privacy::{
     FIXED_NOTE_PLAINTEXT_LEN, NATIVE_FORT_ASSET_ID,
 };
 
+/// Computes the canonical FIP-4 4-byte method selector: `SHA3-256(UTF8(signature))[0..4]`.
+pub fn fip4_selector(signature: &str) -> [u8; 4] {
+    let digest = sha3_256(signature.as_bytes());
+    [digest[0], digest[1], digest[2], digest[3]]
+}
+
+/// Computes the canonical FRC-165 4-byte interface ID (bitwise XOR of all member FIP-4 selectors).
+pub fn frc165_interface_id(signatures: &[&str]) -> [u8; 4] {
+    let mut id = [0u8; 4];
+    for sig in signatures {
+        let sel = fip4_selector(sig);
+        for i in 0..4 {
+            id[i] ^= sel[i];
+        }
+    }
+    id
+}
+
+/// Derives the contract-scoped 32-byte `caller_tag` passed to `solid:chain-ctx::caller_tag()`
+/// for a public ML-DSA-65 account calling `contract_addr`.
+pub fn derive_public_caller_tag(sender: &Address, contract: &Address) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(84);
+    buf.extend_from_slice(b"fort:pub-calltag:v1:");
+    buf.extend_from_slice(sender.as_bytes());
+    buf.extend_from_slice(contract.as_bytes());
+    sha3_256(&buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

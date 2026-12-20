@@ -651,24 +651,27 @@ async fn main() -> Result<()> {
                         node.submit_tx(deploy_tx)?;
                         let blk = node.produce_block_now().await?;
                         if let Some(addr) = blk.receipts[0].deployed_contract {
-                            // Initialize FIR1 ("Fortitude Test Token", "tFIR1", 18 decimals, 1,000 tFIR1 faucet drip, 2-block cooldown)
+                            // 1. Initialize core FRC-20 ("Fortitude Test Token", "tFRC20", 18 decimals, SVG iconUrl, 1M initial supply)
                             let mut init_pl = Vec::new();
-                            init_pl.push(0x00);
+                            init_pl.extend_from_slice(&fort_crypto::fip4_selector(
+                                "init(string,string,u8,string,u128,tag32)",
+                            ));
                             let name = b"Fortitude Test Token";
-                            init_pl.push(name.len() as u8);
+                            init_pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
                             init_pl.extend_from_slice(name);
-                            let sym = b"tFIR1";
-                            init_pl.push(sym.len() as u8);
+                            let sym = b"tFRC20";
+                            init_pl.extend_from_slice(&(sym.len() as u16).to_le_bytes());
                             init_pl.extend_from_slice(sym);
                             init_pl.push(18u8); // decimals
+                            let icon_url = b"https://fortitude.grexie.com/tokens/tfrc20.svg";
+                            init_pl.extend_from_slice(&(icon_url.len() as u16).to_le_bytes());
+                            init_pl.extend_from_slice(icon_url);
                             init_pl.extend_from_slice(
                                 &1_000_000_000_000_000_000_000_000u128.to_le_bytes(),
-                            ); // 1M tFIR1
-                            init_pl.extend_from_slice(faucet_kp.address().as_bytes());
-                            init_pl.extend_from_slice(
-                                &1_000_000_000_000_000_000_000u128.to_le_bytes(),
-                            ); // 1,000 tFIR1 drip
-                            init_pl.extend_from_slice(&2u64.to_le_bytes()); // 2-block cooldown
+                            ); // 1M tFRC20
+                            let holder_tag =
+                                fort_crypto::derive_public_caller_tag(&faucet_kp.address(), &addr);
+                            init_pl.extend_from_slice(&holder_tag);
                             let init_tx = TxEnvelope::sign_public(
                                 TxBody {
                                     chain_id: node.chain_id(),
@@ -687,8 +690,36 @@ async fn main() -> Result<()> {
                             )?;
                             node.submit_tx(init_tx)?;
                             let _ = node.produce_block_now().await?;
+
+                            // 2. Configure separate non-standard Testnet Faucet extension (1,000 tFRC20 drip, 2-block cooldown)
+                            let mut cfg_pl = Vec::with_capacity(28);
+                            cfg_pl.extend_from_slice(&fort_crypto::fip4_selector(
+                                "configureFaucet(u128,u64)",
+                            ));
+                            cfg_pl.extend_from_slice(
+                                &1_000_000_000_000_000_000_000u128.to_le_bytes(),
+                            ); // 1,000 tFRC20
+                            cfg_pl.extend_from_slice(&2u64.to_le_bytes());
+                            let cfg_tx = TxEnvelope::sign_public(
+                                TxBody {
+                                    chain_id: node.chain_id(),
+                                    gas_limit: 1_500_000,
+                                    gas_price: 100,
+                                    read_set: vec![],
+                                    write_set: vec![],
+                                    kind: TxKind::Public(PublicTxBody {
+                                        nonce: 2,
+                                        to: Some(addr),
+                                        value: 0,
+                                        data: cfg_pl,
+                                    }),
+                                },
+                                &faucet_kp,
+                            )?;
+                            node.submit_tx(cfg_tx)?;
+                            let _ = node.produce_block_now().await?;
                             tracing::info!(
-                                "Deployed & initialized genesis FIR1 token at {}",
+                                "Deployed & initialized genesis FRC-20 (tFRC20) + testnet faucet ext at {}",
                                 addr.to_bech32m()
                             );
                             fir1_addr = Some(addr);

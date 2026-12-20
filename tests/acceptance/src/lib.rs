@@ -1705,19 +1705,45 @@ mod tests {
         );
         assert!(s3_req.headers().get("authorization").is_some());
 
-        // Initialize FIR1 contract (opcode 0x00)
-        let mut init_pl = vec![0x00u8];
+        // Verify FIP-4 4-byte SHA3-256 selectors & FRC-165 interface IDs are 1-for-1 reproducible!
+        assert_eq!(fort_crypto::fip4_selector("supportsInterface(bytes4)"), [0x80, 0xad, 0xa4, 0x1b]);
+        assert_eq!(fort_crypto::fip4_selector("name()"), [0x07, 0xba, 0x2a, 0x17]);
+        assert_eq!(fort_crypto::fip4_selector("symbol()"), [0x23, 0x17, 0x82, 0xd8]);
+        assert_eq!(fort_crypto::fip4_selector("iconUrl()"), [0x2a, 0xd3, 0x97, 0xd8]);
+        assert_eq!(fort_crypto::fip4_selector("transfer(tag32,u128)"), [0x83, 0xaa, 0xc7, 0x9f]);
+        assert_eq!(
+            fort_crypto::frc165_interface_id(&[
+                "name()",
+                "symbol()",
+                "decimals()",
+                "iconUrl()",
+                "totalSupply()",
+                "balanceOf(tag32)",
+                "transfer(tag32,u128)",
+                "approve(tag32,u128)",
+                "allowance(tag32,tag32)",
+                "transferFrom(tag32,tag32,u128)",
+            ]),
+            [0x78, 0x6f, 0xdb, 0x69]
+        );
+
+        // Initialize core FRC-20 contract (FIP-4 selector `init(string,string,u8,string,u128,tag32)`)
+        let mut init_pl = Vec::new();
+        init_pl.extend_from_slice(&fort_crypto::fip4_selector(
+            "init(string,string,u8,string,u128,tag32)",
+        ));
         let name = b"Fortitude Test Token";
-        init_pl.push(name.len() as u8);
+        init_pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
         init_pl.extend_from_slice(name);
-        let sym = b"tFIR1";
-        init_pl.push(sym.len() as u8);
+        let sym = b"tFRC20";
+        init_pl.extend_from_slice(&(sym.len() as u16).to_le_bytes());
         init_pl.extend_from_slice(sym);
         init_pl.push(18u8);
+        let icon_url = b"https://fortitude.grexie.com/tokens/tfrc20.svg";
+        init_pl.extend_from_slice(&(icon_url.len() as u16).to_le_bytes());
+        init_pl.extend_from_slice(icon_url);
         init_pl.extend_from_slice(&1_000_000u128.to_le_bytes());
         init_pl.extend_from_slice(&[0xAA; 32]); // initial holder tag
-        init_pl.extend_from_slice(&1_000u128.to_le_bytes()); // faucet drip = 1,000
-        init_pl.extend_from_slice(&1u64.to_le_bytes()); // 1-block cooldown
         let init_tx = TxEnvelope::sign_public(
             TxBody {
                 chain_id: DEFAULT_CHAIN_ID,
@@ -1737,9 +1763,75 @@ mod tests {
         .unwrap();
         root1.submit_tx(init_tx).unwrap();
         let b2 = root1.produce_block_now().await.unwrap();
-        assert!(b2.receipts[0].success, "FIR1 init failed: {}", b2.receipts[0].status);
+        assert!(b2.receipts[0].success, "FRC-20 init failed: {}", b2.receipts[0].status);
 
-        // 3. Testnet Faucet drip for FIR1 + FORT!
+        // Verify FRC-165 supportsInterface(0x786fdb69) == true and iconUrl() returns SVG URL!
+        let mut sup_pl = Vec::from(fort_crypto::fip4_selector("supportsInterface(bytes4)"));
+        sup_pl.extend_from_slice(&[0x78, 0x6f, 0xdb, 0x69]);
+        let sup_tx = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 1_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 2,
+                    to: Some(fir1_addr),
+                    value: 0,
+                    data: sup_pl,
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        let icon_tx = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 1_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 3,
+                    to: Some(fir1_addr),
+                    value: 0,
+                    data: Vec::from(fort_crypto::fip4_selector("iconUrl()")),
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        // Configure separate non-standard Testnet Faucet extension (`configureFaucet(u128,u64)`)
+        let mut cfg_pl = Vec::from(fort_crypto::fip4_selector("configureFaucet(u128,u64)"));
+        cfg_pl.extend_from_slice(&1_000u128.to_le_bytes());
+        cfg_pl.extend_from_slice(&1u64.to_le_bytes());
+        let cfg_tx = TxEnvelope::sign_public(
+            TxBody {
+                chain_id: DEFAULT_CHAIN_ID,
+                gas_limit: 1_000_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    nonce: 4,
+                    to: Some(fir1_addr),
+                    value: 0,
+                    data: cfg_pl,
+                }),
+            },
+            &deployer,
+        )
+        .unwrap();
+        root1.submit_tx(sup_tx).unwrap();
+        root1.submit_tx(icon_tx).unwrap();
+        root1.submit_tx(cfg_tx).unwrap();
+        let b_meta = root1.produce_block_now().await.unwrap();
+        assert_eq!(b_meta.receipts[0].output, vec![1u8], "FRC-165 must report FRC-20 support");
+        assert_eq!(&b_meta.receipts[1].output[2..], icon_url, "iconUrl() must return SVG URL");
+        assert!(b_meta.receipts[2].success, "configureFaucet failed");
+
+        // 3. Testnet Faucet drip for FRC-20 + FORT!
         let faucet = TestnetFaucet::new(
             root1.clone(),
             FaucetConfig {
@@ -1755,7 +1847,7 @@ mod tests {
             .drip(
                 "127.0.0.1",
                 fort_node::FaucetRequest {
-                    asset: "FIR1".into(),
+                    asset: "FRC20".into(),
                     address: None,
                     owner_tag_hex: Some(hex::encode(alice_tag)),
                     shielded_address: None,
@@ -1765,7 +1857,7 @@ mod tests {
             .unwrap();
         assert!(drip_resp.ok);
         let b3 = root1.produce_block_now().await.unwrap();
-        assert!(b3.receipts[0].success, "FIR1 faucet drip failed: {}", b3.receipts[0].status);
+        assert!(b3.receipts[0].success, "FRC-20 faucet drip failed: {}", b3.receipts[0].status);
         assert_eq!(b3.receipts[0].output, 1_000u128.to_le_bytes());
 
         // 4. Verify Consensus Upgradeability signaling quorum (`[U-01]`)!
@@ -1810,16 +1902,16 @@ mod tests {
         let synced_ckpt = bootstrap_from_quorum(&joiner, &peers, Some(&trusted), 2)
             .await
             .unwrap();
-        assert_eq!(synced_ckpt.height, 3);
-        assert_eq!(joiner.latest_height(), 3);
+        assert_eq!(synced_ckpt.height, 4);
+        assert_eq!(joiner.latest_height(), 4);
         assert_eq!(
             joiner.state_roots().unwrap(),
             root1.state_roots().unwrap()
         );
 
-        // Joiner can IMMEDIATELY start producing block #4 from quorum state!
+        // Joiner can IMMEDIATELY start producing block #5 from quorum state!
         let b4 = joiner.produce_block_now().await.unwrap();
-        assert_eq!(b4.header.height, 4);
+        assert_eq!(b4.header.height, 5);
 
         sync1.shutdown().await;
         sync2.shutdown().await;
