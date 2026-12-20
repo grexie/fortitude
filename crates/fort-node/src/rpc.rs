@@ -158,6 +158,7 @@ struct RpcRuntimePolicy {
     allowed_api_keys: HashSet<String>,
     faucet: Option<TestnetFaucet>,
     upstream_sync_peers: Vec<String>,
+    ws_sem: Arc<Semaphore>,
 }
 
 pub struct RpcServerHandle {
@@ -236,6 +237,7 @@ pub async fn start_rpc_server(
         allowed_api_keys: queue_cfg.allowed_api_keys.into_iter().collect(),
         faucet: queue_cfg.faucet,
         upstream_sync_peers: queue_cfg.upstream_sync_peers,
+        ws_sem: Arc::new(Semaphore::new(256)),
     });
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -276,7 +278,7 @@ pub async fn start_rpc_server(
                         let mut builder = http1::Builder::new();
                         builder.timer(hyper_util::rt::TokioTimer::new());
                         builder.header_read_timeout(std::time::Duration::from_secs(5));
-                        let _ = builder.serve_connection(io, svc).await;
+                        let _ = builder.serve_connection(io, svc).with_upgrades().await;
                     });
                 }
             }
@@ -347,6 +349,14 @@ async fn handle_request(
             StatusCode::OK,
             json!({ "ok": true, "service": "fort-node-rpc", "version": "0.1.2" }),
         );
+    }
+
+    // Upgrade WebSocket connections on the EXACT same HTTP RPC path (`/` or `/rpc`, plus `/ws` alias).
+    if method == Method::GET
+        && (path == "/" || path == "/rpc" || path == "/ws")
+        && is_websocket_upgrade(&req)
+    {
+        return handle_ws_upgrade(req, node, policy);
     }
 
     if method == Method::GET && path == "/faucet/info" {
@@ -715,4 +725,121 @@ async fn dispatch_json_rpc(
         }
         other => Err(format!("unknown RPC method: {other}")),
     }
+}
+
+fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
+    let has_upgrade = req
+        .headers()
+        .get(http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    has_upgrade && req.headers().contains_key("sec-websocket-key")
+}
+
+fn handle_ws_upgrade(
+    req: Request<Incoming>,
+    node: FortNode,
+    policy: Arc<RpcRuntimePolicy>,
+) -> Response<Full<Bytes>> {
+    let Some(ws_key) = req
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+    else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "missing Sec-WebSocket-Key header" }),
+        );
+    };
+
+    let Ok(ws_permit) = policy.ws_sem.clone().try_acquire_owned() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "websocket subscriber capacity reached; retry shortly" }),
+        );
+    };
+
+    let accept_key =
+        tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
+    let mut rx = node.subscribe_blocks();
+    let head_json = node
+        .current_head_event()
+        .ok()
+        .and_then(|ev| serde_json::to_string(&ev).ok());
+
+    tokio::spawn(async move {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{protocol::Role, Message};
+
+        let _permit = ws_permit;
+        let Ok(upgraded) = hyper::upgrade::on(req).await else {
+            return;
+        };
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            TokioIo::new(upgraded),
+            Role::Server,
+            None,
+        )
+        .await;
+
+        if let Some(text) = head_json {
+            if ws.send(Message::Text(text.into())).await.is_err() {
+                return;
+            }
+        }
+
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(25));
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if ws.send(Message::Ping(Bytes::new())).await.is_err() {
+                        break;
+                    }
+                }
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(block_ev) => {
+                            if let Ok(text) = serde_json::to_string(&block_ev) {
+                                if ws.send(Message::Text(text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(head) = node.current_head_event() {
+                                if let Ok(text) = serde_json::to_string(&head) {
+                                    if ws.send(Message::Text(text.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                incoming = ws.next() => {
+                    match incoming {
+                        Some(Ok(Message::Ping(data))) => {
+                            if ws.send(Message::Pong(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(http::header::UPGRADE, "websocket")
+        .header(http::header::CONNECTION, "Upgrade")
+        .header("sec-websocket-accept", accept_key)
+        .body(Full::new(Bytes::new()))
+        .unwrap()
 }

@@ -74,6 +74,19 @@ struct BlockHistory {
     receipt_order: VecDeque<[u8; 32]>,
 }
 
+/// Real-time chain head/block event pushed to WebSocket (`/ws`) subscribers.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BlockEvent {
+    pub event: &'static str,
+    pub chain_id: u64,
+    pub height: u64,
+    pub state_root: String,
+    pub accounts_root: String,
+    pub note_root: String,
+    pub nullifier_root: String,
+    pub tx_count: usize,
+}
+
 /// Phase 1 Proof-of-Authority deterministic Fortitude node with bounded & authenticated mempool,
 /// parallel scheduler, shielded note pool, bounded history rings, and 250ms–500ms block production.
 #[derive(Clone)]
@@ -86,6 +99,7 @@ pub struct FortNode {
     fee_market: Arc<RwLock<LocalFeeMarket>>,
     history: Arc<RwLock<BlockHistory>>,
     last_wave_stats: Arc<RwLock<(usize, usize)>>,
+    events_tx: tokio::sync::broadcast::Sender<BlockEvent>,
 }
 
 impl FortNode {
@@ -119,7 +133,29 @@ impl FortNode {
                 receipt_order: VecDeque::new(),
             })),
             last_wave_stats: Arc::new(RwLock::new((0, 0))),
+            events_tx: tokio::sync::broadcast::channel(128).0,
         }
+    }
+
+    /// Subscribes to real-time `BlockEvent` notifications for WebSocket clients.
+    pub fn subscribe_blocks(&self) -> tokio::sync::broadcast::Receiver<BlockEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Returns a snapshot `BlockEvent` describing the current finalized chain tip.
+    pub fn current_head_event(&self) -> Result<BlockEvent> {
+        let roots = self.provider.state_roots()?;
+        let height = self.latest_height();
+        Ok(BlockEvent {
+            event: "head",
+            chain_id: self.config.chain_id,
+            height,
+            state_root: hex::encode(roots.state_root),
+            accounts_root: hex::encode(roots.accounts_root),
+            note_root: hex::encode(roots.note_root),
+            nullifier_root: hex::encode(roots.nullifier_root),
+            tx_count: 0,
+        })
     }
 
     pub fn protocol_schedule(&self) -> &ProtocolSchedule {
@@ -176,10 +212,26 @@ impl FortNode {
     ) -> Result<()> {
         self.provider
             .import_snapshot_verified(snapshot, checkpoint.roots)?;
-        let mut hist = self.history.write().unwrap();
-        hist.latest_height = checkpoint.height;
-        hist.last_block_hash = checkpoint.block_hash;
-        hist.last_timestamp_ms = Some(checkpoint.timestamp_ms);
+        let prev_height = {
+            let mut hist = self.history.write().unwrap();
+            let prev = hist.latest_height;
+            hist.latest_height = checkpoint.height;
+            hist.last_block_hash = checkpoint.block_hash;
+            hist.last_timestamp_ms = Some(checkpoint.timestamp_ms);
+            prev
+        };
+        if checkpoint.height > prev_height {
+            let _ = self.events_tx.send(BlockEvent {
+                event: "block",
+                chain_id: self.config.chain_id,
+                height: checkpoint.height,
+                state_root: hex::encode(checkpoint.roots.state_root),
+                accounts_root: hex::encode(checkpoint.roots.accounts_root),
+                note_root: hex::encode(checkpoint.roots.note_root),
+                nullifier_root: hex::encode(checkpoint.roots.nullifier_root),
+                tx_count: 0,
+            });
+        }
         Ok(())
     }
 
@@ -515,6 +567,16 @@ impl FortNode {
                 }
             }
         }
+        let _ = self.events_tx.send(BlockEvent {
+            event: "block",
+            chain_id: self.config.chain_id,
+            height,
+            state_root: hex::encode(block.header.state_root),
+            accounts_root: hex::encode(block.header.accounts_root),
+            note_root: hex::encode(block.header.note_root),
+            nullifier_root: hex::encode(block.header.nullifier_root),
+            tx_count: block.txs.len(),
+        });
         Ok(block)
     }
 

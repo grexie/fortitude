@@ -19,7 +19,7 @@ pub use archive::{
 };
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;
-pub use node::{BlockProducerHandle, FortNode, NodeConfig};
+pub use node::{BlockEvent, BlockProducerHandle, FortNode, NodeConfig};
 pub use p2p::{
     finalize_p2p_handshake, initiate_p2p_handshake, respond_p2p_handshake,
     CompactBlockAnnouncement, P2pAccept, P2pFrame, P2pHello, P2pSessionKey, P2pTransportChannel,
