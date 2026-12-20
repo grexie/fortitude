@@ -1,5 +1,37 @@
 package solid:crypto-pq@0.1.0;
 
+/// Canonical fixed-width integer types up to 256-bit (little-endian 64-bit limbs,
+/// deterministic across all CPU architectures with zero floating-point representation).
+interface types {
+    /// Unsigned 128-bit integer (little-endian: lo + hi * 2^64).
+    record uint128 {
+        lo: u64,
+        hi: u64,
+    }
+
+    /// Signed two's-complement 128-bit integer (little-endian: lo + hi * 2^64).
+    record int128 {
+        lo: u64,
+        hi: s64,
+    }
+
+    /// Unsigned 256-bit integer (little-endian limbs l0..l3, 32 bytes LE).
+    record uint256 {
+        l0: u64,
+        l1: u64,
+        l2: u64,
+        l3: u64,
+    }
+
+    /// Signed two's-complement 256-bit integer (little-endian limbs l0..l2 unsigned, l3 signed).
+    record int256 {
+        l0: u64,
+        l1: u64,
+        l2: u64,
+        l3: s64,
+    }
+}
+
 /// Host-accelerated, fuel-metered NIST Post-Quantum cryptography & privacy primitives.
 interface primitives {
     /// Computes SHA3-256 digest (32 bytes).

@@ -621,10 +621,10 @@ async fn main() -> Result<()> {
                 if peers.is_empty() {
                     node.credit_genesis_account(
                         faucet_kp.address(),
-                        1_000_000_000_000_000_000_000,
+                        1_000_000_000_000_000_000_000_000,
                     )?;
                     tracing::info!(
-                        "Credited genesis faucet account {} with 1,000 FORT",
+                        "Credited genesis faucet account {} with 1,000,000 FORT (18 decimals)",
                         faucet_kp.address().to_bech32m()
                     );
                 }
@@ -651,10 +651,10 @@ async fn main() -> Result<()> {
                         node.submit_tx(deploy_tx)?;
                         let blk = node.produce_block_now().await?;
                         if let Some(addr) = blk.receipts[0].deployed_contract {
-                            // 1. Initialize core FRC-20 ("Fortitude Test Token", "tFRC20", 18 decimals, SVG iconUrl, 1M initial supply)
+                            // 1. Initialize core FRC-20 ("Fortitude Test Token", "tFRC20", 18 decimals, SVG iconUrl, 1M uint256 initial supply)
                             let mut init_pl = Vec::new();
                             init_pl.extend_from_slice(&fort_crypto::fip4_selector(
-                                "init(string,string,u8,string,u128,tag32)",
+                                "init(string,string,u8,string,uint256,tag32)",
                             ));
                             let name = b"Fortitude Test Token";
                             init_pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -666,9 +666,11 @@ async fn main() -> Result<()> {
                             let icon_url = b"https://fortitude.grexie.com/tokens/tfrc20.svg";
                             init_pl.extend_from_slice(&(icon_url.len() as u16).to_le_bytes());
                             init_pl.extend_from_slice(icon_url);
+                            // uint256 LE (32 bytes): 1,000,000 * 10^18
                             init_pl.extend_from_slice(
                                 &1_000_000_000_000_000_000_000_000u128.to_le_bytes(),
-                            ); // 1M tFRC20
+                            );
+                            init_pl.extend_from_slice(&[0u8; 16]);
                             let holder_tag =
                                 fort_crypto::derive_public_caller_tag(&faucet_kp.address(), &addr);
                             init_pl.extend_from_slice(&holder_tag);
@@ -691,14 +693,15 @@ async fn main() -> Result<()> {
                             node.submit_tx(init_tx)?;
                             let _ = node.produce_block_now().await?;
 
-                            // 2. Configure separate non-standard Testnet Faucet extension (1,000 tFRC20 drip, 2-block cooldown)
-                            let mut cfg_pl = Vec::with_capacity(28);
+                            // 2. Configure separate non-standard Testnet Faucet extension (1,000 tFRC20 uint256 drip, 2-block cooldown)
+                            let mut cfg_pl = Vec::with_capacity(44);
                             cfg_pl.extend_from_slice(&fort_crypto::fip4_selector(
-                                "configureFaucet(u128,u64)",
+                                "configureFaucet(uint256,u64)",
                             ));
                             cfg_pl.extend_from_slice(
                                 &1_000_000_000_000_000_000_000u128.to_le_bytes(),
-                            ); // 1,000 tFRC20
+                            );
+                            cfg_pl.extend_from_slice(&[0u8; 16]); // 1,000 tFRC20 (18 decimals, uint256 LE)
                             cfg_pl.extend_from_slice(&2u64.to_le_bytes());
                             let cfg_tx = TxEnvelope::sign_public(
                                 TxBody {
@@ -745,7 +748,7 @@ async fn main() -> Result<()> {
                         node.clone(),
                         FaucetConfig {
                             faucet_key: faucet_kp,
-                            fort_drip_amount: 10_000_000_000,
+                            fort_drip_amount: 10_000_000_000_000_000_000, // 10 FORT (18 decimals)
                             fir1_contract: fir1_addr,
                             cooldown: Duration::from_secs(30),
                             upstream_sync_peers: if role_norm == "rpc" {

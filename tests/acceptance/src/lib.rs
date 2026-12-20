@@ -1705,12 +1705,12 @@ mod tests {
         );
         assert!(s3_req.headers().get("authorization").is_some());
 
-        // Verify FIP-4 4-byte SHA3-256 selectors & FRC-165 interface IDs are 1-for-1 reproducible!
+        // Verify FIP-4 4-byte SHA3-256 uint256 selectors & FRC-165 interface IDs are 1-for-1 reproducible!
         assert_eq!(fort_crypto::fip4_selector("supportsInterface(bytes4)"), [0x80, 0xad, 0xa4, 0x1b]);
         assert_eq!(fort_crypto::fip4_selector("name()"), [0x07, 0xba, 0x2a, 0x17]);
         assert_eq!(fort_crypto::fip4_selector("symbol()"), [0x23, 0x17, 0x82, 0xd8]);
         assert_eq!(fort_crypto::fip4_selector("iconUrl()"), [0x2a, 0xd3, 0x97, 0xd8]);
-        assert_eq!(fort_crypto::fip4_selector("transfer(tag32,u128)"), [0x83, 0xaa, 0xc7, 0x9f]);
+        assert_eq!(fort_crypto::fip4_selector("transfer(tag32,uint256)"), [0x3b, 0x1f, 0x03, 0x3a]);
         assert_eq!(
             fort_crypto::frc165_interface_id(&[
                 "name()",
@@ -1719,18 +1719,18 @@ mod tests {
                 "iconUrl()",
                 "totalSupply()",
                 "balanceOf(tag32)",
-                "transfer(tag32,u128)",
-                "approve(tag32,u128)",
+                "transfer(tag32,uint256)",
+                "approve(tag32,uint256)",
                 "allowance(tag32,tag32)",
-                "transferFrom(tag32,tag32,u128)",
+                "transferFrom(tag32,tag32,uint256)",
             ]),
-            [0x78, 0x6f, 0xdb, 0x69]
+            [0xb0, 0x3c, 0x30, 0x88]
         );
 
-        // Initialize core FRC-20 contract (FIP-4 selector `init(string,string,u8,string,u128,tag32)`)
+        // Initialize core FRC-20 contract (FIP-4 selector `init(string,string,u8,string,uint256,tag32)`)
         let mut init_pl = Vec::new();
         init_pl.extend_from_slice(&fort_crypto::fip4_selector(
-            "init(string,string,u8,string,u128,tag32)",
+            "init(string,string,u8,string,uint256,tag32)",
         ));
         let name = b"Fortitude Test Token";
         init_pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -1743,6 +1743,7 @@ mod tests {
         init_pl.extend_from_slice(&(icon_url.len() as u16).to_le_bytes());
         init_pl.extend_from_slice(icon_url);
         init_pl.extend_from_slice(&1_000_000u128.to_le_bytes());
+        init_pl.extend_from_slice(&[0u8; 16]); // uint256 LE (32 bytes)
         init_pl.extend_from_slice(&[0xAA; 32]); // initial holder tag
         let init_tx = TxEnvelope::sign_public(
             TxBody {
@@ -1765,9 +1766,9 @@ mod tests {
         let b2 = root1.produce_block_now().await.unwrap();
         assert!(b2.receipts[0].success, "FRC-20 init failed: {}", b2.receipts[0].status);
 
-        // Verify FRC-165 supportsInterface(0x786fdb69) == true and iconUrl() returns SVG URL!
+        // Verify FRC-165 supportsInterface(0xb03c3088) == true and iconUrl() returns SVG URL!
         let mut sup_pl = Vec::from(fort_crypto::fip4_selector("supportsInterface(bytes4)"));
-        sup_pl.extend_from_slice(&[0x78, 0x6f, 0xdb, 0x69]);
+        sup_pl.extend_from_slice(&[0xb0, 0x3c, 0x30, 0x88]);
         let sup_tx = TxEnvelope::sign_public(
             TxBody {
                 chain_id: DEFAULT_CHAIN_ID,
@@ -1802,9 +1803,10 @@ mod tests {
             &deployer,
         )
         .unwrap();
-        // Configure separate non-standard Testnet Faucet extension (`configureFaucet(u128,u64)`)
-        let mut cfg_pl = Vec::from(fort_crypto::fip4_selector("configureFaucet(u128,u64)"));
+        // Configure separate non-standard Testnet Faucet extension (`configureFaucet(uint256,u64)`)
+        let mut cfg_pl = Vec::from(fort_crypto::fip4_selector("configureFaucet(uint256,u64)"));
         cfg_pl.extend_from_slice(&1_000u128.to_le_bytes());
+        cfg_pl.extend_from_slice(&[0u8; 16]); // uint256 LE (32 bytes)
         cfg_pl.extend_from_slice(&1u64.to_le_bytes());
         let cfg_tx = TxEnvelope::sign_public(
             TxBody {
@@ -1858,7 +1860,9 @@ mod tests {
         assert!(drip_resp.ok);
         let b3 = root1.produce_block_now().await.unwrap();
         assert!(b3.receipts[0].success, "FRC-20 faucet drip failed: {}", b3.receipts[0].status);
-        assert_eq!(b3.receipts[0].output, 1_000u128.to_le_bytes());
+        let mut expected_u256 = [0u8; 32];
+        expected_u256[..16].copy_from_slice(&1_000u128.to_le_bytes());
+        assert_eq!(b3.receipts[0].output, expected_u256);
 
         // 4. Verify Consensus Upgradeability signaling quorum (`[U-01]`)!
         let mut hdrs = vec![b1.header.clone(), b2.header.clone(), b3.header.clone()];

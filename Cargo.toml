@@ -6,6 +6,7 @@ members = [
     "crates/fort-vm",
     "crates/fort-node",
     "crates/fort-cli",
+    "crates/forc",
     "tests/acceptance",
 ]
 exclude = [

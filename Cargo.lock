@@ -803,6 +803,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "forc"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fort-crypto",
+ "fort-node",
+ "fort-state",
+ "fort-vm",
+ "hex",
+ "serde",
+ "serde_json",
+ "solid-pkg",
+ "tokio",
+ "wasm-encoder 0.261.0",
+ "wat",
+ "wit-component 0.261.0",
+ "wit-parser 0.261.0",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

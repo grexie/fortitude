@@ -1,0 +1,29 @@
+[package]
+name = "forc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Forlica (.for) smart contract compiler targeting deterministic integer-only Fortitude WASI Preview 2 contracts"
+
+[[bin]]
+name = "forc"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+fort-crypto.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+solid-pkg.workspace = true
+wat.workspace = true
+wasm-encoder = "0.261"
+wit-component = "0.261"
+wit-parser = "0.261"
+
+[dev-dependencies]
+fort-vm.workspace = true
+fort-state.workspace = true
+fort-node.workspace = true
+tokio.workspace = true
