@@ -129,6 +129,90 @@ pub struct PostVerifyJob {
     pub enqueued_at: Option<Instant>,
 }
 
+/// Fixed-width transport for isolated observations, separate from consensus.
+/// The outer header is not a source of authority for any chain decision.
+pub const OBSERVE_BYTES: usize = 4 + 1952 + 32 + 32 * 4 + 4 * 8 + FIP107_RESPONSE_BYTES;
+const OBSERVE_MAGIC: &[u8; 4] = b"FPO1";
+
+impl PostVerifyJob {
+    pub fn encode_observation(&self) -> Result<Vec<u8>, &'static str> {
+        validate_dimensions(self)?;
+        let mut out = Vec::with_capacity(OBSERVE_BYTES);
+        out.extend_from_slice(OBSERVE_MAGIC);
+        out.extend_from_slice(&self.provider_pubkey);
+        out.extend_from_slice(&self.expected_comm_r.unwrap());
+        for index in self.region_indices.unwrap() {
+            out.extend_from_slice(&index.to_le_bytes());
+        }
+        for n in [
+            self.arrived_slot,
+            self.close_slot,
+            self.valid_opportunities as u64,
+            self.required_opportunities as u64,
+        ] {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        out.extend_from_slice(&self.response_bytes);
+        Ok(out)
+    }
+
+    pub fn decode_observation(mut data: &[u8]) -> Result<Self, &'static str> {
+        if data.len() != OBSERVE_BYTES || !data.starts_with(OBSERVE_MAGIC) {
+            return Err("invalid observation frame");
+        }
+        // Fixed header lengths are checked before advancing the slice.
+        fn take<const N: usize>(data: &mut &[u8]) -> [u8; N] {
+            let (field, rest) = data.split_at(N);
+            *data = rest;
+            field.try_into().unwrap()
+        }
+        data = &data[4..];
+        let provider_pubkey = take::<1952>(&mut data).to_vec();
+        let root = take(&mut data);
+        let indices = std::array::from_fn(|_| u32::from_le_bytes(take(&mut data)));
+        let mut next = || u64::from_le_bytes(take(&mut data));
+        let job = Self {
+            provider_pubkey,
+            expected_comm_r: Some(root),
+            region_indices: Some(indices),
+            arrived_slot: next(),
+            close_slot: next(),
+            valid_opportunities: usize::try_from(next()).map_err(|_| "count overflow")?,
+            required_opportunities: usize::try_from(next()).map_err(|_| "count overflow")?,
+            response_bytes: data.to_vec(),
+            enqueued_at: None,
+        };
+        validate_dimensions(&job)?;
+        Ok(job)
+    }
+}
+
+#[test]
+fn compact_observation_round_trip() {
+    let job = PostVerifyJob {
+        response_bytes: vec![31; FIP107_RESPONSE_BYTES],
+        provider_pubkey: vec![18; 1952],
+        expected_comm_r: Some([72; 32]),
+        region_indices: Some(std::array::from_fn(|i| i as u32 + 19)),
+        arrived_slot: 5,
+        close_slot: 60,
+        valid_opportunities: 23,
+        required_opportunities: 18,
+        enqueued_at: None,
+    };
+    let mut frame = job.encode_observation().unwrap();
+    assert_eq!(frame.len(), 192_998);
+    assert!(frame.len() < 192 * 1024);
+    let decoded = PostVerifyJob::decode_observation(&frame).unwrap();
+    assert_eq!(job_keys(&job).unwrap(), job_keys(&decoded).unwrap());
+    assert!(PostVerifyJob::decode_observation(&frame[1..]).is_err());
+    frame.push(0);
+    assert!(PostVerifyJob::decode_observation(&frame).is_err());
+    frame.pop();
+    frame[0] ^= 1;
+    assert!(PostVerifyJob::decode_observation(&frame).is_err());
+}
+
 /// Snapshot of asynchronous PoSt pipeline metrics.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PostPipelineStats {
@@ -418,8 +502,8 @@ impl PostAuditPipeline {
         Self {
             tx,
             shared,
-            max_queue_items: max_queue_items.min(cap),
-            max_queue_bytes: max_queue_bytes.min(DEFAULT_MAX_QUEUE_BYTES),
+            max_queue_items: cap,
+            max_queue_bytes: max_queue_bytes.clamp(FIP107_RESPONSE_BYTES, DEFAULT_MAX_QUEUE_BYTES),
             worker: Some(worker),
         }
     }
@@ -459,14 +543,13 @@ impl PostAuditPipeline {
             }
             st.stats.in_flight_items += 1;
             st.stats.in_flight_bytes += len;
+            st.stats.enqueued += 1;
         }
         match self.tx.try_send((job, ticket, Instant::now())) {
-            Ok(()) => {
-                self.shared.lock().unwrap().stats.enqueued += 1;
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(_) => {
                 let mut st = self.shared.lock().unwrap();
+                st.stats.enqueued -= 1;
                 st.stats.in_flight_items = st.stats.in_flight_items.saturating_sub(1);
                 st.stats.in_flight_bytes = st.stats.in_flight_bytes.saturating_sub(len);
                 st.stats.dropped_full += 1;
@@ -514,4 +597,30 @@ impl PostAuditPipeline {
         }
         Self::snapshot(&self.shared)
     }
+}
+
+#[tokio::test]
+async fn smallest_queue_accepts_one_complete_response() {
+    let pipe = PostAuditPipeline::start(0, 0);
+    assert_eq!(pipe.max_queue_items, 1);
+    assert_eq!(pipe.max_queue_bytes, FIP107_RESPONSE_BYTES);
+    let pending = pipe
+        .try_submit(PostVerifyJob {
+            response_bytes: vec![0; FIP107_RESPONSE_BYTES],
+            provider_pubkey: vec![0; 1952],
+            expected_comm_r: Some([0; 32]),
+            region_indices: Some(std::array::from_fn(|i| i as u32)),
+            arrived_slot: 3,
+            close_slot: 60,
+            valid_opportunities: 24,
+            required_opportunities: 18,
+            enqueued_at: None,
+        })
+        .unwrap();
+    assert_eq!(pending.await.unwrap().1, PostAuditOutcome::Invalid);
+    let stats = pipe.drain_and_shutdown().await;
+    assert_eq!(
+        (stats.enqueued, stats.invalid, stats.in_flight_items),
+        (1, 1, 0)
+    );
 }

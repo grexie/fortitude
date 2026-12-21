@@ -119,7 +119,7 @@ const MAX_CACHED_FINALITY_CERTS: usize = 256;
 
 struct BlockHistory {
     // Volatile. A durable tip alone is not evidence of a recent quorum poll.
-    quorum_observation: Option<(std::time::Instant, u64, [u8; 32])>,
+    quorum_observation: Option<(std::time::Instant, u64, [u8; 32], StateRoots)>,
     latest_height: u64,
     last_block_hash: [u8; 32],
     last_timestamp_ms: Option<u64>,
@@ -298,18 +298,31 @@ impl FortNode {
         if h.latest_height == ckpt.height && h.last_block_hash == ckpt.block_hash
             && h.finalized_height == ckpt.height && h.finalized_block_hash == ckpt.block_hash
         {
-            h.quorum_observation = Some((started, ckpt.height, ckpt.block_hash));
+            h.quorum_observation = Some((started, ckpt.height, ckpt.block_hash, ckpt.roots.clone()));
         }
     }
 
     /// Readiness is local routing state, independent of the block production rate.
-    pub fn rpc_ready(&self) -> bool {
+    fn observed_tip(&self) -> Option<(u64, StateRoots)> {
         let h = self.history.read().unwrap();
-        h.quorum_observation.is_some_and(|(when, height, hash)| {
-            when.elapsed() < std::time::Duration::from_secs(15)
-                && height == h.latest_height && height == h.finalized_height
-                && hash == h.last_block_hash && hash == h.finalized_block_hash
-                && h.history_synced_floor <= 1
+        let (when, height, hash, roots) = h.quorum_observation.as_ref()?;
+        (when.elapsed() < std::time::Duration::from_secs(15)
+            && *height == h.latest_height && *height == h.finalized_height
+            && *hash == h.last_block_hash && *hash == h.finalized_block_hash
+            && h.history_synced_floor <= 1).then(|| (*height, roots.clone()))
+    }
+
+    pub fn rpc_ready(&self) -> bool {
+        self.observed_tip().is_some()
+    }
+
+    pub(crate) fn ready_head(&self) -> Option<BlockEvent> {
+        let (height, roots) = self.observed_tip()?;
+        Some(BlockEvent {
+            event: "head", chain_id: self.chain_id(), height, finalized_height: height,
+            state_root: hex::encode(roots.state_root), accounts_root: hex::encode(roots.accounts_root),
+            note_root: hex::encode(roots.note_root), nullifier_root: hex::encode(roots.nullifier_root),
+            tx_count: 0,
         })
     }
 

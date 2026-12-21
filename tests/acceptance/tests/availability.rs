@@ -8,6 +8,7 @@ use fort_node::{
 };
 use fort_state::{SqliteStateProvider, StateProvider};
 use fort_vm::FortVm;
+use futures::StreamExt;
 use http_body_util::BodyExt;
 use std::{
     net::SocketAddr,
@@ -42,6 +43,62 @@ async fn get(addr: SocketAddr, path: &str, code: u16) -> serde_json::Value {
         .unwrap();
     assert_eq!(r.status().as_u16(), code, "{path}");
     serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+async fn probe_under_quota(node: &FortNode) {
+    let srv = start_rpc_server(
+        node.clone(),
+        local(),
+        RpcQueueConfig {
+            require_quorum_readiness: true,
+            trusted_proxy_networks: vec!["10.0.0.0/24".parse().unwrap()],
+            max_burst_per_client: 1,
+            burst_window_ms: 60000,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+    get(addr, "status", 200).await;
+    get(addr, "status", 429).await;
+    get(addr, "readyz", 200).await;
+    get(addr, "healthz", 200).await;
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Empty<bytes::Bytes>>();
+    for (xff, code) in [
+        ("192.0.2.1, 10.0.0.1", 200),
+        ("192.0.2.2, 10.0.0.1", 200),
+        ("192.0.2.9, 192.0.2.1, 10.0.0.1", 429),
+    ] {
+        let req = http::Request::builder()
+            .uri(format!("http://{addr}/status"))
+            .header("x-forwarded-for", xff)
+            .body(http_body_util::Empty::new())
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), code);
+        resp.into_body().collect().await.unwrap();
+    }
+    get(addr, "readyz", 200).await;
+    drop(client);
+    srv.shutdown().await;
+}
+
+async fn certified_event(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    height: u64,
+) {
+    let message = tokio::time::timeout(Duration::from_secs(4), socket.next())
+        .await
+        .expect("missing certified head")
+        .unwrap()
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+    assert_eq!(event["height"], height);
+    assert_eq!(event["finalized_height"], height);
 }
 
 #[tokio::test]
@@ -179,6 +236,14 @@ async fn scenario(lost: usize) {
         servers[0] = Some(s);
         roots[0] = Some((replacement, store));
     }
+    bootstrap_from_quorum(reader, &peers, Some(&roster), 2)
+        .await
+        .unwrap();
+    probe_under_quota(reader).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", rpc.local_addr()))
+        .await
+        .unwrap();
+    certified_event(&mut socket, 1).await;
     let producer = &roots[0].as_ref().unwrap().0;
     let tx = transfers::build_shielded_tx(
         producer,
@@ -198,6 +263,8 @@ async fn scenario(lost: usize) {
     bootstrap_from_quorum(reader, &ready, Some(&roster), 2)
         .await
         .unwrap();
+    certified_event(&mut socket, 2).await;
+    drop(socket);
     let cert = reader.latest_finality_certificate().unwrap();
     assert!(cert.verify(4099, reader.genesis_hash(), Some(&roster), 2));
     assert_eq!(cert.height, 2);
@@ -244,5 +311,5 @@ async fn scenario(lost: usize) {
     for srv in servers.into_iter().flatten() {
         srv.shutdown().await;
     }
-    println!("A18 local loss={} remaining_read_ms={read_ms} new_finality_ms={final_ms} rejoin_ms={} height=2 hash={} roots=4 receipts=2",lost+1,start.elapsed().as_millis(),hex::encode(cert.block_hash));
+    println!("A18 local probe_quota=ok websocket=certified loss={} remaining_read_ms={read_ms} new_finality_ms={final_ms} rejoin_ms={} height=2 hash={} roots=4 receipts=2",lost+1,start.elapsed().as_millis(),hex::encode(cert.block_hash));
 }

@@ -16,7 +16,7 @@ def resource(kind, **props):
 
 def template():
     params = {p: {"Type": "String", "MinLength": 1} for p in (
-        "Cluster ExecutionRole ReaderRole Image ArchiveBucket ArchivePrefix Peers Roster "
+        "Cluster TrustedProxyCidrs ExecutionRole ReaderRole Image ArchiveBucket ArchivePrefix Peers Roster "
         "Certificate PrivateZone OriginName IngressGroup ReaderGroup SubnetA SubnetB Vpc "
         "FileSystemA FileSystemB AccessPointA AccessPointB").split()}
     for name, typ in {"SubnetA": "Subnet", "SubnetB": "Subnet", "Vpc": "VPC",
@@ -34,6 +34,8 @@ def template():
         lb, tg, listener, task = (prefix + zone for prefix in ("Origin", "Targets", "Https", "Task"))
         resources[lb] = resource("ElasticLoadBalancingV2::LoadBalancer",
                                  Scheme="internal", Type="application",
+                                 LoadBalancerAttributes=[dict(Key="routing.http.xff_header_processing.mode", Value="append"),
+                                                         dict(Key="routing.http.xff_client_port.enabled", Value="false")],
                                  SecurityGroups=[ref("IngressGroup")],
                                  Subnets=[ref("SubnetA"), ref("SubnetB")])
         resources[tg] = resource("ElasticLoadBalancingV2::TargetGroup", VpcId=ref("Vpc"),
@@ -46,7 +48,8 @@ def template():
                                        SslPolicy="ELBSecurityPolicy-TLS13-1-2-2021-06",
                                        Certificates=[{"CertificateArn": ref("Certificate")}],
                                        DefaultActions=[{"Type": "forward", "TargetGroupArn": ref(tg)}])
-        env = {"FORT_BOOTSTRAP_PEERS": ref("Peers"), "FORT_TRUSTED_VALIDATORS": ref("Roster"),
+        env = {"FORT_TRUSTED_PROXY_CIDRS": ref("TrustedProxyCidrs"),
+               "FORT_BOOTSTRAP_PEERS": ref("Peers"), "FORT_TRUSTED_VALIDATORS": ref("Roster"),
                "FORT_ARCHIVE_S3_BUCKET": ref("ArchiveBucket"), "FORT_ARCHIVE_S3_PREFIX": ref("ArchivePrefix"),
                "AWS_REGION": ref("AWS::Region")}
         container = dict(Name="reader", Image=ref("Image"), Essential=True, User="65532:65532",

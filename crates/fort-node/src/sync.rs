@@ -300,6 +300,7 @@ async fn handle_sync_req(
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
                 "role": "consensus-sync",
+                "chain_id": node.chain_id(),
                 "public_rpc": false,
                 "height": node.latest_height(),
                 "history_complete": node.is_history_complete(),
@@ -555,14 +556,22 @@ async fn handle_sync_req(
                 json!({ "error": "PoSt observation pipeline disabled" }),
             );
         };
-        let body = match Limited::new(req.into_body(), 1024 * 1024).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return json_resp(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": "post-observe payload too large" }),
-                );
-            }
+        use crate::post_pipeline::{PostVerifyJob, OBSERVE_BYTES};
+        // Reserve bounded parsing and ingress capacity independently of the
+        // verifier queue. A stalled observation cannot occupy every sync slot.
+        static INGRESS: Semaphore = Semaphore::const_new(4);
+        let Ok(permit) = INGRESS.try_acquire() else {
+            return json_resp(StatusCode::TOO_MANY_REQUESTS, json!({"error":"observation ingress busy"}));
+        };
+        let started = std::time::Instant::now();
+        let compact = req.headers().get(http::header::CONTENT_TYPE)
+            .is_some_and(|value| value == "application/octet-stream");
+        let limit = if compact { OBSERVE_BYTES } else { 1024 * 1024 };
+        let request = Limited::new(req.into_body(), limit).collect();
+        let body = match tokio::time::timeout(PEER_REQUEST_TIMEOUT, request).await {
+            Ok(Ok(c)) => c.to_bytes(),
+            Ok(Err(_)) => return json_resp(StatusCode::PAYLOAD_TOO_LARGE, json!({"error":"observation too large"})),
+            Err(_) => return json_resp(StatusCode::REQUEST_TIMEOUT, json!({"error":"observation body timed out"})),
         };
         #[derive(serde::Deserialize)]
         struct PostObserveReq {
@@ -575,34 +584,44 @@ async fn handle_sync_req(
             valid_opportunities: usize,
             required_opportunities: usize,
         }
-        let parsed: PostObserveReq = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": format!("invalid post-observe request: {e}") }),
-                );
+        let mut job = if compact {
+            match PostVerifyJob::decode_observation(&body) {
+                Ok(job) => { drop(permit); job }
+                Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error":e})),
+            }
+        } else {
+            // Compatibility with existing JSON clients. The permit stays with
+            // the parser even if the caller disconnects.
+            let parsed = tokio::task::spawn_blocking(move || {
+                let _guard = permit;
+                serde_json::from_slice::<PostObserveReq>(&body)
+            }).await;
+            let Ok(Ok(p)) = parsed else {
+                return json_resp(StatusCode::BAD_REQUEST, json!({"error":"invalid observation"}));
+            };
+            PostVerifyJob {
+                response_bytes: p.response_bytes, provider_pubkey: p.provider_pubkey,
+                expected_comm_r: p.expected_comm_r, region_indices: p.region_indices,
+                arrived_slot: p.arrived_slot, close_slot: p.close_slot,
+                valid_opportunities: p.valid_opportunities, required_opportunities: p.required_opportunities,
+                enqueued_at: None,
             }
         };
-        if parsed.expected_comm_r.is_none() || parsed.region_indices.is_none()
-            || parsed.response_bytes.len() != crate::post_pipeline::FIP107_RESPONSE_BYTES
-            || parsed.provider_pubkey.len() != 1952
+        if job.expected_comm_r.is_none() || job.region_indices.is_none()
+            || job.response_bytes.len() != crate::post_pipeline::FIP107_RESPONSE_BYTES
+            || job.provider_pubkey.len() != 1952
         {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error":"incomplete observation context"}));
         }
-        return match pipe.try_enqueue(crate::post_pipeline::PostVerifyJob {
-            response_bytes: parsed.response_bytes,
-            provider_pubkey: parsed.provider_pubkey,
-            expected_comm_r: parsed.expected_comm_r,
-            region_indices: parsed.region_indices,
-            arrived_slot: parsed.arrived_slot,
-            close_slot: parsed.close_slot,
-            valid_opportunities: parsed.valid_opportunities,
-            required_opportunities: parsed.required_opportunities,
-            enqueued_at: Some(std::time::Instant::now()),
-        }) {
-            Ok(digest) => json_resp(StatusCode::ACCEPTED, json!({ "digest": hex::encode(digest) })),
-            Err(e) => json_resp(StatusCode::TOO_MANY_REQUESTS, json!({ "error": e })),
+        job.enqueued_at = Some(started);
+        let pending = match pipe.try_submit(job) {
+            Ok(pending) => pending,
+            Err(e) => return json_resp(StatusCode::TOO_MANY_REQUESTS, json!({"error":e})),
+        };
+        return match tokio::time::timeout(PEER_REQUEST_TIMEOUT, pending).await {
+            Ok(Ok((digest, outcome))) => json_resp(StatusCode::ACCEPTED,
+                json!({"digest":hex::encode(digest), "outcome":outcome.as_str()})),
+            _ => json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"observation result unavailable"})),
         };
     }
 

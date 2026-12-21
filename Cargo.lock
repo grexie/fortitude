@@ -854,6 +854,7 @@ dependencies = [
  "solid-core",
  "solid-pkg",
  "tokio",
+ "tokio-tungstenite",
  "wat",
 ]
 

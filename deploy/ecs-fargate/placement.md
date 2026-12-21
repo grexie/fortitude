@@ -97,3 +97,14 @@ with the default 15-second lease on an isolated host. This local test removes
 each zone's processes, exits a child holding the primary store, checks lease
 expiry, signs a new shielded block after fencing, and verifies both receipts
 and rejoin. Record actual multi-zone and independent edge results separately.
+
+Supply `TrustedProxyCidrs` as a comma-separated list of CIDRs reserved
+for the ALB interfaces and the authorised edge hops. Use dedicated ingress
+subnets or individual /32 and /128 addresses. Never trust arbitrary clients,
+an entire shared VPC or a default route. The first public proxy must discard
+untrusted forwarding headers and set the client IP from its connection.
+Each subsequent proxy must append the peer IP without a port. Restrict
+network access to each hop. Both ALBs use append mode. The reader walks
+the chain from the right through trusted hops only. Ambiguous inputs fall
+back to the immediate peer. The bounded connection limit still covers the
+two probes, which do not consume client transaction quotas.

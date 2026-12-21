@@ -23,6 +23,58 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore};
 
+/// A network used exclusively by authenticated ingress proxies.
+/// Use narrow ranges and restrict origin access at the network boundary.
+#[derive(Clone, Copy, Debug)]
+pub struct ProxyNetwork {
+    address: IpAddr,
+    prefix: u32,
+}
+
+impl std::str::FromStr for ProxyNetwork {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (addr, bits) = text.trim().split_once('/').ok_or("expected proxy CIDR")?;
+        let address: IpAddr = addr.parse().map_err(|_| "invalid proxy address")?;
+        let prefix: u32 = bits.parse().map_err(|_| "invalid proxy prefix")?;
+        let width = if address.is_ipv4() { 32 } else { 128 };
+        if prefix == 0 || prefix > width {
+            return Err("invalid or unrestricted proxy network".into());
+        }
+        let aligned = match address {
+            IpAddr::V4(ip) => u32::from(ip).trailing_zeros() >= width - prefix,
+            IpAddr::V6(ip) => u128::from(ip).trailing_zeros() >= width - prefix,
+        };
+        if !aligned { return Err("proxy CIDR must have zero host bits".into()); }
+        Ok(Self { address, prefix })
+    }
+}
+
+impl ProxyNetwork {
+    fn contains(self, addr: IpAddr) -> bool {
+        match (self.address, addr) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros() >= self.prefix,
+            (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros() >= self.prefix,
+            _ => false,
+        }
+    }
+}
+
+/// Walk only the trusted suffix of an append-mode XFF chain. Untrusted
+/// prefixes cannot select a bucket. Ambiguous headers use the TCP peer.
+fn forwarded_client(peer: IpAddr, headers: &http::HeaderMap, trusted: impl Fn(IpAddr) -> bool) -> IpAddr {
+    if !trusted(peer) { return peer; }
+    let mut values = headers.get_all("x-forwarded-for").iter();
+    let Some(value) = values.next().and_then(|v| v.to_str().ok()) else { return peer };
+    if values.next().is_some() || value.len() > 1024 { return peer; }
+    for hop in value.rsplit(',').take(16) {
+        let Ok(addr) = hop.trim().parse::<IpAddr>() else { return peer };
+        let ip = addr.to_canonical();
+        if !trusted(ip) { return ip; }
+    }
+    peer
+}
+
 /// Per-IP / per-key bounded queue & burst rate configuration (mirrors `solid-daemon` backpressure).
 #[derive(Debug, Clone)]
 pub struct RpcQueueConfig {
@@ -42,6 +94,7 @@ pub struct RpcQueueConfig {
     pub enable_dev_produce_block: bool,
     /// Trusted reverse proxy peer IPs allowed to supply `X-Forwarded-For` (`[H-02]`).
     pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxy_networks: Vec<ProxyNetwork>,
     /// Pre-registered API keys allowed to claim a dedicated rate-limit bucket (`[H-02]`).
     /// Unregistered `X-API-Key` headers are ignored so attackers cannot rotate fake keys to bypass per-IP limits.
     pub allowed_api_keys: Vec<String>,
@@ -63,6 +116,7 @@ impl Default for RpcQueueConfig {
             max_concurrent_connections: 1_024,
             max_tracked_clients: 10_000,
             enable_dev_produce_block: false,
+            trusted_proxy_networks: Vec::new(),
             trusted_proxies: vec![
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -161,6 +215,7 @@ struct RpcRuntimePolicy {
     max_body_bytes: usize,
     enable_dev_produce_block: bool,
     trusted_proxies: HashSet<IpAddr>,
+    trusted_proxy_networks: Vec<ProxyNetwork>,
     allowed_api_keys: HashSet<String>,
     faucet: Option<TestnetFaucet>,
     upstream_sync_peers: Vec<String>,
@@ -259,6 +314,7 @@ pub async fn start_rpc_server(
         max_body_bytes: queue_cfg.max_body_bytes,
         enable_dev_produce_block: queue_cfg.enable_dev_produce_block,
         trusted_proxies: queue_cfg.trusted_proxies.into_iter().collect(),
+        trusted_proxy_networks: queue_cfg.trusted_proxy_networks,
         allowed_api_keys: queue_cfg.allowed_api_keys.into_iter().collect(),
         faucet: queue_cfg.faucet,
         upstream_sync_peers: queue_cfg.upstream_sync_peers,
@@ -324,6 +380,32 @@ async fn handle_request(
     limiter: Arc<BoundedQueueLimiter>,
     policy: Arc<RpcRuntimePolicy>,
 ) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+
+    // Probes stay under the connection limit but never consume a user
+    // bucket or compete for transaction worker permits.
+    if method == Method::GET && path == "/healthz" {
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "service": "fort-node-rpc",
+                "version": env!("CARGO_PKG_VERSION"),
+                "shielded_verifier": "winterfell-fri-stark-v2",
+            }),
+        );
+    }
+
+    if method == Method::GET && path == "/readyz" {
+        return match node.ready_head() {
+            Some(head) => json_response(StatusCode::OK,
+                json!({"ok":true, "chain_id":head.chain_id, "height":head.height})),
+            None => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"ok":false})),
+        };
+    }
+
     // Derive client bucket securely (`[H-02]`):
     // 1. Only honor `X-API-Key` if it is a pre-registered key in `allowed_api_keys`.
     // 2. Only honor `X-Forwarded-For` if `peer.ip()` is in `trusted_proxies`.
@@ -334,19 +416,13 @@ async fn handle_request(
         .and_then(|v| v.to_str().ok())
         .filter(|k| policy.allowed_api_keys.contains(*k))
         .map(|k| format!("key:{k}"))
-        .or_else(|| {
-            if policy.trusted_proxies.contains(&peer.ip()) {
-                req.headers()
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
-                    .and_then(|ip_s| ip_s.trim().parse::<IpAddr>().ok())
-                    .map(|ip| format!("ip:{ip}"))
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| format!("ip:{}", peer.ip()));
+        .unwrap_or_else(|| {
+            let ip = forwarded_client(peer.ip().to_canonical(), req.headers(), |ip| {
+                policy.trusted_proxies.contains(&ip)
+                    || policy.trusted_proxy_networks.iter().any(|net| net.contains(ip))
+            });
+            format!("ip:{ip}")
+        });
 
     let _permits = match limiter.try_acquire(&client_key) {
         Some(p) => p,
@@ -361,37 +437,13 @@ async fn handle_request(
         }
     };
 
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or("").to_string();
-
     if method == Method::OPTIONS {
         return json_response(StatusCode::OK, json!({ "ok": true }));
     }
 
-    if method == Method::GET && path == "/healthz" {
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "service": "fort-node-rpc",
-                "version": env!("CARGO_PKG_VERSION"),
-                "shielded_verifier": "winterfell-fri-stark-v2",
-            }),
-        );
-    }
-
-    // Gate requests as well as the health probe. A proxy can still route to
-    // an unhealthy backend if every target is unhealthy.
-    if (method == Method::GET && path == "/readyz") || policy.require_quorum_readiness {
-        if !node.rpc_ready() {
-            return json_response(StatusCode::SERVICE_UNAVAILABLE,
-                json!({"ok": false, "error": "waiting for current quorum and complete history"}));
-        }
-        if method == Method::GET && path == "/readyz" {
-            return json_response(StatusCode::OK,
-                json!({"ok": true, "chain_id": node.chain_id(), "height": node.finalized_height()}));
-        }
+    if policy.require_quorum_readiness && !node.rpc_ready() {
+        return json_response(StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok":false, "error":"waiting for current quorum and complete history"}));
     }
 
     // Upgrade WebSocket connections on the EXACT same HTTP RPC path (`/` or `/rpc`, plus `/ws` alias).
@@ -1193,11 +1245,6 @@ fn handle_ws_upgrade(
     let accept_key =
         tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
     let mut rx = node.subscribe_blocks();
-    let head_json = node
-        .current_head_event()
-        .ok()
-        .and_then(|ev| serde_json::to_string(&ev).ok());
-
     tokio::spawn(async move {
         use futures::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{protocol::Role, Message};
@@ -1213,7 +1260,14 @@ fn handle_ws_upgrade(
         )
         .await;
 
-        if let Some(text) = head_json {
+        let head = if policy.require_quorum_readiness {
+            let Some(ready) = node.ready_head() else { return };
+            Some(ready)
+        } else {
+            node.current_head_event().ok()
+        };
+        let mut sent = head.as_ref().map(|event| event.height);
+        if let Some(text) = head.and_then(|event| serde_json::to_string(&event).ok()) {
             if ws.send(Message::Text(text.into())).await.is_err() {
                 return;
             }
@@ -1225,7 +1279,13 @@ fn handle_ws_upgrade(
         loop {
             tokio::select! {
                 _ = ready_check.tick(), if policy.require_quorum_readiness => {
-                    if !node.rpc_ready() { break; }
+                    let Some(head) = node.ready_head() else { break };
+                    // A snapshot catch-up need not emit a delta broadcast.
+                    if sent != Some(head.height) {
+                        sent = Some(head.height);
+                        let Ok(text) = serde_json::to_string(&head) else { break };
+                        if ws.send(Message::Text(text.into())).await.is_err() { break; }
+                    }
                 }
                 _ = heartbeat.tick() => {
                     if ws.send(Message::Ping(Bytes::new())).await.is_err() {
@@ -1242,6 +1302,17 @@ fn handle_ws_upgrade(
                             retries += 1;
                         }
                         if !node.rpc_ready() { break; }
+                    }
+                    if policy.require_quorum_readiness {
+                        if matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; }
+                        // The queued event predates certificate persistence. Send
+                        // one current certified head, coalescing stale deltas.
+                        let Some(head) = node.ready_head() else { break };
+                        if sent == Some(head.height) { continue; }
+                        sent = Some(head.height);
+                        let Ok(text) = serde_json::to_string(&head) else { break };
+                        if ws.send(Message::Text(text.into())).await.is_err() { break; }
+                        continue;
                     }
                     match ev {
                         Ok(block_ev) => {
@@ -1285,4 +1356,25 @@ fn handle_ws_upgrade(
         .header("sec-websocket-accept", accept_key)
         .body(Full::new(Bytes::new()))
         .unwrap()
+}
+
+#[test]
+fn trusted_suffix_only_for_client_quota() {
+    let network: ProxyNetwork = "10.6.1.0/24".parse().unwrap();
+    let ipv6: ProxyNetwork = "2001:db8:1::/64".parse().unwrap();
+    for bad in ["0.0.0.0/0", "10.6.1.7/24", "10.6.1.0/33", "::/0", "::/129"] {
+        assert!(bad.parse::<ProxyNetwork>().is_err());
+    }
+    let peer = "10.6.1.2".parse().unwrap();
+    let client = "192.0.2.7".parse::<IpAddr>().unwrap();
+    let trusted = |ip| network.contains(ip) || ipv6.contains(ip);
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-forwarded-for", "192.0.2.8, 192.0.2.7, 2001:db8:1::7".parse().unwrap());
+    assert_eq!(forwarded_client(peer, &headers, trusted), client);
+    let outside = "10.6.2.1".parse().unwrap();
+    assert_eq!(forwarded_client(outside, &headers, trusted), outside);
+    headers.append("x-forwarded-for", "192.0.2.9".parse().unwrap());
+    assert_eq!(forwarded_client(peer, &headers, trusted), peer);
+    headers.insert("x-forwarded-for", "192.0.2.8, invalid".parse().unwrap());
+    assert_eq!(forwarded_client(peer, &headers, trusted), peer);
 }

@@ -17,6 +17,10 @@ class ReaderTopology(unittest.TestCase):
             self.assertEqual(volume["AuthorizationConfig"],
                              dict(IAM="ENABLED", AccessPointId=ref("AccessPoint"+z)))
             c, = task["ContainerDefinitions"]
+            env = {item["Name"]:item["Value"] for item in c["Environment"]}
+            self.assertEqual(env["FORT_TRUSTED_PROXY_CIDRS"], ref("TrustedProxyCidrs"))
+            attrs = res["Origin"+z]["Properties"]["LoadBalancerAttributes"]
+            self.assertIn(dict(Key="routing.http.xff_header_processing.mode", Value="append"),attrs)
             self.assertNotIn("Secrets", c)
             self.assertNotIn("--enable-faucet", c["Command"])
             self.assertIn("--require-quorum-readiness", c["Command"])

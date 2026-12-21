@@ -76,3 +76,25 @@ The latter runs three AB/BA repetitions on the same tree, with new queues
 for each arm. The first reads of each repetition can encounter cached data.
 Both use synthetic data and the observation hash. Only the macOS path
 requests F_NOCACHE. Neither test creates independent field observations.
+
+## Isolated observation transport
+
+Build the release CLI and run
+`python3 tools/check_observation.py target/release/fort`. This starts
+three disposable loopback validators with fresh local stores on Chain 4099.
+It checks 96 signed submissions over four alternating pairs and requires
+32 successful uncached verifications per node with no losses or pending work.
+The driver refuses a reported Chain 4080 or inconsistent chain IDs.
+Use it only on isolated test nodes. The probe measures HTTP checkpoint
+reads with prebuilt payloads and waits for completed verification.
+It cannot establish transaction finality, wide-area throughput or field time.
+
+The optional observation endpoint accepts JSON and a fixed 192,998-byte
+binary transport with media type `application/octet-stream`. The binary
+layout is ASCII `FPO1`, 1,952-byte key, 32-byte expected root, 32 ordered
+little-endian u32 region indices, four little-endian u64 values (arrival,
+close, valid opportunities, required opportunities), and the 190,850-byte
+signed response. The server replies with the window digest and outcome
+after the worker completes. A 202 status alone does not indicate acceptance
+of a proof. Only the observation context is supplied by this test client.
+The message cannot authorise any chain decision.

@@ -66,7 +66,8 @@ def checked_schedule(entries):
         if (case == "contiguous" and len(ranges) != 1) or (case == "dispersed" and len(ranges) < 2):
             raise ValueError("loss shape inconsistent with declared case")
         draw = None if entry["seed"] is None else region_draw(entry["seed"])
-        if entry["scheduled_indices"] != draw:
+        if (entry["scheduled_indices"] != draw or
+                (draw is not None and not indices_ok(entry["scheduled_indices"]))):
             raise ValueError("challenge differs from scheduled seed")
         hit = any(start < (i+1)*4096 and i*4096 < stop for start, stop in ranges for i in draw or [])
         if entry["hit"] is not hit:

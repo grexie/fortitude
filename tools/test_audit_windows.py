@@ -102,3 +102,12 @@ class WindowTests(unittest.TestCase):
             list(checked_schedule(schedule_for([observed])))
         healthy = dict(schedule_for([row(2, scheduled_indices=None)])[0], seed=None, lost_bytes=[])
         self.assertEqual(len(list(checked_schedule([healthy]))), 1)
+
+    def test_schedule_cannot_treat_booleans_as_indices(self):
+        from unittest.mock import patch
+        from audit_windows import checked_schedule
+        schedule = dict(schedule_for([row(7)])[0], seed="00"*32, lost_bytes=[])
+        schedule["scheduled_indices"][0] = False
+        with patch("audit_windows.region_draw", return_value=list(range(32))):
+            with self.assertRaises(ValueError):
+                list(checked_schedule([schedule]))
