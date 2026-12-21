@@ -1,0 +1,500 @@
+//! Slow sequential reference sealer. Use a fresh, private directory on a
+//! dedicated disk. There is no automatic pruning or replacement of prior files.
+mod possession;
+use super::*;
+pub use possession::Window;
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    path::Path,
+};
+
+fn file(root: &Path, name: &str) -> Result<File> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join(name))?)
+}
+fn read(f: &File, i: usize) -> Result<Node> {
+    let mut n = [0; 32];
+    f.read_exact_at(&mut n, (i as u64) * 32)?;
+    Ok(n)
+}
+struct Tree(Vec<File>);
+impl Tree {
+    fn build(
+        root: &Path,
+        name: &str,
+        leaves: File,
+        mut n: usize,
+        arity: usize,
+    ) -> Result<(Self, Node)> {
+        let mut files = vec![leaves];
+        while n > 1 {
+            let prev = files.last().unwrap();
+            prev.sync_all()?;
+            let mut next = file(root, &format!("{name}-{}", files.len()))?;
+            for i in (0..n).step_by(arity) {
+                let p = if arity == 2 {
+                    parent_d(read(prev, i)?, read(prev, i + 1)?)
+                } else {
+                    let mut v = [[0; 32]; 8];
+                    for (j, a) in v.iter_mut().enumerate() {
+                        *a = read(prev, i + j)?;
+                    }
+                    octary(&v)?
+                };
+                next.write_all(&p)?;
+            }
+            files.push(next);
+            n /= arity;
+        }
+        files.last().unwrap().sync_all()?;
+        let r = read(files.last().unwrap(), 0)?;
+        Ok((Self(files), r))
+    }
+    fn path(&self, mut i: usize) -> Result<Vec<[Node; 7]>> {
+        let mut path = vec![];
+        for f in &self.0[..self.0.len() - 1] {
+            let mut s = [[0; 32]; 7];
+            for (slot, pos) in (0..8).filter(|&j| j != i % 8).enumerate() {
+                s[slot] = read(f, (i / 8) * 8 + pos)?;
+            }
+            path.push(s);
+            i /= 8;
+        }
+        Ok(path)
+    }
+}
+
+pub struct Replica {
+    depth: usize,
+    labels: Vec<File>,
+    sources: Tree,
+    columns: Tree,
+    replicas: Tree,
+    statement: Statement,
+}
+impl Replica {
+    /// Requires about 489 GiB of scratch space plus the already packed input.
+    /// Caller authenticates the context and authorized comm_d before entry.
+    pub fn seal(root: &Path, context: [u8; 281], source: impl Read) -> Result<Self> {
+        Self::create(root, context, source, DEPTH)
+    }
+    fn create(
+        root: &Path,
+        context: [u8; 281],
+        mut source: impl Read,
+        depth: usize,
+    ) -> Result<Self> {
+        let mut statement = Statement {
+            context,
+            comm_c: [0; 32],
+            comm_r: [0; 32],
+            stage: Stage::Screen,
+        };
+        statement.draw(depth)?;
+        let n = 1usize << depth;
+        let mut data = file(root, "data")?;
+        for _ in 0..n {
+            let mut node = [0; 32];
+            source.read_exact(&mut node)?;
+            ensure!(
+                node[31] < 64 && (context[184] != 0 || node == [0; 32]),
+                "invalid packed data"
+            );
+            data.write_all(&node)?;
+        }
+        ensure!(source.read(&mut [0])? == 0, "extra source bytes");
+        let (sources, d) = Tree::build(root, "source", data, n, 2)?;
+        ensure!(context[217..249] == d, "assignment data mismatch");
+        let g = graph(depth)?;
+        let id = statement.replica();
+        let mut labels: Vec<File> = vec![];
+        for layer in 1..=LAYERS {
+            let mut current = file(root, &format!("layer-{layer}"))?;
+            for i in 0..n {
+                let mut header = [0; 64];
+                header[..32].copy_from_slice(&id);
+                header[32..36].copy_from_slice(&(layer as u32).to_be_bytes());
+                header[36..44].copy_from_slice(&(i as u64).to_be_bytes());
+                let mut sha = Sha256::new().chain_update(header);
+                if i != 0 {
+                    let mut indices = [0; 14];
+                    g.parents(i, &mut indices)?;
+                    let mut row = [[0; 32]; 14];
+                    let k = if layer == 1 { 6 } else { 14 };
+                    for j in 0..k {
+                        let f = if j < 6 { &current } else { &labels[layer - 2] };
+                        row[j] = read(f, indices[j] as usize)?;
+                    }
+                    for j in 0..TOTAL_PARENTS {
+                        Digest::update(&mut sha, row[j % k]);
+                    }
+                }
+                let mut node: Node = sha.finalize().into();
+                node[31] &= 63;
+                current.write_all(&node)?;
+            }
+            current.sync_all()?;
+            labels.push(current)
+        }
+        let mut c = file(root, "columns")?;
+        let mut r = file(root, "replica")?;
+        for i in 0..n {
+            let mut l = [[0; 32]; LAYERS];
+            for (j, f) in labels.iter().enumerate() {
+                l[j] = read(f, i)?
+            }
+            c.write_all(&column_hash(i as u32, &l)?)?;
+            r.write_all(
+                &(scalar(&read(&sources.0[0], i)?)? + scalar(&l[LAYERS - 1])?).to_bytes_le(),
+            )?;
+        }
+        let (columns, comm_c) = Tree::build(root, "column", c, n, 8)?;
+        let (replicas, comm_r) = Tree::build(root, "encoded", r, n, 8)?;
+        statement.comm_c = comm_c;
+        statement.comm_r = comm_r;
+        Ok(Self {
+            depth,
+            labels,
+            sources,
+            columns,
+            replicas,
+            statement,
+        })
+    }
+    pub fn statement(&self, stage: Stage) -> Statement {
+        Statement {
+            stage,
+            ..self.statement.clone()
+        }
+    }
+    fn column(&self, i: u32) -> Result<ColumnOpening> {
+        let mut labels = [[0; 32]; LAYERS];
+        for (j, f) in self.labels.iter().enumerate() {
+            labels[j] = read(f, i as usize)?;
+        }
+        Ok(ColumnOpening {
+            index: i,
+            labels,
+            path: self.columns.path(i as usize)?,
+        })
+    }
+    pub fn open(&self, stage: Stage) -> Result<Vec<Opening>> {
+        let g = graph(self.depth)?;
+        self.statement(stage)
+            .draw(self.depth)?
+            .0
+            .into_iter()
+            .map(|idx| {
+                let index = idx as usize;
+                let mut positions = [0; 14];
+                g.parents(index, &mut positions)?;
+                let parents = positions
+                    .iter()
+                    .map(|&p| self.column(p))
+                    .collect::<Result<Vec<_>>>()?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("parent count"))?;
+                let mut path = vec![];
+                for level in 0..self.depth {
+                    path.push(read(&self.sources.0[level], (index >> level) ^ 1)?);
+                }
+                Ok(Opening {
+                    column: self.column(idx)?,
+                    parents,
+                    data: read(&self.sources.0[0], index)?,
+                    source_path: path,
+                    encoded: read(&self.replicas.0[0], index)?,
+                    replica_path: self.replicas.path(index)?,
+                })
+            })
+            .collect()
+    }
+    /// Re-read and decode. Write only to a new quarantine file. The caller must
+    /// discard a partial stream on any error and authenticate the archive manifest.
+    pub fn recover(&self, mut sink: impl Write) -> Result<()> {
+        let mut frontier = vec![None; self.depth + 1];
+        for i in 0..(1usize << self.depth) {
+            let enc = scalar(&read(&self.replicas.0[0], i)?)?;
+            let key = scalar(&read(&self.labels[LAYERS - 1], i)?)?;
+            let mut data = (enc - key).to_bytes_le();
+            ensure!(data[31] < 64, "non-canonical decoded data");
+            sink.write_all(&data)?;
+            for entry in &mut frontier {
+                if let Some(left) = entry.take() {
+                    data = parent_d(left, data)
+                } else {
+                    *entry = Some(data);
+                    break;
+                }
+            }
+        }
+        ensure!(
+            frontier[self.depth].unwrap() == self.statement.context[217..249],
+            "failed recovered comm_d"
+        );
+        Ok(())
+    }
+}
+
+fn sized(root: &Path, name: &str, n: usize) -> Result<File> {
+    let path = root.join(name);
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "expected a regular file"
+    );
+    let f = File::open(path)?;
+    ensure!(f.metadata()?.len() == 32 * n as u64, "wrong store length");
+    Ok(f)
+}
+impl Tree {
+    fn reopen(
+        root: &Path,
+        first: &str,
+        prefix: &str,
+        mut n: usize,
+        arity: usize,
+        expected: Node,
+    ) -> Result<Self> {
+        let mut levels = vec![sized(root, first, n)?];
+        while n > 1 {
+            n /= arity;
+            levels.push(sized(root, &format!("{prefix}-{}", levels.len()), n)?);
+        }
+        ensure!(
+            read(levels.last().unwrap(), 0)? == expected,
+            "store root mismatch"
+        );
+        Ok(Self(levels))
+    }
+}
+
+/// Derived independently from the authenticated recovery plan and finalised
+/// registry. Heights here are block heights, not local seconds or epochs.
+pub struct Assignment {
+    pub context: [u8; 281],
+    pub lost_provider: Node,
+    pub detected_height: u64,
+    pub deadline_height: u64,
+}
+impl Replica {
+    /// Open in a private directory controlled by the verifier. Recheck both
+    /// proof stages against the same registration, then decode and authenticate
+    /// all bytes. The caller must validate the actual plan, authority, chain,
+    /// and receipt finality. This returns no permission to delete files.
+    pub fn audit_replacement(
+        root: &Path,
+        assignment: &Assignment,
+        committed: Statement,
+        screen: &[u8],
+        commit: &[u8],
+    ) -> Result<()> {
+        Self::check_replacement(root, assignment, committed, screen, commit, DEPTH)
+    }
+    fn check_replacement(
+        root: &Path,
+        assignment: &Assignment,
+        committed: Statement,
+        screen: &[u8],
+        commit: &[u8],
+        depth: usize,
+    ) -> Result<()> {
+        let ctx = committed.context;
+        ensure!(
+            ctx == assignment.context
+                && ctx[184] == 1
+                && ctx[72..104] != assignment.lost_provider
+                && ctx[249..] != [0; 32],
+            "invalid replacement assignment"
+        );
+        let Stage::Commit {
+            height, inclusion, ..
+        } = committed.stage
+        else {
+            anyhow::bail!("missing commit round")
+        };
+        ensure!(
+            height >= assignment.detected_height && inclusion <= assignment.deadline_height,
+            "repair outside deadline"
+        );
+        committed.draw(depth)?;
+        let n = 1usize << depth;
+        let labels = (1..=LAYERS)
+            .map(|i| sized(root, &format!("layer-{i}"), n))
+            .collect::<Result<Vec<_>>>()?;
+        let store = Self {
+            depth,
+            labels,
+            sources: Tree::reopen(root, "data", "source", n, 2, ctx[217..249].try_into()?)?,
+            columns: Tree::reopen(root, "columns", "column", n, 8, committed.comm_c)?,
+            replicas: Tree::reopen(root, "replica", "encoded", n, 8, committed.comm_r)?,
+            statement: committed,
+        };
+        for (stage, proof) in [
+            (Stage::Screen, screen),
+            (store.statement.stage.clone(), commit),
+        ] {
+            let opened = store.open(stage.clone())?;
+            encoding::verify(proof, store.statement(stage).authenticate(depth, &opened)?)?;
+        }
+        store.recover(std::io::sink())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    pub(super) fn input(depth: usize) -> ([u8; 281], Vec<u8>) {
+        let mut ctx = [1; 281];
+        ctx[40..72].copy_from_slice(&profile());
+        let mut leaves = vec![];
+        for i in 0..1u32 << depth {
+            let mut v: Node = Sha256::digest(i.to_le_bytes()).into();
+            v[31] &= 63;
+            leaves.push(v);
+        }
+        let raw = leaves.concat();
+        while leaves.len() > 1 {
+            leaves = leaves
+                .chunks_exact(2)
+                .map(|x| parent_d(x[0], x[1]))
+                .collect();
+        }
+        ctx[217..249].copy_from_slice(&leaves[0]);
+        (ctx, raw)
+    }
+    pub(super) struct Scratch(pub(super) std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn two_stages_and_recovery() -> Result<()> {
+        const SMALL: usize = 9;
+        let (ctx, raw) = input(SMALL);
+        let dir = std::env::temp_dir().join(format!("fort-sdr-{}-test", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let _guard = Scratch(dir.clone());
+        let start = Instant::now();
+        let store = Replica::create(&dir, ctx, raw.as_slice(), SMALL)?;
+        let screen = store.statement(Stage::Screen);
+        let a = store.open(Stage::Screen)?;
+        let ia = screen.authenticate(SMALL, &a)?;
+        let proof = encoding::prove(ia.clone())?;
+        encoding::verify(&proof, ia.clone())?;
+        assert!(screen.verify(&a, &proof).is_err());
+        let mut extra = proof.clone();
+        extra.push(0);
+        assert!(encoding::verify(&extra, ia.clone()).is_err());
+        let mut wrong = ia.clone();
+        wrong.transcript[0] ^= 1;
+        assert!(encoding::verify(&proof, wrong).is_err());
+        let commit = Stage::Commit {
+            height: 7,
+            delay: 4,
+            window: 5,
+            inclusion: 16,
+            beacon: [3; 32],
+        };
+        let stmt = store.statement(commit.clone());
+        let b = store.open(commit)?;
+        let ib = stmt.authenticate(SMALL, &b)?;
+        assert!(encoding::verify(&proof, ib.clone()).is_err());
+        let proof2 = encoding::prove(ib.clone())?;
+        encoding::verify(&proof2, ib)?;
+        for t in 0..9 {
+            let mut bad = b.clone();
+            match t {
+                0 => bad.swap(0, 1),
+                1 => bad[0].parents[1].index ^= 1,
+                2 => bad[0].parents[1].labels[1][1] ^= 1,
+                3 => bad[0].data[0] ^= 1,
+                4 => bad[0].column.labels[8][0] ^= 1,
+                5 => bad[0].encoded[0] ^= 1,
+                6 => bad[0].replica_path[0][0] = [255; 32],
+                7 => bad[0].source_path.truncate(1),
+                _ => bad.truncate(3),
+            }
+            assert!(stmt.authenticate(SMALL, &bad).is_err(), "mutation {t}");
+        }
+        let mut recovered = vec![];
+        store.recover(&mut recovered)?;
+        assert_eq!(raw, recovered);
+        eprintln!("isolated graph nodes=512 layers=11 bytes={} comm_d={} comm_c={} comm_r_last={} screen={} commit={} recovered={} elapsed_ms={}",raw.len(),hex::encode(&ctx[217..249]),hex::encode(stmt.comm_c),hex::encode(stmt.comm_r),proof.len(),proof2.len(),recovered.len(),start.elapsed().as_millis());
+        drop(store);
+        let mut plan = Assignment {
+            context: ctx,
+            lost_provider: [9; 32],
+            detected_height: 6,
+            deadline_height: 16,
+        };
+        let check = |p: &Assignment| {
+            Replica::check_replacement(&dir, p, stmt.clone(), &proof, &proof2, SMALL)
+        };
+        check(&plan)?;
+        eprintln!(
+            "replacement reopened and verified through both stages, elapsed_ms={} prune=false",
+            start.elapsed().as_millis()
+        );
+        plan.deadline_height = 15;
+        assert!(check(&plan).is_err());
+        plan.deadline_height = 16;
+        plan.lost_provider = [1; 32];
+        assert!(check(&plan).is_err());
+        plan.lost_provider = [9; 32];
+        plan.context[185] ^= 1;
+        assert!(check(&plan).is_err());
+        plan.context[185] ^= 1;
+        let replica = OpenOptions::new().write(true).open(dir.join("replica"))?;
+        // Index zero is never an admission draw. The full readback must still notice.
+        replica.write_all_at(&[255; 32], 0)?;
+        assert!(check(&plan).is_err());
+        replica.set_len(raw.len() as u64 - 1)?;
+        assert!(check(&plan).is_err());
+        Ok(())
+    }
+    #[test]
+    fn full_geometry_and_round_limits() -> Result<()> {
+        let g = graph(DEPTH)?;
+        let mut parents = [0; 14];
+        for i in [1, 2, 7340032, (1 << 30) - 1] {
+            g.parents(i, &mut parents)?;
+            assert!(parents[..6].iter().all(|&p| (p as usize) < i));
+            assert!(parents[6..].iter().all(|&p| p < 1 << 30));
+            eprintln!("graph depth=30 node={i} parents={parents:?}");
+        }
+        let (ctx, _) = input(9);
+        let mut st = Statement {
+            context: ctx,
+            comm_c: [1; 32],
+            comm_r: [2; 32],
+            stage: Stage::Screen,
+        };
+        assert_eq!(st.indices()?.len(), COUNT);
+        for (height, delay, window, inclusion) in [
+            (0, 0, 1, 1),
+            (0, 1, 0, 2),
+            (7, 4, 5, 11),
+            (7, 4, 5, 17),
+            (u64::MAX, 1, 2, 3),
+            (u64::MAX - 2, 1, 2, u64::MAX),
+        ] {
+            st.stage = Stage::Commit {
+                height,
+                delay,
+                window,
+                inclusion,
+                beacon: [1; 32],
+            };
+            assert!(st.indices().is_err());
+        }
+        Ok(())
+    }
+}

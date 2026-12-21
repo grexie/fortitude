@@ -25,6 +25,20 @@ def zero_event_upper(n):
     return -math.expm1(math.log(0.05) / n) if n else None
 
 
+def minimum_groups(target):
+    """Smallest independent zero-event group count strictly below target."""
+    return math.floor(math.log(0.05)/math.log1p(-target))+1
+
+
+def read_record(line):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("repeated JSON field")
+        return obj
+    return json.loads(line, object_pairs_hook=unique)
+
+
 def indices_ok(indices):
     return (isinstance(indices, list) and len(indices) == 32
             and all(type(i) is int and 0 <= i < 2**23 for i in indices)
@@ -118,8 +132,8 @@ def matched(rows, schedule):
 
 def new_class():
     return dict(sector_hours=0, valid=0, healthy_sector_hours=0, outages=0, false_faults=0,
-                healthy_misses=0, groups=set(), outcomes={k: 0 for k in sorted(OUTCOMES)},
-                loss={k: dict(valid_hits=0, timely=0, groups=set()) for k in LOSS})
+                healthy_misses=0, healthy_unassessed=0, groups=set(), outcomes={k: 0 for k in sorted(OUTCOMES)},
+                loss={k: dict(valid_hits=0, timely=0, unassessed=0, groups=set()) for k in LOSS})
 
 
 def summarize(rows, schedule):
@@ -135,11 +149,15 @@ def summarize(rows, schedule):
         s["outcomes"][r["outcome"]] += 1
         if r["case"] == "healthy":
             s["healthy_sector_hours"] += 1
+            if not r["valid"]:
+                s["healthy_unassessed"] += 1
             s["false_faults"] += r["fault"]
             if r["valid"]:
                 s["groups"].add(r["group"])
                 s["healthy_misses"] += r["outcome"] != "timely"
-        elif r["hit"] and r["valid"]:
+        elif not r["valid"]:
+            s["loss"][r["case"]]["unassessed"] += 1
+        elif r["hit"]:
             loss = s["loss"][r["case"]]
             loss["valid_hits"] += 1
             loss["groups"].add(r["group"])
@@ -148,12 +166,15 @@ def summarize(rows, schedule):
         raise ValueError("no field observations")
     for s in classes.values():
         s["healthy_groups"] = len(s.pop("groups"))
-        upper = (None if s["false_faults"] or s["healthy_misses"]
+        upper = (None if s["false_faults"] or s["healthy_misses"] or s["healthy_unassessed"]
                  else zero_event_upper(s["healthy_groups"]))
         s["upper95"] = upper
+        s["healthy_group_shortfall"] = max(0, minimum_groups(1e-5) - s["healthy_groups"])
         for loss in s["loss"].values():
             loss["groups"] = len(loss["groups"])
-            loss["upper95"] = None if loss["timely"] else zero_event_upper(loss["groups"])
+            loss["hit_group_shortfall"] = max(0, minimum_groups(.05) - loss["groups"])
+            loss["upper95"] = (None if loss["timely"] or loss["unassessed"]
+                               else zero_event_upper(loss["groups"]))
         s["zero_event_screen"] = bool(
             upper is not None and upper < 1e-5 and not s["outcomes"]["unassessed"]
             and not s["healthy_misses"]
@@ -168,7 +189,7 @@ if __name__ == "__main__":
     parser.add_argument("--require-class", action="append", required=True)
     args = parser.parse_args()
     try:
-        results = summarize(map(json.loads, args.file), checked_schedule(map(json.loads, args.schedule)))
+        results = summarize(map(read_record, args.file), checked_schedule(map(read_record, args.schedule)))
     except (ValueError, TypeError) as exc:
         parser.error(str(exc))
     missing = sorted(set(args.require_class) - results.keys())

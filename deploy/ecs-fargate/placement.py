@@ -62,6 +62,28 @@ def zone_loss(running, eligible=None):
     return result
 
 
+def assessment(roles):
+    """Separate static signer placement from RPC placement and observed failover."""
+    def pinned(role):
+        return (role.get("stable") is True and len(role["running"]) == 1
+                and bool(role["running"][0]) and set(role["running"]) == set(role["allowed"]))
+
+    signers = {k for k in roles if not k.startswith("rpc-")}
+    readers = [v for k, v in roles.items() if k.startswith("rpc-")]
+    signer_ok = (signers == {"signer-1", "signer-2", "signer-3"}
+                 and all(pinned(roles[k]) for k in signers)
+                 and len({roles[k]["running"][0] for k in signers}) == 3)
+    reader_ok = (all(pinned(v) for v in readers)
+                 and len({v["running"][0] for v in readers}) >= 2)
+    losses = stable_zone_loss(roles)
+    return dict(roles=roles, issues=check(roles), zone_loss=losses,
+                signers_pinned_across_three_zones=signer_ok,
+                rpc_pinned_across_multiple_zones=reader_ok,
+                producer_recovery_required_in=sorted(
+                    z for z, result in losses.items() if not result["producer_present"]),
+                failover_verified=False)
+
+
 def plan(services, subnets, order=None):
     """Return review-only subnet assignments. Preserve all other service settings."""
     if len(services) < 5 or len(set(services)) != len(services):
@@ -108,7 +130,10 @@ def observe(region, cluster, signers, rpc):
         stable = (not tasks.get("failures") and svc["status"] == "ACTIVE"
                   and svc["desiredCount"] == svc["runningCount"] == len(arns) == len(live) == 1
                   and svc["pendingCount"] == 0 and len(svc["deployments"]) == 1
+                  and svc["deployments"][0].get("rolloutState") == "COMPLETED"
                   and all(t["lastStatus"] == "RUNNING" and t.get("healthStatus") == "HEALTHY"
+                          and t.get("desiredStatus") == "RUNNING" and t.get("group") == "service:" + name
+                          and t.get("taskArn") == arns[0]
                           and t["taskDefinitionArn"] == svc["taskDefinition"] for t in live))
         role = role_name(index)
         roles[role] = {"stable": stable, "allowed": sorted({s["AvailabilityZone"] for s in subnets}),
@@ -133,8 +158,6 @@ if __name__ == "__main__":
                                   args.zone_order), indent=2))
     else:
         roles = observe(args.region, args.cluster, args.signers, args.rpc)
-        errors = check(roles)
-        loss = stable_zone_loss(roles)
-        print(json.dumps(dict(roles=roles, issues=errors, zone_loss=loss,
-                              failover_verified=False), indent=2))
-        sys.exit(1 if errors else 0)
+        summary = assessment(roles)
+        print(json.dumps(summary, indent=2))
+        sys.exit(1 if summary["issues"] else 0)

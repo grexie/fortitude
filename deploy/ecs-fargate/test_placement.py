@@ -1,5 +1,5 @@
 import unittest
-from placement import check, plan, zone_loss, stable_zone_loss, observe
+from placement import assessment, check, plan, zone_loss, stable_zone_loss, observe
 
 
 def role(zone):
@@ -78,3 +78,39 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(stable_zone_loss(roles)["c"]["surviving_signers"], 0)
         self.assertEqual(stable_zone_loss(roles)["c"]["rpc_services"], 0)
         self.assertEqual(stable_zone_loss(roles)["b"]["surviving_signers"], 1)
+
+
+    def test_separate_signer_and_reader_verdicts(self):
+        roles = {"signer-1": role("b"), "signer-2": role("c"), "signer-3": role("a"),
+                 "rpc-1": role("b")}
+        result = assessment(roles)
+        self.assertTrue(result["signers_pinned_across_three_zones"])
+        self.assertFalse(result["rpc_pinned_across_multiple_zones"])
+        self.assertEqual(result["producer_recovery_required_in"], ["b"])
+        self.assertFalse(result["failover_verified"])
+        roles["rpc-2"] = role("a")
+        self.assertTrue(assessment(roles)["rpc_pinned_across_multiple_zones"])
+        roles["signer-2"]["allowed"].append("b")
+        self.assertFalse(assessment(roles)["signers_pinned_across_three_zones"])
+
+    def test_rollout_or_wrong_service_is_not_stable(self):
+        import json
+        from unittest.mock import patch
+        names = ["r1", "r2", "r3", "rpc"]
+        services = [dict(serviceName=k,status="ACTIVE",desiredCount=1,runningCount=1,
+                         pendingCount=0,deployments=[dict(rolloutState="COMPLETED")],
+                         networkConfiguration={"awsvpcConfiguration":{"subnets":["s"]}},
+                         taskDefinition="current") for k in names]
+        services[1]["deployments"][0]["rolloutState"] = "IN_PROGRESS"
+        def aws(cmd):
+            name = cmd[cmd.index("--service-name")+1] if "--service-name" in cmd else cmd[-1]
+            tasks = [dict(taskArn=name, desiredStatus="RUNNING", lastStatus="RUNNING",
+                          group="service:"+("r1" if name == "r3" else name),
+                          healthStatus="HEALTHY",taskDefinitionArn="current",availabilityZone="b")]
+            data = {"describe-services": dict(services=services,failures=[]),
+                    "describe-subnets": dict(Subnets=[dict(SubnetId="s",AvailabilityZone="b")]),
+                    "list-tasks": dict(taskArns=[name]), "describe-tasks":dict(tasks=tasks)}
+            return json.dumps(data[cmd[2]])
+        with patch("placement.subprocess.check_output", side_effect=aws):
+            roles = observe("region","cluster",names[:3],names[3:])
+        self.assertEqual([r["stable"] for r in roles.values()], [True,False,False,True])

@@ -1,0 +1,1 @@
+{"activation":false,"api":"V1_1_0","arity":8,"base":6,"column_layers":11,"depth":30,"draw_limit":256,"expansion":8,"graph_seed_le":8,"openings":"direct","padded_bytes":34359738368,"reference":"4412ffd917d59c017c08aecf42801ee45588539d","samples_per_stage":4,"scope":"isolated-reference-conformance","version":1,"winterfell":"0.13.1","winterfell_relation":"fr-encoding-carry-v1"}

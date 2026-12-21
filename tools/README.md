@@ -105,3 +105,9 @@ the last verdict. The reported tail also includes task scheduling overhead.
 The four-request HTTP ingress limit is shared by the process. The probe
 uses a separate process for each node to match the intended deployment.
 No checkpoint timing can substitute for the mixed user transaction test.
+
+## Reference sealing and reporting
+
+The [standalone SDR experiment](fort-sdr/README.md) builds real layer labels and opens authenticated columns using a separate research profile. The testnet binary does not depend on this workspace. The reduced lifecycle fixture remains distinct.
+
+The FIP-107 field report now shows how many independent healthy groups and valid hit groups are still missing from each zero-event screen. Each group counts once within its category. Unassessed observations suppress the corresponding numerical upper limit. Meeting a sample count alone cannot establish independence, the conditional bound or permission to activate.

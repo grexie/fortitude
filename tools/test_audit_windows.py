@@ -111,3 +111,21 @@ class WindowTests(unittest.TestCase):
         with patch("audit_windows.region_draw", return_value=list(range(32))):
             with self.assertRaises(ValueError):
                 list(checked_schedule([schedule]))
+
+
+    def test_censoring_and_independent_exposure_shortfall(self):
+        rows = [row(1), row(2, group="1"), row(3, outcome="unassessed", valid=False),
+                row(4, case="region", hit=True, outcome="missed"),
+                row(5, case="region", outcome="unassessed", valid=False)]
+        report = run_rows(rows)["HDD-WAN"]
+        self.assertEqual(report["healthy_groups"], 1)
+        self.assertEqual(report["healthy_group_shortfall"], 299571)
+        self.assertIsNone(report["upper95"])
+        self.assertEqual(report["loss"]["region"]["hit_group_shortfall"], 58)
+        self.assertIsNone(report["loss"]["region"]["upper95"])
+        self.assertFalse(report["zero_event_screen"])
+
+    def test_repeated_json_field_is_ambiguous(self):
+        from audit_windows import read_record
+        with self.assertRaises(ValueError):
+            read_record('{"outcome":"missed","outcome":"timely"}')

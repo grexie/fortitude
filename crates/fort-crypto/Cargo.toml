@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = "0.22"
 anyhow.workspace = true
 bech32.workspace = true
 blake3.workspace = true

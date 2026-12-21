@@ -1498,49 +1498,14 @@ fn a14_grexie_treasury_display_id_and_vesting_vectors() {
         "92d01c65111c007950c55ae1293039730b051a2ad8f909cddae6db4ab46d9e4a"
     );
 
-    // Base64url decode payload (`forts1:<b64url>`) -> 32B spend_pk || 1184B viewing_ek = 1216 bytes
-    let b64 = treasury_str.strip_prefix("forts1:").unwrap();
-    let decode_b64url = |s: &str| -> Vec<u8> {
-        let val = |c: u8| -> u8 {
-            match c {
-                b'A'..=b'Z' => c - b'A',
-                b'a'..=b'z' => c - b'a' + 26,
-                b'0'..=b'9' => c - b'0' + 52,
-                b'-' => 62,
-                b'_' => 63,
-                _ => panic!("invalid base64url char"),
-            }
-        };
-        let bytes = s.as_bytes();
-        let mut out = Vec::new();
-        let mut buf: u32 = 0;
-        let mut bits: u32 = 0;
-        for &ch in bytes {
-            if ch == b'=' {
-                break;
-            }
-            buf = (buf << 6) | (val(ch) as u32);
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push(((buf >> bits) & 0xff) as u8);
-            }
-        }
-        out
-    };
-    let raw = decode_b64url(b64);
-    assert_eq!(raw.len(), 32 + 1184);
-    assert_eq!(
-        hex::encode(&raw[..32]),
-        "55325f8eeb2d2e52f76d74ade31b29a37194a98c91f1ee4cfa944d1edf812bfb"
-    );
-
-    // Canonical display_id = Address::from_pubkey(spend_pk || viewing_ek)
-    let display_id = Address::from_pubkey(&raw);
-    assert_eq!(
-        display_id.to_bech32m(),
-        "fort1tp35kst9k8qc8qd3hguqyjxzgxlcccrrl2aa8n9dngg4src66aksvdph3m"
-    );
+    let recipient = fort_crypto::ShieldedPaymentAddress::from_forts1(treasury_str).unwrap();
+    assert_eq!(recipient.to_forts1().unwrap(), treasury_str);
+    assert_eq!(hex::encode(recipient.spend_pk), "55325f8eeb2d2e52f76d74ade31b29a37194a98c91f1ee4cfa944d1edf812bfb");
+    assert_eq!(recipient.display_id.to_bech32m(), "fort1tp35kst9k8qc8qd3hguqyjxzgxlcccrrl2aa8n9dngg4src66aksvdph3m");
+    let spec = include_str!("../../../specs/FIP-101.md");
+    assert!(spec.lines().any(|line| line == treasury_str));
+    assert!(spec.contains(&recipient.display_id.to_bech32m()));
+    assert!(spec.contains(&hex::encode(sha3_256(treasury_str.as_bytes()))));
 
     // 40-quarter (10-year) vesting schedule: 250,000 FORT per quarter = 10,000,000 FORT total
     const ONE_FORT: u128 = 1_000_000_000_000_000_000;

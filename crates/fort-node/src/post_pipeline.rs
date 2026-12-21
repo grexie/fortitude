@@ -13,6 +13,7 @@
 //! rewards, and penalties remain inactive on Chain `4080`.
 
 use fort_crypto::{sha3_256, shake256_xof, verify_signature, SigAlg};
+use sha3::{Digest, Sha3_256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -33,13 +34,12 @@ pub const DEFAULT_MAX_QUEUE_ITEMS: usize = 32;
 pub const DEFAULT_MAX_QUEUE_BYTES: usize = 6 * 1024 * 1024;
 const DEFAULT_MAX_CACHE_ENTRIES: usize = 2048;
 
-fn post_h(tag: &str, x: &[u8]) -> [u8; 32] {
-    let mut b = Vec::with_capacity(20 + tag.len() + x.len());
-    b.extend_from_slice(b"fort:post:");
-    b.extend_from_slice(tag.as_bytes());
-    b.extend_from_slice(b":v2:");
-    b.extend_from_slice(x);
-    sha3_256(&b)
+fn response_digest(body: &[u8]) -> [u8; 32] {
+    Sha3_256::new()
+        .chain_update(b"fort:post:response:v2:")
+        .chain_update(body)
+        .finalize()
+        .into()
 }
 
 #[inline]
@@ -205,6 +205,17 @@ fn compact_observation_round_trip() {
     assert!(frame.len() < 192 * 1024);
     let decoded = PostVerifyJob::decode_observation(&frame).unwrap();
     assert_eq!(job_keys(&job).unwrap(), job_keys(&decoded).unwrap());
+    let original = job_keys(&job).unwrap();
+    let mut changed = decoded;
+    changed.response_bytes[FIP107_BODY_BYTES] ^= 1;
+    let other = job_keys(&changed).unwrap();
+    assert_ne!(original.0, other.0);
+    assert_ne!(original.1, other.1);
+    assert_eq!(original.2, other.2);
+    changed.response_bytes[148] ^= 1;
+    let new_body = job_keys(&changed).unwrap();
+    assert_ne!(other.0, new_body.0);
+    assert_ne!(other.2, new_body.2);
     assert!(PostVerifyJob::decode_observation(&frame[1..]).is_err());
     frame.push(0);
     assert!(PostVerifyJob::decode_observation(&frame).is_err());
@@ -255,6 +266,18 @@ pub fn verify_fip107_response_bytes(
     {
         return false;
     }
+    let digest = response_digest(&bytes[..FIP107_BODY_BYTES]);
+    verify_openings(bytes, provider_pubkey, expected_comm_r, region_indices, digest)
+}
+
+// Only called with the digest computed from this same immutable job.
+fn verify_openings(
+    bytes: &[u8],
+    provider_pubkey: &[u8],
+    expected_comm_r: Option<&[u8; 32]>,
+    region_indices: Option<&[u32; 32]>,
+    body_digest: [u8; 32],
+) -> bool {
     let body = &bytes[..FIP107_BODY_BYTES];
     let sig = &bytes[FIP107_BODY_BYTES..];
     if body[0] != 0x01 {
@@ -269,7 +292,6 @@ pub fn verify_fip107_response_bytes(
             }
         }
     }
-    let body_digest = post_h("response", body);
     if !verify_signature(SigAlg::MlDsa65, provider_pubkey, &body_digest, sig) {
         return false;
     }
@@ -358,9 +380,14 @@ fn job_keys(job: &PostVerifyJob) -> Result<Keys, &'static str> {
     validate_dimensions(job)?;
     let root = job.expected_comm_r.unwrap();
     let indices = job.region_indices.unwrap();
-    let mut context = Vec::with_capacity(2304);
-    context.extend_from_slice(b"fort:post:cache:v1:");
-    context.extend_from_slice(&sha3_256(&job.response_bytes));
+    // One pass over the signed body for both verification and the local cache.
+    // The signature is a separate fixed-length input. Never cache by message alone.
+    let (body, signature) = job.response_bytes.split_at(FIP107_BODY_BYTES);
+    let signed = response_digest(body);
+    let mut context = Vec::with_capacity(5632);
+    context.extend_from_slice(b"fort:post:cache:v2:");
+    context.extend_from_slice(&signed);
+    context.extend_from_slice(signature);
     context.extend_from_slice(&job.provider_pubkey);
     context.extend_from_slice(&root);
     for i in indices {
@@ -371,10 +398,10 @@ fn job_keys(job: &PostVerifyJob) -> Result<Keys, &'static str> {
     context.extend_from_slice(&job.close_slot.to_le_bytes());
     context.extend_from_slice(&(job.valid_opportunities as u64).to_le_bytes());
     context.extend_from_slice(&(job.required_opportunities as u64).to_le_bytes());
-    Ok((proof, sha3_256(&context)))
+    Ok((proof, sha3_256(&context), signed))
 }
 
-type Keys = ([u8; 32], [u8; 32]);
+type Keys = ([u8; 32], [u8; 32], [u8; 32]);
 enum Ticket {
     Known(Keys),
     Deferred(tokio::sync::oneshot::Sender<([u8; 32], PostAuditOutcome)>),
@@ -432,7 +459,7 @@ impl PostAuditPipeline {
                 let job_len = job.response_bytes.len();
                 let queue_wait_us = admitted.elapsed().as_micros() as u64;
                 let t_verify = Instant::now();
-                let (digest, window) = match &ticket {
+                let (digest, window, signed) = match &ticket {
                     Ticket::Known(keys) => *keys,
                     Ticket::Deferred(_) => job_keys(&job).expect("validated before enqueue"),
                 };
@@ -447,11 +474,12 @@ impl PostAuditPipeline {
                     }
                 };
                 let proof_valid = cached_valid.unwrap_or_else(|| {
-                    verify_fip107_response_bytes(
+                    verify_openings(
                         &job.response_bytes,
                         &job.provider_pubkey,
                         job.expected_comm_r.as_ref(),
                         job.region_indices.as_ref(),
+                        signed,
                     )
                 });
                 let verify_us = t_verify.elapsed().as_micros() as u64;
