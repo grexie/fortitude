@@ -1414,7 +1414,12 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     }
 
     let post_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-    let build_distinct_resp = |epoch: u64| -> (Vec<u8>, [u32; 32]) {
+    let rf = Arc::new(rf);
+    let tree = Arc::new(tree);
+    let post_kp = Arc::new(post_kp);
+    let key = post_kp.clone();
+    let file = rf.clone();
+    let build_distinct_resp = move |epoch: u64| -> (Vec<u8>, [u32; 32]) {
         let seed = post_h("challenge", &epoch.to_le_bytes());
         let idxs = derive_fip107_region_indices(&seed, (NUM_REGIONS as u32) - 1).unwrap();
         let mut body = vec![0u8; FIP107_BODY_BYTES];
@@ -1422,13 +1427,13 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
         body[105..113].copy_from_slice(&epoch.to_le_bytes());
         let mut buf = [0u8; 4096];
         for (q, &ri) in idxs.iter().enumerate() {
-            rf.read_exact_at(&mut buf, (ri as u64) * 4096).unwrap();
+            file.read_exact_at(&mut buf, (ri as u64) * 4096).unwrap();
             let sibs = tree.open_region_siblings(ri);
             let off = 149 + q * FIP107_OPENING_BYTES;
             body[off..off + 4096].copy_from_slice(&buf);
             body[off + 4096..off + FIP107_OPENING_BYTES].copy_from_slice(&sibs);
         }
-        let sig = post_kp.sign(&post_h("response", &body)).unwrap();
+        let sig = key.sign(&post_h("response", &body)).unwrap();
         let mut full = Vec::with_capacity(FIP107_RESPONSE_BYTES);
         full.extend_from_slice(&body);
         full.extend_from_slice(&sig);
@@ -1442,10 +1447,23 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     dup_idxs[31] = dup_idxs[0];
     assert!(!verify_fip107_response_bytes(&sample_resp, &post_kp.pubkey, Some(&comm_r), Some(&dup_idxs)));
 
-    let mut responses = Vec::with_capacity(24);
-    for ep in 1..=24u64 {
-        responses.push(build_distinct_resp(ep));
-    }
+    assert!(!verify_fip107_response_bytes(&sample_resp, &post_kp.pubkey, None, Some(&sample_idxs)));
+    let probe = PostAuditPipeline::start(8, DEFAULT_MAX_QUEUE_BYTES);
+    let job = PostVerifyJob {
+        response_bytes: sample_resp, provider_pubkey: post_kp.pubkey.clone(),
+        expected_comm_r: Some(comm_r), region_indices: Some(sample_idxs),
+        arrived_slot: 30, close_slot: 60, valid_opportunities: 24,
+        required_opportunities: 18, enqueued_at: None,
+    };
+    let good = probe.try_enqueue(job.clone()).unwrap();
+    let mut changed = job.clone();
+    changed.expected_comm_r = Some([0; 32]);
+    assert_ne!(good, probe.try_enqueue(changed).unwrap());
+    let mut late = job.clone();
+    late.arrived_slot = 61;
+    assert_ne!(good, probe.try_enqueue(late).unwrap());
+    let st = probe.drain_and_shutdown().await;
+    assert_eq!((st.accepted, st.invalid, st.late_rejected, st.cache_hits), (1,1,1,1));
 
     // Alternating A/B and B/A 100-block pairs (50 transfers + 50 Wasm calls each).
     let keys: Vec<_> = (0..3).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
@@ -1514,7 +1532,7 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
         let deploy_b = deploy_b.clone();
         let warmup = warmup.clone();
         let arm_txs = arm_txs.clone();
-        let responses = responses.clone();
+        let build = build_distinct_resp.clone();
         let pk = post_kp.pubkey.clone();
         async move {
             let (l, r1, r2, follower) = mk_cluster(&deploy_b);
@@ -1530,61 +1548,59 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
             } else {
                 None
             };
+            let t_all = Instant::now();
+            let (schedule, mut pending) = tokio::sync::mpsc::channel::<u64>(24);
             let feeder = pipe.as_ref().map(|p| {
                 let p = p.clone();
-                let pk = pk.clone();
-                tokio::spawn(async move {
-                    for (bytes, idxs) in responses {
-                        while p
-                            .try_enqueue(PostVerifyJob {
-                                response_bytes: bytes.clone(),
-                                provider_pubkey: pk.clone(),
-                                expected_comm_r: Some(comm_r),
-                                region_indices: Some(idxs),
-                                arrived_slot: 30,
-                                close_slot: 60,
-                                valid_opportunities: 24,
-                                required_opportunities: 18,
-                                enqueued_at: Some(Instant::now()),
-                            })
-                            .is_err()
-                        {
-                            tokio::task::yield_now().await;
-                        }
+                tokio::task::spawn_blocking(move || {
+                    while let Some(epoch) = pending.blocking_recv() {
+                        // Include all 32 reads, paths and signing in the timed arm.
+                        let (bytes, indices) = build(epoch);
+                        p.try_enqueue(PostVerifyJob {
+                            response_bytes: bytes, provider_pubkey: pk.clone(),
+                            expected_comm_r: Some(comm_r), region_indices: Some(indices),
+                            arrived_slot: 30, close_slot: 60, valid_opportunities: 24,
+                            required_opportunities: 18, enqueued_at: None,
+                        }).expect("scheduled audit dropped");
                     }
                 })
             });
 
             let mut lats = Vec::with_capacity(100);
-            let t_all = Instant::now();
-            for tx in arm_txs {
+            for (i, tx) in arm_txs.into_iter().enumerate() {
                 let t0 = Instant::now();
-                l.submit_tx(tx).unwrap();
+                if with_post && i % 4 == 0 && i < 96 {
+                    schedule.try_send(1 + (i/4) as u64).unwrap();
+                }
+                let tx_id = l.submit_tx(tx).unwrap();
                 let blk = l.produce_block_now().await.unwrap();
                 r1.apply_verified_block(blk.clone()).await.unwrap();
                 r2.apply_verified_block(blk.clone()).await.unwrap();
                 let v1 = r1.signed_checkpoint().unwrap();
                 let v2 = r2.signed_checkpoint().unwrap();
-                assert_eq!(v1.block_hash, v2.block_hash);
+                let cert = FinalityCertificate {
+                    chain_id: v1.chain_id, genesis_hash: v1.genesis_hash, height: v1.height,
+                    block_hash: v1.block_hash, roots: v1.roots, manifest_hash: v1.manifest_hash,
+                    attestations: vec![v1, v2],
+                };
+                l.import_verified_finality_certificate(cert).unwrap();
+                assert!(l.get_receipt(&tx_id).unwrap().success);
                 follower.apply_verified_block(blk).await.unwrap();
                 lats.push(t0.elapsed().as_micros() as u64);
             }
-            let dur = t_all.elapsed();
-            if let Some(fh) = feeder {
-                fh.await.unwrap();
-            }
+            drop(schedule);
+            let drain = Instant::now();
+            if let Some(fh) = feeder { fh.await.unwrap(); }
             let mut stats_out = None;
             if let Some(p) = pipe {
-                let dl = Instant::now() + Duration::from_secs(5);
-                while p.stats().accepted < 24 && Instant::now() < dl {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                let st = p.stats();
-                assert_eq!(st.dropped_full, 0);
-                assert!(st.accepted >= 24);
+                let st = Arc::try_unwrap(p).ok().unwrap().drain_and_shutdown().await;
+                println!("local_only reads=768 drain_us={} missed={} unassessed={} invalid={} max_end_to_end_us={}",
+                    drain.elapsed().as_micros(), st.dropped_full + st.late_rejected, st.unassessed,
+                    st.invalid, st.max_end_to_end_us);
+                assert_eq!((st.enqueued, st.accepted, st.in_flight_items, st.dropped_full), (24,24,0,0));
                 stats_out = Some(st);
-                Arc::try_unwrap(p).ok().unwrap().drain_and_shutdown().await;
             }
+            let dur = t_all.elapsed();
             lats.sort_unstable();
             (lats, dur, stats_out)
         }
@@ -1724,6 +1740,7 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
     let mut lats = Vec::with_capacity(trials as usize);
     let mut reg_buf = [0u8; 4096];
     let mask = (num_regions as u32) - 1;
+    let started = Instant::now();
     for ep in 1..=trials {
         let seed = post_h("challenge", &ep.to_le_bytes());
         let idxs = derive_fip107_region_indices(&seed, mask).unwrap();
@@ -1736,6 +1753,7 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
     }
     lats.sort_unstable();
 
+    println!("read_trials={trials} elapsed_us={} field_sector_hours=0 valid_field_windows=0", started.elapsed().as_micros());
     // Exact one-sided 95% Clopper-Pearson upper bound for 0 failures in N trials: 1 - 0.05^(1/N).
     let ub_95 = 1.0 - 0.05_f64.powf(1.0 / (trials as f64));
     assert_eq!(
@@ -1777,7 +1795,7 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
 
     let _ = comm_r;
     println!(
-        "[V046-A09] PASS: mode={} bytes={} blocks={} write_s={write_s:.2} trials={trials} healthy_fails=0 read32_p50_us={} read32_p95_us={} read32_p99_us={} one_sided_95_ub={:.4}% (ideal target <0.001% needs 299,572 sector-hrs/class) hit_isolated={h_one:?} hit_0.1pct={h_01:?} hit_1pct={h_1:?} comm_r_prefix={} | GATE=OPEN (299,572+ healthy sector-hrs/class HDD/NVMe/WAN soak & independent PQ review remain OPEN)",
+        "[V046-A09] PASS: mode={} bytes={} blocks={} write_s={write_s:.2} trials={trials} local_read_failures=0 read32_p50_us={} read32_p95_us={} read32_p99_us={} per_read_round_95_ub={:.4}% (ideal target <0.001% needs 299,572 sector-hrs/class) hit_isolated={h_one:?} hit_0.1pct={h_01:?} hit_1pct={h_1:?} comm_r_prefix={} | GATE=OPEN (299,572+ healthy sector-hrs/class HDD/NVMe/WAN soak & independent PQ review remain OPEN)",
         if full_32gib { "FULL_32GIB" } else { "FAST_16MIB" },
         total_bytes,
         meta.blocks(),

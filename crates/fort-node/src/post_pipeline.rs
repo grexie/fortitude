@@ -4,7 +4,7 @@
 //! and `32 × 26 = 832` octary Merkle path hashes completely OFF the user transaction finality
 //! path:
 //! - Bounded ingress queue (`MAX_QUEUE_ITEMS = 32`, `MAX_QUEUE_BYTES = 6 MiB`).
-//! - Runs signature + octary opening verification on Tokio's blocking pool (`spawn_blocking`).
+//! - Runs signature + octary opening verification on a dedicated consumer thread.
 //! - Caches verified response digests (`O(1)` lookup on block inclusion).
 //! - Explicitly classifies outcomes as `Accepted`, `LateRejected`, `Unassessed`, or `Invalid`
 //!   so insufficient service opportunities never fabricate a provider fault.
@@ -13,7 +13,7 @@
 //! rewards, and penalties remain inactive on Chain `4080`.
 
 use fort_crypto::{sha3_256, shake256_xof, verify_signature, SigAlg};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -144,17 +144,19 @@ pub struct PostPipelineStats {
     pub max_queue_wait_us: u64,
     pub worst_verify_us: u64,
     pub p99_verify_us: u64,
+    #[serde(default)]
+    pub max_end_to_end_us: u64,
 }
 
 struct PipelineShared {
     verified_digests: HashSet<[u8; 32]>,
     outcomes: HashMap<[u8; 32], PostAuditOutcome>,
-    verify_samples_us: Vec<u64>,
+    verify_samples_us: VecDeque<u64>,
     stats: PostPipelineStats,
 }
 
 /// Verifies a raw `190,850`-byte FIP-107 response (signature + all 32 × 26 octary internal hashes).
-/// If `expected_comm_r` and `region_indices` are supplied, strictly checks every opening against
+/// Requires the expected commitment and ordered indices. Checks every opening against
 /// `expected_comm_r` using the exact FIP-107 §4.1 arity-8 tree layout (16 + 2 + 1 + 7 = 26 hashes).
 pub fn verify_fip107_response_bytes(
     bytes: &[u8],
@@ -162,7 +164,8 @@ pub fn verify_fip107_response_bytes(
     expected_comm_r: Option<&[u8; 32]>,
     region_indices: Option<&[u32; 32]>,
 ) -> bool {
-    if bytes.len() != FIP107_RESPONSE_BYTES {
+    if expected_comm_r.is_none() || region_indices.is_none() || bytes.len() != FIP107_RESPONSE_BYTES
+    {
         return false;
     }
     let body = &bytes[..FIP107_BODY_BYTES];
@@ -174,7 +177,7 @@ pub fn verify_fip107_response_bytes(
     if let Some(idxs) = region_indices {
         let mut seen = HashSet::with_capacity(32);
         for &ri in idxs {
-            if !seen.insert(ri) {
+            if ri >= (1 << 23) || !seen.insert(ri) {
                 return false;
             }
         }
@@ -253,37 +256,60 @@ pub fn verify_fip107_response_bytes(
     true
 }
 
+// Do not share a proof cache entry across keys, replicas or schedules.
+// Keep the window verdict separate so a late duplicate cannot overwrite a pass.
+fn job_keys(job: &PostVerifyJob) -> Result<([u8; 32], [u8; 32]), &'static str> {
+    let root = job.expected_comm_r.ok_or("missing replica root")?;
+    let indices = job.region_indices.ok_or("missing region schedule")?;
+    if job.provider_pubkey.len() != 1952 || job.response_bytes.len() != FIP107_RESPONSE_BYTES {
+        return Err("invalid observation dimensions");
+    }
+    let mut context = Vec::with_capacity(2304);
+    context.extend_from_slice(b"fort:post:cache:v1:");
+    context.extend_from_slice(&sha3_256(&job.response_bytes));
+    context.extend_from_slice(&job.provider_pubkey);
+    context.extend_from_slice(&root);
+    for i in indices {
+        context.extend_from_slice(&i.to_le_bytes());
+    }
+    let proof = sha3_256(&context);
+    context.extend_from_slice(&job.arrived_slot.to_le_bytes());
+    context.extend_from_slice(&job.close_slot.to_le_bytes());
+    context.extend_from_slice(&(job.valid_opportunities as u64).to_le_bytes());
+    context.extend_from_slice(&(job.required_opportunities as u64).to_le_bytes());
+    Ok((proof, sha3_256(&context)))
+}
+
+type QueuedJob = (PostVerifyJob, [u8; 32], [u8; 32]);
+
 /// Bounded asynchronous off-path verifier pipeline for FIP-107 PoSt responses.
 pub struct PostAuditPipeline {
-    tx: mpsc::Sender<PostVerifyJob>,
+    tx: mpsc::Sender<QueuedJob>,
     shared: Arc<Mutex<PipelineShared>>,
     max_queue_bytes: usize,
-    worker: Option<tokio::task::JoinHandle<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PostAuditPipeline {
     pub fn start(max_queue_items: usize, max_queue_bytes: usize) -> Self {
         let cap = max_queue_items.max(1);
-        let (tx, mut rx) = mpsc::channel::<PostVerifyJob>(cap);
+        let (tx, mut rx) = mpsc::channel::<QueuedJob>(cap);
         let shared = Arc::new(Mutex::new(PipelineShared {
             verified_digests: HashSet::new(),
             outcomes: HashMap::new(),
-            verify_samples_us: Vec::with_capacity(256),
+            verify_samples_us: VecDeque::with_capacity(1024),
             stats: PostPipelineStats::default(),
         }));
         let shared_w = shared.clone();
-        let worker = tokio::spawn(async move {
-            while let Some(job) = rx.recv().await {
+        let worker = std::thread::spawn(move || {
+            while let Some((job, digest, window)) = rx.blocking_recv() {
                 let job_len = job.response_bytes.len();
                 let queue_wait_us = job
                     .enqueued_at
                     .map(|t| t.elapsed().as_micros() as u64)
                     .unwrap_or(0);
-                let digest = sha3_256(&job.response_bytes);
                 let cached_valid = {
                     let mut st = shared_w.lock().unwrap();
-                    st.stats.in_flight_items = st.stats.in_flight_items.saturating_sub(1);
-                    st.stats.in_flight_bytes = st.stats.in_flight_bytes.saturating_sub(job_len);
                     st.stats.max_queue_wait_us = st.stats.max_queue_wait_us.max(queue_wait_us);
                     if st.verified_digests.contains(&digest) {
                         st.stats.cache_hits += 1;
@@ -293,25 +319,14 @@ impl PostAuditPipeline {
                     }
                 };
                 let t_verify = Instant::now();
-                let proof_valid = match cached_valid {
-                    Some(v) => v,
-                    None => {
-                        let resp = job.response_bytes;
-                        let pk = job.provider_pubkey;
-                        let comm_r = job.expected_comm_r;
-                        let idxs = job.region_indices;
-                        tokio::task::spawn_blocking(move || {
-                            verify_fip107_response_bytes(
-                                &resp,
-                                &pk,
-                                comm_r.as_ref(),
-                                idxs.as_ref(),
-                            )
-                        })
-                        .await
-                        .unwrap_or(false)
-                    }
-                };
+                let proof_valid = cached_valid.unwrap_or_else(|| {
+                    verify_fip107_response_bytes(
+                        &job.response_bytes,
+                        &job.provider_pubkey,
+                        job.expected_comm_r.as_ref(),
+                        job.region_indices.as_ref(),
+                    )
+                });
                 let verify_us = t_verify.elapsed().as_micros() as u64;
                 let outcome = classify_post_audit_window(
                     job.arrived_slot,
@@ -321,23 +336,27 @@ impl PostAuditPipeline {
                     proof_valid,
                 );
                 let mut st = shared_w.lock().unwrap();
-                if st.verified_digests.len() >= DEFAULT_MAX_CACHE_ENTRIES {
+                st.stats.in_flight_items -= 1;
+                st.stats.in_flight_bytes -= job_len;
+                let elapsed = job
+                    .enqueued_at
+                    .map_or(0, |t| t.elapsed().as_micros() as u64);
+                st.stats.max_end_to_end_us = st.stats.max_end_to_end_us.max(elapsed);
+                if st.outcomes.len() >= DEFAULT_MAX_CACHE_ENTRIES
+                    || st.verified_digests.len() >= DEFAULT_MAX_CACHE_ENTRIES
+                {
                     st.verified_digests.clear();
                     st.outcomes.clear();
                 }
                 if proof_valid {
                     st.verified_digests.insert(digest);
                 }
-                st.outcomes.insert(digest, outcome);
+                st.outcomes.insert(window, outcome);
                 st.stats.worst_verify_us = st.stats.worst_verify_us.max(verify_us);
                 if st.verify_samples_us.len() >= 1024 {
-                    st.verify_samples_us.remove(0);
+                    st.verify_samples_us.pop_front();
                 }
-                st.verify_samples_us.push(verify_us);
-                let mut sorted = st.verify_samples_us.clone();
-                sorted.sort_unstable();
-                let rank = ((sorted.len() * 99) + 99) / 100;
-                st.stats.p99_verify_us = sorted[rank.saturating_sub(1).min(sorted.len() - 1)];
+                st.verify_samples_us.push_back(verify_us);
                 match outcome {
                     PostAuditOutcome::Accepted => st.stats.accepted += 1,
                     PostAuditOutcome::LateRejected => st.stats.late_rejected += 1,
@@ -359,7 +378,7 @@ impl PostAuditPipeline {
             job.enqueued_at = Some(Instant::now());
         }
         let len = job.response_bytes.len();
-        let digest = sha3_256(&job.response_bytes);
+        let (digest, window) = job_keys(&job)?;
         {
             let mut st = self.shared.lock().unwrap();
             if st.stats.in_flight_bytes.saturating_add(len) > self.max_queue_bytes {
@@ -369,10 +388,10 @@ impl PostAuditPipeline {
             st.stats.in_flight_items += 1;
             st.stats.in_flight_bytes += len;
         }
-        match self.tx.try_send(job) {
+        match self.tx.try_send((job, digest, window)) {
             Ok(()) => {
                 self.shared.lock().unwrap().stats.enqueued += 1;
-                Ok(digest)
+                Ok(window)
             }
             Err(_) => {
                 let mut st = self.shared.lock().unwrap();
@@ -389,22 +408,38 @@ impl PostAuditPipeline {
         self.shared.lock().unwrap().outcomes.get(digest).copied()
     }
 
-    pub fn is_verified_cached(&self, digest: &[u8; 32]) -> bool {
-        self.shared
-            .lock()
-            .unwrap()
-            .verified_digests
-            .contains(digest)
+    /// The key is the window identifier returned by try_enqueue, never a bare payload hash.
+    pub fn is_verified_cached(&self, window: &[u8; 32]) -> bool {
+        self.lookup_outcome(window) == Some(PostAuditOutcome::Accepted)
     }
 
     pub fn stats(&self) -> PostPipelineStats {
-        self.shared.lock().unwrap().stats.clone()
+        Self::snapshot(&self.shared)
     }
 
-    pub async fn drain_and_shutdown(mut self) {
+    fn snapshot(shared: &Mutex<PipelineShared>) -> PostPipelineStats {
+        let (mut stats, mut samples) = {
+            let st = shared.lock().unwrap();
+            (
+                st.stats.clone(),
+                st.verify_samples_us.iter().copied().collect::<Vec<_>>(),
+            )
+        };
+        if !samples.is_empty() {
+            let rank = (samples.len() * 99).div_ceil(100) - 1;
+            stats.p99_verify_us = *samples.select_nth_unstable(rank).1;
+        }
+        stats
+    }
+
+    pub async fn drain_and_shutdown(mut self) -> PostPipelineStats {
         drop(self.tx);
         if let Some(handle) = self.worker.take() {
-            let _ = handle.await;
+            tokio::task::spawn_blocking(move || handle.join())
+                .await
+                .expect("failed to join observation worker")
+                .expect("observation worker stopped unexpectedly");
         }
+        Self::snapshot(&self.shared)
     }
 }

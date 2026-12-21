@@ -584,6 +584,12 @@ async fn handle_sync_req(
                 );
             }
         };
+        if parsed.expected_comm_r.is_none() || parsed.region_indices.is_none()
+            || parsed.response_bytes.len() != crate::post_pipeline::FIP107_RESPONSE_BYTES
+            || parsed.provider_pubkey.len() != 1952
+        {
+            return json_resp(StatusCode::BAD_REQUEST, json!({"error":"incomplete observation context"}));
+        }
         return match pipe.try_enqueue(crate::post_pipeline::PostVerifyJob {
             response_bytes: parsed.response_bytes,
             provider_pubkey: parsed.provider_pubkey,
