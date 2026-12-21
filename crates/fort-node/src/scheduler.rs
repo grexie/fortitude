@@ -389,13 +389,21 @@ pub fn parallel_pre_verify_with_policy(
                                 public_sender: None,
                             };
                         }
-                        // Zero-balance sponsored onboarding calls carry no shielded spend notes,
-                        // authenticated strictly by the independent sponsor ML-DSA-65 signature.
+                        // Zero-balance sponsored onboarding calls carry no shielded spend notes or attached value,
+                        // authenticated strictly by the independent sponsor ML-DSA-65 signature (FIP-103 Mode A).
                         if s.nullifiers.is_empty() && s.output_commitments.is_empty() {
                             if !s.encrypted_notes.is_empty() {
                                 return PreVerifyOutcome {
                                     valid: false,
                                     reason: Some("output_commitments / encrypted_notes length mismatch".into()),
+                                    pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                    public_sender: None,
+                                };
+                            }
+                            if s.disclosed_value.is_some() || s.attached_value_commitment != [0u8; 32] {
+                                return PreVerifyOutcome {
+                                    valid: false,
+                                    reason: Some("zero-note sponsored onboarding must not attach value".into()),
                                     pq_fuel: pq_fuel.ml_dsa_65_verify,
                                     public_sender: None,
                                 };
@@ -596,6 +604,19 @@ pub async fn execute_block_staged(
     .await
 }
 
+/// Computes effective FIP-103 `epoch_spent`, resetting to `0` when `cur_epoch > last_epoch` (`[A15]`).
+pub fn effective_sponsor_epoch_spent(
+    budget: &fort_state::SponsorBudget,
+    last_epoch: u64,
+    cur_epoch: u64,
+) -> u128 {
+    if cur_epoch > last_epoch {
+        0
+    } else {
+        budget.epoch_spent
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_block_staged_with_sponsorship(
     chain_id: u64,
@@ -611,6 +632,44 @@ pub async fn execute_block_staged_with_sponsorship(
     allow_shielded: bool,
     shielded_only: bool,
     allow_fee_sponsorship: bool,
+    tip_policy: ProposerTipPolicy<'_>,
+) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    execute_block_staged_with_sponsorship_epoch(
+        chain_id,
+        genesis_hash,
+        block_height,
+        block_timestamp_ms,
+        proposer,
+        txs,
+        provider,
+        vm,
+        fee_market,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        allow_fee_sponsorship,
+        12_000,
+        tip_policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_block_staged_with_sponsorship_epoch(
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    proposer: Address,
+    txs: &[TxEnvelope],
+    provider: Arc<dyn StateProvider>,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    sponsor_epoch_blocks: u64,
     tip_policy: ProposerTipPolicy<'_>,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
     // Hard consensus gate (`[P0-14]`): when `shielded_only` is active (Protocol V5+), ANY block
@@ -705,6 +764,9 @@ pub async fn execute_block_staged_with_sponsorship(
                         } else if overlay.has_sponsor_nonce(&sp.sponsor_id, sp.sponsor_nonce)? {
                             stateful_err = Some("FIP-103 sponsor nonce already consumed".to_string());
                         } else if let Some(budget) = overlay.get_sponsor_budget(&sp.sponsor_id)? {
+                            let cur_ep = block_height / sponsor_epoch_blocks.max(1);
+                            let last_ep = overlay.get_sponsor_epoch(&sp.sponsor_id)?;
+                            let eff_spent = effective_sponsor_epoch_spent(&budget, last_ep, cur_ep);
                             if sp.max_sponsored_fee > budget.max_fee_per_tx {
                                 stateful_err = Some(format!(
                                     "FIP-103 max_sponsored_fee {} exceeds sponsor cap {}",
@@ -712,7 +774,7 @@ pub async fn execute_block_staged_with_sponsorship(
                                 ));
                             } else if sp.max_sponsored_fee > budget.remaining_budget {
                                 stateful_err = Some("FIP-103 insufficient sponsor remaining budget".to_string());
-                            } else if budget.epoch_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
+                            } else if eff_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
                                 stateful_err = Some("FIP-103 sponsor epoch spending cap exceeded".to_string());
                             }
                         } else {
@@ -752,6 +814,7 @@ pub async fn execute_block_staged_with_sponsorship(
                 tx_idx,
                 block_height,
                 block_timestamp_ms,
+                sponsor_epoch_blocks,
                 env,
                 pre,
                 stateful_err,
@@ -872,6 +935,7 @@ async fn execute_single_tx(
     tx_index: usize,
     block_height: u64,
     block_timestamp_ms: u64,
+    sponsor_epoch_blocks: u64,
     env: &TxEnvelope,
     pre: &PreVerifyOutcome,
     stateful_err: Option<String>,
@@ -934,6 +998,7 @@ async fn execute_single_tx(
                 tx_hash,
                 block_height,
                 block_timestamp_ms,
+                sponsor_epoch_blocks,
                 env,
                 s,
                 pre.pq_fuel,
@@ -999,6 +1064,7 @@ async fn execute_shielded_tx(
     tx_hash: [u8; 32],
     block_height: u64,
     block_timestamp_ms: u64,
+    sponsor_epoch_blocks: u64,
     env: &TxEnvelope,
     s: &crate::types::ShieldedTxBody,
     pq_fuel: u64,
@@ -1167,9 +1233,12 @@ async fn execute_shielded_tx(
         let Some(budget) = snapshot.get_sponsor_budget(&sp.sponsor_id).ok().flatten() else {
             return rejected_underfunded_shielded(tx_index, tx_hash, block_height, pq_fuel, 0, min_fee_needed);
         };
+        let cur_ep = block_height / sponsor_epoch_blocks.max(1);
+        let last_ep = snapshot.get_sponsor_epoch(&sp.sponsor_id).unwrap_or(0);
+        let eff_spent = effective_sponsor_epoch_spent(&budget, last_ep, cur_ep);
         if sp.max_sponsored_fee < min_fee_needed
             || budget.remaining_budget < min_fee_needed
-            || budget.epoch_spent.saturating_add(min_fee_needed) > budget.max_spend_per_epoch
+            || eff_spent.saturating_add(min_fee_needed) > budget.max_spend_per_epoch
         {
             return rejected_underfunded_shielded(
                 tx_index,
@@ -1180,7 +1249,7 @@ async fn execute_shielded_tx(
                 min_fee_needed,
             );
         }
-        Some((sp.clone(), budget))
+        Some((sp.clone(), budget, cur_ep, eff_spent))
     } else {
         if s.fee < min_fee_needed {
             return rejected_underfunded_shielded(
@@ -1274,16 +1343,17 @@ async fn execute_shielded_tx(
     };
 
     let failed_sponsored_or_shielded = |status: String, fuel: u64| {
-        if let Some((ref sp, ref budget)) = sponsor_ctx {
+        if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
             let actual_fee = base_fee
                 .saturating_mul(fuel as u128)
                 .min(sp.max_sponsored_fee)
                 .min(budget.remaining_budget);
             let mut next_budget = budget.clone();
             next_budget.remaining_budget = next_budget.remaining_budget.saturating_sub(actual_fee);
-            next_budget.epoch_spent = next_budget.epoch_spent.saturating_add(actual_fee);
+            next_budget.epoch_spent = eff_spent.saturating_add(actual_fee);
             let mut fee_only_batch = StateWriteBatch::default();
             fee_only_batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
+            fee_only_batch.sponsor_epoch_updates.insert(sp.sponsor_id, cur_ep);
             fee_only_batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
             SingleTxOutcome {
                 tx_index,
@@ -1353,15 +1423,16 @@ async fn execute_shielded_tx(
                             .saturating_sub(res.emitted_value_total);
                         batch.accounts.insert(contract_addr, updated_contract);
                     }
-                    let (gas_paid, burned, tip) = if let Some((ref sp, ref budget)) = sponsor_ctx {
+                    let (gas_paid, burned, tip) = if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
                         let actual_fee = base_fee
                             .saturating_mul(total_fuel as u128)
                             .min(sp.max_sponsored_fee)
                             .min(budget.remaining_budget);
                         let mut next_budget = budget.clone();
                         next_budget.remaining_budget = next_budget.remaining_budget.saturating_sub(actual_fee);
-                        next_budget.epoch_spent = next_budget.epoch_spent.saturating_add(actual_fee);
+                        next_budget.epoch_spent = eff_spent.saturating_add(actual_fee);
                         batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
+                        batch.sponsor_epoch_updates.insert(sp.sponsor_id, cur_ep);
                         batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
                         (actual_fee, actual_fee, 0)
                     } else {

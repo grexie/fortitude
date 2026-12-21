@@ -102,6 +102,10 @@ pub struct ChainMeta {
     /// Intentionally excluded from `ChainMeta::commitment()`.
     #[serde(default)]
     pub cert_sync_peer_cursors: BTreeMap<String, u64>,
+    /// Local-only per-peer rotating reconciliation cursors keyed by normalized peer base URL (`[A07]`).
+    /// Intentionally excluded from `ChainMeta::commitment()` so archives of any size are periodically rechecked.
+    #[serde(default)]
+    pub cert_reconcile_peer_cursors: BTreeMap<String, u64>,
 }
 
 impl Default for ChainMeta {
@@ -123,6 +127,7 @@ impl Default for ChainMeta {
             retained_epoch_note_roots: Vec::new(),
             cert_sync_cursor: 0,
             cert_sync_peer_cursors: BTreeMap::new(),
+            cert_reconcile_peer_cursors: BTreeMap::new(),
         }
     }
 }
@@ -181,6 +186,16 @@ pub struct FullStateSnapshot {
     pub known_note_roots: Vec<[u8; 32]>,
     #[serde(default)]
     pub meta: ChainMeta,
+    /// Authenticated FIP-103 sponsor budgets carried in portable V7 snapshots (`[A15]`).
+    /// Empty & omitted on wire for V1–V6 so existing Chain 4080 manifest hashes stay identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sponsor_budgets: Vec<SponsorBudget>,
+    /// Authenticated FIP-103 consumed sponsor nonces carried in portable V7 snapshots (`[A15]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sponsor_used_nonces: Vec<([u8; 32], u64)>,
+    /// Authenticated FIP-103 sponsor epoch watermarks carried in portable V7 snapshots (`[A15]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sponsor_budget_epochs: Vec<([u8; 32], u64)>,
 }
 
 impl FullStateSnapshot {
@@ -232,6 +247,38 @@ impl FullStateSnapshot {
 
         // Execution metadata commitment (tip, fee map, activation state, finality)
         buf.extend_from_slice(&self.meta.commitment());
+
+        // Bind FIP-103 sponsor state ONLY when present so Chain 4080 V1–V6 manifest hashes stay unchanged (`[A15]`).
+        if !self.sponsor_budgets.is_empty()
+            || !self.sponsor_used_nonces.is_empty()
+            || !self.sponsor_budget_epochs.is_empty()
+        {
+            buf.extend_from_slice(b"fort:snap:sponsors:v1:");
+            let mut sb = self.sponsor_budgets.clone();
+            sb.sort_by_key(|b| b.sponsor_id);
+            buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+            for b in &sb {
+                buf.extend_from_slice(&b.sponsor_id);
+                buf.extend_from_slice(&b.remaining_budget.to_le_bytes());
+                buf.extend_from_slice(&b.max_fee_per_tx.to_le_bytes());
+                buf.extend_from_slice(&b.max_spend_per_epoch.to_le_bytes());
+                buf.extend_from_slice(&b.epoch_spent.to_le_bytes());
+            }
+            let mut sn = self.sponsor_used_nonces.clone();
+            sn.sort();
+            buf.extend_from_slice(&(sn.len() as u32).to_le_bytes());
+            for (id, nonce) in &sn {
+                buf.extend_from_slice(id);
+                buf.extend_from_slice(&nonce.to_le_bytes());
+            }
+            let mut se = self.sponsor_budget_epochs.clone();
+            se.sort();
+            buf.extend_from_slice(&(se.len() as u32).to_le_bytes());
+            for (id, ep) in &se {
+                buf.extend_from_slice(id);
+                buf.extend_from_slice(&ep.to_le_bytes());
+            }
+        }
         sha3_256(&buf)
     }
 }
@@ -264,6 +311,9 @@ pub struct StateWriteBatch {
     /// Newly consumed FIP-103 sponsor nonces `(sponsor_id, nonce)` committed atomically (`[A15]`).
     #[serde(default)]
     pub sponsor_nonces: Vec<([u8; 32], u64)>,
+    /// Optional FIP-103 sponsor epoch watermark updates committed atomically (`[A15]`).
+    #[serde(default)]
+    pub sponsor_epoch_updates: BTreeMap<[u8; 32], u64>,
     /// Optional updated durable chain metadata committed in the SAME atomic transaction (`[P0-03]`).
     pub meta: Option<ChainMeta>,
     /// Optional serialized `(height, block_json, Vec<(tx_hash, receipt_json)>)` committed in the
@@ -289,6 +339,9 @@ impl StateWriteBatch {
             self.sponsor_updates.insert(id, b);
         }
         self.sponsor_nonces.extend(other.sponsor_nonces);
+        for (id, ep) in other.sponsor_epoch_updates {
+            self.sponsor_epoch_updates.insert(id, ep);
+        }
         if let Some(m) = other.meta {
             self.meta = Some(m);
         }
@@ -413,6 +466,10 @@ pub trait StateProvider: Send + Sync {
     fn has_sponsor_nonce(&self, _sponsor_id: &[u8; 32], _nonce: u64) -> Result<bool> {
         Ok(false)
     }
+    /// Returns the last persisted spending epoch watermark for `sponsor_id` (`[A15]`).
+    fn get_sponsor_epoch(&self, _sponsor_id: &[u8; 32]) -> Result<u64> {
+        Ok(0)
+    }
     /// Registers or replaces a FIP-103 fee-sponsor budget durably (`[A15]`).
     fn register_sponsor_budget(&self, _budget: SponsorBudget) -> Result<()> {
         bail!("sponsor budgets unsupported by this provider")
@@ -481,6 +538,8 @@ struct MemoryStateInner {
     sponsor_budgets: BTreeMap<[u8; 32], SponsorBudget>,
     /// Consumed FIP-103 sponsor nonces `(sponsor_id, nonce)` (`[A15]`).
     sponsor_used_nonces: BTreeSet<([u8; 32], u64)>,
+    /// Last persisted FIP-103 spending epoch watermark per `sponsor_id` (`[A15]`).
+    sponsor_budget_epochs: BTreeMap<[u8; 32], u64>,
     /// Deterministic note-tree capacity per epoch (`DEFAULT_NOTE_TREE_EPOCH_CAPACITY = 2^20`, `[A07]`).
     note_tree_epoch_capacity: u64,
     known_note_roots: BTreeSet<[u8; 32]>,
@@ -512,6 +571,7 @@ impl Default for MemoryStateInner {
             historical_epoch_trees: BTreeMap::new(),
             sponsor_budgets: BTreeMap::new(),
             sponsor_used_nonces: BTreeSet::new(),
+            sponsor_budget_epochs: BTreeMap::new(),
             note_tree_epoch_capacity: DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -606,6 +666,9 @@ impl MemoryStateInner {
         }
         for &(id, nonce) in &batch.sponsor_nonces {
             self.sponsor_used_nonces.insert((id, nonce));
+        }
+        for (id, ep) in &batch.sponsor_epoch_updates {
+            self.sponsor_budget_epochs.insert(*id, *ep);
         }
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
@@ -841,6 +904,22 @@ impl MemoryStateInner {
         }
 
         next.roots = computed;
+        // Restore authenticated FIP-103 sponsor state from portable snapshot (`[A15]`).
+        for b in &snapshot.sponsor_budgets {
+            if next.sponsor_budgets.insert(b.sponsor_id, b.clone()).is_some() {
+                bail!("duplicate sponsor_budget {} in snapshot", hex::encode(b.sponsor_id));
+            }
+        }
+        for &(id, nonce) in &snapshot.sponsor_used_nonces {
+            if !next.sponsor_used_nonces.insert((id, nonce)) {
+                bail!("duplicate sponsor_used_nonce ({}, {}) in snapshot", hex::encode(id), nonce);
+            }
+        }
+        for &(id, ep) in &snapshot.sponsor_budget_epochs {
+            if next.sponsor_budget_epochs.insert(id, ep).is_some() {
+                bail!("duplicate sponsor_budget_epoch {} in snapshot", hex::encode(id));
+            }
+        }
         // Separate verified state from finality (`[P0-04]`): NEVER import untrusted `finalized_height`
         // or `finalized_block_hash` from a remote snapshot; local finality is set strictly afterward
         // from a locally verified `FinalityCertificate` + verified block history!
@@ -1100,6 +1179,10 @@ impl StateProvider for MemoryStateProvider {
         Ok(self.inner.read().unwrap().sponsor_used_nonces.contains(&(*sponsor_id, nonce)))
     }
 
+    fn get_sponsor_epoch(&self, sponsor_id: &[u8; 32]) -> Result<u64> {
+        Ok(self.inner.read().unwrap().sponsor_budget_epochs.get(sponsor_id).copied().unwrap_or(0))
+    }
+
     fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
         self.inner.write().unwrap().sponsor_budgets.insert(budget.sponsor_id, budget);
         Ok(())
@@ -1121,6 +1204,7 @@ impl StateProvider for MemoryStateProvider {
             historical_epoch_trees: BTreeMap::new(),
             sponsor_budgets: guard.sponsor_budgets.clone(),
             sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -1240,6 +1324,9 @@ impl StateProvider for MemoryStateProvider {
         let nullifiers = guard.nullifiers.iter().copied().collect();
         let notes = guard.notes.clone();
         let known_note_roots = guard.note_root_history.iter().copied().collect();
+        let sponsor_budgets: Vec<SponsorBudget> = guard.sponsor_budgets.values().cloned().collect();
+        let sponsor_used_nonces: Vec<([u8; 32], u64)> = guard.sponsor_used_nonces.iter().copied().collect();
+        let sponsor_budget_epochs: Vec<([u8; 32], u64)> = guard.sponsor_budget_epochs.iter().map(|(k, v)| (*k, *v)).collect();
         Ok(FullStateSnapshot {
             accounts,
             storage,
@@ -1248,6 +1335,9 @@ impl StateProvider for MemoryStateProvider {
             notes,
             known_note_roots,
             meta: guard.meta.clone(),
+            sponsor_budgets,
+            sponsor_used_nonces,
+            sponsor_budget_epochs,
         })
     }
 
@@ -1270,12 +1360,11 @@ impl StateProvider for MemoryStateProvider {
         next.finality_certs = guard.finality_certs.clone();
         next.historical_epoch_notes = guard.historical_epoch_notes.clone();
         next.historical_epoch_trees = guard.historical_epoch_trees.clone();
-        next.sponsor_budgets = guard.sponsor_budgets.clone();
-        next.sponsor_used_nonces = guard.sponsor_used_nonces.clone();
         next.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
         next.meta.signed_checkpoint_hashes = guard.meta.signed_checkpoint_hashes.clone();
         next.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
         next.meta.cert_sync_peer_cursors = guard.meta.cert_sync_peer_cursors.clone();
+        next.meta.cert_reconcile_peer_cursors = guard.meta.cert_reconcile_peer_cursors.clone();
         *guard = next;
         Ok(computed)
     }
@@ -1901,6 +1990,10 @@ impl SqliteStateProvider {
                 nonce INTEGER NOT NULL,
                 PRIMARY KEY (sponsor_id, nonce)
             );
+            CREATE TABLE IF NOT EXISTS sponsor_budget_epochs (
+                sponsor_id BLOB PRIMARY KEY,
+                epoch INTEGER NOT NULL
+            );
             "#,
         )
         .context("failed to initialize SQLite state tables")?;
@@ -2134,6 +2227,18 @@ impl SqliteStateProvider {
                     let (id_b, nonce) = row?;
                     if let Ok(id) = <[u8; 32]>::try_from(id_b) {
                         inner.sponsor_used_nonces.insert((id, nonce));
+                    }
+                }
+            }
+            {
+                let mut stmt = conn.prepare("SELECT sponsor_id, epoch FROM sponsor_budget_epochs")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? as u64))
+                })?;
+                for row in rows {
+                    let (id_b, ep) = row?;
+                    if let Ok(id) = <[u8; 32]>::try_from(id_b) {
+                        inner.sponsor_budget_epochs.insert(id, ep);
                     }
                 }
             }
@@ -2612,6 +2717,10 @@ impl StateProvider for SqliteStateProvider {
         self.cache.has_sponsor_nonce(sponsor_id, nonce)
     }
 
+    fn get_sponsor_epoch(&self, sponsor_id: &[u8; 32]) -> Result<u64> {
+        self.cache.get_sponsor_epoch(sponsor_id)
+    }
+
     fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
         let json = serde_json::to_string(&budget)?;
         {
@@ -2863,6 +2972,7 @@ impl StateProvider for SqliteStateProvider {
             historical_epoch_trees: BTreeMap::new(),
             sponsor_budgets: guard.sponsor_budgets.clone(),
             sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: guard.known_note_roots.clone(),
             note_root_history: guard.note_root_history.clone(),
@@ -2998,6 +3108,14 @@ impl StateProvider for SqliteStateProvider {
                 stmt.execute(params![id.as_slice(), nonce as i64])?;
             }
         }
+        if !batch.sponsor_epoch_updates.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO sponsor_budget_epochs (sponsor_id, epoch) VALUES (?1, ?2)",
+            )?;
+            for (id, ep) in &batch.sponsor_epoch_updates {
+                stmt.execute(params![id.as_slice(), *ep as i64])?;
+            }
+        }
         if let Some((height, ref block_json, ref receipts)) = batch.block_record {
             tx.execute(
                 "INSERT OR REPLACE INTO blocks (height, block_json) VALUES (?1, ?2)",
@@ -3042,11 +3160,10 @@ impl StateProvider for SqliteStateProvider {
             next_inner.local_signer_watermarks = guard.local_signer_watermarks.clone();
             next_inner.initialized_signers = guard.initialized_signers.clone();
             next_inner.finality_certs = guard.finality_certs.clone();
-            next_inner.sponsor_budgets = guard.sponsor_budgets.clone();
-            next_inner.sponsor_used_nonces = guard.sponsor_used_nonces.clone();
             next_inner.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
             next_inner.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
             next_inner.meta.cert_sync_peer_cursors = guard.meta.cert_sync_peer_cursors.clone();
+            next_inner.meta.cert_reconcile_peer_cursors = guard.meta.cert_reconcile_peer_cursors.clone();
             let mut merged_signed = BTreeMap::new();
             for heights in guard.local_signer_watermarks.values() {
                 for (h, bh) in heights {
@@ -3061,7 +3178,7 @@ impl StateProvider for SqliteStateProvider {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta;",
+                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs;",
             )?;
             {
                 let mut stmt = tx.prepare_cached(
@@ -3124,6 +3241,31 @@ impl StateProvider for SqliteStateProvider {
                     "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                     params![meta_json],
                 )?;
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO sponsor_budgets (sponsor_id, budget_json) VALUES (?1, ?2)",
+                )?;
+                for (id, budget) in &next_inner.sponsor_budgets {
+                    let bjson = serde_json::to_string(budget)?;
+                    stmt.execute(params![id.as_slice(), bjson])?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO sponsor_used_nonces (sponsor_id, nonce) VALUES (?1, ?2)",
+                )?;
+                for &(id, nonce) in &next_inner.sponsor_used_nonces {
+                    stmt.execute(params![id.as_slice(), nonce as i64])?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO sponsor_budget_epochs (sponsor_id, epoch) VALUES (?1, ?2)",
+                )?;
+                for (id, ep) in &next_inner.sponsor_budget_epochs {
+                    stmt.execute(params![id.as_slice(), *ep as i64])?;
+                }
             }
             tx.commit()?;
         }

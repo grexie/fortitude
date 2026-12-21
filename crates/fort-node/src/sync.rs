@@ -860,7 +860,7 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
     const PAGE_LIMIT: usize = 64;
     const MAX_PAGES_PER_TICK: usize = 16;
     const HEIGHT_PAGE_LIMIT: usize = 1000;
-    const MAX_HEIGHT_PAGES: usize = 8;
+    const MAX_RECONCILE_HEIGHT_PAGES_PER_PEER: usize = 4;
 
     let mut pages_used = 0usize;
     let mut eof_peers: Vec<String> = Vec::new();
@@ -909,90 +909,127 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
         }
     }
 
-    // Bounded gap-repair pass across peers whose sequential sweep reached EOF (`[A07]`).
+    // Persistent, bounded, rotating reconciliation sweep across the ENTIRE archive (`[A07]`).
+    // Each peer maintains `cert_reconcile_peer_cursors[peer]` in durable `ChainMeta` so every height
+    // page is eventually revisited even on archives far larger than `MAX_RECONCILE_HEIGHT_PAGES_PER_PEER * 1000`.
     if pages_used < MAX_PAGES_PER_TICK && !eof_peers.is_empty() {
-        let mut local_heights: HashSet<u64> = HashSet::new();
-        let mut lh_after = 0u64;
-        for _ in 0..MAX_HEIGHT_PAGES {
-            let Ok((page, _)) = node.list_finality_certificate_heights_paged(lh_after, HEIGHT_PAGE_LIMIT) else {
-                break;
-            };
-            if page.is_empty() {
-                break;
-            }
-            let plen = page.len();
-            for h in page {
-                local_heights.insert(h);
-                if h > lh_after {
-                    lh_after = h;
-                }
-            }
-            if plen < HEIGHT_PAGE_LIMIT {
-                break;
-            }
-        }
-
         'repair: for base in eof_peers {
             if pages_used >= MAX_PAGES_PER_TICK {
                 break;
             }
-            let mut missing_heights: Vec<u64> = Vec::new();
-            let mut ph_after = 0u64;
-            for _ in 0..MAX_HEIGHT_PAGES {
-                let hp_url = format!("{base}/sync/certificates/heights?after={ph_after}&limit={HEIGHT_PAGE_LIMIT}");
-                let Ok(hp) = fetch_json_bounded::<CertHeightsPage>(&hp_url, 1024 * 1024).await else {
-                    break;
-                };
-                if hp.heights.is_empty() {
-                    break;
+            let mut ph_after = node.cert_reconcile_peer_cursor(&base);
+            for _ in 0..MAX_RECONCILE_HEIGHT_PAGES_PER_PEER {
+                if pages_used >= MAX_PAGES_PER_TICK {
+                    break 'repair;
                 }
-                let plen = hp.heights.len();
-                for h in hp.heights {
-                    if !local_heights.contains(&h) {
-                        missing_heights.push(h);
-                    }
-                    if h > ph_after {
-                        ph_after = h;
-                    }
-                }
-                if plen < HEIGHT_PAGE_LIMIT {
-                    break;
-                }
-            }
-
-            let mut idx = 0usize;
-            while idx < missing_heights.len() && pages_used < MAX_PAGES_PER_TICK {
-                let target_h = missing_heights[idx];
-                if local_heights.contains(&target_h) {
-                    idx += 1;
-                    continue;
-                }
-                let after = target_h.saturating_sub(1);
-                let ep = format!("{base}/sync/certificates?after={after}&limit={PAGE_LIMIT}");
-                pages_used += 1;
-                let Ok(certs) =
-                    fetch_json_bounded::<Vec<FinalityCertificate>>(&ep, 4 * 1024 * 1024).await
+                let hp_url = format!(
+                    "{base}/sync/certificates/heights?after={ph_after}&limit={HEIGHT_PAGE_LIMIT}"
+                );
+                let Ok(hp) = fetch_json_bounded::<CertHeightsPage>(&hp_url, 1024 * 1024).await
                 else {
                     break;
                 };
-                if certs.is_empty() {
+                if hp.heights.is_empty() {
+                    let _ = node.set_cert_reconcile_peer_cursor(&base, 0);
                     break;
                 }
-                let mut progressed = false;
-                for c in certs {
-                    let ch = c.height;
-                    if node.import_verified_finality_certificate(c).is_ok() {
-                        local_heights.insert(ch);
-                        if ch >= target_h {
-                            progressed = true;
+                let win_min = hp.heights[0];
+                let win_max = *hp.heights.last().unwrap_or(&win_min);
+                let is_eof = hp.heights.len() < HEIGHT_PAGE_LIMIT;
+
+                // Build a window-scoped local height set (bounded O(HEIGHT_PAGE_LIMIT) RAM).
+                let mut local_window: HashSet<u64> = HashSet::new();
+                let mut lh = win_min.saturating_sub(1);
+                loop {
+                    let Ok((page, _)) =
+                        node.list_finality_certificate_heights_paged(lh, HEIGHT_PAGE_LIMIT)
+                    else {
+                        break;
+                    };
+                    if page.is_empty() {
+                        break;
+                    }
+                    let plen = page.len();
+                    let mut reached_past_window = false;
+                    for h in page {
+                        if h > win_max {
+                            reached_past_window = true;
+                            break;
+                        }
+                        local_window.insert(h);
+                        if h > lh {
+                            lh = h;
                         }
                     }
+                    if reached_past_window || plen < HEIGHT_PAGE_LIMIT {
+                        break;
+                    }
                 }
-                if !progressed {
-                    idx += 1;
+
+                let missing: Vec<u64> = hp
+                    .heights
+                    .iter()
+                    .copied()
+                    .filter(|h| !local_window.contains(h))
+                    .collect();
+
+                let mut idx = 0usize;
+                let mut aborted_mid_page = false;
+                while idx < missing.len() {
+                    if pages_used >= MAX_PAGES_PER_TICK {
+                        let _ = node.set_cert_reconcile_peer_cursor(
+                            &base,
+                            missing[idx].saturating_sub(1),
+                        );
+                        aborted_mid_page = true;
+                        break;
+                    }
+                    let target_h = missing[idx];
+                    if local_window.contains(&target_h) {
+                        idx += 1;
+                        continue;
+                    }
+                    let after = target_h.saturating_sub(1);
+                    let ep = format!("{base}/sync/certificates?after={after}&limit={PAGE_LIMIT}");
+                    pages_used += 1;
+                    let Ok(certs) =
+                        fetch_json_bounded::<Vec<FinalityCertificate>>(&ep, 4 * 1024 * 1024).await
+                    else {
+                        let _ = node.set_cert_reconcile_peer_cursor(
+                            &base,
+                            target_h.saturating_sub(1),
+                        );
+                        aborted_mid_page = true;
+                        break;
+                    };
+                    if certs.is_empty() {
+                        idx += 1;
+                        continue;
+                    }
+                    let mut progressed = false;
+                    for c in certs {
+                        let ch = c.height;
+                        if node.import_verified_finality_certificate(c).is_ok() {
+                            local_window.insert(ch);
+                            if ch >= target_h {
+                                progressed = true;
+                            }
+                        }
+                    }
+                    if !progressed {
+                        idx += 1;
+                    }
                 }
-                if pages_used >= MAX_PAGES_PER_TICK {
+
+                if aborted_mid_page {
                     break 'repair;
+                }
+                if is_eof {
+                    let _ = node.set_cert_reconcile_peer_cursor(&base, 0);
+                    break;
+                } else {
+                    ph_after = win_max;
+                    let _ = node.set_cert_reconcile_peer_cursor(&base, ph_after);
                 }
             }
         }

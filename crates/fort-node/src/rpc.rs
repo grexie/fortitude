@@ -205,6 +205,8 @@ struct StatusResponse {
     finalized_height: u64,
     history_complete: bool,
     history_synced_floor: u64,
+    certificates_count: u64,
+    certificates_complete: bool,
     durable_signer: bool,
     note_tree_epoch: u64,
     slot_ms: u64,
@@ -423,33 +425,47 @@ async fn handle_request(
         return match node.state_roots() {
             Ok(roots) => json_response(
                 StatusCode::OK,
-                serde_json::to_value(StatusResponse {
-                    version: env!("CARGO_PKG_VERSION"),
-                    chain_id: node.chain_id(),
-                    protocol_version: next_params.protocol_version,
-                    shielded_only: next_params.shielded_only,
-                    shielded_proposer_tips: next_params.shielded_proposer_tips,
-                    height: node.latest_height(),
-                    finalized_height: node.finalized_height(),
-                    history_complete: node.is_history_complete(),
-                    history_synced_floor: node.history_synced_floor(),
-                    durable_signer: node.is_durable_signer(),
-                    note_tree_epoch: node.note_tree_epoch(),
-                    slot_ms: node.slot_interval().as_millis() as u64,
-                    mempool_len: node.mempool_len(),
-                    validator: node.validator_address().to_bech32m(),
-                    trusted_validators: node
-                        .trusted_validators()
-                        .iter()
-                        .map(|a| a.to_bech32m())
-                        .collect(),
-                    shielded_verifier: "winterfell-fri-stark-v2",
-                    state_root: hex::encode(roots.state_root),
-                    accounts_root: hex::encode(roots.accounts_root),
-                    note_root: hex::encode(roots.note_root),
-                    nullifier_root: hex::encode(roots.nullifier_root),
-                })
-                .unwrap(),
+                {
+                    let finalized_h = node.finalized_height();
+                    let cert_count = node
+                        .list_finality_certificate_heights_paged(0, 1)
+                        .map(|(_, total)| total)
+                        .unwrap_or(0);
+                    let certs_complete = if finalized_h == 0 {
+                        true
+                    } else {
+                        cert_count >= finalized_h
+                    };
+                    serde_json::to_value(StatusResponse {
+                        version: env!("CARGO_PKG_VERSION"),
+                        chain_id: node.chain_id(),
+                        protocol_version: next_params.protocol_version,
+                        shielded_only: next_params.shielded_only,
+                        shielded_proposer_tips: next_params.shielded_proposer_tips,
+                        height: node.latest_height(),
+                        finalized_height: finalized_h,
+                        history_complete: node.is_history_complete(),
+                        history_synced_floor: node.history_synced_floor(),
+                        certificates_count: cert_count,
+                        certificates_complete: certs_complete,
+                        durable_signer: node.is_durable_signer(),
+                        note_tree_epoch: node.note_tree_epoch(),
+                        slot_ms: node.slot_interval().as_millis() as u64,
+                        mempool_len: node.mempool_len(),
+                        validator: node.validator_address().to_bech32m(),
+                        trusted_validators: node
+                            .trusted_validators()
+                            .iter()
+                            .map(|a| a.to_bech32m())
+                            .collect(),
+                        shielded_verifier: "winterfell-fri-stark-v2",
+                        state_root: hex::encode(roots.state_root),
+                        accounts_root: hex::encode(roots.accounts_root),
+                        note_root: hex::encode(roots.note_root),
+                        nullifier_root: hex::encode(roots.nullifier_root),
+                    })
+                    .unwrap()
+                },
             ),
             Err(e) => {
                 json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))

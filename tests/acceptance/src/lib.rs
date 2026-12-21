@@ -9,6 +9,8 @@ mod v042_r14_tests;
 mod v043_r11_tests;
 #[cfg(test)]
 mod v044_r10_tests;
+#[cfg(test)]
+mod v045_r10_tests;
 
 #[cfg(test)]
 mod tests {

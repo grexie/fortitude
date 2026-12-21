@@ -1,0 +1,352 @@
+//! Asynchronous Off-Path FIP-107 Proof-of-Spacetime (PoSt) Verification Pipeline (`[A10]`).
+//!
+//! Keeps expensive `190,850`-byte PoSt payload parsing, `ML-DSA-65` signature verification,
+//! and `32 × 26 = 832` octary Merkle path hashes completely OFF the user transaction finality
+//! path:
+//! - Bounded ingress queue (`MAX_QUEUE_ITEMS = 32`, `MAX_QUEUE_BYTES = 6 MiB`).
+//! - Runs signature + octary opening verification on Tokio's blocking pool (`spawn_blocking`).
+//! - Caches verified response digests (`O(1)` lookup on block inclusion).
+//! - Explicitly classifies outcomes as `Accepted`, `LateRejected`, `Unassessed`, or `Invalid`
+//!   so insufficient service opportunities never fabricate a provider fault.
+//!
+//! NOTE: This module is used strictly in observation/pilot mode; binding storage voting,
+//! rewards, and penalties remain inactive on Chain `4080`.
+
+use fort_crypto::{sha3_256, verify_signature, SigAlg};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// Exact byte length of one FIP-107 direct 4 KiB region opening:
+/// `4,096` region bytes + `55 × 32` sibling hashes.
+pub const FIP107_OPENING_BYTES: usize = 4096 + 55 * 32; // 5,856
+/// Exact byte length of the signed FIP-107 response body:
+/// `1` version + `8` chain_id + `32` genesis + `32` profile + `32` pc_id + `8` epoch + `4` cohort + `32` seed + `32 × 5,856`.
+pub const FIP107_BODY_BYTES: usize = 149 + 32 * FIP107_OPENING_BYTES; // 187,541
+/// Exact ML-DSA-65 signature length.
+pub const FIP107_SIG_BYTES: usize = 3309;
+/// Exact total FIP-107 direct response byte length (`187,541 + 3,309 = 190,850`).
+pub const FIP107_RESPONSE_BYTES: usize = FIP107_BODY_BYTES + FIP107_SIG_BYTES;
+
+pub const DEFAULT_MAX_QUEUE_ITEMS: usize = 32;
+pub const DEFAULT_MAX_QUEUE_BYTES: usize = 6 * 1024 * 1024;
+const DEFAULT_MAX_CACHE_ENTRIES: usize = 2048;
+
+fn post_h(tag: &str, x: &[u8]) -> [u8; 32] {
+    let mut b = Vec::with_capacity(20 + tag.len() + x.len());
+    b.extend_from_slice(b"fort:post:");
+    b.extend_from_slice(tag.as_bytes());
+    b.extend_from_slice(b":v2:");
+    b.extend_from_slice(x);
+    sha3_256(&b)
+}
+
+#[inline]
+pub fn octary_hash8(children: &[[u8; 32]; 8]) -> [u8; 32] {
+    let mut b = [0u8; 17 + 256];
+    b[..17].copy_from_slice(b"fort:oct:node:v2:");
+    for (i, c) in children.iter().enumerate() {
+        b[17 + i * 32..17 + (i + 1) * 32].copy_from_slice(c);
+    }
+    sha3_256(&b)
+}
+
+/// Deterministic outcome classification per FIP-107 §4.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostAuditOutcome {
+    Accepted,
+    LateRejected,
+    Unassessed,
+    Invalid,
+}
+
+impl PostAuditOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "Accepted",
+            Self::LateRejected => "LateRejected",
+            Self::Unassessed => "Unassessed",
+            Self::Invalid => "Invalid",
+        }
+    }
+}
+
+/// Classifies an audit window according to FIP-107 §4.3 / §5.1 without faulting on shortages.
+pub fn classify_post_audit_window(
+    arrived_slot: u64,
+    close_slot: u64,
+    valid_opportunities: usize,
+    required_opportunities: usize,
+    proof_valid: bool,
+) -> PostAuditOutcome {
+    if valid_opportunities < required_opportunities {
+        return PostAuditOutcome::Unassessed;
+    }
+    if !proof_valid {
+        return PostAuditOutcome::Invalid;
+    }
+    if arrived_slot > close_slot {
+        return PostAuditOutcome::LateRejected;
+    }
+    PostAuditOutcome::Accepted
+}
+
+/// Pre-verified PoSt response context pinned by consensus schedule.
+#[derive(Debug, Clone)]
+pub struct PostVerifyJob {
+    pub response_bytes: Vec<u8>,
+    pub provider_pubkey: Vec<u8>,
+    pub expected_comm_r: Option<[u8; 32]>,
+    pub region_indices: Option<[u32; 32]>,
+    pub arrived_slot: u64,
+    pub close_slot: u64,
+    pub valid_opportunities: usize,
+    pub required_opportunities: usize,
+}
+
+/// Snapshot of asynchronous PoSt pipeline metrics.
+#[derive(Debug, Clone, Default)]
+pub struct PostPipelineStats {
+    pub enqueued: u64,
+    pub dropped_full: u64,
+    pub accepted: u64,
+    pub late_rejected: u64,
+    pub unassessed: u64,
+    pub invalid: u64,
+    pub cache_hits: u64,
+    pub in_flight_items: usize,
+    pub in_flight_bytes: usize,
+}
+
+struct PipelineShared {
+    verified_digests: HashSet<[u8; 32]>,
+    outcomes: HashMap<[u8; 32], PostAuditOutcome>,
+    stats: PostPipelineStats,
+}
+
+/// Verifies a raw `190,850`-byte FIP-107 response (signature + all 32 × 26 octary internal hashes).
+/// If `expected_comm_r` and `region_indices` are supplied, strictly checks every opening against
+/// `expected_comm_r` using the exact FIP-107 §4.1 arity-8 tree layout (16 + 2 + 1 + 7 = 26 hashes).
+pub fn verify_fip107_response_bytes(
+    bytes: &[u8],
+    provider_pubkey: &[u8],
+    expected_comm_r: Option<&[u8; 32]>,
+    region_indices: Option<&[u32; 32]>,
+) -> bool {
+    if bytes.len() != FIP107_RESPONSE_BYTES {
+        return false;
+    }
+    let body = &bytes[..FIP107_BODY_BYTES];
+    let sig = &bytes[FIP107_BODY_BYTES..];
+    if body[0] != 0x01 {
+        return false;
+    }
+    let body_digest = post_h("response", body);
+    if !verify_signature(SigAlg::MlDsa65, provider_pubkey, &body_digest, sig) {
+        return false;
+    }
+
+    let openings = &body[149..];
+    for q in 0..32usize {
+        let off = q * FIP107_OPENING_BYTES;
+        let region = &openings[off..off + 4096];
+        let sibs = &openings[off + 4096..off + FIP107_OPENING_BYTES];
+
+        // Level 0: 128 consecutive 32-byte leaves -> 16 groups of 8 (16 hashes).
+        let mut lvl1 = [[0u8; 32]; 16];
+        for g in 0..16usize {
+            let mut children = [[0u8; 32]; 8];
+            for c in 0..8usize {
+                let s = (g * 8 + c) * 32;
+                children[c].copy_from_slice(&region[s..s + 32]);
+            }
+            lvl1[g] = octary_hash8(&children);
+        }
+
+        // Level 1: 16 nodes -> 2 groups of 8 (2 hashes).
+        let mut sub0 = [[0u8; 32]; 8];
+        let mut sub1 = [[0u8; 32]; 8];
+        sub0.copy_from_slice(&lvl1[0..8]);
+        sub1.copy_from_slice(&lvl1[8..16]);
+        let r0 = octary_hash8(&sub0);
+        let r1 = octary_hash8(&sub1);
+
+        let reg_idx = region_indices.map(|a| a[q]).unwrap_or(0);
+        let pair_pos = ((reg_idx % 4) * 2) as usize;
+        // Level 2: parent has r0 at pair_pos, r1 at pair_pos+1, and 6 siblings (1 hash).
+        let mut p_children = [[0u8; 32]; 8];
+        let mut sib_cursor = 0usize;
+        for c in 0..8usize {
+            if c == pair_pos {
+                p_children[c] = r0;
+            } else if c == pair_pos + 1 {
+                p_children[c] = r1;
+            } else {
+                p_children[c].copy_from_slice(&sibs[sib_cursor..sib_cursor + 32]);
+                sib_cursor += 32;
+            }
+        }
+        let mut cur = octary_hash8(&p_children);
+        let mut idx = (reg_idx / 4) as usize;
+
+        // Levels 3..=9: 7 levels of arity 8, consuming 7 siblings per level (7 hashes).
+        for _ in 0..7 {
+            let child_pos = idx % 8;
+            let mut lvl_children = [[0u8; 32]; 8];
+            for c in 0..8usize {
+                if c == child_pos {
+                    lvl_children[c] = cur;
+                } else {
+                    lvl_children[c].copy_from_slice(&sibs[sib_cursor..sib_cursor + 32]);
+                    sib_cursor += 32;
+                }
+            }
+            cur = octary_hash8(&lvl_children);
+            idx /= 8;
+        }
+        debug_assert_eq!(sib_cursor, 55 * 32);
+
+        if let Some(comm_r) = expected_comm_r {
+            if &cur != comm_r {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Bounded asynchronous off-path verifier pipeline for FIP-107 PoSt responses.
+pub struct PostAuditPipeline {
+    tx: mpsc::Sender<PostVerifyJob>,
+    shared: Arc<Mutex<PipelineShared>>,
+    max_queue_bytes: usize,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PostAuditPipeline {
+    pub fn start(max_queue_items: usize, max_queue_bytes: usize) -> Self {
+        let cap = max_queue_items.max(1);
+        let (tx, mut rx) = mpsc::channel::<PostVerifyJob>(cap);
+        let shared = Arc::new(Mutex::new(PipelineShared {
+            verified_digests: HashSet::new(),
+            outcomes: HashMap::new(),
+            stats: PostPipelineStats::default(),
+        }));
+        let shared_w = shared.clone();
+        let worker = tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                let job_len = job.response_bytes.len();
+                let digest = sha3_256(&job.response_bytes);
+                let cached_valid = {
+                    let mut st = shared_w.lock().unwrap();
+                    st.stats.in_flight_items = st.stats.in_flight_items.saturating_sub(1);
+                    st.stats.in_flight_bytes = st.stats.in_flight_bytes.saturating_sub(job_len);
+                    if st.verified_digests.contains(&digest) {
+                        st.stats.cache_hits += 1;
+                        Some(true)
+                    } else {
+                        None
+                    }
+                };
+                let proof_valid = match cached_valid {
+                    Some(v) => v,
+                    None => {
+                        let resp = job.response_bytes;
+                        let pk = job.provider_pubkey;
+                        let comm_r = job.expected_comm_r;
+                        let idxs = job.region_indices;
+                        tokio::task::spawn_blocking(move || {
+                            verify_fip107_response_bytes(
+                                &resp,
+                                &pk,
+                                comm_r.as_ref(),
+                                idxs.as_ref(),
+                            )
+                        })
+                        .await
+                        .unwrap_or(false)
+                    }
+                };
+                let outcome = classify_post_audit_window(
+                    job.arrived_slot,
+                    job.close_slot,
+                    job.valid_opportunities,
+                    job.required_opportunities,
+                    proof_valid,
+                );
+                let mut st = shared_w.lock().unwrap();
+                if st.verified_digests.len() >= DEFAULT_MAX_CACHE_ENTRIES {
+                    st.verified_digests.clear();
+                    st.outcomes.clear();
+                }
+                if proof_valid {
+                    st.verified_digests.insert(digest);
+                }
+                st.outcomes.insert(digest, outcome);
+                match outcome {
+                    PostAuditOutcome::Accepted => st.stats.accepted += 1,
+                    PostAuditOutcome::LateRejected => st.stats.late_rejected += 1,
+                    PostAuditOutcome::Unassessed => st.stats.unassessed += 1,
+                    PostAuditOutcome::Invalid => st.stats.invalid += 1,
+                }
+            }
+        });
+        Self {
+            tx,
+            shared,
+            max_queue_bytes,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn try_enqueue(&self, job: PostVerifyJob) -> Result<[u8; 32], &'static str> {
+        let len = job.response_bytes.len();
+        let digest = sha3_256(&job.response_bytes);
+        {
+            let mut st = self.shared.lock().unwrap();
+            if st.stats.in_flight_bytes.saturating_add(len) > self.max_queue_bytes {
+                st.stats.dropped_full += 1;
+                return Err("post pipeline byte queue full");
+            }
+            st.stats.in_flight_items += 1;
+            st.stats.in_flight_bytes += len;
+        }
+        match self.tx.try_send(job) {
+            Ok(()) => {
+                self.shared.lock().unwrap().stats.enqueued += 1;
+                Ok(digest)
+            }
+            Err(_) => {
+                let mut st = self.shared.lock().unwrap();
+                st.stats.in_flight_items = st.stats.in_flight_items.saturating_sub(1);
+                st.stats.in_flight_bytes = st.stats.in_flight_bytes.saturating_sub(len);
+                st.stats.dropped_full += 1;
+                Err("post pipeline item queue full")
+            }
+        }
+    }
+
+    /// O(1) lookup for already verified digest without touching the user finality path.
+    pub fn lookup_outcome(&self, digest: &[u8; 32]) -> Option<PostAuditOutcome> {
+        self.shared.lock().unwrap().outcomes.get(digest).copied()
+    }
+
+    pub fn is_verified_cached(&self, digest: &[u8; 32]) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .verified_digests
+            .contains(digest)
+    }
+
+    pub fn stats(&self) -> PostPipelineStats {
+        self.shared.lock().unwrap().stats.clone()
+    }
+
+    pub async fn drain_and_shutdown(mut self) {
+        drop(self.tx);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.await;
+        }
+    }
+}

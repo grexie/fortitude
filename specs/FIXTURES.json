@@ -1,10 +1,26 @@
 {
-  "version": "0.4.0",
+  "version": "0.4.5",
   "active_network": {
     "chain_id": 4080,
-    "protocol_version": 5,
+    "active_protocol_version": 6,
+    "protocol_version": 6,
     "shielded_only": true,
-    "archive_prefix": "testnet-v0.4.0"
+    "shielded_proposer_tips": true,
+    "allow_fee_sponsorship": false,
+    "v6_activated_at_height": 24,
+    "archive_prefix": "testnet-v0.4.0",
+    "note": "Live Chain 4080 runs Protocol V6 (shielded-only + shielded proposer tips / deterministic burn). Draft V7 sponsorship and storage-proof features remain inactive."
+  },
+  "v6_chain_4080_vectors": {
+    "chain_id": 4080,
+    "protocol_version": 6,
+    "checkpoint_height": 29,
+    "state_root": "7ab3ab093337f99a4b95988c22ac82666c6a4547fda1e828b7edc964df21b566",
+    "block_29_tx_hash": "7eea0a4abdc945449e86e17c92c695df47d1e08cb5307f582adef828c705d415",
+    "frozen_v5_proposer_balance_base": "260622330",
+    "fip106_pinned_sha256": "12424b44438ac9b0d3e2d2c9b5e3844594123bcf1ee848d6c76628e879a9ea21",
+    "fip108_manifest_1072_fixture_digest": "70834b6b4534b27afbae1315bb64cbf8fb886d087bbde9a1fd72f88c91c607f7",
+    "fip109_500b_12seat_epoch1_root": "b1d761fdc92bd66122d6ef9842f8977363c8345624b14bfebcd0a8f5e74c1c2b"
   },
   "fip4_selectors": {
     "supportsInterface(bytes4)": "0x80ada41b",
@@ -31,7 +47,20 @@
     "account_1_address": "fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5",
     "account_1_address_hex": "bcc1940712d2179ca86bdc1831bf37ad862df93b39eda4fdf3fb68b25943c265"
   },
+  "historical_v032_chain_4079": {
+    "status": "historical_replay_only",
+    "domain": "fort:tx:body:v3:",
+    "chain_id": 4079,
+    "sender": "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877",
+    "to": "fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5",
+    "nonce": 0,
+    "value_base": "1500000000000000000",
+    "gas_limit": 100000,
+    "gas_price": 100,
+    "tx_hash_hex": "57eaf089732913c42c7e27ff3abf16a20911f91cbcaaa7c4a2a28b833014f1b9"
+  },
   "fip155_v3_public_tx": {
+    "status": "historical_replay_only_superseded_by_v6_shielded_only",
     "domain": "fort:tx:body:v3:",
     "chain_id": 4079,
     "sender": "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877",

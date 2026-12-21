@@ -67,6 +67,13 @@ impl BlockOverlay {
         self.base.get_sponsor_budget(sponsor_id)
     }
 
+    pub fn get_sponsor_epoch(&self, sponsor_id: &[u8; 32]) -> Result<u64> {
+        if let Some(&ep) = self.pending.sponsor_epoch_updates.get(sponsor_id) {
+            return Ok(ep);
+        }
+        self.base.get_sponsor_epoch(sponsor_id)
+    }
+
     pub fn has_sponsor_nonce(&self, sponsor_id: &[u8; 32], nonce: u64) -> Result<bool> {
         if self
             .pending
@@ -88,6 +95,7 @@ impl BlockOverlay {
                 storage: self.pending.storage.clone(),
                 code: self.pending.code.clone(),
                 sponsors: self.pending.sponsor_updates.clone(),
+                sponsor_epochs: self.pending.sponsor_epoch_updates.clone(),
             }),
         }
     }
@@ -117,6 +125,7 @@ struct SnapshotOverlay {
     storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     code: BTreeMap<[u8; 32], Vec<u8>>,
     sponsors: BTreeMap<[u8; 32], crate::provider::SponsorBudget>,
+    sponsor_epochs: BTreeMap<[u8; 32], u64>,
 }
 
 /// Immutable read snapshot shared safely (`Send + Sync`) via `Arc` across concurrent pooled
@@ -164,6 +173,13 @@ impl StateSnapshot {
             return Ok(Some(b.clone()));
         }
         self.base.get_sponsor_budget(sponsor_id)
+    }
+
+    pub fn get_sponsor_epoch(&self, sponsor_id: &[u8; 32]) -> Result<u64> {
+        if let Some(&ep) = self.overlay.sponsor_epochs.get(sponsor_id) {
+            return Ok(ep);
+        }
+        self.base.get_sponsor_epoch(sponsor_id)
     }
 }
 

@@ -531,3 +531,219 @@ pub async fn fetch_archived_chain_range(
     rev_blocks.reverse();
     Ok(rev_blocks)
 }
+
+// ================================================================================================
+// FIP-108 + FIP-113 Fresh-Client Certified Archive Range Verification (`[A11]`)
+// ================================================================================================
+
+/// One chunk Merkle proof leaf + bottom-up SHA3-256 sibling path against a shard root.
+#[derive(Debug, Clone)]
+pub struct ArchiveChunkProof {
+    pub chunk_index: u32,
+    pub chunk_bytes: Vec<u8>,
+    pub steps: Vec<(bool, [u8; 32])>,
+}
+
+/// Self-contained untrusted archive range response verified by a fresh client holding ONLY
+/// `(trusted_roster, expected_chain_id, expected_genesis_hash, min_quorum, cert)` (`[A11]`).
+#[derive(Debug, Clone)]
+pub struct CertifiedArchiveRangeResponse {
+    /// Exact 1,072-byte FIP-108 v2 manifest body.
+    pub manifest_body: Vec<u8>,
+    /// Registry contract address holding the certified manifest digest in its storage SMT.
+    pub registry_address: fort_crypto::Address,
+    /// Registry contract account state whose `storage_root` is proved into `cert.roots.accounts_root`.
+    pub registry_account: fort_state::Account,
+    /// Contract storage key under `registry_address` mapped to `manifest_digest`.
+    pub manifest_storage_key: Vec<u8>,
+    /// Inner SMT proof proving `(manifest_storage_key -> manifest_digest)` in `registry_account.storage_root`.
+    pub storage_proof: Vec<(bool, [u8; 32])>,
+    /// Outer SMT proof proving `(registry_address -> registry_account.commitment())` in `cert.roots.accounts_root`.
+    pub account_proof: Vec<(bool, [u8; 32])>,
+    /// Claimed provider ID, shard index, sector offset, and byte range interval.
+    pub provider: [u8; 32],
+    pub shard_index: u16,
+    pub sector_offset: u64,
+    pub range_offset: u64,
+    pub range_length: u64,
+    pub requested_bytes: Vec<u8>,
+    pub chunks: Vec<ArchiveChunkProof>,
+}
+
+/// Verifies a bottom-up SHA3-256 Sparse Merkle Trie inclusion proof (`fort:smt:leaf:v2:` / `node:v2:`).
+pub fn verify_smt_proof_hashed(
+    key_hash: &[u8; 32],
+    value_hash: &[u8; 32],
+    steps: &[(bool, [u8; 32])],
+    expected_root: &[u8; 32],
+) -> bool {
+    let mut lb = Vec::with_capacity(81);
+    lb.extend_from_slice(b"fort:smt:leaf:v2:");
+    lb.extend_from_slice(key_hash);
+    lb.extend_from_slice(value_hash);
+    let mut cur = fort_crypto::sha3_256(&lb);
+    for &(is_right_sibling, sib) in steps {
+        let mut nb = Vec::with_capacity(81);
+        nb.extend_from_slice(b"fort:smt:node:v2:");
+        if is_right_sibling {
+            nb.extend_from_slice(&cur);
+            nb.extend_from_slice(&sib);
+        } else {
+            nb.extend_from_slice(&sib);
+            nb.extend_from_slice(&cur);
+        }
+        cur = fort_crypto::sha3_256(&nb);
+    }
+    &cur == expected_root
+}
+
+/// Verifies a FIP-113 chunk Merkle proof (`fort:fip113:lf:` / `nd1:`).
+pub fn verify_fip113_chunk_proof(
+    chunk_bytes: &[u8],
+    steps: &[(bool, [u8; 32])],
+    expected_shard_root: &[u8; 32],
+) -> bool {
+    let mut lb = Vec::with_capacity(16 + chunk_bytes.len());
+    lb.extend_from_slice(b"fort:fip113:lf:");
+    lb.extend_from_slice(chunk_bytes);
+    let mut cur = fort_crypto::sha3_256(&lb);
+    for &(is_right_sibling, sib) in steps {
+        let mut nb = Vec::with_capacity(80);
+        nb.extend_from_slice(b"fort:fip113:nd1:");
+        if is_right_sibling {
+            nb.extend_from_slice(&cur);
+            nb.extend_from_slice(&sib);
+        } else {
+            nb.extend_from_slice(&sib);
+            nb.extend_from_slice(&cur);
+        }
+        cur = fort_crypto::sha3_256(&nb);
+    }
+    &cur == expected_shard_root
+}
+
+/// Fresh-client end-to-end verifier (`FIP-108` + `FIP-113`, `[A11]`) enforcing:
+/// 1. Non-circular publication order: `manifest.end_height <= manifest.certified_checkpoint_height < cert_reg.height`.
+/// 2. Valid quorum finality certificate `cert_reg` against `trusted_roster`, `expected_chain_id`, `expected_genesis_hash`.
+/// 3. Unified state root recomputation (`accounts_root`, `note_root`, `nullifier_root` -> `state_root`).
+/// 4. 2-level SMT inclusion: `storage_root` contains `(manifest_storage_key -> manifest_digest)` AND
+///    `accounts_root` contains `(registry_address -> registry_account.commitment())`.
+/// 5. Exact placement match at canonical FIP-108 offsets (`shard_roots=352`, `providers=672`, `offsets=992`).
+/// 6. Chunk Merkle proofs against `shard_roots[shard_index]` and exact extracted byte interval match.
+pub fn verify_certified_archive_range_fresh(
+    trusted_roster: &[fort_crypto::Address],
+    expected_chain_id: u64,
+    expected_genesis_hash: [u8; 32],
+    min_quorum: usize,
+    cert_reg: &crate::sync::FinalityCertificate,
+    resp: &CertifiedArchiveRangeResponse,
+) -> Result<[u8; 32], &'static str> {
+    if !cert_reg.verify(
+        expected_chain_id,
+        expected_genesis_hash,
+        Some(trusted_roster),
+        min_quorum,
+    ) {
+        return Err("registry finality certificate failed quorum/signature verification");
+    }
+    let recomputed_state_root = fort_state::compute_unified_state_root(
+        &cert_reg.roots.accounts_root,
+        &cert_reg.roots.note_root,
+        &cert_reg.roots.nullifier_root,
+    );
+    if recomputed_state_root != cert_reg.roots.state_root {
+        return Err("registry checkpoint roots fail unified state_root recomputation");
+    }
+    let body = &resp.manifest_body;
+    if body.len() != 1072 {
+        return Err("FIP-108 manifest body must be exactly 1,072 bytes");
+    }
+    let m_chain_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    let m_genesis = &body[8..40];
+    let _start_h = u64::from_le_bytes(body[48..56].try_into().unwrap());
+    let end_h = u64::from_le_bytes(body[56..64].try_into().unwrap());
+    let _k = u16::from_le_bytes(body[272..274].try_into().unwrap());
+    let n = u16::from_le_bytes(body[274..276].try_into().unwrap());
+    let chunk_bytes = u32::from_le_bytes(body[276..280].try_into().unwrap()) as usize;
+    let seg_ckpt_h = u64::from_le_bytes(body[280..288].try_into().unwrap());
+    if m_chain_id != expected_chain_id || m_genesis != expected_genesis_hash.as_slice() {
+        return Err("manifest network identity mismatch");
+    }
+    if end_h > seg_ckpt_h || seg_ckpt_h >= cert_reg.height {
+        return Err("manifest violates non-circular publication order (end_height <= seg_ckpt < reg_height)");
+    }
+    if chunk_bytes == 0 || resp.shard_index >= n || resp.shard_index >= 10 {
+        return Err("invalid chunk size or shard index out of bounds");
+    }
+
+    let mut m_in = Vec::with_capacity(24 + 1072);
+    m_in.extend_from_slice(b"fort:fip108:manifest:v2:");
+    m_in.extend_from_slice(body);
+    let manifest_digest = fort_crypto::sha3_256(&m_in);
+
+    // Level 1: contract storage SMT -> registry_account.storage_root
+    if !verify_smt_proof_hashed(
+        &fort_state::smt_key_hash(&resp.manifest_storage_key),
+        &fort_state::smt_value_hash(&manifest_digest),
+        &resp.storage_proof,
+        &resp.registry_account.storage_root,
+    ) {
+        return Err("manifest digest failed contract storage SMT proof");
+    }
+    // Level 2: accounts SMT -> cert_reg.roots.accounts_root
+    if !verify_smt_proof_hashed(
+        &fort_state::smt_key_hash(resp.registry_address.as_bytes()),
+        &resp.registry_account.commitment(),
+        &resp.account_proof,
+        &cert_reg.roots.accounts_root,
+    ) {
+        return Err("registry account failed accounts_root SMT proof");
+    }
+
+    let si = resp.shard_index as usize;
+    let r_off = 352 + si * 32;
+    let p_off = 352 + 320 + si * 32;
+    let o_off = 352 + 640 + si * 8;
+    let expected_shard_root: [u8; 32] = body[r_off..r_off + 32].try_into().unwrap();
+    let expected_provider: [u8; 32] = body[p_off..p_off + 32].try_into().unwrap();
+    let expected_offset = u64::from_le_bytes(body[o_off..o_off + 8].try_into().unwrap());
+    if resp.provider != expected_provider {
+        return Err("provider does not match certified manifest assignment");
+    }
+    if resp.sector_offset != expected_offset {
+        return Err("sector offset does not match certified manifest placement");
+    }
+    if resp.range_length == 0 || resp.range_length as usize != resp.requested_bytes.len() {
+        return Err("invalid range length");
+    }
+
+    let mut chunk_map = std::collections::BTreeMap::new();
+    for ch in &resp.chunks {
+        if !verify_fip113_chunk_proof(&ch.chunk_bytes, &ch.steps, &expected_shard_root) {
+            return Err("chunk failed FIP-113 Merkle proof");
+        }
+        chunk_map.insert(ch.chunk_index, ch.chunk_bytes.as_slice());
+    }
+
+    let r_start = resp.range_offset as usize;
+    let r_end = r_start.checked_add(resp.range_length as usize).ok_or("range overflow")?;
+    let first_chunk = (r_start / chunk_bytes) as u32;
+    let last_chunk = ((r_end - 1) / chunk_bytes) as u32;
+    let mut assembled = Vec::with_capacity(resp.range_length as usize);
+    for ci in first_chunk..=last_chunk {
+        let Some(cbytes) = chunk_map.get(&ci) else {
+            return Err("missing chunk proof for requested interval");
+        };
+        let c_start = (ci as usize) * chunk_bytes;
+        let s_start = r_start.saturating_sub(c_start);
+        let s_end = (r_end - c_start).min(cbytes.len());
+        if s_start >= s_end || s_end > cbytes.len() {
+            return Err("chunk slice out of bounds");
+        }
+        assembled.extend_from_slice(&cbytes[s_start..s_end]);
+    }
+    if assembled != resp.requested_bytes {
+        return Err("reconstructed bytes do not match requested_bytes");
+    }
+    Ok(manifest_digest)
+}

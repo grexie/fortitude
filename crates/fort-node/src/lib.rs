@@ -7,6 +7,7 @@ pub mod faucet;
 pub mod fee;
 pub mod node;
 pub mod p2p;
+pub mod post_pipeline;
 pub mod rpc;
 pub mod scheduler;
 pub mod sync;
@@ -15,8 +16,16 @@ pub mod upgrade;
 
 pub use archive::{
     build_sigv4_s3_request, decode_archived_block_gz, encode_archived_block_gz,
-    fetch_archived_block_from_s3, fetch_archived_chain_range, load_archive_dir, BlockArchiver,
-    NoopArchiver, S3ArchiveConfig, S3RequesterPaysArchiver,
+    fetch_archived_block_from_s3, fetch_archived_chain_range, load_archive_dir,
+    verify_certified_archive_range_fresh, verify_fip113_chunk_proof, verify_smt_proof_hashed,
+    ArchiveChunkProof, BlockArchiver, CertifiedArchiveRangeResponse, NoopArchiver,
+    S3ArchiveConfig, S3RequesterPaysArchiver,
+};
+pub use post_pipeline::{
+    classify_post_audit_window, octary_hash8, verify_fip107_response_bytes, PostAuditOutcome,
+    PostAuditPipeline, PostPipelineStats, PostVerifyJob, DEFAULT_MAX_QUEUE_BYTES,
+    DEFAULT_MAX_QUEUE_ITEMS, FIP107_BODY_BYTES, FIP107_OPENING_BYTES, FIP107_RESPONSE_BYTES,
+    FIP107_SIG_BYTES,
 };
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;
@@ -31,7 +40,8 @@ pub use p2p::{
 };
 pub use rpc::{start_rpc_server, RpcQueueConfig, RpcServerHandle};
 pub use scheduler::{
-    execute_block, execute_block_staged, execute_block_staged_with_sponsorship,
+    effective_sponsor_epoch_spent, execute_block, execute_block_staged,
+    execute_block_staged_with_sponsorship, execute_block_staged_with_sponsorship_epoch,
     parallel_pre_verify, parallel_pre_verify_with_policy, partition_parallel_waves,
     BlockExecutionOutput, PreVerifyOutcome, ProposerTipPolicy,
 };

@@ -1,7 +1,7 @@
 use crate::archive::{BlockArchiver, NoopArchiver};
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
-    execute_block, execute_block_staged_with_sponsorship, parallel_pre_verify_with_policy,
+    execute_block, execute_block_staged_with_sponsorship_epoch, parallel_pre_verify_with_policy,
     BlockExecutionOutput, ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
@@ -74,6 +74,8 @@ pub struct NodeConfig {
     /// Optional shielded payment address to receive Protocol V6+ proposer priority tip notes (`[A16]`).
     /// When `None` under V6+, 100% of priority tips are deterministically burned (zero public credit!).
     pub proposer_shielded_address: Option<ShieldedPaymentAddress>,
+    /// Number of blocks per FIP-103 sponsor epoch for per-epoch cap renewal (`[A15]`).
+    pub sponsor_epoch_blocks: u64,
 }
 
 impl NodeConfig {
@@ -94,6 +96,7 @@ impl NodeConfig {
             trusted_validators: Vec::new(),
             validator_key: PqKeypair::generate(SigAlg::MlDsa65)?,
             proposer_shielded_address: None,
+            sponsor_epoch_blocks: 12_000,
         })
     }
 
@@ -464,6 +467,28 @@ impl FortNode {
             if cursor > meta.cert_sync_cursor {
                 meta.cert_sync_cursor = cursor;
             }
+            self.provider.commit_chain_meta(meta)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the durable per-peer rotating certificate reconciliation cursor (`[A07]`).
+    pub fn cert_reconcile_peer_cursor(&self, peer_base_url: &str) -> u64 {
+        let key = peer_base_url.trim_end_matches('/');
+        self.provider
+            .get_chain_meta()
+            .ok()
+            .and_then(|m| m.cert_reconcile_peer_cursors.get(key).copied())
+            .unwrap_or(0)
+    }
+
+    /// Persists the durable per-peer rotating reconciliation cursor (permits wrapping back to `0` at EOF `[A07]`).
+    pub fn set_cert_reconcile_peer_cursor(&self, peer_base_url: &str, cursor: u64) -> Result<()> {
+        let key = peer_base_url.trim_end_matches('/').to_string();
+        let mut meta = self.provider.get_chain_meta()?;
+        let prev = meta.cert_reconcile_peer_cursors.get(&key).copied().unwrap_or(0);
+        if cursor != prev {
+            meta.cert_reconcile_peer_cursors.insert(key, cursor);
             self.provider.commit_chain_meta(meta)?;
         }
         Ok(())
@@ -1276,7 +1301,7 @@ impl FortNode {
 
         // Stage execution WITHOUT mutating SQLite or RAM, verify ALL roots/receipts/fees FIRST,
         // then commit ledger + ChainMeta + block + receipts in ONE atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged_with_sponsorship(
+        let (exec_out, mut batch) = execute_block_staged_with_sponsorship_epoch(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -1290,6 +1315,7 @@ impl FortNode {
             allow_shielded,
             active_params.shielded_only,
             active_params.allow_fee_sponsorship,
+            self.config.sponsor_epoch_blocks,
             tip_policy,
         )
         .await?;
@@ -1341,6 +1367,7 @@ impl FortNode {
             retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
             cert_sync_cursor: prev_meta.cert_sync_cursor,
             cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
+            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
         };
         batch.meta = Some(new_meta);
         if self.config.max_retained_blocks > 0 {
@@ -1585,7 +1612,11 @@ impl FortNode {
                 if sp.max_sponsored_fee > budget.remaining_budget {
                     return Err(anyhow!("FIP-103 insufficient sponsor remaining budget"));
                 }
-                if budget.epoch_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
+                let epoch_blocks = self.config.sponsor_epoch_blocks.max(1);
+                let cur_epoch = cur_h.saturating_add(1) / epoch_blocks;
+                let last_epoch = self.provider.get_sponsor_epoch(&sp.sponsor_id)?;
+                let eff_spent = crate::scheduler::effective_sponsor_epoch_spent(&budget, last_epoch, cur_epoch);
+                if eff_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
                     return Err(anyhow!("FIP-103 sponsor epoch spending cap exceeded"));
                 }
             }
@@ -1886,7 +1917,7 @@ impl FortNode {
 
         // Stage execution WITHOUT committing yet so ledger + ChainMeta + block + receipts commit
         // in ONE single crash-safe atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged_with_sponsorship(
+        let (exec_out, mut batch) = execute_block_staged_with_sponsorship_epoch(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -1900,6 +1931,7 @@ impl FortNode {
             allow_shielded,
             active_params.shielded_only,
             active_params.allow_fee_sponsorship,
+            self.config.sponsor_epoch_blocks,
             tip_policy,
         )
         .await?;
@@ -1984,6 +2016,7 @@ impl FortNode {
             retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
             cert_sync_cursor: prev_meta.cert_sync_cursor,
             cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
+            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
         };
 
         let block = Block {
