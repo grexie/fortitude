@@ -392,6 +392,14 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
     let seg_ckpt_h = 5u64;
     let seg_ckpt_hash = blocks_1_5[4].header.block_hash();
 
+    // Construct a separate certificate before packing the segment.
+    let v=vec![leader.signed_checkpoint().unwrap(),r1.signed_checkpoint().unwrap(),r2.signed_checkpoint().unwrap()];
+    let cert5=FinalityCertificate{chain_id:leader.chain_id(),genesis_hash:leader.genesis_hash(),height:5,
+        block_hash:v[0].block_hash,roots:v[0].roots,manifest_hash:v[0].manifest_hash,attestations:v};
+    assert!(cert5.verify(leader.chain_id(),leader.genesis_hash(),Some(&roster),2));
+    assert_eq!(cert5.block_hash,seg_ckpt_hash);
+    assert_eq!(cert5.roots,leader_roots_5);
+    for n in [&leader,&r1,&r2,&observer] {n.import_verified_finality_certificate(cert5.clone()).unwrap();}
     // Deterministic FIP-108 gzip compression (`compression_id = 1`).
     let seg_raw = serde_json::to_vec(&blocks_1_5).unwrap();
     let seg_gz_1 = compress_fip108_deterministic_v1(&seg_raw).unwrap();
@@ -531,9 +539,10 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
 
     let (sh7_root, sh7_leaves) = fip113_merkle_root_chunks(&encoded[7], chunk_bytes);
     assert_eq!(sh7_root, shard_roots[7]);
-    let range_off = 0usize;
+    let range_off = 3500usize;
     let range_len = 2500usize;
     let chunk0_steps = fip113_build_chunk_proof(&sh7_leaves, 0);
+    let chunk1_steps = fip113_build_chunk_proof(&sh7_leaves, 1);
     let resp = CertifiedArchiveRangeResponse {
         manifest_body: manifest_body.clone(),
         registry_address: reg_addr,
@@ -551,6 +560,7 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
             chunk_index: 0,
             chunk_bytes: encoded[7][..chunk_bytes].to_vec(),
             steps: chunk0_steps.clone(),
+        }, ArchiveChunkProof {chunk_index:1,chunk_bytes:encoded[7][chunk_bytes..2*chunk_bytes].to_vec(),steps:chunk1_steps.clone(),
         }],
     };
     assert_eq!(
@@ -626,13 +636,15 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
     let gunzipped = decompress_fip108_deterministic_v1(&joined, seg_raw.len() + 1024).unwrap();
     assert_eq!(gunzipped, seg_raw, "6-of-10 decode + gunzip must match original blocks 1..=5 bit-for-bit");
 
+    assert_eq!(cert5.height,5); assert!(cert_reg6.height > cert5.height);
+    println!("Independent A11 checked block 5 certificate and imported before registration, quorum 2/3, offset {} length {} chunks {} per-shard {} gzip {}",range_off, range_len,resp.chunks.len(),pad_len,seg_gz_1.len());
     // Export exact cross-language vector for libfortitude when requested.
     let vec_json = serde_json::json!({
         "roster": roster.iter().map(|a| a.to_bech32m()).collect::<Vec<_>>(),
         "chain_id": chain_id,
         "genesis_hash_hex": hex::encode(genesis),
         "min_quorum": 2,
-        "cert_reg6": cert_reg6,
+        "cert_seg5":cert5,"cert_reg6": cert_reg6,
         "expected_manifest_digest_hex": hex::encode(manifest_digest),
         "manifest_body_hex": hex::encode(&manifest_body),
         "registry_address_hex": hex::encode(reg_addr.as_bytes()),
@@ -655,6 +667,7 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
             "chunk_index": 0,
             "chunk_bytes_hex": hex::encode(&encoded[7][..chunk_bytes]),
             "steps": step_vec_to_json(&chunk0_steps),
+        }, {"chunk_index":1,"chunk_bytes_hex":hex::encode(&encoded[7][chunk_bytes..2*chunk_bytes]),"steps":step_vec_to_json(&chunk1_steps),
         }],
         "compressed_len": seg_gz_1.len(),
         "uncompressed_len": seg_raw.len(),
@@ -783,6 +796,7 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
         // Unregistered profile MUST fail.
         assert!(eng.precommit(&r42, pc42, op42_0.clone(), &p42_0, &sig42_0).is_err());
 
+        assert!(eng.register_profile([0x33; 32]).is_err());
         eng.register_profile(profile).unwrap();
         eng.authorize_assignment(assignment_id).unwrap();
 
@@ -930,6 +944,14 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
         assert_eq!(eng.get_entry(&pc44).unwrap().unwrap().status, Fip106SectorStatus::Active);
         assert_eq!(eng.high_water_sector(&prov_id).unwrap(), Some(44));
     }
+    // Reopen in a separate OS process, with no access to the original in-memory cache.
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "v046_r6_tests::read_restarted_registry", "--nocapture"])
+        .env("FORT_REOPEN_DB", &db)
+        .env("FORT_REOPEN_IDS", [prov_id, pc42, pc43, pc44].map(hex::encode).join(","))
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("registry-reopened"));
     cleanup_sqlite(&db);
 
     let vec_json = serde_json::json!({
@@ -954,6 +976,8 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
             "precommit_height": 100,
             "min_delay": 10,
             "prove_window": 50,
+            "reference_replica_id_hex": hex::encode(fort_node::reference_data::replica_id(
+                &prov_id, r42.sector_number, &t42, &r42.comm_d)),
             "ticket_hex": hex::encode(t42),
             "pc_id_hex": hex::encode(pc42),
             "screen_seed_hex": hex::encode(r42.screen_seed().unwrap()),
@@ -1763,4 +1787,22 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
         ub_95 * 100.0,
         hex::encode(&comm_r[..8]),
     );
+}
+
+#[test]
+fn read_restarted_registry() {
+    let Some(db) = std::env::var_os("FORT_REOPEN_DB") else { return };
+    let ids: Vec<[u8; 32]> = std::env::var("FORT_REOPEN_IDS").unwrap().split(',')
+        .map(|s| hex::decode(s).unwrap().try_into().unwrap()).collect();
+    let engine = Fip106AdmissionEngine::new(Arc::new(SqliteStateProvider::open(PathBuf::from(db)).unwrap()));
+    assert_eq!(engine.high_water_sector(&ids[0]).unwrap(), Some(44));
+    assert_eq!(engine.credited_lineage_count().unwrap(), 1);
+    for (id, expected) in ids[1..].iter().zip([
+        Fip106SectorStatus::Retired, Fip106SectorStatus::Expired, Fip106SectorStatus::Active
+    ]) {
+        let entry = engine.get_entry(id).unwrap().unwrap();
+        assert_eq!(entry.status, expected);
+        assert!(engine.is_comm_r_reserved(&entry.record.comm_r).unwrap());
+    }
+    println!("registry-reopened");
 }

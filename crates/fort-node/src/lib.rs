@@ -9,6 +9,7 @@ pub mod node;
 pub mod p2p;
 pub mod porep;
 pub mod post_pipeline;
+pub mod reference_data;
 pub mod rpc;
 pub mod scheduler;
 pub mod sync;
