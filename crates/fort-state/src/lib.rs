@@ -3,6 +3,7 @@
 
 pub mod overlay;
 pub mod provider;
+pub mod treasury;
 pub mod trie;
 
 pub use overlay::{AccessScope, BlockOverlay, StateSnapshot, TxOverlay};

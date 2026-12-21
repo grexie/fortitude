@@ -1487,25 +1487,38 @@ fn a13_committee_selection_fixed_denominator_and_handover() {
     );
 }
 
-/// `[A14]` Grexie Treasury `forts1:...` address decode parity, canonical `display_id`
-/// (`fort1tp35kst9k8qc8qd3hguqyjxzgxlcccrrl2aa8n9dngg4src66aksvdph3m`), SHA3-256 hash,
-/// and exact 40-quarter (10-year) vesting schedule totaling `10,000,000 FORT`.
+/// `[A14]` Every public FIP-101 recipient must match its own draft section.
 #[test]
-fn a14_grexie_treasury_display_id_and_vesting_vectors() {
-    let treasury_str = "forts1:VTJfjustLlL3bXSt4xspo3GUqYyR8e5M-pRNHt-BK_tqq3y-HMs2SmmMAAa_F4AOK6Md4ndj1bajhUPlKzl4UBbP1i3oIV2ezBuqUn6Lq36jO2TOSx8ANAX0A4imlGbY214h646VxxOmU0ixfMhooC0wqH9LQqmQ1TIoeGnB-z0AGYdEKqBZQ4wOnDJ6YkhvlGRuGSP8RoTRoJKoEpvLqSKQeoHe2a9Bi0jWzDgFXFgL0gpfpQ8KymmvM6pCbFLcjGFPRGOk7COP5cr2EFI8q01RBcWZwyEr4ravqoLvILUfMDMkEWjyGQ-V6pLqiBTIImcAsFRts8bfcQszYY9MYlYgwMWXGV7X0rIRSclvFs7Kax3GZgh3R34rmEG2yylH_CJ36Me6LDTGKLid6B__CJid2jt4FqgymYfk4IzpdVS8aFLoU4kfiU9o_LQj4TAlAY8C7KLHQpJ4xpWx3BtRrHcYizD3e07sCFqg9mTyKXDzFhs_GBP-Gq56lsBTk0VRaGEhyY49XBHHEpvXDMriyWMMVRRHu49VhGY20hqsIsk00QvcIFwOOnwXfLJnZ2GGCWh4xx2CZgTnN3lIq0MbEMaUS32ew2nThqoxtZvcyleZC2hY1FcJqgBOlw6rZqF3C7XcdMUrLDXmKb3rYcajiiAbVrL-0Y3zCH8sjCZLeVDutwDMQG3VvHULsG72KT3_TFdU2CstpY2OCaQifLUWaoQuWDQ57BLJ1UYvWYE-u8knkK6Sk7Z3Bccyt8MTm3WhAUFlNGiGdZIE5KDsGGOCt5ubR2vg6Zuc8yBy5c9S9mSScT5Go8BFhFwje1fU0DMgWlf61hrVI4RmuaV5CDU0RF8XWpA7uC_RSnUN80fCtaqw_B-7NTTwJwN63LgE5kTlc7ib1oGRNk4hwiyBESYtZYJNMIDgZc8J-0LpMjMVFajGJGx_e2f9ViGOZcLYozlHqq3PtXX4yWWskE2atoATplAu07fgZzdHuIYdV6ABe5qIw29coIaqBU9eJkdvS8nbkqgWizowWyeW8jnoV4StdwUA5cHnE5FES55WNjlcokbFcUwZRX81Q6BCImQ-I5NPklFpnJ4n3BLP1Bf9KzBe8MgjS4ZtGFFdPJhGZR0odRm1SmBhBJYcWL-wpGKLZhFWm7TbRswzGc64TI30ezf_YxylY8_LF7jBtqOVt1N2CmZcE7T4HGEZ6jhDdan54ERB9KmUAc3HNzvjhUB7AGoOKrNEtjIBGiKKJyFxbM39sLAR-a0ZASp_Cjv23L2LcRrW6kVDkCidIUg5NyvqphQsOirNKR7zVm7H3EL0AnfLO0fjQhdoGD0asbMyLBzKiRlBYX69qz30PFD2i22LognuNLVpRq8Oowb7ipvqZDBvUAk6klkFpS5Bw3gIm0UF0Qt1uQHPFkcSgAuMW8_6Zxn6qXp3HLwVIsj4I48ctc6ZeqCUt3ZSBpz68xcbJnpTIacpwpkaMgpoIgaduy3IzHZ8ZkpCgAb0GkZcJY6_SITnJBBVzHI0940fARdGGC5me8hj48rHyovo6mGekhQBQXQxah8oWbma170rTD8HDDrM-yIP4X1w2HppC_cllcX7_hNzT0HFrDGwUi76pisGOJOs-w";
-    assert_eq!(
-        hex::encode(sha3_256(treasury_str.as_bytes())),
-        "92d01c65111c007950c55ae1293039730b051a2ad8f909cddae6db4ab46d9e4a"
-    );
-
-    let recipient = fort_crypto::ShieldedPaymentAddress::from_forts1(treasury_str).unwrap();
-    assert_eq!(recipient.to_forts1().unwrap(), treasury_str);
-    assert_eq!(hex::encode(recipient.spend_pk), "55325f8eeb2d2e52f76d74ade31b29a37194a98c91f1ee4cfa944d1edf812bfb");
-    assert_eq!(recipient.display_id.to_bech32m(), "fort1tp35kst9k8qc8qd3hguqyjxzgxlcccrrl2aa8n9dngg4src66aksvdph3m");
+fn a14_mainnet_treasury_pins_and_vesting_vectors() {
+    use fort_state::treasury::MainnetTreasury::*;
     let spec = include_str!("../../../specs/FIP-101.md");
-    assert!(spec.lines().any(|line| line == treasury_str));
-    assert!(spec.contains(&recipient.display_id.to_bech32m()));
-    assert!(spec.contains(&hex::encode(sha3_256(treasury_str.as_bytes()))));
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../specs/FIP-101-treasuries.json")).unwrap();
+    let mut spend_keys = std::collections::BTreeSet::new();
+    let mut viewing_keys = std::collections::BTreeSet::new();
+    let mut total = 0;
+    for (role, name, bucket, cap) in [
+        (GrexieTreasury, "Grexie Development Treasury", "grexie_treasury", 10_000_000u64),
+        (EcosystemGrants, "Ecosystem Development", "ecosystem_grants", 15_000_000u64),
+        (CommunityAdoption, "Community Adoption & Fee Sponsorship", "community_adoption", 10_000_000u64),
+        (SecurityResearch, "Security & Research", "security_research", 5_000_000u64),
+    ] {
+        let recipient = role.recipient().unwrap();
+        let address = recipient.to_forts1().unwrap();
+        let section = spec.split_once(&format!("### {name}\n")).unwrap().1
+            .split("\n##").next().unwrap();
+        assert_eq!(manifest[bucket]["allocation_fort"], cap);
+        assert_eq!(manifest[bucket]["address"], address);
+        assert!(section.contains(&format!("`{bucket}`")));
+        assert!(section.lines().any(|line| line == address));
+        assert!(section.contains(&recipient.display_id.to_bech32m()));
+        assert!(section.contains(&hex::encode(recipient.spend_pk)));
+        assert!(section.contains(&hex::encode(sha3_256(address.as_bytes()))));
+        assert!(spend_keys.insert(recipient.spend_pk));
+        assert!(viewing_keys.insert(recipient.viewing_ek));
+        total += manifest[bucket]["allocation_fort"].as_u64().unwrap();
+    }
+    assert_eq!(total, 40_000_000);
 
     // 40-quarter (10-year) vesting schedule: 250,000 FORT per quarter = 10,000,000 FORT total
     const ONE_FORT: u128 = 1_000_000_000_000_000_000;
