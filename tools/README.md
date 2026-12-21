@@ -4,6 +4,10 @@ Use sibling checkouts of fortitude, solid-wasm (grexie/solid at
 c9a31bfce787f89138ee3e2178004c28472e4be0), libfortitude and
 fortitude-website. Start in fortitude with the wasm32-wasip2 target installed.
 The site sync script expects a sibling named fort pointing to fortitude.
+Record the resolved sibling revision with `git -C ../solid-wasm rev-parse HEAD`.
+The pin above is the local audit build. The independent review also ran
+against sibling revision `086f3b6`. Keep those builds separate when
+comparing results.
 
 ```sh
 set -eu

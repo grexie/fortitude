@@ -228,6 +228,7 @@ impl Statement {
         for (slot, (index, o)) in indices.into_iter().zip(openings).enumerate() {
             ensure!(
                 o.data[31] < 64
+                    && (self.context[184] != 0 || o.data == [0; 32])
                     && o.source_path.len() == depth
                     && o.replica_path.len() == depth / 3,
                 "wrong path depth or data node"

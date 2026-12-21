@@ -219,11 +219,28 @@ impl Replica {
     /// discard a partial stream on any error and authenticate the archive manifest.
     pub fn recover(&self, mut sink: impl Write) -> Result<()> {
         let mut frontier = vec![None; self.depth + 1];
+        // Recompute the replica root from the very bytes being decoded. Keep
+        // one partial octary group per level, independent of stored path files.
+        let height = self.depth / 3;
+        let mut groups = vec![[[0u8; 32]; 8]; height + 1];
         for i in 0..(1usize << self.depth) {
-            let enc = scalar(&read(&self.replicas.0[0], i)?)?;
+            let mut node = read(&self.replicas.0[0], i)?;
+            let enc = scalar(&node)?;
+            let mut pos = i;
+            for group in &mut groups {
+                group[pos % 8] = node;
+                if pos % 8 != 7 {
+                    break;
+                }
+                node = octary(group)?;
+                pos /= 8;
+            }
             let key = scalar(&read(&self.labels[LAYERS - 1], i)?)?;
             let mut data = (enc - key).to_bytes_le();
-            ensure!(data[31] < 64, "non-canonical decoded data");
+            ensure!(
+                data[31] < 64 && (self.statement.context[184] != 0 || data == [0; 32]),
+                "invalid decoded data"
+            );
             sink.write_all(&data)?;
             for entry in &mut frontier {
                 if let Some(left) = entry.take() {
@@ -234,6 +251,10 @@ impl Replica {
                 }
             }
         }
+        ensure!(
+            groups[height][0] == self.statement.comm_r,
+            "failed recovered comm_r"
+        );
         ensure!(
             frontier[self.depth].unwrap() == self.statement.context[217..249],
             "failed recovered comm_d"
@@ -424,11 +445,23 @@ mod tests {
             }
             assert!(stmt.authenticate(SMALL, &bad).is_err(), "mutation {t}");
         }
+        let mut rc = screen.clone();
+        rc.context[184..217].fill(0);
+        assert_eq!(
+            rc.authenticate(SMALL, &a).err().unwrap().to_string(),
+            "wrong path depth or data node"
+        );
         let mut recovered = vec![];
         store.recover(&mut recovered)?;
         assert_eq!(raw, recovered);
         eprintln!("isolated graph nodes=512 layers=11 bytes={} comm_d={} comm_c={} comm_r_last={} screen={} commit={} recovered={} elapsed_ms={}",raw.len(),hex::encode(&ctx[217..249]),hex::encode(stmt.comm_c),hex::encode(stmt.comm_r),proof.len(),proof2.len(),recovered.len(),start.elapsed().as_millis());
-        drop(store);
+        let mut mismatched = store;
+        mismatched.statement.comm_r[0] ^= 1;
+        assert_eq!(
+            mismatched.recover(std::io::sink()).unwrap_err().to_string(),
+            "failed recovered comm_r"
+        );
+        drop(mismatched);
         let mut plan = Assignment {
             context: ctx,
             lost_provider: [9; 32],
@@ -458,6 +491,30 @@ mod tests {
         assert!(check(&plan).is_err());
         replica.set_len(raw.len() as u64 - 1)?;
         assert!(check(&plan).is_err());
+        Ok(())
+    }
+    #[test]
+    fn reserved_capacity_zero_data() -> Result<()> {
+        const SMALL: usize = 9;
+        let (mut ctx, mut raw) = input(SMALL);
+        ctx[184..217].fill(0);
+        raw.fill(0);
+        let mut root = [0; 32];
+        for _ in 0..SMALL {
+            root = parent_d(root, root);
+        }
+        ctx[217..249].copy_from_slice(&root);
+        let dir = std::env::temp_dir().join(format!("fort-sdr-{}-rc", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let _guard = Scratch(dir.clone());
+        let store = Replica::create(&dir, ctx, raw.as_slice(), SMALL)?;
+        let openings = store.open(Stage::Screen)?;
+        store
+            .statement(Stage::Screen)
+            .authenticate(SMALL, &openings)?;
+        let mut out = vec![];
+        store.recover(&mut out)?;
+        assert_eq!(out, raw);
         Ok(())
     }
     #[test]

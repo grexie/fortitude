@@ -120,8 +120,13 @@ def observe(region, cluster, signers, rpc):
     for index, name in enumerate(names):
         svc = services[name]
         ids = svc["networkConfiguration"]["awsvpcConfiguration"]["subnets"]
+        if (not ids or not all(isinstance(i, str) and i.strip() for i in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("missing or duplicate configured subnet")
         subnets = aws("ec2", "describe-subnets", "--subnet-ids", *ids)["Subnets"]
-        if set(ids) != {s["SubnetId"] for s in subnets}:
+        if (len(subnets) != len(ids) or set(ids) != {s["SubnetId"] for s in subnets}
+                or any(s.get("State") != "available" or not s.get("AvailabilityZone")
+                       for s in subnets)):
             raise ValueError("incomplete subnet inventory")
         arns = aws("ecs", "list-tasks", "--cluster", cluster, "--service-name", name,
                    "--desired-status", "RUNNING")["taskArns"]

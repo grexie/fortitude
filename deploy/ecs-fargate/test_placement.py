@@ -66,7 +66,7 @@ class PlacementTests(unittest.TestCase):
                          taskDefinition="current") for name in names]
         def aws(cmd):
             reply = {"describe-services": dict(services=services, failures=[]),
-                     "describe-subnets": dict(Subnets=[dict(SubnetId="s", AvailabilityZone="b")]),
+                     "describe-subnets": dict(Subnets=[dict(SubnetId="s", AvailabilityZone="b", State="available")]),
                      "list-tasks": dict(taskArns=["t"]),
                      "describe-tasks": dict(tasks=[dict(lastStatus="RUNNING", healthStatus="UNKNOWN",
                                                          taskDefinitionArn="current", availabilityZone="b")])}
@@ -108,9 +108,27 @@ class PlacementTests(unittest.TestCase):
                           group="service:"+("r1" if name == "r3" else name),
                           healthStatus="HEALTHY",taskDefinitionArn="current",availabilityZone="b")]
             data = {"describe-services": dict(services=services,failures=[]),
-                    "describe-subnets": dict(Subnets=[dict(SubnetId="s",AvailabilityZone="b")]),
+                    "describe-subnets": dict(Subnets=[dict(SubnetId="s",AvailabilityZone="b",State="available")]),
                     "list-tasks": dict(taskArns=[name]), "describe-tasks":dict(tasks=tasks)}
             return json.dumps(data[cmd[2]])
         with patch("placement.subprocess.check_output", side_effect=aws):
             roles = observe("region","cluster",names[:3],names[3:])
         self.assertEqual([r["stable"] for r in roles.values()], [True,False,False,True])
+
+    def test_require_explicit_available_subnets(self):
+        import json
+        from unittest.mock import patch
+        names = ["r1", "r2", "r3", "rpc"]
+        for ids, state in [([], None), ([""], None), (["s", "s"], None),
+                           (["s"], "pending"), (["s"], None)]:
+            services = [dict(serviceName=name, networkConfiguration={
+                "awsvpcConfiguration": {"subnets": ids}}) for name in names]
+            replies = [json.dumps(dict(services=services, failures=[]))]
+            if ids == ["s"]:
+                replies.append(json.dumps(dict(Subnets=[
+                    dict(SubnetId="s", AvailabilityZone="b", State=state)])))
+            with self.subTest(ids=ids, state=state), patch(
+                    "placement.subprocess.check_output", side_effect=replies) as call:
+                with self.assertRaises(ValueError):
+                    observe("region", "cluster", names[:3], names[3:])
+                self.assertEqual(call.call_count, len(replies))
