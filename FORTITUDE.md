@@ -1,7 +1,7 @@
 # Fortitude (FORT) — Quantum-Resistant, Privacy-Preserving Solid Chain Brief
 
 **Companion to:** `SPEC.md`, `HOSTED.md` (`github.com:grexie/solid`), & `specs/FRC-20.md` (`FRC-20` Token Standard)  
-**Release:** `v0.4.6` (In-Place Durable Chain `4080` Upgrade: Replayable On-Chain Forlica `ArchiveRegistry.for` & Deterministic Gzip FIP-108 Segments, Winterfell `StorageSealAir` Observation Profile & Durable SQLite `Fip106AdmissionEngine`, Strict Distinct-32-Region FIP-107 Enforcement & Off-Path Pipeline Metrics, Durable Spare-Provider Repair Coordinator, Coverage Fields on `/status`, Narrowed A05 Claims — `FORT-4080-v0.4.6-R6`)  
+**Release:** `v0.4.6` preserves Chain `4080` and its shielded-only V6 transaction policy. The archive replay, repair and reduced storage experiments below were exercised locally.
 **Testnet Network Identity:** `chain_id = 4080` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4080u64_le)`, S3 archive prefix `testnet-v0.4.0`; `v0.4.6` upgrades Chain `4080` in place without resetting history or balances, isolating `4080` from superseded Chains `4079` [`v0.3.2`] and `4078` [`v0.3.0`/`v0.3.1`]; disposable testnet balances are NOT carried across resets or converted to mainnet)  
 **Public Testnet RPC:** `https://rpc-testnet-v0.1.2.fortitude.grexie.com` (rate-limited ECS Fargate; root validators disable public RPC)  
 **Active Testnet Validator Roster (2-of-3 Quorum):**
@@ -214,3 +214,7 @@ Following the Phase 1 security audit, the following hard invariants are enforced
   - **Shielded Validator Rewards (`FIP-110`):** Paid directly into `forts1:...` shielded notes (`40%` sustained capacity, `30%` useful archive preservation, `20%` BFT consensus participation, `10%` verified retrieval; illustrative archive reward multipliers `1×` / `1.25×` / `1.5×` from a capped budget; `7`-day initial reward maturity; `FIP-111` fault suspension & automatic shard reassignment).
   - **Staged Rollout:** `v0.5` distributed archive & retrieval → `v0.6` storage commitments & proof evaluation → `v0.7` testnet storage rewards & simulations → `v0.8` observation-mode committee selection → `v0.9` permissionless trials & independent PQ/consensus audit → `v1.0` mainnet.
 
+
+### Checkpoint reporting in the review build
+
+The certificate count and endpoints describe the local index, including entries beyond the first 1,000 heights. An empty index has null endpoints. The reconciliation field reports the greatest endpoint of a peer height page checked against the local index. Zero means no nonempty page has been confirmed. It can lag finality and does not imply a certificate at every height. Use the paged list to inspect sparse coverage. Archive history and certificate coverage are independent.
