@@ -261,12 +261,19 @@ pub fn verify_fip107_response_bytes(
 
 // Do not share a proof cache entry across keys, replicas or schedules.
 // Keep the window verdict separate so a late duplicate cannot overwrite a pass.
-fn job_keys(job: &PostVerifyJob) -> Result<([u8; 32], [u8; 32]), &'static str> {
-    let root = job.expected_comm_r.ok_or("missing replica root")?;
-    let indices = job.region_indices.ok_or("missing region schedule")?;
+fn validate_dimensions(job: &PostVerifyJob) -> Result<(), &'static str> {
+    job.expected_comm_r.ok_or("missing replica root")?;
+    job.region_indices.ok_or("missing region schedule")?;
     if job.provider_pubkey.len() != 1952 || job.response_bytes.len() != FIP107_RESPONSE_BYTES {
         return Err("invalid observation dimensions");
     }
+    Ok(())
+}
+
+fn job_keys(job: &PostVerifyJob) -> Result<Keys, &'static str> {
+    validate_dimensions(job)?;
+    let root = job.expected_comm_r.unwrap();
+    let indices = job.region_indices.unwrap();
     let mut context = Vec::with_capacity(2304);
     context.extend_from_slice(b"fort:post:cache:v1:");
     context.extend_from_slice(&sha3_256(&job.response_bytes));
@@ -283,19 +290,50 @@ fn job_keys(job: &PostVerifyJob) -> Result<([u8; 32], [u8; 32]), &'static str> {
     Ok((proof, sha3_256(&context)))
 }
 
-type QueuedJob = (PostVerifyJob, [u8; 32], [u8; 32]);
+type Keys = ([u8; 32], [u8; 32]);
+enum Ticket {
+    Known(Keys),
+    Deferred(tokio::sync::oneshot::Sender<([u8; 32], PostAuditOutcome)>),
+}
+type QueuedJob = (PostVerifyJob, Ticket, Instant);
+
+/// Call only in a dedicated, non-reused audit thread. Scheduling is advisory.
+/// Neither correctness nor deadlines depend on this hint succeeding.
+pub fn background_audit_thread() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+        }
+        // SAFETY: Apple <sys/qos.h> QOS_CLASS_UTILITY and relative priority zero.
+        if unsafe { pthread_set_qos_class_self_np(0x11, 0) } != 0 {
+            tracing::warn!("audit thread QoS unavailable");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn nice(increment: i32) -> i32;
+        }
+        // SAFETY: Linux nice(2) applies to the calling thread only.
+        unsafe {
+            nice(5);
+        }
+    }
+}
 
 /// Bounded asynchronous off-path verifier pipeline for FIP-107 PoSt responses.
 pub struct PostAuditPipeline {
     tx: mpsc::Sender<QueuedJob>,
     shared: Arc<Mutex<PipelineShared>>,
+    max_queue_items: usize,
     max_queue_bytes: usize,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PostAuditPipeline {
     pub fn start(max_queue_items: usize, max_queue_bytes: usize) -> Self {
-        let cap = max_queue_items.max(1);
+        let cap = max_queue_items.clamp(1, DEFAULT_MAX_QUEUE_ITEMS);
         let (tx, mut rx) = mpsc::channel::<QueuedJob>(cap);
         let shared = Arc::new(Mutex::new(PipelineShared {
             verified_digests: HashSet::new(),
@@ -305,12 +343,15 @@ impl PostAuditPipeline {
         }));
         let shared_w = shared.clone();
         let worker = std::thread::spawn(move || {
-            while let Some((job, digest, window)) = rx.blocking_recv() {
+            background_audit_thread();
+            while let Some((job, ticket, admitted)) = rx.blocking_recv() {
                 let job_len = job.response_bytes.len();
-                let queue_wait_us = job
-                    .enqueued_at
-                    .map(|t| t.elapsed().as_micros() as u64)
-                    .unwrap_or(0);
+                let queue_wait_us = admitted.elapsed().as_micros() as u64;
+                let t_verify = Instant::now();
+                let (digest, window) = match &ticket {
+                    Ticket::Known(keys) => *keys,
+                    Ticket::Deferred(_) => job_keys(&job).expect("validated before enqueue"),
+                };
                 let cached_valid = {
                     let mut st = shared_w.lock().unwrap();
                     st.stats.max_queue_wait_us = st.stats.max_queue_wait_us.max(queue_wait_us);
@@ -321,7 +362,6 @@ impl PostAuditPipeline {
                         None
                     }
                 };
-                let t_verify = Instant::now();
                 let proof_valid = cached_valid.unwrap_or_else(|| {
                     verify_fip107_response_bytes(
                         &job.response_bytes,
@@ -369,24 +409,50 @@ impl PostAuditPipeline {
                     PostAuditOutcome::Unassessed => st.stats.unassessed += 1,
                     PostAuditOutcome::Invalid => st.stats.invalid += 1,
                 }
+                drop(st);
+                if let Ticket::Deferred(done) = ticket {
+                    let _ = done.send((window, outcome));
+                }
             }
         });
         Self {
             tx,
             shared,
-            max_queue_bytes,
+            max_queue_items: max_queue_items.min(cap),
+            max_queue_bytes: max_queue_bytes.min(DEFAULT_MAX_QUEUE_BYTES),
             worker: Some(worker),
         }
     }
 
+    /// Only fixed-size dimension checks and admission run on the submitting thread.
+    /// Dropping the receiver does not discard the audit or change accounting.
+    pub fn try_submit(
+        &self,
+        job: PostVerifyJob,
+    ) -> Result<tokio::sync::oneshot::Receiver<([u8; 32], PostAuditOutcome)>, &'static str> {
+        validate_dimensions(&job)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.admit(job, Ticket::Deferred(tx))?;
+        Ok(rx)
+    }
+
+    /// Compatibility API for callers needing the window identifier immediately.
     pub fn try_enqueue(&self, mut job: PostVerifyJob) -> Result<[u8; 32], &'static str> {
-        if job.enqueued_at.is_none() {
-            job.enqueued_at = Some(Instant::now());
-        }
+        job.enqueued_at.get_or_insert_with(Instant::now);
+        let keys = job_keys(&job)?;
+        self.admit(job, Ticket::Known(keys))?;
+        Ok(keys.1)
+    }
+
+    fn admit(&self, mut job: PostVerifyJob, ticket: Ticket) -> Result<(), &'static str> {
+        job.enqueued_at.get_or_insert_with(Instant::now);
         let len = job.response_bytes.len();
-        let (digest, window) = job_keys(&job)?;
         {
             let mut st = self.shared.lock().unwrap();
+            if st.stats.in_flight_items >= self.max_queue_items {
+                st.stats.dropped_full += 1;
+                return Err("post pipeline item queue full");
+            }
             if st.stats.in_flight_bytes.saturating_add(len) > self.max_queue_bytes {
                 st.stats.dropped_full += 1;
                 return Err("post pipeline byte queue full");
@@ -394,10 +460,10 @@ impl PostAuditPipeline {
             st.stats.in_flight_items += 1;
             st.stats.in_flight_bytes += len;
         }
-        match self.tx.try_send((job, digest, window)) {
+        match self.tx.try_send((job, ticket, Instant::now())) {
             Ok(()) => {
                 self.shared.lock().unwrap().stats.enqueued += 1;
-                Ok(window)
+                Ok(())
             }
             Err(_) => {
                 let mut st = self.shared.lock().unwrap();

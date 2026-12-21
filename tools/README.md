@@ -30,11 +30,11 @@ row per scheduled sector-hour including interruptions. Use pseudonymous IDs.
 Sort both inputs by ascending integer hour then by sector ID in lexical order.
 Use globally unique sector IDs across providers. The separate schedule must
 come from an independent record of assigned windows, challenges and designated
-losses. It includes exactly these eight fields for each obligation. A missing
+losses. It includes exactly these ten fields for each obligation. A missing
 challenge uses null indices and cannot record a hit.
 
 ```json
-{"sector":"sector-1","hour":100,"schedule":"pilot-a","class":"HDD-WAN","group":"shared-outage-1","case":"healthy","hit":false,"scheduled_indices":null}
+{"sector":"sector-1","hour":100,"schedule":"pilot-a","class":"HDD-WAN","group":"shared-outage-1","case":"healthy","hit":false,"scheduled_indices":null,"seed":null,"lost_bytes":[]}
 ```
 
 The matching observation below is unassessed and must fail the screen.
@@ -57,3 +57,22 @@ timely response after a loss hit, insufficient observations or unassessed
 window. The screen does not establish the conditional bound over all
 histories. Performance, hardware diversity, seals, operational failover
 and independent review remain separate requirements.
+
+The field CLI now requires the two evidence fields on every **schedule** row.
+Use a 64-character lowercase hex `seed` and `lost_bytes`, a sorted list of
+coalesced half-open byte intervals in the padded replica. For a healthy
+sector use an empty list. For a missing challenge use a null seed and null
+indices. For example, loss of the final 32-byte node is
+`"lost_bytes":[[34359738336,34359738368]]`. The CLI replays the draw and
+checks interval intersections before joining observations. The lower-level
+`summarize` function takes already checked schedules for statistical tests.
+An independent collector must verify the source beacon and the actual
+loss measurements. Numeric results alone cannot authorise rewards or faults.
+
+Run the A09 and A10 tests sequentially on a disposable local volume with
+room for a full 32 GiB file plus build and filesystem headroom. Set
+`FORT_A09_FULL_32GIB=1` or `FORT_A10_FULL_32GIB=1` for the matching test.
+The latter runs three AB/BA repetitions on the same tree, with new queues
+for each arm. The first reads of each repetition can encounter cached data.
+Both use synthetic data and the observation hash. Only the macOS path
+requests F_NOCACHE. Neither test creates independent field observations.

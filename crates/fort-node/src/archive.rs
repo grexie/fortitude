@@ -1450,15 +1450,19 @@ impl ArchiveRepairCoordinator {
             }
         }
         let mut verified = std::collections::BTreeSet::new();
+        let mut surviving = Vec::with_capacity(6);
         for p in &placements {
             let required = appeals.iter().any(|a| a.shard_index == p.shard_index);
+            let replaced = plan.failed.contains_key(&p.shard_index);
             let data = match read(p) {
                 Ok(bytes) => bytes,
                 Err(_) if required => bail!("appealed shard unavailable"),
+                Err(_) if replaced => bail!("replacement shard unavailable"),
                 Err(_) => continue,
             };
             if data.is_empty() || fip113_merkle_root_chunks(&data, 4096).0 != p.shard_root {
                 if required { bail!("appealed shard failed root verification"); }
+                if replaced { bail!("replacement shard failed root verification"); }
                 continue;
             }
             for a in appeals.iter().filter(|a| a.shard_index == p.shard_index) {
@@ -1470,9 +1474,22 @@ impl ArchiveRepairCoordinator {
                 }
             }
             verified.insert(p.shard_index);
+            if surviving.len() < 6 {
+                surviving.push((p.shard_index as usize, data));
+            }
         }
         if verified.len() < 6 {
             bail!("insufficient readable shards");
+        }
+        // Six individually valid roots need to form the same erasure codeword
+        // as the manifest, including any unavailable parity pieces.
+        let recovered = cauchy_decode_6_10(&surviving)?;
+        drop(surviving);
+        check_recovered_roots(&recovered, &plan.roots)?;
+        if self.provider.get_storage(&self.reg_addr, &Self::seg_key(b"ev:", segment))?.as_ref()
+            != Some(&raw) || self.load_pruning_floor(segment)? != PruningFloorState::HaltedPendingSeal
+        {
+            bail!("recovery changed during scan");
         }
         Ok(verified.len())
     }
@@ -1487,4 +1504,22 @@ impl ArchiveRepairCoordinator {
     ) -> Result<usize> {
         bail!("pruning disabled pending verified FIP-106 AC seals and a fresh shard scan")
     }
+}
+
+fn check_recovered_roots(data: &[Vec<u8>; 6], roots: &[[u8; 32]; 10]) -> Result<()> {
+    for (bytes, expected) in cauchy_encode_6_10(data).iter().zip(roots) {
+        if fip113_merkle_root_chunks(bytes, 4096).0 != *expected {
+            bail!("recovered codeword differs from assigned shard roots");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recovered_data_must_recreate_parity_roots() {
+    let data = std::array::from_fn(|i| vec![i as u8; 4097]);
+    let mut roots = cauchy_encode_6_10(&data).map(|b| fip113_merkle_root_chunks(&b, 4096).0);
+    check_recovered_roots(&data, &roots).unwrap();
+    roots[9][0] ^= 1;
+    assert!(check_recovered_roots(&data, &roots).is_err());
 }

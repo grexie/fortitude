@@ -82,3 +82,23 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(s["zero_event_screen"])
         with self.assertRaises(ValueError):
             run_rows([row(1, valid=False, outcome="unassessed", fault=True)])
+
+    def test_recompute_challenge_and_missing_ranges(self):
+        from audit_windows import checked_schedule, region_draw
+        seed = "01"*32
+        draw = region_draw(seed)
+        start = draw[0]*4096
+        observed = row(2, case="node", hit=True, outcome="missed", scheduled_indices=draw, reads=[])
+        scheduled = dict(schedule_for([observed])[0], seed=seed, lost_bytes=[[start+4064, start+4096]])
+        result = summarize([observed], checked_schedule([scheduled]))
+        self.assertEqual(result["HDD-WAN"]["loss"]["node"]["valid_hits"], 1)
+        for change in ({"seed":"02"*32}, {"seed":None}, {"hit":False},
+                       {"lost_bytes":[]}, {"lost_bytes":[[start+1,start+33]]},
+                       {"lost_bytes":[[0,32],[31,63]]}, {"case":"region"},
+                       {"case":"dispersed"}, {"lost_bytes":[[2**35,2**35+32]]}):
+            with self.assertRaises(ValueError):
+                list(checked_schedule([{**scheduled, **change}]))
+        with self.assertRaises(ValueError):
+            list(checked_schedule(schedule_for([observed])))
+        healthy = dict(schedule_for([row(2, scheduled_indices=None)])[0], seed=None, lost_bytes=[])
+        self.assertEqual(len(list(checked_schedule([healthy]))), 1)

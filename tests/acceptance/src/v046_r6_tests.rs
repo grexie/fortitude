@@ -167,7 +167,7 @@ struct FullOctaryTree {
 }
 
 impl FullOctaryTree {
-    fn from_regions(regions: &[[u8; 4096]]) -> Self {
+    fn from_regions(regions: impl ExactSizeIterator<Item = [u8; 4096]>) -> Self {
         let n = regions.len();
         assert!(n.is_power_of_two() && n >= 4);
         let mut zero_hashes = [[0u8; 32]; 10];
@@ -1395,6 +1395,23 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
         };
         assert_eq!(coord.rescan_recovery(&seg_id, read).unwrap(), 10);
         let elapsed = loss_started.elapsed().as_secs_f64()*1000.0;
+        let placements = coord.load_placements(&seg_id).unwrap();
+        for i in 0..4 {
+            let p = placements.iter().find(|p| p.shard_index == i).unwrap();
+            let data = read(p).unwrap();
+            let piece = fort_node::reference_data::ArchivePiece {
+                segment: seg_id, shard: i, offset: u64::from(i)*32768,
+                useful_len: encoded[i as usize].len() as u64,
+                root: shard_roots[i as usize], bytes: &data,
+            };
+            let root = fort_node::reference_data::archive_comm_d(&[piece]).unwrap();
+            assert_eq!(root, fort_node::reference_data::archive_comm_d(&[
+                fort_node::reference_data::ArchivePiece{bytes:&encoded[i as usize], ..piece}
+            ]).unwrap());
+            assert_ne!(root, fort_node::reference_data::reserved_comm_d());
+        }
+        println!("A12 recovered_roots=10 replacement_data_roots=4 loss_to_data_check_ms={:.2} capacity=0",
+                 loss_started.elapsed().as_secs_f64()*1000.0);
         for corrupt in [true, false] {
             let outcome = coord.rescan_recovery(&seg_id, |p| {
                 if p.shard_index != 7 { return read(p); }
@@ -1407,9 +1424,17 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
             if p.shard_index == 6 { return Ok(vec![]); }
             read(p)
         }).unwrap(), 9);
-        // Losing five non-appealed shards must independently stop the scan.
+        for corrupt in [true, false] {
+            let result = coord.rescan_recovery(&seg_id, |p| {
+                if p.shard_index != 2 { return read(p); }
+                if corrupt { return Ok(vec![0; 16_384]); }
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+            });
+            assert!(result.unwrap_err().to_string().contains("replacement shard"));
+        }
+        // Lose five original, unappealed pieces while retaining all replacements.
         assert!(coord.rescan_recovery(&seg_id, |p| {
-            if p.shard_index < 5 { return Ok(vec![]); }
+            if p.shard_index >= 4 && p.shard_index != 7 { return Ok(vec![]); }
             read(p)
         }).unwrap_err().to_string().contains("insufficient readable"));
         for n in 5..10 {
@@ -1438,27 +1463,30 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
 // ================================================================================================
 #[tokio::test]
 async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost() {
-    const NUM_REGIONS: usize = 64; // 256 KiB non-sparse sector for fast distinct-32-region cold reads
+    let full = std::env::var("FORT_A10_FULL_32GIB").as_deref() == Ok("1");
+    let num_regions: usize = if full { 1 << 23 } else { 64 };
     let path = tmp_path("a10-sector", "bin");
-    let mut regions = Vec::with_capacity(NUM_REGIONS);
-    {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        for r in 0..NUM_REGIONS {
-            let mut reg = [0u8; 4096];
-            for (j, b) in reg.iter_mut().enumerate() {
-                *b = ((r * 31 + j * 13) & 0xff) as u8;
-            }
-            f.write_all_at(&reg, (r * 4096) as u64).unwrap();
-            regions.push(reg);
+    let f = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
+    let _guard = TempFileGuard(path.clone());
+    let mut buf = Vec::with_capacity(4 << 20);
+    let tree = FullOctaryTree::from_regions((0..num_regions).map(|r| {
+        let mut reg = [0u8; 4096];
+        for (j, word) in reg.chunks_exact_mut(8).enumerate() {
+            word.copy_from_slice(&((r as u64) << 16 | j as u64).to_le_bytes());
         }
-        f.sync_all().unwrap();
-    }
-    let tree = FullOctaryTree::from_regions(&regions);
+        buf.extend_from_slice(&reg);
+        if buf.len() == 4 << 20 || r+1 == num_regions {
+            f.write_all_at(&buf, ((r+1) * 4096 - buf.len()) as u64).unwrap();
+            buf.clear();
+        }
+        reg
+    }));
+    f.sync_all().unwrap();
+    let meta = f.metadata().unwrap();
+    assert_eq!(meta.len(), num_regions as u64 * 4096);
+    assert!(meta.blocks() * 512 >= meta.len());
+    println!("A10 fixture_bytes={} blocks={} full={} local_only=true", meta.len(), meta.blocks(), full);
+    drop(f);
     let comm_r = tree.root;
     let rf = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
     #[cfg(target_os = "macos")]
@@ -1480,10 +1508,11 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     let file = rf.clone();
     let build_distinct_resp = move |epoch: u64| -> (Vec<u8>, [u32; 32]) {
         let seed = post_h("challenge", &epoch.to_le_bytes());
-        let idxs = derive_fip107_region_indices(&seed, (NUM_REGIONS as u32) - 1).unwrap();
+        let idxs = derive_fip107_region_indices(&seed, (num_regions as u32) - 1).unwrap();
         let mut body = vec![0u8; FIP107_BODY_BYTES];
         body[0] = 0x01;
         body[105..113].copy_from_slice(&epoch.to_le_bytes());
+        body[117..149].copy_from_slice(&seed);
         let mut buf = [0u8; 4096];
         for (q, &ri) in idxs.iter().enumerate() {
             file.read_exact_at(&mut buf, (ri as u64) * 4096).unwrap();
@@ -1521,11 +1550,21 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     let mut late = job.clone();
     late.arrived_slot = 61;
     assert_ne!(good, probe.try_enqueue(late).unwrap());
+    let deferred = probe.try_submit(job.clone()).unwrap().await.unwrap();
+    assert_eq!(deferred, (good, PostAuditOutcome::Accepted));
+    let mut missing = job;
+    missing.region_indices = None;
+    assert!(probe.try_submit(missing).is_err());
     let st = probe.drain_and_shutdown().await;
-    assert_eq!((st.accepted, st.invalid, st.late_rejected, st.cache_hits), (1,1,1,1));
+    assert_eq!((st.accepted, st.invalid, st.late_rejected, st.cache_hits), (2,1,1,2));
     assert_eq!(st.verification_samples, 2, "cached responses cannot dilute verification timings");
 
-    // Alternating A/B and B/A 100-block pairs (50 transfers + 50 Wasm calls each).
+    // One audit in four user blocks, with four reserved for drain per 100.
+    // Long runs retain the same transaction mix and audit density.
+    let rounds: usize = if full { 3 } else { 1 };
+    let arm_blocks = rounds * 100;
+    let audits = rounds * 24;
+    println!("blocks_per_arm={arm_blocks} responses_per_arm={audits}");
     let keys: Vec<_> = (0..3).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
     let roster: Vec<_> = keys.iter().map(|k| k.address()).collect();
     let alice = ShieldedWallet::generate().unwrap();
@@ -1539,7 +1578,7 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     let mut c_acct = Account::default();
     c_acct.code_hash = Some(prepared.code_hash);
     deploy_b.accounts.insert(contract_addr, c_acct);
-    for i in 0..104u64 {
+    for i in 0..(arm_blocks as u64 + 4) {
         let (n, enc) = EncryptedNote::seal(
             &alice.payment_address(),
             10_000_000_000,
@@ -1583,8 +1622,8 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     for i in 0..4usize {
         warmup.push(mk_tx(&probe_l, i as u64, i % 2 == 1));
     }
-    let mut arm_txs = Vec::with_capacity(100);
-    for i in 0..100usize {
+    let mut arm_txs = Vec::with_capacity(arm_blocks);
+    for i in 0..arm_blocks {
         arm_txs.push(mk_tx(&probe_l, (i + 4) as u64, i % 2 == 1));
     }
 
@@ -1609,28 +1648,31 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
                 None
             };
             let t_all = Instant::now();
-            let (schedule, mut pending) = tokio::sync::mpsc::channel::<u64>(24);
+            let (schedule, mut pending) = tokio::sync::mpsc::channel::<(u64,Instant)>(audits);
             let feeder = pipe.as_ref().map(|p| {
                 let p = p.clone();
-                tokio::task::spawn_blocking(move || {
-                    while let Some(epoch) = pending.blocking_recv() {
+                std::thread::spawn(move || {
+                    fort_node::post_pipeline::background_audit_thread();
+                    let mut results = Vec::with_capacity(audits);
+                    while let Some((epoch,start)) = pending.blocking_recv() {
                         // Include all 32 reads, paths and signing in the timed arm.
                         let (bytes, indices) = build(epoch);
-                        p.try_enqueue(PostVerifyJob {
+                        results.push(p.try_submit(PostVerifyJob {
                             response_bytes: bytes, provider_pubkey: pk.clone(),
                             expected_comm_r: Some(comm_r), region_indices: Some(indices),
                             arrived_slot: 30, close_slot: 60, valid_opportunities: 24,
-                            required_opportunities: 18, enqueued_at: None,
-                        }).expect("scheduled audit dropped");
+                            required_opportunities: 18, enqueued_at: Some(start),
+                        }).expect("scheduled audit dropped"));
                     }
+                    results
                 })
             });
 
-            let mut lats = Vec::with_capacity(100);
+            let mut lats = Vec::with_capacity(arm_blocks);
             for (i, tx) in arm_txs.into_iter().enumerate() {
                 let t0 = Instant::now();
-                if with_post && i % 4 == 0 && i < 96 {
-                    schedule.try_send(1 + (i/4) as u64).unwrap();
+                if with_post && i % 4 == 0 && i % 100 < 96 {
+                    schedule.try_send((1 + (i/4) as u64, Instant::now())).unwrap();
                 }
                 let tx_id = l.submit_tx(tx).unwrap();
                 let blk = l.produce_block_now().await.unwrap();
@@ -1645,19 +1687,31 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
                 };
                 l.import_verified_finality_certificate(cert).unwrap();
                 assert!(l.get_receipt(&tx_id).unwrap().success);
-                follower.apply_verified_block(blk).await.unwrap();
+                // Finality ends at import and successful receipt. Include follower
+                // work in throughput and require its final roots before stopping.
                 lats.push(t0.elapsed().as_micros() as u64);
+                follower.apply_verified_block(blk).await.unwrap();
             }
+            assert_eq!(follower.state_roots().unwrap(), l.state_roots().unwrap());
             drop(schedule);
             let drain = Instant::now();
-            if let Some(fh) = feeder { fh.await.unwrap(); }
+            if let Some(fh) = feeder {
+                let results = tokio::task::spawn_blocking(move || fh.join().unwrap()).await.unwrap();
+                let mut distinct = BTreeSet::new();
+                for result in results {
+                    let (window, outcome) = result.await.unwrap();
+                    assert_eq!(outcome, PostAuditOutcome::Accepted);
+                    assert!(distinct.insert(window));
+                }
+                assert_eq!(distinct.len(), audits);
+            }
             let mut stats_out = None;
             if let Some(p) = pipe {
                 let st = Arc::try_unwrap(p).ok().unwrap().drain_and_shutdown().await;
-                println!("local_only reads=768 drain_us={} missed={} unassessed={} invalid={} max_end_to_end_us={}",
-                    drain.elapsed().as_micros(), st.dropped_full + st.late_rejected, st.unassessed,
+                println!("local_only reads={} drain_us={} missed={} unassessed={} invalid={} max_end_to_end_us={}",
+                    audits * 32, drain.elapsed().as_micros(), st.dropped_full + st.late_rejected, st.unassessed,
                     st.invalid, st.max_end_to_end_us);
-                assert_eq!((st.enqueued, st.accepted, st.in_flight_items, st.dropped_full), (24,24,0,0));
+                assert_eq!((st.enqueued, st.accepted, st.in_flight_items, st.dropped_full), (audits as u64,audits as u64,0,0));
                 stats_out = Some(st);
             }
             let dur = t_all.elapsed();
@@ -1666,32 +1720,35 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
         }
     };
 
-    // Pair 1: A/B, Pair 2: B/A.
-    let (b1, bd1, _) = run_arm(false).await;
-    let (p1, pd1, st1) = run_arm(true).await;
-    let (p2, pd2, st2) = run_arm(true).await;
-    let (b2, bd2, _) = run_arm(false).await;
+    let pairs = if full { 3 } else { 1 };
+    for pair in 1..=pairs {
+        println!("A10 repetition={pair}");
+        // Pair 1: A/B, Pair 2: B/A.
+        let (b1, bd1, _) = run_arm(false).await;
+        let (p1, pd1, st1) = run_arm(true).await;
+        let (p2, pd2, st2) = run_arm(true).await;
+        let (b2, bd2, _) = run_arm(false).await;
 
-    assert_eq!(classify_post_audit_window(61, 60, 24, 18, true), PostAuditOutcome::LateRejected);
-    assert_eq!(classify_post_audit_window(30, 60, 17, 18, true), PostAuditOutcome::Unassessed);
+        assert_eq!(classify_post_audit_window(61, 60, 24, 18, true), PostAuditOutcome::LateRejected);
+        assert_eq!(classify_post_audit_window(30, 60, 17, 18, true), PostAuditOutcome::Unassessed);
 
-    let report = |label: &str, bl: &[u64], bd: Duration, pl: &[u64], pd: Duration, st: fort_node::PostPipelineStats| {
-        let bp99 = nearest_rank_percentile_u64(bl, 99) as f64;
-        let pp99 = nearest_rank_percentile_u64(pl, 99) as f64;
-        let btps = 100.0 / bd.as_secs_f64();
-        let ptps = 100.0 / pd.as_secs_f64();
-        let d_p99 = ((pp99 - bp99) / bp99) * 100.0;
-        let d_tps = ((btps - ptps) / btps) * 100.0;
-        println!(
-            "[V046-A10] {label}: base_p99_us={} post_p99_us={} delta={d_p99:+.2}% | base_tps={btps:.2} post_tps={ptps:.2} loss={d_tps:+.2}% | max_queue_wait_us={} worst_verify_us={} p99_verify_us={} accepted={}",
-            bp99 as u64, pp99 as u64, st.max_queue_wait_us, st.worst_verify_us, st.p99_verify_us, st.accepted
-        );
-    };
-    report("AB", &b1, bd1, &p1, pd1, st1.unwrap());
-    report("BA", &b2, bd2, &p2, pd2, st2.unwrap());
+        let report = |label: &str, bl: &[u64], bd: Duration, pl: &[u64], pd: Duration, st: fort_node::PostPipelineStats| {
+            let bp99 = nearest_rank_percentile_u64(bl, 99) as f64;
+            let pp99 = nearest_rank_percentile_u64(pl, 99) as f64;
+            let btps = arm_blocks as f64 / bd.as_secs_f64();
+            let ptps = arm_blocks as f64 / pd.as_secs_f64();
+            let d_p99 = ((pp99 - bp99) / bp99) * 100.0;
+            let d_tps = ((btps - ptps) / btps) * 100.0;
+            println!(
+                "[V046-A10] {label}: base_p99_us={} post_p99_us={} delta={d_p99:+.2}% | base_tps={btps:.2} post_tps={ptps:.2} loss={d_tps:+.2}% | max_queue_wait_us={} worst_verify_us={} p99_verify_us={} accepted={}",
+                bp99 as u64, pp99 as u64, st.max_queue_wait_us, st.worst_verify_us, st.p99_verify_us, st.accepted
+            );
+        };
+        report("AB", &b1, bd1, &p1, pd1, st1.unwrap());
+        report("BA", &b2, bd2, &p2, pd2, st2.unwrap());
+    }
     println!("[V046-A10] PASS: distinct 32-region SHAKE256 cold-reads enforced, duplicate rejected, active follower catch-up, LateRejected/Unassessed verified | GATE=OPEN (sustained multi-host WAN/HDD soak & <=+5%/<=+2% compliance remain OPEN)");
     drop(rf);
-    let _ = std::fs::remove_file(&path);
 }
 
 // ================================================================================================
@@ -1711,18 +1768,17 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
     let num_regions: usize = if full_32gib { 8_388_608 } else { 4_096 };
     let total_bytes: u64 = (num_regions as u64) * 4096;
     let path = tmp_path(if full_32gib { "a09-32gib" } else { "a09-16mib" }, "sector");
+    let f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
     let _guard = TempFileGuard(path.clone());
 
     let t_write = Instant::now();
     let zero_l2 = octary_hash8(&[octary_hash8(&[[0u8; 32]; 8]); 8]);
-    let mut lvl2 = Vec::with_capacity(if full_32gib { 2 * num_regions } else { 2 * num_regions });
+    let mut lvl2 = Vec::with_capacity(2 * num_regions);
     {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
         // Write 100% non-sparse deterministic content in 4 MiB chunks (1,024 regions/chunk).
         let chunk_regions = 1024usize;
         let mut buf = vec![0u8; chunk_regions * 4096];
@@ -1798,7 +1854,13 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
 
     let trials = if full_32gib { 100u64 } else { 24u64 };
     let mut lats = Vec::with_capacity(trials as usize);
-    let mut reg_buf = [0u8; 4096];
+    // A short read and any changed word, including the tail, must fail the same reader.
+    let verify_region = |ri: u32| -> std::io::Result<bool> {
+        let mut reg_buf = [0u8; 4096];
+        rf.read_exact_at(&mut reg_buf, u64::from(ri) * 4096)?;
+        let expected = u64::from(ri).to_le_bytes();
+        Ok(reg_buf.chunks_exact(8).all(|word| word == expected))
+    };
     let mask = (num_regions as u32) - 1;
     let started = Instant::now();
     for ep in 1..=trials {
@@ -1806,8 +1868,7 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
         let idxs = derive_fip107_region_indices(&seed, mask).unwrap();
         let t0 = Instant::now();
         for &ri in &idxs {
-            rf.read_exact_at(&mut reg_buf, (ri as u64) * 4096).unwrap();
-            assert_eq!(&reg_buf[0..8], &(ri as u64).to_le_bytes());
+            assert!(verify_region(ri).unwrap());
         }
         lats.push(t0.elapsed().as_micros() as u64);
     }
@@ -1853,7 +1914,16 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
     let h_1 = first_hit(&loss_1);
     assert!(h_1.is_some(), "1% random loss must be detected within 24 fresh audits");
 
-    let _ = comm_r;
+    let last = mask;
+    assert!(verify_region(last).unwrap());
+    f.write_all_at(&[0xff], total_bytes - 1).unwrap();
+    f.sync_all().unwrap();
+    assert!(!verify_region(last).unwrap());
+    f.set_len(total_bytes - 1).unwrap();
+    f.sync_all().unwrap();
+    assert_eq!(verify_region(last).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    println!("A09 verified_bytes={} tail_corruption=detected truncation=detected fixture_root={}",
+             trials * 32 * 4096, hex::encode(comm_r));
     println!(
         "[V046-A09] PASS: mode={} bytes={} blocks={} write_s={write_s:.2} trials={trials} local_read_failures=0 read32_p50_us={} read32_p95_us={} read32_p99_us={} per_read_round_95_ub={:.4}% (ideal target <0.001% needs 299,572 sector-hrs/class) hit_isolated={h_one:?} hit_0.1pct={h_01:?} hit_1pct={h_1:?} comm_r_prefix={} | GATE=OPEN (299,572+ healthy sector-hrs/class HDD/NVMe/WAN soak & independent PQ review remain OPEN)",
         if full_32gib { "FULL_32GIB" } else { "FAST_16MIB" },

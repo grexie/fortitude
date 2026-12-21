@@ -2,12 +2,15 @@
 
 Match ordered sector-hours against an independently captured schedule. The
 reviewer must separately establish the schedule's provenance, coverage,
-eligibility, loss intersections and independence groups. This tool verifies
+eligibility, measured loss sets and independence groups. This tool verifies
 the join and counts observations. A numerical pass never authorizes activation.
 """
 import argparse
 import collections
 import itertools
+import hashlib
+import re
+import struct
 import json
 import math
 import sys
@@ -26,6 +29,49 @@ def indices_ok(indices):
     return (isinstance(indices, list) and len(indices) == 32
             and all(type(i) is int and 0 <= i < 2**23 for i in indices)
             and len(set(indices)) == 32)
+
+
+def region_draw(seed):
+    """FIP-107 §3.2. Preserve first-seen order and the 256-word limit."""
+    if not isinstance(seed, str) or not re.fullmatch("[a-f0-9]{64}", seed):
+        raise ValueError("expected 32-byte lowercase seed")
+    xof = hashlib.shake_256(b"fort:post:indices:v2:" + bytes.fromhex(seed))
+    words = struct.unpack("<256I", xof.digest(1024))
+    result = list(dict.fromkeys(w & ((1 << 23)-1) for w in words))[:32]
+    if len(result) != 32:
+        raise ValueError("challenge draw exhausted")
+    return result
+
+
+def checked_schedule(entries):
+    """Recompute the draw and actual loss intersection before the observation join."""
+    fields = set(FIELDS) | {"seed", "lost_bytes"}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != fields:
+            raise ValueError("field schedule requires seed and lost_bytes")
+        ranges = entry["lost_bytes"]
+        if not isinstance(ranges, list) or bool(ranges) != (entry["case"] != "healthy"):
+            raise ValueError("missing or unexpected loss ranges")
+        end = -1
+        for pair in ranges:
+            if (not isinstance(pair, list) or len(pair) != 2 or any(type(v) is not int for v in pair)
+                    or not end < pair[0] < pair[1] <= (1 << 35)):
+                raise ValueError("loss ranges must be sorted, coalesced half-open byte intervals")
+            end = pair[1]
+        case = entry["case"]
+        if case in ("node", "region"):
+            size = 32 if case == "node" else 4096
+            if len(ranges) != 1 or ranges[0][0] % size or ranges[0][1]-ranges[0][0] != size:
+                raise ValueError("wrong isolated loss size or alignment")
+        if (case == "contiguous" and len(ranges) != 1) or (case == "dispersed" and len(ranges) < 2):
+            raise ValueError("loss shape inconsistent with declared case")
+        draw = None if entry["seed"] is None else region_draw(entry["seed"])
+        if entry["scheduled_indices"] != draw:
+            raise ValueError("challenge differs from scheduled seed")
+        hit = any(start < (i+1)*4096 and i*4096 < stop for start, stop in ranges for i in draw or [])
+        if entry["hit"] is not hit:
+            raise ValueError("declared hit differs from measured loss set")
+        yield {k: entry[k] for k in FIELDS}
 
 
 def matched(rows, schedule):
@@ -121,7 +167,7 @@ if __name__ == "__main__":
     parser.add_argument("--require-class", action="append", required=True)
     args = parser.parse_args()
     try:
-        results = summarize(map(json.loads, args.file), map(json.loads, args.schedule))
+        results = summarize(map(json.loads, args.file), checked_schedule(map(json.loads, args.schedule)))
     except (ValueError, TypeError) as exc:
         parser.error(str(exc))
     missing = sorted(set(args.require_class) - results.keys())
