@@ -1011,6 +1011,12 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                     let _ = node.set_cert_reconcile_peer_cursor(&base, 0);
                     break;
                 }
+                if hp.heights.len() > HEIGHT_PAGE_LIMIT || hp.heights[0] <= ph_after
+                    || hp.heights.windows(2).any(|w| w[0] >= w[1])
+                    || hp.heights.last().copied().unwrap_or_default() > node.latest_height()
+                {
+                    break;
+                }
                 let win_min = hp.heights[0];
                 let win_max = *hp.heights.last().unwrap_or(&win_min);
                 let is_eof = hp.heights.len() < HEIGHT_PAGE_LIMIT;
@@ -1101,6 +1107,15 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
 
                 if aborted_mid_page {
                     break 'repair;
+                }
+                // A missing, empty or rejected repair response cannot move the
+                // watermark past the gap. Retry from the first unresolved item.
+                if let Some(h) = missing.iter().find(|h| !local_window.contains(*h)) {
+                    let _ = node.set_cert_reconcile_peer_cursor(&base, h.saturating_sub(1));
+                    break;
+                }
+                if node.mark_reconciled(win_max).is_err() {
+                    break;
                 }
                 if is_eof {
                     let _ = node.set_cert_reconcile_peer_cursor(&base, 0);

@@ -434,24 +434,15 @@ async fn handle_request(
                     let finalized_h = node.finalized_height();
                     let height = node.latest_height();
                     let floor = node.history_synced_floor();
-                    let (cert_first_page, cert_count) = node
-                        .list_finality_certificate_heights_paged(0, 1)
-                        .unwrap_or_default();
-                    let earliest_cert_h = cert_first_page.first().copied();
-                    let latest_cert_h = if cert_count == 0 {
-                        None
-                    } else if cert_count == 1 {
-                        earliest_cert_h
-                    } else {
-                        node.list_finality_certificate_heights_paged(0, cert_count as usize)
-                            .ok()
-                            .and_then(|(all, _)| all.last().copied())
+                    let Ok(index) = node.certificate_index() else {
+                        return json_response(StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "error": "certificate index unavailable" }));
                     };
-                    let certs_complete = if finalized_h == 0 {
-                        true
-                    } else {
-                        cert_count >= finalized_h
-                    };
+                    let cert_count = index.count;
+                    let earliest_cert_h = index.first;
+                    let latest_cert_h = index.last;
+                    let certs_complete = finalized_h == 0 || (earliest_cert_h == Some(1)
+                        && latest_cert_h == Some(cert_count) && cert_count >= finalized_h);
                     serde_json::to_value(StatusResponse {
                         version: env!("CARGO_PKG_VERSION"),
                         chain_id: node.chain_id(),
@@ -468,7 +459,7 @@ async fn handle_request(
                         block_range_end: height,
                         earliest_certificate_height: earliest_cert_h,
                         latest_certificate_height: latest_cert_h,
-                        certificates_reconciled_at_height: finalized_h,
+                        certificates_reconciled_at_height: index.reconciled,
                         durable_signer: node.is_durable_signer(),
                         note_tree_epoch: node.note_tree_epoch(),
                         slot_ms: node.slot_interval().as_millis() as u64,

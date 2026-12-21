@@ -472,6 +472,14 @@ impl FortNode {
         Ok(())
     }
 
+    pub(crate) fn certificate_index(&self) -> Result<fort_state::provider::CertificateIndex> {
+        self.provider.certificate_index()
+    }
+
+    pub(crate) fn mark_reconciled(&self, height: u64) -> Result<()> {
+        self.provider.mark_reconciled(height)
+    }
+
     /// Returns the durable per-peer rotating certificate reconciliation cursor (`[A07]`).
     pub fn cert_reconcile_peer_cursor(&self, peer_base_url: &str) -> u64 {
         let key = peer_base_url.trim_end_matches('/');

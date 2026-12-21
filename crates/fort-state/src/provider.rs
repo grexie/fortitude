@@ -351,6 +351,16 @@ impl StateWriteBatch {
     }
 }
 
+/// Local index snapshot. Reconciliation tracks the greatest peer page endpoint
+/// actually checked. It does not assert continuous coverage or peer agreement.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CertificateIndex {
+    pub first: Option<u64>,
+    pub last: Option<u64>,
+    pub count: u64,
+    pub reconciled: u64,
+}
+
 /// Pluggable storage backend trait (following the same provider abstraction pattern as `solid-db`).
 pub trait StateProvider: Send + Sync {
     fn get_account(&self, addr: &Address) -> Result<Option<Account>>;
@@ -396,6 +406,8 @@ pub trait StateProvider: Send + Sync {
     fn load_nearest_finality_certificate_json(&self, _min_height: u64) -> Result<Option<String>> {
         Ok(None)
     }
+    fn certificate_index(&self) -> Result<CertificateIndex>;
+    fn mark_reconciled(&self, height: u64) -> Result<()>;
     /// Lists ALL persisted `(height, cert_json)` finality certificates in ascending height order (`[A02]`).
     fn list_finality_certificate_jsons(&self) -> Result<Vec<(u64, String)>> {
         Ok(Vec::new())
@@ -952,6 +964,7 @@ impl MemoryStateInner {
 /// Fast in-memory `StateProvider` with `O(K log N)` incremental Sparse Merkle Tries (`[P-01]`).
 #[derive(Clone)]
 pub struct MemoryStateProvider {
+    reconciled: Arc<RwLock<u64>>,
     inner: Arc<RwLock<MemoryStateInner>>,
 }
 
@@ -974,6 +987,7 @@ impl MemoryStateProvider {
         };
         Self {
             inner: Arc::new(RwLock::new(inner)),
+            reconciled: Default::default(),
         }
     }
 }
@@ -1068,6 +1082,27 @@ impl StateProvider for MemoryStateProvider {
             .range(min_height..)
             .next()
             .map(|(_, v)| v.clone()))
+    }
+
+    fn certificate_index(&self) -> Result<CertificateIndex> {
+        let guard = self.inner.read().unwrap();
+        let certs = &guard.finality_certs;
+        Ok(CertificateIndex {
+            first: certs.keys().next().copied(),
+            last: certs.keys().next_back().copied(),
+            count: certs.len() as u64,
+            reconciled: *self.reconciled.read().unwrap(),
+        })
+    }
+
+    fn mark_reconciled(&self, height: u64) -> Result<()> {
+        let guard = self.inner.read().unwrap();
+        if !guard.finality_certs.contains_key(&height) {
+            bail!("reconciliation endpoint absent from index");
+        }
+        let mut checked = self.reconciled.write().unwrap();
+        *checked = (*checked).max(height);
+        Ok(())
     }
 
     fn list_finality_certificate_jsons(&self) -> Result<Vec<(u64, String)>> {
@@ -1964,6 +1999,9 @@ impl SqliteStateProvider {
                 block_height INTEGER NOT NULL,
                 receipt_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS local_reconciliation (
+                id INTEGER PRIMARY KEY CHECK(id = 1), checked_height INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS finality_certificates (
                 height INTEGER PRIMARY KEY,
                 cert_json TEXT NOT NULL
@@ -2570,6 +2608,37 @@ impl StateProvider for SqliteStateProvider {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    fn certificate_index(&self) -> Result<CertificateIndex> {
+        // Scalar subqueries share a snapshot and can each use the index.
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT (SELECT MIN(height) FROM finality_certificates),
+                    (SELECT MAX(height) FROM finality_certificates),
+                    (SELECT COUNT(*) FROM finality_certificates),
+                    COALESCE((SELECT checked_height FROM local_reconciliation WHERE id=1),0)",
+            [],
+            |r| Ok(CertificateIndex {
+                first: r.get::<_, Option<i64>>(0)?.map(|n| n as u64),
+                last: r.get::<_, Option<i64>>(1)?.map(|n| n as u64),
+                count: r.get::<_, i64>(2)? as u64,
+                reconciled: r.get::<_, i64>(3)? as u64,
+            }),
+        )?)
+    }
+
+    fn mark_reconciled(&self, height: u64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if conn.execute(
+            "INSERT INTO local_reconciliation (id, checked_height)
+             SELECT 1, height FROM finality_certificates WHERE height=?1
+             ON CONFLICT(id) DO UPDATE SET checked_height=MAX(checked_height,excluded.checked_height)",
+            params![i64::try_from(height)?],
+        )? != 1 {
+            bail!("reconciliation endpoint absent from index");
+        }
+        Ok(())
     }
 
     fn list_finality_certificate_jsons(&self) -> Result<Vec<(u64, String)>> {
