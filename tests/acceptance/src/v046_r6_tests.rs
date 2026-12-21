@@ -1168,6 +1168,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     let initial_placements: Vec<_> = (0..10).map(|i| mk_placement(i, i, None)).collect();
 
     let db = tmp_path("a12-coord", "sqlite");
+    let loss_started = Instant::now();
     // Drop 5 active providers (0..5) -> 5/10 verified -> HALT pruning & persist across SQLite reopen!
     for i in 0..5 {
         online_flags[i].store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1277,25 +1278,44 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     bad_oob.challenger_sig = challenger.sign(&obd).unwrap();
     bad_oob.provider_sig = kps[7].sign(&obd).unwrap();
 
+    let plan = fort_node::archive::RecoveryPlan {
+        segment_id: seg_id, roots: shard_roots,
+        failed: (0..4).map(|i| (i as u16, sha3_256(&kps[i].pubkey))).collect(),
+        detected_epoch: 12, deadline_epoch: 14,
+        required_appeals: [(challenge_id, appeal.digest())].into_iter().collect(),
+    };
     {
         let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
-        assert_eq!(
-            coord.save_placements(&seg_id, &updated_placements, 6).unwrap(),
-            PruningFloorState::PruningAllowed
-        );
-        for j in &jobs {
-            coord.record_repair_job(j).unwrap();
+        assert_eq!(coord.save_placements(&seg_id, &updated_placements, 6).unwrap(),
+                   PruningFloorState::HaltedBelowVerifiedFloor);
+    }
+    {
+        let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
+        assert!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).is_err());
+        let ap = std::slice::from_ref(&appeal);
+        for n in 0..jobs.len() {
+            assert!(coord.commit_recovery(&plan, &updated_placements, &jobs[..n], ap).is_err());
         }
-        assert!(coord.record_appeal(&bad_oob).is_err(), "OOB appeal must be rejected");
-        coord.record_appeal(&appeal).unwrap();
+        assert!(coord.commit_recovery(&plan, &updated_placements, &jobs, &[]).is_err());
+        assert!(coord.commit_recovery(&plan, &updated_placements, &jobs, &[bad_oob.clone()]).is_err());
+        let mut invalid = jobs.clone();
+        invalid[0].repair_confirm_digest[0] ^= 1;
+        assert!(coord.commit_recovery(&plan, &updated_placements, &invalid, ap).is_err());
+        invalid[0] = jobs[0].clone();
+        invalid[0].completed_epoch = Some(15);
+        assert!(coord.commit_recovery(&plan, &updated_placements, &invalid, ap).is_err());
+        assert!(coord.load_repair_job(&seg_id, 0).unwrap().is_none());
+        assert!(coord.load_appeal(&challenge_id).unwrap().is_none());
+        assert!(coord.record_appeal(&bad_oob).is_err());
+        coord.commit_recovery(&plan, &updated_placements, &jobs, ap).unwrap();
     }
     let repair_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Restart SQLite and verify placements, floor, repair jobs, appeal, and resume pruning!
+    // Restart SQLite and verify placements, floor, repair jobs, appeal, and fresh shard readback.
     {
         let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
         assert_eq!(coord.load_placements(&seg_id).unwrap().len(), 10);
-        assert_eq!(coord.load_pruning_floor(&seg_id).unwrap(), PruningFloorState::PruningAllowed);
+        assert_eq!(coord.load_pruning_floor(&seg_id).unwrap(), PruningFloorState::HaltedPendingSeal);
         for lost in 0..4u16 {
             let j = coord.load_repair_job(&seg_id, lost).unwrap().unwrap();
             assert_ne!(j.failed_provider_id, j.spare_provider_id);
@@ -1303,8 +1323,20 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
         }
         let loaded_ap = coord.load_appeal(&challenge_id).unwrap().unwrap();
         assert_eq!(loaded_ap.recorded_outcome, "FulfilledInRange");
-        assert_eq!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).unwrap(), 6);
-        assert!(!raw_dir.join("raw-0.blk").exists());
+        let read = |p: &VerifiedShardPlacement| {
+            let n = p.shard_index as usize;
+            let dir = if n < 4 { format!("spare-{}", n+11) } else { format!("prov-{n}") };
+            Ok(std::fs::read(root_dir.join(dir).join(format!("shard-{n}.bin")))?)
+        };
+        assert_eq!(coord.rescan_recovery(&seg_id, read).unwrap(), 10);
+        for n in 5..10 {
+            std::fs::write(root_dir.join(format!("prov-{n}/shard-{n}.bin")), b"lost").unwrap();
+        }
+        assert!(coord.rescan_recovery(&seg_id, read).is_err());
+        assert!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).is_err());
+        assert!(raw_dir.join("raw-0.blk").exists());
+        assert_eq!(coord.load_appeal(&challenge_id).unwrap().unwrap(), appeal);
+        println!("loss_to_rescan_ms={:.2} sector_seal=unconfirmed", loss_started.elapsed().as_secs_f64()*1000.0);
     }
 
     for h in servers {
@@ -1313,7 +1345,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     cleanup_sqlite(&db);
     let _ = std::fs::remove_dir_all(&root_dir);
     println!(
-        "[V046-A12] PASS: combos=210 halt_persisted_at_5=true spare_fallback=1 distinct_spares=11..14 repair_ms={repair_ms:.2} signed_seal_confirms=4 appeal_persisted=true prune_resumed=6"
+        "[V046-A12] PASS: combos=210 halt_persisted_at_5=true spare_fallback=1 distinct_spares=11..14 repair_ms={repair_ms:.2} signed_file_receipts=4 appeal_persisted=true pruned=0"
     );
 }
 

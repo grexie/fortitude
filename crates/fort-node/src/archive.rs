@@ -1097,7 +1097,20 @@ impl ShardSealConfirmation {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum PruningFloorState {
     HaltedBelowVerifiedFloor,
+    /// Legacy value. Reading it never grants permission to prune.
     PruningAllowed,
+    HaltedPendingSeal,
+}
+
+/// Trusted assignment and loss record for one 6-of-10 recovery.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryPlan {
+    pub segment_id: [u8; 32],
+    pub roots: [[u8; 32]; 10],
+    pub failed: std::collections::BTreeMap<u16, [u8; 32]>,
+    pub required_appeals: Vec<([u8; 32], [u8; 32])>,
+    pub detected_epoch: u64,
+    pub deadline_epoch: u64,
 }
 
 /// Recorded repair job tracking loss detection, failed provider, spare replacement, and deadline.
@@ -1200,15 +1213,9 @@ impl ArchiveRepairCoordinator {
         placements: &[VerifiedShardPlacement],
         min_k: usize,
     ) -> Result<PruningFloorState> {
-        let mut distinct_indices = std::collections::BTreeSet::new();
-        for p in placements {
-            distinct_indices.insert(p.shard_index);
-        }
-        let state = if distinct_indices.len() < min_k {
-            PruningFloorState::HaltedBelowVerifiedFloor
-        } else {
-            PruningFloorState::PruningAllowed
-        };
+        if min_k != 6 { bail!("unsupported archive threshold"); }
+        // Placements alone are not an atomic recovery record.
+        let state = PruningFloorState::HaltedBelowVerifiedFloor;
         let mut batch = fort_state::StateWriteBatch::default();
         batch.storage.insert(
             (self.reg_addr, Self::seg_key(b"pl:", segment_id)),
@@ -1239,7 +1246,10 @@ impl ArchiveRepairCoordinator {
         else {
             return Ok(PruningFloorState::HaltedBelowVerifiedFloor);
         };
-        Ok(serde_json::from_slice(&raw)?)
+        match serde_json::from_slice(&raw)? {
+            PruningFloorState::PruningAllowed => Ok(PruningFloorState::HaltedBelowVerifiedFloor),
+            state => Ok(state),
+        }
     }
 
     pub fn record_repair_job(&self, job: &ShardRepairJob) -> Result<()> {
@@ -1270,10 +1280,7 @@ impl ArchiveRepairCoordinator {
             bail!("AppealRecord rejected: invalid bounds, deadline, or dual ML-DSA-65 signatures");
         }
         let mut batch = fort_state::StateWriteBatch::default();
-        batch.storage.insert(
-            (self.reg_addr, Self::seg_key(b"ap:", &appeal.challenge_id)),
-            Some(serde_json::to_vec(appeal)?),
-        );
+        self.stage_appeal(&mut batch, appeal)?;
         self.provider.commit_batch(batch)?;
         Ok(())
     }
@@ -1292,34 +1299,155 @@ impl ArchiveRepairCoordinator {
         Ok(Some(rec))
     }
 
-    /// Refuses raw-file pruning unless persisted floor is `PruningAllowed` AND verified count >= `min_k`.
-    pub fn try_prune_raw_dir(
+    /// Store a complete recovery observation. The failed indices and required
+    /// challenges come from the loss assessment, independently of the receipts.
+    /// One commit publishes all evidence. A file receipt is never a sector seal.
+    pub fn commit_recovery(
         &self,
-        segment_id: &[u8; 32],
-        raw_dir: &std::path::Path,
-        min_k: usize,
-    ) -> Result<usize> {
-        let floor = self.load_pruning_floor(segment_id)?;
-        if floor != PruningFloorState::PruningAllowed {
-            bail!("pruning refused: segment floor state is {:?}", floor);
+        plan: &RecoveryPlan,
+        placements: &[VerifiedShardPlacement],
+        jobs: &[ShardRepairJob],
+        appeals: &[ArchiveAppealRecord],
+    ) -> Result<()> {
+        use std::collections::BTreeSet;
+        let segment = &plan.segment_id;
+        let mut indices = BTreeSet::new();
+        let mut providers = BTreeSet::new();
+        let mut endpoints = BTreeSet::new();
+        let mut batch = fort_state::StateWriteBatch::default();
+        if placements.len() != 10 || plan.failed.is_empty() || plan.failed.len() > 4
+            || plan.failed.len() != jobs.len() || plan.required_appeals.len() != appeals.len()
+            || plan.deadline_epoch < plan.detected_epoch
+        {
+            bail!("incomplete recovery plan or evidence");
         }
-        let placements = self.load_placements(segment_id)?;
-        let distinct_indices: std::collections::BTreeSet<u16> =
-            placements.iter().map(|p| p.shard_index).collect();
-        if distinct_indices.len() < min_k {
-            bail!(
-                "pruning refused: only {} distinct verified shards (< {min_k})",
-                distinct_indices.len()
-            );
+        let failed_providers: BTreeSet<_> = plan.failed.values().copied().collect();
+        if failed_providers.len() != plan.failed.len() {
+            bail!("duplicate failed provider");
         }
-        let mut removed = 0usize;
-        for entry in std::fs::read_dir(raw_dir)? {
-            let p = entry?.path();
-            if p.is_file() {
-                std::fs::remove_file(&p)?;
-                removed += 1;
+        for p in placements {
+            if p.shard_index >= 10 || !indices.insert(p.shard_index)
+                || !providers.insert(p.provider_id) || failed_providers.contains(&p.provider_id)
+                || p.endpoint_url.is_empty() || !endpoints.insert(&p.endpoint_url)
+                || p.provider_id != fort_crypto::sha3_256(&p.provider_pubkey)
+                || p.shard_root != plan.roots[p.shard_index as usize]
+            {
+                bail!("placement differs from recovery manifest or duplicates provider");
             }
         }
-        Ok(removed)
+        let mut repaired = BTreeSet::new();
+        for job in jobs {
+            let Some(done) = job.completed_epoch else { bail!("unfinished repair") };
+            let p = placements.iter().find(|p| p.shard_index == job.shard_index)
+                .ok_or_else(|| anyhow!("no placement for job"))?;
+            if !repaired.insert(job.shard_index)
+                || job.segment_id != *segment
+                || plan.failed.get(&job.shard_index) != Some(&job.failed_provider_id)
+                || p.provider_id != job.spare_provider_id
+                || job.detected_epoch != plan.detected_epoch || job.deadline_epoch != plan.deadline_epoch
+                || done < job.detected_epoch || done > job.deadline_epoch || done != p.verified_epoch
+            {
+                bail!("wrong repair identity, duplicate or missed deadline");
+            }
+            let receipt = ShardSealConfirmation {
+                segment_id: *segment, shard_index: p.shard_index, provider_id: p.provider_id,
+                shard_root: p.shard_root, sealed_epoch: done,
+                signature: p.seal_confirm_sig.clone().ok_or_else(|| anyhow!("missing receipt"))?,
+            };
+            if receipt.digest() != job.repair_confirm_digest || !receipt.verify(&p.provider_pubkey) {
+                bail!("repair receipt mismatch");
+            }
+            let mut key = Self::seg_key(b"rj:", segment);
+            key.extend_from_slice(&job.shard_index.to_le_bytes());
+            batch.storage.insert((self.reg_addr, key), Some(serde_json::to_vec(job)?));
+        }
+        let mut seen = BTreeSet::new();
+        for a in appeals {
+            if !seen.insert(a.challenge_id) || !a.verify_bounds_and_sigs()
+                || !plan.required_appeals.contains(&(a.challenge_id, a.digest()))
+                || !placements.iter().any(|p| p.shard_index == a.shard_index
+                    && p.provider_pubkey == a.provider_pubkey)
+            {
+                bail!("invalid or unrelated appeal");
+            }
+            self.stage_appeal(&mut batch, a)?;
+        }
+        let evidence = (plan, placements, jobs, appeals);
+        for (prefix, bytes) in [
+            (b"ev:".as_slice(), serde_json::to_vec(&evidence)?),
+            (b"pl:", serde_json::to_vec(placements)?),
+            (b"fl:", serde_json::to_vec(&PruningFloorState::HaltedPendingSeal)?),
+        ] {
+            batch.storage.insert((self.reg_addr, Self::seg_key(prefix, segment)), Some(bytes));
+        }
+        self.provider.commit_batch(batch)?;
+        Ok(())
+    }
+
+    fn stage_appeal(&self, batch: &mut fort_state::StateWriteBatch, a: &ArchiveAppealRecord) -> Result<()> {
+        if self.load_appeal(&a.challenge_id)?.is_some_and(|old| old != *a) {
+            bail!("conflicting record for existing challenge");
+        }
+        batch.storage.insert((self.reg_addr, Self::seg_key(b"ap:", &a.challenge_id)),
+                             Some(serde_json::to_vec(a)?));
+        Ok(())
+    }
+
+    /// Re-read actual shard contents. Never trust a persisted count or an
+    /// earlier scan. Only an observation, never permission to delete files.
+    pub fn rescan_recovery(
+        &self,
+        segment: &[u8; 32],
+        mut read: impl FnMut(&VerifiedShardPlacement) -> Result<Vec<u8>>,
+    ) -> Result<usize> {
+        type Evidence = (RecoveryPlan, Vec<VerifiedShardPlacement>, Vec<ShardRepairJob>, Vec<ArchiveAppealRecord>);
+        let raw = self.provider.get_storage(&self.reg_addr, &Self::seg_key(b"ev:", segment))?
+            .ok_or_else(|| anyhow!("no committed recovery"))?;
+        let (plan, placements, jobs, appeals): Evidence = serde_json::from_slice(&raw)?;
+        if plan.segment_id != *segment || self.load_placements(segment)? != placements
+            || self.load_pruning_floor(segment)? != PruningFloorState::HaltedPendingSeal {
+            bail!("stale recovery");
+        }
+        for j in &jobs {
+            if self.load_repair_job(segment, j.shard_index)?.as_ref() != Some(j) {
+                bail!("inconsistent repair history");
+            }
+        }
+        for a in &appeals {
+            if self.load_appeal(&a.challenge_id)?.as_ref() != Some(a) {
+                bail!("missing appeal");
+            }
+        }
+        let mut verified = std::collections::BTreeSet::new();
+        for p in &placements {
+            let Ok(data) = read(p) else { continue };
+            if data.is_empty() || fip113_merkle_root_chunks(&data, 4096).0 != p.shard_root {
+                continue;
+            }
+            for a in appeals.iter().filter(|a| a.shard_index == p.shard_index) {
+                if a.shard_len != data.len() as u64
+                    || fort_crypto::sha3_256(&data[a.range_offset as usize..(a.range_offset+a.range_len) as usize])
+                        != a.response_digest
+                {
+                    bail!("appeal does not match shard");
+                }
+            }
+            verified.insert(p.shard_index);
+        }
+        if verified.len() < 6 {
+            bail!("insufficient readable shards");
+        }
+        Ok(verified.len())
+    }
+
+    /// Chain 4080 has no activated AC seal verifier. This also rejects old
+    /// PruningAllowed rows left by earlier releases, even with ten placements.
+    pub fn try_prune_raw_dir(
+        &self,
+        _segment_id: &[u8; 32],
+        _raw_dir: &std::path::Path,
+        _min_k: usize,
+    ) -> Result<usize> {
+        bail!("pruning disabled pending verified FIP-106 AC seals and a fresh shard scan")
     }
 }
