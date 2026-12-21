@@ -98,3 +98,10 @@ signed response. The server replies with the window digest and outcome
 after the worker completes. A 202 status alone does not indicate acceptance
 of a proof. Only the observation context is supplied by this test client.
 The message cannot authorise any chain decision.
+
+The checkpoint driver reports checkpoint-only reads per second and both
+full arm durations. The latter include all background observations through
+the last verdict. The reported tail also includes task scheduling overhead.
+The four-request HTTP ingress limit is shared by the process. The probe
+uses a separate process for each node to match the intended deployment.
+No checkpoint timing can substitute for the mixed user transaction test.

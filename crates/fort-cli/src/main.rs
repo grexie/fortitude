@@ -1560,30 +1560,32 @@ async fn main() -> Result<()> {
                             Ok::<(), anyhow::Error>(())
                         };
                         let checkpoints = async {
+                            let started = std::time::Instant::now();
                             let mut lats = Vec::with_capacity(60);
                             for i in 0..60usize {
                                 let peer = &peers[i % peers.len()];
                                 lats.push(http_get_lat(format!("{peer}/sync/checkpoint")).await?);
                             }
-                            Ok::<Vec<_>, anyhow::Error>(lats)
+                            Ok::<_, anyhow::Error>((lats, started.elapsed()))
                         };
-                        let (lats, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+                        let ((lats, foreground), ()) = tokio::time::timeout(Duration::from_secs(60), async {
                             tokio::try_join!(checkpoints, observations)
                         }).await.context("drill timed out")??;
-                        let dur = t_all.elapsed();
-                        Ok::<(Vec<u64>, std::time::Duration), anyhow::Error>((lats, dur))
+                        // Only the inner clock measures checkpoint throughput.
+                        // Also retain the complete interval through the final verdict.
+                        Ok::<_, anyhow::Error>((lats, foreground, t_all.elapsed()))
                     }
                 };
 
-                let (mut base_lats, base_dur, mut post_lats, post_dur) = if audit_first {
-                    let (pl, pd) = run_probe_arm(true).await?;
-                    let (bl, bd) = run_probe_arm(false).await?;
-                    (bl, bd, pl, pd)
+                let (base, post) = if audit_first {
+                    let post = run_probe_arm(true).await?;
+                    (run_probe_arm(false).await?, post)
                 } else {
-                    let (bl, bd) = run_probe_arm(false).await?;
-                    let (pl, pd) = run_probe_arm(true).await?;
-                    (bl, bd, pl, pd)
+                    let base = run_probe_arm(false).await?;
+                    (base, run_probe_arm(true).await?)
                 };
+                let (mut base_lats, base_dur, base_all) = base;
+                let (mut post_lats, post_dur, post_all) = post;
                 let bp99 = pct99(&mut base_lats) as f64;
                 let pp99 = pct99(&mut post_lats) as f64;
                 let br = 60.0 / base_dur.as_secs_f64();
@@ -1603,6 +1605,11 @@ async fn main() -> Result<()> {
                     base_rps = format!("{br:.2}"),
                     post_rps = format!("{pr:.2}"),
                     rps_loss_pct = format!("{d_tps:+.2}"),
+                    base_checkpoint_us = base_dur.as_micros() as u64,
+                    post_checkpoint_us = post_dur.as_micros() as u64,
+                    base_total_us = base_all.as_micros() as u64,
+                    post_total_us = post_all.as_micros() as u64,
+                    post_tail_us = post_all.saturating_sub(post_dur).as_micros() as u64,
                     within_target = ok,
                     "A10 REMOTE PAIR"
                 );
