@@ -32,14 +32,26 @@ def check(roles):
     return issues
 
 
-def zone_loss(running):
+def role_name(index):
+    """Service order is producer, two attesters, then one or more RPCs."""
+    return f"signer-{index + 1}" if index < 3 else f"rpc-{index - 2}"
+
+
+def stable_zone_loss(roles):
+    """Model only confirmed healthy roles, retaining all observed loss zones."""
+    return zone_loss({name: role["running"] for name, role in roles.items()},
+                     {name for name, role in roles.items() if role["stable"]})
+
+
+def zone_loss(running, eligible=None):
     """Count distinct roles outside a lost zone. No assumption of task recovery."""
     zones = {z for locations in running.values() for z in locations if z}
     result = {}
     for lost in sorted(zones):
         # A duplicate task cannot be counted as an independent signer.
         survivors = {role for role, locations in running.items()
-                     if len(locations) == 1 and locations[0] and locations[0] != lost}
+                     if len(locations) == 1 and locations[0] and locations[0] != lost
+                     and (eligible is None or role in eligible)}
         signers = len(survivors & {"signer-1", "signer-2", "signer-3"})
         result[lost] = dict(surviving_signers=signers, quorum_possible=signers >= 2,
                             producer_present="signer-1" in survivors,
@@ -63,7 +75,7 @@ def plan(services, subnets, order=None):
     zones = sorted(by_zone) if order is None else order
     if len(zones) != 3 or set(zones) != set(by_zone):
         raise ValueError("zone order must match all three available zones")
-    return {name: {"zone": zones[i % 3], "subnets": sorted(by_zone[zones[i % 3]])}
+    return {name: {"role": role_name(i), "zone": zones[i % 3], "subnets": sorted(by_zone[zones[i % 3]])}
             for i, name in enumerate(services)}
 
 
@@ -80,7 +92,7 @@ def observe(region, cluster, signers, rpc):
     if result["failures"] or set(names) != services.keys():
         raise ValueError("incomplete ECS service inventory")
     roles = {}
-    for name in names:
+    for index, name in enumerate(names):
         svc = services[name]
         ids = svc["networkConfiguration"]["awsvpcConfiguration"]["subnets"]
         subnets = aws("ec2", "describe-subnets", "--subnet-ids", *ids)["Subnets"]
@@ -93,10 +105,9 @@ def observe(region, cluster, signers, rpc):
         stable = (not tasks.get("failures") and svc["status"] == "ACTIVE"
                   and svc["desiredCount"] == svc["runningCount"] == len(arns) == len(live) == 1
                   and svc["pendingCount"] == 0 and len(svc["deployments"]) == 1
-                  and all(t["lastStatus"] == "RUNNING" and t.get("healthStatus") != "UNHEALTHY"
+                  and all(t["lastStatus"] == "RUNNING" and t.get("healthStatus") == "HEALTHY"
                           and t["taskDefinitionArn"] == svc["taskDefinition"] for t in live))
-        role = ("signer-" + str(signers.index(name) + 1) if name in signers
-                else "rpc-" + str(rpc.index(name) + 1))
+        role = role_name(index)
         roles[role] = {"stable": stable, "allowed": sorted({s["AvailabilityZone"] for s in subnets}),
                        "running": sorted(t.get("availabilityZone", "") for t in live)}
     return roles
@@ -120,7 +131,7 @@ if __name__ == "__main__":
     else:
         roles = observe(args.region, args.cluster, args.signers, args.rpc)
         errors = check(roles)
-        loss = zone_loss({name: role["running"] for name, role in roles.items()})
+        loss = stable_zone_loss(roles)
         print(json.dumps(dict(roles=roles, issues=errors, zone_loss=loss,
                               failover_verified=False), indent=2))
         sys.exit(1 if errors else 0)

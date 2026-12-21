@@ -54,6 +54,8 @@ def matched(rows, schedule):
                 raise ValueError("boolean required for " + k)
         if r["valid"] != (r["outcome"] != "unassessed") or (r["outage"] and r["valid"]):
             raise ValueError("inconsistent opportunity classification")
+        if not r["valid"] and r["fault"]:
+            raise ValueError("an unassessed opportunity cannot carry a fault")
         if r["case"] == "healthy" and r["hit"]:
             raise ValueError("healthy sector cannot have a loss hit")
         if expected["scheduled_indices"] is None:
@@ -99,7 +101,8 @@ def summarize(rows, schedule):
         raise ValueError("no field observations")
     for s in classes.values():
         s["healthy_groups"] = len(s.pop("groups"))
-        upper = None if s["false_faults"] else zero_event_upper(s["healthy_groups"])
+        upper = (None if s["false_faults"] or s["healthy_misses"]
+                 else zero_event_upper(s["healthy_groups"]))
         s["upper95"] = upper
         for loss in s["loss"].values():
             loss["groups"] = len(loss["groups"])

@@ -1102,13 +1102,21 @@ pub enum PruningFloorState {
     HaltedPendingSeal,
 }
 
+/// Pinned by the loss assessment, before validating submitted appeal evidence.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RequiredAppeal {
+    pub challenge_id: [u8; 32],
+    pub challenger_id: [u8; 32],
+    pub digest: [u8; 32],
+}
+
 /// Trusted assignment and loss record for one 6-of-10 recovery.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryPlan {
     pub segment_id: [u8; 32],
     pub roots: [[u8; 32]; 10],
     pub failed: std::collections::BTreeMap<u16, [u8; 32]>,
-    pub required_appeals: Vec<([u8; 32], [u8; 32])>,
+    pub required_appeals: Vec<RequiredAppeal>,
     pub detected_epoch: u64,
     pub deadline_epoch: u64,
 }
@@ -1126,9 +1134,10 @@ pub struct ShardRepairJob {
     pub repair_confirm_digest: [u8; 32],
 }
 
-/// Dual-signed, bounds-checked, restart-persisted FIP-111 `AppealRecord` (`fort:fip111:appeal:v2:`).
+/// Dual-signed, bounds-checked, restart-persisted FIP-111 `AppealRecord` (`fort:fip111:appeal:v3:`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ArchiveAppealRecord {
+    pub segment_id: [u8; 32],
     pub challenge_id: [u8; 32],
     pub challenger_pubkey: Vec<u8>,
     pub provider_pubkey: Vec<u8>,
@@ -1146,9 +1155,12 @@ pub struct ArchiveAppealRecord {
 
 impl ArchiveAppealRecord {
     pub fn digest(&self) -> [u8; 32] {
-        let mut b = Vec::with_capacity(24 + 32 + 2 + 40 + 32 + self.recorded_outcome.len());
-        b.extend_from_slice(b"fort:fip111:appeal:v2:");
+        let mut b = Vec::with_capacity(224 + self.recorded_outcome.len());
+        b.extend_from_slice(b"fort:fip111:appeal:v3:");
+        b.extend_from_slice(&self.segment_id);
         b.extend_from_slice(&self.challenge_id);
+        b.extend_from_slice(&fort_crypto::sha3_256(&self.challenger_pubkey));
+        b.extend_from_slice(&fort_crypto::sha3_256(&self.provider_pubkey));
         b.extend_from_slice(&self.shard_index.to_le_bytes());
         b.extend_from_slice(&self.shard_len.to_le_bytes());
         b.extend_from_slice(&self.range_offset.to_le_bytes());
@@ -1161,7 +1173,9 @@ impl ArchiveAppealRecord {
     }
 
     pub fn verify_bounds_and_sigs(&self) -> bool {
-        if self.range_len == 0 || self.deadline_epoch < self.request_epoch {
+        if self.challenger_pubkey == self.provider_pubkey || self.shard_index >= 10
+            || self.range_len == 0 || self.deadline_epoch < self.request_epoch
+        {
             return false;
         }
         let Some(end) = self.range_offset.checked_add(self.range_len) else {
@@ -1275,13 +1289,12 @@ impl ArchiveRepairCoordinator {
         Ok(Some(serde_json::from_slice(&raw)?))
     }
 
+    /// New records require a trusted assignment and the full atomic recovery.
+    /// A standalone call may only confirm an already committed record.
     pub fn record_appeal(&self, appeal: &ArchiveAppealRecord) -> Result<()> {
-        if !appeal.verify_bounds_and_sigs() {
-            bail!("AppealRecord rejected: invalid bounds, deadline, or dual ML-DSA-65 signatures");
+        if self.load_appeal(&appeal.challenge_id)?.as_ref() != Some(appeal) {
+            bail!("use commit_recovery with an assigned challenger");
         }
-        let mut batch = fort_state::StateWriteBatch::default();
-        self.stage_appeal(&mut batch, appeal)?;
-        self.provider.commit_batch(batch)?;
         Ok(())
     }
 
@@ -1293,7 +1306,7 @@ impl ArchiveRepairCoordinator {
             return Ok(None);
         };
         let rec: ArchiveAppealRecord = serde_json::from_slice(&raw)?;
-        if !rec.verify_bounds_and_sigs() {
+        if &rec.challenge_id != challenge_id || !rec.verify_bounds_and_sigs() {
             bail!("persisted AppealRecord failed integrity verification");
         }
         Ok(Some(rec))
@@ -1309,6 +1322,18 @@ impl ArchiveRepairCoordinator {
         jobs: &[ShardRepairJob],
         appeals: &[ArchiveAppealRecord],
     ) -> Result<()> {
+        let batch = self.checked_recovery_batch(plan, placements, jobs, appeals)?;
+        self.provider.commit_batch(batch)?;
+        Ok(())
+    }
+
+    fn checked_recovery_batch(
+        &self,
+        plan: &RecoveryPlan,
+        placements: &[VerifiedShardPlacement],
+        jobs: &[ShardRepairJob],
+        appeals: &[ArchiveAppealRecord],
+    ) -> Result<fort_state::StateWriteBatch> {
         use std::collections::BTreeSet;
         let segment = &plan.segment_id;
         let mut indices = BTreeSet::new();
@@ -1363,8 +1388,13 @@ impl ArchiveRepairCoordinator {
         }
         let mut seen = BTreeSet::new();
         for a in appeals {
-            if !seen.insert(a.challenge_id) || !a.verify_bounds_and_sigs()
-                || !plan.required_appeals.contains(&(a.challenge_id, a.digest()))
+            let challenger_id = fort_crypto::sha3_256(&a.challenger_pubkey);
+            let digest = a.digest();
+            if a.segment_id != *segment || !seen.insert(a.challenge_id) || !a.verify_bounds_and_sigs()
+                || !plan.required_appeals.iter().any(|expected| {
+                    expected.challenge_id == a.challenge_id && expected.challenger_id == challenger_id
+                        && expected.digest == digest
+                })
                 || !placements.iter().any(|p| p.shard_index == a.shard_index
                     && p.provider_pubkey == a.provider_pubkey)
             {
@@ -1380,8 +1410,7 @@ impl ArchiveRepairCoordinator {
         ] {
             batch.storage.insert((self.reg_addr, Self::seg_key(prefix, segment)), Some(bytes));
         }
-        self.provider.commit_batch(batch)?;
-        Ok(())
+        Ok(batch)
     }
 
     fn stage_appeal(&self, batch: &mut fort_state::StateWriteBatch, a: &ArchiveAppealRecord) -> Result<()> {
@@ -1408,6 +1437,8 @@ impl ArchiveRepairCoordinator {
             || self.load_pruning_floor(segment)? != PruningFloorState::HaltedPendingSeal {
             bail!("stale recovery");
         }
+        // Revalidate persisted assignments, identities and receipts without writing.
+        self.checked_recovery_batch(&plan, &placements, &jobs, &appeals)?;
         for j in &jobs {
             if self.load_repair_job(segment, j.shard_index)?.as_ref() != Some(j) {
                 bail!("inconsistent repair history");
@@ -1420,8 +1451,14 @@ impl ArchiveRepairCoordinator {
         }
         let mut verified = std::collections::BTreeSet::new();
         for p in &placements {
-            let Ok(data) = read(p) else { continue };
+            let required = appeals.iter().any(|a| a.shard_index == p.shard_index);
+            let data = match read(p) {
+                Ok(bytes) => bytes,
+                Err(_) if required => bail!("appealed shard unavailable"),
+                Err(_) => continue,
+            };
             if data.is_empty() || fip113_merkle_root_chunks(&data, 4096).0 != p.shard_root {
+                if required { bail!("appealed shard failed root verification"); }
                 continue;
             }
             for a in appeals.iter().filter(|a| a.shard_index == p.shard_index) {

@@ -1,5 +1,5 @@
 import unittest
-from placement import check, plan, zone_loss
+from placement import check, plan, zone_loss, stable_zone_loss, observe
 
 
 def role(zone):
@@ -55,3 +55,26 @@ class PlacementTests(unittest.TestCase):
                  "rpc-1": [""], "rpc-2": ["b"]}
         self.assertEqual(zone_loss(roles)["b"]["surviving_signers"], 1)
         self.assertEqual(zone_loss(roles)["b"]["rpc_services"], 0)
+
+    def test_unstable_roles_and_unknown_health(self):
+        from unittest.mock import patch
+        import json
+        names = ["a", "b", "c", "d", "e"]
+        services = [dict(serviceName=name, status="ACTIVE", desiredCount=1,
+                         runningCount=1, pendingCount=0, deployments=[{}],
+                         networkConfiguration={"awsvpcConfiguration":{"subnets":["s"]}},
+                         taskDefinition="current") for name in names]
+        def aws(cmd):
+            reply = {"describe-services": dict(services=services, failures=[]),
+                     "describe-subnets": dict(Subnets=[dict(SubnetId="s", AvailabilityZone="b")]),
+                     "list-tasks": dict(taskArns=["t"]),
+                     "describe-tasks": dict(tasks=[dict(lastStatus="RUNNING", healthStatus="UNKNOWN",
+                                                         taskDefinitionArn="current", availabilityZone="b")])}
+            return json.dumps(reply[cmd[2]])
+        with patch("placement.subprocess.check_output", side_effect=aws):
+            roles = observe("region", "cluster", names[:3], names[3:])
+        self.assertFalse(any(x["stable"] for x in roles.values()))
+        roles["signer-2"] = role("c")
+        self.assertEqual(stable_zone_loss(roles)["c"]["surviving_signers"], 0)
+        self.assertEqual(stable_zone_loss(roles)["c"]["rpc_services"], 0)
+        self.assertEqual(stable_zone_loss(roles)["b"]["surviving_signers"], 1)

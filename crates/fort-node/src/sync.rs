@@ -931,6 +931,29 @@ struct CertHeightsPage {
     heights: Vec<u64>,
 }
 
+/// A moving peer can advertise newer certificates while a follower reconciles.
+/// Validate the entire ordering first. A future suffix is never an EOF signal.
+fn reconciliation_prefix(heights: &[u64], after: u64, tip: u64, limit: usize) -> Option<(&[u64], bool)> {
+    if heights.len() > limit || *heights.first()? <= after || heights.windows(2).any(|w| w[0] >= w[1]) {
+        return None;
+    }
+    let end = heights.partition_point(|h| *h <= tip);
+    (end > 0).then_some((&heights[..end], end == heights.len() && end < limit))
+}
+
+#[test]
+fn moving_peer_reconciles_only_the_verified_prefix() {
+    let h = [4, 6, 8];
+    assert_eq!(reconciliation_prefix(&h, 3, 7, 10), Some((&h[..2], false)));
+    assert_eq!(reconciliation_prefix(&h, 3, 8, 10), Some((&h[..], true)));
+    assert_eq!(reconciliation_prefix(&h, 3, 8, 3), Some((&h[..], false)));
+    assert_eq!(reconciliation_prefix(&h, 3, 3, 10), None);
+    assert_eq!(reconciliation_prefix(&h, 4, 8, 10), None);
+    assert_eq!(reconciliation_prefix(&[4, 8, 7], 3, 6, 10), None);
+    assert_eq!(reconciliation_prefix(&[4, 6, 6], 3, 6, 10), None);
+    assert_eq!(reconciliation_prefix(&h, 0, 8, 2), None);
+}
+
 /// Resumable, gap-aware, bounded historical finality certificate replication from agreeing
 /// consensus peers (`[A02]`, `[A07]`):
 /// - Persists per-peer sweep cursors inside `ChainMeta.cert_sync_peer_cursors` (survives restarts
@@ -1017,15 +1040,11 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                     let _ = node.set_cert_reconcile_peer_cursor(&base, 0);
                     break;
                 }
-                if hp.heights.len() > HEIGHT_PAGE_LIMIT || hp.heights[0] <= ph_after
-                    || hp.heights.windows(2).any(|w| w[0] >= w[1])
-                    || hp.heights.last().copied().unwrap_or_default() > node.latest_height()
-                {
-                    break;
-                }
-                let win_min = hp.heights[0];
-                let win_max = *hp.heights.last().unwrap_or(&win_min);
-                let is_eof = hp.heights.len() < HEIGHT_PAGE_LIMIT;
+                let Some((heights, is_eof)) = reconciliation_prefix(
+                    &hp.heights, ph_after, node.latest_height(), HEIGHT_PAGE_LIMIT,
+                ) else { break };
+                let win_min = heights[0];
+                let win_max = heights[heights.len() - 1];
 
                 // Build a window-scoped local height set (bounded O(HEIGHT_PAGE_LIMIT) RAM).
                 let mut local_window: HashSet<u64> = HashSet::new();
@@ -1056,8 +1075,7 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                     }
                 }
 
-                let missing: Vec<u64> = hp
-                    .heights
+                let missing: Vec<u64> = heights
                     .iter()
                     .copied()
                     .filter(|h| !local_window.contains(h))

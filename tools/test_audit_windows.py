@@ -75,3 +75,10 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(s["zero_event_screen"])
         with self.assertRaises(ValueError):
             run_rows([row(3, scheduled_indices=None)])
+
+    def test_withheld_miss_has_no_zero_event_bound(self):
+        s = run_rows([row(1, outcome="late", fault=False)])["HDD-WAN"]
+        self.assertIsNone(s["upper95"])
+        self.assertFalse(s["zero_event_screen"])
+        with self.assertRaises(ValueError):
+            run_rows([row(1, valid=False, outcome="unassessed", fault=True)])

@@ -50,3 +50,10 @@ zones in preferred signer order. The first two RPCs use Z1 and Z2. Prefer
 an order that retains the producer and an existing attester in their zones.
 All three zones must exist in the approved subnet file. The plan makes
 no infrastructure changes.
+
+The live checker counts only stable tasks with explicit ECS health
+`HEALTHY` as reserves. Missing checks and `UNKNOWN` require independent
+confirmation and fail this screen. A zone-only inventory can be passed
+to `zone_loss` for a placement estimate without health verification.
+For offline service plans, use each entry’s normalized `role` as the key.
+Check shared edge routing and regional storage separately.

@@ -144,6 +144,9 @@ pub struct PostPipelineStats {
     pub max_queue_wait_us: u64,
     pub worst_verify_us: u64,
     pub p99_verify_us: u64,
+    /// Actual verification work in the rolling latency sample, excluding cache hits.
+    #[serde(default)]
+    pub verification_samples: usize,
     #[serde(default)]
     pub max_end_to_end_us: u64,
 }
@@ -352,11 +355,14 @@ impl PostAuditPipeline {
                     st.verified_digests.insert(digest);
                 }
                 st.outcomes.insert(window, outcome);
-                st.stats.worst_verify_us = st.stats.worst_verify_us.max(verify_us);
-                if st.verify_samples_us.len() >= 1024 {
-                    st.verify_samples_us.pop_front();
+                if cached_valid.is_none() {
+                    st.stats.worst_verify_us = st.stats.worst_verify_us.max(verify_us);
+                    if st.verify_samples_us.len() >= 1024 {
+                        st.verify_samples_us.pop_front();
+                    }
+                    st.verify_samples_us.push_back(verify_us);
+                    st.stats.verification_samples = st.verify_samples_us.len();
                 }
-                st.verify_samples_us.push_back(verify_us);
                 match outcome {
                     PostAuditOutcome::Accepted => st.stats.accepted += 1,
                     PostAuditOutcome::LateRejected => st.stats.late_rejected += 1,

@@ -47,8 +47,8 @@ Use UTC epoch hours. For each available challenge, supply the same ordered
 `scheduled_indices` array of 32 integers in both files. Timely observations
 also require a matching `reads` array. Record the actual final fault separately
 from a miss. A healthy miss blocks the zero-event screen even if a fault was
-withheld. Keep raw
-schedule, proof, timing and window records for independent verification.
+withheld. The checker omits the numeric bound on healthy misses or faults.
+Keep raw schedule, proof, timing and window records for independent verification.
 The group names represent predeclared independent exposure groups.
 Shared dependencies must share a group. Reconcile every submitted row
 against an independently recorded schedule before using any numbers.

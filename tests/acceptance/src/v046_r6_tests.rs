@@ -1192,6 +1192,22 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     let initial_placements: Vec<_> = (0..10).map(|i| mk_placement(i, i, None)).collect();
 
     let db = tmp_path("a12-coord", "sqlite");
+    // A v0.4.6 placement-only approval must stay unusable across restart.
+    {
+        let store = SqliteStateProvider::open(&db).unwrap();
+        let mut b = StateWriteBatch::default();
+        let mut key = b"fl:".to_vec();
+        key.extend_from_slice(&seg_id);
+        b.storage.insert((fort_node::fip111_repair_registry_address(), key),
+                         Some(br#""PruningAllowed""#.to_vec()));
+        fort_state::StateProvider::commit_batch(&store, b).unwrap();
+    }
+    {
+        let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
+        assert_eq!(coord.load_pruning_floor(&seg_id).unwrap(), PruningFloorState::HaltedBelowVerifiedFloor);
+        assert!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).is_err());
+        assert!(raw_dir.join("raw-0.blk").exists());
+    }
     let loss_started = Instant::now();
     // Drop 5 active providers (0..5) -> 5/10 verified -> HALT pruning & persist across SQLite reopen!
     for i in 0..5 {
@@ -1278,7 +1294,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     let challenger = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let challenge_id = sha3_256(b"fort:v046:a12:appeal-1");
     let mut appeal = ArchiveAppealRecord {
-        challenge_id,
+        segment_id: seg_id, challenge_id,
         challenger_pubkey: challenger.pubkey.clone(),
         provider_pubkey: kps[7].pubkey.clone(),
         shard_index: 7,
@@ -1306,7 +1322,9 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
         segment_id: seg_id, roots: shard_roots,
         failed: (0..4).map(|i| (i as u16, sha3_256(&kps[i].pubkey))).collect(),
         detected_epoch: 12, deadline_epoch: 14,
-        required_appeals: [(challenge_id, appeal.digest())].into_iter().collect(),
+        required_appeals: vec![fort_node::archive::RequiredAppeal {
+            challenge_id, challenger_id: sha3_256(&challenger.pubkey), digest: appeal.digest(),
+        }],
     };
     {
         let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
@@ -1331,6 +1349,29 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
         assert!(coord.load_repair_job(&seg_id, 0).unwrap().is_none());
         assert!(coord.load_appeal(&challenge_id).unwrap().is_none());
         assert!(coord.record_appeal(&bad_oob).is_err());
+        assert!(coord.record_appeal(&appeal).is_err());
+        // Require both assigned roles, even with valid signatures on a replacement record.
+        let mut same = appeal.clone();
+        same.challenger_pubkey = same.provider_pubkey.clone();
+        same.challenger_sig = kps[7].sign(&same.digest()).unwrap();
+        same.provider_sig = same.challenger_sig.clone();
+        assert_ne!(same.digest(), ad);
+        assert!(!same.verify_bounds_and_sigs());
+        let mut other = appeal.clone();
+        other.challenger_pubkey = kps[8].pubkey.clone();
+        other.challenger_sig = kps[8].sign(&other.digest()).unwrap();
+        other.provider_sig = kps[7].sign(&other.digest()).unwrap();
+        assert!(other.verify_bounds_and_sigs());
+        let mut changed = plan.clone();
+        changed.required_appeals[0].digest = other.digest();
+        assert!(coord.commit_recovery(&changed, &updated_placements, &jobs, &[other]).is_err());
+        let mut wrong_provider = appeal.clone();
+        wrong_provider.provider_pubkey = kps[8].pubkey.clone();
+        assert_ne!(wrong_provider.digest(), ad);
+        let mut wrong_segment = appeal.clone();
+        wrong_segment.segment_id[0] ^= 1;
+        assert_ne!(wrong_segment.digest(), ad);
+        assert!(coord.load_appeal(&challenge_id).unwrap().is_none());
         coord.commit_recovery(&plan, &updated_placements, &jobs, ap).unwrap();
     }
     let repair_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1353,6 +1394,24 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
             Ok(std::fs::read(root_dir.join(dir).join(format!("shard-{n}.bin")))?)
         };
         assert_eq!(coord.rescan_recovery(&seg_id, read).unwrap(), 10);
+        let elapsed = loss_started.elapsed().as_secs_f64()*1000.0;
+        for corrupt in [true, false] {
+            let outcome = coord.rescan_recovery(&seg_id, |p| {
+                if p.shard_index != 7 { return read(p); }
+                if corrupt { return Ok(vec![0; 16_384]); }
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+            });
+            assert!(outcome.unwrap_err().to_string().contains("appealed shard"));
+        }
+        assert_eq!(coord.rescan_recovery(&seg_id, |p| {
+            if p.shard_index == 6 { return Ok(vec![]); }
+            read(p)
+        }).unwrap(), 9);
+        // Losing five non-appealed shards must independently stop the scan.
+        assert!(coord.rescan_recovery(&seg_id, |p| {
+            if p.shard_index < 5 { return Ok(vec![]); }
+            read(p)
+        }).unwrap_err().to_string().contains("insufficient readable"));
         for n in 5..10 {
             std::fs::write(root_dir.join(format!("prov-{n}/shard-{n}.bin")), b"lost").unwrap();
         }
@@ -1360,7 +1419,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
         assert!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).is_err());
         assert!(raw_dir.join("raw-0.blk").exists());
         assert_eq!(coord.load_appeal(&challenge_id).unwrap().unwrap(), appeal);
-        println!("loss_to_rescan_ms={:.2} sector_seal=unconfirmed", loss_started.elapsed().as_secs_f64()*1000.0);
+        println!("loss_to_rescan_ms={elapsed:.2} sector_seal=unconfirmed legacy_halted=true assigned_appeals=true unreadable_appeal_halted=true");
     }
 
     for h in servers {
@@ -1464,6 +1523,7 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     assert_ne!(good, probe.try_enqueue(late).unwrap());
     let st = probe.drain_and_shutdown().await;
     assert_eq!((st.accepted, st.invalid, st.late_rejected, st.cache_hits), (1,1,1,1));
+    assert_eq!(st.verification_samples, 2, "cached responses cannot dilute verification timings");
 
     // Alternating A/B and B/A 100-block pairs (50 transfers + 50 Wasm calls each).
     let keys: Vec<_> = (0..3).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
