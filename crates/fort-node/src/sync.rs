@@ -1210,6 +1210,14 @@ pub async fn bootstrap_from_quorum_with_archive(
     min_quorum: usize,
     archive_cfg: Option<&S3ArchiveConfig>,
 ) -> Result<StateCheckpoint> {
+    let poll_started = std::time::Instant::now();
+    let observe = |checkpoint: &StateCheckpoint| {
+        if min_quorum >= 2 && node.trusted_validators().len() == 3
+            && trusted_validators == Some(node.trusted_validators())
+        {
+            node.observe_rpc_quorum(checkpoint, poll_started);
+        }
+    };
     if peer_urls.is_empty() || min_quorum == 0 {
         bail!("bootstrap_from_quorum requires at least 1 peer URL and min_quorum >= 1");
     }
@@ -1317,6 +1325,7 @@ pub async fn bootstrap_from_quorum_with_archive(
         }
         node.record_finality_certificate(cert)?;
         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
+        observe(&agreeing_peers[0].1);
         return Ok(agreeing_peers[0].1.clone());
     }
 
@@ -1386,6 +1395,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                         }
                         node.record_finality_certificate(cert)?;
                         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
+                        observe(&ckpt);
                         return Ok(ckpt.clone());
                     }
                 }
@@ -1426,6 +1436,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                         // Record verified FinalityCertificate ONLY after snapshot & certified history match (`[P0-04]`)!
                         node.record_finality_certificate(cert)?;
                         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
+                        observe(&ckpt);
                         return Ok(ckpt);
                     }
                     Err(e) => {

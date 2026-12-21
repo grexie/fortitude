@@ -183,6 +183,9 @@ enum Commands {
         /// Optional validator seed hex (32 bytes = 64 hex chars) for deterministic root validator identity.
         #[arg(long, env = "FORT_VALIDATOR_SEED_HEX")]
         validator_seed_hex: Option<String>,
+        /// Gate public RPC on a recent pinned quorum poll and full history.
+        #[arg(long, env = "FORT_REQUIRE_QUORUM_READINESS", default_value_t = false)]
+        require_quorum_readiness: bool,
         /// Enable rate-limited Testnet Faucet (`FORT` + `FIR1`) on `--role rpc` or `--role full`.
         #[arg(long, default_value_t = false)]
         enable_faucet: bool,
@@ -647,6 +650,7 @@ async fn main() -> Result<()> {
             proposer_shielded_seed_hex,
             signal_upgrade,
             validator_seed_hex,
+            require_quorum_readiness,
             enable_faucet,
             faucet_seed_hex,
             fir1_wasm,
@@ -719,7 +723,7 @@ async fn main() -> Result<()> {
             }
 
             let s3_archive_cfg = S3ArchiveConfig::from_env();
-            let archiver: Arc<dyn BlockArchiver> = match s3_archive_cfg.clone() {
+            let archiver: Arc<dyn BlockArchiver> = match s3_archive_cfg.clone().filter(|_| !require_quorum_readiness) {
                 Some(s3_cfg) => {
                     tracing::info!(
                         "Enabling async S3 Requester-Pays block archiver -> s3://{}/{}",
@@ -751,6 +755,15 @@ async fn main() -> Result<()> {
             } else {
                 Some(node.trusted_validators().to_vec())
             };
+
+            if require_quorum_readiness && (role_norm != "rpc" || min_quorum != 2
+                || peers.iter().collect::<std::collections::HashSet<_>>().len() != 3
+                || node.trusted_validators().iter().collect::<std::collections::HashSet<_>>().len() != 3
+                || peers.len() != 3 || node.trusted_validators().len() != 3
+                || !node.is_durable_signer())
+            {
+                anyhow::bail!("quorum readiness requires a durable RPC, three pinned roots and three peers with quorum two");
+            }
 
             // Optional peerless cold restore from verified archive (`[A03]`).
             if let Some(cert_path) = archive_restore_cert {
@@ -1268,6 +1281,7 @@ async fn main() -> Result<()> {
                     node.clone(),
                     bind,
                     RpcQueueConfig {
+                        require_quorum_readiness,
                         max_global_inflight: max_inflight,
                         max_inflight_per_client: max_per_client,
                         faucet: faucet_opt,

@@ -57,3 +57,43 @@ confirmation and fail this screen. A zone-only inventory can be passed
 to `zone_loss` for a placement estimate without health verification.
 For offline service plans, use each entry’s normalized `role` as the key.
 Check shared edge routing and regional storage separately.
+
+## Independent private RPC origins
+
+Run `python3 reader_stack.py > readers.json` and validate offline with
+`cfn-lint -r eu-west-2 -t readers.json`. Rendering is offline. Creating the
+stack would provision billable resources and private DNS records. Use a
+new test origin in an approved private zone, a matching ACM certificate,
+a reviewed immutable ARM64 image digest, the existing public roster and
+three separate root sync URLs. Supply the verified archive bucket and
+prefix, a reader role limited to archive reads and the two reader EFS
+access points, and a task execution role. Require two independent regional
+filesystems with provisioned mount targets and UID 65532 access points.
+Preflight the subnet IDs against EC2 to verify separate zones in one VPC.
+Check EFS locking and crash recovery on those mounts before routing traffic.
+
+Use private subnets with outbound service access. Restrict ALB ingress
+to the redundant HTTPS proxies and restrict RPC ingress to the ALB group
+on port 8545. Keep the existing single-writer faucet on its separate
+`/faucet` and `/faucet/info` paths. The private readers have no faucet,
+validator seed or archive upload worker. Their local DBs are never shared.
+The public edge must have two independent routes, refresh DNS after TTL
+expiry and reconnect subscriptions. Never automatically resubmit a write.
+Cutover is separate. Verify using both origins directly and through the
+edge. Check TLS, client rate limits, receipts, read continuity, cached DNS
+and recovery with each isolated zone unavailable. Stop if either read path
+depends on a single public proxy, storage mount or network exit.
+
+Each service uses its own [IP target group](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/alb.html).
+A [load balancer may still forward when all targets fail](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html).
+The readers enforce readiness for ordinary RPC and subscriptions too.
+The probe requires complete history and matching current and finalised
+tips observed from two pinned identities within 15 seconds of poll start.
+A repeated certified tip is valid for reads on a quiet chain. Check new
+block production separately. Container liveness alone is insufficient.
+
+Run `cargo test --release -p fort-acceptance-tests --test availability -- --nocapture`
+with the default 15-second lease on an isolated host. This local test removes
+each zone's processes, exits a child holding the primary store, checks lease
+expiry, signs a new shielded block after fencing, and verifies both receipts
+and rejoin. Record actual multi-zone and independent edge results separately.

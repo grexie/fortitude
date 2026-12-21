@@ -26,6 +26,8 @@ use tokio::sync::{oneshot, Semaphore};
 /// Per-IP / per-key bounded queue & burst rate configuration (mirrors `solid-daemon` backpressure).
 #[derive(Debug, Clone)]
 pub struct RpcQueueConfig {
+    /// Reject traffic without a current two-of-three quorum poll on a complete replica.
+    pub require_quorum_readiness: bool,
     pub max_global_inflight: usize,
     pub max_inflight_per_client: usize,
     /// Maximum burst requests per client within `burst_window_ms` (0 = unlimited).
@@ -52,6 +54,7 @@ pub struct RpcQueueConfig {
 impl Default for RpcQueueConfig {
     fn default() -> Self {
         Self {
+            require_quorum_readiness: false,
             max_global_inflight: 256,
             max_inflight_per_client: 16,
             max_burst_per_client: 120,
@@ -154,6 +157,7 @@ impl BoundedQueueLimiter {
 }
 
 struct RpcRuntimePolicy {
+    require_quorum_readiness: bool,
     max_body_bytes: usize,
     enable_dev_produce_block: bool,
     trusted_proxies: HashSet<IpAddr>,
@@ -251,6 +255,7 @@ pub async fn start_rpc_server(
     let limiter = Arc::new(BoundedQueueLimiter::new(&queue_cfg));
     let conn_sem = Arc::new(Semaphore::new(queue_cfg.max_concurrent_connections.max(16)));
     let policy = Arc::new(RpcRuntimePolicy {
+        require_quorum_readiness: queue_cfg.require_quorum_readiness,
         max_body_bytes: queue_cfg.max_body_bytes,
         enable_dev_produce_block: queue_cfg.enable_dev_produce_block,
         trusted_proxies: queue_cfg.trusted_proxies.into_iter().collect(),
@@ -374,6 +379,19 @@ async fn handle_request(
                 "shielded_verifier": "winterfell-fri-stark-v2",
             }),
         );
+    }
+
+    // Gate requests as well as the health probe. A proxy can still route to
+    // an unhealthy backend if every target is unhealthy.
+    if (method == Method::GET && path == "/readyz") || policy.require_quorum_readiness {
+        if !node.rpc_ready() {
+            return json_response(StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok": false, "error": "waiting for current quorum and complete history"}));
+        }
+        if method == Method::GET && path == "/readyz" {
+            return json_response(StatusCode::OK,
+                json!({"ok": true, "chain_id": node.chain_id(), "height": node.finalized_height()}));
+        }
     }
 
     // Upgrade WebSocket connections on the EXACT same HTTP RPC path (`/` or `/rpc`, plus `/ws` alias).
@@ -1201,16 +1219,30 @@ fn handle_ws_upgrade(
             }
         }
 
+        let mut ready_check = tokio::time::interval(std::time::Duration::from_secs(1));
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(25));
         heartbeat.tick().await;
         loop {
             tokio::select! {
+                _ = ready_check.tick(), if policy.require_quorum_readiness => {
+                    if !node.rpc_ready() { break; }
+                }
                 _ = heartbeat.tick() => {
                     if ws.send(Message::Ping(Bytes::new())).await.is_err() {
                         break;
                     }
                 }
                 ev = rx.recv() => {
+                    // Delta application emits an event before the corresponding
+                    // certificate has been persisted. Never forward an unready tip.
+                    if policy.require_quorum_readiness && !node.rpc_ready() {
+                        let mut retries = 0;
+                        while retries < 50 && !node.rpc_ready() {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            retries += 1;
+                        }
+                        if !node.rpc_ready() { break; }
+                    }
                     match ev {
                         Ok(block_ev) => {
                             if let Ok(text) = serde_json::to_string(&block_ev) {

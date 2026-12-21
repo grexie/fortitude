@@ -118,6 +118,8 @@ struct MempoolState {
 const MAX_CACHED_FINALITY_CERTS: usize = 256;
 
 struct BlockHistory {
+    // Volatile. A durable tip alone is not evidence of a recent quorum poll.
+    quorum_observation: Option<(std::time::Instant, u64, [u8; 32])>,
     latest_height: u64,
     last_block_hash: [u8; 32],
     last_timestamp_ms: Option<u64>,
@@ -218,6 +220,7 @@ impl FortNode {
             })),
             fee_market: Arc::new(RwLock::new(fee_market)),
             history: Arc::new(RwLock::new(BlockHistory {
+                quorum_observation: None,
                 latest_height: persisted_meta.height,
                 last_block_hash: persisted_meta.last_block_hash,
                 last_timestamp_ms: persisted_meta.last_timestamp_ms,
@@ -283,6 +286,31 @@ impl FortNode {
 
     pub fn history_synced_floor(&self) -> u64 {
         self.history.read().unwrap().history_synced_floor
+    }
+
+    /// Called only after verifying a quorum against this node's pinned roster.
+    /// Time the whole request, so a stalled backfill cannot renew a stale sample.
+    pub(crate) fn observe_rpc_quorum(&self, ckpt: &StateCheckpoint, started: std::time::Instant) {
+        if ckpt.height == 0 || self.state_roots().ok() != Some(ckpt.roots) {
+            return;
+        }
+        let mut h = self.history.write().unwrap();
+        if h.latest_height == ckpt.height && h.last_block_hash == ckpt.block_hash
+            && h.finalized_height == ckpt.height && h.finalized_block_hash == ckpt.block_hash
+        {
+            h.quorum_observation = Some((started, ckpt.height, ckpt.block_hash));
+        }
+    }
+
+    /// Readiness is local routing state, independent of the block production rate.
+    pub fn rpc_ready(&self) -> bool {
+        let h = self.history.read().unwrap();
+        h.quorum_observation.is_some_and(|(when, height, hash)| {
+            when.elapsed() < std::time::Duration::from_secs(15)
+                && height == h.latest_height && height == h.finalized_height
+                && hash == h.last_block_hash && hash == h.finalized_block_hash
+                && h.history_synced_floor <= 1
+        })
     }
 
     pub fn is_history_complete(&self) -> bool {

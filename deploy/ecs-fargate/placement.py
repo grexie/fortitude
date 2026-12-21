@@ -9,6 +9,9 @@ import sys
 def check(roles):
     """Check running tasks and future placement constraints across zones."""
     issues = []
+    expected = {"signer-1", "signer-2", "signer-3"}
+    if {name for name in roles if not name.startswith("rpc-")} != expected:
+        issues.append("require exactly the primary and both attesters")
     zones = set()
     rpc_zones = set()
     for name, role in roles.items():
@@ -21,7 +24,7 @@ def check(roles):
             issues.append(name + " must have one stable task")
         if len(allowed) != 1:
             issues.append(name + " must be pinned to one zone")
-        if name.startswith("rpc"):
+        if name.startswith("rpc-"):
             rpc_zones.update(running)
         else:
             zones.update(running)
