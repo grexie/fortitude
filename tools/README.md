@@ -24,17 +24,30 @@ python3 -m unittest discover -s deploy/ecs-fargate
 
 ## Field evidence
 
-Use `python3 tools/audit_windows.py windows.jsonl --require-class HDD-WAN`.
+Use `python3 tools/audit_windows.py windows.jsonl --schedule schedule.jsonl --require-class HDD-WAN`.
 Repeat the class option for every supported storage/network class. Keep one
 row per scheduled sector-hour including interruptions. Use pseudonymous IDs.
-The example is an explicitly unassessed observation and must fail the screen.
+Sort both inputs by ascending integer hour then by sector ID in lexical order.
+Use globally unique sector IDs across providers. The separate schedule must
+come from an independent record of assigned windows, challenges and designated
+losses. It includes exactly these eight fields for each obligation. A missing
+challenge uses null indices and cannot record a hit.
 
 ```json
-{"sector":"sector-1","hour":100,"schedule":"pilot-a","class":"HDD-WAN","group":"shared-outage-1","case":"healthy","outcome":"unassessed","valid":false,"hit":false,"fault":false,"outage":true}
+{"sector":"sector-1","hour":100,"schedule":"pilot-a","class":"HDD-WAN","group":"shared-outage-1","case":"healthy","hit":false,"scheduled_indices":null}
 ```
 
-Use UTC epoch hours. For timely outcomes, supply both the ordered
-`scheduled_indices` and actual `reads` arrays of 32 integers. Keep raw
+The matching observation below is unassessed and must fail the screen.
+
+```json
+{"sector":"sector-1","hour":100,"schedule":"pilot-a","class":"HDD-WAN","group":"shared-outage-1","case":"healthy","outcome":"unassessed","valid":false,"hit":false,"scheduled_indices":null,"fault":false,"outage":true}
+```
+
+Use UTC epoch hours. For each available challenge, supply the same ordered
+`scheduled_indices` array of 32 integers in both files. Timely observations
+also require a matching `reads` array. Record the actual final fault separately
+from a miss. A healthy miss blocks the zero-event screen even if a fault was
+withheld. Keep raw
 schedule, proof, timing and window records for independent verification.
 The group names represent predeclared independent exposure groups.
 Shared dependencies must share a group. Reconcile every submitted row

@@ -36,3 +36,17 @@ service before applying anything. Never start a second producer.
 5. Require a separate review of the results before deployment. Rollback
    retains the highest signer journal and fencing counters. Never restore
    an earlier writable signer snapshot.
+
+## Interpreting the offline model
+
+The first signer is the only producer. The loss table counts surviving
+roles before any replacement. Two surviving attesters alone cannot produce
+a new block. Unknown or duplicate task placements contribute no reserve.
+The table assumes healthy surviving tasks and independent storage, routing
+and service dependencies. The model cannot demonstrate those assumptions.
+
+For an offline plan, pass `--zone-order Z1 Z2 Z3` with the three verified
+zones in preferred signer order. The first two RPCs use Z1 and Z2. Prefer
+an order that retains the producer and an existing attester in their zones.
+All three zones must exist in the approved subnet file. The plan makes
+no infrastructure changes.

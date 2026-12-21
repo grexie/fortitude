@@ -1,18 +1,20 @@
 """Offline FIP-107 evidence summary. Never changes network policy.
 
-Input is one JSON object per scheduled one-hour sector obligation. The caller
-must supply an independently reviewed schedule and independence groups. This
-tool cannot establish statistical independence, missing sectors or omissions
-from the supplied schedule. A numerical pass never authorizes activation.
+Match ordered sector-hours against an independently captured schedule. The
+reviewer must separately establish the schedule's provenance, coverage,
+eligibility, loss intersections and independence groups. This tool verifies
+the join and counts observations. A numerical pass never authorizes activation.
 """
 import argparse
 import collections
+import itertools
 import json
 import math
 import sys
 
 LOSS = ("node", "region", "contiguous", "dispersed", "shared", "replicas")
 OUTCOMES = {"timely", "late", "invalid", "missed", "unassessed"}
+FIELDS = ("hour", "sector", "schedule", "class", "group", "case", "hit", "scheduled_indices")
 
 
 def zero_event_upper(n):
@@ -20,73 +22,107 @@ def zero_event_upper(n):
     return -math.expm1(math.log(0.05) / n) if n else None
 
 
-def summarize(rows):
-    classes = collections.defaultdict(list)
-    seen = set()
-    for r in rows:
-        if any(not isinstance(r.get(k), str) or not r[k].strip()
+def indices_ok(indices):
+    return (isinstance(indices, list) and len(indices) == 32
+            and all(type(i) is int and 0 <= i < 2**23 for i in indices)
+            and len(set(indices)) == 32)
+
+
+def matched(rows, schedule):
+    previous = None
+    for line, (r, expected) in enumerate(itertools.zip_longest(rows, schedule), start=1):
+        if not isinstance(r, dict) or not isinstance(expected, dict):
+            raise ValueError(f"missing or unexpected sector-hour at line {line}")
+        if set(expected) != set(FIELDS):
+            raise ValueError(f"wrong schedule fields at line {line}")
+        for k in FIELDS:
+            if k not in r or type(r[k]) is not type(expected[k]) or r[k] != expected[k]:
+                raise ValueError(f"schedule mismatch at line {line} for {k}")
+        if any(not isinstance(r[k], str) or not r[k].strip()
                for k in ("sector", "class", "group", "schedule")):
             raise ValueError("missing sector, class, schedule or independence group")
         if type(r["hour"]) is not int or r["hour"] < 0:
             raise ValueError("expected UTC epoch hour")
-        key = r["sector"], r["hour"]
-        if key in seen:
-            raise ValueError("duplicate sector-hour")
-        seen.add(key)
-        if r["outcome"] not in OUTCOMES or r["case"] not in ("healthy", *LOSS):
+        key = r["hour"], r["sector"]
+        if previous is not None and key <= previous:
+            raise ValueError("duplicate or out-of-order sector-hour")
+        previous = key
+        if r.get("outcome") not in OUTCOMES or r["case"] not in ("healthy", *LOSS):
             raise ValueError("unknown outcome or case")
         for k in ("valid", "hit", "fault", "outage"):
-            if type(r[k]) is not bool:
+            if type(r.get(k)) is not bool:
                 raise ValueError("boolean required for " + k)
         if r["valid"] != (r["outcome"] != "unassessed") or (r["outage"] and r["valid"]):
             raise ValueError("inconsistent opportunity classification")
         if r["case"] == "healthy" and r["hit"]:
             raise ValueError("healthy sector cannot have a loss hit")
-        if r["outcome"] == "timely" and r["valid"]:
-            indices = r["reads"]
-            if (not isinstance(indices, list) or len(indices) != 32
-                    or any(type(i) is not int or i < 0 or i >= 2**23 for i in indices)
-                    or len(set(indices)) != 32 or indices != r["scheduled_indices"]):
-                raise ValueError("invalid read schedule")
-        classes[r["class"]].append(r)
-    if not seen:
-        raise ValueError("no field observations")
+        if expected["scheduled_indices"] is None:
+            if r["valid"] or r["hit"]:
+                raise ValueError("no challenge can only be unassessed without a hit")
+        elif not indices_ok(expected["scheduled_indices"]) or not indices_ok(r["scheduled_indices"]):
+            raise ValueError("invalid challenge schedule")
+        if r["outcome"] == "timely" and (not indices_ok(r.get("reads"))
+                                         or r["reads"] != expected["scheduled_indices"]):
+            raise ValueError("invalid read schedule")
+        yield r
 
-    summaries = {}
-    for name, group in classes.items():
-        healthy = [r for r in group if r["case"] == "healthy"]
-        units = {r["group"] for r in healthy if r["valid"]}
-        false_faults = sum(r["fault"] for r in healthy)
-        upper = zero_event_upper(len(units)) if not false_faults else None
-        loss = {}
-        for case in LOSS:
-            hits = [r for r in group if r["case"] == case and r["hit"] and r["valid"]]
-            n = len({r["group"] for r in hits})
-            passes = sum(r["outcome"] == "timely" for r in hits)
-            loss[case] = dict(valid_hits=len(hits), groups=n, timely=passes,
-                              upper95=zero_event_upper(n) if not passes else None)
-        outcomes = collections.Counter(r["outcome"] for r in group)
-        summaries[name] = dict(
-            elapsed_hours=max(r["hour"] for r in group) - min(r["hour"] for r in group) + 1,
-            sector_hours=len(group), valid=sum(r["valid"] for r in group),
-            healthy_sector_hours=len(healthy), healthy_groups=len(units),
-            outages=sum(r["outage"] for r in group), false_faults=false_faults,
-            outcomes={k: outcomes[k] for k in sorted(OUTCOMES)},
-            upper95=upper, loss=loss,
-            zero_event_screen=bool(upper is not None and upper < 1e-5
-                                   and not outcomes["unassessed"]
-                                   and all(v["upper95"] is not None and v["upper95"] <= 0.05
-                                           for v in loss.values())))
-    return summaries
+
+def new_class():
+    return dict(sector_hours=0, valid=0, healthy_sector_hours=0, outages=0, false_faults=0,
+                healthy_misses=0, groups=set(), outcomes={k: 0 for k in sorted(OUTCOMES)},
+                loss={k: dict(valid_hits=0, timely=0, groups=set()) for k in LOSS})
+
+
+def summarize(rows, schedule):
+    # Retain group identifiers, never the 32-index read arrays for a whole run.
+    classes = collections.defaultdict(new_class)
+    for r in matched(rows, schedule):
+        s = classes[r["class"]]
+        s.setdefault("first_hour", r["hour"])
+        s["elapsed_hours"] = r["hour"] - s["first_hour"] + 1
+        s["sector_hours"] += 1
+        s["valid"] += r["valid"]
+        s["outages"] += r["outage"]
+        s["outcomes"][r["outcome"]] += 1
+        if r["case"] == "healthy":
+            s["healthy_sector_hours"] += 1
+            s["false_faults"] += r["fault"]
+            if r["valid"]:
+                s["groups"].add(r["group"])
+                s["healthy_misses"] += r["outcome"] != "timely"
+        elif r["hit"] and r["valid"]:
+            loss = s["loss"][r["case"]]
+            loss["valid_hits"] += 1
+            loss["groups"].add(r["group"])
+            loss["timely"] += r["outcome"] == "timely"
+    if not classes:
+        raise ValueError("no field observations")
+    for s in classes.values():
+        s["healthy_groups"] = len(s.pop("groups"))
+        upper = None if s["false_faults"] else zero_event_upper(s["healthy_groups"])
+        s["upper95"] = upper
+        for loss in s["loss"].values():
+            loss["groups"] = len(loss["groups"])
+            loss["upper95"] = None if loss["timely"] else zero_event_upper(loss["groups"])
+        s["zero_event_screen"] = bool(
+            upper is not None and upper < 1e-5 and not s["outcomes"]["unassessed"]
+            and not s["healthy_misses"]
+            and all(v["upper95"] is not None and v["upper95"] <= 0.05 for v in s["loss"].values()))
+    return dict(classes)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=argparse.FileType())
+    parser.add_argument("--schedule", type=argparse.FileType(), required=True)
     parser.add_argument("--require-class", action="append", required=True)
     args = parser.parse_args()
-    results = summarize(json.loads(line) for line in args.file)
-    print(json.dumps({"by_class": results, "activation": False,
+    try:
+        results = summarize(map(json.loads, args.file), map(json.loads, args.schedule))
+    except (ValueError, TypeError) as exc:
+        parser.error(str(exc))
+    missing = sorted(set(args.require_class) - results.keys())
+    print(json.dumps({"by_class": results, "activation": False, "missing_classes": missing,
                       "independent_review_required": True}, indent=2, sort_keys=True))
-    if set(args.require_class) - results.keys() or not all(r["zero_event_screen"] for r in results.values()):
+    if missing or not all(r["zero_event_screen"] for r in results.values()):
         sys.exit(1)

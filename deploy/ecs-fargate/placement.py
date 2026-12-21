@@ -32,10 +32,27 @@ def check(roles):
     return issues
 
 
-def plan(services, subnets):
+def zone_loss(running):
+    """Count distinct roles outside a lost zone. No assumption of task recovery."""
+    zones = {z for locations in running.values() for z in locations if z}
+    result = {}
+    for lost in sorted(zones):
+        # A duplicate task cannot be counted as an independent signer.
+        survivors = {role for role, locations in running.items()
+                     if len(locations) == 1 and locations[0] and locations[0] != lost}
+        signers = len(survivors & {"signer-1", "signer-2", "signer-3"})
+        result[lost] = dict(surviving_signers=signers, quorum_possible=signers >= 2,
+                            producer_present="signer-1" in survivors,
+                            rpc_services=sum(r.startswith("rpc-") for r in survivors))
+    return result
+
+
+def plan(services, subnets, order=None):
     """Return review-only subnet assignments. Preserve all other service settings."""
     if len(services) < 5 or len(set(services)) != len(services):
         raise ValueError("expected three distinct signers and at least two distinct RPC services")
+    if len({s["SubnetId"] for s in subnets}) != len(subnets):
+        raise ValueError("duplicate subnet")
     by_zone = collections.defaultdict(list)
     for subnet in subnets:
         if subnet["State"] != "available" or not subnet["AvailabilityZone"]:
@@ -43,7 +60,9 @@ def plan(services, subnets):
         by_zone[subnet["AvailabilityZone"]].append(subnet["SubnetId"])
     if len(by_zone) != 3 or len({s["VpcId"] for s in subnets}) != 1:
         raise ValueError("expected three independent zones in one VPC")
-    zones = sorted(by_zone)
+    zones = sorted(by_zone) if order is None else order
+    if len(zones) != 3 or set(zones) != set(by_zone):
+        raise ValueError("zone order must match all three available zones")
     return {name: {"zone": zones[i % 3], "subnets": sorted(by_zone[zones[i % 3]])}
             for i, name in enumerate(services)}
 
@@ -90,12 +109,18 @@ if __name__ == "__main__":
     parser.add_argument("--signers", nargs=3, required=True)
     parser.add_argument("--rpc", nargs="+", required=True)
     parser.add_argument("--plan-subnets", help="offline EC2 describe-subnets JSON, no AWS calls")
+    parser.add_argument("--zone-order", nargs=3, help="preferred signer zones for offline plan")
     args = parser.parse_args()
+    if args.zone_order and not args.plan_subnets:
+        parser.error("--zone-order requires --plan-subnets")
     if args.plan_subnets:
         with open(args.plan_subnets) as f:
-            print(json.dumps(plan(args.signers + args.rpc, json.load(f)["Subnets"]), indent=2))
+            print(json.dumps(plan(args.signers + args.rpc, json.load(f)["Subnets"],
+                                  args.zone_order), indent=2))
     else:
         roles = observe(args.region, args.cluster, args.signers, args.rpc)
         errors = check(roles)
-        print(json.dumps(dict(roles=roles, issues=errors, failover_verified=False), indent=2))
+        loss = zone_loss({name: role["running"] for name, role in roles.items()})
+        print(json.dumps(dict(roles=roles, issues=errors, zone_loss=loss,
+                              failover_verified=False), indent=2))
         sys.exit(1 if errors else 0)
