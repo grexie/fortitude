@@ -8,7 +8,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 ## Language & Compiler
 - **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling directly to Fortitude WASI Preview 2 `.wasm`/`.solid` components.
 
-## Core Protocol Standards (FIPs — Active on `v0.4.5` / Protocol V6)
+## Core Protocol Standards (FIPs — Active on `v0.4.6` / Protocol V6)
 
 | Spec | Title | Ethereum Analog | Status |
 |---|---|---|---|
@@ -21,7 +21,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 
 ## Economics, Proof-of-Storage & Permissionless Consensus Roadmap (`FIP-100`–`FIP-113`, `v0.5`–`v1.0`)
 
-> **Implementation Posture:** `FIP-100`–`FIP-113` are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.4.5` Testnet (`Chain 4080`, Protocol V6 shielded-only) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only.
+> **Implementation Posture:** `FIP-100`–`FIP-113` are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.4.6` Testnet (`Chain 4080`, Protocol V6 shielded-only) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. At the `v0.4.5` capture, all `30` blocks were present with `13` published checkpoint certificates (`3, 10, 20–30`; live counts exposed dynamically via `/status`). Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only pending open `A09`/`A10` field soak and independent PQ review.
 
 | Spec | Title | Target Phase | Status |
 |---|---|---|---|

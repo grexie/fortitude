@@ -12,9 +12,10 @@
 //! NOTE: This module is used strictly in observation/pilot mode; binding storage voting,
 //! rewards, and penalties remain inactive on Chain `4080`.
 
-use fort_crypto::{sha3_256, verify_signature, SigAlg};
+use fort_crypto::{sha3_256, shake256_xof, verify_signature, SigAlg};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// Exact byte length of one FIP-107 direct 4 KiB region opening:
@@ -91,6 +92,29 @@ pub fn classify_post_audit_window(
     PostAuditOutcome::Accepted
 }
 
+/// Derives 32 strictly distinct region indices per FIP-107 §3.2 using
+/// `SHAKE256("fort:post:indices:v2:" || seed)`, consuming up to 256 4-byte LE words masked by `mask`.
+pub fn derive_fip107_region_indices(seed: &[u8; 32], mask: u32) -> Option<[u32; 32]> {
+    let mut pre = Vec::with_capacity(21 + 32);
+    pre.extend_from_slice(b"fort:post:indices:v2:");
+    pre.extend_from_slice(seed);
+    let words = shake256_xof(&pre, 256 * 4);
+    let mut out = [0u32; 32];
+    let mut count = 0usize;
+    for w in words.chunks_exact(4) {
+        let idx = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & mask;
+        if out[..count].contains(&idx) {
+            continue;
+        }
+        out[count] = idx;
+        count += 1;
+        if count == 32 {
+            return Some(out);
+        }
+    }
+    None
+}
+
 /// Pre-verified PoSt response context pinned by consensus schedule.
 #[derive(Debug, Clone)]
 pub struct PostVerifyJob {
@@ -102,10 +126,11 @@ pub struct PostVerifyJob {
     pub close_slot: u64,
     pub valid_opportunities: usize,
     pub required_opportunities: usize,
+    pub enqueued_at: Option<Instant>,
 }
 
 /// Snapshot of asynchronous PoSt pipeline metrics.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PostPipelineStats {
     pub enqueued: u64,
     pub dropped_full: u64,
@@ -116,11 +141,15 @@ pub struct PostPipelineStats {
     pub cache_hits: u64,
     pub in_flight_items: usize,
     pub in_flight_bytes: usize,
+    pub max_queue_wait_us: u64,
+    pub worst_verify_us: u64,
+    pub p99_verify_us: u64,
 }
 
 struct PipelineShared {
     verified_digests: HashSet<[u8; 32]>,
     outcomes: HashMap<[u8; 32], PostAuditOutcome>,
+    verify_samples_us: Vec<u64>,
     stats: PostPipelineStats,
 }
 
@@ -140,6 +169,15 @@ pub fn verify_fip107_response_bytes(
     let sig = &bytes[FIP107_BODY_BYTES..];
     if body[0] != 0x01 {
         return false;
+    }
+    // Enforce FIP-107 §3.2: all 32 opening region indices MUST be strictly distinct when supplied!
+    if let Some(idxs) = region_indices {
+        let mut seen = HashSet::with_capacity(32);
+        for &ri in idxs {
+            if !seen.insert(ri) {
+                return false;
+            }
+        }
     }
     let body_digest = post_h("response", body);
     if !verify_signature(SigAlg::MlDsa65, provider_pubkey, &body_digest, sig) {
@@ -230,17 +268,23 @@ impl PostAuditPipeline {
         let shared = Arc::new(Mutex::new(PipelineShared {
             verified_digests: HashSet::new(),
             outcomes: HashMap::new(),
+            verify_samples_us: Vec::with_capacity(256),
             stats: PostPipelineStats::default(),
         }));
         let shared_w = shared.clone();
         let worker = tokio::spawn(async move {
             while let Some(job) = rx.recv().await {
                 let job_len = job.response_bytes.len();
+                let queue_wait_us = job
+                    .enqueued_at
+                    .map(|t| t.elapsed().as_micros() as u64)
+                    .unwrap_or(0);
                 let digest = sha3_256(&job.response_bytes);
                 let cached_valid = {
                     let mut st = shared_w.lock().unwrap();
                     st.stats.in_flight_items = st.stats.in_flight_items.saturating_sub(1);
                     st.stats.in_flight_bytes = st.stats.in_flight_bytes.saturating_sub(job_len);
+                    st.stats.max_queue_wait_us = st.stats.max_queue_wait_us.max(queue_wait_us);
                     if st.verified_digests.contains(&digest) {
                         st.stats.cache_hits += 1;
                         Some(true)
@@ -248,6 +292,7 @@ impl PostAuditPipeline {
                         None
                     }
                 };
+                let t_verify = Instant::now();
                 let proof_valid = match cached_valid {
                     Some(v) => v,
                     None => {
@@ -267,6 +312,7 @@ impl PostAuditPipeline {
                         .unwrap_or(false)
                     }
                 };
+                let verify_us = t_verify.elapsed().as_micros() as u64;
                 let outcome = classify_post_audit_window(
                     job.arrived_slot,
                     job.close_slot,
@@ -283,6 +329,15 @@ impl PostAuditPipeline {
                     st.verified_digests.insert(digest);
                 }
                 st.outcomes.insert(digest, outcome);
+                st.stats.worst_verify_us = st.stats.worst_verify_us.max(verify_us);
+                if st.verify_samples_us.len() >= 1024 {
+                    st.verify_samples_us.remove(0);
+                }
+                st.verify_samples_us.push(verify_us);
+                let mut sorted = st.verify_samples_us.clone();
+                sorted.sort_unstable();
+                let rank = ((sorted.len() * 99) + 99) / 100;
+                st.stats.p99_verify_us = sorted[rank.saturating_sub(1).min(sorted.len() - 1)];
                 match outcome {
                     PostAuditOutcome::Accepted => st.stats.accepted += 1,
                     PostAuditOutcome::LateRejected => st.stats.late_rejected += 1,
@@ -299,7 +354,10 @@ impl PostAuditPipeline {
         }
     }
 
-    pub fn try_enqueue(&self, job: PostVerifyJob) -> Result<[u8; 32], &'static str> {
+    pub fn try_enqueue(&self, mut job: PostVerifyJob) -> Result<[u8; 32], &'static str> {
+        if job.enqueued_at.is_none() {
+            job.enqueued_at = Some(Instant::now());
+        }
         let len = job.response_bytes.len();
         let digest = sha3_256(&job.response_bytes);
         {

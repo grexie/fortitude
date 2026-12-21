@@ -7,9 +7,17 @@
 pub mod air;
 pub mod hash;
 pub mod prover;
+pub mod storage_seal;
 pub mod wasm_api;
 
 pub use air::{ShieldedStarkPublicInputs, ShieldedTxAir, TRACE_LEN, TRACE_WIDTH};
+pub use storage_seal::{
+    compute_storage_seal_sample, digest32_to_u32_limbs, prove_storage_seal_stark,
+    storage_seal_proof_options, verify_storage_seal_stark, StorageSealAir,
+    StorageSealPublicInputs, StorageSealSampleOpening, StorageSealSampleWitness,
+    CAP_SEAL_COLUMN, CAP_SEAL_ENCODE, CAP_SEAL_LABEL, MAX_SEAL_INDEX_DRAWS,
+    MAX_STORAGE_SEAL_PROOF_BYTES, STORAGE_SEAL_SAMPLES,
+};
 pub use hash::{
     asset_id_to_felts, bytes32_to_felts_hashed, bytes32_to_felts_strict,
     compute_note_commitment_bytes, compute_note_commitment_felts, compute_nullifier_bytes,

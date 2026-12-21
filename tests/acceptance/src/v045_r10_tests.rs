@@ -20,8 +20,7 @@ use fort_node::{
     FIP107_BODY_BYTES, FIP107_OPENING_BYTES, FIP107_RESPONSE_BYTES,
 };
 use fort_state::{
-    smt_key_hash, Account, MemoryStateProvider,
-    SparseMerkleTrie, SponsorBudget, SqliteStateProvider, StateProvider, StateWriteBatch,
+    Account, MemoryStateProvider, SponsorBudget, SqliteStateProvider, StateProvider, StateWriteBatch,
 };
 use fort_vm::FortVm;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
@@ -388,15 +387,22 @@ fn build_active_shielded_tx(
     }
 }
 
-fn build_real_fip107_response(kp: &PqKeypair, region_bytes: &[u8; 4096], reg_idx: u32) -> (Vec<u8>, [u8; 32], [u32; 32]) {
-    let (comm_r, sibs) = build_synthetic_octary_opening(region_bytes, reg_idx, 0x42);
+fn build_real_fip107_response(kp: &PqKeypair, region_bytes: &[u8; 4096], reg_seed: u32) -> (Vec<u8>, [u8; 32], [u32; 32]) {
+    let mut regions = Vec::with_capacity(64);
+    for r in 0..64u8 {
+        let mut reg = *region_bytes;
+        reg[0] ^= r;
+        regions.push(reg);
+    }
+    let tree = FullOctaryTree::from_regions(&regions);
+    let comm_r = tree.root;
+    let region_indices = fort_node::derive_fip107_region_indices(&post_h("challenge", &reg_seed.to_le_bytes()), 63).unwrap();
     let mut body = vec![0u8; FIP107_BODY_BYTES];
     body[0] = 0x01;
-    let mut region_indices = [0u32; 32];
-    for q in 0..32usize {
-        region_indices[q] = reg_idx;
+    for (q, &ri) in region_indices.iter().enumerate() {
+        let sibs = tree.open_region_siblings(ri);
         let off = 149 + q * FIP107_OPENING_BYTES;
-        body[off..off + 4096].copy_from_slice(region_bytes);
+        body[off..off + 4096].copy_from_slice(&regions[ri as usize]);
         body[off + 4096..off + FIP107_OPENING_BYTES].copy_from_slice(&sibs);
     }
     let body_digest = post_h("response", &body);
@@ -1315,6 +1321,7 @@ async fn r10_a10_async_offpath_post_pipeline_balanced_quorum_finality() {
                 close_slot: 60,
                 valid_opportunities: 24,
                 required_opportunities: 18,
+                enqueued_at: None,
             }).is_err() {
                 tokio::task::yield_now().await;
             }
@@ -1338,6 +1345,7 @@ async fn r10_a10_async_offpath_post_pipeline_balanced_quorum_finality() {
         close_slot: 60,
         valid_opportunities: 24,
         required_opportunities: 18,
+        enqueued_at: None,
     });
     let _ = pipe.try_enqueue(PostVerifyJob {
         response_bytes: distinct_resps[0].clone(),
@@ -1348,6 +1356,7 @@ async fn r10_a10_async_offpath_post_pipeline_balanced_quorum_finality() {
         close_slot: 60,
         valid_opportunities: 24,
         required_opportunities: 18,
+        enqueued_at: None,
     });
     let _ = pipe.try_enqueue(PostVerifyJob {
         response_bytes: distinct_resps[0].clone(),
@@ -1358,6 +1367,7 @@ async fn r10_a10_async_offpath_post_pipeline_balanced_quorum_finality() {
         close_slot: 60,
         valid_opportunities: 17,
         required_opportunities: 18,
+        enqueued_at: None,
     });
     let deadline2 = Instant::now() + std::time::Duration::from_secs(5);
     while pipe.stats().cache_hits < 1 && Instant::now() < deadline2 {
@@ -1484,36 +1494,99 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
     m_in.extend_from_slice(&manifest_body);
     let manifest_digest = sha3_256(&m_in);
 
-    // Register manifest_digest in registry contract storage inside REAL block 6 (h_reg = 6 > h_end = 5)!
-    let reg_addr = Address(sha3_256(b"fort:fip108:registry:live-test"));
-    let reg_key = b"seg:1-5".to_vec();
-    let mut reg_batch = StateWriteBatch::default();
-    let mut reg_acct = Account::default();
-    reg_acct.code_hash = Some(sha3_256(b"registry-code"));
-    reg_batch.accounts.insert(reg_addr, reg_acct.clone());
-    reg_batch.storage.insert((reg_addr, reg_key.clone()), Some(manifest_digest.to_vec()));
-    for n in [&leader, &r1, &r2] {
-        n.provider().commit_batch(reg_batch.clone()).unwrap();
+    // Register manifest_digest on-chain via replayable Forlica ArchiveRegistry.for (ZERO preloaded commit_batch!).
+    let registry_src = include_str!("../../../examples/forlica/ArchiveRegistry.for");
+    let compiled = forc::compile_source(registry_src, Some("ArchiveRegistry")).expect("compile ArchiveRegistry.for");
+    let alice = ShieldedWallet::generate().unwrap();
+    let bob = ShieldedWallet::generate().unwrap();
+    let observer = mk_node(0);
+    let mut g_batch = StateWriteBatch::default();
+    for i in 0..7u64 {
+        let (n, enc) = EncryptedNote::seal(&alice.payment_address(), 50_000_000_000, NATIVE_FORT_ASSET_ID, format!("r10-a11-{i}").as_bytes()).unwrap();
+        g_batch.new_notes.push((n.commitment(), enc));
     }
+    for b in &blocks_1_5 { observer.apply_verified_block(b.clone()).await.unwrap(); }
+    for n in [&leader, &r1, &r2, &observer] { n.provider().commit_batch(g_batch.clone()).unwrap(); }
+
+    // Deploy ArchiveRegistry.for via shielded deploy_salt in block 6:
+    let deploy_anchor = leader.state_roots().unwrap().note_root;
+    let dep_rec = leader.list_notes(0, 1).unwrap().into_iter().next().unwrap();
+    let dep_note = alice.try_open_note(&dep_rec.commitment, &dep_rec.encrypted_note).unwrap();
+    let dep_path = leader.provider().note_merkle_path(0).unwrap().unwrap();
+    let (dep_dummy, dep_nf1) = alice.dummy_spend().unwrap();
+    let (dep_out0, dep_enc0) = EncryptedNote::seal(&bob.payment_address(), 0, NATIVE_FORT_ASSET_ID, b"d").unwrap();
+    let (dep_out1, dep_enc1) = EncryptedNote::seal(&alice.payment_address(), dep_note.value - 500_000_000, NATIVE_FORT_ASSET_ID, b"c").unwrap();
+    let dep_vb = random_bytes::<32>().unwrap();
+    let dep_body = TxBody {
+        chain_id, gas_limit: 8_000_000, gas_price: 10, read_set: Vec::new(), write_set: Vec::new(),
+        kind: TxKind::Shielded(ShieldedTxBody {
+            anchor_root: deploy_anchor, nullifiers: vec![alice.nullifier_for(&dep_note), dep_nf1],
+            output_commitments: vec![dep_out0.commitment(), dep_out1.commitment()],
+            encrypted_notes: vec![dep_enc0, dep_enc1],
+            attached_value_commitment: compute_value_commitment(0, &dep_vb),
+            disclosed_value: None, fee: 500_000_000,
+            caller_tag: alice.derive_caller_tag(&Address::ZERO, None),
+            target_contract: None, deploy_salt: Some([0xB1u8; 32]),
+            payload: compiled.solid_bytes,
+            fee_sponsor: None,
+        }),
+    };
+    let dep_pi = dep_body.shielded_public_inputs(genesis).unwrap();
+    let dep_proof = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(dep_note, dep_path), dep_dummy], &[dep_out0, dep_out1], 0, &dep_vb, None, &dep_pi).unwrap();
+    leader.submit_tx(TxEnvelope { body: dep_body, witness: TxWitness::Shielded(dep_proof) }).unwrap();
     let blk6 = leader.produce_block_now().await.unwrap();
     assert_eq!(blk6.header.height, 6);
-    r1.apply_verified_block(blk6.clone()).await.unwrap();
-    r2.apply_verified_block(blk6).await.unwrap();
+    assert!(blk6.receipts[0].success);
+    let reg_addr = blk6.receipts[0].deployed_contract.expect("deployed ArchiveRegistry");
+    for n in [&r1, &r2, &observer] { n.apply_verified_block(blk6.clone()).await.unwrap(); }
+
+    let seg_key32 = sha3_256(b"fort:fip108:seg:1-5:r10");
+    let mut reg_key = b"for:m:manifests:".to_vec();
+    reg_key.extend_from_slice(&seg_key32);
+    // Invoke registerSegment(bytes32,bytes32) in block 7 with explicit access lists:
+    let c_anchor = leader.state_roots().unwrap().note_root;
+    let c_rec = leader.list_notes(1, 1).unwrap().into_iter().next().unwrap();
+    let c_note = alice.try_open_note(&c_rec.commitment, &c_rec.encrypted_note).unwrap();
+    let c_path = leader.provider().note_merkle_path(1).unwrap().unwrap();
+    let (c_dummy, c_nf1) = alice.dummy_spend().unwrap();
+    let (c_out0, c_enc0) = EncryptedNote::seal(&bob.payment_address(), 0, NATIVE_FORT_ASSET_ID, b"r").unwrap();
+    let (c_out1, c_enc1) = EncryptedNote::seal(&alice.payment_address(), c_note.value - 200_000_000, NATIVE_FORT_ASSET_ID, b"c").unwrap();
+    let c_vb = random_bytes::<32>().unwrap();
+    let mut c_payload = Vec::with_capacity(68);
+    c_payload.extend_from_slice(&fort_crypto::fip4_selector("registerSegment(bytes32,bytes32)"));
+    c_payload.extend_from_slice(&seg_key32);
+    c_payload.extend_from_slice(&manifest_digest);
+    let sk = fort_node::StateKey { contract: reg_addr, key: reg_key.clone() };
+    let c_body = TxBody {
+        chain_id, gas_limit: 4_000_000, gas_price: 10, read_set: vec![sk.clone()], write_set: vec![sk],
+        kind: TxKind::Shielded(ShieldedTxBody {
+            anchor_root: c_anchor, nullifiers: vec![alice.nullifier_for(&c_note), c_nf1],
+            output_commitments: vec![c_out0.commitment(), c_out1.commitment()],
+            encrypted_notes: vec![c_enc0, c_enc1],
+            attached_value_commitment: compute_value_commitment(0, &c_vb),
+            disclosed_value: None, fee: 200_000_000,
+            caller_tag: alice.derive_caller_tag(&reg_addr, None),
+            target_contract: Some(reg_addr), deploy_salt: None, payload: c_payload, fee_sponsor: None,
+        }),
+    };
+    let c_pi = c_body.shielded_public_inputs(genesis).unwrap();
+    let c_proof = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(c_note, c_path), c_dummy], &[c_out0, c_out1], 0, &c_vb, None, &c_pi).unwrap();
+    leader.submit_tx(TxEnvelope { body: c_body, witness: TxWitness::Shielded(c_proof) }).unwrap();
+    let blk7 = leader.produce_block_now().await.unwrap();
+    assert_eq!(blk7.header.height, 7);
+    assert!(blk7.receipts[0].success);
+    for n in [&r1, &r2, &observer] { n.apply_verified_block(blk7.clone()).await.unwrap(); }
+    assert_eq!(observer.state_roots().unwrap(), leader.state_roots().unwrap());
+    let reg_acct = observer.provider().get_account(&reg_addr).unwrap().unwrap();
     let votes6 = vec![leader.signed_checkpoint().unwrap(), r1.signed_checkpoint().unwrap(), r2.signed_checkpoint().unwrap()];
     let cert_reg6 = FinalityCertificate {
-        chain_id, genesis_hash: genesis, height: 6, block_hash: votes6[0].block_hash,
+        chain_id, genesis_hash: genesis, height: 7, block_hash: votes6[0].block_hash,
         roots: votes6[0].roots, manifest_hash: votes6[0].manifest_hash, attestations: votes6,
     };
 
-    // Build genuine 2-level SMT proofs from committed state at height 6
-    let mut storage_trie = SparseMerkleTrie::new();
-    storage_trie.insert_kv(&reg_key, &manifest_digest);
-    let storage_proof = storage_trie.prove_kv(&reg_key).unwrap();
-    reg_acct.storage_root = storage_trie.root();
-    let mut acct_trie = SparseMerkleTrie::new();
-    acct_trie.insert_hashed(smt_key_hash(reg_addr.as_bytes()), reg_acct.commitment());
-    assert_eq!(acct_trie.root(), cert_reg6.roots.accounts_root);
-    let account_proof = acct_trie.prove_hashed(&smt_key_hash(reg_addr.as_bytes())).unwrap();
+    // Build genuine 2-level SMT proofs directly from observer's replayed state at height 7
+    let storage_proof = observer.provider().prove_storage_smt(&reg_addr, &reg_key).unwrap().unwrap();
+    let account_proof = observer.provider().prove_account_smt(&reg_addr).unwrap().unwrap();
 
     let (sh7_root, sh7_leaves) = merkle_root_chunks(&encoded[7], chunk_bytes);
     assert_eq!(sh7_root, shard_roots[7]);
@@ -1543,7 +1616,7 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
     assert_eq!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &resp), Ok(manifest_digest));
 
     // 6 negative tamper tests (including circular seg_ckpt == reg_height!)
-    let mut bad_circ = resp.clone(); bad_circ.manifest_body = mk_manifest(5, 6);
+    let mut bad_circ = resp.clone(); bad_circ.manifest_body = mk_manifest(5, 7);
     assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_circ).is_err());
     let mut bad_prov = resp.clone(); bad_prov.provider = providers[6];
     assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_prov).is_err());

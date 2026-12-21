@@ -11,6 +11,8 @@ mod v043_r11_tests;
 mod v044_r10_tests;
 #[cfg(test)]
 mod v045_r10_tests;
+#[cfg(test)]
+mod v046_r6_tests;
 
 #[cfg(test)]
 mod tests {

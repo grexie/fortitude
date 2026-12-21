@@ -6,6 +6,13 @@ pub mod fuel;
 pub mod pq;
 pub mod privacy;
 
+pub use fort_zk::{
+    compute_storage_seal_sample, digest32_to_u32_limbs, prove_storage_seal_stark,
+    storage_seal_proof_options, verify_storage_seal_stark, StorageSealAir,
+    StorageSealPublicInputs, StorageSealSampleOpening, StorageSealSampleWitness,
+    MAX_SEAL_INDEX_DRAWS, MAX_STORAGE_SEAL_PROOF_BYTES, STORAGE_SEAL_SAMPLES,
+};
+
 pub use address::{Address, FORT_ADDRESS_HRP};
 pub use fuel::PqFuelSchedule;
 pub use pq::{

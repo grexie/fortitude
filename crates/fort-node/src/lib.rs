@@ -7,6 +7,7 @@ pub mod faucet;
 pub mod fee;
 pub mod node;
 pub mod p2p;
+pub mod porep;
 pub mod post_pipeline;
 pub mod rpc;
 pub mod scheduler;
@@ -15,17 +16,26 @@ pub mod types;
 pub mod upgrade;
 
 pub use archive::{
-    build_sigv4_s3_request, decode_archived_block_gz, encode_archived_block_gz,
-    fetch_archived_block_from_s3, fetch_archived_chain_range, load_archive_dir,
-    verify_certified_archive_range_fresh, verify_fip113_chunk_proof, verify_smt_proof_hashed,
-    ArchiveChunkProof, BlockArchiver, CertifiedArchiveRangeResponse, NoopArchiver,
-    S3ArchiveConfig, S3RequesterPaysArchiver,
+    build_fip108_manifest_v2, build_sigv4_s3_request, cauchy_decode_6_10, cauchy_encode_6_10,
+    compress_fip108_deterministic_v1, compute_fip108_manifest_digest, decode_archived_block_gz,
+    decompress_fip108_deterministic_v1, encode_archived_block_gz, fetch_archived_block_from_s3,
+    fetch_archived_chain_range, fip111_repair_registry_address, fip113_build_chunk_proof,
+    fip113_merkle_root_chunks, load_archive_dir, verify_certified_archive_range_fresh,
+    verify_fip113_chunk_proof, verify_smt_proof_hashed, ArchiveAppealRecord, ArchiveChunkProof,
+    ArchiveRepairCoordinator, BlockArchiver, CertifiedArchiveRangeResponse, Fip108ManifestParams,
+    NoopArchiver, PruningFloorState, S3ArchiveConfig, S3RequesterPaysArchiver,
+    ShardRepairJob, ShardSealConfirmation, VerifiedShardPlacement,
+};
+pub use porep::{
+    derive_fip106_challenge_indices, derive_provider_id, encode_precommit_unsigned_body,
+    encode_provecommit_unsigned_body, fip106_registry_address, fip106_storage_seal_profile_v2,
+    porep_hash, Fip106AdmissionEngine, Fip106SectorEntry, Fip106SectorRecord, Fip106SectorStatus,
 };
 pub use post_pipeline::{
-    classify_post_audit_window, octary_hash8, verify_fip107_response_bytes, PostAuditOutcome,
-    PostAuditPipeline, PostPipelineStats, PostVerifyJob, DEFAULT_MAX_QUEUE_BYTES,
-    DEFAULT_MAX_QUEUE_ITEMS, FIP107_BODY_BYTES, FIP107_OPENING_BYTES, FIP107_RESPONSE_BYTES,
-    FIP107_SIG_BYTES,
+    classify_post_audit_window, derive_fip107_region_indices, octary_hash8,
+    verify_fip107_response_bytes, PostAuditOutcome, PostAuditPipeline, PostPipelineStats,
+    PostVerifyJob, DEFAULT_MAX_QUEUE_BYTES, DEFAULT_MAX_QUEUE_ITEMS, FIP107_BODY_BYTES,
+    FIP107_OPENING_BYTES, FIP107_RESPONSE_BYTES, FIP107_SIG_BYTES,
 };
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;

@@ -199,6 +199,20 @@ enum Commands {
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
     },
+    /// Isolated multi-host A10 benchmark driver (NEVER run against Chain 4080!).
+    /// Sends concurrent distinct-32-region 190,850B FIP-107 PoSt payloads over VPC HTTP to
+    /// `--target-observe` while alternating A/B and B/A paired mixed workload timings.
+    BenchA10Remote {
+        /// Comma-separated `/sync/post-observe` base URLs on isolated drill nodes (e.g. `http://172.31.x.x:9090`).
+        #[arg(long)]
+        observe_peers: String,
+        /// Number of alternating A/B + B/A pairs to run.
+        #[arg(long, default_value_t = 4)]
+        pairs: usize,
+        /// Number of distinct 190,850B PoSt responses per audit arm.
+        #[arg(long, default_value_t = 24)]
+        responses: usize,
+    },
 }
 
 async fn write_secret_file(path: &PathBuf, contents: &str) -> Result<()> {
@@ -1335,6 +1349,231 @@ async fn main() -> Result<()> {
             if let Some(p) = producer {
                 p.shutdown().await;
             }
+        }
+        Commands::BenchA10Remote {
+            observe_peers,
+            pairs,
+            responses,
+        } => {
+            use fort_node::{
+                derive_fip107_region_indices, octary_hash8, FIP107_BODY_BYTES,
+                FIP107_OPENING_BYTES, FIP107_RESPONSE_BYTES,
+            };
+            let peers: Vec<String> = observe_peers
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if peers.is_empty() {
+                anyhow::bail!("--observe-peers must specify at least one isolated drill peer");
+            }
+            // Build a 16-region-level octary tree supporting 32 strictly distinct regions (64 MiB -> 16,384 regions).
+            const REGIONS: usize = 64;
+            let mut region_data = vec![[0u8; 4096]; REGIONS];
+            for (r, buf) in region_data.iter_mut().enumerate() {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = ((r * 37 + i * 13) & 0xFF) as u8;
+                }
+            }
+            let kp = PqKeypair::generate(SigAlg::MlDsa65)?;
+            let mut lvl: Vec<[u8; 32]> = Vec::with_capacity(REGIONS * 128);
+            for buf in &region_data {
+                for c in buf.chunks_exact(32) {
+                    lvl.push(c.try_into().unwrap());
+                }
+            }
+            // Build levels up to 2^30 equivalent (pad upper levels with deterministic zero sibling)
+            let mut levels: Vec<Vec<[u8; 32]>> = Vec::new();
+            let mut cur = lvl;
+            for _ in 0..10 {
+                let pad_to = cur.len().next_power_of_two().max(8);
+                let mut next = Vec::with_capacity((pad_to + 7) / 8);
+                for i in (0..cur.len()).step_by(8) {
+                    let mut ch = [[0u8; 32]; 8];
+                    for k in 0..8 {
+                        if i + k < cur.len() {
+                            ch[k] = cur[i + k];
+                        }
+                    }
+                    next.push(octary_hash8(&ch));
+                }
+                levels.push(cur);
+                cur = next;
+            }
+            let comm_r = cur[0];
+            let mk_sibs = |ri: u32| -> [u8; 55 * 32] {
+                let mut out = [0u8; 55 * 32];
+                let mut off = 0usize;
+                let pair_base = (ri / 4) as usize * 8;
+                let pair_pos = ((ri % 4) * 2) as usize;
+                for c in 0..8 {
+                    if c != pair_pos && c != pair_pos + 1 {
+                        if pair_base + c < levels[2].len() {
+                            out[off..off + 32].copy_from_slice(&levels[2][pair_base + c]);
+                        }
+                        off += 32;
+                    }
+                }
+                let mut idx = (ri / 4) as usize;
+                for lvl_i in 3..10 {
+                    let grp = (idx / 8) * 8;
+                    let pos = idx % 8;
+                    for c in 0..8 {
+                        if c != pos {
+                            if grp + c < levels[lvl_i].len() {
+                                out[off..off + 32].copy_from_slice(&levels[lvl_i][grp + c]);
+                            }
+                            off += 32;
+                        }
+                    }
+                    idx /= 8;
+                }
+                out
+            };
+
+            let mut payloads = Vec::with_capacity(responses);
+            for ep in 0..responses as u64 {
+                let seed = sha3_256(&[b"fort:a10:remote:".as_slice(), &ep.to_le_bytes()].concat());
+                let idxs = derive_fip107_region_indices(&seed, (REGIONS as u32) - 1)
+                    .ok_or_else(|| anyhow!("failed to derive 32 distinct regions"))?;
+                let mut body = vec![0u8; FIP107_BODY_BYTES];
+                body[0] = 0x01;
+                body[105..113].copy_from_slice(&ep.to_le_bytes());
+                body[117..149].copy_from_slice(&seed);
+                for (q, &ri) in idxs.iter().enumerate() {
+                    let off = 149 + q * FIP107_OPENING_BYTES;
+                    body[off..off + 4096].copy_from_slice(&region_data[ri as usize]);
+                    body[off + 4096..off + FIP107_OPENING_BYTES].copy_from_slice(&mk_sibs(ri));
+                }
+                let mut dig_in = b"fort:post:response:v2:".to_vec();
+                dig_in.extend_from_slice(&body);
+                let sig = kp.sign(&sha3_256(&dig_in))?;
+                let mut full = Vec::with_capacity(FIP107_RESPONSE_BYTES);
+                full.extend_from_slice(&body);
+                full.extend_from_slice(&sig);
+                payloads.push((idxs, full));
+            }
+
+            let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+            let http_get_lat = |url: String| {
+                let c = client.clone();
+                async move {
+                    let t0 = std::time::Instant::now();
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri(url)
+                        .body(Full::new(Bytes::new()))?;
+                    let resp = c.request(req).await?;
+                    let status = resp.status();
+                    let _ = resp.into_body().collect().await?;
+                    anyhow::ensure!(status.is_success(), "HTTP {status}");
+                    Ok::<u64, anyhow::Error>(t0.elapsed().as_micros() as u64)
+                }
+            };
+            let pct99 = |v: &mut Vec<u64>| -> u64 {
+                v.sort_unstable();
+                let r = ((v.len() * 99) + 99) / 100;
+                v[r.saturating_sub(1).min(v.len() - 1)]
+            };
+
+            let mut pass_pairs = 0usize;
+            for p_idx in 0..pairs {
+                let audit_first = p_idx % 2 == 1;
+                let run_probe_arm = |with_post: bool| {
+                    let peers = peers.clone();
+                    let c = client.clone();
+                    let payloads = &payloads;
+                    let pk = kp.pubkey.clone();
+                    async move {
+                        let feeder = if with_post {
+                            let peers_f = peers.clone();
+                            let c_f = c.clone();
+                            let bodies: Vec<Vec<u8>> = payloads
+                                .iter()
+                                .map(|(idxs, full)| {
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "response_bytes": full,
+                                        "provider_pubkey": pk,
+                                        "expected_comm_r": comm_r,
+                                        "region_indices": idxs,
+                                        "arrived_slot": 30,
+                                        "close_slot": 60,
+                                        "valid_opportunities": 24,
+                                        "required_opportunities": 18,
+                                    }))
+                                    .unwrap()
+                                })
+                                .collect();
+                            Some(tokio::spawn(async move {
+                                for (i, b) in bodies.into_iter().enumerate() {
+                                    let peer = &peers_f[i % peers_f.len()];
+                                    let req = Request::builder()
+                                        .method(Method::POST)
+                                        .uri(format!("{peer}/sync/post-observe"))
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(b)))
+                                        .unwrap();
+                                    let _ = c_f.request(req).await;
+                                }
+                            }))
+                        } else {
+                            None
+                        };
+
+                        let mut lats = Vec::with_capacity(60);
+                        let t_all = std::time::Instant::now();
+                        for i in 0..60usize {
+                            let peer = &peers[i % peers.len()];
+                            let us = http_get_lat(format!("{peer}/sync/checkpoint")).await?;
+                            lats.push(us);
+                        }
+                        let dur = t_all.elapsed();
+                        if let Some(h) = feeder {
+                            let _ = h.await;
+                        }
+                        Ok::<(Vec<u64>, std::time::Duration), anyhow::Error>((lats, dur))
+                    }
+                };
+
+                let (mut base_lats, base_dur, mut post_lats, post_dur) = if audit_first {
+                    let (pl, pd) = run_probe_arm(true).await?;
+                    let (bl, bd) = run_probe_arm(false).await?;
+                    (bl, bd, pl, pd)
+                } else {
+                    let (bl, bd) = run_probe_arm(false).await?;
+                    let (pl, pd) = run_probe_arm(true).await?;
+                    (bl, bd, pl, pd)
+                };
+                let bp99 = pct99(&mut base_lats) as f64;
+                let pp99 = pct99(&mut post_lats) as f64;
+                let br = 60.0 / base_dur.as_secs_f64();
+                let pr = 60.0 / post_dur.as_secs_f64();
+                let d_p99 = ((pp99 - bp99) / bp99) * 100.0;
+                let d_tps = ((br - pr) / br) * 100.0;
+                let ok = d_p99 <= 5.0 && d_tps <= 2.0;
+                if ok {
+                    pass_pairs += 1;
+                }
+                tracing::info!(
+                    pair = p_idx + 1,
+                    order = if audit_first { "B/A" } else { "A/B" },
+                    base_p99_us = bp99 as u64,
+                    post_p99_us = pp99 as u64,
+                    p99_delta_pct = format!("{d_p99:+.2}"),
+                    base_rps = format!("{br:.2}"),
+                    post_rps = format!("{pr:.2}"),
+                    rps_loss_pct = format!("{d_tps:+.2}"),
+                    within_target = ok,
+                    "A10 REMOTE PAIR"
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            for peer in &peers {
+                if let Ok(stats) = http_get_json(&format!("{peer}/sync/post-observe/stats")).await {
+                    tracing::info!(peer = %peer, stats = %stats, "A10 REMOTE STATS");
+                }
+            }
+            tracing::info!(pass_pairs, total_pairs = pairs, "A10 REMOTE SUMMARY");
         }
     }
 

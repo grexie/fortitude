@@ -474,6 +474,18 @@ pub trait StateProvider: Send + Sync {
     fn register_sponsor_budget(&self, _budget: SponsorBudget) -> Result<()> {
         bail!("sponsor budgets unsupported by this provider")
     }
+    /// Returns a live bottom-up SMT inclusion proof for `addr` inside `accounts_root` (`[A11]`).
+    fn prove_account_smt(&self, _addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        Ok(None)
+    }
+    /// Returns a live bottom-up SMT inclusion proof for `(contract, key)` inside `contract.storage_root` (`[A11]`).
+    fn prove_storage_smt(
+        &self,
+        _contract: &Address,
+        _key: &[u8],
+    ) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        Ok(None)
+    }
     /// Current versioned note-tree epoch (`[A07]`).
     fn note_tree_epoch(&self) -> u64 {
         self.get_chain_meta().map(|m| m.note_tree_epoch).unwrap_or(0)
@@ -1186,6 +1198,26 @@ impl StateProvider for MemoryStateProvider {
     fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
         self.inner.write().unwrap().sponsor_budgets.insert(budget.sponsor_id, budget);
         Ok(())
+    }
+
+    fn prove_account_smt(&self, addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        let guard = self.inner.read().unwrap();
+        if !guard.accounts.contains_key(addr) {
+            return Ok(None);
+        }
+        Ok(guard.accounts_trie.prove_hashed(&smt_key_hash(addr.as_bytes())))
+    }
+
+    fn prove_storage_smt(
+        &self,
+        contract: &Address,
+        key: &[u8],
+    ) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        let guard = self.inner.read().unwrap();
+        let Some(trie) = guard.storage_tries.get(contract) else {
+            return Ok(None);
+        };
+        Ok(trie.prove_kv(key))
     }
 
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
@@ -2948,6 +2980,18 @@ impl StateProvider for SqliteStateProvider {
         validator: &Address,
     ) -> Result<BTreeMap<u64, [u8; 32]>> {
         self.cache.get_signed_checkpoint_hashes(chain_id, validator)
+    }
+
+    fn prove_account_smt(&self, addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        self.cache.prove_account_smt(addr)
+    }
+
+    fn prove_storage_smt(
+        &self,
+        contract: &Address,
+        key: &[u8],
+    ) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        self.cache.prove_storage_smt(contract, key)
     }
 
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {

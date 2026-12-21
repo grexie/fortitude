@@ -226,6 +226,16 @@ pub async fn start_sync_server_with_upstream(
     let conn_sem = Arc::new(Semaphore::new(max_connections.max(16)));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let upstream = Arc::new(upstream_leader_peers);
+    // Opt-in isolated drill observation pipeline (`[A10]`): STRICTLY DISABLED by default on Chain 4080!
+    let post_pipe: Option<Arc<crate::post_pipeline::PostAuditPipeline>> =
+        if std::env::var("FORT_ENABLE_POST_OBSERVATION").ok().as_deref() == Some("1") {
+            Some(Arc::new(crate::post_pipeline::PostAuditPipeline::start(
+                crate::post_pipeline::DEFAULT_MAX_QUEUE_ITEMS,
+                crate::post_pipeline::DEFAULT_MAX_QUEUE_BYTES,
+            )))
+        } else {
+            None
+        };
 
     let join = tokio::spawn(async move {
         loop {
@@ -246,12 +256,14 @@ pub async fn start_sync_server_with_upstream(
                     let io = TokioIo::new(stream);
                     let node_c = node.clone();
                     let up_c = upstream.clone();
+                    let pipe_c = post_pipe.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let node = node_c.clone();
                             let up = up_c.clone();
-                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, node, up).await) }
+                            let pipe = pipe_c.clone();
+                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, node, up, pipe).await) }
                         });
                         let mut builder = http1::Builder::new();
                         builder.timer(hyper_util::rt::TokioTimer::new());
@@ -274,6 +286,7 @@ async fn handle_sync_req(
     req: Request<Incoming>,
     node: FortNode,
     upstream_leader_peers: Arc<Vec<String>>,
+    post_pipe: Option<Arc<crate::post_pipeline::PostAuditPipeline>>,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -519,6 +532,71 @@ async fn handle_sync_req(
         return match node.submit_tx(env) {
             Ok(hash) => json_resp(StatusCode::ACCEPTED, json!({ "tx_hash": hex::encode(hash) })),
             Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+        };
+    }
+
+    if method == Method::GET && path == "/sync/post-observe/stats" {
+        return match post_pipe {
+            Some(ref pipe) => json_resp(
+                StatusCode::OK,
+                serde_json::to_value(pipe.stats()).unwrap_or_else(|_| json!({})),
+            ),
+            None => json_resp(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "PoSt observation pipeline disabled" }),
+            ),
+        };
+    }
+
+    if method == Method::POST && path == "/sync/post-observe" {
+        let Some(ref pipe) = post_pipe else {
+            return json_resp(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "PoSt observation pipeline disabled" }),
+            );
+        };
+        let body = match Limited::new(req.into_body(), 1024 * 1024).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return json_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": "post-observe payload too large" }),
+                );
+            }
+        };
+        #[derive(serde::Deserialize)]
+        struct PostObserveReq {
+            response_bytes: Vec<u8>,
+            provider_pubkey: Vec<u8>,
+            expected_comm_r: Option<[u8; 32]>,
+            region_indices: Option<[u32; 32]>,
+            arrived_slot: u64,
+            close_slot: u64,
+            valid_opportunities: usize,
+            required_opportunities: usize,
+        }
+        let parsed: PostObserveReq = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("invalid post-observe request: {e}") }),
+                );
+            }
+        };
+        return match pipe.try_enqueue(crate::post_pipeline::PostVerifyJob {
+            response_bytes: parsed.response_bytes,
+            provider_pubkey: parsed.provider_pubkey,
+            expected_comm_r: parsed.expected_comm_r,
+            region_indices: parsed.region_indices,
+            arrived_slot: parsed.arrived_slot,
+            close_slot: parsed.close_slot,
+            valid_opportunities: parsed.valid_opportunities,
+            required_opportunities: parsed.required_opportunities,
+            enqueued_at: Some(std::time::Instant::now()),
+        }) {
+            Ok(digest) => json_resp(StatusCode::ACCEPTED, json!({ "digest": hex::encode(digest) })),
+            Err(e) => json_resp(StatusCode::TOO_MANY_REQUESTS, json!({ "error": e })),
         };
     }
 

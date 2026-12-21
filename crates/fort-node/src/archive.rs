@@ -747,3 +747,579 @@ pub fn verify_certified_archive_range_fresh(
     }
     Ok(manifest_digest)
 }
+
+// ================================================================================================
+// FIP-108 Deterministic Compression, Canonical 1,072B Manifest, Cauchy 6-of-10 & FIP-113 Helpers
+// ================================================================================================
+
+/// Compresses bytes using deterministic `gzip-deterministic-v1` (`mtime=0`, `os=255`, default level)
+/// so identical input bytes yield bit-for-bit identical compressed segments across hosts/runs (`[A11]`).
+pub fn compress_fip108_deterministic_v1(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = flate2::GzBuilder::new()
+        .mtime(0)
+        .operating_system(255)
+        .write(Vec::new(), Compression::default());
+    enc.write_all(raw)?;
+    Ok(enc.finish()?)
+}
+
+/// Decompresses a `gzip-deterministic-v1` segment with a strict output size cap (`[A11]`).
+pub fn decompress_fip108_deterministic_v1(gz: &[u8], max_uncompressed_bytes: usize) -> Result<Vec<u8>> {
+    let mut dec = GzDecoder::new(gz);
+    let mut out = Vec::new();
+    let mut limited = dec.by_ref().take((max_uncompressed_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut out)?;
+    if out.len() > max_uncompressed_bytes {
+        bail!(
+            "decompressed FIP-108 segment exceeds max_uncompressed_bytes ({max_uncompressed_bytes})"
+        );
+    }
+    Ok(out)
+}
+
+/// Computes the SHA3-256 FIP-108 v2 manifest digest over `b"fort:fip108:manifest:v2:" || body`.
+pub fn compute_fip108_manifest_digest(body: &[u8]) -> Result<[u8; 32]> {
+    if body.len() != 1072 {
+        bail!("FIP-108 manifest body must be exactly 1,072 bytes, got {}", body.len());
+    }
+    let mut pre = Vec::with_capacity(24 + 1072);
+    pre.extend_from_slice(b"fort:fip108:manifest:v2:");
+    pre.extend_from_slice(body);
+    Ok(fort_crypto::sha3_256(&pre))
+}
+
+/// Parameters for building a canonical 1,072-byte FIP-108 v2 `ArchiveSegmentManifest`.
+#[derive(Debug, Clone)]
+pub struct Fip108ManifestParams {
+    pub chain_id: u64,
+    pub genesis_hash: [u8; 32],
+    pub codec_version: u32,
+    /// `1` = `gzip-deterministic-v1`.
+    pub compression_id: u32,
+    pub start_height: u64,
+    pub end_height: u64,
+    pub first_block_hash: [u8; 32],
+    pub last_block_hash: [u8; 32],
+    pub end_roots: fort_state::StateRoots,
+    pub uncompressed_len: u64,
+    pub compressed_len: u64,
+    pub k: u16,
+    pub n: u16,
+    pub chunk_bytes: u32,
+    pub certified_checkpoint_height: u64,
+    pub certified_checkpoint_hash: [u8; 32],
+    pub segment_root: [u8; 32],
+    pub shard_roots: [[u8; 32]; 10],
+    pub assigned_providers: [[u8; 32]; 10],
+    pub sector_offsets: [u64; 10],
+}
+
+/// Encodes the exact 1,072-byte FIP-108 v2 `ArchiveSegmentManifest` body (`shard_roots=352`,
+/// `providers=672`, `offsets=992`).
+pub fn build_fip108_manifest_v2(p: &Fip108ManifestParams) -> Vec<u8> {
+    let mut b = Vec::with_capacity(1072);
+    b.extend_from_slice(&p.chain_id.to_le_bytes());
+    b.extend_from_slice(&p.genesis_hash);
+    b.extend_from_slice(&p.codec_version.to_le_bytes());
+    b.extend_from_slice(&p.compression_id.to_le_bytes());
+    b.extend_from_slice(&p.start_height.to_le_bytes());
+    b.extend_from_slice(&p.end_height.to_le_bytes());
+    b.extend_from_slice(&p.first_block_hash);
+    b.extend_from_slice(&p.last_block_hash);
+    b.extend_from_slice(&p.end_roots.state_root);
+    b.extend_from_slice(&p.end_roots.accounts_root);
+    b.extend_from_slice(&p.end_roots.note_root);
+    b.extend_from_slice(&p.end_roots.nullifier_root);
+    b.extend_from_slice(&p.uncompressed_len.to_le_bytes());
+    b.extend_from_slice(&p.compressed_len.to_le_bytes());
+    b.extend_from_slice(&p.k.to_le_bytes());
+    b.extend_from_slice(&p.n.to_le_bytes());
+    b.extend_from_slice(&p.chunk_bytes.to_le_bytes());
+    b.extend_from_slice(&p.certified_checkpoint_height.to_le_bytes());
+    b.extend_from_slice(&p.certified_checkpoint_hash);
+    b.extend_from_slice(&p.segment_root);
+    for r in &p.shard_roots {
+        b.extend_from_slice(r);
+    }
+    for prov in &p.assigned_providers {
+        b.extend_from_slice(prov);
+    }
+    for off in &p.sector_offsets {
+        b.extend_from_slice(&off.to_le_bytes());
+    }
+    debug_assert_eq!(b.len(), 1072);
+    b
+}
+
+#[inline]
+fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+#[inline]
+fn gf256_inv(a: u8) -> u8 {
+    let (mut r, mut base, mut exp) = (1u8, a, 254u8);
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            r = gf256_mul(r, base);
+        }
+        base = gf256_mul(base, base);
+        exp >>= 1;
+    }
+    r
+}
+
+fn cauchy_row_6(row_idx: usize) -> [u8; 6] {
+    let mut r = [0u8; 6];
+    if row_idx < 6 {
+        r[row_idx] = 1;
+    } else {
+        for c in 0..6 {
+            r[c] = gf256_inv(((row_idx + 1) ^ (16 + c)) as u8);
+        }
+    }
+    r
+}
+
+/// Systematic Cauchy Reed-Solomon encoder (`k = 6`, `n = 10`) over GF(256) (`[A11]`, `[A12]`).
+pub fn cauchy_encode_6_10(data: &[Vec<u8>; 6]) -> [Vec<u8>; 10] {
+    let len = data[0].len();
+    std::array::from_fn(|row| {
+        if row < 6 {
+            return data[row].clone();
+        }
+        let coef = cauchy_row_6(row);
+        let mut out = vec![0u8; len];
+        for i in 0..len {
+            let mut v = 0u8;
+            for c in 0..6 {
+                v ^= gf256_mul(coef[c], data[c][i]);
+            }
+            out[i] = v;
+        }
+        out
+    })
+}
+
+/// Systematic Cauchy Reed-Solomon decoder (`k = 6`, `n = 10`) over GF(256) (`[A11]`, `[A12]`).
+pub fn cauchy_decode_6_10(surviving: &[(usize, Vec<u8>)]) -> Result<[Vec<u8>; 6]> {
+    if surviving.len() < 6 {
+        bail!("need at least 6 distinct surviving shards, got {}", surviving.len());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut picked = Vec::with_capacity(6);
+    for (idx, bytes) in surviving {
+        if *idx < 10 && seen.insert(*idx) {
+            picked.push((*idx, bytes.as_slice()));
+            if picked.len() == 6 {
+                break;
+            }
+        }
+    }
+    if picked.len() < 6 {
+        bail!("need 6 distinct valid shard indices in 0..10");
+    }
+    let len = picked[0].1.len();
+    for &(_, s) in &picked[1..] {
+        if s.len() != len {
+            bail!("surviving shard lengths differ");
+        }
+    }
+    let mut a: [[u8; 6]; 6] = std::array::from_fn(|r| cauchy_row_6(picked[r].0));
+    let mut inv = [[0u8; 6]; 6];
+    for i in 0..6 {
+        inv[i][i] = 1;
+    }
+    for col in 0..6 {
+        let pivot = (col..6)
+            .find(|&r| a[r][col] != 0)
+            .ok_or_else(|| anyhow!("singular Cauchy matrix"))?;
+        a.swap(col, pivot);
+        inv.swap(col, pivot);
+        let f = gf256_inv(a[col][col]);
+        for j in 0..6 {
+            a[col][j] = gf256_mul(a[col][j], f);
+            inv[col][j] = gf256_mul(inv[col][j], f);
+        }
+        for r in 0..6 {
+            if r != col && a[r][col] != 0 {
+                let d = a[r][col];
+                for j in 0..6 {
+                    a[r][j] ^= gf256_mul(d, a[col][j]);
+                    inv[r][j] ^= gf256_mul(d, inv[col][j]);
+                }
+            }
+        }
+    }
+    Ok(std::array::from_fn(|c| {
+        let mut out = vec![0u8; len];
+        for i in 0..len {
+            let mut v = 0u8;
+            for r in 0..6 {
+                v ^= gf256_mul(inv[c][r], picked[r].1[i]);
+            }
+            out[i] = v;
+        }
+        out
+    }))
+}
+
+/// Computes the FIP-113 chunk Merkle root (`fort:fip113:lf:` / `fort:fip113:nd1:`) and leaf hashes.
+pub fn fip113_merkle_root_chunks(data: &[u8], chunk_size: usize) -> ([u8; 32], Vec<[u8; 32]>) {
+    let leaves: Vec<[u8; 32]> = data
+        .chunks(chunk_size)
+        .map(|c| {
+            let mut b = Vec::with_capacity(16 + c.len());
+            b.extend_from_slice(b"fort:fip113:lf:");
+            b.extend_from_slice(c);
+            fort_crypto::sha3_256(&b)
+        })
+        .collect();
+    if leaves.is_empty() {
+        return ([0u8; 32], leaves);
+    }
+    let mut level = leaves.clone();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut i = 0;
+        while i < level.len() {
+            let l = level[i];
+            let r = if i + 1 < level.len() { level[i + 1] } else { l };
+            let mut b = Vec::with_capacity(80);
+            b.extend_from_slice(b"fort:fip113:nd1:");
+            b.extend_from_slice(&l);
+            b.extend_from_slice(&r);
+            next.push(fort_crypto::sha3_256(&b));
+            i += 2;
+        }
+        level = next;
+    }
+    (level[0], leaves)
+}
+
+/// Builds a bottom-up FIP-113 chunk Merkle inclusion proof for leaf index `idx`.
+pub fn fip113_build_chunk_proof(leaves: &[[u8; 32]], mut idx: usize) -> Vec<(bool, [u8; 32])> {
+    let mut level = leaves.to_vec();
+    let mut proof = Vec::new();
+    while level.len() > 1 {
+        let is_right = (idx & 1) == 0;
+        let sib = if is_right {
+            if idx + 1 < level.len() { level[idx + 1] } else { level[idx] }
+        } else {
+            level[idx - 1]
+        };
+        proof.push((is_right, sib));
+        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut i = 0;
+        while i < level.len() {
+            let l = level[i];
+            let r = if i + 1 < level.len() { level[i + 1] } else { l };
+            let mut b = Vec::with_capacity(80);
+            b.extend_from_slice(b"fort:fip113:nd1:");
+            b.extend_from_slice(&l);
+            b.extend_from_slice(&r);
+            next.push(fort_crypto::sha3_256(&b));
+            i += 2;
+        }
+        level = next;
+        idx /= 2;
+    }
+    proof
+}
+
+// ================================================================================================
+// FIP-108 + FIP-111 Durable Archive Repair Coordinator, Pruning Floor & Appeals (`[A12]`)
+// ================================================================================================
+
+/// Canonical state namespace for durable FIP-111 archive repair & appeal records.
+pub fn fip111_repair_registry_address() -> fort_crypto::Address {
+    fort_crypto::Address(fort_crypto::sha3_256(b"fort:fip111:repair-registry:v2"))
+}
+
+/// Verified shard placement attributed to a distinct provider & endpoint (`[A12]`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct VerifiedShardPlacement {
+    pub shard_index: u16,
+    pub provider_id: [u8; 32],
+    pub provider_pubkey: Vec<u8>,
+    pub endpoint_url: String,
+    pub shard_root: [u8; 32],
+    pub verified_epoch: u64,
+    pub seal_confirm_sig: Option<Vec<u8>>,
+}
+
+/// Signed seal confirmation produced by a spare provider after writing & fsyncing a repaired shard.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ShardSealConfirmation {
+    pub segment_id: [u8; 32],
+    pub shard_index: u16,
+    pub provider_id: [u8; 32],
+    pub shard_root: [u8; 32],
+    pub sealed_epoch: u64,
+    pub signature: Vec<u8>,
+}
+
+impl ShardSealConfirmation {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut b = Vec::with_capacity(28 + 32 + 2 + 32 + 32 + 8);
+        b.extend_from_slice(b"fort:fip111:repair-confirm:v1:");
+        b.extend_from_slice(&self.segment_id);
+        b.extend_from_slice(&self.shard_index.to_le_bytes());
+        b.extend_from_slice(&self.provider_id);
+        b.extend_from_slice(&self.shard_root);
+        b.extend_from_slice(&self.sealed_epoch.to_le_bytes());
+        fort_crypto::sha3_256(&b)
+    }
+
+    pub fn verify(&self, pubkey: &[u8]) -> bool {
+        fort_crypto::verify_signature(
+            fort_crypto::SigAlg::MlDsa65,
+            pubkey,
+            &self.digest(),
+            &self.signature,
+        )
+    }
+}
+
+/// Pruning floor state persisted atomically across restart (`[A12]`).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum PruningFloorState {
+    HaltedBelowVerifiedFloor,
+    PruningAllowed,
+}
+
+/// Recorded repair job tracking loss detection, failed provider, spare replacement, and deadline.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ShardRepairJob {
+    pub segment_id: [u8; 32],
+    pub shard_index: u16,
+    pub failed_provider_id: [u8; 32],
+    pub spare_provider_id: [u8; 32],
+    pub detected_epoch: u64,
+    pub deadline_epoch: u64,
+    pub completed_epoch: Option<u64>,
+    pub repair_confirm_digest: [u8; 32],
+}
+
+/// Dual-signed, bounds-checked, restart-persisted FIP-111 `AppealRecord` (`fort:fip111:appeal:v2:`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ArchiveAppealRecord {
+    pub challenge_id: [u8; 32],
+    pub challenger_pubkey: Vec<u8>,
+    pub provider_pubkey: Vec<u8>,
+    pub shard_index: u16,
+    pub shard_len: u64,
+    pub range_offset: u64,
+    pub range_len: u64,
+    pub request_epoch: u64,
+    pub deadline_epoch: u64,
+    pub response_digest: [u8; 32],
+    pub recorded_outcome: String,
+    pub challenger_sig: Vec<u8>,
+    pub provider_sig: Vec<u8>,
+}
+
+impl ArchiveAppealRecord {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut b = Vec::with_capacity(24 + 32 + 2 + 40 + 32 + self.recorded_outcome.len());
+        b.extend_from_slice(b"fort:fip111:appeal:v2:");
+        b.extend_from_slice(&self.challenge_id);
+        b.extend_from_slice(&self.shard_index.to_le_bytes());
+        b.extend_from_slice(&self.shard_len.to_le_bytes());
+        b.extend_from_slice(&self.range_offset.to_le_bytes());
+        b.extend_from_slice(&self.range_len.to_le_bytes());
+        b.extend_from_slice(&self.request_epoch.to_le_bytes());
+        b.extend_from_slice(&self.deadline_epoch.to_le_bytes());
+        b.extend_from_slice(&self.response_digest);
+        b.extend_from_slice(self.recorded_outcome.as_bytes());
+        fort_crypto::sha3_256(&b)
+    }
+
+    pub fn verify_bounds_and_sigs(&self) -> bool {
+        if self.range_len == 0 || self.deadline_epoch < self.request_epoch {
+            return false;
+        }
+        let Some(end) = self.range_offset.checked_add(self.range_len) else {
+            return false;
+        };
+        if end > self.shard_len {
+            return false;
+        }
+        let d = self.digest();
+        fort_crypto::verify_signature(
+            fort_crypto::SigAlg::MlDsa65,
+            &self.challenger_pubkey,
+            &d,
+            &self.challenger_sig,
+        ) && fort_crypto::verify_signature(
+            fort_crypto::SigAlg::MlDsa65,
+            &self.provider_pubkey,
+            &d,
+            &self.provider_sig,
+        )
+    }
+}
+
+/// Durable coordinator persisting verified shard placements, repair jobs, pruning floor state,
+/// and dual-signed appeals atomically in `Arc<dyn StateProvider>` (`[A12]`).
+pub struct ArchiveRepairCoordinator {
+    provider: Arc<dyn fort_state::StateProvider>,
+    reg_addr: fort_crypto::Address,
+}
+
+impl ArchiveRepairCoordinator {
+    pub fn new(provider: Arc<dyn fort_state::StateProvider>) -> Self {
+        Self {
+            provider,
+            reg_addr: fip111_repair_registry_address(),
+        }
+    }
+
+    fn seg_key(prefix: &[u8], seg_id: &[u8; 32]) -> Vec<u8> {
+        let mut k = Vec::with_capacity(prefix.len() + 32);
+        k.extend_from_slice(prefix);
+        k.extend_from_slice(seg_id);
+        k
+    }
+
+    pub fn save_placements(
+        &self,
+        segment_id: &[u8; 32],
+        placements: &[VerifiedShardPlacement],
+        min_k: usize,
+    ) -> Result<PruningFloorState> {
+        let mut distinct_indices = std::collections::BTreeSet::new();
+        for p in placements {
+            distinct_indices.insert(p.shard_index);
+        }
+        let state = if distinct_indices.len() < min_k {
+            PruningFloorState::HaltedBelowVerifiedFloor
+        } else {
+            PruningFloorState::PruningAllowed
+        };
+        let mut batch = fort_state::StateWriteBatch::default();
+        batch.storage.insert(
+            (self.reg_addr, Self::seg_key(b"pl:", segment_id)),
+            Some(serde_json::to_vec(placements)?),
+        );
+        batch.storage.insert(
+            (self.reg_addr, Self::seg_key(b"fl:", segment_id)),
+            Some(serde_json::to_vec(&state)?),
+        );
+        self.provider.commit_batch(batch)?;
+        Ok(state)
+    }
+
+    pub fn load_placements(&self, segment_id: &[u8; 32]) -> Result<Vec<VerifiedShardPlacement>> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::seg_key(b"pl:", segment_id))?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    pub fn load_pruning_floor(&self, segment_id: &[u8; 32]) -> Result<PruningFloorState> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::seg_key(b"fl:", segment_id))?
+        else {
+            return Ok(PruningFloorState::HaltedBelowVerifiedFloor);
+        };
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    pub fn record_repair_job(&self, job: &ShardRepairJob) -> Result<()> {
+        if let Some(done) = job.completed_epoch {
+            if done > job.deadline_epoch {
+                bail!("repair job completed past deadline_epoch");
+            }
+        }
+        let mut k = Self::seg_key(b"rj:", &job.segment_id);
+        k.extend_from_slice(&job.shard_index.to_le_bytes());
+        let mut batch = fort_state::StateWriteBatch::default();
+        batch.storage.insert((self.reg_addr, k), Some(serde_json::to_vec(job)?));
+        self.provider.commit_batch(batch)?;
+        Ok(())
+    }
+
+    pub fn load_repair_job(&self, segment_id: &[u8; 32], shard_index: u16) -> Result<Option<ShardRepairJob>> {
+        let mut k = Self::seg_key(b"rj:", segment_id);
+        k.extend_from_slice(&shard_index.to_le_bytes());
+        let Some(raw) = self.provider.get_storage(&self.reg_addr, &k)? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&raw)?))
+    }
+
+    pub fn record_appeal(&self, appeal: &ArchiveAppealRecord) -> Result<()> {
+        if !appeal.verify_bounds_and_sigs() {
+            bail!("AppealRecord rejected: invalid bounds, deadline, or dual ML-DSA-65 signatures");
+        }
+        let mut batch = fort_state::StateWriteBatch::default();
+        batch.storage.insert(
+            (self.reg_addr, Self::seg_key(b"ap:", &appeal.challenge_id)),
+            Some(serde_json::to_vec(appeal)?),
+        );
+        self.provider.commit_batch(batch)?;
+        Ok(())
+    }
+
+    pub fn load_appeal(&self, challenge_id: &[u8; 32]) -> Result<Option<ArchiveAppealRecord>> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::seg_key(b"ap:", challenge_id))?
+        else {
+            return Ok(None);
+        };
+        let rec: ArchiveAppealRecord = serde_json::from_slice(&raw)?;
+        if !rec.verify_bounds_and_sigs() {
+            bail!("persisted AppealRecord failed integrity verification");
+        }
+        Ok(Some(rec))
+    }
+
+    /// Refuses raw-file pruning unless persisted floor is `PruningAllowed` AND verified count >= `min_k`.
+    pub fn try_prune_raw_dir(
+        &self,
+        segment_id: &[u8; 32],
+        raw_dir: &std::path::Path,
+        min_k: usize,
+    ) -> Result<usize> {
+        let floor = self.load_pruning_floor(segment_id)?;
+        if floor != PruningFloorState::PruningAllowed {
+            bail!("pruning refused: segment floor state is {:?}", floor);
+        }
+        let placements = self.load_placements(segment_id)?;
+        let distinct_indices: std::collections::BTreeSet<u16> =
+            placements.iter().map(|p| p.shard_index).collect();
+        if distinct_indices.len() < min_k {
+            bail!(
+                "pruning refused: only {} distinct verified shards (< {min_k})",
+                distinct_indices.len()
+            );
+        }
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(raw_dir)? {
+            let p = entry?.path();
+            if p.is_file() {
+                std::fs::remove_file(&p)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}

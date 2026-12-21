@@ -207,6 +207,11 @@ struct StatusResponse {
     history_synced_floor: u64,
     certificates_count: u64,
     certificates_complete: bool,
+    block_range_start: u64,
+    block_range_end: u64,
+    earliest_certificate_height: Option<u64>,
+    latest_certificate_height: Option<u64>,
+    certificates_reconciled_at_height: u64,
     durable_signer: bool,
     note_tree_epoch: u64,
     slot_ms: u64,
@@ -427,10 +432,21 @@ async fn handle_request(
                 StatusCode::OK,
                 {
                     let finalized_h = node.finalized_height();
-                    let cert_count = node
+                    let height = node.latest_height();
+                    let floor = node.history_synced_floor();
+                    let (cert_first_page, cert_count) = node
                         .list_finality_certificate_heights_paged(0, 1)
-                        .map(|(_, total)| total)
-                        .unwrap_or(0);
+                        .unwrap_or_default();
+                    let earliest_cert_h = cert_first_page.first().copied();
+                    let latest_cert_h = if cert_count == 0 {
+                        None
+                    } else if cert_count == 1 {
+                        earliest_cert_h
+                    } else {
+                        node.list_finality_certificate_heights_paged(0, cert_count as usize)
+                            .ok()
+                            .and_then(|(all, _)| all.last().copied())
+                    };
                     let certs_complete = if finalized_h == 0 {
                         true
                     } else {
@@ -442,12 +458,17 @@ async fn handle_request(
                         protocol_version: next_params.protocol_version,
                         shielded_only: next_params.shielded_only,
                         shielded_proposer_tips: next_params.shielded_proposer_tips,
-                        height: node.latest_height(),
+                        height,
                         finalized_height: finalized_h,
                         history_complete: node.is_history_complete(),
-                        history_synced_floor: node.history_synced_floor(),
+                        history_synced_floor: floor,
                         certificates_count: cert_count,
                         certificates_complete: certs_complete,
+                        block_range_start: if height == 0 { 0 } else { floor.max(1) },
+                        block_range_end: height,
+                        earliest_certificate_height: earliest_cert_h,
+                        latest_certificate_height: latest_cert_h,
+                        certificates_reconciled_at_height: finalized_h,
                         durable_signer: node.is_durable_signer(),
                         note_tree_epoch: node.note_tree_epoch(),
                         slot_ms: node.slot_interval().as_millis() as u64,
