@@ -1397,6 +1397,7 @@ dependencies = [
  "fort-vm",
  "fort-zk",
  "hex",
+ "rayon",
  "risc0-binfmt",
  "risc0-zkos-v1compat",
  "risc0-zkvm",

@@ -511,6 +511,7 @@ pub mod local {
     use std::path::Path;
     pub struct Runner {
         inner: ExternalProver,
+        pub(super) segment_po2: u32,
         pub(super) path: std::path::PathBuf,
         pub(super) elf: Vec<u8>,
         pub(super) id: Digest,
@@ -527,29 +528,37 @@ pub mod local {
             let (elf, id) = image(user)?;
             ensure!(id == approved);
             Ok(Self {
+                segment_po2: 17,
                 path: executable.to_owned(),
                 inner: ExternalProver::new("local", executable),
                 elf,
                 id,
             })
         }
-        pub(super) fn env(p: &Prepared) -> Result<ExecutorEnv<'static>> {
+        /// Change only the execution split. The approved program, proof
+        /// options, global cycle cap and final receipt checks are unchanged.
+        pub fn with_segment_limit(mut self, po2: u32) -> Result<Self> {
+            ensure!((17..=20).contains(&po2), "segment exponent outside 17..20");
+            self.segment_po2 = po2;
+            Ok(self)
+        }
+        pub(super) fn env(&self, p: &Prepared) -> Result<ExecutorEnv<'static>> {
             ExecutorEnv::builder()
-                .segment_limit_po2(17)
+                .segment_limit_po2(self.segment_po2)
                 .session_limit(Some((p.count as u64) << 30))
                 .write_slice(&p.statements)
                 .build()
         }
         /// Diagnostic only. An execution transcript can never authorize storage.
         pub fn execute(&self, p: &Prepared) -> Result<u64> {
-            let session = self.inner.execute(Self::env(p)?, &self.elf)?;
+            let session = self.inner.execute(self.env(p)?, &self.elf)?;
             ensure!(session.exit_code == ExitCode::Halted(0) && session.journal.bytes == p.journal);
             Ok(session.cycles())
         }
         pub fn prove(&self, p: &Prepared) -> Result<Receipt> {
             let receipt = self
                 .inner
-                .prove_with_opts(Self::env(p)?, &self.elf, &ProverOpts::succinct())?
+                .prove_with_opts(self.env(p)?, &self.elf, &ProverOpts::succinct())?
                 .receipt;
             check_seal(self.id, p.journal, &receipt)?;
             Ok(receipt)

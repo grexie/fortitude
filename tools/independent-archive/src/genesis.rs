@@ -260,14 +260,49 @@ fn transition(d: &Decoded<'_>) -> Result<FullStateSnapshot> {
     Ok(db.export_snapshot()?)
 }
 
+/// Disjoint serialized byte charges. Compression is joint for block metadata
+/// and the terminal certificate, so attributing separate compressed lengths
+/// to their components would misstate the actual artifact size.
+#[derive(serde::Serialize, Debug)]
+pub struct Charges {
+    pub genesis_header: usize,
+    pub funded_notes: usize,
+    pub framing: usize,
+    pub labels: usize,
+    pub earlier_certificates: usize,
+    pub block_metadata_with_terminal_certificate: usize,
+    pub payment_fields: usize,
+    pub encrypted_outputs: usize,
+    pub witness_digests: usize,
+    pub index_and_pins: usize,
+}
+impl Charges {
+    pub fn total(&self) -> usize {
+        self.genesis_header
+            + self.funded_notes
+            + self.framing
+            + self.labels
+            + self.earlier_certificates
+            + self.block_metadata_with_terminal_certificate
+            + self.payment_fields
+            + self.encrypted_outputs
+            + self.witness_digests
+            + self.index_and_pins
+    }
+}
+
 /// Measurement only. Contains no reusable authorization or mutable entry point.
 pub struct Candidate {
+    charges: Charges,
     bytes: Vec<u8>,
     pin: Hash,
     height: u64,
     count: usize,
 }
 impl Candidate {
+    pub fn charges(&self) -> &Charges {
+        &self.charges
+    }
     pub fn pin(&self) -> Hash {
         self.pin
     }
@@ -311,16 +346,49 @@ pub fn candidate(
     let mut bytes = START.to_vec();
     let raw = serde_json::to_vec(earlier)?;
     ensure!(raw.len() <= MAX_META);
-    for part in [boot, serde_json::to_vec(trust)?, compress(&raw)?] {
+    let labels = serde_json::to_vec(trust)?;
+    let prior = compress(&raw)?;
+    // The same sizes are enforced by bootstrap decoding and inspect().
+    // Each payment includes two 1,268-byte encrypted outputs. Their
+    // commitments are part of the public payment fields.
+    let funded_notes = notes.len() * 1300;
+    let frame_header = MAGIC.len() + 2 * 4;
+    let metadata = u32::from_le_bytes(
+        p.history
+            .get(frame_header - 4..frame_header)
+            .context("truncated history")?
+            .try_into()?,
+    ) as usize;
+    let charges = Charges {
+        genesis_header: boot
+            .len()
+            .checked_sub(funded_notes)
+            .context("bootstrap length")?,
+        funded_notes,
+        framing: START.len() + 3 * 4 + frame_header,
+        labels: labels.len(),
+        earlier_certificates: prior.len(),
+        block_metadata_with_terminal_certificate: metadata,
+        payment_fields: (BODY - 2 * 1268) * p.count,
+        encrypted_outputs: 2 * 1268 * p.count,
+        witness_digests: 32 * p.count,
+        index_and_pins: EXTRA,
+    };
+    for part in [boot, labels, prior] {
         bytes.extend(u32::try_from(part.len())?.to_le_bytes());
         bytes.extend(part);
     }
     bytes.extend(&p.history);
+    ensure!(
+        charges.total() == bytes.len() + EXTRA,
+        "archive accounting mismatch"
+    );
     let height = trust.end_height;
     let d = decode_bundle(pin, height, &bytes)?;
     ensure!(d.journal == p.journal && d.seal.is_empty());
     transition(&d)?;
     Ok(Candidate {
+        charges,
         bytes,
         pin,
         height,

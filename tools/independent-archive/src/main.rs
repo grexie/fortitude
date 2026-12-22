@@ -101,6 +101,10 @@ fn main() -> Result<()> {
         let plan = genesis::candidate(&p, &trust, &notes, &earlier)?;
         println!("Original-proof preflight only. Funded genesis pin {} height {} charged before seal {} remaining allowance {}",hex::encode(plan.pin()),trust.end_height,plan.charged_before_receipt(),plan.allowance());
         if op == "budget" {
+            println!(
+                "before_seal_bytes {}",
+                serde_json::to_string(plan.charges())?
+            );
             return Ok(());
         }
         Some(plan)
@@ -120,6 +124,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let runner = Runner::new(Path::new(&rest[2]), &read(&rest[1], 16 << 20)?, id)?;
+    let runner = match std::env::var_os("FORT_SEGMENT_PO2") {
+        None => runner,
+        Some(v) => runner.with_segment_limit(v.to_str().context("invalid exponent")?.parse()?)?,
+    };
     if op == "resume" {
         let dst = Path::new(&rest[5]);
         ensure!(!dst.try_exists()?, "destination exists");

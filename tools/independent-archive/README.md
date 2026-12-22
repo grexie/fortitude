@@ -61,7 +61,7 @@ do
 done
 ```
 
-`budget` rechecks all original proofs and compares reconstructed state with the signed history. It reports the remaining receipt allowance. `execute` measures the guest, with no proof generation. The tests exercise three independent in-memory node instances, decryption of both outputs per payment, differential verification, replay from public genesis and malformed data rejection. The 80 MiB public input limit, 8 MiB decompression limits and 2 MiB receipt limit apply separately.
+`budget` rechecks all original proofs and compares reconstructed state with the signed history. It reports the remaining receipt allowance and a disjoint byte breakdown. The sum includes all funded notes, certificates and external pins. `execute` measures the guest, with no proof generation. The tests exercise three independent in-memory node instances, decryption of both outputs per payment, differential verification, replay from public genesis and malformed data rejection. The 80 MiB public input limit, 8 MiB decompression limits and 2 MiB receipt limit apply separately.
 
 ## Prove and resume
 
@@ -76,7 +76,7 @@ mkdir -m 700 "$PWD/work"
 
 The prover records exactly one execution, checks its exit and journal, and stores ordered, hashed segments. Separate executions of the same input can have incompatible intermediate machine states. Reusing only the prefix and rerunning the guest failed the real join test. The corrected path verifies each segment, lifts it to a succinct receipt and joins it to the previous verified prefix. A checkpoint is bound to the execution manifest and is always reverified on restart. The final complete receipt must pass the ordinary pinned-image and ordered-journal checks. This sequential path favors bounded progress over speed. Do not supply an untrusted scratch directory or share it between writers.
 
-Each prover segment is limited to 2^17 cycles including overhead. The local execution file defaults to 4 GiB per job. Set `FORT_PROVER_SPOOL_GIB` to an integer from 1 through 32 to select a different private working-space cap. At most 524,288 segments are supported. Stop on exhausted space or failed verification. No temporary execution data or partial receipt belongs in a wallet archive.
+Each prover segment defaults to 2^17 cycles including overhead. The offline client accepts `FORT_SEGMENT_PO2` from 17 through 20. Each split has its own work directory. Keep the default on constrained hardware. An execution at 2^20 does not establish sufficient memory to prove at that setting. The local execution file defaults to 4 GiB per job. Set `FORT_PROVER_SPOOL_GIB` to an integer from 1 through 32 to select a different private working-space cap. At most 524,288 segments are supported. Stop on exhausted space or failed verification. No temporary execution data or partial receipt belongs in a wallet archive.
 
 For a complete receipt exported separately by the harness, `calibrate PINS SOURCE_DIR IMAGE_ID RECEIPT NEW_BUNDLE` verifies and combines the parts. A clean process with only the resulting bundle and the independent reader arguments can run the following checks.
 
@@ -87,4 +87,34 @@ For a complete receipt exported separately by the harness, `calibrate PINS SOURC
 
 The first command allows measurement of a genuine small proof. The second also enforces the storage limit. The small two-payment fixture must fail the second check even if its proof is correct. Neither command grants production clearance.
 
-For the original-proof baseline run `FORT_ROUNDS=40 cargo test --release --locked --features prove --lib sustained_v6 -- --ignored --nocapture`. This uses three local SQLite databases with signed checkpoints, 32 new payments per block, and a fresh cold database with zero retained payload. It measures a serial pipeline on one machine. Sustained network throughput, graph privacy and cryptographic assurance require separate evidence, including review of [Winterfell's privacy caveat](https://github.com/facebook/winterfell), Fortitude's blinding, public metadata, guest dependencies and recursive composition.
+## Throughput experiments
+
+[Throughput results and test limits](THROUGHPUT.md) separate the local V6 control, the prover and the cost of replay. For the original-proof baseline run the following from this directory.
+
+```sh
+for workers in 1 8
+do
+  FORT_ROUNDS=40 FORT_BLOCK_WIDTH=32 FORT_WALLET_WORKERS=$workers \
+    cargo test --release --locked --features prove --lib tests::sustained_v6 -- --ignored --exact --nocapture
+done
+for width in 10 52 86 100
+do
+  FORT_ROUNDS=10 FORT_BLOCK_WIDTH=$width FORT_WALLET_WORKERS=8 \
+    cargo test --release --locked --features prove --lib tests::sustained_v6 -- --ignored --exact --nocapture
+done
+```
+
+Repeat the width loop with `FORT_ISOLATE=1` to finish wallet work before timing each block. This disables overlap, keeps parallel wallet generation and records per-block timings for each stage of leader service and fresh-node replay. The total wall rate in this mode includes the sequential wallet and node stages. Use the isolated timing rows for attribution only.
+
+Use 1 to 8 workers, 1 to 128 payments per block and 1 to 128 blocks, with at most 4,096 payments in total. One worker runs serially. With several workers, the harness overlaps the next block's wallet proofs with application of the previous block by the followers. It admits only finished transactions. The control uses three SQLite stores with signed checkpoints, then a fresh cold database with no payload cache. Development machines simulate separate wallets in one address space. These tests provide no process isolation, network delay, slot pacing or graph privacy evidence.
+
+To reproduce the optimized guest build, append `--config 'profile.release.opt-level=3'` to the guest cargo build command above, use a fresh guest target directory and compute its own image ID. Keep the pinned reader input separate from the archive. To compare execution splits, run `resume` with a zero step limit and a separate private work directory. To measure prefix extension repeat with a one-step limit twice, then zero to recheck the saved prefix. A prefix can never count as a completed proof.
+
+For the load comparison use the [public Base count series](https://api.growthepie.com/v1/metrics/chains/base/txcount.json). Keep the dated JSON and its digest with the result. A later download gives a different window. The calculator reads a local file, assumes the caller has checked the source and never grants release clearance.
+
+```sh
+python3 -B -m unittest test_throughput
+python3 throughput.py base-count.json 37.384 130 150 214 250
+```
+
+Sustained network throughput, graph privacy and cryptographic assurance require separate evidence, including review of [Winterfell's privacy caveat](https://github.com/facebook/winterfell), Fortitude's blinding, public metadata, guest dependencies and recursive composition.

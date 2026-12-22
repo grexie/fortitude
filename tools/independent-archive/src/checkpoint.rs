@@ -91,6 +91,32 @@ struct Tape {
     cycles: u64,
     parts: Vec<(u32, u32, Hash)>,
 }
+// Changing the split changes the execution tape. Keep existing 2^17
+// checkpoints readable, and never use their prefixes with a new tape.
+fn spool_name(po2: u32, id: risc0_zkvm::Digest, journal: Hash) -> String {
+    let suffix = if po2 == 17 {
+        String::new()
+    } else {
+        format!("-p{po2}")
+    };
+    format!("fort-r0-v2{suffix}-{id}-{}", hex::encode(journal))
+}
+
+#[test]
+fn spool_names_preserve_previous_work_and_isolate_splits() {
+    let id = risc0_zkvm::Digest::from([7u8; 32]);
+    let j = [5; 32];
+    assert_eq!(
+        spool_name(17, id, j),
+        format!("fort-r0-v2-{id}-{}", hex::encode(j))
+    );
+    let distinct = (17..=20)
+        .map(|s| spool_name(s, id, j))
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(distinct.len(), 4);
+    assert_ne!(spool_name(18, id, j), spool_name(18, id, [4; 32]));
+}
+
 impl Runner {
     fn tape(&self, p: &Prepared, dir: &Path) -> Result<(Tape, File)> {
         let cap = spool_limit()?;
@@ -131,7 +157,7 @@ impl Runner {
         let mut bytes = 0u64;
         let api = ApiClient::new_sub_process(&self.path)?;
         let session = api.execute(
-            &Self::env(p)?,
+            &self.env(p)?,
             Asset::Inline(self.elf.clone().into()),
             AssetRequest::Inline,
             |info, segment| {
@@ -171,7 +197,7 @@ impl Runner {
     /// Single writer in a local private scratch directory. Limit the number
     /// of *additional* proven segments. A zero limit checks existing progress.
     pub fn resume(&self, p: &Prepared, work: &Path, limit: usize) -> Result<Option<Receipt>> {
-        let name = format!("fort-r0-v2-{}-{}", self.id, hex::encode(p.journal));
+        let name = spool_name(self.segment_po2, self.id, p.journal);
         let dir = work.canonicalize()?.join(name);
         if !dir.try_exists()? {
             fs::create_dir(&dir)?;

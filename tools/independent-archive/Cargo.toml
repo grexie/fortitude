@@ -29,6 +29,7 @@ fort-vm = { path = "../../crates/fort-vm" }
 prove = ["risc0-zkvm/client"]
 
 [dev-dependencies]
+rayon = "1.12"
 winterfell = "=0.13.1"
 tokio = {version="1",features=["full"]}
 

@@ -19,10 +19,11 @@ fn distribution(label: &str, mut values: Vec<u128>) {
     values.sort_unstable();
     let n = values.len();
     eprintln!(
-        "stage={label} n={n} total_us={} median_us={} p95_us={} max_us={}",
+        "stage={label} n={n} total_us={} median_us={} p95_us={} p99_us={} max_us={}",
         values.iter().sum::<u128>(),
         values[(n - 1) / 2],
         values[(n * 95).div_ceil(100) - 1],
+        values[(n * 99).div_ceil(100) - 1],
         values[n - 1]
     );
 }
@@ -276,6 +277,11 @@ async fn independent() -> Result<()> {
     let preflight = now.elapsed();
     let start_cold = Instant::now();
     let plan = genesis::candidate(&p, &trust, &seed.new_notes, &checkpoints)?;
+    let charges = plan.charges();
+    ensure!(charges.total() == plan.charged_before_receipt());
+    ensure!(charges.funded_notes == 1300 * seed.new_notes.len());
+    ensure!(charges.payment_fields == 272 * n && charges.encrypted_outputs == 2536 * n);
+    ensure!(charges.witness_digests == 32 * n && charges.framing == 36);
     eprintln!("genesis preflight charged_before_seal={} seal_allowance={} transition_us={} height={} pin={}",plan.charged_before_receipt(),plan.allowance(),start_cold.elapsed().as_micros(),trust.end_height,hex::encode(plan.pin()));
     ensure!(plan.calibrate(Digest::ZERO, &[]).is_err());
     genesis::check_fixture(&plan, &leader.provider().export_snapshot()?)?;
@@ -511,7 +517,9 @@ async fn independent() -> Result<()> {
 }
 
 /// Sustained local pipeline with three independent SQLite stores and three
-/// separately signed checkpoints. Serial execution, no RPC, no slot pacing.
+/// separately signed checkpoints. No RPC or slot pacing. Each worker simulates
+/// a separate wallet. The node receives only finished transaction envelopes.
+/// One pending block keeps preview work bounded if finality stalls.
 #[tokio::test]
 #[ignore = "explicit load test with 3 temporary databases"]
 async fn sustained_v6() -> Result<()> {
@@ -527,11 +535,28 @@ async fn sustained_v6() -> Result<()> {
     let dir = std::env::temp_dir().join(hex::encode(random_bytes::<16>()?));
     fs::create_dir(&dir)?;
     let _clean = Scratch(dir.clone());
-    let width = 32;
+    let width = std::env::var("FORT_BLOCK_WIDTH")
+        .unwrap_or_else(|_| "32".into())
+        .parse::<usize>()?;
+    ensure!((1..=128).contains(&width));
+    let workers = std::env::var("FORT_WALLET_WORKERS")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<usize>()?;
+    ensure!((1..=8).contains(&workers));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()?;
+    let isolate = match std::env::var("FORT_ISOLATE") {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("FORT_ISOLATE must be 0 or 1"),
+    };
+    let pipeline = workers > 1 && !isolate;
     let rounds = std::env::var("FORT_ROUNDS")
         .unwrap_or_else(|_| "40".into())
         .parse::<usize>()?;
-    ensure!((1..=128).contains(&rounds));
+    ensure!((1..=128).contains(&rounds) && rounds * width <= 4096);
     let mut wallets = vec![];
     let mut seed = StateWriteBatch::default();
     for _ in 0..rounds * width {
@@ -568,7 +593,7 @@ async fn sustained_v6() -> Result<()> {
         )?);
         let node = FortNode::new(cfg, db.clone(), FortVm::with_defaults()?);
         db.commit_batch(seed.clone())?;
-        nodes.push(node);
+        nodes.push(Arc::new(node));
         stores.push(db);
     }
     let size = || -> Result<u64> {
@@ -603,38 +628,89 @@ async fn sustained_v6() -> Result<()> {
     let mut frames = 0usize;
     let mut certificates = 0usize;
     let mut cooled = 0;
+    // Pass a wallet only its own job. Original signatures, proof generation,
+    // mempool checks, follower execution, votes and cold replay remain enabled.
+    use rayon::prelude::*;
+    let mut private_jobs = wallets.into_iter().enumerate();
+    let mut start_wallets = || {
+        let jobs = private_jobs.by_ref().take(width).collect::<Vec<_>>();
+        let current = nodes[0].clone();
+        let (out, ready) = tokio::sync::oneshot::channel();
+        pool.spawn(move || {
+            // Propagate a failed wallet through the channel instead of
+            // allowing a detached Rayon panic to abort the test runner.
+            let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let t = Instant::now();
+                let public = jobs
+                    .into_par_iter()
+                    .map(|(i, (from, to))| {
+                        make_payment(
+                            &current,
+                            &from,
+                            &to,
+                            i as u64,
+                            1000 + i as u128,
+                            3_000_000,
+                            None,
+                            None,
+                            vec![],
+                            vec![],
+                            vec![],
+                            300_000,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (public, t.elapsed())
+            }))
+            .map_err(|_| anyhow::anyhow!("wallet failed during batch generation"));
+            let _ = out.send(batch);
+        });
+        ready
+    };
+    // In isolation mode the next wallet batch waits until service finishes.
+    // Record disjoint phases on the same block instead of subtracting medians.
+    let mut service_us = vec![];
+    let mut leader_us = vec![];
+    let mut admission_us = vec![];
+    let mut produce_us = vec![];
+    let mut followers_us = vec![];
+    let mut quorum_history_us = vec![];
+    let mut slices = vec![];
+    let mut proof_bytes = 0usize;
     let start = Instant::now();
+    let mut next = Some(start_wallets());
     for r in 0..rounds {
         let step = Instant::now();
-        for i in r * width..(r + 1) * width {
-            let (from, to) = &wallets[i];
-            let tx = make_payment(
-                &nodes[0],
-                from,
-                to,
-                i as u64,
-                1000 + i as u128,
-                3_000_000,
-                None,
-                None,
-                vec![],
-                vec![],
-                vec![],
-                300_000,
-            );
+        let (payments, prove_time) = next.take().context("missing wallet batch")?.await??;
+        ensure!(payments.len() == width);
+        let service = Instant::now();
+        for tx in payments {
+            let TxWitness::Shielded(proof) = &tx.witness else {
+                anyhow::bail!("missing proof")
+            };
+            proof_bytes += proof.stark_proof.len();
             nodes[0].submit_tx(tx)?;
         }
+        let admitted = service.elapsed().as_micros();
         let send_ms = step.elapsed().as_millis();
         let block = nodes[0].produce_block_now().await?;
         ensure!(block.txs.len() == width && block.receipts.iter().all(|r| r.success));
         ensure!(block.header.protocol_version == 6 && block.header.verify_proposer_sig());
+        let produced = service.elapsed().as_micros();
+        // A single committed anchor is stable for the next batch until
+        // the leader receives all of it. Followers can verify concurrently.
+        if pipeline && r + 1 < rounds {
+            next = Some(start_wallets());
+        }
         let raw = fort_node::packed::encode_archive(block)?;
         frames += raw.len();
+        let encoded = service.elapsed().as_micros();
         for node in &nodes[1..] {
             node.apply_verified_block(fort_node::packed::decode_archive(&raw)?)
                 .await?;
             ensure!(node.state_roots()? == nodes[0].state_roots()?);
         }
+        let followed = service.elapsed().as_micros();
         let votes = nodes
             .iter()
             .map(|n| n.signed_checkpoint())
@@ -663,10 +739,29 @@ async fn sustained_v6() -> Result<()> {
                 cooled += 1;
             }
         }
+        let serviced = service.elapsed().as_micros();
+        service_us.push(serviced);
+        admission_us.push(admitted);
+        produce_us.push(produced - admitted);
+        leader_us.push(encoded);
+        followers_us.push(followed - encoded);
+        quorum_history_us.push(serviced - followed);
+        if isolate {
+            eprintln!("leader block={} admit_us={admitted} produce_us={} encode_us={} total_us={encoded} followers_us={} quorum_history_us={}",
+                r+1, produced-admitted, encoded-produced, followed-encoded, serviced-followed);
+        }
+        if !pipeline && r + 1 < rounds {
+            next = Some(start_wallets());
+        }
         let ms = step.elapsed().as_millis();
+        slices.push(start.elapsed().as_secs_f64());
+        eprintln!(
+            "wallet_batch_ms={} workers={workers}",
+            prove_time.as_millis()
+        );
         times.push(ms);
         eprintln!(
-            "height={} payments={} wallet_ms={send_ms} step_ms={ms} elapsed_ms={} db_sidecars={}",
+            "height={} payments={} wallet_wait_and_submit_ms={send_ms} step_ms={ms} elapsed_ms={} db_sidecars={}",
             r + 1,
             width * (r + 1),
             start.elapsed().as_millis(),
@@ -678,13 +773,45 @@ async fn sustained_v6() -> Result<()> {
     times.sort();
     let n = rounds * width;
     eprintln!("local_v6 paid={n} rounds={rounds} verified_votes={} wall_seconds={elapsed:.3} tps={:.3} p50_ms={} p95_ms={} max_ms={} packed={frames} certificates={certificates} db_before={initial} db_after={} cooled_per_store={}",rounds*3,n as f64/elapsed,times[(rounds-1)/2],times[(95*rounds).div_ceil(100)-1],times.last().unwrap(),size()?,cooled/3);
+    // Slot from the ECS template, used only as a reporting threshold.
+    // Processing includes admission, both followers, signed quorum and history.
+    eprintln!(
+        "block_width={width} service_over_400ms={} pipeline_over_400ms={}",
+        service_us.iter().filter(|&&t| t > 400_000).count(),
+        slices
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| **t - if *i == 0 { 0. } else { slices[i - 1] } > 0.4)
+            .count()
+    );
+    distribution("local_block_service", service_us);
+    if isolate {
+        distribution("admission", admission_us);
+        distribution("production", produce_us);
+        distribution("leader_through_encoding", leader_us);
+        distribution("both_followers", followers_us);
+        distribution("quorum_and_history", quorum_history_us);
+    }
+    let window = rounds.min(10);
+    let window_rates = (window..=rounds)
+        .map(|end| {
+            let begin = if end == window {
+                0.0
+            } else {
+                slices[end - window - 1]
+            };
+            (width * window) as f64 / (slices[end - 1] - begin)
+        })
+        .collect::<Vec<_>>();
+    eprintln!("native workers={workers} original_proof_bytes={proof_bytes} window_payments={} minimum_window_tps={:.3} last_window_tps={:.3}",width*window,window_rates.iter().copied().fold(f64::INFINITY,f64::min),window_rates.last().unwrap());
+    ensure!(private_jobs.next().is_none() && next.is_none());
     let last = nodes[0].signed_checkpoint()?;
     let pin = head.digest();
     fs::write(archive.join("head"), head.encode())?;
     drop(head);
     drop(nodes);
     drop(stores);
-    drop(wallets);
+    drop(pool);
     drop(pay);
     let mut bytes = 0u64;
     for f in fs::read_dir(&archive)? {
@@ -733,17 +860,23 @@ async fn sustained_v6() -> Result<()> {
         new_notes: notes,
         ..Default::default()
     })?;
+    let mut replay_rows = Vec::with_capacity(rounds);
     for h in 1..=rounds as u64 {
+        let replay_start = Instant::now();
         let entry = cold.get(h + 1)?;
+        let read = replay_start.elapsed().as_micros();
         let mut part = entry.as_slice();
         let n = u32::from_le_bytes(take(&mut part)?) as usize;
         ensure!(n < part.len());
         let cert: FinalityCertificate =
             serde_json::from_slice(&decompress(&part[..n], 128 << 10)?)?;
         ensure!(cert.height == h && cert.verify(chain, genesis, Some(&roster), 3));
+        let certified = replay_start.elapsed().as_micros();
         let block = fort_node::packed::decode_archive(&part[n..])?;
         ensure!(block.header.height == h && block.header.block_hash() == cert.block_hash);
+        let decoded = replay_start.elapsed().as_micros();
         restored.apply_verified_block(block).await?;
+        let applied = replay_start.elapsed().as_micros();
         let check = restored.signed_checkpoint()?;
         ensure!(
             check.roots == cert.roots
@@ -751,8 +884,35 @@ async fn sustained_v6() -> Result<()> {
                 && check.block_hash == cert.block_hash
         );
         restored.record_finality_certificate(cert)?;
+        let recorded = replay_start.elapsed().as_micros();
+        replay_rows.push([
+            read,
+            certified - read,
+            decoded - certified,
+            applied - decoded,
+            recorded - applied,
+            recorded,
+        ]);
     }
     ensure!(restored.state_roots()? == last.roots && cold.cached_bytes() == 0);
     eprintln!("cold V6 replay passed payments={n} genesis={boot_len} branches={branches} total_logical={bytes} bytes_per_payment={:.3} replay_ms={} retained_payload=0",bytes as f64/n as f64,t.elapsed().as_millis());
+    if isolate {
+        for (i, label) in [
+            "archive_read",
+            "certificate",
+            "decode",
+            "verified_apply",
+            "checkpoint_and_record",
+            "single_replay",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            distribution(label, replay_rows.iter().map(|row| row[i]).collect());
+        }
+        for (h, row) in replay_rows.iter().enumerate() {
+            eprintln!("reader block={} read_us={} certificate_us={} decode_us={} apply_us={} sign_record_us={} total_us={}",h+1,row[0],row[1],row[2],row[3],row[4],row[5]);
+        }
+    }
     Ok(())
 }
