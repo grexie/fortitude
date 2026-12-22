@@ -2,6 +2,7 @@
 Never registers tasks, fetches credentials or edits the input.
 """
 import argparse
+import copy
 import ipaddress
 import json
 import re
@@ -41,7 +42,11 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
         env.update(FORT_TRUSTED_VALIDATORS=roster, FORT_BOOTSTRAP_PEERS=peers)
         out = {k: out[k] for k in ("networkMode", "requiresCompatibilities", "cpu", "memory",
                                     "runtimePlatform", "executionRoleArn")}
-        c = {k: c[k] for k in ("name", "healthCheck", "logConfiguration")}
+        c = {k: copy.deepcopy(c[k]) for k in ("name", "healthCheck", "logConfiguration")}
+        c["healthCheck"]["startPeriod"] = 300
+        log = c["logConfiguration"]
+        if log.get("logDriver") == "awslogs":
+            log["options"]["awslogs-stream-prefix"] = new_reader
         c.update(essential=True, user="65532:65532", portMappings=[{"containerPort":8545,"protocol":"tcp"}])
         out.update(family=new_reader, taskRoleArn=reader_role, containerDefinitions=[c])
         cmd = ["node", "--role", "rpc", "--db", "/tmp/reader.sqlite", "--chain-id", "4080",

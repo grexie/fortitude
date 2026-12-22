@@ -86,6 +86,11 @@ create an additional pool. For existing services render only the regional
 origin with `python3 reader_stack.py --existing private`. For an external
 gateway use `--existing restricted-edge` only with a TLS certificate, DNS,
 and a security group restricted to the gateway egress IPs on 8541–8543.
+The restricted template does not create a Route 53 record. Configure a
+DNS-only CNAME at Cloudflare from the approved certificate name to the
+OriginDnsName output. Verify TLS, the OriginArn, all three targets and
+the restricted source rules before enabling the route. The load balancer
+uses a 180-second idle timeout and 20-second deregistration delay.
 Review costs and rules before provisioning. Attach A to the existing writer,
 B and C to the new readers, each at container port 8545. Restrict direct
 task access to the load balancer. Verify every registration by task digest,
@@ -94,7 +99,7 @@ Never persist a temporary task address in the public routing configuration.
 
 Render the HAProxy configuration with the writer first. Reuse an existing
 HTTPS ingress with an authenticated proxy hop. Only trust the last address
-appended by that hop. A directly connected gateway can omit --trusted-ingress.
+appended by that hop. Only isolated tests without a trusted proxy may omit --trusted-ingress.
 Keep the gateway port private. Route both RPC names to the same rate
 limiter. A second independent gateway must use the same origin pool.
 
@@ -105,7 +110,17 @@ docker build -t fort-edge:review .
 sh test_pool.sh
 ```
 
-The edge tracks 120 requests per client IP per second. A rolling limit of
+In the public deployment keep node-1 nginx ahead of HAProxy. Preserve its
+per-client limits of 20 requests/s with burst 40 for general RPC and 10
+requests/min with burst 6 for /faucet. Use 429 for limit rejection with
+Retry-After (at least one second, six seconds for a faucet slot), expose
+Retry-After to browsers, and return CORS on errors and OPTIONS. Preserve
+upstream cooldowns. Replace incoming forwarding headers with the verified
+client address using X-Forwarded-For $remote_addr. Trust the immediate
+TLS proxy only if it overwrites untrusted input. Never expose the inner
+proxy, ALB or task ports as a less restricted public route.
+
+HAProxy tracks a second ceiling of 120 requests per client IP per second. A rolling limit of
 40 on each task independently bounds the total across gateways, dropping
 to 80 with two survivors. Eight simultaneous requests per client and 128
 total are allowed on each task. HTTP 429 includes Retry-After. A public edge

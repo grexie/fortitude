@@ -65,7 +65,17 @@ class ReaderTopology(unittest.TestCase):
         from reader_stack import origins
         for external in (True, False):
             stack = origins(external)
-            self.assertEqual(set(stack['Outputs']), {'TargetsA', 'TargetsB', 'TargetsC'})
+            self.assertEqual(set(stack['Outputs']), {'TargetsA', 'TargetsB', 'TargetsC','OriginArn','OriginDnsName'})
+            self.assertEqual('OriginAddress' in stack['Resources'],not external)
+            self.assertEqual('PrivateZone' in stack['Parameters'],not external)
+            self.assertEqual('OriginName' in stack['Parameters'],not external)
+            self.assertNotIn('HostedZone',stack['Parameters'])
+            self.assertEqual(stack['Outputs']['OriginDnsName']['Value'],{'Fn::GetAtt':['Origin','DNSName']})
+            for z in "ABC":
+                self.assertIn(dict(Key="deregistration_delay.timeout_seconds",Value="20"),
+                              stack['Resources']['Targets'+z]['Properties']['TargetGroupAttributes'])
+            self.assertIn(dict(Key="idle_timeout.timeout_seconds",Value="180"),
+                          stack['Resources']['Origin']['Properties']['LoadBalancerAttributes'])
             self.assertFalse(any('ECS' in v['Type'] for v in stack['Resources'].values()))
             self.assertEqual(stack['Resources']['Origin']['Properties']['Scheme'],
                              "internet-facing" if external else "internal")
@@ -82,6 +92,11 @@ class ReaderTopology(unittest.TestCase):
         image = "example.test/node@sha256:"+"f"*64
         arguments = (task, image, ["192.0.2.15/32"])
         r = revision(*arguments, "reader-2", "readonly")
+        reader, = r["containerDefinitions"]
+        self.assertEqual(reader["healthCheck"]["startPeriod"],300)
+        self.assertEqual(reader["logConfiguration"]["options"]["awslogs-stream-prefix"],"reader-2")
+        self.assertNotEqual(c["logConfiguration"]["options"]["awslogs-stream-prefix"],"reader-2")
+        self.assertNotEqual(c["healthCheck"]["startPeriod"],300)
         self.assertNotIn('private', json.dumps(r))
         self.assertNotIn('volumes', r)
         self.assertNotIn('faucet', json.dumps(r))

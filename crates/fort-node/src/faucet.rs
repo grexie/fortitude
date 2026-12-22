@@ -5,7 +5,7 @@
 
 use crate::node::FortNode;
 use crate::types::{ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use fort_crypto::{
     compute_value_commitment, random_bytes, Address, EncryptedNote, PqKeypair,
     ShieldedPaymentAddress, ShieldedWallet, SpendWitness, StarkShieldedEngine,
@@ -74,6 +74,72 @@ impl std::fmt::Debug for TestnetFaucet {
     }
 }
 
+/// Only these errors are safe to expose to an RPC caller.
+#[derive(Debug)]
+pub(crate) enum FaucetRejection {
+    Invalid(&'static str),
+    Cooldown(u64),
+}
+
+impl std::fmt::Display for FaucetRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::Cooldown(n) => write!(f, "faucet cooldown active, retry in {n}s"),
+        }
+    }
+}
+impl std::error::Error for FaucetRejection {}
+
+enum Recipient {
+    Native(ShieldedPaymentAddress),
+    Token([u8;32]),
+}
+impl FaucetRequest {
+    fn recipient(self) -> Result<Recipient> {
+        use FaucetRejection::Invalid;
+        match self.asset.trim().to_ascii_uppercase().as_str() {
+            "FORT_SHIELDED" | "SHIELDED" | "FORT" => {
+                let address = self.shielded_address.ok_or(Invalid(
+                    "non-anonymous public FORT transfers are disabled at protocol v5+ (P0-14). Supply shielded_address (forts1...)"
+                ))?;
+                address.validate_public_keys().map_err(|_| Invalid("invalid shielded_address"))?;
+                Ok(Recipient::Native(address))
+            }
+            "FRC20" | "TFRC20" | "FIR1" | "TFIR1" => {
+                let tag=self.owner_tag_hex.ok_or(Invalid(
+                    "non-anonymous public FRC-20 drips are disabled at protocol v5+ (P0-14). Supply owner_tag_hex (32-byte shielded contract tag)"
+                ))?;
+                let mut owner=[0u8;32];
+                hex::decode_to_slice(tag.strip_prefix("0x").unwrap_or(&tag),&mut owner)
+                    .map_err(|_| Invalid("owner_tag_hex must be 32 bytes (64 hex chars)"))?;
+                Ok(Recipient::Token(owner))
+            }
+            _ => Err(Invalid("unsupported faucet asset. Use FORT_SHIELDED or FRC20").into()),
+        }
+    }
+}
+
+// Validate first and reserve both keys under one lock. A denied attempt
+// must not extend the other cooldown. Aliases use the same canonical key.
+fn reserve(map:&mut HashMap<String, Instant>, keys:[String;2], now:Instant, limit:Duration) -> Result<()> {
+    if let Some(wait) = keys.iter().filter_map(|k| map.get(k))
+        .map(|prev|limit.saturating_sub(now.saturating_duration_since(*prev))).max() {
+        if !wait.is_zero() {
+            let seconds = wait.as_secs().saturating_add(u64::from(wait.subsec_nanos()!=0));
+            return Err(FaucetRejection::Cooldown(seconds).into());
+        }
+    }
+    if map.len()>=50_000 {
+        map.retain(|_,ts|now.saturating_duration_since(*ts)<limit);
+        if map.len()>=50_000 {
+            return Err(anyhow!("faucet at capacity"));
+        }
+    }
+    for key in keys {map.insert(key,now);}
+    Ok(())
+}
+
 impl TestnetFaucet {
     pub fn new(node: FortNode, cfg: FaucetConfig) -> Self {
         Self {
@@ -110,38 +176,16 @@ impl TestnetFaucet {
         })
     }
 
-    fn check_and_record_cooldown(&self, key: &str) -> Result<()> {
+    fn check_and_record_cooldown(&self, ip:String, target:String) -> Result<()> {
         let mut map = self.cooldowns.lock().unwrap();
-        let now = Instant::now();
-        if map.len() > 50_000 {
-            map.retain(|_, ts| now.duration_since(*ts) < self.cfg.cooldown);
-        }
-        if let Some(prev) = map.get(key) {
-            let elapsed = now.duration_since(*prev);
-            if elapsed < self.cfg.cooldown {
-                let rem = (self.cfg.cooldown - elapsed).as_secs().max(1);
-                bail!("faucet cooldown active; retry in {rem}s");
-            }
-        }
-        map.insert(key.to_string(), now);
-        Ok(())
+        reserve(&mut map,[ip,target],Instant::now(),self.cfg.cooldown)
     }
 
     pub async fn drip(&self, client_ip: &str, req: FaucetRequest) -> Result<FaucetResponse> {
-        let asset_upper = req.asset.trim().to_ascii_uppercase();
-        self.check_and_record_cooldown(&format!("ip:{client_ip}:{asset_upper}"))?;
-
-        match asset_upper.as_str() {
-            "FORT_SHIELDED" | "SHIELDED" | "FORT" => {
-                // Canonical on-chain Winterfell PQ FRI ZK-STARK shielded faucet drip (`v0.4.0`, `[P0-14]`):
-                // Non-anonymous public `fort1...` drips are strictly disabled at Protocol V5+!
-                let pay_addr = req.shielded_address.ok_or_else(|| {
-                    anyhow!(
-                        "non-anonymous public FORT transfers are disabled at protocol v5+ (P0-14); supply shielded_address (forts1...)"
-                    )
-                })?;
+        match req.recipient()? {
+            Recipient::Native(pay_addr) => {
                 let target_key = format!("shielded:{}", pay_addr.display_id.to_bech32m());
-                self.check_and_record_cooldown(&target_key)?;
+                self.check_and_record_cooldown(format!("ip:{client_ip}:FORT_SHIELDED"),target_key)?;
 
                 let seed32: [u8; 32] = self
                     .cfg
@@ -249,20 +293,11 @@ impl TestnetFaucet {
                     message: "Submitted canonical Winterfell PQ FRI STARK shielded FORT drip".into(),
                 })
             }
-            "FRC20" | "TFRC20" | "FIR1" | "TFIR1" => {
+            Recipient::Token(owner_tag) => {
                 let contract = self.cfg.fir1_contract.ok_or_else(|| {
                     anyhow!("FRC-20 testnet token contract is not configured on this node")
                 })?;
-                let hex_str = req.owner_tag_hex.as_ref().ok_or_else(|| {
-                    anyhow!(
-                        "non-anonymous public FRC-20 drips are disabled at protocol v5+ (P0-14); supply owner_tag_hex (32-byte shielded contract tag)"
-                    )
-                })?;
-                let bytes = hex::decode(hex_str.trim_start_matches("0x"))?;
-                let owner_tag: [u8; 32] = bytes
-                    .try_into()
-                    .map_err(|_| anyhow!("owner_tag_hex must be 32 bytes (64 hex chars)"))?;
-                self.check_and_record_cooldown(&format!("frc20:{}", hex::encode(owner_tag)))?;
+                self.check_and_record_cooldown(format!("ip:{client_ip}:FRC20"),format!("frc20:{}", hex::encode(owner_tag)))?;
 
                 // Encode FIP-4 4-byte selector for non-standard testnet extension `faucetDrip(tag32)`
                 let sel = fort_crypto::fip4_selector("faucetDrip(tag32)");
@@ -366,9 +401,6 @@ impl TestnetFaucet {
                     message: "Submitted anonymous Winterfell STARK FRC-20 faucetDrip transaction".into(),
                 })
             }
-            other => {
-                bail!("unsupported faucet asset '{other}'; supported shielded assets are FORT_SHIELDED and FRC20")
-            }
         }
     }
 
@@ -384,5 +416,29 @@ impl TestnetFaucet {
             return Err(last_err);
         }
         self.node.submit_tx(tx)
+    }
+}
+
+#[test]
+fn cooldown_reservations_are_atomic_and_rounded_up() {
+    let mut map=HashMap::new();
+    let now=Instant::now();
+    let mut claim=|ip: &str, tag: &str, ms| reserve(&mut map,[ip.into(),tag.into()],
+        now+Duration::from_millis(ms),Duration::from_secs(30));
+    claim("a","tag",0).unwrap();
+    for (ms,expected) in [(1,30),(1000,29),(29999,1)] {
+        let e=claim("b","tag",ms).unwrap_err();
+        assert!(matches!(e.downcast_ref(),Some(FaucetRejection::Cooldown(n)) if *n==expected));
+    }
+    claim("b","other",29999).unwrap();
+    claim("a","tag",30000).unwrap();
+}
+
+#[test]
+fn invalid_faucet_inputs_are_validation_errors() {
+    for (asset,tag) in [("FORT",None),("FRC20",None),("FRC20",Some("xyz")),("FRC20",Some("01")),("other",None)] {
+        let req=FaucetRequest {asset:asset.into(),owner_tag_hex:tag.map(str::to_owned),address:None,shielded_address:None};
+        let error=req.recipient().err().unwrap();
+        assert!(matches!(error.downcast_ref(),Some(FaucetRejection::Invalid(_))));
     }
 }

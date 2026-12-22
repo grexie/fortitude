@@ -60,8 +60,12 @@ frontend rpc
     stick-table type ipv6 size 100k expire 30s store http_req_rate(1s)
     http-request track-sc0 var(txn.client)
     http-request return status 429 content-type application/json string '{"error":"rate_limited"}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if { sc_http_req_rate(0) gt 120 }
-    http-request return status 503 if { path /readyz } { nbsrv(pool) lt 2 }
+    http-request return status 204 hdr Access-Control-Allow-Origin '*' hdr Access-Control-Allow-Methods 'GET, POST, OPTIONS' hdr Access-Control-Allow-Headers 'Content-Type, X-API-Key' hdr Cache-Control no-store if { method OPTIONS }
+    http-request return status 503 content-type application/json string '{"error":"reader_quorum_unavailable"}' hdr Access-Control-Allow-Origin '*' hdr Cache-Control no-store if { path /readyz } { nbsrv(pool) lt 2 }
     http-request return status 200 content-type application/json string '{"ok":true}' if { path /readyz }
+    # Also decorate proxy-generated failures during a connection race.
+    http-after-response set-header Access-Control-Allow-Origin '*' if { status 503 }
+    http-after-response set-header Cache-Control no-store if { status 503 }
     use_backend faucet if { path /faucet /faucet/info }
     use_backend writes if !{ method GET HEAD OPTIONS }
     default_backend pool

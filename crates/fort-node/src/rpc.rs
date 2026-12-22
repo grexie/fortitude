@@ -1,7 +1,7 @@
 //! HTTP JSON-RPC / REST API server for `fort-node` (`rpc.fort.solid.grexie.com`),
 //! protected by per-IP and authenticated per-API-key bounded concurrency queues returning HTTP `429` on burst.
 
-use crate::faucet::{FaucetRequest, TestnetFaucet};
+use crate::faucet::{FaucetRejection, FaucetRequest, TestnetFaucet};
 use crate::node::FortNode;
 use crate::sync::relay_upgrade_vote_to_peer;
 use crate::types::TxEnvelope;
@@ -295,6 +295,36 @@ fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+fn rate_limited(seconds: u64, body: Value) -> Response<Full<Bytes>> {
+    let mut reply = json_response(StatusCode::TOO_MANY_REQUESTS, body);
+    reply.headers_mut().insert(http::header::RETRY_AFTER, seconds.max(1).into());
+    reply.headers_mut().insert(http::header::ACCESS_CONTROL_EXPOSE_HEADERS, http::HeaderValue::from_static("Retry-After"));
+    reply
+}
+
+fn faucet_error(error: anyhow::Error) -> Response<Full<Bytes>> {
+    match error.downcast_ref::<FaucetRejection>() {
+        Some(FaucetRejection::Invalid(message)) => json_response(
+            StatusCode::BAD_REQUEST, json!({"ok":false,"error":message})),
+        Some(FaucetRejection::Cooldown(seconds)) => rate_limited(
+            *seconds, json!({"ok":false,"error":error.to_string()})),
+        None => json_response(StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok":false,"error":"faucet temporarily unavailable"})),
+    }
+}
+
+#[test]
+fn faucet_status_and_retry_headers() {
+    let bad = faucet_error(FaucetRejection::Invalid("invalid input").into());
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert!(!bad.headers().contains_key("retry-after"));
+    let limited = faucet_error(FaucetRejection::Cooldown(29).into());
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()["retry-after"], "29");
+    assert_eq!(limited.headers()["access-control-expose-headers"], "Retry-After");
+    assert_eq!(faucet_error(anyhow::anyhow!("internal error")).status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
 /// Starts the Fortitude HTTP JSON-RPC & REST server on `bind_addr` with bounded-queue `429` protection.
 pub async fn start_rpc_server(
     node: FortNode,
@@ -423,14 +453,8 @@ async fn handle_request(
     let _permits = match limiter.try_acquire(&client_key) {
         Some(p) => p,
         None => {
-            let mut reply = json_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"error": "rate_limited", "message": "RPC request budget exhausted"}),
-            );
-            let seconds = limiter.burst_window.as_millis().div_ceil(1000) as u64;
-            reply.headers_mut().insert(http::header::RETRY_AFTER, seconds.into());
-            reply.headers_mut().insert(http::header::ACCESS_CONTROL_EXPOSE_HEADERS, http::HeaderValue::from_static("Retry-After"));
-            return reply;
+            return rate_limited(limiter.burst_window.as_millis().div_ceil(1000) as u64,
+                json!({"error": "rate_limited", "message": "RPC request budget exhausted"}));
         }
     };
 
@@ -488,7 +512,7 @@ async fn handle_request(
         };
         return match faucet.drip(&client_key, freq).await {
             Ok(resp) => json_response(StatusCode::OK, serde_json::to_value(resp).unwrap()),
-            Err(e) => json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "ok": false, "error": e.to_string() })),
+            Err(e) => faucet_error(e),
         };
     }
 

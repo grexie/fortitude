@@ -38,6 +38,12 @@ def request(path, expected=200, method="GET"):
     c.close()
     if expected is not None:
         assert r.status == expected, (path, r.status, body[:100])
+    if r.status in (204, 429, 503):
+        assert r.getheader("Access-Control-Allow-Origin") == "*"
+        assert r.getheader("Cache-Control") == "no-store"
+    if r.status == 204:
+        assert 'POST' in r.getheader("Access-Control-Allow-Methods")
+        assert 'Content-Type' in r.getheader("Access-Control-Allow-Headers")
     if r.status == 429:
         assert r.getheader("Retry-After") == "1"
     return r.status, body
@@ -74,6 +80,7 @@ for i in range(3):
     if status == 200:
         assert body.startswith('0,')
     if not i:
+        request('/faucet', 204, "OPTIONS")
         request('/faucet', 503, "POST")
         assert not writes
     up[i] = True
@@ -88,4 +95,4 @@ codes = [request('/status', None)[0] for _ in range(135)]
 assert 429 in codes and codes[0] == 200 and codes[-1] == 429, codes
 time.sleep(2)
 request('/status')
-print('PASS: writer isolation, single-attempt POST, sanitized XFF, 429 and recovery', codes.count(429))
+print('PASS: preflight and 503 CORS, writer isolation, single-attempt POST, sanitized XFF, 429 and recovery', codes.count(429))

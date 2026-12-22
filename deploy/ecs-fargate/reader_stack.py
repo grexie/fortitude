@@ -34,7 +34,8 @@ def template():
     lb = "Origin"
     resources[lb] = resource("ElasticLoadBalancingV2::LoadBalancer",
                              Scheme="internal", Type="application",
-                             LoadBalancerAttributes=[dict(Key="routing.http.xff_header_processing.mode", Value="append"),
+                             LoadBalancerAttributes=[dict(Key="idle_timeout.timeout_seconds", Value="180"),
+                                                     dict(Key="routing.http.xff_header_processing.mode", Value="append"),
                                                      dict(Key="routing.http.xff_client_port.enabled", Value="false")],
                              SecurityGroups=[ref("IngressGroup")],
                              Subnets=[ref("Subnet" + z) for z in "ABC"])
@@ -44,6 +45,7 @@ def template():
         tg, listener, task = (prefix + zone for prefix in ("Targets", "Https", "Task"))
         resources[tg] = resource("ElasticLoadBalancingV2::TargetGroup", VpcId=ref("Vpc"),
                                  TargetType="ip", Port=8545, Protocol="HTTP",
+                                 TargetGroupAttributes=[dict(Key="deregistration_delay.timeout_seconds", Value="20")],
                                  HealthCheckPath="/readyz", HealthCheckIntervalSeconds=5,
                                  HealthCheckTimeoutSeconds=3, HealthyThresholdCount=2,
                                  UnhealthyThresholdCount=2, Matcher={"HttpCode": "200"})
@@ -108,11 +110,14 @@ def origins(external=False):
     if external:
         # Caller must provision an ingress SG limited to the edge egress addresses.
         resources["Origin"]["Properties"]["Scheme"] = "internet-facing"
-        parameters["HostedZone"] = parameters.pop("PrivateZone")
-        resources["OriginAddress"]["Properties"]["HostedZoneId"] = ref("HostedZone")
+        # Cloudflare owns the external zone. Publish the TLS alias separately.
+        del parameters["PrivateZone"], parameters["OriginName"], resources["OriginAddress"]
+    outputs = {"Targets"+z: {"Value":ref("Targets"+z)} for z in "ABC"}
+    outputs["OriginDnsName"] = {"Value":attr("Origin","DNSName")}
+    outputs["OriginArn"] = {"Value":ref("Origin")}
     return {"AWSTemplateFormatVersion": "2010-09-09", "Parameters": parameters,
             "Rules": {"SubnetIsolation":full["Rules"]["SubnetIsolation"]}, "Resources":resources,
-            "Outputs": {"Targets"+z: {"Value":ref("Targets"+z)} for z in "ABC"}}
+            "Outputs": outputs}
 
 
 if __name__ == "__main__":

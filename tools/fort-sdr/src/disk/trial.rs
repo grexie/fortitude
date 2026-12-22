@@ -10,7 +10,18 @@ use std::{
 /// Use a new private directory on a dedicated volume. The operator owns
 /// retention of the resulting evidence. Refuse to reuse a previous run.
 pub fn full_trial(root: &Path) -> Result<()> {
-    trial(root, DEPTH)
+    let key = PqKeypair::generate(SigAlg::MlDsa65)?;
+    let mut data_root = [1u8; 32];
+    for _ in 0..DEPTH {
+        data_root = parent_d(data_root, data_root);
+    }
+    trial(
+        root,
+        DEPTH,
+        key,
+        io::repeat(1).take(32u64 << DEPTH),
+        data_root,
+    )
 }
 
 fn save(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
@@ -20,19 +31,19 @@ fn save(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn trial(root: &Path, depth: usize) -> Result<()> {
+fn trial(
+    root: &Path,
+    depth: usize,
+    key: PqKeypair,
+    source: impl Read,
+    data_root: Node,
+) -> Result<()> {
     let start = Instant::now();
-    let key = PqKeypair::generate(SigAlg::MlDsa65)?;
+
     let mut context = [1u8; 281];
     context[..8].copy_from_slice(&4099u64.to_le_bytes());
     context[40..72].copy_from_slice(&profile());
     context[72..104].copy_from_slice(&hash(b"provider", &[&key.pubkey]));
-    // Repeating, nonzero synthetic Fr32 input makes its expected data root
-    // independently computable in 30 hashes. This is not an actual archive.
-    let mut data_root = [1u8; 32];
-    for _ in 0..depth {
-        data_root = parent_d(data_root, data_root);
-    }
     context[217..249].copy_from_slice(&data_root);
     let bytes = 32u64 << depth;
     fs::DirBuilder::new().mode(0o700).create(root)?;
@@ -45,7 +56,7 @@ fn trial(root: &Path, depth: usize) -> Result<()> {
         detected_height: 2,
         deadline_height: 9,
     };
-    let replica = Replica::create(root, context, io::repeat(1).take(bytes), depth)?;
+    let replica = Replica::create(root, context, source, depth)?;
     let meta = fs::metadata(root.join("replica"))?;
     ensure!(
         meta.len() == bytes && meta.blocks() * 512 >= bytes,
@@ -115,8 +126,22 @@ fn trial(root: &Path, depth: usize) -> Result<()> {
         // Find a byte outside both admission draws and all 32 signed reads.
         // Damage only the disposable reduced test fixture.
         let (_, scheduled) = window.schedule(&st, &key.pubkey, depth)?;
+        let screen_draw = st.clone();
+        let screen_draw = Statement {
+            stage: Stage::Screen,
+            ..screen_draw
+        }
+        .draw(depth)?
+        .0;
+        let commit_draw = st.draw(depth)?.0;
         let off = (0..1usize << (depth - 7))
-            .find(|i| !scheduled.contains(i))
+            .find(|i| {
+                !scheduled.contains(i)
+                    && !screen_draw
+                        .iter()
+                        .chain(commit_draw.iter())
+                        .any(|n| (*n as usize) / 128 == *i)
+            })
             .unwrap()
             * 4096;
         let f = OpenOptions::new().write(true).open(root.join("replica"))?;
@@ -133,5 +158,10 @@ fn isolated_recovery_followed_by_signed_retrieval() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("fort-trial-{}", std::process::id()));
     ensure!(!dir.exists(), "fixture exists");
     let _guard = super::tests::Scratch(dir.clone());
-    trial(&dir, 15)
+    // Reproducible public test vector with varied packed limbs. A repeated
+    // low-byte input can produce a constant carry column in debug builds.
+    // No provider key from this fixture is used outside the disposable test.
+    let (ctx, raw) = super::tests::input(15);
+    let key = PqKeypair::from_seed(SigAlg::MlDsa65, &[37; 32])?;
+    trial(&dir, 15, key, raw.as_slice(), ctx[217..249].try_into()?)
 }
