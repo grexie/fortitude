@@ -8,6 +8,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+plonky2 = {package="qp-plonky2", version="=1.6.0", features=["std"],optional=true}
 fort-auth = {path="auth",optional=true}
 serde = {version="1",features=["derive"]}
 fort-crypto = { path = "../../crates/fort-crypto" }
@@ -32,6 +33,7 @@ winter-air = "=0.13.1"
 rayon = "1.12"
 
 [features]
+native = ["dep:plonky2"]
 auth = ["dep:fort-auth"]
 prove = ["risc0-zkvm/client"]
 
@@ -42,3 +44,8 @@ tokio = {version="1",features=["full"]}
 name = "fort-archive-lab"
 path = "src/main.rs"
 required-features = ["prove"]
+
+[[bin]]
+name = "fort-native"
+path = "src/bin/fort-native.rs"
+required-features = ["native"]

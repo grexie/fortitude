@@ -535,3 +535,6 @@ pub(super) fn check_fixture(c: &Candidate, source: &FullStateSnapshot) -> Result
     ensure!(transition(&d).is_err());
     Ok(())
 }
+
+#[cfg(feature = "native")]
+pub mod native;
