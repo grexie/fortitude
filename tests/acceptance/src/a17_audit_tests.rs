@@ -1520,12 +1520,10 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     }
     assert_eq!(total, 40_000_000);
 
-    // 40-quarter (10-year) vesting schedule: 250,000 FORT per quarter = 10,000,000 FORT total
-    const ONE_FORT: u128 = 1_000_000_000_000_000_000;
-    const QUARTERS: u128 = 40;
-    const PER_QUARTER: u128 = 250_000 * ONE_FORT;
-    let total_vested: u128 = (0..QUARTERS).map(|_| PER_QUARTER).sum();
-    assert_eq!(total_vested, 10_000_000 * ONE_FORT);
+    use fort_state::vesting::{vested, FORT, TERM_MS};
+    for (time, amount) in [(0,4_000_000), (TERM_MS/2,22_000_000), (TERM_MS,40_000_000)] {
+        assert_eq!((0..4).map(|role|vested(role,0,time).unwrap()).sum::<u128>(), amount*FORT);
+    }
 }
 
 /// `[A15]` FIP-103 fee sponsorship: unsigned sponsor digest, atomic budget debit, scoped

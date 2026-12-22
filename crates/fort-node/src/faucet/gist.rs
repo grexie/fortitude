@@ -1,0 +1,638 @@
+//! Only the faucet writer contacts GitHub. No social identity enters consensus.
+//! The gist contains a public code. Its private counterpart is bound to a
+//! canonical recipient. Keep both the receipt and the GitHub ID out of logs.
+use super::{
+    FaucetRejection::{Cooldown, Invalid},
+    Recipient,
+};
+use anyhow::{anyhow, Result};
+use bytes::Bytes;
+use fort_crypto::random_bytes;
+use hmac::{Hmac, Mac};
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper_util::rt::TokioIo;
+use rusqlite::{Connection, TransactionBehavior};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{net::TcpStream, sync::Semaphore, time::timeout};
+use tokio_rustls::{
+    rustls::{ClientConfig, RootCertStore},
+    TlsConnector,
+};
+
+pub(super) const TTL: u64 = 600;
+pub(super) const ACCOUNT_SECONDS: u64 = 86_400;
+const HOST: &str = "api.github.com";
+const INVALID: &str = "Invalid or expired faucet code. Request a fresh code for this recipient.";
+const WRONG_GIST: &str = "Use a public GitHub gist with the exact code in fortitude.txt.";
+const BAD_URL: &str = "Enter https://gist.github.com/USERNAME/GIST_ID";
+type Hmac256 = Hmac<Sha256>;
+
+pub(super) struct Guard {
+    db: Arc<Mutex<Connection>>,
+    key: [u8; 32],
+    chain: u64,
+    slots: Semaphore,
+    tls: TlsConnector,
+}
+pub(super) struct Permit {
+    account: [u8; 32],
+    code: [u8; 32],
+    expires: u64,
+}
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+fn mac(key: &[u8], domain: &[u8]) -> Hmac256 {
+    let mut m = Hmac256::new_from_slice(key).expect("HMAC accepts 32-byte keys");
+    m.update(domain);
+    m
+}
+fn public_code(chain: u64, token: &[u8]) -> String {
+    format!(
+        "fortitude-{chain}-{}",
+        hex::encode(&Sha256::digest(token)[..16])
+    )
+}
+fn gist_path(link: &str) -> Result<(&str, &str)> {
+    let (name, id) = link
+        .trim()
+        .trim_end_matches('/')
+        .strip_prefix("https://gist.github.com/")
+        .and_then(|s| s.split_once('/'))
+        .ok_or(Invalid(BAD_URL))?;
+    if !(1..=39).contains(&name.len())
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        || !(5..=40).contains(&id.len())
+        || !id.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(Invalid(BAD_URL).into());
+    }
+    Ok((name, id))
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    id: u64,
+    login: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+#[derive(Deserialize)]
+struct File {
+    content: String,
+    truncated: bool,
+}
+#[derive(Deserialize)]
+struct Gist {
+    id: String,
+    public: bool,
+    owner: Owner,
+    files: HashMap<String, File>,
+    #[serde(default)]
+    truncated: bool,
+    fork_of: Option<serde_json::Value>,
+}
+fn owner(body: &[u8], login: &str, id: &str, code: &str) -> Result<u64> {
+    let g: Gist = serde_json::from_slice(body).map_err(|_| Invalid(WRONG_GIST))?;
+    let file = g.files.get("fortitude.txt").ok_or(Invalid(WRONG_GIST))?;
+    if !g.id.eq_ignore_ascii_case(id)
+        || !g.public
+        || g.truncated
+        || g.fork_of.is_some()
+        || g.owner.kind != "User"
+        || g.owner.id == 0
+        || !g.owner.login.eq_ignore_ascii_case(login)
+        || g.files.len() != 1
+        || file.truncated
+        || file.content.trim_end_matches(['\r', '\n']) != code
+    {
+        return Err(Invalid(WRONG_GIST).into());
+    }
+    Ok(g.owner.id)
+}
+
+impl Guard {
+    pub(super) fn open(path: &Path, chain: u64) -> Result<Self> {
+        anyhow::ensure!(
+            matches!(
+                chain,
+                crate::DEFAULT_CHAIN_ID | crate::FINAL_TESTNET_CHAIN_ID
+            ),
+            "faucet is restricted to Fortitude testnets"
+        );
+        let db = if path == Path::new(":memory:") {
+            Connection::open_in_memory()?
+        } else {
+            // Resolve only the directory (e.g. /var on macOS). Keep NOFOLLOW
+            // for the journal itself and refuse a linked file before chmod.
+            let name = path
+                .file_name()
+                .ok_or_else(|| anyhow!("missing journal name"))?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let full = parent.canonicalize()?.join(name);
+            let path = full.as_path();
+            // The durable writer owns a private directory. Set permissions before
+            // creating identity_key, and repair existing files on upgrade.
+            #[cfg(unix)]
+            {
+                use std::fs::{OpenOptions, Permissions};
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                match path.symlink_metadata() {
+                    Ok(m) => {
+                        anyhow::ensure!(m.is_file() && m.nlink() == 1, "invalid faucet journal")
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(path)?;
+                let m = file.metadata()?;
+                anyhow::ensure!(m.is_file() && m.nlink() == 1, "invalid faucet journal");
+                if m.mode() & 0o7777 != 0o600 {
+                    file.set_permissions(Permissions::from_mode(0o600))?;
+                }
+                anyhow::ensure!(
+                    file.metadata()?.mode() & 0o7777 == 0o600,
+                    "private journal required"
+                );
+            }
+            use rusqlite::OpenFlags;
+            Connection::open_with_flags(
+                path,
+                OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        };
+        db.execute_batch("PRAGMA busy_timeout=10000;
+            PRAGMA journal_mode=DELETE;
+            PRAGMA synchronous=FULL;
+            PRAGMA locking_mode=EXCLUSIVE;
+            CREATE TABLE IF NOT EXISTS lookups (client BLOB NOT NULL, at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS lookup_time ON lookups(at);
+            CREATE TABLE IF NOT EXISTS identity_key (id INTEGER PRIMARY KEY CHECK(id=1), key BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS spent (key BLOB PRIMARY KEY, until INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS expires ON spent(until);")?;
+        db.execute(
+            "INSERT OR IGNORE INTO identity_key VALUES(1,?)",
+            [random_bytes::<32>()?.as_slice()],
+        )?;
+        let key = db.query_row("SELECT key FROM identity_key WHERE id=1", [], |r| {
+            r.get::<_, [u8; 32]>(0)
+        })?;
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+            key,
+            chain,
+            slots: Semaphore::new(4),
+            tls: Arc::new(config).into(),
+        })
+    }
+    fn binding(&self, r: &Recipient, nonce: &[u8]) -> Hmac256 {
+        let mut m = mac(&self.key, b"fortitude/faucet/gist/v1");
+        m.update(&self.chain.to_be_bytes());
+        m.update(nonce);
+        match r {
+            Recipient::Native(a) => {
+                m.update(b"FORT");
+                m.update(&a.spend_pk);
+                m.update(&a.viewing_ek);
+            }
+            Recipient::Token(t) => {
+                m.update(b"FRC20");
+                m.update(t);
+            }
+        }
+        m
+    }
+    pub(super) fn issue(&self, r: &Recipient) -> Result<serde_json::Value> {
+        let mut raw = [0u8; 56];
+        raw[..8].copy_from_slice(&now()?.to_be_bytes());
+        raw[8..24].copy_from_slice(&random_bytes::<16>()?);
+        let tag = self.binding(r, &raw[..24]).finalize().into_bytes();
+        raw[24..].copy_from_slice(&tag);
+        Ok(
+            serde_json::json!({"code":public_code(self.chain,&raw),"claim_token":hex::encode(raw),"expires_in":TTL}),
+        )
+    }
+    fn check(&self, r: &Recipient, token: &str, at: u64) -> Result<([u8; 56], u64)> {
+        let mut raw = [0; 56];
+        hex::decode_to_slice(token, &mut raw).map_err(|_| Invalid(INVALID))?;
+        self.binding(r, &raw[..24])
+            .verify_slice(&raw[24..])
+            .map_err(|_| Invalid(INVALID))?;
+        let issued = u64::from_be_bytes(raw[..8].try_into()?);
+        if at < issued || at - issued >= TTL {
+            return Err(Invalid(INVALID).into());
+        }
+        Ok((raw, issued + TTL))
+    }
+    // No arbitrary URLs, redirects, credentials, raw file fetches or proxy settings.
+    async fn lookup(&self, id: &str) -> Result<Bytes> {
+        let stream = TcpStream::connect((HOST, 443)).await?;
+        let stream = self.tls.connect(HOST.try_into()?, stream).await?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let request = http::Request::get(format!("/gists/{id}"))
+            .header("Host", HOST)
+            .header("User-Agent", "Fortitude-Testnet-Faucet")
+            .header("Accept", "application/vnd.github+json")
+            .header("Connection", "close")
+            .body(Empty::<Bytes>::new())?;
+        // Poll the connection in this future so a deadline also cancels socket IO.
+        let response = async {
+            let res = tx.send_request(request).await?;
+            match res.status().as_u16() {
+                200 => Ok(Limited::new(res.into_body(), 256 * 1024)
+                    .collect()
+                    .await
+                    .map_err(|_| anyhow!("gist read failed"))?
+                    .to_bytes()),
+                404 | 422 => Err(Invalid(WRONG_GIST).into()),
+                403 | 429 => {
+                    let seconds = res
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                        .or_else(|| {
+                            res.headers()
+                                .get("x-ratelimit-reset")?
+                                .to_str()
+                                .ok()?
+                                .parse::<u64>()
+                                .ok()?
+                                .checked_sub(now().ok()?)
+                        })
+                        .unwrap_or(60)
+                        .clamp(1, 3600);
+                    Err(Cooldown(seconds).into())
+                }
+                _ => Err(anyhow!("gist service unavailable")),
+            }
+        };
+        tokio::pin!(response);
+        tokio::select! {
+            result=&mut response=>result,
+            result=conn=>{result?;response.await}
+        }
+    }
+    fn permit(&self, r: &Recipient, uid: u64, raw: &[u8], expires: u64) -> Permit {
+        let mut m = mac(&self.key, b"fortitude/faucet/account/v1");
+        m.update(&self.chain.to_be_bytes());
+        m.update(&uid.to_be_bytes());
+        m.update(&[u8::from(matches!(r, Recipient::Native(_)))]);
+        Permit {
+            account: m.finalize().into_bytes().into(),
+            code: Sha256::digest(raw).into(),
+            expires,
+        }
+    }
+    // Count outbound attempts, including failed, cancelled and timed-out requests.
+    // The private journal retains only keyed IP digests for the rolling window.
+    // Anonymous GitHub access shares an egress quota. Keep a margin for other uses.
+    async fn reserve_lookup(&self, client: &str, code: [u8; 32], expires: u64) -> Result<()> {
+        let mut m = mac(&self.key, b"fortitude/faucet/lookup/v1");
+        m.update(client.as_bytes());
+        let client: [u8; 32] = m.finalize().into_bytes().into();
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut db = db.lock().map_err(|_| anyhow!("faucet store unavailable"))?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = now()?;
+            if current >= expires
+                || current < expires.saturating_sub(TTL)
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM spent WHERE key=? AND until>?)",
+                    rusqlite::params![code.as_slice(), i64::try_from(current)?],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(Invalid(INVALID).into());
+            }
+            Self::admit_lookup(&tx, &client, i64::try_from(current)?)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+
+    fn admit_lookup(tx: &rusqlite::Transaction<'_>, client: &[u8; 32], at: i64) -> Result<()> {
+        tx.execute("DELETE FROM lookups WHERE at<=?", [at.saturating_sub(3600)])?;
+        let (count, oldest, newest): (i64, i64, i64) = tx.query_row(
+            "SELECT count(*),coalesce(min(at),0),coalesce(max(at),0) FROM lookups WHERE client=?",
+            [client.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let (total, first): (i64, i64) = tx.query_row(
+            "SELECT count(*),coalesce(min(at),0) FROM lookups",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut retry = 0i64;
+        if count > 0 {
+            retry = newest.saturating_add(30).saturating_sub(at);
+        }
+        if count >= 6 {
+            retry = retry.max(oldest.saturating_add(3600).saturating_sub(at));
+        }
+        if total >= 48 {
+            retry = retry.max(first.saturating_add(3600).saturating_sub(at));
+        }
+        if retry > 0 {
+            return Err(Cooldown(u64::try_from(retry)?).into());
+        }
+        tx.execute(
+            "INSERT INTO lookups(client,at) VALUES(?,?)",
+            rusqlite::params![client.as_slice(), at],
+        )?;
+        Ok(())
+    }
+
+    pub(super) async fn verify(
+        &self,
+        client: &str,
+        r: &Recipient,
+        token: &str,
+        link: &str,
+    ) -> Result<Permit> {
+        let (raw, expires) = self.check(r, token, now()?)?;
+        let (name, id) = gist_path(link)?;
+        let _slot = self.slots.try_acquire().map_err(|_| Cooldown(3))?;
+        self.reserve_lookup(client, Sha256::digest(raw).into(), expires)
+            .await?;
+        let body = timeout(Duration::from_secs(7), self.lookup(id)).await??;
+        let uid = owner(&body, name, id, &public_code(self.chain, &raw))?;
+        let permit = self.permit(r, uid, &raw, expires);
+        self.check_or_spend(&permit, false).await?;
+        Ok(permit)
+    }
+    // Recheck atomically immediately before submission. An ambiguous relay result
+    // must leave the claim spent, even on writer restart.
+    pub(super) async fn check_or_spend(&self, p: &Permit, spend: bool) -> Result<()> {
+        let db = Arc::clone(&self.db);
+        let (account, code, expires) = (p.account, p.code, p.expires);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut db = db.lock().map_err(|_| anyhow!("faucet store unavailable"))?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let at = now()?;
+            if at >= expires || at < expires.saturating_sub(TTL) {
+                return Err(Invalid(INVALID).into());
+            }
+            for (i, key) in [code, account].iter().enumerate() {
+                let until = u64::try_from(tx.query_row(
+                    "SELECT coalesce(max(until),0) FROM spent WHERE key=?",
+                    [key.as_slice()],
+                    |r| r.get::<_, i64>(0),
+                )?)?;
+                if until > at {
+                    if i == 0 {
+                        return Err(Invalid(INVALID).into());
+                    }
+                    return Err(Cooldown(until - at).into());
+                }
+            }
+            if spend {
+                tx.execute("DELETE FROM spent WHERE until<=?", [i64::try_from(at)?])?;
+                for (key, until) in [(code, expires), (account, at + ACCOUNT_SECONDS)] {
+                    tx.execute(
+                        "INSERT INTO spent(key,until) VALUES(?,?)",
+                        rusqlite::params![key.as_slice(), i64::try_from(until)?],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn sample() -> Recipient {
+        Recipient::Token([7; 32])
+    }
+    fn mem() -> Guard {
+        Guard::open(Path::new(":memory:"), 4080).unwrap()
+    }
+    #[test]
+    fn rejects_production_and_cross_network_proofs() {
+        assert!(Guard::open(Path::new(":memory:"), crate::MAINNET_CHAIN_ID).is_err());
+        let mut g = mem();
+        let c = g.issue(&sample()).unwrap();
+        g.chain = crate::FINAL_TESTNET_CHAIN_ID;
+        assert!(g
+            .check(
+                &sample(),
+                c["claim_token"].as_str().unwrap(),
+                now().unwrap()
+            )
+            .is_err());
+        assert!(g.issue(&sample()).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .starts_with("fortitude-4314-"));
+    }
+    #[test]
+    fn code_bound_to_asset_recipient_and_expiry() {
+        let g = mem();
+        let native = Recipient::Native(
+            fort_crypto::ShieldedWallet::from_master_seed(&[5; 32])
+                .unwrap()
+                .payment_address(),
+        );
+        for (r, other) in [(&sample(), &native), (&native, &sample())] {
+            let c = g.issue(r).unwrap();
+            let tok = c["claim_token"].as_str().unwrap();
+            let (raw, exp) = g.check(r, tok, now().unwrap()).unwrap();
+            assert_eq!(public_code(g.chain, &raw), c["code"]);
+            assert!(g.check(other, tok, exp - 1).is_err());
+            assert!(g.check(&Recipient::Token([8; 32]), tok, exp - 1).is_err());
+            assert!(g.check(r, tok, exp).is_err());
+            assert!(g.check(r, tok, exp - TTL - 1).is_err());
+            assert!(g.check(r, &public_code(g.chain, &raw), exp - 1).is_err());
+            let mut changed = raw;
+            changed[9] ^= 1;
+            assert!(g.check(r, &hex::encode(changed), exp - 1).is_err());
+        }
+    }
+
+    #[test]
+    fn only_canonical_gist_and_one_public_file_for_matching_owner() {
+        let (login, id) = gist_path("https://gist.github.com/Example-2/abcde").unwrap();
+        for bad in [
+            "http://gist.github.com/user/abcde",
+            "https://example.org/user/abcde",
+            "https://gist.github.com/user/abcde?x",
+            "https://gist.github.com/user/abcde/other",
+            "https://gist.github.com/user/..",
+            "https://gist.github.com//abcde",
+        ] {
+            assert!(gist_path(bad).is_err());
+        }
+        let sample = json!({"owner":{"login":"example-2","id":42,"type":"User"},"id":"abcde","public":true,
+            "files":{"fortitude.txt":{"content":"test code\n","truncated":false}}});
+        let verify =
+            |v: &serde_json::Value| owner(&serde_json::to_vec(v).unwrap(), login, id, "test code");
+        assert_eq!(verify(&sample).unwrap(), 42);
+        for (field, val) in [
+            ("/files/fortitude.txt/content", json!("another code")),
+            ("/public", json!(false)),
+            ("/id", json!("ffabc")),
+            ("/files/fortitude.txt/truncated", json!(true)),
+            ("/owner/type", json!("Bot")),
+            ("/owner/login", json!("other")),
+            ("/owner/id", json!(0)),
+        ] {
+            let mut v = sample.clone();
+            *v.pointer_mut(field).unwrap() = val;
+            assert!(verify(&v).is_err());
+        }
+        let mut copy = sample;
+        copy["fork_of"] = json!({});
+        assert!(verify(&copy).is_err());
+    }
+
+    #[tokio::test]
+    async fn one_winner_durable_replay_account_and_asset_separation() {
+        let path = std::env::temp_dir().join(format!(
+            "fort-gist-{}.sqlite.faucet",
+            hex::encode(random_bytes::<16>().unwrap())
+        ));
+        let g = Guard::open(&path, 4080).unwrap();
+        let exp = now().unwrap() + TTL;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        {
+            let db = g.db.lock().unwrap();
+            let pragma = |q| db.query_row(q, [], |r| r.get::<_, String>(0)).unwrap();
+            assert_eq!(pragma("PRAGMA journal_mode"), "delete");
+            assert_eq!(pragma("PRAGMA locking_mode"), "exclusive");
+            assert_eq!(
+                db.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                10000
+            );
+            assert_eq!(
+                db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+        }
+        {
+            let contender = Connection::open(&path).unwrap();
+            contender.busy_timeout(Duration::ZERO).unwrap();
+            let err = contender.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+        }
+        g.reserve_lookup("ip:client", [9; 32], exp).await.unwrap();
+        let first = g.permit(&sample(), 77, &[1; 56], exp);
+        let second = g.permit(&sample(), 77, &[2; 56], exp);
+        let (a, b) = tokio::join!(
+            g.check_or_spend(&first, true),
+            g.check_or_spend(&second, true)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let spent = if a.is_ok() { [1; 56] } else { [2; 56] };
+        drop(g);
+        let g = Guard::open(&path, 4080).unwrap();
+        assert!(matches!(
+            g.reserve_lookup("ip:client", [10; 32], exp)
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Cooldown(_))
+        ));
+        assert!(matches!(
+            g.reserve_lookup("ip:other", Sha256::digest(spent).into(), exp)
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Invalid(_))
+        ));
+        let copied = g.permit(&sample(), 78, &spent, exp);
+        assert!(g.check_or_spend(&copied, true).await.is_err());
+        let next = g.permit(&Recipient::Token([9; 32]), 77, &[3; 56], exp);
+        assert!(matches!(
+            g.check_or_spend(&next, false)
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Cooldown(1..=ACCOUNT_SECONDS))
+        ));
+        let native = Recipient::Native(
+            fort_crypto::ShieldedWallet::from_master_seed(&[5; 32])
+                .unwrap()
+                .payment_address(),
+        );
+        let separate = g.permit(&native, 77, &[4; 56], exp);
+        g.check_or_spend(&separate, true).await.unwrap();
+        let stale = g.permit(&sample(), 90, &[5; 56], now().unwrap());
+        assert!(g.check_or_spend(&stale, true).await.is_err());
+        drop(g);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lookup_budget_bounds_failed_attempts_before_network_io() {
+        let g = mem();
+        let mut db = g.db.lock().unwrap();
+        let mut charge = |client, at| -> Result<()> {
+            let tx = db.transaction()?;
+            Guard::admit_lookup(&tx, &[client; 32], at)?;
+            tx.commit()?;
+            Ok(())
+        };
+        charge(0, 5000).unwrap();
+        assert!(matches!(
+            charge(0, 5029).unwrap_err().downcast_ref(),
+            Some(Cooldown(1))
+        ));
+        for i in 1..6 {
+            charge(0, 5000 + i * 30).unwrap();
+        }
+        assert!(matches!(
+            charge(0, 5200).unwrap_err().downcast_ref(),
+            Some(Cooldown(3400))
+        ));
+        for i in 1..=42 {
+            charge(i, 5200).unwrap();
+        }
+        assert!(matches!(
+            charge(43, 5201).unwrap_err().downcast_ref(),
+            Some(Cooldown(3399))
+        ));
+        charge(0, 8600).unwrap();
+        assert_eq!(
+            gist_path(" https://gist.github.com/Example/abcde/ ").unwrap(),
+            ("Example", "abcde")
+        );
+    }
+}
