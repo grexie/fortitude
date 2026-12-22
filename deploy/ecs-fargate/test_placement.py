@@ -12,6 +12,8 @@ class PlacementTests(unittest.TestCase):
                "rpc-1": role("b")}
         self.assertEqual(len(check(old)), 2)
         old.update({"signer-3": role("a"), "rpc-2": role("c")})
+        self.assertIn("require exactly one RPC in each of the three signer zones", check(old))
+        old["rpc-3"] = role("a")
         self.assertEqual(check(old), [])
         old["signer-1"]["allowed"].append("c")
         self.assertTrue(check(old))
@@ -20,7 +22,7 @@ class PlacementTests(unittest.TestCase):
         self.assertTrue(check(old))
 
     def test_independent_placement(self):
-        names = ["signer-1", "signer-2", "signer-3", "rpc-1", "rpc-2"]
+        names = ["signer-1", "signer-2", "signer-3", "rpc-1", "rpc-2", "rpc-3"]
         subnets = [{"State": "available", "AvailabilityZone": zone, "SubnetId": "sub-"+zone,
                     "VpcId": "vpc"} for zone in "abc"]
         result = plan(names, subnets)
@@ -38,11 +40,11 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(zone_loss(live)["c"]["surviving_signers"], 2)
         subnets = [dict(State="available", AvailabilityZone=z, SubnetId="sub-"+z, VpcId="v")
                    for z in "abc"]
-        names = list(live)+["rpc-2"]
+        names = list(live)+["rpc-2", "rpc-3"]
         proposed = plan(names, subnets, ["b", "c", "a"])
-        self.assertEqual([v["zone"] for v in proposed.values()], list("bcabc"))
+        self.assertEqual([v["zone"] for v in proposed.values()], list("bcabca"))
         loss = zone_loss({name: [v["zone"]] for name, v in proposed.items()})
-        self.assertTrue(all(x["quorum_possible"] and x["rpc_services"] for x in loss.values()))
+        self.assertTrue(all(x["quorum_possible"] and x["rpc_services"] == 2 for x in loss.values()))
         self.assertFalse(loss["b"]["producer_present"])
         for order in (["a", "b", "d"], ["a", "a", "b"]):
             with self.assertRaises(ValueError):
@@ -90,6 +92,9 @@ class PlacementTests(unittest.TestCase):
         self.assertFalse(result["failover_verified"])
         roles["rpc-2"] = role("a")
         self.assertTrue(assessment(roles)["rpc_pinned_across_multiple_zones"])
+        self.assertFalse(assessment(roles)["rpc_one_per_zone"])
+        roles["rpc-3"] = role("c")
+        self.assertTrue(assessment(roles)["rpc_one_per_zone"])
         roles["signer-2"]["allowed"].append("b")
         self.assertFalse(assessment(roles)["signers_pinned_across_three_zones"])
 

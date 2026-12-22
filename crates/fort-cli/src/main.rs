@@ -147,6 +147,10 @@ enum Commands {
         max_inflight: usize,
         #[arg(long, default_value_t = 16)]
         max_per_client: usize,
+        /// Rolling one-second budget per client on a public RPC replica.
+        #[arg(long, env = "FORT_RPC_REQUESTS_PER_SECOND", default_value_t = 40,
+              value_parser = clap::value_parser!(u32).range(1..=120))]
+        rpc_requests_per_second: u32,
         /// Comma-separated root peer sync URLs to bootstrap state via 2/3+ quorum (no historical block replay!).
         #[arg(long, env = "FORT_BOOTSTRAP_PEERS", default_value = "")]
         bootstrap_peers: String,
@@ -642,6 +646,7 @@ async fn main() -> Result<()> {
             slot_ms,
             max_inflight,
             max_per_client,
+            rpc_requests_per_second,
             bootstrap_peers,
             min_quorum,
             stateless,
@@ -1289,6 +1294,9 @@ async fn main() -> Result<()> {
                         trusted_proxy_networks: trusted_proxy_cidrs,
                         max_global_inflight: max_inflight,
                         max_inflight_per_client: max_per_client,
+                        max_burst_per_client: if role_norm == "rpc" {
+                            rpc_requests_per_second as usize
+                        } else { RpcQueueConfig::default().max_burst_per_client },
                         faucet: faucet_opt,
                         upstream_sync_peers: if role_norm == "rpc" { peers } else { Vec::new() },
                         ..Default::default()

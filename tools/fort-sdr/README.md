@@ -21,3 +21,21 @@ Before calling `Replica::audit_replacement`, independently validate the signed a
 The second fixture uses a fresh test-only provider and 4,096 nodes (128 KiB). It verifies both stages and then reads 32 distinct regions from that very replica. It authenticates the ML-DSA-65 response and reconstructs the stored octary root from each range. At this geometry every region is selected. The test rejects the reduced response at full width, a different epoch, an altered signed body and a new signature over corrupted disk contents. This is a deterministic coverage test for the readback path. It gives no estimate of fault rates or full-size performance.
 
 Keep the path to the repository's `fort-crypto` crate valid when copying this experiment for comparison. Supply the independently frozen statement and window to `Window::verify`. The caller checks the assignment, eligibility, schedule, finality, opportunity count and duplicate obligations. The helper has no live network or settlement interface.
+
+## Opt-in synthetic end-to-end trial
+
+Use a private volume with over 600 GiB free. This can take many days.
+Run `cargo run --locked --release -- --synthetic-32gib /path/to/new-directory`
+from this standalone workspace. The directory must not exist. The run
+uses synthetic Chain 4099 inputs, an ephemeral signer and fixture beacons.
+It writes the public statement inputs, both proofs, signed response and
+disk trees. Keep these files private. A partial run supplies no evidence
+of a complete seal. There is no automatic deletion or overwrite.
+
+The reduced 1 MiB regression covers 256 regions. It closes and reopens
+the same store after each proof stage and verifies the subsequent signed
+response. A complete scan detects modified data outside the 32 requested
+regions. The scan uses bounded positional buffers without moving any
+shared file cursor. Supply independently verified acceptance and draw
+heights to `Replica::audit_retention`. An epoch number is insufficient.
+No fixture tests real provider independence or grants pruning permission.

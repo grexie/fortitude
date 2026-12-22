@@ -129,3 +129,19 @@ class WindowTests(unittest.TestCase):
         from audit_windows import read_record
         with self.assertRaises(ValueError):
             read_record('{"outcome":"missed","outcome":"timely"}')
+
+    def test_independent_schedule_digest_replay_and_timeline(self):
+        import hashlib, io
+        from audit_windows import checked_schedule, region_draw, frozen_entries
+        raw=b'{"case":"healthy"}\n'
+        pin=hashlib.sha256(raw).hexdigest()
+        self.assertEqual(list(frozen_entries(io.BytesIO(raw),pin)),[dict(case="healthy")])
+        with self.assertRaisesRegex(ValueError,"digest mismatch"):
+            list(frozen_entries(io.BytesIO(raw.rstrip()),pin))
+        seed="1f"*32
+        entry=dict(schedule_for([row(2,scheduled_indices=region_draw(seed))])[0],
+                   seed=seed,lost_bytes=[])
+        with self.assertRaisesRegex(ValueError,"repeated challenge"):
+            list(checked_schedule([entry,dict(entry,hour=3,group="alternate")]))
+        with self.assertRaisesRegex(ValueError,"timely"):
+            run_rows([row(2,fault=True)])

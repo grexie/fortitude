@@ -2,6 +2,7 @@
 import argparse
 import collections
 import json
+import os
 import subprocess
 import sys
 
@@ -30,8 +31,8 @@ def check(roles):
             zones.update(running)
     if len(zones) != 3:
         issues.append("three independent signer zones required")
-    if len(rpc_zones) < 2:
-        issues.append("two independent RPC zones required")
+    if len(rpc_zones) != 3 or rpc_zones != zones or sum(k.startswith("rpc-") for k in roles) != 3:
+        issues.append("require exactly one RPC in each of the three signer zones")
     return issues
 
 
@@ -75,10 +76,14 @@ def assessment(roles):
                  and len({roles[k]["running"][0] for k in signers}) == 3)
     reader_ok = (all(pinned(v) for v in readers)
                  and len({v["running"][0] for v in readers}) >= 2)
+    full_pool = (reader_ok and len(readers) == 3 and
+                 len({v["running"][0] for v in readers}) == 3 and
+                 {v["running"][0] for v in readers} == {z for k in signers for z in roles[k]["running"]})
     losses = stable_zone_loss(roles)
     return dict(roles=roles, issues=check(roles), zone_loss=losses,
                 signers_pinned_across_three_zones=signer_ok,
                 rpc_pinned_across_multiple_zones=reader_ok,
+                rpc_one_per_zone=full_pool,
                 producer_recovery_required_in=sorted(
                     z for z, result in losses.items() if not result["producer_present"]),
                 failover_verified=False)
@@ -86,8 +91,8 @@ def assessment(roles):
 
 def plan(services, subnets, order=None):
     """Return review-only subnet assignments. Preserve all other service settings."""
-    if len(services) < 5 or len(set(services)) != len(services):
-        raise ValueError("expected three distinct signers and at least two distinct RPC services")
+    if len(services) != 6 or len(set(services)) != len(services):
+        raise ValueError("expected three distinct signers and three distinct RPC services")
     if len({s["SubnetId"] for s in subnets}) != len(subnets):
         raise ValueError("duplicate subnet")
     by_zone = collections.defaultdict(list)
@@ -106,7 +111,7 @@ def plan(services, subnets, order=None):
 
 def observe(region, cluster, signers, rpc):
     def aws(service, operation, *flags):
-        cmd = ["aws", service, operation, "--no-cli-pager", "--region", region, "--output", "json"]
+        cmd = ["aws", service, operation, "--region", region, "--output", "json"]
         return json.loads(subprocess.check_output([*cmd, *flags]))
 
     names = signers + rpc
@@ -155,6 +160,8 @@ if __name__ == "__main__":
     parser.add_argument("--plan-subnets", help="offline EC2 describe-subnets JSON, no AWS calls")
     parser.add_argument("--zone-order", nargs=3, help="preferred signer zones for offline plan")
     args = parser.parse_args()
+    # AWS_PAGER is understood by AWS CLI v2 and harmless for v1.
+    os.environ["AWS_PAGER"] = ""
     if args.zone_order and not args.plan_subnets:
         parser.error("--zone-order requires --plan-subnets")
     if args.plan_subnets:

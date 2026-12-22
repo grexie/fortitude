@@ -54,6 +54,7 @@
         }
       ],
       "environment": [
+        { "name": "FORT_IMAGE_DIGEST", "value": "${FORT_IMAGE_DIGEST}" },
         { "name": "RUST_LOG", "value": "info" },
         { "name": "FORT_CHAIN_ID", "value": "4080" },
         { "name": "FORT_REQUIRE_DURABLE_SIGNER", "value": "true" },

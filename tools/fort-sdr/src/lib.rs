@@ -291,4 +291,4 @@ impl Statement {
 #[cfg(unix)]
 mod disk;
 #[cfg(unix)]
-pub use disk::{Assignment, Replica, Window};
+pub use disk::{full_trial, Assignment, Replica, Retention, Window};

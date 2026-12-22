@@ -25,7 +25,12 @@ fn post_hash(tag: &[u8], parts: &[&[u8]]) -> Node {
     h.finalize().into()
 }
 impl Window {
-    fn schedule(&self, st: &Statement, key: &[u8], depth: usize) -> Result<(Vec<u8>, Vec<usize>)> {
+    pub(super) fn schedule(
+        &self,
+        st: &Statement,
+        key: &[u8],
+        depth: usize,
+    ) -> Result<(Vec<u8>, Vec<usize>)> {
         let c = &st.context;
         ensure!(
             self.cohort < 60
@@ -74,7 +79,13 @@ impl Window {
     pub fn verify(&self, st: &Statement, key: &[u8], response: &[u8]) -> Result<()> {
         self.verify_at(st, key, response, DEPTH)
     }
-    fn verify_at(&self, st: &Statement, key: &[u8], response: &[u8], depth: usize) -> Result<()> {
+    pub(super) fn verify_at(
+        &self,
+        st: &Statement,
+        key: &[u8],
+        response: &[u8],
+        depth: usize,
+    ) -> Result<()> {
         let width = 4096 + (6 + 7 * (depth / 3 - 3)) * 32;
         ensure!(
             response.len() == HEADER + Q * width + SIGNATURE,
@@ -184,11 +195,14 @@ mod tests {
             inclusion: 7,
             beacon: [4; 32],
         });
+        let mut proofs = vec![];
         for stage in [Stage::Screen, st.stage.clone()] {
             let inputs = r
                 .statement(stage.clone())
                 .authenticate(SMALL, &r.open(stage)?)?;
-            encoding::verify(&encoding::prove(inputs.clone())?, inputs)?;
+            let proof = encoding::prove(inputs.clone())?;
+            encoding::verify(&proof, inputs)?;
+            proofs.push(proof);
         }
         let w = Window {
             epoch: 8,
@@ -196,7 +210,40 @@ mod tests {
             anchor: [3; 32],
             beacon: [5; 32],
         };
+        drop(r);
+        let r = Replica::reopen_at(&dir, st.clone(), SMALL)?;
         let response = r.respond(&w, &key)?;
+        let plan = Assignment {
+            context: ctx,
+            lost_provider: [9; 32],
+            detected_height: 1,
+            deadline_height: 8,
+        };
+        let mut read = Retention {
+            expected_predecessor: [1; 32],
+            accepted_height: 8,
+            draw_height: 9,
+            window: &w,
+            provider: &key.pubkey,
+            response: &response,
+        };
+        let check = |read: &Retention<'_>| {
+            Replica::retained_at(&dir, &plan, st.clone(), &proofs[0], &proofs[1], read, SMALL)
+        };
+        check(&read)?;
+        read.accepted_height = 6;
+        assert!(check(&read).is_err());
+        read.accepted_height = 9;
+        read.draw_height = 10;
+        assert!(check(&read).is_err());
+        read.accepted_height = 8;
+        read.draw_height = 8;
+        assert!(check(&read).is_err());
+        read.draw_height = 9;
+        read.expected_predecessor = [7; 32];
+        assert!(check(&read).is_err());
+        read.expected_predecessor = [1; 32];
+        eprintln!("both rounds, restart, independent predecessor, later signed retrieval and full recovery verified; pruning=false");
         let start = std::time::Instant::now();
         w.verify_at(&st, &key.pubkey, &response, SMALL)?;
         eprintln!("signed same-replica readback nodes=4096 regions=32 bytes={} verify_ms={} activation=false",response.len(),start.elapsed().as_millis());
@@ -208,7 +255,11 @@ mod tests {
         unsigned[HEADER + 7] ^= 1;
         assert!(w.verify_at(&st, &key.pubkey, &unsigned, SMALL).is_err());
         // Corrupt the local file and request a fresh, correctly signed readback.
-        r.replicas.0[0].write_all_at(&[0; 32], raw.len() as u64 - 32)?;
+        OpenOptions::new()
+            .write(true)
+            .open(dir.join("replica"))?
+            .write_all_at(&[0; 32], raw.len() as u64 - 32)?;
+        assert!(check(&read).is_err());
         let corrupt = r.respond(&w, &key)?;
         assert!(w.verify_at(&st, &key.pubkey, &corrupt, SMALL).is_err());
         Ok(())

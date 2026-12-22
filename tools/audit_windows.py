@@ -60,6 +60,9 @@ def region_draw(seed):
 def checked_schedule(entries):
     """Recompute the draw and actual loss intersection before the observation join."""
     fields = set(FIELDS) | {"seed", "lost_bytes"}
+    # Each draw binds one provider, registration, epoch and cohort.
+    # Counting it again under a fresh group label is not independent evidence.
+    seeds = set()
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != fields:
             raise ValueError("field schedule requires seed and lost_bytes")
@@ -80,6 +83,11 @@ def checked_schedule(entries):
         if (case == "contiguous" and len(ranges) != 1) or (case == "dispersed" and len(ranges) < 2):
             raise ValueError("loss shape inconsistent with declared case")
         draw = None if entry["seed"] is None else region_draw(entry["seed"])
+        if draw is not None:
+            key = bytes.fromhex(entry["seed"])
+            if key in seeds:
+                raise ValueError("repeated challenge seed")
+            seeds.add(key)
         if (entry["scheduled_indices"] != draw or
                 (draw is not None and not indices_ok(entry["scheduled_indices"]))):
             raise ValueError("challenge differs from scheduled seed")
@@ -117,6 +125,8 @@ def matched(rows, schedule):
             raise ValueError("inconsistent opportunity classification")
         if not r["valid"] and r["fault"]:
             raise ValueError("an unassessed opportunity cannot carry a fault")
+        if r["outcome"] == "timely" and r["fault"]:
+            raise ValueError("timely verified response cannot carry a fault")
         if r["case"] == "healthy" and r["hit"]:
             raise ValueError("healthy sector cannot have a loss hit")
         if expected["scheduled_indices"] is None:
@@ -182,18 +192,31 @@ def summarize(rows, schedule):
     return dict(classes)
 
 
+def frozen_entries(src, expected):
+    """Authenticate exactly the bytes consumed, even if a file changes mid-read."""
+    if not re.fullmatch("[a-f0-9]{64}", expected):
+        raise ValueError("require lowercase schedule SHA-256")
+    digest = hashlib.sha256()
+    for raw in src:
+        digest.update(raw)
+        yield read_record(raw)
+    if digest.hexdigest() != expected:
+        raise ValueError("schedule digest mismatch")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=argparse.FileType())
-    parser.add_argument("--schedule", type=argparse.FileType(), required=True)
+    parser.add_argument("--schedule", type=argparse.FileType("rb"), required=True)
+    parser.add_argument("--schedule-sha256", required=True)
     parser.add_argument("--require-class", action="append", required=True)
     args = parser.parse_args()
     try:
-        results = summarize(map(read_record, args.file), checked_schedule(map(read_record, args.schedule)))
+        results = summarize(map(read_record, args.file), checked_schedule(frozen_entries(args.schedule,args.schedule_sha256)))
     except (ValueError, TypeError) as exc:
         parser.error(str(exc))
     missing = sorted(set(args.require_class) - results.keys())
-    print(json.dumps({"by_class": results, "activation": False, "missing_classes": missing,
+    print(json.dumps({"by_class": results, "schedule_sha256": args.schedule_sha256, "activation": False, "missing_classes": missing,
                       "independent_review_required": True}, indent=2, sort_keys=True))
     if missing or not all(r["zero_event_screen"] for r in results.values()):
         sys.exit(1)

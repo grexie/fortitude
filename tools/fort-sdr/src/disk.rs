@@ -1,14 +1,16 @@
 //! Slow sequential reference sealer. Use a fresh, private directory on a
 //! dedicated disk. There is no automatic pruning or replacement of prior files.
 mod possession;
+mod trial;
 use super::*;
 pub use possession::Window;
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
 };
+pub use trial::full_trial;
 
 fn file(root: &Path, name: &str) -> Result<File> {
     Ok(OpenOptions::new()
@@ -23,6 +25,42 @@ fn read(f: &File, i: usize) -> Result<Node> {
     f.read_exact_at(&mut n, (i as u64) * 32)?;
     Ok(n)
 }
+// Sequential readers share no file cursor and allocate at most 1 MiB each.
+// Positional reads elsewhere (including simultaneous challenges) remain safe.
+struct Scan<'a> {
+    file: &'a File,
+    buf: Vec<u8>,
+    next: usize,
+    end: usize,
+    count: usize,
+}
+impl<'a> Scan<'a> {
+    fn new(file: &'a File, count: usize) -> Self {
+        Self {
+            file,
+            buf: vec![0; (count * 32).min(1 << 20)],
+            next: 0,
+            end: 0,
+            count,
+        }
+    }
+    fn node(&mut self) -> Result<Node> {
+        ensure!(self.next < self.count, "scan exhausted");
+        if self.next == self.end {
+            let size = ((self.count - self.next) * 32).min(self.buf.len());
+            self.file
+                .read_exact_at(&mut self.buf[..size], (self.next * 32) as u64)?;
+            self.end += size / 32;
+        }
+        let pos = self.next * 32 % self.buf.len();
+        self.next += 1;
+        Ok(self.buf[pos..pos + 32].try_into()?)
+    }
+}
+fn finish(mut writer: BufWriter<File>) -> Result<File> {
+    writer.flush()?;
+    Ok(writer.into_inner().map_err(|e| e.into_error())?)
+}
 struct Tree(Vec<File>);
 impl Tree {
     fn build(
@@ -36,20 +74,22 @@ impl Tree {
         while n > 1 {
             let prev = files.last().unwrap();
             prev.sync_all()?;
-            let mut next = file(root, &format!("{name}-{}", files.len()))?;
-            for i in (0..n).step_by(arity) {
+            let mut scan = Scan::new(prev, n);
+            let mut next =
+                BufWriter::with_capacity(1 << 20, file(root, &format!("{name}-{}", files.len()))?);
+            for _ in (0..n).step_by(arity) {
                 let p = if arity == 2 {
-                    parent_d(read(prev, i)?, read(prev, i + 1)?)
+                    parent_d(scan.node()?, scan.node()?)
                 } else {
                     let mut v = [[0; 32]; 8];
-                    for (j, a) in v.iter_mut().enumerate() {
-                        *a = read(prev, i + j)?;
+                    for a in &mut v {
+                        *a = scan.node()?;
                     }
                     octary(&v)?
                 };
                 next.write_all(&p)?;
             }
-            files.push(next);
+            files.push(finish(next)?);
             n /= arity;
         }
         files.last().unwrap().sync_all()?;
@@ -98,7 +138,7 @@ impl Replica {
         };
         statement.draw(depth)?;
         let n = 1usize << depth;
-        let mut data = file(root, "data")?;
+        let mut data = BufWriter::with_capacity(1 << 20, file(root, "data")?);
         for _ in 0..n {
             let mut node = [0; 32];
             source.read_exact(&mut node)?;
@@ -109,14 +149,20 @@ impl Replica {
             data.write_all(&node)?;
         }
         ensure!(source.read(&mut [0])? == 0, "extra source bytes");
-        let (sources, d) = Tree::build(root, "source", data, n, 2)?;
+        let (sources, d) = Tree::build(root, "source", finish(data)?, n, 2)?;
         ensure!(context[217..249] == d, "assignment data mismatch");
+        if depth == DEPTH {
+            eprintln!("source tree verified");
+        }
         let g = graph(depth)?;
         let id = statement.replica();
         let mut labels: Vec<File> = vec![];
         for layer in 1..=LAYERS {
             let mut current = file(root, &format!("layer-{layer}"))?;
             for i in 0..n {
+                if depth == DEPTH && i % (1 << 24) == 0 {
+                    eprintln!("layer={layer} nodes={i}");
+                }
                 let mut header = [0; 64];
                 header[..32].copy_from_slice(&id);
                 header[32..36].copy_from_slice(&(layer as u32).to_be_bytes());
@@ -142,20 +188,23 @@ impl Replica {
             current.sync_all()?;
             labels.push(current)
         }
-        let mut c = file(root, "columns")?;
-        let mut r = file(root, "replica")?;
+        let mut c = BufWriter::with_capacity(1 << 20, file(root, "columns")?);
+        let mut streams: Vec<_> = labels.iter().map(|f| Scan::new(f, n)).collect();
+        let mut packed = Scan::new(&sources.0[0], n);
+        let mut r = BufWriter::with_capacity(1 << 20, file(root, "replica")?);
         for i in 0..n {
+            if depth == DEPTH && i % (1 << 24) == 0 {
+                eprintln!("columns nodes={i}");
+            }
             let mut l = [[0; 32]; LAYERS];
-            for (j, f) in labels.iter().enumerate() {
-                l[j] = read(f, i)?
+            for (label, f) in l.iter_mut().zip(&mut streams) {
+                *label = f.node()?
             }
             c.write_all(&column_hash(i as u32, &l)?)?;
-            r.write_all(
-                &(scalar(&read(&sources.0[0], i)?)? + scalar(&l[LAYERS - 1])?).to_bytes_le(),
-            )?;
+            r.write_all(&(scalar(&packed.node()?)? + scalar(&l[LAYERS - 1])?).to_bytes_le())?;
         }
-        let (columns, comm_c) = Tree::build(root, "column", c, n, 8)?;
-        let (replicas, comm_r) = Tree::build(root, "encoded", r, n, 8)?;
+        let (columns, comm_c) = Tree::build(root, "column", finish(c)?, n, 8)?;
+        let (replicas, comm_r) = Tree::build(root, "encoded", finish(r)?, n, 8)?;
         statement.comm_c = comm_c;
         statement.comm_r = comm_r;
         Ok(Self {
@@ -223,8 +272,11 @@ impl Replica {
         // one partial octary group per level, independent of stored path files.
         let height = self.depth / 3;
         let mut groups = vec![[[0u8; 32]; 8]; height + 1];
-        for i in 0..(1usize << self.depth) {
-            let mut node = read(&self.replicas.0[0], i)?;
+        let n = 1usize << self.depth;
+        let mut encoded = Scan::new(&self.replicas.0[0], n);
+        let mut last = Scan::new(&self.labels[LAYERS - 1], n);
+        for i in 0..n {
+            let mut node = encoded.node()?;
             let enc = scalar(&node)?;
             let mut pos = i;
             for group in &mut groups {
@@ -235,7 +287,7 @@ impl Replica {
                 node = octary(group)?;
                 pos /= 8;
             }
-            let key = scalar(&read(&self.labels[LAYERS - 1], i)?)?;
+            let key = scalar(&last.node()?)?;
             let mut data = (enc - key).to_bytes_le();
             ensure!(
                 data[31] < 64 && (self.statement.context[184] != 0 || data == [0; 32]),
@@ -344,6 +396,25 @@ impl Replica {
             "repair outside deadline"
         );
         committed.draw(depth)?;
+        let store = Self::reopen_at(root, committed, depth)?;
+        for (stage, proof) in [
+            (Stage::Screen, screen),
+            (store.statement.stage.clone(), commit),
+        ] {
+            ensure!(!proof.is_empty() && proof.len() <= 256 * 1024, "proof size");
+            let opened = store.open(stage.clone())?;
+            encoding::verify(proof, store.statement(stage).authenticate(depth, &opened)?)?;
+        }
+        store.recover(std::io::sink())
+    }
+    /// The caller supplies an authenticated registration from outside the store.
+    /// Opening validates lengths and roots. Use recover to check every replica byte.
+    pub fn reopen(root: &Path, committed: Statement) -> Result<Self> {
+        Self::reopen_at(root, committed, DEPTH)
+    }
+    fn reopen_at(root: &Path, committed: Statement, depth: usize) -> Result<Self> {
+        committed.draw(depth)?;
+        let ctx = committed.context;
         let n = 1usize << depth;
         let labels = (1..=LAYERS)
             .map(|i| sized(root, &format!("layer-{i}"), n))
@@ -356,15 +427,56 @@ impl Replica {
             replicas: Tree::reopen(root, "replica", "encoded", n, 8, committed.comm_r)?,
             statement: committed,
         };
-        for (stage, proof) in [
-            (Stage::Screen, screen),
-            (store.statement.stage.clone(), commit),
-        ] {
-            let opened = store.open(stage.clone())?;
-            encoding::verify(proof, store.statement(stage).authenticate(depth, &opened)?)?;
-        }
-        store.recover(std::io::sink())
+        Ok(store)
     }
+
+    /// The window height is the authenticated draw height, never the epoch number.
+    /// Caller validates the finalized chain, schedule, and plan independently.
+    pub fn audit_retention(
+        root: &Path,
+        assignment: &Assignment,
+        committed: Statement,
+        screen: &[u8],
+        commit: &[u8],
+        read: &Retention<'_>,
+    ) -> Result<()> {
+        Self::retained_at(root, assignment, committed, screen, commit, read, DEPTH)
+    }
+    fn retained_at(
+        root: &Path,
+        assignment: &Assignment,
+        committed: Statement,
+        screen: &[u8],
+        commit: &[u8],
+        read: &Retention<'_>,
+        depth: usize,
+    ) -> Result<()> {
+        let Stage::Commit { inclusion, .. } = committed.stage else {
+            anyhow::bail!("commit required")
+        };
+        ensure!(
+            inclusion <= read.accepted_height
+                && read.accepted_height <= assignment.deadline_height
+                && read.draw_height > read.accepted_height,
+            "missing timely acceptance or later retrieval"
+        );
+        ensure!(
+            read.expected_predecessor != [0; 32]
+                && committed.context[249..] == read.expected_predecessor,
+            "different predecessor"
+        );
+        read.window
+            .verify_at(&committed, read.provider, read.response, depth)?;
+        Self::check_replacement(root, assignment, committed, screen, commit, depth)
+    }
+}
+pub struct Retention<'a> {
+    pub expected_predecessor: Node,
+    pub accepted_height: u64,
+    pub draw_height: u64,
+    pub window: &'a Window,
+    pub provider: &'a [u8],
+    pub response: &'a [u8],
 }
 
 #[cfg(test)]
