@@ -215,63 +215,7 @@ impl Air for ShieldedTxAir {
         assert_eq!(TRACE_WIDTH, trace_info.width());
         assert_eq!(TRACE_LEN, trace_info.length());
 
-        let mut degrees = Vec::with_capacity(165);
-        // 1. Rescue-Prime rounds: 12 constraints, degree 7 × period 1024
-        for _ in 0..12 {
-            degrees.push(TransitionConstraintDegree::with_cycles(7, vec![TRACE_LEN]));
-        }
-        // 2. Slot capacity initialization: 4 constraints, degree 1 × period 1024
-        for _ in 0..4 {
-            degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
-        }
-        // 3. Constant carry registers hold: 36 constraints, degree 1 × period 1024
-        for _ in 0..CONST_COLS.len() {
-            degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
-        }
-        // 4. Cross-slot wiring (13 groups × 4 cols = 52 constraints), degree 1 × period 1024
-        //    groups: prev->lo, prev->hi, la_set, la_hold, lb_set, lb_hold, la->lo, lb->lo,
-        //            sk0->lo, sk1->lo, zero->hi, asset->hi, val/tc->lo
-        for _ in 0..(13 * 4) {
-            degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
-        }
-        // 5. Merkle level 0 (rows 48, 256): 1 boolean + 8 swap constraints, degree 2 × period 1024
-        for _ in 0..9 {
-            degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
-        }
-        // 6. Merkle steps 1..19: 1 boolean + 8 swap constraints, degree 2 × period 1024
-        for _ in 0..9 {
-            degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
-        }
-        // 7. Active-gated Merkle root checks (rows 207 & 415): 4 constraints, degree 2 × period 1024
-        for _ in 0..4 {
-            degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
-        }
-        // 8. 128-bit range proof for 5 values:
-        //    - 5 boolean bit constraints (degree 2 × period 1024)
-        //    - 5 start constraints (degree 1 × period 1024)
-        //    - 5 step constraints (degree 1 × period 1024)
-        //    - 5 limb-end match constraints (degree 1 × period 1024)
-        for _ in 0..5 {
-            degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
-        }
-        for _ in 0..15 {
-            degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
-        }
-        // 9. Row-0 conservation & validity constraints:
-        //    - active0, active1 boolean (2 × degree 2)
-        //    - (1 - active0)*in0_l[0..4], (1 - active1)*in1_l[0..4] (8 × degree 2)
-        //    - c_in[0..3] boolean (3 × degree 2)
-        //    - c_out[0..3] in {0,1,2,3} (3 × degree 4)
-        //    - 4 exact limb conservation equations (4 × degree 1)
-        for _ in 0..13 {
-            degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
-        }
-        for _ in 0..3 {
-            degrees.push(TransitionConstraintDegree::with_cycles(4, vec![TRACE_LEN]));
-        }
-        for _ in 0..4 {
-            degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
-        }
+        let degrees = transition_degrees();
 
         // Assertions:
         // 6 digests × 4 felts = 24 assertions (nf0, nf1, out0_cm, out1_cm, val_cm, caller_tag)
@@ -723,4 +667,67 @@ fn exp7<E: FieldElement>(x: E) -> E {
     let x4 = x2 * x2;
     let x3 = x2 * x;
     x4 * x3
+}
+
+// Both the original statement and the isolated wallet experiment use these same constraints.
+pub(crate) fn transition_degrees() -> Vec<TransitionConstraintDegree> {
+    let mut degrees = Vec::with_capacity(165);
+    // 1. Rescue-Prime rounds: 12 constraints, degree 7 × period 1024
+    for _ in 0..12 {
+        degrees.push(TransitionConstraintDegree::with_cycles(7, vec![TRACE_LEN]));
+    }
+    // 2. Slot capacity initialization: 4 constraints, degree 1 × period 1024
+    for _ in 0..4 {
+        degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
+    }
+    // 3. Constant carry registers hold: 36 constraints, degree 1 × period 1024
+    for _ in 0..CONST_COLS.len() {
+        degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
+    }
+    // 4. Cross-slot wiring (13 groups × 4 cols = 52 constraints), degree 1 × period 1024
+    //    groups: prev->lo, prev->hi, la_set, la_hold, lb_set, lb_hold, la->lo, lb->lo,
+    //            sk0->lo, sk1->lo, zero->hi, asset->hi, val/tc->lo
+    for _ in 0..(13 * 4) {
+        degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
+    }
+    // 5. Merkle level 0 (rows 48, 256): 1 boolean + 8 swap constraints, degree 2 × period 1024
+    for _ in 0..9 {
+        degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
+    }
+    // 6. Merkle steps 1..19: 1 boolean + 8 swap constraints, degree 2 × period 1024
+    for _ in 0..9 {
+        degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
+    }
+    // 7. Active-gated Merkle root checks (rows 207 & 415): 4 constraints, degree 2 × period 1024
+    for _ in 0..4 {
+        degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
+    }
+    // 8. 128-bit range proof for 5 values:
+    //    - 5 boolean bit constraints (degree 2 × period 1024)
+    //    - 5 start constraints (degree 1 × period 1024)
+    //    - 5 step constraints (degree 1 × period 1024)
+    //    - 5 limb-end match constraints (degree 1 × period 1024)
+    for _ in 0..5 {
+        degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
+    }
+    for _ in 0..15 {
+        degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
+    }
+    // 9. Row-0 conservation & validity constraints:
+    //    - active0, active1 boolean (2 × degree 2)
+    //    - (1 - active0)*in0_l[0..4], (1 - active1)*in1_l[0..4] (8 × degree 2)
+    //    - c_in[0..3] boolean (3 × degree 2)
+    //    - c_out[0..3] in {0,1,2,3} (3 × degree 4)
+    //    - 4 exact limb conservation equations (4 × degree 1)
+    for _ in 0..13 {
+        degrees.push(TransitionConstraintDegree::with_cycles(2, vec![TRACE_LEN]));
+    }
+    for _ in 0..3 {
+        degrees.push(TransitionConstraintDegree::with_cycles(4, vec![TRACE_LEN]));
+    }
+    for _ in 0..4 {
+        degrees.push(TransitionConstraintDegree::with_cycles(1, vec![TRACE_LEN]));
+    }
+
+    degrees
 }

@@ -730,12 +730,7 @@ pub trait ShieldedProofVerifier: Send + Sync {
 pub struct StarkShieldedEngine;
 
 impl StarkShieldedEngine {
-    /// Generates a real post-quantum Winterfell FRI ZK-STARK proof from private spend & output witnesses.
-    ///
-    /// - `spends`: must contain exactly 2 `SpendWitness` entries (use `wallet.dummy_spend()` to pad 1-input sends).
-    /// - `outputs`: must contain exactly 2 `ShieldedNote` entries (use `EncryptedNote::seal_decoy()` to pad 1-output sends).
-    /// - `tag_salt`: `None` for persistent contract-scoped anonymous `caller_tag`, or `Some(salt)` for ephemeral tag.
-    pub fn prove(
+    fn prepare(
         wallet: &ShieldedWallet,
         spends: &[SpendWitness],
         outputs: &[ShieldedNote],
@@ -743,7 +738,7 @@ impl StarkShieldedEngine {
         attached_value_blinding: &[u8; 32],
         tag_salt: Option<[u8; 32]>,
         public_inputs: &ShieldedPublicInputs,
-    ) -> Result<ShieldedProof> {
+    ) -> Result<(ShieldedStarkWitness, ShieldedStarkPublicInputs)> {
         if spends.len() != CANONICAL_SHIELDED_INPUTS {
             bail!(
                 "StarkShieldedEngine requires exactly {} spend witnesses (pad 1-in with wallet.dummy_spend())",
@@ -806,6 +801,32 @@ impl StarkShieldedEngine {
             zk_blinding_seed: random_bytes::<32>()?,
         };
 
+        Ok((witness, stark_pub))
+    }
+
+    /// Generates a real post-quantum Winterfell FRI ZK-STARK proof from private spend & output witnesses.
+    ///
+    /// - `spends`: must contain exactly 2 `SpendWitness` entries (use `wallet.dummy_spend()` to pad 1-input sends).
+    /// - `outputs`: must contain exactly 2 `ShieldedNote` entries (use `EncryptedNote::seal_decoy()` to pad 1-output sends).
+    /// - `tag_salt`: `None` for persistent contract-scoped anonymous `caller_tag`, or `Some(salt)` for ephemeral tag.
+    pub fn prove(
+        wallet: &ShieldedWallet,
+        spends: &[SpendWitness],
+        outputs: &[ShieldedNote],
+        attached_value: u128,
+        attached_value_blinding: &[u8; 32],
+        tag_salt: Option<[u8; 32]>,
+        public_inputs: &ShieldedPublicInputs,
+    ) -> Result<ShieldedProof> {
+        let (witness, stark_pub) = Self::prepare(
+            wallet,
+            spends,
+            outputs,
+            attached_value,
+            attached_value_blinding,
+            tag_salt,
+            public_inputs,
+        )?;
         let stark_proof =
             prove_shielded_stark(&witness, &stark_pub).map_err(|e| anyhow!("STARK prove: {e}"))?;
         Ok(ShieldedProof {
@@ -834,5 +855,66 @@ impl ShieldedProofVerifier for StarkShieldedEngine {
             return false;
         };
         verify_shielded_stark(&proof.stark_proof, &stark_pub).is_ok()
+    }
+}
+
+/// Only for the isolated archive budget experiment. Contains private openings.
+/// The wallet owns this object locally. It has no serialization implementation.
+#[cfg(feature = "archive-lab")]
+pub struct LocalPayments {
+    witnesses: Vec<ShieldedStarkWitness>,
+    inputs: Vec<ShieldedStarkPublicInputs>,
+}
+
+#[cfg(feature = "archive-lab")]
+impl LocalPayments {
+    pub const COUNT: usize = fort_zk::archive_lab::PAYMENTS;
+    pub fn empty() -> Self {
+        Self {
+            witnesses: Vec::new(),
+            inputs: Vec::new(),
+        }
+    }
+    pub fn add(
+        &mut self,
+        wallet: &ShieldedWallet,
+        spends: &[SpendWitness],
+        outputs: &[ShieldedNote],
+        blind: &[u8; 32],
+        salt: [u8; 32],
+        public: &ShieldedPublicInputs,
+    ) -> Result<()> {
+        if self.inputs.len() >= Self::COUNT
+            || public.chain_id != 4099
+            || public.target_contract != Address::ZERO
+            || public.disclosed_value.is_some()
+        {
+            bail!("isolated payments only")
+        }
+        let (w, x) =
+            StarkShieldedEngine::prepare(wallet, spends, outputs, 0, blind, Some(salt), public)?;
+        self.inputs.push(x);
+        self.witnesses.push(w);
+        Ok(())
+    }
+    pub fn finish(self) -> Result<Vec<u8>> {
+        fort_zk::archive_lab::prove(&self.witnesses, &self.inputs).map_err(anyhow::Error::msg)
+    }
+    pub fn verify(proof: &[u8], public: &[ShieldedPublicInputs]) -> Result<()> {
+        if public.len() != Self::COUNT
+            || public.iter().any(|x| {
+                x.chain_id != 4099
+                    || x.genesis_hash != public[0].genesis_hash
+                    || x.target_contract != Address::ZERO
+                    || x.disclosed_value.is_some()
+            })
+        {
+            bail!("invalid experiment context")
+        }
+        let inputs = public
+            .iter()
+            .map(|x| x.to_stark_inputs())
+            .collect::<Result<Vec<_>>>()?;
+        fort_zk::archive_lab::verify(proof, &inputs).map_err(anyhow::Error::msg)
     }
 }
