@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["auth"]
 
 [package]
 name = "fort-archive-independent"
@@ -7,6 +8,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+fort-auth = {path="auth",optional=true}
 serde = {version="1",features=["derive"]}
 fort-crypto = { path = "../../crates/fort-crypto" }
 fort-node = { path = "../../crates/fort-node" }
@@ -30,6 +32,7 @@ winter-air = "=0.13.1"
 rayon = "1.12"
 
 [features]
+auth = ["dep:fort-auth"]
 prove = ["risc0-zkvm/client"]
 
 [dev-dependencies]

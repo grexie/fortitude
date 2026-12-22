@@ -2,7 +2,9 @@
 
 **Offline on chain 4099 only. Keep the original blocks and proofs.** This is a separate Cargo workspace with no import into the validator. Neither a compact projection nor a partial proof can authorize a state transition, pruning or deployment. See [measurements and release gates](MEASUREMENTS.md).
 
-The [direct query circuit and cold replay control](DIRECT.md) batch DEEP and FRI arithmetic. All original proofs remain required.
+The [two-wallet authentication circuit](AUTH.md) measures one shared proof and cold replay without the originals for a single synthetic block. It misses the storage target. Sustained throughput, graph privacy and the composed security level remain unqualified. Its optional build uses a temporary wide-index backend.
+
+The earlier [direct query circuit and cold replay control](DIRECT.md) batches DEEP and FRI arithmetic and requires all original proofs.
 
 See the [dedicated wallet image and native recursion experiment](NATIVE_RECURSION.md) for the newer tree, Sentinel timings and rejection tests. The following describes the earlier single-image protocol.
 

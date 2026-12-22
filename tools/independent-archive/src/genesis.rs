@@ -2,6 +2,8 @@
 //! are the authenticated genesis digest, reviewed guest ID and wanted height.
 //! No snapshot, previous tip, private note openings or validator keys are read.
 use super::*;
+#[cfg(feature = "auth")]
+pub mod authenticated;
 pub mod direct;
 use fort_crypto::{sha3_256, SigAlg};
 use fort_node::{

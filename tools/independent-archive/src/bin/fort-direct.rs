@@ -19,6 +19,40 @@ fn read(path: impl AsRef<Path>, cap: usize) -> Result<Vec<u8>> {
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "auth")]
+    if matches!(
+        args.first().map(String::as_str),
+        Some("auth-build" | "auth-replay")
+    ) {
+        use fort_archive_independent::genesis::authenticated::{build, measure, MAX_BYTES};
+        let writing = args[0] == "auth-build";
+        ensure!(
+            args.len() == if writing { 5 } else { 4 },
+            "auth-build SOURCE PIN HEIGHT OUTPUT or auth-replay BUNDLE PIN HEIGHT"
+        );
+        let start = Instant::now();
+        let source = read(&args[1], MAX_BYTES)?;
+        let pin = hex::decode(&args[2])?.as_slice().try_into()?;
+        let height = args[3].parse()?;
+        if writing {
+            ensure!(!Path::new(&args[4]).try_exists()?);
+            let control = build(pin, height, &source)?;
+            let mut output = File::create_new(&args[4])?;
+            output.write_all(&control)?;
+            output.sync_all()?;
+            println!(
+                "{}",
+                serde_json::json!({"mode":"auth-build","total_us":start.elapsed().as_micros(),"control_bytes":control.len()})
+            );
+        } else {
+            let result = measure(pin, height, &source)?;
+            println!(
+                "{}",
+                serde_json::json!({"mode":"auth-replay","total_us":start.elapsed().as_micros(),"measurement":result})
+            );
+        }
+        return Ok(());
+    }
     if matches!(args.first().map(String::as_str), Some("build" | "replay")) {
         use fort_archive_independent::genesis::direct::{build, measure, CONTROL_LIMIT};
         let writing = args[0] == "build";
