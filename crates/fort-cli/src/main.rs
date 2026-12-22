@@ -178,6 +178,9 @@ enum Commands {
         /// independently verify and import into the local certificate index on startup (`[A02]`).
         #[arg(long, env = "FORT_IMPORT_CERTIFICATES")]
         import_certificates: Option<PathBuf>,
+        /// Repair pinned 4080 history on a fenced validator with its existing durable signer.
+        #[arg(long, conflicts_with = "import_certificates")]
+        repair_4080_history: Option<PathBuf>,
         /// Optional path to a `ShieldedPaymentAddress` JSON file (or hex-encoded seed) receiving
         /// Protocol V6+ shielded proposer tip notes (`[A16]`); omitted -> 100% deterministic tip burn.
         #[arg(long, env = "FORT_PROPOSER_SHIELDED_SEED_HEX")]
@@ -659,6 +662,7 @@ async fn main() -> Result<()> {
             archive_restore_cert,
             archive_cache_dir,
             import_certificates,
+            repair_4080_history,
             proposer_shielded_seed_hex,
             signal_upgrade,
             validator_seed_hex,
@@ -934,6 +938,7 @@ async fn main() -> Result<()> {
 
             if public_4080 {
                 node.verify_4080_archive().context("check historical certificate bundle before serving RPC")?;
+                fort_node::sync::audit_4080_sources(&node, &peers).await;
             }
 
             // Fail-closed startup signer continuity gate (`[A01]`): distinguishes true first startup
@@ -959,6 +964,15 @@ async fn main() -> Result<()> {
                         "A01 SIGNER ATTESTATION"
                     );
                 }
+            }
+
+            if let Some(dir) = repair_4080_history {
+                anyhow::ensure!(role_norm == "validator" && require_durable_signer
+                    && !started_empty && node.is_durable_signer()
+                    && node.signer_status_summary()?.lock_fenced,
+                    "history repair requires an existing fenced 4080 validator");
+                let repaired = node.repair_4080_history(&dir)?;
+                tracing::info!(repaired, "4080 pinned validator history checked");
             }
 
             // Optional FIP-1 signed readiness vote broadcast for scheduled upgrades (e.g. V6 `[A16]`).

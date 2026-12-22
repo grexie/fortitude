@@ -356,7 +356,7 @@ fn rebuild_4080_sparse_index_from_release_bundle() {
     let path = dir.0.join("rpc.sqlite");
     let (n, db) = open(&path, &cfg);
     let headers: Vec<serde_json::Value> = serde_json::from_str(include_str!("4080-headers.json")).unwrap();
-    assert_eq!(headers.len(), 37);
+    assert_eq!(headers.len(), 38);
     for (i, header) in headers.into_iter().enumerate() {
         let block = serde_json::json!({"header":header,"txs":[],"witnesses":[],"receipts":[]});
         let height = (i+1) as u64;
@@ -372,17 +372,114 @@ fn rebuild_4080_sparse_index_from_release_bundle() {
         let raw = std::fs::read(base.join(format!("height-{h}.json"))).unwrap();
         n.import_verified_finality_certificate(serde_json::from_slice(&raw).unwrap()).unwrap()
     };
-    for h in [3,10].into_iter().chain(20..=37).filter(|&h| h != 35) {
+    for h in [3,10].into_iter().chain(20..=38).filter(|&h| h != 35) {
         assert!(import(h));
     }
-    db.mark_reconciled(37).unwrap();
+    db.mark_reconciled(38).unwrap();
     assert!(n.verify_4080_archive().is_err());
     assert!(import(35));
     n.verify_4080_archive().unwrap();
+    let raw = db.load_finality_certificate_json(20).unwrap().unwrap();
+    let good: fort_node::sync::FinalityCertificate = serde_json::from_str(&raw).unwrap();
+    let mut single = good.clone();
+    single.attestations.truncate(1);
+    assert_eq!(single.check_quorum(4080, n.genesis_hash(), Some(n.trusted_validators()), 2),
+               Err("insufficient_distinct_votes"));
+    assert!(single.verify(4080, n.genesis_hash(), Some(n.trusted_validators()), 1));
+    let before = serde_json::to_string(&db.get_chain_meta().unwrap()).unwrap();
+    fort_node::sync::record_sync_certificate(&n, single.clone()).unwrap();
+    assert_eq!(db.load_finality_certificate_json(20).unwrap().unwrap(), raw);
+    let one = serde_json::to_string(&single).unwrap();
+    db.persist_finality_certificate(20, &one).unwrap();
+    assert!(n.verify_4080_archive().is_err());
+    assert!(n.import_verified_finality_certificate(single.clone()).is_err());
+    let mut duplicate = single.clone();
+    duplicate.attestations.push(single.attestations[0].clone());
+    assert!(n.import_verified_finality_certificate(duplicate).is_err());
+    let mut damaged = good.clone();
+    damaged.attestations[0].signature[0] ^= 1;
+    assert_eq!(damaged.check_quorum(4080, n.genesis_hash(), Some(n.trusted_validators()), 2), Err("signature"));
+    assert!(n.import_verified_finality_certificate(damaged).is_err());
+    assert_eq!(db.load_finality_certificate_json(20).unwrap().unwrap(), one);
+    assert!(import(20));
+    assert!(!import(20));
+    assert!(!db.repair_finality_row(20, &one, "stale write").unwrap());
+    assert_eq!(db.load_finality_certificate_json(20).unwrap().unwrap(), raw);
+    assert_eq!(n.get_finality_certificate(20).unwrap(), good);
+    assert_eq!(serde_json::to_string(&db.get_chain_meta().unwrap()).unwrap(), before);
+    db.persist_finality_certificate(20, "{").unwrap();
+    let mut tip: fort_node::sync::FinalityCertificate =
+        serde_json::from_str(&db.load_finality_certificate_json(38).unwrap().unwrap()).unwrap();
+    tip.attestations.truncate(1);
+    db.persist_finality_certificate(38, &serde_json::to_string(&tip).unwrap()).unwrap();
+    assert!(n.repair_4080_history(&dir.0).is_err());
+    assert_eq!(db.load_finality_certificate_json(20).unwrap().unwrap(), "{");
+    assert_eq!(n.repair_4080_history(&base).unwrap(), 2);
+    assert_eq!(n.repair_4080_history(&base).unwrap(), 0);
+    assert_eq!(serde_json::to_string(&db.get_chain_meta().unwrap()).unwrap(), before);
+    n.verify_4080_archive().unwrap();
+    println!("A18 old one-vote height=20 reproduced, invalid inputs rejected, stored row repaired, duplicate and concurrent writes preserved, chain metadata unchanged");
     drop(n);
     drop(db);
     let (n, db) = open(&path, &cfg);
-    assert_eq!(db.first_certificate_heights(37).unwrap().len(),20);
+    assert_eq!(db.first_certificate_heights(38).unwrap().len(),21);
     n.verify_4080_archive().unwrap();
     assert!(!n.rpc_ready(), "cold restart still needs a fresh quorum");
+}
+
+/// The public readers have no archive role. A pair of restarted durable
+/// sources must be able to serve a cold reader beyond the memory horizon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn peer_only_cold_reader_past_ram_retention() {
+    let root = Scratch(std::env::temp_dir().join(format!(
+        "fort-horizon-{}", hex::encode(fort_crypto::random_bytes::<12>().unwrap())
+    )));
+    std::fs::create_dir(&root.0).unwrap();
+    let keys: Vec<_> = (0..4).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
+    let roster: Vec<_> = keys[..3].iter().map(|k| k.address()).collect();
+    let db = |i: usize| root.0.join(format!("{i}.db"));
+    let cfg = |i: usize| {
+        let mut c = NodeConfig::shared_network_default().unwrap();
+        c.chain_id = 4099;
+        c.genesis_hash = default_genesis_hash(4099);
+        c.validator_key = keys[i].clone();
+        c.trusted_validators = roster.clone();
+        c.max_retained_blocks = 128;
+        c
+    };
+    let mut hashes = vec![];
+    {
+        let (a, _) = open(&db(0), &cfg(0));
+        let (b, _) = open(&db(1), &cfg(1));
+        for i in 1..=135 {
+            let block = a.produce_block_with_timestamp(1_700_000_000_000 + i * 1000).await.unwrap();
+            hashes.push(block.header.block_hash());
+            b.apply_verified_block(block).await.unwrap();
+        }
+    }
+    let mut servers = vec![];
+    let mut peers = vec![];
+    for i in 0..2 {
+        let (n, _) = open(&db(i), &cfg(i));
+        assert_eq!(n.get_block(1).unwrap().header.block_hash(), hashes[0]);
+        let server = start_sync_server(n, local(), 32).await.unwrap();
+        peers.push(format!("http://{}", server.local_addr()));
+        servers.push(server);
+    }
+    {
+        let (reader, _) = open(&db(3), &cfg(3));
+        let tip = bootstrap_from_quorum(&reader, &peers, Some(&roster), 2).await.unwrap();
+        assert_eq!(tip.height, 135);
+        assert_eq!(reader.state_roots().unwrap(), tip.roots);
+        assert!(reader.is_history_complete());
+        assert!(reader.rpc_ready());
+    }
+    for server in servers { server.shutdown().await; }
+    let (reader, _) = open(&db(3), &cfg(3));
+    assert!(!reader.rpc_ready());
+    assert_eq!(reader.finalized_height(), 135);
+    for (i, hash) in hashes.iter().enumerate() {
+        assert_eq!(reader.get_block(i as u64 + 1).unwrap().header.block_hash(), *hash);
+    }
+    println!("A18 cold reader recovered all 135 blocks from two reopened durable peers without archive access");
 }

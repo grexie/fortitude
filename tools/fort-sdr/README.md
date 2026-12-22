@@ -57,3 +57,12 @@ checks the full padded root from the prefix and assumed zero suffix before
 creating a reduced store. Compare `NEW_DIR/recovered.fr32` byte for byte
 on return. Never supply personal records or a live key. This synthetic
 test does not validate an external provider or activate a proof profile.
+
+The same arguments also work with `--repair-8mib` for a padded smoke
+test and `--repair-32gib` for the full-width experiment. Supply an empty
+destination name that does not yet exist. Allow over 490 GiB of working
+space for a full run and monitor free space throughout. The tool streams
+the zero suffix, bounds the current layer's write buffer to 1 MiB, verifies
+the sector after reopening, then decodes the prefix and checks all remaining
+bytes are zero. Only compare the returned prefix after successful exit.
+Storage eligibility and pruning remain disabled.

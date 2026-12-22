@@ -459,6 +459,40 @@ pub fn background_audit_thread() {
     }
 }
 
+/// Capture a due challenge before admitting a transaction. Release the disk
+/// worker only once its receipt is certified. Deadlines include this delay.
+/// A full or stopped worker is an explicit miss, never a blocking send.
+#[must_use]
+pub struct DueAudit {
+    epoch: u64,
+    due: Instant,
+}
+
+impl DueAudit {
+    pub fn new(epoch: u64, due: Instant) -> Self {
+        Self { epoch, due }
+    }
+
+    pub fn release(self, tx: &std::sync::mpsc::SyncSender<(u64, Instant)>) -> Result<(), &'static str> {
+        use std::sync::mpsc::TrySendError;
+        tx.try_send((self.epoch, self.due)).map_err(|e| match e {
+            TrySendError::Full(_) => "audit feeder full",
+            TrySendError::Disconnected(_) => "audit feeder stopped",
+        })
+    }
+}
+
+#[test]
+fn audit_release_keeps_due_time_and_reports_overload() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let due = Instant::now();
+    DueAudit::new(1, due).release(&tx).unwrap();
+    assert_eq!(DueAudit::new(2, due).release(&tx), Err("audit feeder full"));
+    assert_eq!(rx.recv().unwrap(), (1, due));
+    drop(rx);
+    assert_eq!(DueAudit::new(3, due).release(&tx), Err("audit feeder stopped"));
+}
+
 /// Bounded asynchronous off-path verifier pipeline for FIP-107 PoSt responses.
 pub struct PostAuditPipeline {
     tx: mpsc::Sender<QueuedJob>,

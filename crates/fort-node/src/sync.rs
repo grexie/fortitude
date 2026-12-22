@@ -122,34 +122,41 @@ impl FinalityCertificate {
         trusted_validators: Option<&[Address]>,
         min_quorum: usize,
     ) -> bool {
-        if self.chain_id != expected_chain_id
-            || self.genesis_hash != expected_genesis
-            || min_quorum == 0
-        {
-            return false;
-        }
-        let trusted_set: Option<HashSet<Address>> =
-            trusted_validators.filter(|vs| !vs.is_empty()).map(|vs| vs.iter().copied().collect());
-        let mut distinct: HashSet<Address> = HashSet::new();
+        self.check_quorum(expected_chain_id, expected_genesis, trusted_validators, min_quorum).is_ok()
+    }
+
+    /// Stable reason codes for recovery diagnostics. Do not expose validator keys,
+    /// payloads, URLs or private hostnames. Both verifier paths use the same checks.
+    pub fn check_quorum(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis: [u8; 32],
+        trusted_validators: Option<&[Address]>,
+        min_quorum: usize,
+    ) -> std::result::Result<(), &'static str> {
+        if self.chain_id != expected_chain_id { return Err("chain"); }
+        if self.genesis_hash != expected_genesis { return Err("genesis"); }
+        if min_quorum == 0 { return Err("zero_threshold"); }
+        let trusted = trusted_validators.filter(|vs| !vs.is_empty());
+        let mut distinct = HashSet::new();
         for att in &self.attestations {
-            if att.height != self.height
-                || att.block_hash != self.block_hash
-                || att.roots != self.roots
-                || att.manifest_hash != self.manifest_hash
+            if att.height != self.height || att.block_hash != self.block_hash
+                || att.roots != self.roots || att.manifest_hash != self.manifest_hash
             {
-                return false;
+                return Err("statement");
             }
-            if !att.verify(expected_chain_id, expected_genesis) {
-                return false;
+            if att.chain_id != expected_chain_id || att.genesis_hash != expected_genesis {
+                return Err("attestation_network");
             }
-            if let Some(ref set) = trusted_set {
-                if !set.contains(&att.validator) {
-                    return false;
-                }
+            if trusted.is_some_and(|vs| !vs.contains(&att.validator)) {
+                return Err("roster");
             }
+            if Address::from_pubkey(&att.pubkey) != att.validator { return Err("identity"); }
+            if !att.verify(expected_chain_id, expected_genesis) { return Err("signature"); }
             distinct.insert(att.validator);
         }
-        distinct.len() >= min_quorum
+        if distinct.len() < min_quorum { return Err("insufficient_distinct_votes"); }
+        Ok(())
     }
 }
 
@@ -820,7 +827,7 @@ pub async fn bootstrap_from_archive(
                 trusted_cert.height
             );
         }
-        node.record_finality_certificate(trusted_cert.clone())?;
+        record_sync_certificate(node, trusted_cert.clone())?;
         return Ok(trusted_cert.height);
     }
 
@@ -926,7 +933,7 @@ pub async fn bootstrap_from_archive(
             hex::encode(trusted_cert.roots.state_root)
         );
     }
-    node.record_finality_certificate(trusted_cert.clone())?;
+    record_sync_certificate(node, trusted_cert.clone())?;
     Ok(trusted_cert.height)
 }
 
@@ -975,16 +982,20 @@ fn moving_peer_reconciles_only_the_verified_prefix() {
 
 // Keep import failures visible without logging peer URLs, certificate contents
 // or a warning per certificate on every 500 ms reconciliation tick.
-fn import_history(node: &FortNode, cert: FinalityCertificate) -> bool {
+fn import_history(node: &FortNode, peer: &str, cert: FinalityCertificate) -> bool {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static LAST_LOG: Mutex<Option<Instant>> = Mutex::new(None);
+    // Bounded suppression per source and height. A noisy peer must not
+    // suppress the first error from another root, including at the same height.
+    static RECENT: Mutex<Vec<([u8; 8], u64, Instant)>> = Mutex::new(Vec::new());
     let height = cert.height;
     if let Err(error) = node.import_verified_finality_certificate(cert) {
-        if let Ok(mut last) = LAST_LOG.lock() {
-            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                tracing::warn!(height, %error, "rejected historical certificate");
-                *last = Some(Instant::now());
+        let id: [u8; 8] = sha3_256(peer.as_bytes())[..8].try_into().unwrap();
+        if let Ok(mut recent) = RECENT.lock() {
+            recent.retain(|(_, _, at)| at.elapsed() < Duration::from_secs(60));
+            if recent.len() < 64 && !recent.iter().any(|(k, h, _)| *k == id && *h == height) {
+                tracing::warn!(height, source_id = %hex::encode(id), %error, "rejected historical certificate");
+                recent.push((id, height, Instant::now()));
             }
         }
         return false;
@@ -1037,7 +1048,7 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                 if c.height > max_h {
                     max_h = c.height;
                 }
-                import_history(node, c);
+                import_history(node, base, c);
             }
             if max_h > prev_after {
                 after = max_h;
@@ -1154,7 +1165,7 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                     }
                     for c in certs {
                         let ch = c.height;
-                        if import_history(node, c) {
+                        if import_history(node, &base, c) {
                             local_window.insert(ch);
                         }
                     }
@@ -1185,6 +1196,60 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
             }
         }
     }
+}
+
+/// A follower may follow one configured producer for state transfer. That
+/// permission does not turn the producer's vote into a finality certificate.
+pub fn record_sync_certificate(node: &FortNode, cert: FinalityCertificate) -> Result<()> {
+    if node.trusted_validators().len() >= 3 {
+        match cert.check_quorum(node.chain_id(), node.genesis_hash(), Some(node.trusted_validators()), 2) {
+            Ok(()) => (),
+            Err("insufficient_distinct_votes") => return Ok(()),
+            Err(reason) => bail!("invalid sync certificate: {reason}"),
+        }
+    }
+    node.record_finality_certificate(cert)
+}
+
+/// One bounded, read-only startup sample for each configured public RPC
+/// upstream. The ordinal follows configured order, not completion order.
+/// The release bundle and readiness checks remain mandatory independently.
+pub async fn audit_4080_sources(node: &FortNode, peers: &[String]) {
+    if node.chain_id() != 4080 || peers.len() != 3 || node.trusted_validators().len() != 3 {
+        return;
+    }
+    join_all(peers.iter().enumerate().map(|(i, peer)| async move {
+        let slot = i + 1;
+        let ep = format!("{}/sync/certificates?after=0&limit=38", peer.trim_end_matches('/'));
+        let Ok(rows) = fetch_json_bounded::<Vec<FinalityCertificate>>(&ep, 4 * 1024 * 1024).await else {
+            tracing::warn!(slot, height=20, reason="unavailable", "4080 source audit");
+            return;
+        };
+        if rows.len() > 38 || rows.windows(2).any(|w| w[0].height >= w[1].height) {
+            tracing::warn!(slot, reason="invalid_page", "4080 source audit");
+            return;
+        }
+        let mut verified = 0usize;
+        for &(height, _) in crate::node::ARCHIVE_4080 {
+            let row = rows.iter().find(|c| c.height == height);
+            let votes = row.map_or(0, |c| c.attestations.len());
+            let reason = match row {
+                None => "missing",
+                Some(c) => {
+                    if let Err(e) = c.check_quorum(4080, node.genesis_hash(), Some(node.trusted_validators()), 2) { e }
+                    else if !node.matches_recovery_pin(c) { "pin" }
+                    else if node.validate_historical_statement(c).is_err() { "local_history" }
+                    else { verified += 1; "verified" }
+                }
+            };
+            if reason != "verified" {
+                tracing::warn!(slot, height, votes, reason, "4080 source audit");
+            } else if height == 20 {
+                tracing::info!(slot, height, votes, reason, "4080 source audit");
+            }
+        }
+        tracing::info!(slot, verified, expected=crate::node::ARCHIVE_4080.len(), "4080 source coverage");
+    })).await;
 }
 
 /// Relays a signed transaction to an upstream root consensus node's `/sync/tx` endpoint.
@@ -1357,7 +1422,7 @@ pub async fn bootstrap_from_quorum_with_archive(
             )
             .await;
         }
-        node.record_finality_certificate(cert)?;
+        record_sync_certificate(node, cert)?;
         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
         observe(&agreeing_peers[0].1);
         return Ok(agreeing_peers[0].1.clone());
@@ -1427,7 +1492,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                             )
                             .await;
                         }
-                        node.record_finality_certificate(cert)?;
+                        record_sync_certificate(node, cert)?;
                         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
                         observe(&ckpt);
                         return Ok(ckpt.clone());
@@ -1468,7 +1533,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                         )
                         .await;
                         // Record verified FinalityCertificate ONLY after snapshot & certified history match (`[P0-04]`)!
-                        node.record_finality_certificate(cert)?;
+                        record_sync_certificate(node, cert)?;
                         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
                         observe(&ckpt);
                         return Ok(ckpt);
