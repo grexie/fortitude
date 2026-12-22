@@ -28,7 +28,7 @@ python3 -m unittest discover -s deploy/ecs-fargate
 
 ## Field evidence
 
-Use `python3 tools/audit_windows.py windows.jsonl --schedule schedule.jsonl --require-class HDD-WAN`.
+Use `python3 tools/audit_windows.py windows.jsonl --schedule schedule.jsonl --schedule-sha256 "$EXPECTED" --require-class HDD-WAN`.
 Repeat the class option for every supported storage/network class. Keep one
 row per scheduled sector-hour including interruptions. Use pseudonymous IDs.
 Sort both inputs by ascending integer hour then by sector ID in lexical order.
@@ -115,3 +115,15 @@ No checkpoint timing can substitute for the mixed user transaction test.
 The [standalone SDR experiment](fort-sdr/README.md) builds real layer labels and opens authenticated columns using a separate research profile. The testnet binary does not depend on this workspace. The reduced lifecycle fixture remains distinct.
 
 The FIP-107 field report now shows how many independent healthy groups and valid hit groups are still missing from each zero-event screen. Each group counts once within its category. Unassessed observations suppress the corresponding numerical upper limit. Meeting a sample count alone cannot establish independence, the conditional bound or permission to activate.
+
+Use the digest recorded by the independent schedule observer. The tool
+checks the exact bytes it reads and rejects a reused challenge seed.
+Run `python3 tools/check_sector.py replica --sha256 "$EXPECTED_FILE"`
+against a stable, independently pinned file. This limits local I/O to
+32 MiB/s by default. It has no network, fault, pruning or reward API.
+
+For a local performance decision use
+`FORT_A10_FULL_32GIB=1 FORT_A10_REQUIRE_LOCAL_LIMITS=1 cargo test --release -p fort-acceptance-tests --lib r6_a10_distinct -- --test-threads=1 --nocapture`.
+The functional test reports the number of passing pairs. Strict mode
+fails if any pair misses either threshold, even if the mean improves.
+The separate WAN and independent-device requirements still apply.

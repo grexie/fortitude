@@ -248,9 +248,34 @@ pub struct PostPipelineStats {
 
 struct PipelineShared {
     verified_digests: HashSet<[u8; 32]>,
+    proof_order: VecDeque<[u8; 32]>,
+    window_order: VecDeque<[u8; 32]>,
     outcomes: HashMap<[u8; 32], PostAuditOutcome>,
     verify_samples_us: VecDeque<u64>,
     stats: PostPipelineStats,
+}
+
+impl PipelineShared {
+    // Bounded work on the mutex shared with the block importer. Never
+    // flush unaffected accepted windows on proof or outcome cache rollover.
+    fn record(&mut self, proof: [u8; 32], window: [u8; 32], valid: bool, outcome: PostAuditOutcome) {
+        if valid && !self.verified_digests.contains(&proof) {
+            if self.proof_order.len() == DEFAULT_MAX_CACHE_ENTRIES {
+                let oldest = self.proof_order.pop_front().unwrap();
+                self.verified_digests.remove(&oldest);
+            }
+            self.verified_digests.insert(proof);
+            self.proof_order.push_back(proof);
+        }
+        if !self.outcomes.contains_key(&window) {
+            if self.window_order.len() == DEFAULT_MAX_CACHE_ENTRIES {
+                let oldest = self.window_order.pop_front().unwrap();
+                self.outcomes.remove(&oldest);
+            }
+            self.window_order.push_back(window);
+        }
+        self.outcomes.insert(window, outcome);
+    }
 }
 
 /// Verifies a raw `190,850`-byte FIP-107 response (signature + all 32 × 26 octary internal hashes).
@@ -304,13 +329,12 @@ fn verify_openings(
 
         // Level 0: 128 consecutive 32-byte leaves -> 16 groups of 8 (16 hashes).
         let mut lvl1 = [[0u8; 32]; 16];
-        for g in 0..16usize {
-            let mut children = [[0u8; 32]; 8];
-            for c in 0..8usize {
-                let s = (g * 8 + c) * 32;
-                children[c].copy_from_slice(&region[s..s + 32]);
-            }
-            lvl1[g] = octary_hash8(&children);
+        for (result, chunk) in lvl1.iter_mut().zip(region.chunks_exact(256)) {
+            *result = Sha3_256::new()
+                .chain_update(b"fort:oct:node:v2:")
+                .chain_update(chunk)
+                .finalize()
+                .into();
         }
 
         // Level 1: 16 nodes -> 2 groups of 8 (2 hashes).
@@ -384,21 +408,22 @@ fn job_keys(job: &PostVerifyJob) -> Result<Keys, &'static str> {
     // The signature is a separate fixed-length input. Never cache by message alone.
     let (body, signature) = job.response_bytes.split_at(FIP107_BODY_BYTES);
     let signed = response_digest(body);
-    let mut context = Vec::with_capacity(5632);
-    context.extend_from_slice(b"fort:post:cache:v2:");
-    context.extend_from_slice(&signed);
-    context.extend_from_slice(signature);
-    context.extend_from_slice(&job.provider_pubkey);
-    context.extend_from_slice(&root);
+    // Preserve the v2 byte layout while absorbing the common prefix once.
+    let mut context = Sha3_256::new()
+        .chain_update(b"fort:post:cache:v2:")
+        .chain_update(signed)
+        .chain_update(signature)
+        .chain_update(&job.provider_pubkey)
+        .chain_update(root);
     for i in indices {
-        context.extend_from_slice(&i.to_le_bytes());
+        context.update(i.to_le_bytes());
     }
-    let proof = sha3_256(&context);
-    context.extend_from_slice(&job.arrived_slot.to_le_bytes());
-    context.extend_from_slice(&job.close_slot.to_le_bytes());
-    context.extend_from_slice(&(job.valid_opportunities as u64).to_le_bytes());
-    context.extend_from_slice(&(job.required_opportunities as u64).to_le_bytes());
-    Ok((proof, sha3_256(&context), signed))
+    let proof = context.clone().finalize().into();
+    for n in [job.arrived_slot, job.close_slot, job.valid_opportunities as u64,
+              job.required_opportunities as u64] {
+        context.update(n.to_le_bytes());
+    }
+    Ok((proof, context.finalize().into(), signed))
 }
 
 type Keys = ([u8; 32], [u8; 32], [u8; 32]);
@@ -447,8 +472,10 @@ impl PostAuditPipeline {
         let cap = max_queue_items.clamp(1, DEFAULT_MAX_QUEUE_ITEMS);
         let (tx, mut rx) = mpsc::channel::<QueuedJob>(cap);
         let shared = Arc::new(Mutex::new(PipelineShared {
-            verified_digests: HashSet::new(),
-            outcomes: HashMap::new(),
+            verified_digests: HashSet::with_capacity(DEFAULT_MAX_CACHE_ENTRIES),
+            proof_order: VecDeque::with_capacity(DEFAULT_MAX_CACHE_ENTRIES),
+            window_order: VecDeque::with_capacity(DEFAULT_MAX_CACHE_ENTRIES),
+            outcomes: HashMap::with_capacity(DEFAULT_MAX_CACHE_ENTRIES),
             verify_samples_us: VecDeque::with_capacity(1024),
             stats: PostPipelineStats::default(),
         }));
@@ -497,16 +524,7 @@ impl PostAuditPipeline {
                     .enqueued_at
                     .map_or(0, |t| t.elapsed().as_micros() as u64);
                 st.stats.max_end_to_end_us = st.stats.max_end_to_end_us.max(elapsed);
-                if st.outcomes.len() >= DEFAULT_MAX_CACHE_ENTRIES
-                    || st.verified_digests.len() >= DEFAULT_MAX_CACHE_ENTRIES
-                {
-                    st.verified_digests.clear();
-                    st.outcomes.clear();
-                }
-                if proof_valid {
-                    st.verified_digests.insert(digest);
-                }
-                st.outcomes.insert(window, outcome);
+                st.record(digest, window, proof_valid, outcome);
                 if cached_valid.is_none() {
                     st.stats.worst_verify_us = st.stats.worst_verify_us.max(verify_us);
                     if st.verify_samples_us.len() >= 1024 {
@@ -651,4 +669,29 @@ async fn smallest_queue_accepts_one_complete_response() {
         (stats.enqueued, stats.invalid, stats.in_flight_items),
         (1, 1, 0)
     );
+}
+
+#[tokio::test]
+async fn rolling_caches_evict_one_entry_and_keep_verdicts_distinct() {
+    let pipe = PostAuditPipeline::start(8, DEFAULT_MAX_QUEUE_BYTES);
+    let key = |i: usize| sha3_256(&i.to_le_bytes());
+    {
+        let mut st = pipe.shared.lock().unwrap();
+        for i in 0..=DEFAULT_MAX_CACHE_ENTRIES {
+            for _ in 0..2 {
+                st.record(key(i), key(i), true, PostAuditOutcome::Accepted);
+            }
+        }
+        assert_eq!(st.proof_order.len(), DEFAULT_MAX_CACHE_ENTRIES);
+        assert_eq!(st.window_order.len(), DEFAULT_MAX_CACHE_ENTRIES);
+        assert!(!st.verified_digests.contains(&key(0)));
+        assert!(st.verified_digests.contains(&key(1)));
+        st.record(key(1), key(3000), false, PostAuditOutcome::Invalid);
+        assert_eq!(st.verified_digests.len(), DEFAULT_MAX_CACHE_ENTRIES);
+        assert_eq!(st.outcomes.len(), DEFAULT_MAX_CACHE_ENTRIES);
+    }
+    assert!(pipe.lookup_outcome(&key(1)).is_none());
+    assert!(pipe.is_verified_cached(&key(2)));
+    assert!(!pipe.is_verified_cached(&key(3000)));
+    pipe.drain_and_shutdown().await;
 }

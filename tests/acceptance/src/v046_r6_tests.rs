@@ -75,8 +75,10 @@ fn nearest_rank_percentile_u64(sorted: &[u64], pct: usize) -> u64 {
 }
 
 fn load_counter_solid() -> Vec<u8> {
-    let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/counter-contract/target/wasm32-wasip2/release/counter_contract.wasm");
+    // Permit a pinned artifact beside the test runner on an isolated host.
+    let wasm_path = std::env::var_os("FORT_TEST_COUNTER_WASM").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/counter-contract/target/wasm32-wasip2/release/counter_contract.wasm"));
     let wasm_bytes = std::fs::read(&wasm_path).expect("compiled counter_contract.wasm required");
     SolidArtifact::build_from_bytes(&wasm_bytes, "counter-contract", None, None)
         .unwrap()
@@ -1720,6 +1722,9 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
         }
     };
 
+    let strict = std::env::var("FORT_A10_REQUIRE_LOCAL_LIMITS").as_deref() == Ok("1");
+    assert!(!strict || full, "A10 local qualification requires the full 32 GiB fixture");
+    let mut passing = 0;
     let pairs = if full { 3 } else { 1 };
     for pair in 1..=pairs {
         println!("A10 repetition={pair}");
@@ -1743,11 +1748,19 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
                 "[V046-A10] {label}: base_p99_us={} post_p99_us={} delta={d_p99:+.2}% | base_tps={btps:.2} post_tps={ptps:.2} loss={d_tps:+.2}% | max_queue_wait_us={} worst_verify_us={} p99_verify_us={} accepted={}",
                 bp99 as u64, pp99 as u64, st.max_queue_wait_us, st.worst_verify_us, st.p99_verify_us, st.accepted
             );
+            // Compare unrounded times. Never mask a regression by averaging arms.
+            bp99 > 0.0 && pp99 * 100.0 <= bp99 * 105.0
+                && bd.as_nanos() * 100 >= pd.as_nanos() * 98
+                && st.late_rejected == 0 && st.invalid == 0 && st.unassessed == 0
         };
-        report("AB", &b1, bd1, &p1, pd1, st1.unwrap());
-        report("BA", &b2, bd2, &p2, pd2, st2.unwrap());
+        passing += usize::from(report("AB", &b1, bd1, &p1, pd1, st1.unwrap()));
+        passing += usize::from(report("BA", &b2, bd2, &p2, pd2, st2.unwrap()));
     }
-    println!("[V046-A10] PASS: distinct 32-region SHAKE256 cold-reads enforced, duplicate rejected, active follower catch-up, LateRejected/Unassessed verified | GATE=OPEN (sustained multi-host WAN/HDD soak & <=+5%/<=+2% compliance remain OPEN)");
+    println!("[V046-A10] passing={passing}/{} full={full} independent_hosts=false", 2*pairs);
+    if strict {
+        assert_eq!(passing, 2*pairs, "one or more A10 arms exceeded a local limit");
+    }
+    println!("[V046-A10] FUNCTIONAL: distinct 32-region SHAKE256 cold-reads enforced, duplicate rejected, active follower catch-up, LateRejected/Unassessed verified | GATE=OPEN (sustained multi-host WAN/HDD soak & <=+5%/<=+2% compliance remain OPEN)");
     drop(rf);
 }
 
