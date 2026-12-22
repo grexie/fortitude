@@ -140,12 +140,16 @@ fn import(src: &Path, dir: &Path) -> Result<()> {
     for h in 1..=END {
         unpack(h, &reader.get(h)?)?;
     }
+    let pending = dir.join(".pending-head");
     let mut f = File::options()
         .write(true)
         .create_new(true)
-        .open(dir.join("head"))?;
+        .open(&pending)?;
     f.write_all(&head.encode())?;
     f.sync_all()?;
+    drop(f);
+    fs::hard_link(&pending, dir.join("head"))?;
+    fs::remove_file(pending)?;
     File::open(dir)?.sync_all()?;
     eprintln!("38 blocks {block_bytes} bytes, 21 certificates {cert_bytes} bytes, verified before publication");
     println!("{}", hex::encode(digest));

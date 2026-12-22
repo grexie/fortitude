@@ -308,6 +308,7 @@ async fn archive_budget() {
     let encoded = head.encode();
     let stored = std::fs::read_dir(&dir)
         .unwrap()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
         .map(|e| e.unwrap().metadata().unwrap().len() as usize)
         .sum::<usize>();
     assert_eq!(stored, bytes.len());
@@ -406,7 +407,7 @@ fn read_archive(
         header.chain_id == 4099
             && header.protocol_version == 4099
             && header.height == 1
-            && (header.parent_hash == [0; 32] || header.parent_hash == genesis)
+            && header.parent_hash == [0; 32]
     );
     ensure!(header.verify_proposer_sig() && roster.contains(&header.proposer));
     ensure!(

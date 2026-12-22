@@ -128,9 +128,24 @@ impl ArchiveHead {
         Ok(())
     }
 }
+// Keep the index and leaves distributed across 4,096 hash buckets.
+// The trusted mount is immutable to readers. One publisher creates buckets.
+fn bucket(root: &Path, key: &str, writing: bool) -> Result<PathBuf> {
+    let dir = root.join(&key[..3]);
+    if writing {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => std::fs::File::open(root)?.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    ensure!(dir.symlink_metadata()?.is_dir(), "invalid archive bucket");
+    Ok(dir)
+}
 fn store(dir: &Path, data: &[u8]) -> Result<Ref> {
     let hash: [u8; 32] = Sha256::digest(data).into();
-    crate::history::publish(dir, data, &hex::encode(hash))?;
+    let key = hex::encode(hash);
+    crate::history::publish(&bucket(dir, &key, true)?, data, &key)?;
     Ok(Ref {
         hash,
         len: data.len() as u32,
@@ -139,7 +154,8 @@ fn store(dir: &Path, data: &[u8]) -> Result<Ref> {
 fn load(dir: &Path, r: Ref, max: usize) -> Result<Vec<u8>> {
     let n = r.len as usize;
     ensure!(n > 0 && n <= max, "archive frame limit");
-    crate::history::read(dir, n, &hex::encode(r.hash))
+    let key = hex::encode(r.hash);
+    crate::history::read(&bucket(dir, &key, false)?, n, &key)
 }
 /// Local history is memory only. One fixed head and at most 16 records.
 /// No per-height index on local disk. One in-flight response is separate.
@@ -171,14 +187,39 @@ impl BoundedReader {
     pub fn cached_count(&self) -> usize {
         self.cache.len()
     }
-    /// Advance only to a trusted head verified against the prior chain. Drop the
-    /// previous window to prevent any cross-head reuse on a branch change.
+    /// Verify the new tree is an append-only extension before changing caches.
+    /// Both heads still require independent pinning and chain validation.
     pub fn advance(&mut self, head: ArchiveHead) -> Result<()> {
         ensure!(
             head.chain == self.head.chain
                 && head.genesis == self.head.genesis
                 && head.height > self.head.height
         );
+        // Above the highest changed bit, both forests have identical complete
+        // peaks. Below it the old suffix is a prefix of one new complete peak.
+        let changed = 63 - (self.head.height ^ head.height).leading_zeros() as usize;
+        ensure!(
+            head.peaks[changed + 1..] == self.head.peaks[changed + 1..],
+            "rewritten archive prefix"
+        );
+        let mut ptr = head.peaks[changed];
+        for depth in (0..changed).rev() {
+            if self.head.height & ((1u64 << (depth + 1)) - 1) == 0 {
+                break;
+            }
+            let b = load(&self.dir, ptr, BRANCH)?;
+            ensure!(
+                b.len() == BRANCH && b.starts_with(MAGIC),
+                "invalid extension"
+            );
+            let left = Ref::parse(&b[8..8 + POINTER]);
+            if self.head.height & (1u64 << depth) != 0 {
+                ensure!(left == self.head.peaks[depth], "rewritten archive suffix");
+                ptr = Ref::parse(&b[8 + POINTER..]);
+            } else {
+                ptr = left;
+            }
+        }
         self.cache.clear();
         self.used = 0;
         self.head = head;
@@ -186,8 +227,11 @@ impl BoundedReader {
     }
     pub fn get(&mut self, h: u64) -> Result<Vec<u8>> {
         ensure!(h > 0 && h <= self.head.height, "outside archive");
-        if let Some((_, bytes)) = self.cache.iter().find(|entry| entry.0 == h) {
-            return Ok(bytes.to_vec());
+        if let Some(pos) = self.cache.iter().position(|entry| entry.0 == h) {
+            let entry = self.cache.remove(pos).context("invalid cache entry")?;
+            let bytes = entry.1.to_vec();
+            self.cache.push_back(entry);
+            return Ok(bytes);
         }
         let mut pos = h - 1;
         let (mut depth, mut ptr) = (0..64)

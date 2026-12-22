@@ -65,8 +65,9 @@ pub(crate) fn publish(root: &Path, part: &[u8], hash: &str) -> Result<()> {
             }
             Ok(())
         })();
-        fs::remove_file(tmp)?;
+        let cleanup = fs::remove_file(tmp);
         result?;
+        cleanup?;
     }
     File::open(root)?.sync_all()?;
     // Re-read every shard, including those another writer published.

@@ -42,8 +42,8 @@ fn carry_restart_and_budget() {
     assert_eq!(direct.cached_bytes(), 0);
     let leaf = fs::read_dir(&dir)
         .unwrap()
-        .flatten()
-        .map(|p| p.path())
+        .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|p| p.unwrap().path())
         .find(|p| fs::read(p).unwrap() == val(257))
         .unwrap();
     fs::write(&leaf, val(252)).unwrap();
@@ -80,8 +80,8 @@ fn shared_export() {
     let n = || {
         fs::read_dir(&dir)
             .unwrap()
-            .flatten()
-            .map(|p| p.metadata().unwrap().len())
+            .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
+            .map(|p| p.unwrap().metadata().unwrap().len())
             .sum::<u64>()
     };
     let size = n();
@@ -103,4 +103,32 @@ fn shared_export() {
     assert_eq!(size, n());
     println!("shared test: 3 readers x 38 real blocks, one archive including index {size} bytes, peak retained payload per reader {peak}, cap 262144, frontier {}", head.encode().len());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reject_divergent_advance_without_losing_old_window() {
+    let dir = mount();
+    let mut base = ArchiveHead::new(4099, [5; 32]);
+    for h in 1..=13 {
+        base.append_verified(&dir, h, &h.to_le_bytes()).unwrap()
+    }
+    let mut reader = BoundedReader::new(base.clone(), dir.clone(), 128).unwrap();
+    assert_eq!(reader.get(12).unwrap(), 12u64.to_le_bytes());
+    for (alter, last) in [(1, 15), (8, 32), (10, 32), (13, 16)] {
+        let mut other = ArchiveHead::new(4099, [5; 32]);
+        for h in 1u64..=last {
+            let val = if h == alter { 9000 } else { h };
+            other.append_verified(&dir, h, &val.to_le_bytes()).unwrap()
+        }
+        assert!(reader.advance(other).is_err());
+        assert_eq!(reader.cached_bytes(), 8);
+        assert_eq!(reader.get(12).unwrap(), 12u64.to_le_bytes());
+    }
+    for h in 14..=65 {
+        base.append_verified(&dir, h, &h.to_le_bytes()).unwrap()
+    }
+    reader.advance(base).unwrap();
+    assert_eq!(reader.cached_count(), 0);
+    assert_eq!(reader.get(13).unwrap(), 13u64.to_le_bytes());
+    fs::remove_dir_all(dir).unwrap()
 }
