@@ -854,6 +854,7 @@ dependencies = [
  "solid-core",
  "solid-pkg",
  "tokio",
+ "tokio-tungstenite",
  "wat",
 ]
 
@@ -885,6 +886,7 @@ name = "fort-crypto"
 version = "0.4.6"
 dependencies = [
  "anyhow",
+ "base64",
  "bech32",
  "blake3",
  "fort-zk",
@@ -920,6 +922,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.10.9",
  "solid-core",
  "tokio",
  "tokio-tungstenite",

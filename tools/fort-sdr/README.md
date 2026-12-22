@@ -1,0 +1,23 @@
+# FIP-106 offline reference experiment
+
+Run `cargo test --manifest-path tools/fort-sdr/Cargo.toml --release --locked -- --nocapture` on a Unix system. The standalone workspace keeps vanilla SDR dependencies out of the testnet and the wallet. It does not load a trusted setup or run a pairing verifier. All results are local evidence only.
+
+## Boundaries
+
+The 32 GiB entry points fix a 30-level binary source tree and ten levels of arity eight for the column and final replica roots. They use the V1_1_0 stacked graph, six base and eight expansion parents, eleven layers and the 37-entry repeated parent list. Data leaves must already be packed as Fr32. The source reader must end exactly after 32 GiB. Reserved capacity requires all zeros. Identity, ticket and draw order use the FIP-106 v2 transcript. The profile digest covers the exact observation.json file including the final newline. The fixture does not set any consensus activation parameters.
+
+The verifier obtains the context, authenticated roots, beacons, heights and delay from the caller. It directly checks all requested source, parent, column, label and replica openings. Openings disclose data, so use synthetic or authorised public data only. The Winterfell proof checks modular addition carries for each opened encoding with eight little-endian u32 limbs, canonical host checks and zero carry at each sample boundary. The proof also binds the opening transcript. Never verify or accept the subproof by itself. This split verifier does not implement the entire FIP-106 relation inside the AIR. It cannot admit capacity, prove a physical storage claim, change rewards, or authorise pruning.
+
+## Reproduction
+
+The test uses 512 nodes with all eleven layers, for a 16 KiB sector. It runs both stages, decodes every byte, closes the files and checks the replacement again. The full-width verifier must reject this small fixture. Full 32 GiB graph parent checks run independently, including the highest index. For comparison against the [reference pin](https://github.com/filecoin-project/rust-fil-proofs/tree/4412ffd917d59c017c08aecf42801ee45588539d), copy the experiment to a scratch directory, point the three Filecoin dependencies in that copy to the corresponding local crates from the exact pin and repeat the tests with a separate lockfile. Compare the three roots and the printed graph positions. Crate releases and the reference revision differ in source.
+
+The full-size `Replica::seal` helper is deliberately a simple disk implementation. Use a new private directory on a dedicated volume with space for 352 GiB of labels, up to 64 GiB for the data tree, two approximately 36.6 GiB octary trees, the original input and filesystem overhead. It performs random access to previous labels and can take substantial time. No test launches it automatically. A partial directory is never reused. Keep the opening store private, and use a separate trusted copy of the statement when verifying.
+
+Before calling `Replica::audit_replacement`, independently validate the signed assignment, provider, network, placement, lineage, original manifest, packed data root and both finalised rounds. Convert deadlines to the authenticated block-height schedule externally. Full readback recomputes both the data root and the octary replica root from the bytes read, with memory proportional to tree depth. The helper checks the exact expected context, a distinct replacement provider, a nonempty predecessor, and both proofs before full readback. A provider's file receipt is insufficient. Independent providers, timed end-to-end transfer and finalised seal acceptance remain separate requirements.
+
+## Signed possession check
+
+The second fixture uses a fresh test-only provider and 4,096 nodes (128 KiB). It verifies both stages and then reads 32 distinct regions from that very replica. It authenticates the ML-DSA-65 response and reconstructs the stored octary root from each range. At this geometry every region is selected. The test rejects the reduced response at full width, a different epoch, an altered signed body and a new signature over corrupted disk contents. This is a deterministic coverage test for the readback path. It gives no estimate of fault rates or full-size performance.
+
+Keep the path to the repository's `fort-crypto` crate valid when copying this experiment for comparison. Supply the independently frozen statement and window to `Window::verify`. The caller checks the assignment, eligibility, schedule, finality, opportunity count and duplicate obligations. The helper has no live network or settlement interface.

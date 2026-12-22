@@ -167,7 +167,7 @@ struct FullOctaryTree {
 }
 
 impl FullOctaryTree {
-    fn from_regions(regions: &[[u8; 4096]]) -> Self {
+    fn from_regions(regions: impl ExactSizeIterator<Item = [u8; 4096]>) -> Self {
         let n = regions.len();
         assert!(n.is_power_of_two() && n >= 4);
         let mut zero_hashes = [[0u8; 32]; 10];
@@ -392,6 +392,14 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
     let seg_ckpt_h = 5u64;
     let seg_ckpt_hash = blocks_1_5[4].header.block_hash();
 
+    // Construct a separate certificate before packing the segment.
+    let v=vec![leader.signed_checkpoint().unwrap(),r1.signed_checkpoint().unwrap(),r2.signed_checkpoint().unwrap()];
+    let cert5=FinalityCertificate{chain_id:leader.chain_id(),genesis_hash:leader.genesis_hash(),height:5,
+        block_hash:v[0].block_hash,roots:v[0].roots,manifest_hash:v[0].manifest_hash,attestations:v};
+    assert!(cert5.verify(leader.chain_id(),leader.genesis_hash(),Some(&roster),2));
+    assert_eq!(cert5.block_hash,seg_ckpt_hash);
+    assert_eq!(cert5.roots,leader_roots_5);
+    for n in [&leader,&r1,&r2,&observer] {n.import_verified_finality_certificate(cert5.clone()).unwrap();}
     // Deterministic FIP-108 gzip compression (`compression_id = 1`).
     let seg_raw = serde_json::to_vec(&blocks_1_5).unwrap();
     let seg_gz_1 = compress_fip108_deterministic_v1(&seg_raw).unwrap();
@@ -531,9 +539,10 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
 
     let (sh7_root, sh7_leaves) = fip113_merkle_root_chunks(&encoded[7], chunk_bytes);
     assert_eq!(sh7_root, shard_roots[7]);
-    let range_off = 0usize;
+    let range_off = 3500usize;
     let range_len = 2500usize;
     let chunk0_steps = fip113_build_chunk_proof(&sh7_leaves, 0);
+    let chunk1_steps = fip113_build_chunk_proof(&sh7_leaves, 1);
     let resp = CertifiedArchiveRangeResponse {
         manifest_body: manifest_body.clone(),
         registry_address: reg_addr,
@@ -551,6 +560,7 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
             chunk_index: 0,
             chunk_bytes: encoded[7][..chunk_bytes].to_vec(),
             steps: chunk0_steps.clone(),
+        }, ArchiveChunkProof {chunk_index:1,chunk_bytes:encoded[7][chunk_bytes..2*chunk_bytes].to_vec(),steps:chunk1_steps.clone(),
         }],
     };
     assert_eq!(
@@ -626,13 +636,15 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
     let gunzipped = decompress_fip108_deterministic_v1(&joined, seg_raw.len() + 1024).unwrap();
     assert_eq!(gunzipped, seg_raw, "6-of-10 decode + gunzip must match original blocks 1..=5 bit-for-bit");
 
+    assert_eq!(cert5.height,5); assert!(cert_reg6.height > cert5.height);
+    println!("Independent A11 checked block 5 certificate and imported before registration, quorum 2/3, offset {} length {} chunks {} per-shard {} gzip {}",range_off, range_len,resp.chunks.len(),pad_len,seg_gz_1.len());
     // Export exact cross-language vector for libfortitude when requested.
     let vec_json = serde_json::json!({
         "roster": roster.iter().map(|a| a.to_bech32m()).collect::<Vec<_>>(),
         "chain_id": chain_id,
         "genesis_hash_hex": hex::encode(genesis),
         "min_quorum": 2,
-        "cert_reg6": cert_reg6,
+        "cert_seg5":cert5,"cert_reg6": cert_reg6,
         "expected_manifest_digest_hex": hex::encode(manifest_digest),
         "manifest_body_hex": hex::encode(&manifest_body),
         "registry_address_hex": hex::encode(reg_addr.as_bytes()),
@@ -655,6 +667,7 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
             "chunk_index": 0,
             "chunk_bytes_hex": hex::encode(&encoded[7][..chunk_bytes]),
             "steps": step_vec_to_json(&chunk0_steps),
+        }, {"chunk_index":1,"chunk_bytes_hex":hex::encode(&encoded[7][chunk_bytes..2*chunk_bytes]),"steps":step_vec_to_json(&chunk1_steps),
         }],
         "compressed_len": seg_gz_1.len(),
         "uncompressed_len": seg_raw.len(),
@@ -783,6 +796,7 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
         // Unregistered profile MUST fail.
         assert!(eng.precommit(&r42, pc42, op42_0.clone(), &p42_0, &sig42_0).is_err());
 
+        assert!(eng.register_profile([0x33; 32]).is_err());
         eng.register_profile(profile).unwrap();
         eng.authorize_assignment(assignment_id).unwrap();
 
@@ -930,6 +944,14 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
         assert_eq!(eng.get_entry(&pc44).unwrap().unwrap().status, Fip106SectorStatus::Active);
         assert_eq!(eng.high_water_sector(&prov_id).unwrap(), Some(44));
     }
+    // Reopen in a separate OS process, with no access to the original in-memory cache.
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "v046_r6_tests::read_restarted_registry", "--nocapture"])
+        .env("FORT_REOPEN_DB", &db)
+        .env("FORT_REOPEN_IDS", [prov_id, pc42, pc43, pc44].map(hex::encode).join(","))
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("registry-reopened"));
     cleanup_sqlite(&db);
 
     let vec_json = serde_json::json!({
@@ -954,6 +976,8 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
             "precommit_height": 100,
             "min_delay": 10,
             "prove_window": 50,
+            "reference_replica_id_hex": hex::encode(fort_node::reference_data::replica_id(
+                &prov_id, r42.sector_number, &t42, &r42.comm_d)),
             "ticket_hex": hex::encode(t42),
             "pc_id_hex": hex::encode(pc42),
             "screen_seed_hex": hex::encode(r42.screen_seed().unwrap()),
@@ -1168,6 +1192,23 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     let initial_placements: Vec<_> = (0..10).map(|i| mk_placement(i, i, None)).collect();
 
     let db = tmp_path("a12-coord", "sqlite");
+    // A v0.4.6 placement-only approval must stay unusable across restart.
+    {
+        let store = SqliteStateProvider::open(&db).unwrap();
+        let mut b = StateWriteBatch::default();
+        let mut key = b"fl:".to_vec();
+        key.extend_from_slice(&seg_id);
+        b.storage.insert((fort_node::fip111_repair_registry_address(), key),
+                         Some(br#""PruningAllowed""#.to_vec()));
+        fort_state::StateProvider::commit_batch(&store, b).unwrap();
+    }
+    {
+        let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
+        assert_eq!(coord.load_pruning_floor(&seg_id).unwrap(), PruningFloorState::HaltedBelowVerifiedFloor);
+        assert!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).is_err());
+        assert!(raw_dir.join("raw-0.blk").exists());
+    }
+    let loss_started = Instant::now();
     // Drop 5 active providers (0..5) -> 5/10 verified -> HALT pruning & persist across SQLite reopen!
     for i in 0..5 {
         online_flags[i].store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1253,7 +1294,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     let challenger = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let challenge_id = sha3_256(b"fort:v046:a12:appeal-1");
     let mut appeal = ArchiveAppealRecord {
-        challenge_id,
+        segment_id: seg_id, challenge_id,
         challenger_pubkey: challenger.pubkey.clone(),
         provider_pubkey: kps[7].pubkey.clone(),
         shard_index: 7,
@@ -1277,25 +1318,69 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     bad_oob.challenger_sig = challenger.sign(&obd).unwrap();
     bad_oob.provider_sig = kps[7].sign(&obd).unwrap();
 
+    let plan = fort_node::archive::RecoveryPlan {
+        segment_id: seg_id, roots: shard_roots,
+        failed: (0..4).map(|i| (i as u16, sha3_256(&kps[i].pubkey))).collect(),
+        detected_epoch: 12, deadline_epoch: 14,
+        required_appeals: vec![fort_node::archive::RequiredAppeal {
+            challenge_id, challenger_id: sha3_256(&challenger.pubkey), digest: appeal.digest(),
+        }],
+    };
     {
         let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
-        assert_eq!(
-            coord.save_placements(&seg_id, &updated_placements, 6).unwrap(),
-            PruningFloorState::PruningAllowed
-        );
-        for j in &jobs {
-            coord.record_repair_job(j).unwrap();
+        assert_eq!(coord.save_placements(&seg_id, &updated_placements, 6).unwrap(),
+                   PruningFloorState::HaltedBelowVerifiedFloor);
+    }
+    {
+        let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
+        assert!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).is_err());
+        let ap = std::slice::from_ref(&appeal);
+        for n in 0..jobs.len() {
+            assert!(coord.commit_recovery(&plan, &updated_placements, &jobs[..n], ap).is_err());
         }
-        assert!(coord.record_appeal(&bad_oob).is_err(), "OOB appeal must be rejected");
-        coord.record_appeal(&appeal).unwrap();
+        assert!(coord.commit_recovery(&plan, &updated_placements, &jobs, &[]).is_err());
+        assert!(coord.commit_recovery(&plan, &updated_placements, &jobs, &[bad_oob.clone()]).is_err());
+        let mut invalid = jobs.clone();
+        invalid[0].repair_confirm_digest[0] ^= 1;
+        assert!(coord.commit_recovery(&plan, &updated_placements, &invalid, ap).is_err());
+        invalid[0] = jobs[0].clone();
+        invalid[0].completed_epoch = Some(15);
+        assert!(coord.commit_recovery(&plan, &updated_placements, &invalid, ap).is_err());
+        assert!(coord.load_repair_job(&seg_id, 0).unwrap().is_none());
+        assert!(coord.load_appeal(&challenge_id).unwrap().is_none());
+        assert!(coord.record_appeal(&bad_oob).is_err());
+        assert!(coord.record_appeal(&appeal).is_err());
+        // Require both assigned roles, even with valid signatures on a replacement record.
+        let mut same = appeal.clone();
+        same.challenger_pubkey = same.provider_pubkey.clone();
+        same.challenger_sig = kps[7].sign(&same.digest()).unwrap();
+        same.provider_sig = same.challenger_sig.clone();
+        assert_ne!(same.digest(), ad);
+        assert!(!same.verify_bounds_and_sigs());
+        let mut other = appeal.clone();
+        other.challenger_pubkey = kps[8].pubkey.clone();
+        other.challenger_sig = kps[8].sign(&other.digest()).unwrap();
+        other.provider_sig = kps[7].sign(&other.digest()).unwrap();
+        assert!(other.verify_bounds_and_sigs());
+        let mut changed = plan.clone();
+        changed.required_appeals[0].digest = other.digest();
+        assert!(coord.commit_recovery(&changed, &updated_placements, &jobs, &[other]).is_err());
+        let mut wrong_provider = appeal.clone();
+        wrong_provider.provider_pubkey = kps[8].pubkey.clone();
+        assert_ne!(wrong_provider.digest(), ad);
+        let mut wrong_segment = appeal.clone();
+        wrong_segment.segment_id[0] ^= 1;
+        assert_ne!(wrong_segment.digest(), ad);
+        assert!(coord.load_appeal(&challenge_id).unwrap().is_none());
+        coord.commit_recovery(&plan, &updated_placements, &jobs, ap).unwrap();
     }
     let repair_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Restart SQLite and verify placements, floor, repair jobs, appeal, and resume pruning!
+    // Restart SQLite and verify placements, floor, repair jobs, appeal, and fresh shard readback.
     {
         let coord = ArchiveRepairCoordinator::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
         assert_eq!(coord.load_placements(&seg_id).unwrap().len(), 10);
-        assert_eq!(coord.load_pruning_floor(&seg_id).unwrap(), PruningFloorState::PruningAllowed);
+        assert_eq!(coord.load_pruning_floor(&seg_id).unwrap(), PruningFloorState::HaltedPendingSeal);
         for lost in 0..4u16 {
             let j = coord.load_repair_job(&seg_id, lost).unwrap().unwrap();
             assert_ne!(j.failed_provider_id, j.spare_provider_id);
@@ -1303,8 +1388,63 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
         }
         let loaded_ap = coord.load_appeal(&challenge_id).unwrap().unwrap();
         assert_eq!(loaded_ap.recorded_outcome, "FulfilledInRange");
-        assert_eq!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).unwrap(), 6);
-        assert!(!raw_dir.join("raw-0.blk").exists());
+        let read = |p: &VerifiedShardPlacement| {
+            let n = p.shard_index as usize;
+            let dir = if n < 4 { format!("spare-{}", n+11) } else { format!("prov-{n}") };
+            Ok(std::fs::read(root_dir.join(dir).join(format!("shard-{n}.bin")))?)
+        };
+        assert_eq!(coord.rescan_recovery(&seg_id, read).unwrap(), 10);
+        let elapsed = loss_started.elapsed().as_secs_f64()*1000.0;
+        let placements = coord.load_placements(&seg_id).unwrap();
+        for i in 0..4 {
+            let p = placements.iter().find(|p| p.shard_index == i).unwrap();
+            let data = read(p).unwrap();
+            let piece = fort_node::reference_data::ArchivePiece {
+                segment: seg_id, shard: i, offset: u64::from(i)*32768,
+                useful_len: encoded[i as usize].len() as u64,
+                root: shard_roots[i as usize], bytes: &data,
+            };
+            let root = fort_node::reference_data::archive_comm_d(&[piece]).unwrap();
+            assert_eq!(root, fort_node::reference_data::archive_comm_d(&[
+                fort_node::reference_data::ArchivePiece{bytes:&encoded[i as usize], ..piece}
+            ]).unwrap());
+            assert_ne!(root, fort_node::reference_data::reserved_comm_d());
+        }
+        println!("A12 recovered_roots=10 replacement_data_roots=4 loss_to_data_check_ms={:.2} capacity=0",
+                 loss_started.elapsed().as_secs_f64()*1000.0);
+        for corrupt in [true, false] {
+            let outcome = coord.rescan_recovery(&seg_id, |p| {
+                if p.shard_index != 7 { return read(p); }
+                if corrupt { return Ok(vec![0; 16_384]); }
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+            });
+            assert!(outcome.unwrap_err().to_string().contains("appealed shard"));
+        }
+        assert_eq!(coord.rescan_recovery(&seg_id, |p| {
+            if p.shard_index == 6 { return Ok(vec![]); }
+            read(p)
+        }).unwrap(), 9);
+        for corrupt in [true, false] {
+            let result = coord.rescan_recovery(&seg_id, |p| {
+                if p.shard_index != 2 { return read(p); }
+                if corrupt { return Ok(vec![0; 16_384]); }
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+            });
+            assert!(result.unwrap_err().to_string().contains("replacement shard"));
+        }
+        // Lose five original, unappealed pieces while retaining all replacements.
+        assert!(coord.rescan_recovery(&seg_id, |p| {
+            if p.shard_index >= 4 && p.shard_index != 7 { return Ok(vec![]); }
+            read(p)
+        }).unwrap_err().to_string().contains("insufficient readable"));
+        for n in 5..10 {
+            std::fs::write(root_dir.join(format!("prov-{n}/shard-{n}.bin")), b"lost").unwrap();
+        }
+        assert!(coord.rescan_recovery(&seg_id, read).is_err());
+        assert!(coord.try_prune_raw_dir(&seg_id, &raw_dir, 6).is_err());
+        assert!(raw_dir.join("raw-0.blk").exists());
+        assert_eq!(coord.load_appeal(&challenge_id).unwrap().unwrap(), appeal);
+        println!("loss_to_rescan_ms={elapsed:.2} sector_seal=unconfirmed legacy_halted=true assigned_appeals=true unreadable_appeal_halted=true");
     }
 
     for h in servers {
@@ -1313,7 +1453,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     cleanup_sqlite(&db);
     let _ = std::fs::remove_dir_all(&root_dir);
     println!(
-        "[V046-A12] PASS: combos=210 halt_persisted_at_5=true spare_fallback=1 distinct_spares=11..14 repair_ms={repair_ms:.2} signed_seal_confirms=4 appeal_persisted=true prune_resumed=6"
+        "[V046-A12] PASS: combos=210 halt_persisted_at_5=true spare_fallback=1 distinct_spares=11..14 repair_ms={repair_ms:.2} signed_file_receipts=4 appeal_persisted=true pruned=0"
     );
 }
 
@@ -1323,27 +1463,30 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
 // ================================================================================================
 #[tokio::test]
 async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost() {
-    const NUM_REGIONS: usize = 64; // 256 KiB non-sparse sector for fast distinct-32-region cold reads
+    let full = std::env::var("FORT_A10_FULL_32GIB").as_deref() == Ok("1");
+    let num_regions: usize = if full { 1 << 23 } else { 64 };
     let path = tmp_path("a10-sector", "bin");
-    let mut regions = Vec::with_capacity(NUM_REGIONS);
-    {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        for r in 0..NUM_REGIONS {
-            let mut reg = [0u8; 4096];
-            for (j, b) in reg.iter_mut().enumerate() {
-                *b = ((r * 31 + j * 13) & 0xff) as u8;
-            }
-            f.write_all_at(&reg, (r * 4096) as u64).unwrap();
-            regions.push(reg);
+    let f = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
+    let _guard = TempFileGuard(path.clone());
+    let mut buf = Vec::with_capacity(4 << 20);
+    let tree = FullOctaryTree::from_regions((0..num_regions).map(|r| {
+        let mut reg = [0u8; 4096];
+        for (j, word) in reg.chunks_exact_mut(8).enumerate() {
+            word.copy_from_slice(&((r as u64) << 16 | j as u64).to_le_bytes());
         }
-        f.sync_all().unwrap();
-    }
-    let tree = FullOctaryTree::from_regions(&regions);
+        buf.extend_from_slice(&reg);
+        if buf.len() == 4 << 20 || r+1 == num_regions {
+            f.write_all_at(&buf, ((r+1) * 4096 - buf.len()) as u64).unwrap();
+            buf.clear();
+        }
+        reg
+    }));
+    f.sync_all().unwrap();
+    let meta = f.metadata().unwrap();
+    assert_eq!(meta.len(), num_regions as u64 * 4096);
+    assert!(meta.blocks() * 512 >= meta.len());
+    println!("A10 fixture_bytes={} blocks={} full={} local_only=true", meta.len(), meta.blocks(), full);
+    drop(f);
     let comm_r = tree.root;
     let rf = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
     #[cfg(target_os = "macos")]
@@ -1358,21 +1501,27 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     }
 
     let post_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-    let build_distinct_resp = |epoch: u64| -> (Vec<u8>, [u32; 32]) {
+    let rf = Arc::new(rf);
+    let tree = Arc::new(tree);
+    let post_kp = Arc::new(post_kp);
+    let key = post_kp.clone();
+    let file = rf.clone();
+    let build_distinct_resp = move |epoch: u64| -> (Vec<u8>, [u32; 32]) {
         let seed = post_h("challenge", &epoch.to_le_bytes());
-        let idxs = derive_fip107_region_indices(&seed, (NUM_REGIONS as u32) - 1).unwrap();
+        let idxs = derive_fip107_region_indices(&seed, (num_regions as u32) - 1).unwrap();
         let mut body = vec![0u8; FIP107_BODY_BYTES];
         body[0] = 0x01;
         body[105..113].copy_from_slice(&epoch.to_le_bytes());
+        body[117..149].copy_from_slice(&seed);
         let mut buf = [0u8; 4096];
         for (q, &ri) in idxs.iter().enumerate() {
-            rf.read_exact_at(&mut buf, (ri as u64) * 4096).unwrap();
+            file.read_exact_at(&mut buf, (ri as u64) * 4096).unwrap();
             let sibs = tree.open_region_siblings(ri);
             let off = 149 + q * FIP107_OPENING_BYTES;
             body[off..off + 4096].copy_from_slice(&buf);
             body[off + 4096..off + FIP107_OPENING_BYTES].copy_from_slice(&sibs);
         }
-        let sig = post_kp.sign(&post_h("response", &body)).unwrap();
+        let sig = key.sign(&post_h("response", &body)).unwrap();
         let mut full = Vec::with_capacity(FIP107_RESPONSE_BYTES);
         full.extend_from_slice(&body);
         full.extend_from_slice(&sig);
@@ -1386,12 +1535,36 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     dup_idxs[31] = dup_idxs[0];
     assert!(!verify_fip107_response_bytes(&sample_resp, &post_kp.pubkey, Some(&comm_r), Some(&dup_idxs)));
 
-    let mut responses = Vec::with_capacity(24);
-    for ep in 1..=24u64 {
-        responses.push(build_distinct_resp(ep));
-    }
+    assert!(!verify_fip107_response_bytes(&sample_resp, &post_kp.pubkey, None, Some(&sample_idxs)));
+    let probe = PostAuditPipeline::start(8, DEFAULT_MAX_QUEUE_BYTES);
+    let job = PostVerifyJob {
+        response_bytes: sample_resp, provider_pubkey: post_kp.pubkey.clone(),
+        expected_comm_r: Some(comm_r), region_indices: Some(sample_idxs),
+        arrived_slot: 30, close_slot: 60, valid_opportunities: 24,
+        required_opportunities: 18, enqueued_at: None,
+    };
+    let good = probe.try_enqueue(job.clone()).unwrap();
+    let mut changed = job.clone();
+    changed.expected_comm_r = Some([0; 32]);
+    assert_ne!(good, probe.try_enqueue(changed).unwrap());
+    let mut late = job.clone();
+    late.arrived_slot = 61;
+    assert_ne!(good, probe.try_enqueue(late).unwrap());
+    let deferred = probe.try_submit(job.clone()).unwrap().await.unwrap();
+    assert_eq!(deferred, (good, PostAuditOutcome::Accepted));
+    let mut missing = job;
+    missing.region_indices = None;
+    assert!(probe.try_submit(missing).is_err());
+    let st = probe.drain_and_shutdown().await;
+    assert_eq!((st.accepted, st.invalid, st.late_rejected, st.cache_hits), (2,1,1,2));
+    assert_eq!(st.verification_samples, 2, "cached responses cannot dilute verification timings");
 
-    // Alternating A/B and B/A 100-block pairs (50 transfers + 50 Wasm calls each).
+    // One audit in four user blocks, with four reserved for drain per 100.
+    // Long runs retain the same transaction mix and audit density.
+    let rounds: usize = if full { 3 } else { 1 };
+    let arm_blocks = rounds * 100;
+    let audits = rounds * 24;
+    println!("blocks_per_arm={arm_blocks} responses_per_arm={audits}");
     let keys: Vec<_> = (0..3).map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap()).collect();
     let roster: Vec<_> = keys.iter().map(|k| k.address()).collect();
     let alice = ShieldedWallet::generate().unwrap();
@@ -1405,7 +1578,7 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     let mut c_acct = Account::default();
     c_acct.code_hash = Some(prepared.code_hash);
     deploy_b.accounts.insert(contract_addr, c_acct);
-    for i in 0..104u64 {
+    for i in 0..(arm_blocks as u64 + 4) {
         let (n, enc) = EncryptedNote::seal(
             &alice.payment_address(),
             10_000_000_000,
@@ -1449,8 +1622,8 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     for i in 0..4usize {
         warmup.push(mk_tx(&probe_l, i as u64, i % 2 == 1));
     }
-    let mut arm_txs = Vec::with_capacity(100);
-    for i in 0..100usize {
+    let mut arm_txs = Vec::with_capacity(arm_blocks);
+    for i in 0..arm_blocks {
         arm_txs.push(mk_tx(&probe_l, (i + 4) as u64, i % 2 == 1));
     }
 
@@ -1458,7 +1631,7 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
         let deploy_b = deploy_b.clone();
         let warmup = warmup.clone();
         let arm_txs = arm_txs.clone();
-        let responses = responses.clone();
+        let build = build_distinct_resp.clone();
         let pk = post_kp.pubkey.clone();
         async move {
             let (l, r1, r2, follower) = mk_cluster(&deploy_b);
@@ -1474,92 +1647,108 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
             } else {
                 None
             };
+            let t_all = Instant::now();
+            let (schedule, mut pending) = tokio::sync::mpsc::channel::<(u64,Instant)>(audits);
             let feeder = pipe.as_ref().map(|p| {
                 let p = p.clone();
-                let pk = pk.clone();
-                tokio::spawn(async move {
-                    for (bytes, idxs) in responses {
-                        while p
-                            .try_enqueue(PostVerifyJob {
-                                response_bytes: bytes.clone(),
-                                provider_pubkey: pk.clone(),
-                                expected_comm_r: Some(comm_r),
-                                region_indices: Some(idxs),
-                                arrived_slot: 30,
-                                close_slot: 60,
-                                valid_opportunities: 24,
-                                required_opportunities: 18,
-                                enqueued_at: Some(Instant::now()),
-                            })
-                            .is_err()
-                        {
-                            tokio::task::yield_now().await;
-                        }
+                std::thread::spawn(move || {
+                    fort_node::post_pipeline::background_audit_thread();
+                    let mut results = Vec::with_capacity(audits);
+                    while let Some((epoch,start)) = pending.blocking_recv() {
+                        // Include all 32 reads, paths and signing in the timed arm.
+                        let (bytes, indices) = build(epoch);
+                        results.push(p.try_submit(PostVerifyJob {
+                            response_bytes: bytes, provider_pubkey: pk.clone(),
+                            expected_comm_r: Some(comm_r), region_indices: Some(indices),
+                            arrived_slot: 30, close_slot: 60, valid_opportunities: 24,
+                            required_opportunities: 18, enqueued_at: Some(start),
+                        }).expect("scheduled audit dropped"));
                     }
+                    results
                 })
             });
 
-            let mut lats = Vec::with_capacity(100);
-            let t_all = Instant::now();
-            for tx in arm_txs {
+            let mut lats = Vec::with_capacity(arm_blocks);
+            for (i, tx) in arm_txs.into_iter().enumerate() {
                 let t0 = Instant::now();
-                l.submit_tx(tx).unwrap();
+                if with_post && i % 4 == 0 && i % 100 < 96 {
+                    schedule.try_send((1 + (i/4) as u64, Instant::now())).unwrap();
+                }
+                let tx_id = l.submit_tx(tx).unwrap();
                 let blk = l.produce_block_now().await.unwrap();
                 r1.apply_verified_block(blk.clone()).await.unwrap();
                 r2.apply_verified_block(blk.clone()).await.unwrap();
                 let v1 = r1.signed_checkpoint().unwrap();
                 let v2 = r2.signed_checkpoint().unwrap();
-                assert_eq!(v1.block_hash, v2.block_hash);
-                follower.apply_verified_block(blk).await.unwrap();
+                let cert = FinalityCertificate {
+                    chain_id: v1.chain_id, genesis_hash: v1.genesis_hash, height: v1.height,
+                    block_hash: v1.block_hash, roots: v1.roots, manifest_hash: v1.manifest_hash,
+                    attestations: vec![v1, v2],
+                };
+                l.import_verified_finality_certificate(cert).unwrap();
+                assert!(l.get_receipt(&tx_id).unwrap().success);
+                // Finality ends at import and successful receipt. Include follower
+                // work in throughput and require its final roots before stopping.
                 lats.push(t0.elapsed().as_micros() as u64);
+                follower.apply_verified_block(blk).await.unwrap();
             }
-            let dur = t_all.elapsed();
+            assert_eq!(follower.state_roots().unwrap(), l.state_roots().unwrap());
+            drop(schedule);
+            let drain = Instant::now();
             if let Some(fh) = feeder {
-                fh.await.unwrap();
+                let results = tokio::task::spawn_blocking(move || fh.join().unwrap()).await.unwrap();
+                let mut distinct = BTreeSet::new();
+                for result in results {
+                    let (window, outcome) = result.await.unwrap();
+                    assert_eq!(outcome, PostAuditOutcome::Accepted);
+                    assert!(distinct.insert(window));
+                }
+                assert_eq!(distinct.len(), audits);
             }
             let mut stats_out = None;
             if let Some(p) = pipe {
-                let dl = Instant::now() + Duration::from_secs(5);
-                while p.stats().accepted < 24 && Instant::now() < dl {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                let st = p.stats();
-                assert_eq!(st.dropped_full, 0);
-                assert!(st.accepted >= 24);
+                let st = Arc::try_unwrap(p).ok().unwrap().drain_and_shutdown().await;
+                println!("local_only reads={} drain_us={} missed={} unassessed={} invalid={} max_end_to_end_us={}",
+                    audits * 32, drain.elapsed().as_micros(), st.dropped_full + st.late_rejected, st.unassessed,
+                    st.invalid, st.max_end_to_end_us);
+                assert_eq!((st.enqueued, st.accepted, st.in_flight_items, st.dropped_full), (audits as u64,audits as u64,0,0));
                 stats_out = Some(st);
-                Arc::try_unwrap(p).ok().unwrap().drain_and_shutdown().await;
             }
+            let dur = t_all.elapsed();
             lats.sort_unstable();
             (lats, dur, stats_out)
         }
     };
 
-    // Pair 1: A/B, Pair 2: B/A.
-    let (b1, bd1, _) = run_arm(false).await;
-    let (p1, pd1, st1) = run_arm(true).await;
-    let (p2, pd2, st2) = run_arm(true).await;
-    let (b2, bd2, _) = run_arm(false).await;
+    let pairs = if full { 3 } else { 1 };
+    for pair in 1..=pairs {
+        println!("A10 repetition={pair}");
+        // Pair 1: A/B, Pair 2: B/A.
+        let (b1, bd1, _) = run_arm(false).await;
+        let (p1, pd1, st1) = run_arm(true).await;
+        let (p2, pd2, st2) = run_arm(true).await;
+        let (b2, bd2, _) = run_arm(false).await;
 
-    assert_eq!(classify_post_audit_window(61, 60, 24, 18, true), PostAuditOutcome::LateRejected);
-    assert_eq!(classify_post_audit_window(30, 60, 17, 18, true), PostAuditOutcome::Unassessed);
+        assert_eq!(classify_post_audit_window(61, 60, 24, 18, true), PostAuditOutcome::LateRejected);
+        assert_eq!(classify_post_audit_window(30, 60, 17, 18, true), PostAuditOutcome::Unassessed);
 
-    let report = |label: &str, bl: &[u64], bd: Duration, pl: &[u64], pd: Duration, st: fort_node::PostPipelineStats| {
-        let bp99 = nearest_rank_percentile_u64(bl, 99) as f64;
-        let pp99 = nearest_rank_percentile_u64(pl, 99) as f64;
-        let btps = 100.0 / bd.as_secs_f64();
-        let ptps = 100.0 / pd.as_secs_f64();
-        let d_p99 = ((pp99 - bp99) / bp99) * 100.0;
-        let d_tps = ((btps - ptps) / btps) * 100.0;
-        println!(
-            "[V046-A10] {label}: base_p99_us={} post_p99_us={} delta={d_p99:+.2}% | base_tps={btps:.2} post_tps={ptps:.2} loss={d_tps:+.2}% | max_queue_wait_us={} worst_verify_us={} p99_verify_us={} accepted={}",
-            bp99 as u64, pp99 as u64, st.max_queue_wait_us, st.worst_verify_us, st.p99_verify_us, st.accepted
-        );
-    };
-    report("AB", &b1, bd1, &p1, pd1, st1.unwrap());
-    report("BA", &b2, bd2, &p2, pd2, st2.unwrap());
+        let report = |label: &str, bl: &[u64], bd: Duration, pl: &[u64], pd: Duration, st: fort_node::PostPipelineStats| {
+            let bp99 = nearest_rank_percentile_u64(bl, 99) as f64;
+            let pp99 = nearest_rank_percentile_u64(pl, 99) as f64;
+            let btps = arm_blocks as f64 / bd.as_secs_f64();
+            let ptps = arm_blocks as f64 / pd.as_secs_f64();
+            let d_p99 = ((pp99 - bp99) / bp99) * 100.0;
+            let d_tps = ((btps - ptps) / btps) * 100.0;
+            println!(
+                "[V046-A10] {label}: base_p99_us={} post_p99_us={} delta={d_p99:+.2}% | base_tps={btps:.2} post_tps={ptps:.2} loss={d_tps:+.2}% | max_queue_wait_us={} worst_verify_us={} p99_verify_us={} accepted={}",
+                bp99 as u64, pp99 as u64, st.max_queue_wait_us, st.worst_verify_us, st.p99_verify_us, st.accepted
+            );
+        };
+        report("AB", &b1, bd1, &p1, pd1, st1.unwrap());
+        report("BA", &b2, bd2, &p2, pd2, st2.unwrap());
+    }
     println!("[V046-A10] PASS: distinct 32-region SHAKE256 cold-reads enforced, duplicate rejected, active follower catch-up, LateRejected/Unassessed verified | GATE=OPEN (sustained multi-host WAN/HDD soak & <=+5%/<=+2% compliance remain OPEN)");
     drop(rf);
-    let _ = std::fs::remove_file(&path);
 }
 
 // ================================================================================================
@@ -1579,18 +1768,17 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
     let num_regions: usize = if full_32gib { 8_388_608 } else { 4_096 };
     let total_bytes: u64 = (num_regions as u64) * 4096;
     let path = tmp_path(if full_32gib { "a09-32gib" } else { "a09-16mib" }, "sector");
+    let f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
     let _guard = TempFileGuard(path.clone());
 
     let t_write = Instant::now();
     let zero_l2 = octary_hash8(&[octary_hash8(&[[0u8; 32]; 8]); 8]);
-    let mut lvl2 = Vec::with_capacity(if full_32gib { 2 * num_regions } else { 2 * num_regions });
+    let mut lvl2 = Vec::with_capacity(2 * num_regions);
     {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
         // Write 100% non-sparse deterministic content in 4 MiB chunks (1,024 regions/chunk).
         let chunk_regions = 1024usize;
         let mut buf = vec![0u8; chunk_regions * 4096];
@@ -1666,20 +1854,27 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
 
     let trials = if full_32gib { 100u64 } else { 24u64 };
     let mut lats = Vec::with_capacity(trials as usize);
-    let mut reg_buf = [0u8; 4096];
+    // A short read and any changed word, including the tail, must fail the same reader.
+    let verify_region = |ri: u32| -> std::io::Result<bool> {
+        let mut reg_buf = [0u8; 4096];
+        rf.read_exact_at(&mut reg_buf, u64::from(ri) * 4096)?;
+        let expected = u64::from(ri).to_le_bytes();
+        Ok(reg_buf.chunks_exact(8).all(|word| word == expected))
+    };
     let mask = (num_regions as u32) - 1;
+    let started = Instant::now();
     for ep in 1..=trials {
         let seed = post_h("challenge", &ep.to_le_bytes());
         let idxs = derive_fip107_region_indices(&seed, mask).unwrap();
         let t0 = Instant::now();
         for &ri in &idxs {
-            rf.read_exact_at(&mut reg_buf, (ri as u64) * 4096).unwrap();
-            assert_eq!(&reg_buf[0..8], &(ri as u64).to_le_bytes());
+            assert!(verify_region(ri).unwrap());
         }
         lats.push(t0.elapsed().as_micros() as u64);
     }
     lats.sort_unstable();
 
+    println!("read_trials={trials} elapsed_us={} field_sector_hours=0 valid_field_windows=0", started.elapsed().as_micros());
     // Exact one-sided 95% Clopper-Pearson upper bound for 0 failures in N trials: 1 - 0.05^(1/N).
     let ub_95 = 1.0 - 0.05_f64.powf(1.0 / (trials as f64));
     assert_eq!(
@@ -1719,9 +1914,18 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
     let h_1 = first_hit(&loss_1);
     assert!(h_1.is_some(), "1% random loss must be detected within 24 fresh audits");
 
-    let _ = comm_r;
+    let last = mask;
+    assert!(verify_region(last).unwrap());
+    f.write_all_at(&[0xff], total_bytes - 1).unwrap();
+    f.sync_all().unwrap();
+    assert!(!verify_region(last).unwrap());
+    f.set_len(total_bytes - 1).unwrap();
+    f.sync_all().unwrap();
+    assert_eq!(verify_region(last).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    println!("A09 verified_bytes={} tail_corruption=detected truncation=detected fixture_root={}",
+             trials * 32 * 4096, hex::encode(comm_r));
     println!(
-        "[V046-A09] PASS: mode={} bytes={} blocks={} write_s={write_s:.2} trials={trials} healthy_fails=0 read32_p50_us={} read32_p95_us={} read32_p99_us={} one_sided_95_ub={:.4}% (ideal target <0.001% needs 299,572 sector-hrs/class) hit_isolated={h_one:?} hit_0.1pct={h_01:?} hit_1pct={h_1:?} comm_r_prefix={} | GATE=OPEN (299,572+ healthy sector-hrs/class HDD/NVMe/WAN soak & independent PQ review remain OPEN)",
+        "[V046-A09] PASS: mode={} bytes={} blocks={} write_s={write_s:.2} trials={trials} local_read_failures=0 read32_p50_us={} read32_p95_us={} read32_p99_us={} per_read_round_95_ub={:.4}% (ideal target <0.001% needs 299,572 sector-hrs/class) hit_isolated={h_one:?} hit_0.1pct={h_01:?} hit_1pct={h_1:?} comm_r_prefix={} | GATE=OPEN (299,572+ healthy sector-hrs/class HDD/NVMe/WAN soak & independent PQ review remain OPEN)",
         if full_32gib { "FULL_32GIB" } else { "FAST_16MIB" },
         total_bytes,
         meta.blocks(),
@@ -1731,4 +1935,22 @@ fn r6_a09_full_32gib_nonsparse_sector_cold_reads_and_bounds() {
         ub_95 * 100.0,
         hex::encode(&comm_r[..8]),
     );
+}
+
+#[test]
+fn read_restarted_registry() {
+    let Some(db) = std::env::var_os("FORT_REOPEN_DB") else { return };
+    let ids: Vec<[u8; 32]> = std::env::var("FORT_REOPEN_IDS").unwrap().split(',')
+        .map(|s| hex::decode(s).unwrap().try_into().unwrap()).collect();
+    let engine = Fip106AdmissionEngine::new(Arc::new(SqliteStateProvider::open(PathBuf::from(db)).unwrap()));
+    assert_eq!(engine.high_water_sector(&ids[0]).unwrap(), Some(44));
+    assert_eq!(engine.credited_lineage_count().unwrap(), 1);
+    for (id, expected) in ids[1..].iter().zip([
+        Fip106SectorStatus::Retired, Fip106SectorStatus::Expired, Fip106SectorStatus::Active
+    ]) {
+        let entry = engine.get_entry(id).unwrap().unwrap();
+        assert_eq!(entry.status, expected);
+        assert!(engine.is_comm_r_reserved(&entry.record.comm_r).unwrap());
+    }
+    println!("registry-reopened");
 }

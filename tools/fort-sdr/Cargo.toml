@@ -1,0 +1,21 @@
+[package]
+name = "fort-sdr"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Isolated experiment. The testnet binary has no dependency on these crates.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+blstrs = "0.7"
+filecoin-hashers = { version = "=14.1.0", default-features = false, features = ["poseidon","sha256"] }
+storage-proofs-core = { version = "=19.1.0", default-features = false }
+storage-proofs-porep = { version = "=19.1.0", default-features = false }
+merkletree = "0.23"
+sha2 = "0.10"
+sha3 = "0.10"
+hex = "0.4"
+winterfell = "=0.13.1"
+fort-crypto = { path = "../../crates/fort-crypto" }

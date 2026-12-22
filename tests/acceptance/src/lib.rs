@@ -1216,7 +1216,7 @@ mod tests {
                 .request(
                     Request::builder()
                         .method(Method::GET)
-                        .uri(format!("{base_url}/healthz"))
+                        .uri(format!("{base_url}/status"))
                         .header("x-api-key", format!("spoofed-key-{i}"))
                         .body(Full::new(Bytes::new()))
                         .unwrap(),

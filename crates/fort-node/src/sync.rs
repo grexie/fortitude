@@ -300,6 +300,7 @@ async fn handle_sync_req(
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
                 "role": "consensus-sync",
+                "chain_id": node.chain_id(),
                 "public_rpc": false,
                 "height": node.latest_height(),
                 "history_complete": node.is_history_complete(),
@@ -555,14 +556,22 @@ async fn handle_sync_req(
                 json!({ "error": "PoSt observation pipeline disabled" }),
             );
         };
-        let body = match Limited::new(req.into_body(), 1024 * 1024).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return json_resp(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": "post-observe payload too large" }),
-                );
-            }
+        use crate::post_pipeline::{PostVerifyJob, OBSERVE_BYTES};
+        // Reserve bounded parsing and ingress capacity independently of the
+        // verifier queue. A stalled observation cannot occupy every sync slot.
+        static INGRESS: Semaphore = Semaphore::const_new(4);
+        let Ok(permit) = INGRESS.try_acquire() else {
+            return json_resp(StatusCode::TOO_MANY_REQUESTS, json!({"error":"observation ingress busy"}));
+        };
+        let started = std::time::Instant::now();
+        let compact = req.headers().get(http::header::CONTENT_TYPE)
+            .is_some_and(|value| value == "application/octet-stream");
+        let limit = if compact { OBSERVE_BYTES } else { 1024 * 1024 };
+        let request = Limited::new(req.into_body(), limit).collect();
+        let body = match tokio::time::timeout(PEER_REQUEST_TIMEOUT, request).await {
+            Ok(Ok(c)) => c.to_bytes(),
+            Ok(Err(_)) => return json_resp(StatusCode::PAYLOAD_TOO_LARGE, json!({"error":"observation too large"})),
+            Err(_) => return json_resp(StatusCode::REQUEST_TIMEOUT, json!({"error":"observation body timed out"})),
         };
         #[derive(serde::Deserialize)]
         struct PostObserveReq {
@@ -575,28 +584,44 @@ async fn handle_sync_req(
             valid_opportunities: usize,
             required_opportunities: usize,
         }
-        let parsed: PostObserveReq = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": format!("invalid post-observe request: {e}") }),
-                );
+        let mut job = if compact {
+            match PostVerifyJob::decode_observation(&body) {
+                Ok(job) => { drop(permit); job }
+                Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error":e})),
+            }
+        } else {
+            // Compatibility with existing JSON clients. The permit stays with
+            // the parser even if the caller disconnects.
+            let parsed = tokio::task::spawn_blocking(move || {
+                let _guard = permit;
+                serde_json::from_slice::<PostObserveReq>(&body)
+            }).await;
+            let Ok(Ok(p)) = parsed else {
+                return json_resp(StatusCode::BAD_REQUEST, json!({"error":"invalid observation"}));
+            };
+            PostVerifyJob {
+                response_bytes: p.response_bytes, provider_pubkey: p.provider_pubkey,
+                expected_comm_r: p.expected_comm_r, region_indices: p.region_indices,
+                arrived_slot: p.arrived_slot, close_slot: p.close_slot,
+                valid_opportunities: p.valid_opportunities, required_opportunities: p.required_opportunities,
+                enqueued_at: None,
             }
         };
-        return match pipe.try_enqueue(crate::post_pipeline::PostVerifyJob {
-            response_bytes: parsed.response_bytes,
-            provider_pubkey: parsed.provider_pubkey,
-            expected_comm_r: parsed.expected_comm_r,
-            region_indices: parsed.region_indices,
-            arrived_slot: parsed.arrived_slot,
-            close_slot: parsed.close_slot,
-            valid_opportunities: parsed.valid_opportunities,
-            required_opportunities: parsed.required_opportunities,
-            enqueued_at: Some(std::time::Instant::now()),
-        }) {
-            Ok(digest) => json_resp(StatusCode::ACCEPTED, json!({ "digest": hex::encode(digest) })),
-            Err(e) => json_resp(StatusCode::TOO_MANY_REQUESTS, json!({ "error": e })),
+        if job.expected_comm_r.is_none() || job.region_indices.is_none()
+            || job.response_bytes.len() != crate::post_pipeline::FIP107_RESPONSE_BYTES
+            || job.provider_pubkey.len() != 1952
+        {
+            return json_resp(StatusCode::BAD_REQUEST, json!({"error":"incomplete observation context"}));
+        }
+        job.enqueued_at = Some(started);
+        let pending = match pipe.try_submit(job) {
+            Ok(pending) => pending,
+            Err(e) => return json_resp(StatusCode::TOO_MANY_REQUESTS, json!({"error":e})),
+        };
+        return match tokio::time::timeout(PEER_REQUEST_TIMEOUT, pending).await {
+            Ok(Ok((digest, outcome))) => json_resp(StatusCode::ACCEPTED,
+                json!({"digest":hex::encode(digest), "outcome":outcome.as_str()})),
+            _ => json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"observation result unavailable"})),
         };
     }
 
@@ -925,6 +950,29 @@ struct CertHeightsPage {
     heights: Vec<u64>,
 }
 
+/// A moving peer can advertise newer certificates while a follower reconciles.
+/// Validate the entire ordering first. A future suffix is never an EOF signal.
+fn reconciliation_prefix(heights: &[u64], after: u64, tip: u64, limit: usize) -> Option<(&[u64], bool)> {
+    if heights.len() > limit || *heights.first()? <= after || heights.windows(2).any(|w| w[0] >= w[1]) {
+        return None;
+    }
+    let end = heights.partition_point(|h| *h <= tip);
+    (end > 0).then_some((&heights[..end], end == heights.len() && end < limit))
+}
+
+#[test]
+fn moving_peer_reconciles_only_the_verified_prefix() {
+    let h = [4, 6, 8];
+    assert_eq!(reconciliation_prefix(&h, 3, 7, 10), Some((&h[..2], false)));
+    assert_eq!(reconciliation_prefix(&h, 3, 8, 10), Some((&h[..], true)));
+    assert_eq!(reconciliation_prefix(&h, 3, 8, 3), Some((&h[..], false)));
+    assert_eq!(reconciliation_prefix(&h, 3, 3, 10), None);
+    assert_eq!(reconciliation_prefix(&h, 4, 8, 10), None);
+    assert_eq!(reconciliation_prefix(&[4, 8, 7], 3, 6, 10), None);
+    assert_eq!(reconciliation_prefix(&[4, 6, 6], 3, 6, 10), None);
+    assert_eq!(reconciliation_prefix(&h, 0, 8, 2), None);
+}
+
 /// Resumable, gap-aware, bounded historical finality certificate replication from agreeing
 /// consensus peers (`[A02]`, `[A07]`):
 /// - Persists per-peer sweep cursors inside `ChainMeta.cert_sync_peer_cursors` (survives restarts
@@ -1011,9 +1059,11 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                     let _ = node.set_cert_reconcile_peer_cursor(&base, 0);
                     break;
                 }
-                let win_min = hp.heights[0];
-                let win_max = *hp.heights.last().unwrap_or(&win_min);
-                let is_eof = hp.heights.len() < HEIGHT_PAGE_LIMIT;
+                let Some((heights, is_eof)) = reconciliation_prefix(
+                    &hp.heights, ph_after, node.latest_height(), HEIGHT_PAGE_LIMIT,
+                ) else { break };
+                let win_min = heights[0];
+                let win_max = heights[heights.len() - 1];
 
                 // Build a window-scoped local height set (bounded O(HEIGHT_PAGE_LIMIT) RAM).
                 let mut local_window: HashSet<u64> = HashSet::new();
@@ -1044,8 +1094,7 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                     }
                 }
 
-                let missing: Vec<u64> = hp
-                    .heights
+                let missing: Vec<u64> = heights
                     .iter()
                     .copied()
                     .filter(|h| !local_window.contains(h))
@@ -1101,6 +1150,15 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
 
                 if aborted_mid_page {
                     break 'repair;
+                }
+                // A missing, empty or rejected repair response cannot move the
+                // watermark past the gap. Retry from the first unresolved item.
+                if let Some(h) = missing.iter().find(|h| !local_window.contains(*h)) {
+                    let _ = node.set_cert_reconcile_peer_cursor(&base, h.saturating_sub(1));
+                    break;
+                }
+                if node.mark_reconciled(win_max).is_err() {
+                    break;
                 }
                 if is_eof {
                     let _ = node.set_cert_reconcile_peer_cursor(&base, 0);
@@ -1171,6 +1229,14 @@ pub async fn bootstrap_from_quorum_with_archive(
     min_quorum: usize,
     archive_cfg: Option<&S3ArchiveConfig>,
 ) -> Result<StateCheckpoint> {
+    let poll_started = std::time::Instant::now();
+    let observe = |checkpoint: &StateCheckpoint| {
+        if min_quorum >= 2 && node.trusted_validators().len() == 3
+            && trusted_validators == Some(node.trusted_validators())
+        {
+            node.observe_rpc_quorum(checkpoint, poll_started);
+        }
+    };
     if peer_urls.is_empty() || min_quorum == 0 {
         bail!("bootstrap_from_quorum requires at least 1 peer URL and min_quorum >= 1");
     }
@@ -1278,6 +1344,7 @@ pub async fn bootstrap_from_quorum_with_archive(
         }
         node.record_finality_certificate(cert)?;
         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
+        observe(&agreeing_peers[0].1);
         return Ok(agreeing_peers[0].1.clone());
     }
 
@@ -1347,6 +1414,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                         }
                         node.record_finality_certificate(cert)?;
                         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
+                        observe(&ckpt);
                         return Ok(ckpt.clone());
                     }
                 }
@@ -1387,6 +1455,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                         // Record verified FinalityCertificate ONLY after snapshot & certified history match (`[P0-04]`)!
                         node.record_finality_certificate(cert)?;
                         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
+                        observe(&ckpt);
                         return Ok(ckpt);
                     }
                     Err(e) => {

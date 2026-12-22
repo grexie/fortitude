@@ -2,7 +2,7 @@
 
 - **Number:** FRC-20 *(supersedes draft FIR1)*
 - **Category:** Application / Token Standard
-- **Ethereum Analog:** ERC-20 (`uint256`, enhanced with privacy-preserving `tag32` ownership, SVG `iconUrl()`, and FIP-4 SHA3-256 selectors)
+- **Ethereum Analog:** ERC-20 (`uint256`, enhanced with pseudonymous `tag32` ownership, SVG `iconUrl()`, and FIP-4 SHA3-256 selectors)
 - **FRC-165 Interface ID:** `0xb03c3088`
 - **Status:** Final
 
@@ -10,7 +10,7 @@
 **FRC-20** is the canonical fungible token standard for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm VM (`wasm32-wasip2`).
 
 - **Exact `uint256` Integer Arithmetic:** All balances, supplies, and allowances are 32-byte little-endian unsigned 256-bit integers (`uint256`, default `18` decimals, matching ERC-20 and native `FORT`'s 18 decimals) with zero floating-point opcodes.
-- **Privacy-Preserving Contract-Scoped Ownership (`tag32`):** Balances and allowances are keyed by 32-byte contract-scoped caller tags (`solid:chain-ctx::caller_tag()`), so token holdings cannot be correlated across distinct contracts. For public ML-DSA-65 wallets, the VM deterministically supplies `SHA3-256("fort:pub-calltag:v1:" || sender_addr || contract_addr)`.
+- **Pseudonymous Contract-Scoped Ownership (`tag32`):** Balances and allowances are keyed by 32-byte contract-scoped caller tags (`solid:chain-ctx::caller_tag()`). Reusing a tag links actions within the contract. Amounts and recipient tags in call data are public. Tag scoping alone cannot guarantee anonymity across contracts. For public ML-DSA-65 wallets, the VM deterministically supplies `SHA3-256("fort:pub-calltag:v1:" || sender_addr || contract_addr)`.
 - **Native SVG Token Icon Metadata (`iconUrl()`):** Every FRC-20 contract exposes an SVG icon URL alongside `name()`, `symbol()`, and `decimals()` so wallets and explorers render token branding deterministically without centralized token lists.
 - **Pure Token Standard (No Core Faucet):** Just like ERC-20, **FRC-20 does NOT include a faucet method**. Any faucet minting mechanism is strictly an optional, non-standard **testnet-only extension** (`configureFaucet` / `faucetDrip`) and MUST NEVER be deployed on production mainnet tokens.
 - **1-for-1 Reproducible Method Selectors (FIP-4):** Every method uses its canonical 4-byte `SHA3-256(signature)[0..4]` selector.

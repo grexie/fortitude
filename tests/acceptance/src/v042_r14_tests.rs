@@ -1239,8 +1239,9 @@ fn r14_a14_vesting_boundaries_2190_87600_duplicate_prevention_and_beneficiary() 
     assert_eq!(v.claim_at(87_601, per_tranche), 0, "post-vesting release MUST be 0");
     assert_eq!(v.total_released, TOTAL_TREASURY_BASE);
 
-    // Beneficiary display ID preservation check:
-    let expected_display = "fort1tp35kst9k8qc8qd3hguqyjxzgxlcccrrl2aa8n9dngg4src66aksvdph3m";
+    let recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient().unwrap();
+    let expected_display = "fort196v4fpv0k39ghydkq6snxhvu8tnwsqr43zufke2a6afrh5s3kn4s43ahq2";
+    assert_eq!(recipient.display_id.to_bech32m(), expected_display);
     let parsed = Address::parse(expected_display).unwrap();
     assert_eq!(parsed.to_bech32m(), expected_display);
 }

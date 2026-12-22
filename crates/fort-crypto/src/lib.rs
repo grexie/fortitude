@@ -5,6 +5,7 @@ pub mod address;
 pub mod fuel;
 pub mod pq;
 pub mod privacy;
+mod payment_address;
 
 pub use fort_zk::{
     compute_storage_seal_sample, digest32_to_u32_limbs, prove_storage_seal_stark,

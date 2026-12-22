@@ -127,6 +127,8 @@ impl Fip106SectorRecord {
         Ok((provider, ctx, ticket, pc_id))
     }
 
+    /// Legacy, reduced Winterfell fixture only. The reference graph uses
+    /// reference_data::replica_id. Never reinterpret old commitments.
     pub fn replica_id(&self) -> Result<[u8; 32]> {
         let (provider, _, ticket, _) = self.derive_ids()?;
         let mut b = Vec::with_capacity(104);
@@ -248,6 +250,9 @@ impl Fip106AdmissionEngine {
     }
 
     pub fn register_profile(&self, profile: [u8; 32]) -> Result<()> {
+        if profile != fip106_storage_seal_profile_v2() {
+            bail!("only the observation fixture is implemented");
+        }
         let mut batch = StateWriteBatch::default();
         batch.storage.insert((self.reg_addr, Self::key(b"prof:", &profile)), Some(vec![1]));
         self.provider.commit_batch(batch)?;
@@ -344,7 +349,7 @@ impl Fip106AdmissionEngine {
         if rec.min_delay == 0 || rec.prove_window == 0 {
             bail!("FIP-106 requires strictly positive min_delay and prove_window");
         }
-        if !self.is_profile_registered(&rec.profile)? {
+        if rec.profile != fip106_storage_seal_profile_v2() || !self.is_profile_registered(&rec.profile)? {
             bail!("unregistered FIP-106 proof profile");
         }
         if rec.kind == 1 {
@@ -485,6 +490,10 @@ impl Fip106AdmissionEngine {
         };
         if entry.status != Fip106SectorStatus::Pending {
             bail!("precommit is not pending (status={:?})", entry.status);
+        }
+        if entry.record.profile != fip106_storage_seal_profile_v2()
+            || !self.is_profile_registered(&entry.record.profile)? {
+            bail!("unavailable observation profile");
         }
         if inclusion_height <= entry.challenge_height || inclusion_height > entry.expiry_height {
             bail!(

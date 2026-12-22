@@ -23,4 +23,5 @@ sha3.workspace = true
 solid-core.workspace = true
 solid-pkg.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 wat.workspace = true

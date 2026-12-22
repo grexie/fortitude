@@ -118,6 +118,8 @@ struct MempoolState {
 const MAX_CACHED_FINALITY_CERTS: usize = 256;
 
 struct BlockHistory {
+    // Volatile. A durable tip alone is not evidence of a recent quorum poll.
+    quorum_observation: Option<(std::time::Instant, u64, [u8; 32], StateRoots)>,
     latest_height: u64,
     last_block_hash: [u8; 32],
     last_timestamp_ms: Option<u64>,
@@ -218,6 +220,7 @@ impl FortNode {
             })),
             fee_market: Arc::new(RwLock::new(fee_market)),
             history: Arc::new(RwLock::new(BlockHistory {
+                quorum_observation: None,
                 latest_height: persisted_meta.height,
                 last_block_hash: persisted_meta.last_block_hash,
                 last_timestamp_ms: persisted_meta.last_timestamp_ms,
@@ -283,6 +286,44 @@ impl FortNode {
 
     pub fn history_synced_floor(&self) -> u64 {
         self.history.read().unwrap().history_synced_floor
+    }
+
+    /// Called only after verifying a quorum against this node's pinned roster.
+    /// Time the whole request, so a stalled backfill cannot renew a stale sample.
+    pub(crate) fn observe_rpc_quorum(&self, ckpt: &StateCheckpoint, started: std::time::Instant) {
+        if ckpt.height == 0 || self.state_roots().ok() != Some(ckpt.roots) {
+            return;
+        }
+        let mut h = self.history.write().unwrap();
+        if h.latest_height == ckpt.height && h.last_block_hash == ckpt.block_hash
+            && h.finalized_height == ckpt.height && h.finalized_block_hash == ckpt.block_hash
+        {
+            h.quorum_observation = Some((started, ckpt.height, ckpt.block_hash, ckpt.roots.clone()));
+        }
+    }
+
+    /// Readiness is local routing state, independent of the block production rate.
+    fn observed_tip(&self) -> Option<(u64, StateRoots)> {
+        let h = self.history.read().unwrap();
+        let (when, height, hash, roots) = h.quorum_observation.as_ref()?;
+        (when.elapsed() < std::time::Duration::from_secs(15)
+            && *height == h.latest_height && *height == h.finalized_height
+            && *hash == h.last_block_hash && *hash == h.finalized_block_hash
+            && h.history_synced_floor <= 1).then(|| (*height, roots.clone()))
+    }
+
+    pub fn rpc_ready(&self) -> bool {
+        self.observed_tip().is_some()
+    }
+
+    pub(crate) fn ready_head(&self) -> Option<BlockEvent> {
+        let (height, roots) = self.observed_tip()?;
+        Some(BlockEvent {
+            event: "head", chain_id: self.chain_id(), height, finalized_height: height,
+            state_root: hex::encode(roots.state_root), accounts_root: hex::encode(roots.accounts_root),
+            note_root: hex::encode(roots.note_root), nullifier_root: hex::encode(roots.nullifier_root),
+            tx_count: 0,
+        })
     }
 
     pub fn is_history_complete(&self) -> bool {
@@ -470,6 +511,14 @@ impl FortNode {
             self.provider.commit_chain_meta(meta)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn certificate_index(&self) -> Result<fort_state::provider::CertificateIndex> {
+        self.provider.certificate_index()
+    }
+
+    pub(crate) fn mark_reconciled(&self, height: u64) -> Result<()> {
+        self.provider.mark_reconciled(height)
     }
 
     /// Returns the durable per-peer rotating certificate reconciliation cursor (`[A07]`).
