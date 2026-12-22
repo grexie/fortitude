@@ -62,6 +62,8 @@ fn public_code(chain: u64, token: &[u8]) -> String {
 }
 fn gist_path(link: &str) -> Result<(&str, &str)> {
     let (name, id) = link
+        .trim()
+        .trim_end_matches('/')
         .strip_prefix("https://gist.github.com/")
         .and_then(|s| s.split_once('/'))
         .ok_or(Invalid(BAD_URL))?;
@@ -125,9 +127,62 @@ impl Guard {
             ),
             "faucet is restricted to Fortitude testnets"
         );
-        let db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        db.execute_batch("PRAGMA synchronous=FULL;
+        let db = if path == Path::new(":memory:") {
+            Connection::open_in_memory()?
+        } else {
+            // Resolve only the directory (e.g. /var on macOS). Keep NOFOLLOW
+            // for the journal itself and refuse a linked file before chmod.
+            let name = path
+                .file_name()
+                .ok_or_else(|| anyhow!("missing journal name"))?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let full = parent.canonicalize()?.join(name);
+            let path = full.as_path();
+            // The durable writer owns a private directory. Set permissions before
+            // creating identity_key, and repair existing files on upgrade.
+            #[cfg(unix)]
+            {
+                use std::fs::{OpenOptions, Permissions};
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                match path.symlink_metadata() {
+                    Ok(m) => {
+                        anyhow::ensure!(m.is_file() && m.nlink() == 1, "invalid faucet journal")
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(path)?;
+                let m = file.metadata()?;
+                anyhow::ensure!(m.is_file() && m.nlink() == 1, "invalid faucet journal");
+                if m.mode() & 0o7777 != 0o600 {
+                    file.set_permissions(Permissions::from_mode(0o600))?;
+                }
+                anyhow::ensure!(
+                    file.metadata()?.mode() & 0o7777 == 0o600,
+                    "private journal required"
+                );
+            }
+            use rusqlite::OpenFlags;
+            Connection::open_with_flags(
+                path,
+                OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        };
+        db.execute_batch("PRAGMA busy_timeout=10000;
+            PRAGMA journal_mode=DELETE;
+            PRAGMA synchronous=FULL;
+            PRAGMA locking_mode=EXCLUSIVE;
+            CREATE TABLE IF NOT EXISTS lookups (client BLOB NOT NULL, at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS lookup_time ON lookups(at);
             CREATE TABLE IF NOT EXISTS identity_key (id INTEGER PRIMARY KEY CHECK(id=1), key BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS spent (key BLOB PRIMARY KEY, until INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS expires ON spent(until);")?;
@@ -251,10 +306,79 @@ impl Guard {
             expires,
         }
     }
-    pub(super) async fn verify(&self, r: &Recipient, token: &str, link: &str) -> Result<Permit> {
+    // Count outbound attempts, including failed, cancelled and timed-out requests.
+    // The private journal retains only keyed IP digests for the rolling window.
+    // Anonymous GitHub access shares an egress quota. Keep a margin for other uses.
+    async fn reserve_lookup(&self, client: &str, code: [u8; 32], expires: u64) -> Result<()> {
+        let mut m = mac(&self.key, b"fortitude/faucet/lookup/v1");
+        m.update(client.as_bytes());
+        let client: [u8; 32] = m.finalize().into_bytes().into();
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut db = db.lock().map_err(|_| anyhow!("faucet store unavailable"))?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = now()?;
+            if current >= expires
+                || current < expires.saturating_sub(TTL)
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM spent WHERE key=? AND until>?)",
+                    rusqlite::params![code.as_slice(), i64::try_from(current)?],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(Invalid(INVALID).into());
+            }
+            Self::admit_lookup(&tx, &client, i64::try_from(current)?)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+
+    fn admit_lookup(tx: &rusqlite::Transaction<'_>, client: &[u8; 32], at: i64) -> Result<()> {
+        tx.execute("DELETE FROM lookups WHERE at<=?", [at.saturating_sub(3600)])?;
+        let (count, oldest, newest): (i64, i64, i64) = tx.query_row(
+            "SELECT count(*),coalesce(min(at),0),coalesce(max(at),0) FROM lookups WHERE client=?",
+            [client.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let (total, first): (i64, i64) = tx.query_row(
+            "SELECT count(*),coalesce(min(at),0) FROM lookups",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut retry = 0i64;
+        if count > 0 {
+            retry = newest.saturating_add(30).saturating_sub(at);
+        }
+        if count >= 6 {
+            retry = retry.max(oldest.saturating_add(3600).saturating_sub(at));
+        }
+        if total >= 48 {
+            retry = retry.max(first.saturating_add(3600).saturating_sub(at));
+        }
+        if retry > 0 {
+            return Err(Cooldown(u64::try_from(retry)?).into());
+        }
+        tx.execute(
+            "INSERT INTO lookups(client,at) VALUES(?,?)",
+            rusqlite::params![client.as_slice(), at],
+        )?;
+        Ok(())
+    }
+
+    pub(super) async fn verify(
+        &self,
+        client: &str,
+        r: &Recipient,
+        token: &str,
+        link: &str,
+    ) -> Result<Permit> {
         let (raw, expires) = self.check(r, token, now()?)?;
         let (name, id) = gist_path(link)?;
         let _slot = self.slots.try_acquire().map_err(|_| Cooldown(3))?;
+        self.reserve_lookup(client, Sha256::digest(raw).into(), expires)
+            .await?;
         let body = timeout(Duration::from_secs(7), self.lookup(id)).await??;
         let uid = owner(&body, name, id, &public_code(self.chain, &raw))?;
         let permit = self.permit(r, uid, &raw, expires);
@@ -393,11 +517,42 @@ mod tests {
     #[tokio::test]
     async fn one_winner_durable_replay_account_and_asset_separation() {
         let path = std::env::temp_dir().join(format!(
-            "fort-gist-{}.sqlite",
+            "fort-gist-{}.sqlite.faucet",
             hex::encode(random_bytes::<16>().unwrap())
         ));
         let g = Guard::open(&path, 4080).unwrap();
         let exp = now().unwrap() + TTL;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        {
+            let db = g.db.lock().unwrap();
+            let pragma = |q| db.query_row(q, [], |r| r.get::<_, String>(0)).unwrap();
+            assert_eq!(pragma("PRAGMA journal_mode"), "delete");
+            assert_eq!(pragma("PRAGMA locking_mode"), "exclusive");
+            assert_eq!(
+                db.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                10000
+            );
+            assert_eq!(
+                db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+        }
+        {
+            let contender = Connection::open(&path).unwrap();
+            contender.busy_timeout(Duration::ZERO).unwrap();
+            let err = contender.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+        }
+        g.reserve_lookup("ip:client", [9; 32], exp).await.unwrap();
         let first = g.permit(&sample(), 77, &[1; 56], exp);
         let second = g.permit(&sample(), 77, &[2; 56], exp);
         let (a, b) = tokio::join!(
@@ -408,6 +563,20 @@ mod tests {
         let spent = if a.is_ok() { [1; 56] } else { [2; 56] };
         drop(g);
         let g = Guard::open(&path, 4080).unwrap();
+        assert!(matches!(
+            g.reserve_lookup("ip:client", [10; 32], exp)
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Cooldown(_))
+        ));
+        assert!(matches!(
+            g.reserve_lookup("ip:other", Sha256::digest(spent).into(), exp)
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Invalid(_))
+        ));
         let copied = g.permit(&sample(), 78, &spent, exp);
         assert!(g.check_or_spend(&copied, true).await.is_err());
         let next = g.permit(&Recipient::Token([9; 32]), 77, &[3; 56], exp);
@@ -429,5 +598,41 @@ mod tests {
         assert!(g.check_or_spend(&stale, true).await.is_err());
         drop(g);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lookup_budget_bounds_failed_attempts_before_network_io() {
+        let g = mem();
+        let mut db = g.db.lock().unwrap();
+        let mut charge = |client, at| -> Result<()> {
+            let tx = db.transaction()?;
+            Guard::admit_lookup(&tx, &[client; 32], at)?;
+            tx.commit()?;
+            Ok(())
+        };
+        charge(0, 5000).unwrap();
+        assert!(matches!(
+            charge(0, 5029).unwrap_err().downcast_ref(),
+            Some(Cooldown(1))
+        ));
+        for i in 1..6 {
+            charge(0, 5000 + i * 30).unwrap();
+        }
+        assert!(matches!(
+            charge(0, 5200).unwrap_err().downcast_ref(),
+            Some(Cooldown(3400))
+        ));
+        for i in 1..=42 {
+            charge(i, 5200).unwrap();
+        }
+        assert!(matches!(
+            charge(43, 5201).unwrap_err().downcast_ref(),
+            Some(Cooldown(3399))
+        ));
+        charge(0, 8600).unwrap();
+        assert_eq!(
+            gist_path(" https://gist.github.com/Example/abcde/ ").unwrap(),
+            ("Example", "abcde")
+        );
     }
 }

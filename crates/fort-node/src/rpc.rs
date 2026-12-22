@@ -439,19 +439,17 @@ async fn handle_request(
     // 1. Only honor `X-API-Key` if it is a pre-registered key in `allowed_api_keys`.
     // 2. Only honor `X-Forwarded-For` if `peer.ip()` is in `trusted_proxies`.
     // 3. Otherwise always bucket by TCP peer IP.
+    let ip = forwarded_client(peer.ip().to_canonical(), req.headers(), |ip| {
+        policy.trusted_proxies.contains(&ip)
+            || policy.trusted_proxy_networks.iter().any(|net| net.contains(ip))
+    });
     let client_key = req
         .headers()
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .filter(|k| policy.allowed_api_keys.contains(*k))
         .map(|k| format!("key:{k}"))
-        .unwrap_or_else(|| {
-            let ip = forwarded_client(peer.ip().to_canonical(), req.headers(), |ip| {
-                policy.trusted_proxies.contains(&ip)
-                    || policy.trusted_proxy_networks.iter().any(|net| net.contains(ip))
-            });
-            format!("ip:{ip}")
-        });
+        .unwrap_or_else(|| format!("ip:{ip}"));
 
     let _permits = match limiter.try_acquire(&client_key) {
         Some(p) => p,
@@ -513,7 +511,7 @@ async fn handle_request(
                 );
             }
         };
-        return match faucet.rpc_claim(&client_key, freq).await {
+        return match faucet.rpc_claim(&ip.to_string(), freq).await {
             Ok(resp) => json_response(StatusCode::OK, resp),
             Err(e) => faucet_error(e),
         };

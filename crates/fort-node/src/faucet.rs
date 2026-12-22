@@ -144,7 +144,7 @@ impl FaucetRequest {
 
 // Validate first and reserve both keys under one lock. A denied attempt
 // must not extend the other cooldown. Aliases use the same canonical key.
-fn reserve(map:&mut HashMap<String, Instant>, keys:[String;2], now:Instant, limit:Duration) -> Result<()> {
+fn available(map:&HashMap<String, Instant>, keys:&[String;2], now:Instant, limit:Duration) -> Result<()> {
     if let Some(wait) = keys.iter().filter_map(|k| map.get(k))
         .map(|prev|limit.saturating_sub(now.saturating_duration_since(*prev))).max() {
         if !wait.is_zero() {
@@ -152,6 +152,11 @@ fn reserve(map:&mut HashMap<String, Instant>, keys:[String;2], now:Instant, limi
             return Err(FaucetRejection::Cooldown(seconds).into());
         }
     }
+    Ok(())
+}
+
+fn reserve(map:&mut HashMap<String, Instant>, keys:[String;2], now:Instant, limit:Duration) -> Result<()> {
+    available(map,&keys,now,limit)?;
     if map.len()>=50_000 {
         map.retain(|_,ts|now.saturating_duration_since(*ts)<limit);
         if map.len()>=50_000 {
@@ -160,6 +165,15 @@ fn reserve(map:&mut HashMap<String, Instant>, keys:[String;2], now:Instant, limi
     }
     for key in keys {map.insert(key,now);}
     Ok(())
+}
+
+impl Recipient {
+    fn keys(&self, client: &str) -> [String; 2] {
+        match self {
+            Self::Native(pay) => [format!("ip:{client}:FORT_SHIELDED"),format!("shielded:{}",pay.display_id.to_bech32m())],
+            Self::Token(tag) => [format!("ip:{client}:FRC20"),format!("frc20:{}",hex::encode(tag))],
+        }
+    }
 }
 
 impl TestnetFaucet {
@@ -187,7 +201,11 @@ impl TestnetFaucet {
         match (cmd.issue_code, cmd.claim_token, cmd.gist_url) {
             (true, None, None) => guard.issue(&recipient),
             (false, Some(token), Some(link)) => {
-                let permit = guard.verify(&recipient, &token, &link).await?;
+                // Reject a known cooldown before consuming shared GitHub capacity.
+                // Recheck and reserve atomically after verification in dispense.
+                available(&self.cooldowns.lock().unwrap(), &recipient.keys(client),
+                          Instant::now(), self.cfg.cooldown)?;
+                let permit = guard.verify(client, &recipient, &token, &link).await?;
                 let result = self.dispense(client, recipient, Some(permit)).await?;
                 Ok(serde_json::to_value(result)?)
             }
@@ -237,10 +255,13 @@ impl TestnetFaucet {
     }
 
     async fn dispense(&self, client_ip: &str, recipient: Recipient, permit: Option<gist::Permit>) -> Result<FaucetResponse> {
+        if matches!(recipient, Recipient::Token(_)) && self.cfg.fir1_contract.is_none() {
+            return Err(anyhow!("FRC-20 testnet token contract is not configured on this node"));
+        }
+        let [ip,target] = recipient.keys(client_ip);
+        self.check_and_record_cooldown(ip,target)?;
         match recipient {
             Recipient::Native(pay_addr) => {
-                let target_key = format!("shielded:{}", pay_addr.display_id.to_bech32m());
-                self.check_and_record_cooldown(format!("ip:{client_ip}:FORT_SHIELDED"),target_key)?;
 
                 let seed32: [u8; 32] = self
                     .cfg
@@ -352,7 +373,7 @@ impl TestnetFaucet {
                 let contract = self.cfg.fir1_contract.ok_or_else(|| {
                     anyhow!("FRC-20 testnet token contract is not configured on this node")
                 })?;
-                self.check_and_record_cooldown(format!("ip:{client_ip}:FRC20"),format!("frc20:{}", hex::encode(owner_tag)))?;
+
 
                 // Encode FIP-4 4-byte selector for non-standard testnet extension `faucetDrip(tag32)`
                 let sel = fort_crypto::fip4_selector("faucetDrip(tag32)");

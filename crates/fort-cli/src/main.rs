@@ -675,7 +675,11 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| ":memory:".to_string());
-            let claim_db = db.as_ref().map(|path| path.with_added_extension("faucet"));
+            let claim_db = db.as_ref().map(|path| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(".faucet");
+                std::path::PathBuf::from(name)
+            });
             let provider: Arc<dyn StateProvider> = match db {
                 Some(path) => {
                     if let Some(parent) = path.parent() {
