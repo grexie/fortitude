@@ -25,7 +25,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 
 | Spec | Title | Target Phase | Status |
 |---|---|---|---|
-| [FIP-100](./FIP-100.md) | Monetary policy, 100M maximum supply and resource-based fee targets | `v0.7`–`v1.0` | Draft |
+| [FIP-100](./FIP-100.md) | Monetary policy, 100M maximum supply and fixed FORT resource fees | `v0.7`–`v1.0` | Draft |
 | [FIP-101](./FIP-101.md) | Genesis allocations, ten-year vesting and private sale from Grexie’s initial release | `v1.0` | Draft |
 | [FIP-102](./FIP-102.md) | Permissionless Validator Admission (Zero Initial FORT Required) | `v0.6`–`v1.0` | Draft |
 | [FIP-103](./FIP-103.md) | Application-Sponsored Transaction Fees (Shielded Paymaster for Honeypot & dApps) | `v0.7`–`v1.0` | Draft |

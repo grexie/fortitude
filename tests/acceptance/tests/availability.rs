@@ -194,10 +194,10 @@ async fn scenario(lost: usize) {
         assert_eq!(preview["active"], false);
         assert_eq!(preview["target_chain_id"], 4134);
         assert_eq!(preview["serving_chain_id"], n.chain_id());
-        assert_eq!(preview["ordinary_load"]["transfer"], 5);
-        assert_eq!(preview["ordinary_load"]["simple_call"], 10);
+        assert_eq!(preview["fees"]["transfer"], "50000000000");
+        assert_eq!(preview["fees"]["simple_call"], "100000000000");
         assert_eq!(preview["automatic_repricing"], false);
-        assert_eq!(preview["ordinary_load"]["example_deploy"], 90536);
+        assert_eq!(preview["fees"]["example_deploy"], "315536000000");
         get(srv.local_addr(), "faucet/info", 404).await;
         front.push(Some((n, srv)));
     }

@@ -41,9 +41,6 @@ struct Cli {
 enum Commands {
     /// Offline FIP-100 mainnet simulation. No wallet, network access or transaction.
     FeePreview {
-        /// Hypothetical millionths of USD per FORT for this simulation only.
-        #[arg(long)]
-        usd_micros_per_fort: u64,
         #[arg(long, value_parser = ["transfer", "call", "deploy"])]
         operation: String,
         #[arg(long, default_value_t = 100_000)]
@@ -56,12 +53,6 @@ enum Commands {
         /// Reject a total above this many FORT base units.
         #[arg(long)]
         max_total: u128,
-        /// Optional whole-operation budget in ten-millionths of USD, including any tip.
-        #[arg(long, requires = "observed_micros")]
-        budget: Option<u64>,
-        /// Independent scenario price in microdollars per FORT for the spending limit.
-        #[arg(long, requires = "budget")]
-        observed_micros: Option<u64>,
     },
     /// Generate a NIST Post-Quantum signing keypair (ML-DSA-65, ML-DSA-87, or SLH-DSA).
     Keygen {
@@ -316,28 +307,21 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::FeePreview {
-            usd_micros_per_fort, operation, call_fuel, code_bytes, tip, max_total,
-            budget, observed_micros,
+            operation, call_fuel, code_bytes, tip, max_total,
         } => {
-            let max_total = match (budget, observed_micros) {
-                (Some(b), Some(p)) => max_total.min(fort_node::economics::budget_cap(b, p)?),
-                (None, None) => max_total,
-                _ => return Err(anyhow!("supply both budget and observed price")),
-            };
-            use fort_node::economics::{Operation, QuoteRequest, Schedule, MODEL};
-            let schedule = Schedule::calibrate(1, 0, 0, usd_micros_per_fort)?;
+            use fort_node::economics::{quote, Operation, QuoteRequest, MODEL};
             let op = match operation.as_str() {
                 "transfer" => Operation::ShieldedTransfer,
-                "call" => Operation::ContractCall { target: Address([0; 32]), fuel_limit: call_fuel },
+                "call" => Operation::ContractCall { fuel_limit: call_fuel },
                 "deploy" => Operation::ContractDeploy { code_bytes },
                 _ => return Err(anyhow!("unknown operation")),
             };
-            let q = schedule.quote(&fort_node::LocalFeeMarket::default(), QuoteRequest {
-                chain_id: fort_node::MAINNET_CHAIN_ID, height: 0, revision: 1,
+            let q = quote(QuoteRequest {
+                chain_id: fort_node::MAINNET_CHAIN_ID,
                 operation: op, tip, max_total,
             })?;
             println!("{}", serde_json::json!({
-                "model": MODEL, "active": false, "ordinary_load": true,
+                "model": MODEL, "active": false, "decimals": 18,
                 "target_chain_id": fort_node::MAINNET_CHAIN_ID, "operation": operation,
                 "base_units": q.base.to_string(), "tip_units": q.tip.to_string(),
                 "total_units": q.total.to_string(), "maximum_units": max_total.to_string()
