@@ -31,6 +31,43 @@ fn save(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Rehearse a recovered shard from the acceptance suite with a real
+/// eleven-layer reduced seal. Authenticate the packed prefix against the
+/// independently computed full-sector root, including all zero padding.
+pub fn repair_fixture(root: &Path, prefix: &Path, expected: Node) -> Result<()> {
+    const D: usize = 15;
+    let mut source = Vec::with_capacity(1 << 20);
+    File::open(prefix)?
+        .take((1 << 20) + 1)
+        .read_to_end(&mut source)?;
+    ensure!(source.len() == 1 << 20, "expected 1 MiB packed prefix");
+    let mut leaves: Vec<Node> = source
+        .chunks_exact(32)
+        .map(|v| v.try_into().unwrap())
+        .collect();
+    let mut zero = [0; 32];
+    for _ in 0..D {
+        leaves = leaves
+            .chunks_exact(2)
+            .map(|x| parent_d(x[0], x[1]))
+            .collect();
+        zero = parent_d(zero, zero);
+    }
+    let mut full = leaves[0];
+    for _ in D..DEPTH {
+        full = parent_d(full, zero);
+        zero = parent_d(zero, zero);
+    }
+    ensure!(expected == full, "wrong recovered archive data root");
+    let key = PqKeypair::generate(SigAlg::MlDsa65)?;
+    trial(root, D, key, source.as_slice(), leaves[0])?;
+    eprintln!(
+        "checked padded assignment {} reduced_fixture=true",
+        hex::encode(full)
+    );
+    Ok(())
+}
+
 fn trial(
     root: &Path,
     depth: usize,
@@ -44,6 +81,7 @@ fn trial(
     context[..8].copy_from_slice(&4099u64.to_le_bytes());
     context[40..72].copy_from_slice(&profile());
     context[72..104].copy_from_slice(&hash(b"provider", &[&key.pubkey]));
+    context[112..120].copy_from_slice(&1u64.to_le_bytes());
     context[217..249].copy_from_slice(&data_root);
     let bytes = 32u64 << depth;
     fs::DirBuilder::new().mode(0o700).create(root)?;
@@ -121,6 +159,12 @@ fn trial(
     let verify = || Replica::retained_at(root, &plan, st.clone(), &screen, &commit, &read, depth);
     verify()?;
     eprintln!("reopened verified signed_regions=32 bytes_recovered={bytes} elapsed_s={} pruning=false independent_hours=0",start.elapsed().as_secs());
+    if depth == 15 {
+        let store = Replica::reopen_at(root, st.clone(), depth)?;
+        let mut decoded = Vec::with_capacity(bytes as usize);
+        store.recover(&mut decoded)?;
+        save(root, "recovered.fr32", &decoded)?;
+    }
     #[cfg(test)]
     {
         // Find a byte outside both admission draws and all 32 signed reads.
@@ -164,4 +208,20 @@ fn isolated_recovery_followed_by_signed_retrieval() -> Result<()> {
     let (ctx, raw) = super::tests::input(15);
     let key = PqKeypair::from_seed(SigAlg::MlDsa65, &[37; 32])?;
     trial(&dir, 15, key, raw.as_slice(), ctx[217..249].try_into()?)
+}
+
+#[test]
+fn reject_unrelated_repair_before_creating_store() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("fort-prefix-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let _guard = super::tests::Scratch(dir.clone());
+    let prefix = dir.join("packed");
+    let target = dir.join("replacement");
+    fs::write(&prefix, vec![0u8; 1 << 20])?;
+    assert!(repair_fixture(&target, &prefix, [1; 32]).is_err());
+    assert!(!target.exists());
+    fs::write(&prefix, [0; 128])?;
+    assert!(repair_fixture(&target, &prefix, [1; 32]).is_err());
+    assert!(!target.exists());
+    Ok(())
 }

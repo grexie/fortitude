@@ -1411,6 +1411,23 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
                 fort_node::reference_data::ArchivePiece{bytes:&encoded[i as usize], ..piece}
             ]).unwrap());
             assert_ne!(root, fort_node::reference_data::reserved_comm_d());
+            if i == 0 {
+                if let Some(dest) = std::env::var_os("FORT_A12_PACKED_FIXTURE") {
+                    // Stage the *recovered* first share only after restart and
+                    // manifest comparison. Preserve Fr32 packing and zero fill.
+                    let mut packed = Vec::new();
+                    for raw in data.chunks(127) {
+                        let mut group = [0;127];
+                        group[..raw.len()].copy_from_slice(raw);
+                        packed.extend(fort_node::reference_data::pack_fr32(&group).concat());
+                    }
+                    packed.resize(1 << 20, 0);
+                    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(dest).unwrap();
+                    file.write_all(&packed).unwrap();
+                    file.sync_all().unwrap();
+                    println!("A12 recovered_share=0 packed_prefix_bytes={} full_comm_d={}", packed.len(), hex::encode(root));
+                }
+            }
         }
         println!("A12 recovered_roots=10 replacement_data_roots=4 loss_to_data_check_ms={:.2} capacity=0",
                  loss_started.elapsed().as_secs_f64()*1000.0);
@@ -1508,26 +1525,36 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     let post_kp = Arc::new(post_kp);
     let key = post_kp.clone();
     let file = rf.clone();
+    let record = Fip106SectorRecord {
+        chain_id:4099, genesis_hash:[2;32], profile:fip106_storage_seal_profile_v2(),
+        provider_pubkey:key.pubkey.clone(), sector_number:42,reg_epoch:0,
+        reg_anchor:[4;32],beacon_0:[5;32],kind:1,assignment_id:[6;32],comm_d:[7;32],
+        comm_c:[8;32],comm_r,replaces_pc_id:[0;32],precommit_height:1,min_delay:2,prove_window:2,
+    };
+    let window = move |ep| fort_node::post_window::PostWindow::derive(
+        &record,ep,3,[0xbb;32],post_h("fixture-beacon",&ep.to_le_bytes())).unwrap();
+    let scheduled = window.clone();
     let build_distinct_resp = move |epoch: u64| -> (Vec<u8>, [u32; 32]) {
-        let seed = post_h("challenge", &epoch.to_le_bytes());
-        let idxs = derive_fip107_region_indices(&seed, (num_regions as u32) - 1).unwrap();
-        let mut body = vec![0u8; FIP107_BODY_BYTES];
-        body[0] = 0x01;
-        body[105..113].copy_from_slice(&epoch.to_le_bytes());
-        body[117..149].copy_from_slice(&seed);
-        let mut buf = [0u8; 4096];
+        let w = window(epoch);
+        let idxs = if full { w.indices() } else {
+            derive_fip107_region_indices(w.header()[117..].try_into().unwrap(), (num_regions as u32)-1).unwrap()
+        };
+        let mut body = Vec::with_capacity(FIP107_RESPONSE_BYTES);
+        body.extend_from_slice(w.header());
+        body.resize(FIP107_BODY_BYTES,0);
         for (q, &ri) in idxs.iter().enumerate() {
-            file.read_exact_at(&mut buf, (ri as u64) * 4096).unwrap();
-            let sibs = tree.open_region_siblings(ri);
             let off = 149 + q * FIP107_OPENING_BYTES;
-            body[off..off + 4096].copy_from_slice(&buf);
+            file.read_exact_at(&mut body[off..off+4096], (ri as u64) * 4096).unwrap();
+            let sibs = tree.open_region_siblings(ri);
             body[off + 4096..off + FIP107_OPENING_BYTES].copy_from_slice(&sibs);
         }
-        let sig = key.sign(&post_h("response", &body)).unwrap();
-        let mut full = Vec::with_capacity(FIP107_RESPONSE_BYTES);
-        full.extend_from_slice(&body);
-        full.extend_from_slice(&sig);
-        (full, idxs)
+        // Sign the identical transcript without copying the 187 KiB body.
+        use sha3::Digest;
+        let digest = sha3::Sha3_256::new().chain_update(b"fort:post:response:v2:")
+            .chain_update(&body).finalize();
+        let sig = key.sign(&digest).unwrap();
+        body.extend_from_slice(&sig);
+        (body, idxs)
     };
 
     // Assert duplicate-region response is strictly rejected by verify_fip107_response_bytes!
@@ -1634,6 +1661,7 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
         let warmup = warmup.clone();
         let arm_txs = arm_txs.clone();
         let build = build_distinct_resp.clone();
+        let schedule_for = scheduled.clone();
         let pk = post_kp.pubkey.clone();
         async move {
             let (l, r1, r2, follower) = mk_cluster(&deploy_b);
@@ -1650,21 +1678,26 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
                 None
             };
             let t_all = Instant::now();
-            let (schedule, mut pending) = tokio::sync::mpsc::channel::<(u64,Instant)>(audits);
+            // A permanent dedicated worker can sleep directly on the bounded
+            // mailbox. No runtime re-entry or executor scheduling per challenge.
+            let (schedule, pending) = std::sync::mpsc::sync_channel::<(u64,Instant)>(
+                audits.min(DEFAULT_MAX_QUEUE_ITEMS));
             let feeder = pipe.as_ref().map(|p| {
                 let p = p.clone();
                 std::thread::spawn(move || {
                     fort_node::post_pipeline::background_audit_thread();
                     let mut results = Vec::with_capacity(audits);
-                    while let Some((epoch,start)) = pending.blocking_recv() {
+                    while let Ok((epoch,start)) = pending.recv() {
                         // Include all 32 reads, paths and signing in the timed arm.
                         let (bytes, indices) = build(epoch);
-                        results.push(p.try_submit(PostVerifyJob {
+                        let job = PostVerifyJob {
                             response_bytes: bytes, provider_pubkey: pk.clone(),
                             expected_comm_r: Some(comm_r), region_indices: Some(indices),
                             arrived_slot: 30, close_slot: 60, valid_opportunities: 24,
                             required_opportunities: 18, enqueued_at: Some(start),
-                        }).expect("scheduled audit dropped"));
+                        };
+                        let ticket = if full { schedule_for(epoch).submit(&p, job) } else { p.try_submit(job) };
+                        results.push(ticket.expect("scheduled audit dropped"));
                     }
                     results
                 })

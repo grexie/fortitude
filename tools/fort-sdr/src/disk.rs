@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
 };
-pub use trial::full_trial;
+pub use trial::{full_trial, repair_fixture};
 
 fn file(root: &Path, name: &str) -> Result<File> {
     Ok(OpenOptions::new()

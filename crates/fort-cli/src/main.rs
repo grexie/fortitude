@@ -676,6 +676,18 @@ async fn main() -> Result<()> {
                 (enable_faucet || faucet_seed_hex.is_some()) {
                 anyhow::bail!("Production chain 4134 prohibits testnet faucet keys and funding");
             }
+            let public_4080 = require_quorum_readiness && chain_id == 4080;
+            if public_4080 {
+                anyhow::ensure!(role_norm == "rpc" && validator_seed_hex.is_none()
+                    && proposer_shielded_seed_hex.is_none() && signal_upgrade.is_none()
+                    && hydrate_from_peers.trim().is_empty() && !require_durable_signer,
+                    "public RPC cannot carry validator identity, votes or producer configuration");
+                anyhow::ensure!(enable_faucet == faucet_seed_hex.is_some()
+                    && faucet_seed_hex.as_ref().is_none_or(|s| !s.trim().is_empty()),
+                    "only the fenced writer can carry the funded faucet identity");
+                anyhow::ensure!(!enable_faucet || db.as_ref().is_some_and(|p| p.is_file()),
+                    "existing writer database required");
+            }
             if disable_legacy_mint_4080 {
                 anyhow::ensure!(chain_id == 4080 && role_norm == "rpc" && require_quorum_readiness
                     && enable_faucet && db.is_some() && fir1_wasm.is_some()
@@ -918,6 +930,10 @@ async fn main() -> Result<()> {
                     }
                 }
                 tracing::info!("Verified and imported {imported} historical finality certificate(s) [A02]");
+            }
+
+            if public_4080 {
+                node.verify_4080_archive().context("check historical certificate bundle before serving RPC")?;
             }
 
             // Fail-closed startup signer continuity gate (`[A01]`): distinguishes true first startup
@@ -1215,7 +1231,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 if enable_faucet && role_norm != "validator" {
-                    faucet_opt = Some(TestnetFaucet::new(
+                    let faucet = TestnetFaucet::new(
                         node.clone(),
                         FaucetConfig {
                             faucet_key: faucet_kp,
@@ -1228,9 +1244,13 @@ async fn main() -> Result<()> {
                                 Vec::new()
                             },
                         },
-                    ).with_gist_verification(claim_db.as_deref().ok_or_else(||
-                        anyhow!("--enable-faucet needs --db for durable GitHub account cooldowns")
-                    )?)?);
+                    );
+                    let path = claim_db.as_deref().context("durable claim journal required")?;
+                    faucet_opt = Some(if public_4080 {
+                        faucet.resume_gist_verification(path)?
+                    } else {
+                        faucet.with_gist_verification(path)?
+                    });
                 }
             }
 

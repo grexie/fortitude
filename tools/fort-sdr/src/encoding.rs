@@ -68,6 +68,13 @@ impl Inputs {
                     - if reduce { MODULUS[j] as i64 } else { 0 };
             }
         }
+        // Public padding *after* the asserted final sample boundary.
+        // Encode (2^32 - 1) + 1 = [0, 1] in two limbs. Winterfell
+        // requires a nonconstant trace even if every live limb has zero
+        // carry (common for a partially filled or all-zero archive).
+        // Prover and verifier derive exactly the same two fixed terms.
+        terms[COUNT * 8] = RADIX;
+        terms[COUNT * 8 + 1] = -1;
         terms
     }
 }
@@ -222,4 +229,23 @@ pub(super) fn verify(bytes: &[u8], inputs: Inputs) -> Result<()> {
         MerkleTree<Blake3_256<F>>,
     >(proof, inputs, &acceptable)
     .map_err(|e| anyhow::anyhow!("encoding proof failed: {e}"))
+}
+
+#[test]
+fn zero_carry_archive_roundtrip() -> Result<()> {
+    let inputs = Inputs {
+        transcript: [5; 32],
+        triples: [[[0; 32], [1; 32], [1; 32]]; COUNT],
+    };
+    assert_eq!(inputs.terms()[..COUNT * 8], [0; COUNT * 8]);
+    let bytes = prove(inputs.clone())?;
+    verify(&bytes, inputs.clone())?;
+    let mut changed = inputs.clone();
+    changed.transcript[0] ^= 1;
+    assert!(verify(&bytes, changed).is_err());
+    let mut wrong = inputs;
+    wrong.triples[COUNT - 1][2][0] ^= 1;
+    assert!(prove(wrong.clone()).is_err());
+    assert!(verify(&bytes, wrong).is_err());
+    Ok(())
 }

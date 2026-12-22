@@ -30,7 +30,8 @@ pub(super) const TTL: u64 = 600;
 pub(super) const ACCOUNT_SECONDS: u64 = 86_400;
 const HOST: &str = "api.github.com";
 const INVALID: &str = "Invalid or expired faucet code. Request a fresh code for this recipient.";
-const WRONG_GIST: &str = "Use a public GitHub gist with the exact code in fortitude.txt.";
+const WRONG_GIST: &str =
+    "Use one public GitHub Gist with only the current code in fortitude.txt or gistfile1.txt.";
 const BAD_URL: &str = "Enter https://gist.github.com/USERNAME/GIST_ID";
 type Hmac256 = Hmac<Sha256>;
 
@@ -101,7 +102,16 @@ struct Gist {
 }
 fn owner(body: &[u8], login: &str, id: &str, code: &str) -> Result<u64> {
     let g: Gist = serde_json::from_slice(body).map_err(|_| Invalid(WRONG_GIST))?;
-    let file = g.files.get("fortitude.txt").ok_or(Invalid(WRONG_GIST))?;
+    // GitHub calls the first text file gistfile1.txt when the filename
+    // field is left blank. Accept that default under the same ownership
+    // and exact-content checks as an explicitly named file.
+    let file = g
+        .files
+        .get("fortitude.txt")
+        .or_else(|| g.files.get("gistfile1.txt"))
+        .ok_or(Invalid(
+            "Name the file fortitude.txt, or leave GitHub’s filename field blank.",
+        ))?;
     if !g.id.eq_ignore_ascii_case(id)
         || !g.public
         || g.truncated
@@ -111,15 +121,31 @@ fn owner(body: &[u8], login: &str, id: &str, code: &str) -> Result<u64> {
         || !g.owner.login.eq_ignore_ascii_case(login)
         || g.files.len() != 1
         || file.truncated
-        || file.content.trim_end_matches(['\r', '\n']) != code
     {
         return Err(Invalid(WRONG_GIST).into());
+    }
+    if file.content.trim_end_matches(['\r', '\n']) != code {
+        return Err(
+            Invalid("Paste only the current code into the Gist file, save it and retry.").into(),
+        );
     }
     Ok(g.owner.id)
 }
 
 impl Guard {
     pub(super) fn open(path: &Path, chain: u64) -> Result<Self> {
+        Self::connect(path, chain, None)
+    }
+
+    /// Replacements must acquire the original account journal. Never create
+    /// a new key or missing tables on a failover mount.
+    pub(super) fn connect(path: &Path, chain: u64, writer: Option<&str>) -> Result<Self> {
+        if writer.is_some() {
+            anyhow::ensure!(
+                path != Path::new(":memory:") && path.is_file(),
+                "existing faucet journal required for replacement"
+            );
+        }
         anyhow::ensure!(
             matches!(
                 chain,
@@ -157,7 +183,7 @@ impl Guard {
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
-                    .create(true)
+                    .create(writer.is_none())
                     .truncate(false)
                     .mode(0o600)
                     .open(path)?;
@@ -174,25 +200,62 @@ impl Guard {
             use rusqlite::OpenFlags;
             Connection::open_with_flags(
                 path,
-                OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                (if writer.is_some() {
+                    OpenFlags::SQLITE_OPEN_READ_WRITE
+                } else {
+                    OpenFlags::default()
+                }) | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?
         };
-        db.execute_batch("PRAGMA busy_timeout=10000;
+        db.execute_batch(
+            "PRAGMA busy_timeout=10000;
             PRAGMA journal_mode=DELETE;
             PRAGMA synchronous=FULL;
-            PRAGMA locking_mode=EXCLUSIVE;
-            CREATE TABLE IF NOT EXISTS lookups (client BLOB NOT NULL, at INTEGER NOT NULL);
+            PRAGMA locking_mode=EXCLUSIVE;",
+        )?;
+        if writer.is_some() {
+            db.execute_batch("BEGIN EXCLUSIVE")?;
+            let ok: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            anyhow::ensure!(ok == "ok", "faucet journal failed integrity check");
+            db.prepare("SELECT key, until FROM spent LIMIT 0")?;
+            db.prepare("SELECT client, at FROM lookups LIMIT 0")?;
+        } else {
+            db.execute_batch("CREATE TABLE IF NOT EXISTS lookups (client BLOB NOT NULL, at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS lookup_time ON lookups(at);
             CREATE TABLE IF NOT EXISTS identity_key (id INTEGER PRIMARY KEY CHECK(id=1), key BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS spent (key BLOB PRIMARY KEY, until INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS expires ON spent(until);")?;
-        db.execute(
-            "INSERT OR IGNORE INTO identity_key VALUES(1,?)",
-            [random_bytes::<32>()?.as_slice()],
-        )?;
+            db.execute(
+                "INSERT OR IGNORE INTO identity_key VALUES(1,?)",
+                [random_bytes::<32>()?.as_slice()],
+            )?;
+        }
         let key = db.query_row("SELECT key FROM identity_key WHERE id=1", [], |r| {
             r.get::<_, [u8; 32]>(0)
         })?;
+        if let Some(expected) = writer {
+            // Adopt the intact pre-R10 database once, then pin the original
+            // identity key, chain and funded address across replacements.
+            let mut binding = mac(&key, b"fort:faucet:writer:v1:");
+            binding.update(&chain.to_le_bytes());
+            binding.update(expected.as_bytes());
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS writer_binding
+                (id INTEGER PRIMARY KEY CHECK(id=1), tag BLOB NOT NULL)",
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO writer_binding VALUES(1,?)",
+                [binding.clone().finalize().into_bytes().as_slice()],
+            )?;
+            let tag: Vec<u8> =
+                db.query_row("SELECT tag FROM writer_binding WHERE id=1", [], |r| {
+                    r.get(0)
+                })?;
+            binding
+                .verify_slice(&tag)
+                .map_err(|_| anyhow!("faucet writer identity changed"))?;
+            db.execute_batch("COMMIT")?;
+        }
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let config = ClientConfig::builder_with_provider(Arc::new(
             tokio_rustls::rustls::crypto::ring::default_provider(),
@@ -516,6 +579,23 @@ mod tests {
             *v.pointer_mut(field).unwrap() = val;
             assert!(verify(&v).is_err());
         }
+        let mut blank = sample.clone();
+        blank["files"] = json!({"gistfile1.txt":{"content":"test code\r\n","truncated":false}});
+        assert_eq!(verify(&blank).unwrap(), 42);
+        for (field, val) in [
+            ("/files/gistfile1.txt/content", json!("old code")),
+            ("/files/gistfile1.txt/truncated", json!(true)),
+            ("/public", json!(false)),
+            ("/owner/login", json!("other")),
+        ] {
+            let mut bad = blank.clone();
+            *bad.pointer_mut(field).unwrap() = val;
+            assert!(verify(&bad).is_err());
+        }
+        blank["files"]["fortitude.txt"] = sample["files"]["fortitude.txt"].clone();
+        assert!(verify(&blank).is_err());
+        blank["files"] = json!({"other.txt":{"content":"test code","truncated":false}});
+        assert!(verify(&blank).is_err());
         let mut copy = sample;
         copy["fork_of"] = json!({});
         assert!(verify(&copy).is_err());
@@ -569,7 +649,7 @@ mod tests {
         assert_ne!(a.is_ok(), b.is_ok());
         let spent = if a.is_ok() { [1; 56] } else { [2; 56] };
         drop(g);
-        let g = Guard::open(&path, 4080).unwrap();
+        let g = Guard::connect(&path, 4080, Some("replacement")).unwrap();
         assert!(matches!(
             g.reserve_lookup("ip:client", [10; 32], exp)
                 .await
@@ -619,6 +699,36 @@ mod tests {
         let stale = g.permit(&sample(), 90, &[5; 56], now().unwrap());
         assert!(g.check_or_spend(&stale, true).await.is_err());
         drop(g);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replacement_requires_original_writer_and_intact_journal() {
+        let path = std::env::temp_dir().join(format!(
+            "fort-writer-{}",
+            hex::encode(random_bytes::<16>().unwrap())
+        ));
+        let resume = || Guard::connect(&path, 4080, Some("original"));
+        assert!(resume().is_err());
+        assert!(!path.exists());
+        let old = Guard::open(&path, 4080).unwrap();
+        let key = old.key;
+        drop(old);
+        assert_eq!(resume().unwrap().key, key);
+        assert!(Guard::connect(&path, 4080, Some("different")).is_err());
+        assert!(Guard::connect(&path, 4314, Some("original")).is_err());
+        assert_eq!(resume().unwrap().key, key);
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE identity_key SET key=zeroblob(32)", [])
+            .unwrap();
+        drop(db);
+        assert!(resume().is_err());
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE identity_key SET key=?", [key.as_slice()])
+            .unwrap();
+        db.execute_batch("DROP TABLE spent").unwrap();
+        drop(db);
+        assert!(resume().is_err());
         std::fs::remove_file(path).unwrap();
     }
 

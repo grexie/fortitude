@@ -406,6 +406,10 @@ pub trait StateProvider: Send + Sync {
     fn load_nearest_finality_certificate_json(&self, _min_height: u64) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Bounded lookup for startup archive pins, without COUNT(*) on the full table.
+    fn first_certificate_heights(&self, limit: usize) -> Result<Vec<u64>> {
+        Ok(self.list_finality_certificate_heights_paged(0, limit)?.0)
+    }
     fn certificate_index(&self) -> Result<CertificateIndex>;
     fn mark_reconciled(&self, height: u64) -> Result<()>;
     /// Lists ALL persisted `(height, cert_json)` finality certificates in ascending height order (`[A02]`).
@@ -2608,6 +2612,15 @@ impl StateProvider for SqliteStateProvider {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    fn first_certificate_heights(&self, limit: usize) -> Result<Vec<u64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT height FROM finality_certificates WHERE height > 0 ORDER BY height LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([i64::try_from(limit)?], |r| r.get::<_, i64>(0).map(|h| h as u64))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn certificate_index(&self) -> Result<CertificateIndex> {

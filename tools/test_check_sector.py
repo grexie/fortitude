@@ -39,3 +39,24 @@ class Scrub(unittest.TestCase):
             with patch("check_sector.time.sleep", side_effect=lambda _: other.exists() and other.replace(path)):
                 with self.assertRaisesRegex(ValueError,"changed"):
                     inspect_file(path,digest,1,size=len(data))
+
+    def test_pin_table_before_read_and_locate_damage(self):
+        raw = b"a"*CHUNK + b"b"*4096
+        sha = hashlib.sha256(raw).hexdigest()
+        table = hashlib.sha256(raw[:CHUNK]).digest()+hashlib.sha256(raw[CHUNK:]).digest()
+        pin = hashlib.sha256(table).hexdigest()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)/"disk"
+            def check(t=table, expected=sha):
+                return inspect_file(p,expected,1024,size=len(raw),table=t,table_sha256=pin)
+            with self.assertRaisesRegex(ValueError,"table pin"):
+                check(table[::-1])
+            with self.assertRaisesRegex(ValueError,"table length"):
+                check(table[:-1])
+            p.write_bytes(raw)
+            self.assertEqual(check()["verified_bytes"],len(raw))
+            with self.assertRaisesRegex(ValueError,"sector digest"):
+                check(expected="0"*64)
+            p.write_bytes(raw[:-1]+b"x")
+            with self.assertRaisesRegex(ValueError,f"byte {CHUNK}"):
+                check()
