@@ -8,6 +8,7 @@ pub(super) fn constrain<'a>(
     signed: Hash,
     h: &Header,
     batched: bool,
+    pool: &mut Option<Vec<forest::Path>>,
 ) -> Result<Tape<'a>> {
     let b = io.b;
     let opts = default_proof_options();
@@ -70,8 +71,8 @@ pub(super) fn constrain<'a>(
         t.mark();
         b.assert_eq_v("commitment", root, t.take(4)?.try_into().unwrap());
     }
-    let trace = auth::open(&mut t, &positions, TRACE_WIDTH, 13, roots[0], false)?;
-    let quotient = auth::open(&mut t, &positions, cols * 2, 13, roots[1], false)?;
+    let trace = auth::open(&mut t, &positions, TRACE_WIDTH, 13, roots[0], false, pool)?;
+    let quotient = auth::open(&mut t, &positions, cols * 2, 13, roots[1], false, pool)?;
     let mut frame = |width: usize| -> Result<Vec<Wire>> {
         t.fixed(&((1 + 32 * width) as u16).to_le_bytes())?;
         t.fixed(&[2])?;
@@ -146,6 +147,7 @@ pub(super) fn constrain<'a>(
             size.ilog2() as usize,
             roots[2 + layer],
             true,
+            pool,
         )?;
         let rows = words.iter().map(|r| decode(r)).collect::<Vec<_>>();
         for (&p, &y) in unique.iter().zip(&values) {

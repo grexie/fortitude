@@ -1,6 +1,6 @@
 # Fortitude throughput and archive costs
 
-**Draft, 22 December 2026.** A local control processed 2,560 shielded payments in 68.479 seconds with every original proof retained. The independent archive prover still has no measured complete receipt. Its end-to-end rate is unknown. Retain the original history and keep release blocked.
+**Draft, 22 December 2026.** A local control processed 2,560 shielded payments in 68.479 seconds with every original proof retained. The later [single shared proof](SHARED.md) reconstructed 16 payments from funded genesis. Sustained network throughput with aggregation remains unknown. Retain the original history and keep release blocked.
 
 ## What matching Base would require
 

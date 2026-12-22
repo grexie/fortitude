@@ -11,6 +11,9 @@ use binius_verifier::reduction::{log_constraint_point, LOG_OPERANDS};
 pub const HEADER_BYTES: usize = HEADER;
 pub const MAX_GROUP: usize = 8;
 pub const MAX_RECEIPT: usize = (2 << 20) + MAX_GROUP * HEADER;
+pub const MAX_SHARED: usize = 16;
+pub const MAX_SHARED_RECEIPT: usize = (2 << 20) + MAX_SHARED * HEADER;
+const SHARED_DOMAIN: &[u8] = b"fort:research:4099:v6:forest:rate2:v1:";
 const DOMAIN: &[u8] = b"fort:research:4099:v6:joint:rate2:v1:";
 
 pub(super) fn check_width(cs: &System) -> Result<()> {
@@ -31,10 +34,15 @@ struct Compiled {
     gates: usize,
 }
 
-fn compile(row: &Expected, header: &[u8], proof: Option<&[u8]>) -> Result<Compiled> {
-    let layout = Layout::specialize(std::slice::from_ref(row), header, true)?;
-    let private = match proof {
-        Some(bytes) => layout.fill(&[bytes])?.non_public().to_vec(),
+fn compile(
+    rows: &[Expected],
+    headers: &[u8],
+    proofs: Option<&[&[u8]]>,
+    paired: bool,
+) -> Result<Compiled> {
+    let layout = Layout::specialize(rows, headers, true, paired)?;
+    let private = match proofs {
+        Some(bytes) => layout.fill(bytes)?.non_public().to_vec(),
         None => vec![],
     };
     let circuit = layout.circuit;
@@ -42,7 +50,7 @@ fn compile(row: &Expected, header: &[u8], proof: Option<&[u8]>) -> Result<Compil
     let cs = circuit.constraint_system().clone();
     drop(circuit);
     ensure!(
-        cs.n_inout == layout.values.len() && (proof.is_none() || cs.n_private == private.len())
+        cs.n_inout == layout.values.len() && (proofs.is_none() || cs.n_private == private.len())
     );
     Ok(Compiled {
         cs,
@@ -105,14 +113,21 @@ impl Compiled {
 
 // Parallel construction is bounded even when the caller has a large thread
 // pool. Both parties append in wallet order, independent of completion order.
-fn assemble(rows: &[Expected], headers: &[u8], proofs: Option<&[&[u8]]>) -> Result<Compiled> {
-    ensure!((1..=MAX_GROUP).contains(&rows.len()) && headers.len() == HEADER * rows.len());
+fn assemble(
+    rows: &[Expected],
+    headers: &[u8],
+    proofs: Option<&[&[u8]]>,
+    shared: bool,
+) -> Result<Compiled> {
+    let limit = if shared { MAX_SHARED } else { MAX_GROUP };
+    ensure!((1..=limit).contains(&rows.len()) && headers.len() == HEADER * rows.len());
     ensure!(proofs.is_none_or(|x| x.len() == rows.len()));
-    let one = |i: usize| {
+    let section = |i: usize, end: usize| {
         compile(
-            &rows[i],
-            &headers[i * HEADER..(i + 1) * HEADER],
-            proofs.map(|xs| xs[i]),
+            &rows[i..end],
+            &headers[i * HEADER..end * HEADER],
+            proofs.map(|xs| &xs[i..end]),
+            shared,
         )
     };
     let mut acc: Option<Compiled> = None;
@@ -125,12 +140,15 @@ fn assemble(rows: &[Expected], headers: &[u8], proofs: Option<&[&[u8]]>) -> Resu
         Ok(())
     };
     for i in (0..rows.len()).step_by(2) {
-        if i + 1 < rows.len() {
-            let (a, b) = rayon::join(|| one(i), || one(i + 1));
+        if shared {
+            // Compile one pair at a time, including an unpaired last wallet.
+            add(section(i, (i + 2).min(rows.len()))?)?;
+        } else if i + 1 < rows.len() {
+            let (a, b) = rayon::join(|| section(i, i + 1), || section(i + 1, i + 2));
             add(a?)?;
             add(b?)?;
         } else {
-            add(one(i)?)?;
+            add(section(i, i + 1)?)?;
         }
     }
     let batch = acc.context("empty group")?;
@@ -139,8 +157,8 @@ fn assemble(rows: &[Expected], headers: &[u8], proofs: Option<&[&[u8]]>) -> Resu
     Ok(batch)
 }
 
-fn message(context: Hash, rows: &[Expected], headers: &[u8]) -> Vec<u8> {
-    let mut m = DOMAIN.to_vec();
+fn message(context: Hash, rows: &[Expected], headers: &[u8], shared: bool) -> Vec<u8> {
+    let mut m = if shared { SHARED_DOMAIN } else { DOMAIN }.to_vec();
     m.extend(context);
     m.extend((rows.len() as u32).to_le_bytes());
     for (raw, digest) in rows {
@@ -152,20 +170,30 @@ fn message(context: Hash, rows: &[Expected], headers: &[u8]) -> Vec<u8> {
 }
 
 pub fn prove(context: Hash, rows: &[Expected], proofs: &[&[u8]]) -> Result<Vec<u8>> {
+    seal(context, rows, proofs, false)
+}
+
+/// One proof over the entire ordered history. No intermediate seals enter the transcript.
+pub fn prove_shared(context: Hash, rows: &[Expected], proofs: &[&[u8]]) -> Result<Vec<u8>> {
+    seal(context, rows, proofs, true)
+}
+
+fn seal(context: Hash, rows: &[Expected], proofs: &[&[u8]], shared: bool) -> Result<Vec<u8>> {
     let start = Instant::now();
-    ensure!((1..=MAX_GROUP).contains(&rows.len()) && rows.len() == proofs.len());
+    let limit = if shared { MAX_SHARED } else { MAX_GROUP };
+    ensure!((1..=limit).contains(&rows.len()) && rows.len() == proofs.len());
     let mut receipt = Vec::with_capacity(rows.len() * HEADER);
     for ((raw, hash), &proof) in rows.iter().zip(proofs) {
         ensure!((1..=96 * 1024).contains(&proof.len()) && statement::witness_hash(proof) == *hash);
         receipt.extend(Header::extract(proof, raw)?.encode());
     }
-    let msg = message(context, rows, &receipt);
+    let msg = message(context, rows, &receipt, shared);
     let Compiled {
         cs,
         values,
         private,
         gates,
-    } = assemble(rows, &receipt, Some(proofs))?;
+    } = assemble(rows, &receipt, Some(proofs), shared)?;
     ensure!(cs.n_private == private.len());
     let witness = cs.value_vec_from_data(&values, &private);
     drop(private);
@@ -188,7 +216,15 @@ pub fn prove(context: Hash, rows: &[Expected], proofs: &[&[u8]]) -> Result<Vec<u
     drop(witness);
     let seal = tr.finalize();
     let proved = start.elapsed().as_secs_f64();
-    ensure!(!seal.is_empty() && receipt.len() + seal.len() <= MAX_RECEIPT);
+    ensure!(
+        !seal.is_empty()
+            && receipt.len() + seal.len()
+                <= if shared {
+                    MAX_SHARED_RECEIPT
+                } else {
+                    MAX_RECEIPT
+                }
+    );
     check(&verifier, &values, &msg, &seal)?;
     eprintln!(
         "setup_s={:.4} prove_s={:.4} check_s={:.4} seal_bytes={}",
@@ -202,12 +238,29 @@ pub fn prove(context: Hash, rows: &[Expected], proofs: &[&[u8]]) -> Result<Vec<u
 }
 
 pub fn verify(context: Hash, rows: &[Expected], receipt: &[u8]) -> Result<()> {
-    ensure!((1..=MAX_GROUP).contains(&rows.len()));
+    verify_mode(context, rows, receipt, false)
+}
+
+pub fn verify_shared(context: Hash, rows: &[Expected], receipt: &[u8]) -> Result<()> {
+    verify_mode(context, rows, receipt, true)
+}
+
+fn verify_mode(context: Hash, rows: &[Expected], receipt: &[u8], shared: bool) -> Result<()> {
+    let limit = if shared { MAX_SHARED } else { MAX_GROUP };
+    ensure!((1..=limit).contains(&rows.len()));
     let n = rows.len() * HEADER;
-    ensure!(n < receipt.len() && receipt.len() <= MAX_RECEIPT);
+    ensure!(
+        n < receipt.len()
+            && receipt.len()
+                <= if shared {
+                    MAX_SHARED_RECEIPT
+                } else {
+                    MAX_RECEIPT
+                }
+    );
     let (headers, seal) = receipt.split_at(n);
-    let msg = message(context, rows, headers);
-    let Compiled { cs, values, .. } = assemble(rows, headers, None)?;
+    let msg = message(context, rows, headers, shared);
+    let Compiled { cs, values, .. } = assemble(rows, headers, None, shared)?;
     let verifier = ZKVerifier::<Sha256HashSuite>::setup(cs, LOG_INV_RATE)?;
     check(&verifier, &values, &msg, seal)
 }
@@ -260,6 +313,14 @@ mod tests {
         assert!(verify([0; 32], &[], &[]).is_err());
         assert!(verify([0; 32], &[row; MAX_GROUP + 1], &[]).is_err());
         assert!(verify([0; 32], &[row], &[0; HEADER]).is_err());
-        assert_ne!(message([0; 32], &[row], &[]), message([1; 32], &[row], &[]));
+        assert!(verify_shared([0; 32], &[row; MAX_SHARED + 1], &[]).is_err());
+        assert_ne!(
+            message([0; 32], &[row], &[], false),
+            message([0; 32], &[row], &[], true)
+        );
+        assert_ne!(
+            message([0; 32], &[row], &[], true),
+            message([1; 32], &[row], &[], true)
+        );
     }
 }

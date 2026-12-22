@@ -22,19 +22,22 @@ fn main() -> Result<()> {
     #[cfg(feature = "auth")]
     if matches!(
         args.first().map(String::as_str),
-        Some("batch-build" | "batch-replay")
+        Some("batch-build" | "batch-replay" | "shared-build" | "shared-replay")
     ) {
         use fort_archive_independent::genesis::batch;
-        let writing = args[0] == "batch-build";
+        let writing = args[0].ends_with("-build");
+        let shared = args[0].starts_with("shared-");
         ensure!(
-            args.len() == if writing { 6 } else { 4 },
-            "batch-build SOURCE PIN HEIGHT WIDTH OUTPUT or batch-replay BUNDLE PIN HEIGHT"
+            args.len() == if writing { if shared {5} else {6} } else { 4 },
+            "batch-build SOURCE PIN HEIGHT WIDTH OUTPUT, shared-build SOURCE PIN HEIGHT OUTPUT or matching batch-replay/shared-replay BUNDLE PIN HEIGHT"
         );
         let start = Instant::now();
         let source = read(
             &args[1],
             if writing {
                 batch::MAX_SOURCE
+            } else if shared {
+                batch::SHARED_LIMIT
             } else {
                 batch::MAX_BYTES
             },
@@ -42,16 +45,23 @@ fn main() -> Result<()> {
         let pin = hex::decode(&args[2])?.as_slice().try_into()?;
         let height = args[3].parse()?;
         if writing {
-            let width = args[4].parse()?;
-            let mut out = File::create_new(&args[5])?;
-            let payments = batch::build(pin, height, &source, width, &mut out)?;
+            let mut out = File::create_new(args.last().unwrap())?;
+            let payments = if shared {
+                batch::build_shared(pin, height, &source, &mut out)?
+            } else {
+                batch::build(pin, height, &source, args[4].parse()?, &mut out)?
+            };
             out.sync_all()?;
             println!(
                 "{}",
                 serde_json::json!({"mode":args[0],"total_us":start.elapsed().as_micros(),"payments":payments,"archive_bytes":out.metadata()?.len()})
             );
         } else {
-            let measurement = batch::measure(pin, height, &source)?;
+            let measurement = if shared {
+                batch::measure_shared(pin, height, &source)?
+            } else {
+                batch::measure(pin, height, &source)?
+            };
             println!(
                 "{}",
                 serde_json::json!({"mode":args[0],"total_us":start.elapsed().as_micros(),"measurement":measurement})

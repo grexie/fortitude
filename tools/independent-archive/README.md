@@ -2,6 +2,8 @@
 
 **Offline on chain 4099 only. Keep the original blocks and proofs.** This is a separate Cargo workspace with no import into the validator. Neither a compact projection nor a partial proof can authorize a state transition, pruning or deployment. See [measurements and release gates](MEASUREMENTS.md).
 
+The [shared proof experiment](SHARED.md) pairs independent Merkle checks and binds the whole test history to a single proof. It handles up to 16 wallets. The storage and throughput targets remain open.
+
 The [larger independent-wallet experiment](BATCH.md) compiles wallet circuits separately, produces one shared proof per group and verifies every group from funded genesis. The largest group has eight wallets. This optional format remains over budget. Keep every original.
 
 The [two-wallet authentication circuit](AUTH.md) measures one shared proof and cold replay without the originals for a single synthetic block. It misses the storage target. Sustained throughput, graph privacy and the composed security level remain unqualified. Its optional build uses a temporary wide-index backend.

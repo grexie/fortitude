@@ -132,6 +132,7 @@ pub fn open(
     depth: usize,
     root: D,
     fri: bool,
+    pool: &mut Option<Vec<forest::Path>>,
 ) -> Result<Vec<Vec<Wire>>> {
     let b = t.b;
     let mut keys = positions.to_vec();
@@ -205,28 +206,16 @@ pub fn open(
         }
         siblings.push(group);
     }
-    for level in 0..depth {
-        let mut parents = BTreeMap::new();
-        let mut i = 0;
-        while let Some((k, value)) = current.pop_first() {
-            let group = if level == 0 { parents.len() } else { i };
-            let other = if let Some(w) = current.remove(&(k ^ 1)) {
-                i += 1;
-                w
-            } else {
-                siblings[group].pop_front().context("missing sibling")?
-            };
-            let ordered = if k % 2 == 0 {
-                [value, other]
-            } else {
-                [other, value]
-            };
-            parents.insert(k / 2, digest(b, &ordered.concat()));
-            i += 1;
-        }
-        current = parents;
+    let path = forest::Path {
+        current,
+        siblings,
+        depth,
+        root,
+    };
+    if let Some(paths) = pool {
+        paths.push(path);
+    } else {
+        path.single(b)?;
     }
-    ensure!(siblings.iter().all(|x| x.is_empty()) && current.len() == 1);
-    b.assert_eq_v("Merkle root", current[&0], root);
     Ok(rows)
 }

@@ -1,6 +1,6 @@
 # Independent wallet measurements on chain 4099
 
-**Keep R16 in draft.** No complete independent-wallet aggregate receipt has been measured. No candidate-only replay has passed the size gate. The raw network format remains necessary. These experiments change neither consensus nor retention.
+**Keep R16 in draft.** The guest experiments below did not yield a complete receipt. The later [shared proof reader](SHARED.md) verified small synthetic archives but exceeded both budgets. No candidate-only replay has passed the size gate. The raw network format remains necessary. These experiments change neither consensus nor retention.
 
 ## What fits
 

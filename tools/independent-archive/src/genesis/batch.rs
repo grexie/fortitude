@@ -7,6 +7,8 @@ use fort_auth::{
     Expected,
 };
 use std::io::Write;
+const SHARED: &[u8; 8] = b"FTAUTH03";
+pub const SHARED_LIMIT: usize = LIMIT + 16 + batch::MAX_SHARED_RECEIPT;
 const MAGIC: &[u8; 8] = b"FTAUTH02";
 pub const MAX_SOURCE: usize = LIMIT + MAX_INPUT + 12;
 pub const MAX_BYTES: usize = LIMIT + 16 + MAX_ROWS.div_ceil(4) * (MAX_RECEIPT + 4);
@@ -18,7 +20,17 @@ struct Plan {
 }
 impl Plan {
     fn new(d: &Decoded<'_>, history: &[u8], pin: Hash, height: u64, width: usize) -> Result<Self> {
-        ensure!(d.seal.is_empty() && matches!(width, 4 | 8) && width <= batch::MAX_GROUP);
+        ensure!(matches!(width, 4 | 8) && width <= batch::MAX_GROUP);
+        Self::plan(d, history, pin, height, Some(width))
+    }
+    fn plan(
+        d: &Decoded<'_>,
+        history: &[u8],
+        pin: Hash,
+        height: u64,
+        group: Option<usize>,
+    ) -> Result<Self> {
+        ensure!(d.seal.is_empty());
         let mut rows = vec![];
         for block in &d.history.blocks {
             ensure!(block.payments.len() == block.witness_hashes.len());
@@ -28,7 +40,13 @@ impl Plan {
             }
         }
         ensure!(!rows.is_empty());
-        let mut binding = b"fort:auth02:history:".to_vec();
+        let width = group.unwrap_or(rows.len());
+        let mut binding = if group.is_some() {
+            b"fort:auth02:history:".to_vec()
+        } else {
+            ensure!(rows.len() <= batch::MAX_SHARED, "shared proof size limit");
+            b"fort:auth03:history:".to_vec()
+        };
         binding.extend(pin);
         binding.extend(height.to_le_bytes());
         binding.extend((rows.len() as u32).to_le_bytes());
@@ -125,6 +143,48 @@ pub fn measure(pin: Hash, height: u64, bytes: &[u8]) -> Result<serde_json::Value
         "group_width":width,"groups":groups,"history_bytes":history.len(),"framing":framing,
         "pins_frontier_index":EXTRA,"receipt_bytes":receipt_bytes,
         "header_bytes":count*HEADER_BYTES,"seal_bytes":receipt_bytes-count*HEADER_BYTES,
+        "total_bytes":bytes.len()+EXTRA,"budget_met":fits(bytes.len(),count),
+        "requires_originals":false
+    }))
+}
+
+/// This distinct format has no group width and no option to fall back to
+/// concatenated seals. One joint opening covers every row of the history.
+pub fn build_shared(pin: Hash, height: u64, source: &[u8], mut dest: impl Write) -> Result<usize> {
+    ensure!(source.len() <= MAX_SOURCE);
+    let mut src = source
+        .strip_prefix(b"FTDCTRL1")
+        .context("original source")?;
+    let history = field(&mut src, LIMIT)?;
+    let d = decode_bundle(pin, height, history)?;
+    let plan = Plan::plan(&d, history, pin, height, None)?;
+    let proofs = originals(&plan, src)?;
+    transition(&d)?;
+    let receipt = batch::prove_shared(plan.root, &plan.rows, &proofs)?;
+    dest.write_all(SHARED)?;
+    for field in [history, receipt.as_slice()] {
+        dest.write_all(&u32::try_from(field.len())?.to_le_bytes())?;
+        dest.write_all(field)?;
+    }
+    Ok(plan.rows.len())
+}
+
+pub fn measure_shared(pin: Hash, height: u64, bytes: &[u8]) -> Result<serde_json::Value> {
+    ensure!(bytes.len() <= SHARED_LIMIT);
+    let mut src = bytes.strip_prefix(SHARED).context("expected FTAUTH03")?;
+    let history = field(&mut src, LIMIT)?;
+    let receipt = field(&mut src, batch::MAX_SHARED_RECEIPT)?;
+    ensure!(src.is_empty() && bytes.len() == 16 + history.len() + receipt.len());
+    let d = decode_bundle(pin, height, history)?;
+    let plan = Plan::plan(&d, history, pin, height, None)?;
+    let count = plan.rows.len();
+    let state = transition(&d)?;
+    batch::verify_shared(plan.root, &plan.rows, receipt)?;
+    Ok(serde_json::json!({
+        "state_commitment":hex::encode(state.meta.commitment()),"payments":count,
+        "history_bytes":history.len(),"framing":16,"groups":1,
+        "pins_frontier_index":EXTRA,"receipt_bytes":receipt.len(),
+        "header_bytes":count*HEADER_BYTES,"seal_bytes":receipt.len()-count*HEADER_BYTES,
         "total_bytes":bytes.len()+EXTRA,"budget_met":fits(bytes.len(),count),
         "requires_originals":false
     }))

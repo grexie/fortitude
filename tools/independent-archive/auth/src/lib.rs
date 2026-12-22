@@ -28,6 +28,7 @@ mod auth;
 pub mod batch;
 mod dot;
 mod field;
+mod forest;
 mod ood;
 mod relation;
 #[allow(dead_code)]
@@ -111,9 +112,14 @@ struct Layout {
 }
 impl Layout {
     fn new(expected: &[Expected], headers: &[u8]) -> Result<Self> {
-        Self::specialize(expected, headers, false)
+        Self::specialize(expected, headers, false, false)
     }
-    fn specialize(expected: &[Expected], headers: &[u8], batched: bool) -> Result<Self> {
+    fn specialize(
+        expected: &[Expected],
+        headers: &[u8],
+        batched: bool,
+        paired: bool,
+    ) -> Result<Self> {
         ensure!((1..=MAX).contains(&expected.len()) && headers.len() == expected.len() * HEADER);
         let b = if batched {
             let mut opts = binius_frontend::Options::default();
@@ -130,6 +136,7 @@ impl Layout {
         message.extend((expected.len() as u32).to_le_bytes());
         let mut inputs = Vec::new();
         let mut checks = vec![];
+        let mut pool = paired.then(Vec::new);
         for (i, ((raw, hash), bytes)) in expected
             .iter()
             .zip(headers.chunks_exact(HEADER))
@@ -141,11 +148,14 @@ impl Layout {
             message.extend(raw);
             message.extend(hash);
             message.extend(bytes);
-            let tape = relation::constrain(&mut io, &public, *hash, &header, batched)?;
+            let tape = relation::constrain(&mut io, &public, *hash, &header, batched, &mut pool)?;
             if i == 0 {
                 checks = tape.checks;
             }
             inputs.push((tape.words, tape.prefix));
+        }
+        if let Some(paths) = pool {
+            forest::bind(&b, paths)?;
         }
         let values = io.values;
         let circuit = b.try_build()?;
