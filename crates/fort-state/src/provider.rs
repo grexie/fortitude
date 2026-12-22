@@ -1277,7 +1277,8 @@ impl StateProvider for MemoryStateProvider {
         let guard = self.inner.read().unwrap();
         let mut cloned = MemoryStateInner {
             accounts: guard.accounts.clone(),
-            storage: guard.storage.clone(),
+            // Roots depend on the tries. No staging pass reads the raw value map.
+            storage: BTreeMap::new(),
             storage_tries: guard.storage_tries.clone(),
             accounts_trie: guard.accounts_trie.clone(),
             code: guard.code.clone(),
@@ -3121,7 +3122,8 @@ impl StateProvider for SqliteStateProvider {
         let mut guard = self.cache.inner.write().unwrap();
         let mut staged = MemoryStateInner {
             accounts: guard.accounts.clone(),
-            storage: guard.storage.clone(),
+            // Roots depend on the tries. No staging pass reads the raw value map.
+            storage: BTreeMap::new(),
             storage_tries: guard.storage_tries.clone(),
             accounts_trie: guard.accounts_trie.clone(),
             code: guard.code.clone(),
@@ -3291,7 +3293,18 @@ impl StateProvider for SqliteStateProvider {
         }
 
         tx.commit()?;
-        // Only expose new RAM cache AFTER SQLite durable commit succeeded!
+        // The transaction succeeded. Reuse the live value map and apply just
+        // this write set while the guard still excludes readers. The candidate
+        // has already computed the same updates on its shared trie paths.
+        staged.storage = std::mem::take(&mut guard.storage);
+        for ((contract, key), value) in batch.storage {
+            let entries = staged.storage.entry(contract).or_default();
+            if let Some(bytes) = value {
+                entries.insert(key, bytes);
+            } else {
+                entries.remove(&key);
+            }
+        }
         *guard = staged;
         Ok(roots)
     }
@@ -3434,5 +3447,45 @@ impl StateProvider for SqliteStateProvider {
         // 3. Only after durable SQLite commit succeeds, swap the live in-memory cache atomically!
         *self.cache.inner.write().unwrap() = next_inner;
         Ok(roots)
+    }
+}
+
+#[cfg(test)]
+mod storage_staging_tests {
+    use super::*;
+
+    #[test]
+    fn preview_and_failed_sqlite_write_preserve_committed_slots_and_proofs() {
+        let db = SqliteStateProvider::open_in_memory().unwrap();
+        let reference = MemoryStateProvider::new();
+        let addr = Address([9; 32]);
+        let mut seed = StateWriteBatch::default();
+        for id in 1..=256u32 {
+            seed.storage.insert((addr, id.to_be_bytes().to_vec()), Some(vec![1; 32]));
+        }
+        let roots = db.commit_batch(seed.clone()).unwrap();
+        assert_eq!(roots, reference.commit_batch(seed).unwrap());
+        let before = db.export_snapshot().unwrap().storage;
+        let proof = db.prove_storage_smt(&addr, &1u32.to_be_bytes()).unwrap();
+        assert!(proof.is_some());
+        let mut updates = StateWriteBatch::default();
+        for (id, value) in [(1u32, None), (2, Some(vec![7; 32])), (257, Some(vec![8; 32]))] {
+            updates.storage.insert((addr, id.to_be_bytes().to_vec()), value);
+        }
+        let preview = db.preview_batch_roots(&updates).unwrap();
+        assert_ne!(preview, roots);
+        assert_eq!(preview, reference.commit_batch(updates.clone()).unwrap());
+        db.conn.lock().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER abort_insert BEFORE INSERT ON storage BEGIN SELECT RAISE(ABORT, 'test rollback'); END;"
+        ).unwrap();
+        assert!(db.commit_batch(updates.clone()).is_err());
+        assert_eq!(db.state_roots().unwrap(), roots);
+        assert_eq!(db.export_snapshot().unwrap().storage, before);
+        assert_eq!(db.prove_storage_smt(&addr, &1u32.to_be_bytes()).unwrap(), proof);
+        db.conn.lock().unwrap().execute_batch("DROP TRIGGER abort_insert").unwrap();
+        assert_eq!(db.commit_batch(updates).unwrap(), preview);
+        assert_eq!(db.export_snapshot().unwrap().storage, reference.export_snapshot().unwrap().storage);
+        assert_eq!(db.get_storage(&addr, &1u32.to_be_bytes()).unwrap(), None);
+        assert_eq!(db.get_storage(&addr, &256u32.to_be_bytes()).unwrap(), Some(vec![1; 32]));
     }
 }

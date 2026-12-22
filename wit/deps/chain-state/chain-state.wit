@@ -9,3 +9,11 @@ interface kv {
     /// Deletes `key` in the current transaction overlay (reverted on trap/OutOfFuel).
     delete: func(key: list<u8>);
 }
+
+/// Draft V7. Each argument and return value is exactly 32 bytes.
+/// Slot keys are contract-local. Integer words use big-endian byte order.
+interface slots {
+    load: func(key: list<u8>) -> list<u8>;
+    store: func(key: list<u8>, value: list<u8>);
+    mapping-slot: func(key: list<u8>, parent: list<u8>) -> list<u8>;
+}
