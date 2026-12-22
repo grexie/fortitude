@@ -2007,3 +2007,251 @@ fn read_restarted_registry() {
     }
     println!("registry-reopened");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r13_packed_history_roundtrip() {
+    use fort_node::packed::{decode_archive, decode_delta, encode_archive, DELTA_LIMIT};
+    let width = if std::env::var_os("FORT_PACKED_STRESS").is_some() {
+        100usize
+    } else {
+        4
+    };
+    let alice = ShieldedWallet::generate().unwrap();
+    let bob = ShieldedWallet::generate().unwrap();
+    let mut batch = StateWriteBatch::default();
+    for i in 0..width {
+        let (note, encrypted) = EncryptedNote::seal(
+            &alice.payment_address(),
+            1_000_000_000,
+            NATIVE_FORT_ASSET_ID,
+            format!("packed-{i}").as_bytes(),
+        )
+        .unwrap();
+        batch.new_notes.push((note.commitment(), encrypted));
+    }
+    let make = || {
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.protocol_schedule = fort_node::ProtocolSchedule::v5_to_v6_at(1, false);
+        cfg.proposer_shielded_address = Some(bob.payment_address());
+        cfg.chain_id = 4099;
+        cfg.genesis_hash = fort_node::default_genesis_hash(4099);
+        let n = FortNode::new(
+            cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        n.provider().commit_batch(batch.clone()).unwrap();
+        n
+    };
+    let leader = make();
+    let follower = make();
+    let restored = make();
+    for leaf in 0..width {
+        let tx = build_shielded_tx(
+            &leader,
+            &alice,
+            &bob,
+            leaf as u64,
+            1000,
+            5_000_000,
+            None,
+            None,
+            vec![],
+            vec![],
+            vec![],
+            500_000,
+        );
+        leader.submit_tx(tx).unwrap();
+    }
+    let block = leader.produce_block_now().await.unwrap();
+    assert_eq!(block.receipts.len(), width);
+    assert!(block.receipts.iter().all(|r| r.success));
+    let archive = fort_node::encode_archived_block_gz(&block).unwrap();
+    let packed = encode_archive(block.clone()).unwrap();
+    assert!(packed.len() < archive.len());
+    let recovered = decode_archive(&packed).unwrap();
+    assert_eq!(block, recovered);
+    restored.apply_verified_block(recovered).await.unwrap();
+    let server = fort_node::start_sync_server(leader.clone(), "127.0.0.1:0".parse().unwrap(), 16)
+        .await
+        .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let get = |suffix: &str| {
+        let url = format!(
+            "http://{}/sync/delta?from_height=1&limit=1{suffix}",
+            server.local_addr()
+        );
+        client.get(url.parse().unwrap())
+    };
+    let old = get("").await.unwrap();
+    assert_eq!(old.status(), StatusCode::OK);
+    let json = old.into_body().collect().await.unwrap().to_bytes();
+    let legacy: fort_node::DeltaSyncBundle = serde_json::from_slice(&json).unwrap();
+    for arg in ["&format=unknown", "&format=packed-v1&format=json"] {
+        assert_eq!(get(arg).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+    let new = get("&format=packed-v1").await.unwrap();
+    assert_eq!(new.status(), StatusCode::OK);
+    let wire = new.into_body().collect().await.unwrap().to_bytes();
+    assert!(wire.len() < json.len() && wire.len() <= DELTA_LIMIT);
+    if width == 100 {
+        assert!(json.len() > DELTA_LIMIT);
+    }
+    let delta = decode_delta(&wire).unwrap();
+    let reverse = get("&to_height=1&limit=64&format=packed-v1").await.unwrap();
+    let page = reverse.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(decode_delta(&page).unwrap().blocks, delta.blocks);
+    assert!(delta.checkpoint.verify(4099, leader.genesis_hash()));
+    assert_eq!(delta.blocks, legacy.blocks);
+    assert_eq!(delta.blocks[0], block);
+    follower
+        .apply_verified_block(delta.blocks.into_iter().next().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        leader.state_roots().unwrap(),
+        restored.state_roots().unwrap()
+    );
+    assert_eq!(
+        leader.state_roots().unwrap(),
+        follower.state_roots().unwrap()
+    );
+    assert!(decode_delta(&packed).is_err());
+    assert!(decode_archive(&wire).is_err());
+    for offset in [0, 8, 12, packed.len() - 1] {
+        let mut corrupt = packed.clone();
+        corrupt[offset] ^= 1;
+        assert!(decode_archive(&corrupt).is_err());
+    }
+    assert!(decode_delta(&wire[..wire.len() - 1]).is_err());
+    let mut trailing = wire.to_vec();
+    trailing.push(0);
+    assert!(decode_delta(&trailing).is_err());
+    println!(
+        "R13 {width} payments. JSON {} packed {}. Gzip {} packed archive {}. Roots match.",
+        json.len(),
+        wire.len(),
+        archive.len(),
+        packed.len()
+    );
+    // Independent SQLite readers, one operator-managed pool. This is a
+    // simulated placement test, not ten independent fault domains.
+    use fort_node::history::ShardedHistory;
+    use fort_state::StateProvider;
+    use std::fs;
+    let base = tmp_path("tier", "test");
+    fs::create_dir(&base).unwrap();
+    let mounts: Vec<_> = (0..10).map(|i| {
+        let p = base.join(format!("shard-{i}"));
+        fs::create_dir(&p).unwrap();
+        p
+    }).collect();
+    assert!(ShardedHistory::new(4099, vec![mounts[0].clone(); 10]).is_err());
+    let tier = Arc::new(ShardedHistory::new(4099, mounts.clone()).unwrap());
+    let bytes = serde_json::to_string(&block).unwrap();
+    let mut db_used = Vec::new();
+    let mut file_sizes = Vec::new();
+    let used = |p: &PathBuf| {
+        // SQLite releases pages for reuse. File length alone is a high-water mark.
+        let header = fs::read(p).unwrap();
+        let free = u32::from_be_bytes(header[36..40].try_into().unwrap()) as usize;
+        let pg = u16::from_be_bytes(header[16..18].try_into().unwrap()) as usize;
+        header.len() - free * (if pg == 1 {65536} else {pg})
+    };
+    {
+        use fort_node::history::InlineHistory;
+        use fort_state::provider::HistoryTier;
+        let inline = Arc::new(InlineHistory(4099));
+        let path = base.join("inline.db");
+        let db = SqliteStateProvider::open_with_history(&path, Some(inline.clone())).unwrap();
+        let mut meta = db.get_chain_meta().unwrap();
+        meta.height = 17;
+        meta.finalized_height = 1;
+        db.commit_chain_meta(meta).unwrap();
+        db.persist_block_and_receipts(1, &bytes, &[]).unwrap();
+        let before = used(&path);
+        assert_eq!(db.cool_history(16).unwrap(), Some(1));
+        let after = used(&path);
+        assert!(after < before);
+        println!("R15 inline SQLite before={before} after={after}");
+        drop(db);
+        assert!(SqliteStateProvider::open_with_history(&path, Some(tier.clone())).is_err());
+        let db=SqliteStateProvider::open_with_history(&path, Some(inline.clone())).unwrap();
+        assert_eq!(db.load_persisted_block_json(1).unwrap().unwrap(), bytes);
+        let mut damaged=inline.encode(1,&bytes).unwrap();
+        assert!(inline.decode(2,&damaged).is_err());
+        damaged[13]^=1;
+        assert!(inline.decode(1,&damaged).is_err());
+        assert_eq!(db.rehydrate_history().unwrap(),1);
+        drop(db);
+        let old=SqliteStateProvider::open(&path).unwrap();
+        assert_eq!(old.load_persisted_block_json(1).unwrap().unwrap(), bytes);
+    }
+    let mut elapsed = vec![];
+    for i in 0..3 {
+        let path = base.join(format!("{i}.db"));
+        let db = Arc::new(SqliteStateProvider::open_with_history(&path, Some(tier.clone())).unwrap());
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.protocol_schedule = fort_node::ProtocolSchedule::v5_to_v6_at(1, false);
+        cfg.chain_id = 4099;
+        cfg.genesis_hash = fort_node::default_genesis_hash(4099);
+        cfg.proposer_shielded_address = Some(bob.payment_address());
+        let reader = FortNode::new(cfg, db.clone(), FortVm::with_defaults().unwrap());
+        db.commit_batch(batch.clone()).unwrap();
+        reader.apply_verified_block(block.clone()).await.unwrap();
+        assert_eq!(db.cool_history(0).unwrap(), None);
+        reader.record_finalized_head(1, block.header.block_hash());
+        assert_eq!(db.cool_history(1).unwrap(), None);
+        if i == 0 {
+            fs::rename(&mounts[9], base.join("unavailable")).unwrap();
+            assert!(db.cool_history(0).is_err());
+            assert_eq!(db.load_persisted_block_json(1).unwrap().unwrap(),bytes);
+            fs::rename(base.join("unavailable"), &mounts[9]).unwrap();
+        }
+        let before = used(&path);
+        let now = Instant::now();
+        assert_eq!(db.cool_history(0).unwrap(),Some(1));
+        elapsed.push(now.elapsed().as_millis());
+        assert_eq!(db.cool_history(0).unwrap(),None);
+        db_used.push((before,used(&path)));
+        file_sizes.push(fs::metadata(&path).unwrap().len());
+        drop(reader);
+        drop(db);
+        assert!(SqliteStateProvider::open(&path).is_err());
+        let reopened = SqliteStateProvider::open_with_history(&path,Some(tier.clone())).unwrap();
+        assert_eq!(reopened.load_persisted_block_json(1).unwrap().unwrap(),bytes);
+        assert_eq!(reopened.state_roots().unwrap(),leader.state_roots().unwrap());
+        assert!(reopened.load_persisted_receipt_json(&block.receipts[0].tx_hash).unwrap().is_some());
+    }
+    let files:Vec<_> = mounts.iter().map(|dir| {
+        let files = fs::read_dir(dir).unwrap().map(|r|r.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(files.len(),1);
+        files[0].clone()
+    }).collect();
+    let cold:u64 = files.iter().map(|p|fs::metadata(p).unwrap().len()).sum();
+    assert_eq!(cold,10*packed.len().div_ceil(6) as u64);
+    let path = base.join("0.db");
+    let db = SqliteStateProvider::open_with_history(&path,Some(tier.clone())).unwrap();
+    let saved = fs::read(&files[0]).unwrap();
+    fs::write(&files[0],vec![0; saved.len()]).unwrap();
+    for f in &files[1..4] { fs::remove_file(f).unwrap(); }
+    let now = Instant::now();
+    let rebuilt = db.load_persisted_block_json(1).unwrap().unwrap();
+    let recovered_ms = now.elapsed().as_millis();
+    assert_eq!(rebuilt,bytes);
+    let fresh = make();
+    fresh.apply_verified_block(serde_json::from_str(&rebuilt).unwrap()).await.unwrap();
+    assert_eq!(fresh.state_roots().unwrap(),leader.state_roots().unwrap());
+    fs::remove_file(&files[4]).unwrap();
+    assert!(db.load_persisted_block_json(1).is_err());
+    assert!(db.rehydrate_history().is_err());
+    fs::write(&files[0], saved).unwrap();
+    assert_eq!(db.rehydrate_history().unwrap(),1);
+    drop(db);
+    let legacy = SqliteStateProvider::open(&path).unwrap();
+    assert_eq!(legacy.load_persisted_block_json(1).unwrap().unwrap(),bytes);
+    drop(legacy);
+    println!("R15 payments={width} JSONblock={} cold={cold} db_used={db_used:?} files={file_sizes:?} convert_ms={elapsed:?} recover_ms={recovered_ms}",bytes.len());
+    fs::remove_dir_all(base).unwrap();
+    server.shutdown().await;
+}

@@ -743,6 +743,16 @@ async fn main() -> Result<()> {
                 name.push(".faucet");
                 std::path::PathBuf::from(name)
             });
+            let mounts = std::env::var_os("FORT_HISTORY_SHARD_DIRS");
+            let inline = std::env::var_os("FORT_PACKED_SQLITE");
+            anyhow::ensure!(inline.is_none() || (inline.as_deref() == Some(std::ffi::OsStr::new("1")) && mounts.is_none()),
+                "use either FORT_PACKED_SQLITE=1 or FORT_HISTORY_SHARD_DIRS");
+            let enabled = mounts.is_some() || inline.is_some();
+            let rollback = std::env::var_os("FORT_REHYDRATE_HISTORY").is_some();
+            anyhow::ensure!(!rollback || enabled, "rehydration needs a history codec");
+            anyhow::ensure!(!enabled || (db.is_some() && role_norm == "rpc" && !enable_faucet
+                && validator_seed_hex.is_none()), "history tier requires a dedicated SQLite RPC reader");
+            let mut history_worker = None;
             let provider: Arc<dyn StateProvider> = match db {
                 Some(path) => {
                     if let Some(parent) = path.parent() {
@@ -750,7 +760,25 @@ async fn main() -> Result<()> {
                             std::fs::create_dir_all(parent)?;
                         }
                     }
-                    Arc::new(SqliteStateProvider::open(path)?)
+                    if enabled {
+                        let tier: Arc<dyn fort_state::provider::HistoryTier> = match mounts {
+                            Some(roots) => Arc::new(fort_node::history::ShardedHistory::new(
+                                chain_id, std::env::split_paths(&roots).collect())?),
+                            None => Arc::new(fort_node::history::InlineHistory(chain_id)),
+                        };
+                        let reader = Arc::new(SqliteStateProvider::open_with_history(path, Some(tier))?);
+                        if rollback {
+                            anyhow::ensure!(std::env::var("FORT_REHYDRATE_HISTORY").as_deref() == Ok("1"),
+                                "set FORT_REHYDRATE_HISTORY=1 only for offline rollback");
+                            let count = reader.rehydrate_history()?;
+                            tracing::info!(count, "rehydrated cold history, exiting before RPC startup");
+                            return Ok(());
+                        }
+                        history_worker = Some(reader.clone());
+                        reader
+                    } else {
+                        Arc::new(SqliteStateProvider::open(path)?)
+                    }
                 }
                 None => {
                     if require_durable_signer {
@@ -772,7 +800,8 @@ async fn main() -> Result<()> {
             cfg.chain_id = chain_id;
             cfg.genesis_hash = default_genesis_hash(chain_id);
             cfg.slot_interval = Duration::from_millis(slot_ms);
-            if stateless || role_norm == "validator" {
+            if enabled { cfg.max_retained_blocks = 16; }
+            else if stateless || role_norm == "validator" {
                 // Keep a tiny 128-block ring (~2 MiB) for incremental `/sync/delta` followers (`[P1-13]`, `[P1-06]`),
                 // while S3 Requester-Pays archives full history off-node.
                 cfg.max_retained_blocks = 128;
@@ -1424,6 +1453,30 @@ async fn main() -> Result<()> {
                 );
                 None
             };
+
+            if let Some(reader) = history_worker {
+                // One bounded job at a time. Never wait for shard IO on an
+                // executor thread or while holding the SQLite connection.
+                tokio::spawn(async move {
+                    loop {
+                        let db = reader.clone();
+                        let delay = match tokio::task::spawn_blocking(move || db.cool_history(16)).await {
+                            Ok(Ok(Some(height))) => {
+                                if height == 1 || height % 1024 == 0 {
+                                    tracing::info!(height, "verified packed SQLite history");
+                                }
+                                10
+                            }
+                            Ok(Ok(None)) => 1000,
+                            error => {
+                                tracing::warn!(?error, "cold history paused, retaining local copy");
+                                30_000
+                            }
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                });
+            }
 
             // Cross-host signer fencing lease heartbeat (`[A01]`): renews lease inside SQLite &
             // atomic lease file; exits immediately if another writer superseded this fencing token!

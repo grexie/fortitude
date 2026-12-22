@@ -4,7 +4,7 @@ use crate::trie::{
 };
 use anyhow::{bail, Context, Result};
 use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -1709,6 +1709,14 @@ impl SignerWatermarkSidecar {
 /// Number of 32-byte Merkle hashes packed per SQLite row in `historical_epoch_node_chunks` (`[A07]`).
 /// `4096 * 32 = 128 KiB` keeps a full `2^20 = 1,048,576`-note epoch to ~512 rows total!
 const HISTORICAL_EPOCH_CHUNK_NODES: usize = 4_096;
+/// Local persistence codec. The ledger and network always see full JSON.
+pub trait HistoryTier: Send + Sync {
+    fn id(&self) -> String;
+    fn encode(&self, height: u64, json: &str) -> Result<Vec<u8>>;
+    fn decode(&self, height: u64, record: &[u8]) -> Result<String>;
+}
+
+
 /// Default cross-host signer fencing lease TTL (`15s`, overridable via `FORT_SIGNER_LEASE_TTL_MS`, `[A01]`).
 const DEFAULT_SIGNER_LEASE_TTL_MS: u64 = 15_000;
 
@@ -1810,6 +1818,7 @@ fn write_chunked_epoch_levels(
 }
 
 pub struct SqliteStateProvider {
+    history_tier: Option<Arc<dyn HistoryTier>>,
     conn: Mutex<Connection>,
     cache: MemoryStateProvider,
     signer_sidecar_path: Option<std::path::PathBuf>,
@@ -1855,6 +1864,10 @@ impl Drop for SqliteStateProvider {
 
 impl SqliteStateProvider {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_history(path, None)
+    }
+
+    pub fn open_with_history(path: impl AsRef<Path>, tier: Option<Arc<dyn HistoryTier>>) -> Result<Self> {
         let p = path.as_ref();
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1900,17 +1913,95 @@ impl SqliteStateProvider {
         }
         let conn = Connection::open(p).context("failed to open SQLite state DB")?;
         let sidecar = std::path::PathBuf::from(format!("{}.signer.json", p.display()));
-        Self::init_with_conn_and_lease(
+        let mut db = Self::init_with_conn_and_lease(
             conn,
             Some(sidecar),
             Some(lock_file),
             Some((lease_path, holder_id, prev_token, ttl_ms, now_ms)),
-        )
+        )?;
+        db.history_tier = tier;
+        let last = {
+            let conn = db.conn.lock().unwrap();
+            if db.history_tier.is_some() {
+                conn.execute_batch("CREATE TABLE IF NOT EXISTS history_tier (id INTEGER PRIMARY KEY CHECK(id=1), last_height INTEGER NOT NULL CHECK(last_height>=0), codec TEXT NOT NULL);
+                    INSERT OR IGNORE INTO history_tier VALUES(1,0,'');")?;
+            }
+            if conn.table_exists(None, "history_tier")? {
+                let (h, codec): (i64, String) = conn.query_row("SELECT last_height, codec FROM history_tier WHERE id=1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                if let Some(t) = &db.history_tier {
+                    if h == 0 { conn.execute("UPDATE history_tier SET codec=?1 WHERE id=1", [t.id()])?; }
+                    else if codec != t.id() { bail!("database history codec or network changed"); }
+                }
+                u64::try_from(h)?
+            } else { 0 }
+        };
+        if last > 0 {
+            db.history_tier.as_ref().context("database requires configured history tier")?;
+            db.load_persisted_block_json(last)?.context("missing history boundary")?;
+        }
+        Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
         Self::init_with_conn_and_lease(conn, None, None, None)
+    }
+
+    /// Move one finalized block at a time, outside the ledger write path.
+    /// Only the final conditional switch needs a SQLite writer. Check the
+    /// original serialized bytes exactly before allowing that switch.
+    pub fn cool_history(&self, keep: u64) -> Result<Option<u64>> {
+        let tier = self.history_tier.as_ref().context("history tier unavailable")?;
+        let meta = self.get_chain_meta()?;
+        let through = meta.finalized_height.min(meta.height.saturating_sub(keep));
+        if meta.history_synced_floor > 1 || through == 0 { return Ok(None); }
+        let (height, json) = {
+            let conn = self.conn.lock().unwrap();
+            let last: u64 = conn.query_row("SELECT last_height FROM history_tier WHERE id=1", [], |r| r.get::<_, i64>(0))? as u64;
+            if last >= through { return Ok(None); }
+            let height = last + 1;
+            let json: String = conn.query_row("SELECT block_json FROM blocks WHERE height=?1", [height as i64], |r| r.get(0))?;
+            (height, json)
+        };
+        let reference = tier.encode(height, &json)?;
+        if tier.decode(height, &reference)? != json {
+            bail!("history round trip changed block at {height}");
+        }
+        self.replace_history(height, &SqlValue::Text(json), &SqlValue::Blob(reference), height-1, height)?;
+        Ok(Some(height))
+    }
+
+    fn replace_history(&self, h: u64, old: &SqlValue, new: &SqlValue, from: u64, to: u64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        self.verify_and_renew_lease_locked(&conn)?;
+        let tx = conn.transaction()?;
+        if tx.execute("UPDATE blocks SET block_json=?1 WHERE height=?2 AND block_json=?3", params![new,h as i64,old])? != 1
+            || tx.execute("UPDATE history_tier SET last_height=?1 WHERE id=1 AND last_height=?2", params![to as i64,from as i64])? != 1 {
+            bail!("history moved during conversion");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Offline rollback. Reconstruct in descending order. Interruptions are
+    /// resumable and never remove an immutable shard shared by other readers.
+    pub fn rehydrate_history(&self) -> Result<u64> {
+        let tier = self.history_tier.as_ref().context("missing history tier")?;
+        let mut restored = 0;
+        loop {
+            let h: u64 = self.conn.lock().unwrap().query_row(
+                "SELECT last_height FROM history_tier WHERE id=1", [], |r| r.get::<_, i64>(0))? as u64;
+            if h == 0 { return Ok(restored); }
+            let raw: SqlValue = self.conn.lock().unwrap().query_row(
+                "SELECT block_json FROM blocks WHERE height=?1", [h as i64], |r| r.get(0))?;
+            let json = match &raw {
+                SqlValue::Blob(reference) => tier.decode(h, reference)?,
+                SqlValue::Text(text) => text.clone(), // a verified backfill already restored this row
+                _ => bail!("invalid history record type"),
+            };
+            self.replace_history(h, &raw, &SqlValue::Text(json), h, h-1)?;
+            restored += 1;
+        }
     }
 
     /// Fast bottom-up seeding & atomic chunked rollover of an entire note-tree epoch (used for
@@ -2412,6 +2503,7 @@ impl SqliteStateProvider {
             };
 
         Ok(Self {
+            history_tier: None,
             conn: Mutex::new(conn),
             cache,
             signer_sidecar_path,
@@ -2552,14 +2644,17 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn load_persisted_block_json(&self, height: u64) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
+        let row: Option<SqlValue> = self.conn.lock().unwrap().query_row(
             "SELECT block_json FROM blocks WHERE height = ?1",
-            params![height as i64],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
+            params![height as i64], |r| r.get(0),
+        ).optional()?;
+        match row {
+            Some(SqlValue::Blob(record)) => Ok(Some(self.history_tier.as_ref()
+                .context("history tier unavailable")?.decode(height, &record)?)),
+            Some(SqlValue::Text(text)) => Ok(Some(text)),
+            None => Ok(None),
+            _ => bail!("invalid history record type"),
+        }
     }
 
     fn load_persisted_receipt_json(&self, tx_hash: &[u8; 32]) -> Result<Option<String>> {
