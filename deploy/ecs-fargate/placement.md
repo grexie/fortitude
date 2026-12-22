@@ -192,7 +192,7 @@ two probes, which do not consume client transaction quotas.
 
 Use the pinned image and its full historical certificate directory for
 every replacement. Compare each target directly to the pinned roster,
-genesis, finality statement, checkpoints 3, 10 and 20–37 and all state
+genesis, finality statement, checkpoints 3, 10 and 20–38 and all state
 roots. Keep two healthy targets while replacing the third. Confirm
 the listener ports, health check and per-client budget on each target.
 Keep the existing gateway limits and single-attempt writes.
@@ -214,3 +214,29 @@ routing after the replacement. Record writer interruption separately
 from read availability. A second DNS name on the same gateway does not
 demonstrate independent ingress. Rehearse gateway and producer loss in
 isolation before claiming availability through either failure.
+
+## Checking a rejected 4080 checkpoint
+
+Start with a cold reader. Match each `4080 source audit` slot to the
+configured bootstrap order. Check height 20, signatures and the
+`4080 source coverage` totals for all three sources. A single producer
+vote may suffice for state transfer on a follower. It cannot certify the
+three-validator network's history. Investigate any missing statement,
+unreachable peer, inconsistent root or valid conflicting manifest separately.
+
+Only for a confirmed affected validator, compare the expected roster,
+mounted database, canonical tip, durable signing decisions and lock
+before proceeding. Require all 21 checkpoints to lie within local
+finality. Preserve the original command, role and signer volume and
+add `--repair-4080-history /etc/fortitude/historical-certs` with
+`--require-durable-signer` on the reviewed node image. Do not combine
+with generic import. Stop before starting, one affected root at a time,
+with the other two healthy. Never use an HTTP import for this operation.
+The repair is idempotent and checks the whole directory before the first
+write. A crash between rows requires a repeat with the same bundle.
+
+Stop on a failed check. Never lower quorum, replace a journal, regenerate
+a signature, or start two copies of a signer. Confirm the original signer
+and fencing, unchanged decisions and roots, and a fresh cold reader's
+per-source observations before reporting a repair. A good public copy
+alone cannot prove the original upstream row has been corrected.

@@ -60,3 +60,29 @@ class Scrub(unittest.TestCase):
             p.write_bytes(raw[:-1]+b"x")
             with self.assertRaisesRegex(ValueError,f"byte {CHUNK}"):
                 check()
+
+    def test_pinned_ranges_never_promote_to_full_coverage(self):
+        blobs = [b"1"*CHUNK, b"2"*CHUNK, b"3"*4096]
+        raw = b"".join(blobs)
+        sha = hashlib.sha256(raw).hexdigest()
+        table = b"".join(hashlib.sha256(b).digest() for b in blobs)
+        pin = hashlib.sha256(table).hexdigest()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)/"sector"
+            p.write_bytes(raw)
+            def scan(first, count):
+                return inspect_file(p,sha,1024,size=len(raw),table=table,table_sha256=pin,
+                                    first_chunk=first,chunks=count)
+            self.assertFalse(scan(0,3)["sector_verified"])
+            self.assertEqual(scan(1,2)["range_bytes"],CHUNK+4096)
+            for bounds in [(-1,1),(0,0),(1,None),(2,2)]:
+                with self.assertRaises(ValueError):
+                    scan(*bounds)
+            with self.assertRaisesRegex(ValueError,"pinned table"):
+                inspect_file(p,sha,size=len(raw),chunks=1)
+            with p.open("r+b") as f:
+                f.seek(CHUNK+55)
+                f.write(b"x")
+            self.assertFalse(scan(0,1)["sector_verified"])
+            with self.assertRaisesRegex(ValueError,f"byte {CHUNK}"):
+                scan(1,1)

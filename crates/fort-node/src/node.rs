@@ -299,7 +299,8 @@ impl FortNode {
             anyhow::ensure!(cert.height == height && hex::encode(cert.block_hash) == expected,
                 "checkpoint {height} differs from the pinned public history");
             // Full quorum, canonical block, parent and roots before the duplicate check.
-            self.import_verified_finality_certificate(cert)?;
+            anyhow::ensure!(self.matches_recovery_pin(&cert), "checkpoint manifest differs at {height}");
+            self.validate_historical_statement(&cert)?;
         }
         Ok(())
     }
@@ -313,7 +314,7 @@ impl FortNode {
         // Check the persistent index once per poll, never per request. A later
         // reconciliation watermark alone does not prove earlier rows survived.
         if self.chain_id() == 4080 && !self.provider
-            .first_certificate_heights(37)
+            .first_certificate_heights(38)
             .is_ok_and(|rows| archive_present(&rows))
         {
             self.history.write().unwrap().quorum_observation = None;
@@ -653,6 +654,101 @@ impl FortNode {
     /// 3. Parent linkage to canonical height `cert.height - 1` (or genesis at height 1) (`[A02]`).
     /// Never recreates or synthesizes signatures; rejects unverified or mismatched certificates!
     pub fn import_verified_finality_certificate(&self, cert: FinalityCertificate) -> Result<bool> {
+        self.validate_historical_statement(&cert)?;
+        if let Some(old) = self.provider.load_finality_certificate_json(cert.height)? {
+            let previous = serde_json::from_str::<FinalityCertificate>(&old).ok();
+            let reason = match &previous {
+                Some(prior) if prior.height == cert.height => {
+                    if self.validate_historical_statement(prior).is_ok() {
+                        // Different quorum sets may certify the same statement.
+                        anyhow::ensure!(prior.manifest_hash == cert.manifest_hash,
+                            "conflicting verified manifests at {}", cert.height);
+                        return Ok(false);
+                    }
+                    prior.check_quorum(self.chain_id(), self.genesis_hash(),
+                        Some(self.trusted_validators()), 2).err().unwrap_or("canonical_mismatch")
+                }
+                Some(_) => "stored_height",
+                None => "stored_encoding",
+            };
+            // An untrusted incoming record cannot trigger an unrestricted rewrite.
+            // Restrict repairs to pinned 4080 history, no later than the finalised tip,
+            // with the exact release statement checked against the local chain.
+            let height = cert.height;
+            anyhow::ensure!(self.chain_id() == 4080 && self.trusted_validators().len() == 3
+                && self.covered_by_finality(&cert) && self.matches_recovery_pin(&cert),
+                "invalid persisted certificate requires pinned recovery at {height}");
+            let new = serde_json::to_string(&cert)?;
+            anyhow::ensure!(self.provider.repair_finality_row(height, &old, &new)?,
+                            "historical certificate repair conflict at {height}");
+            let mut history = self.history.write().unwrap();
+            if let Some(row) = history.finality_certs.get_mut(&height) {
+                *row = cert.clone();
+            }
+            if history.latest_finality_cert.as_ref().is_some_and(|c| c.height == height) {
+                history.latest_finality_cert = Some(cert);
+            }
+            tracing::info!(height, reason, "repaired pinned historical certificate");
+            return Ok(true);
+        }
+        if self.get_finality_certificate(cert.height).is_some() {
+            // A cache entry cannot stand in for a missing durable historical row.
+            if self.covered_by_finality(&cert) && self.matches_recovery_pin(&cert) {
+                self.provider.persist_finality_certificate(cert.height, &serde_json::to_string(&cert)?)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        self.record_finality_certificate(cert)?;
+        Ok(true)
+    }
+
+    fn covered_by_finality(&self, cert: &FinalityCertificate) -> bool {
+        let history = self.history.read().unwrap();
+        cert.height < history.finalized_height || (cert.height == history.finalized_height
+            && cert.block_hash == history.finalized_block_hash)
+    }
+
+    /// Explicit operator repair. Preflight the entire immutable bundle before
+    /// touching a row. Do not initialise a signer or advance either watermark.
+    pub fn repair_4080_history(&self, dir: &std::path::Path) -> Result<usize> {
+        anyhow::ensure!(self.chain_id() == 4080 && self.trusted_validators().len() == 3
+            && self.trusted_validators().iter().collect::<std::collections::HashSet<_>>().len() == 3,
+            "expected three pinned 4080 validators");
+        let mut rows = Vec::new();
+        for &(height, _) in ARCHIVE_4080 {
+            let raw = std::fs::read(dir.join(format!("height-{height}.json")))?;
+            let cert: FinalityCertificate = serde_json::from_slice(&raw)?;
+            anyhow::ensure!(cert.height == height && self.matches_recovery_pin(&cert)
+                && self.covered_by_finality(&cert), "checkpoint {height} outside pinned finality");
+            self.validate_historical_statement(&cert)?;
+            if let Some(old) = self.provider.load_finality_certificate_json(height)? {
+                if let Ok(prior) = serde_json::from_str::<FinalityCertificate>(&old) {
+                    if prior.height == height && self.validate_historical_statement(&prior).is_ok() {
+                        anyhow::ensure!(prior.manifest_hash == cert.manifest_hash,
+                            "conflicting verified manifests at {height}");
+                        continue;
+                    }
+                }
+            }
+            rows.push(cert);
+        }
+        let mut repaired = 0;
+        for row in rows {
+            repaired += usize::from(self.import_verified_finality_certificate(row)?);
+        }
+        self.verify_4080_archive()?;
+        Ok(repaired)
+    }
+
+    pub(crate) fn matches_recovery_pin(&self, cert: &FinalityCertificate) -> bool {
+        self.chain_id() == 4080 && ARCHIVE_4080.iter().any(|(h, digest)|
+            *h == cert.height && hex::encode(cert.block_hash) == *digest)
+            && RECOVERY_MANIFESTS.iter().any(|(h, digest)|
+                *h == cert.height && hex::encode(cert.manifest_hash) == *digest)
+    }
+
+    pub(crate) fn validate_historical_statement(&self, cert: &FinalityCertificate) -> Result<()> {
         let trusted = if self.config.trusted_validators.is_empty() {
             None
         } else {
@@ -663,17 +759,9 @@ impl FortNode {
         } else {
             1
         };
-        if !cert.verify(
-            self.config.chain_id,
-            self.config.genesis_hash,
-            trusted,
-            min_quorum,
-        ) {
-            bail!(
-                "historical finality certificate at height {} failed roster/quorum/signature verification",
-                cert.height
-            );
-        }
+        cert.check_quorum(self.config.chain_id, self.config.genesis_hash, trusted, min_quorum)
+            .map_err(|reason| anyhow!("historical finality certificate height={} reason={} attestations={} threshold={}",
+                cert.height, reason, cert.attestations.len(), min_quorum))?;
         let blk = self.get_block(cert.height).ok_or_else(|| {
             anyhow!(
                 "cannot import finality certificate at height {}: canonical local block missing",
@@ -718,11 +806,7 @@ impl FortNode {
         {
             bail!("historical finality certificate height-1 parent_hash does not link to genesis");
         }
-        if self.get_finality_certificate(cert.height).is_some() {
-            return Ok(false);
-        }
-        self.record_finality_certificate(cert)?;
-        Ok(true)
+        Ok(())
     }
 
     pub fn note_tree_epoch(&self) -> u64 {
@@ -2295,7 +2379,7 @@ impl BlockProducerHandle {
 }
 
 
-const ARCHIVE_4080: &[(u64, &str)] = &[
+pub(crate) const ARCHIVE_4080: &[(u64, &str)] = &[
     (3, "55f83f3f47784525f986c6e616d4a61903cc1d1a3f554d412384309e347ab7e3"),
     (10, "d5bc0d055c90e642686e17239d436160e99ef7b86d639d6f606bfc2b0878dc1a"),
     (20, "5deff14a1170c918bbdc573c4cbf7fa1ff57a44c722f99fde19608e3bd02a094"),
@@ -2316,6 +2400,31 @@ const ARCHIVE_4080: &[(u64, &str)] = &[
     (35, "7b43b4a8413bb6f11ef44017da459c39ef97cbffa27068cef0554b9ec9e8bcec"),
     (36, "8e130bed2a6d45cb06bc52d4cdc40926a95a348c7bd77d91684a38fd702d83d8"),
     (37, "e0a45b1594a568767d70de715f92a6bb94e0ce24bb9ba1ccc1be689d0ea2e20b"),
+    (38, "68340631db5a178933672b83e91c31cc9e5925ddf0fec405fb3839d456861839"),
+];
+
+const RECOVERY_MANIFESTS: &[(u64, &str)] = &[
+    (3, "228002586b9399acb13bf684c6d1faccecd327a1e5bb46e10b88f68f716d1594"),
+    (10, "ec1f04682ae1c018b00989aae145fd1c7fb836e18ca0ca5669db1bf97a2164fb"),
+    (20, "c7912d0cc8cab38013f1f0deac18827812da795037f8ad70ff987785a145e1dc"),
+    (21, "b3c8fe468bed1a4f8ed6b47c6c5b5a6c999472c0ff20594eb9a297195031385a"),
+    (22, "7c6da2b0b56113f65a3dad468bf62754a82e4cf44d3a96db1f7f2778d91eb3e0"),
+    (23, "796fc69305ef973fc74d063401af204d7d9a4de103b22319382afdf69834a360"),
+    (24, "c94bb3f1dd3b55d95064f446c55d7b447e61d0977fb40b63924160e463dcdff0"),
+    (25, "faeda3f9a470f88eb18ca4fc36975a7648fc987a6a1462b20a0cb82d2433e229"),
+    (26, "6af11e1ae2a9cbefe98e1a2ad06fbc55f8be0a8554ec8b623cf91ee8fb4a3730"),
+    (27, "631064945a02d22cc421dcd33a95ae35a70269e3fd96bcea95cb637b787d8efa"),
+    (28, "08e94b9e6c4ad42053db43596d726b118b88cd72e6451a951dd43e4b01294134"),
+    (29, "af565994829d2d377f2d53b2b0b374c8437920adb09c1d6d93df65b5a6998d8c"),
+    (30, "1fbda5cb6c7fcab0440c3a8fb15877fe627edd1593694a91699850e56dffc1c8"),
+    (31, "0ad8da163c81b1ff8dc4bec78e9052786eefdf3c2b9af530bf127980029a3f49"),
+    (32, "e67218039024ad74e70b79fc286cc004eadec7c4253b23743cf2a6efe0df8a74"),
+    (33, "ffda9f04b5b35e0b928e24c1ce5e05968f3a2c8d73f115194ffccc713e9f1a2f"),
+    (34, "43d5fb565c1a1ec3d6a6fe87aa9f3e33b20e3a2c0248ee4f5bcec55c894b57cd"),
+    (35, "ce316205430d9b1a234c45a6d552afcf287da4885183ea240a9b475eae7899cb"),
+    (36, "5b04b35fc3edf2095d31c6978c7a4896814e4c741101878543a9ab24cd436689"),
+    (37, "c6ab024737192daf278234fd4fbce34038bdabf2130a5c2c915aadaf4af73a96"),
+    (38, "63f880237228b674499dc998597d27d428006743e0d79fe174608be61db5f9d9"),
 ];
 
 fn archive_present(rows: &[u64]) -> bool {
@@ -2327,7 +2436,7 @@ fn sparse_public_index_preserves_every_checkpoint() {
     let mut rows: Vec<_> = ARCHIVE_4080.iter().map(|p| p.0).collect();
     assert!(archive_present(&rows));
     rows.retain(|h| *h != 35);
-    rows.push(38);
+    rows.push(39);
     assert!(!archive_present(&rows));
     rows.push(35);
     rows.extend([1, 2]);

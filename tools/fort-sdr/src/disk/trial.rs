@@ -21,6 +21,7 @@ pub fn full_trial(root: &Path) -> Result<()> {
         key,
         io::repeat(1).take(32u64 << DEPTH),
         data_root,
+        false,
     )
 }
 
@@ -35,6 +36,16 @@ fn save(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 /// eleven-layer reduced seal. Authenticate the packed prefix against the
 /// independently computed full-sector root, including all zero padding.
 pub fn repair_fixture(root: &Path, prefix: &Path, expected: Node) -> Result<()> {
+    repair_at(root, prefix, expected, 15)
+}
+
+/// Offline replacement only. Production width is 32 GiB, the 8 MiB run
+/// tests streaming padding and batch boundaries without claiming qualification.
+pub fn repair_padded(root: &Path, prefix: &Path, expected: Node, full: bool) -> Result<()> {
+    repair_at(root, prefix, expected, if full { DEPTH } else { 18 })
+}
+
+fn repair_at(root: &Path, prefix: &Path, expected: Node, depth: usize) -> Result<()> {
     const D: usize = 15;
     let mut source = Vec::with_capacity(1 << 20);
     File::open(prefix)?
@@ -54,18 +65,52 @@ pub fn repair_fixture(root: &Path, prefix: &Path, expected: Node) -> Result<()> 
         zero = parent_d(zero, zero);
     }
     let mut full = leaves[0];
-    for _ in D..DEPTH {
+    let mut target = full;
+    for d in D..DEPTH {
         full = parent_d(full, zero);
+        if d + 1 == depth {
+            target = full;
+        }
         zero = parent_d(zero, zero);
     }
     ensure!(expected == full, "wrong recovered archive data root");
     let key = PqKeypair::generate(SigAlg::MlDsa65)?;
-    trial(root, D, key, source.as_slice(), leaves[0])?;
+    let padding = (32u64 << depth) - source.len() as u64;
+    let data = source.as_slice().chain(io::repeat(0).take(padding));
+    trial(root, depth, key, data, target, true)?;
+    let decoded = fs::read(root.join("recovered.fr32"))?;
+    ensure!(decoded == source, "recovered prefix differs");
     eprintln!(
-        "checked padded assignment {} reduced_fixture=true",
-        hex::encode(full)
+        "checked padded assignment {} reduced_fixture={}",
+        hex::encode(full),
+        depth != DEPTH
     );
     Ok(())
+}
+
+struct PackedPrefix(Vec<u8>);
+impl Write for PackedPrefix {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min((1 << 20) - self.0.len());
+        if buf[n..].iter().any(|&b| b != 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "nonzero packed padding",
+            ));
+        }
+        self.0.extend_from_slice(&buf[..n]);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+#[test]
+fn prefix_rejects_nonzero_padding() {
+    let mut w = PackedPrefix(vec![1; (1 << 20) - 1]);
+    w.write_all(&[1, 0, 0]).unwrap();
+    assert_eq!(w.0.len(), 1 << 20);
+    assert!(w.write_all(&[1]).is_err());
 }
 
 fn trial(
@@ -74,6 +119,7 @@ fn trial(
     key: PqKeypair,
     source: impl Read,
     data_root: Node,
+    return_prefix: bool,
 ) -> Result<()> {
     let start = Instant::now();
 
@@ -159,11 +205,12 @@ fn trial(
     let verify = || Replica::retained_at(root, &plan, st.clone(), &screen, &commit, &read, depth);
     verify()?;
     eprintln!("reopened verified signed_regions=32 bytes_recovered={bytes} elapsed_s={} pruning=false independent_hours=0",start.elapsed().as_secs());
-    if depth == 15 {
+    if return_prefix {
         let store = Replica::reopen_at(root, st.clone(), depth)?;
-        let mut decoded = Vec::with_capacity(bytes as usize);
+        let mut decoded = PackedPrefix(Vec::with_capacity(1 << 20));
         store.recover(&mut decoded)?;
-        save(root, "recovered.fr32", &decoded)?;
+        ensure!(decoded.0.len() == 1 << 20, "short packed prefix");
+        save(root, "recovered.fr32", &decoded.0)?;
     }
     #[cfg(test)]
     {
@@ -207,7 +254,14 @@ fn isolated_recovery_followed_by_signed_retrieval() -> Result<()> {
     // No provider key from this fixture is used outside the disposable test.
     let (ctx, raw) = super::tests::input(15);
     let key = PqKeypair::from_seed(SigAlg::MlDsa65, &[37; 32])?;
-    trial(&dir, 15, key, raw.as_slice(), ctx[217..249].try_into()?)
+    trial(
+        &dir,
+        15,
+        key,
+        raw.as_slice(),
+        ctx[217..249].try_into()?,
+        true,
+    )
 }
 
 #[test]

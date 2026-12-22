@@ -395,6 +395,11 @@ pub trait StateProvider: Send + Sync {
     fn persist_finality_certificate(&self, _height: u64, _cert_json: &str) -> Result<()> {
         Ok(())
     }
+    /// Conditional repair of a verified historical row. Never change chain
+    /// metadata, height, signer state or a concurrently replaced certificate.
+    fn repair_finality_row(&self, _height: u64, _old: &str, _new: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn load_finality_certificate_json(&self, _height: u64) -> Result<Option<String>> {
         Ok(None)
     }
@@ -1060,6 +1065,15 @@ impl StateProvider for MemoryStateProvider {
             .finality_certs
             .insert(height, cert_json.to_string());
         Ok(())
+    }
+
+    fn repair_finality_row(&self, height: u64, old: &str, new: &str) -> Result<bool> {
+        let mut inner = self.inner.write().unwrap();
+        if inner.finality_certs.get(&height).map(String::as_str) != Some(old) {
+            return Ok(false);
+        }
+        inner.finality_certs.insert(height, new.to_owned());
+        Ok(true)
     }
 
     fn load_finality_certificate_json(&self, height: u64) -> Result<Option<String>> {
@@ -2579,6 +2593,27 @@ impl StateProvider for SqliteStateProvider {
             }
         }
         Ok(())
+    }
+
+    fn repair_finality_row(&self, height: u64, old: &str, new: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE finality_certificates SET cert_json=?1 WHERE height=?2 AND cert_json=?3",
+            params![new, i64::try_from(height)?, old],
+        )?;
+        if changed != 1 { return Ok(false); }
+        // Keep a local audit copy, outside all exported history indices.
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS replaced_finality_certificates (
+            height INTEGER PRIMARY KEY, previous_json TEXT NOT NULL)")?;
+        tx.execute("INSERT OR IGNORE INTO replaced_finality_certificates VALUES (?1, ?2)",
+                   params![i64::try_from(height)?, old])?;
+        tx.commit()?;
+        let mut cache = self.cache.inner.write().unwrap();
+        if let Some(row) = cache.finality_certs.get_mut(&height) {
+            *row = new.to_owned();
+        }
+        Ok(true)
     }
 
     fn load_finality_certificate_json(&self, height: u64) -> Result<Option<String>> {

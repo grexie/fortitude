@@ -1706,9 +1706,8 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
             let mut lats = Vec::with_capacity(arm_blocks);
             for (i, tx) in arm_txs.into_iter().enumerate() {
                 let t0 = Instant::now();
-                if with_post && i % 4 == 0 && i % 100 < 96 {
-                    schedule.try_send((1 + (i/4) as u64, Instant::now())).unwrap();
-                }
+                let challenge = (with_post && i % 4 == 0 && i % 100 < 96)
+                    .then(|| fort_node::post_pipeline::DueAudit::new(1 + (i/4) as u64, t0));
                 let tx_id = l.submit_tx(tx).unwrap();
                 let blk = l.produce_block_now().await.unwrap();
                 r1.apply_verified_block(blk.clone()).await.unwrap();
@@ -1722,6 +1721,11 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
                 };
                 l.import_verified_finality_certificate(cert).unwrap();
                 assert!(l.get_receipt(&tx_id).unwrap().success);
+                // Charge the wakeup to the transaction and retain the original
+                // challenge time for end-to-end response accounting.
+                if let Some(due) = challenge {
+                    due.release(&schedule).expect("scheduled audit missed");
+                }
                 // Finality ends at import and successful receipt. Include follower
                 // work in throughput and require its final roots before stopping.
                 lats.push(t0.elapsed().as_micros() as u64);
@@ -1743,6 +1747,9 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
             let mut stats_out = None;
             if let Some(p) = pipe {
                 let st = Arc::try_unwrap(p).ok().unwrap().drain_and_shutdown().await;
+                println!("local_only queue_max_us={} verify_p99_us={} verify_max_us={} samples={}",
+                    st.max_queue_wait_us, st.p99_verify_us, st.worst_verify_us, st.verification_samples);
+                assert_eq!(st.cache_hits, 0);
                 println!("local_only reads={} drain_us={} missed={} unassessed={} invalid={} max_end_to_end_us={}",
                     audits * 32, drain.elapsed().as_micros(), st.dropped_full + st.late_rejected, st.unassessed,
                     st.invalid, st.max_end_to_end_us);

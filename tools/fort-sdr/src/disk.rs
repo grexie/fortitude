@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
 };
-pub use trial::{full_trial, repair_fixture};
+pub use trial::{full_trial, repair_fixture, repair_padded};
 
 fn file(root: &Path, name: &str) -> Result<File> {
     Ok(OpenOptions::new()
@@ -24,6 +24,72 @@ fn read(f: &File, i: usize) -> Result<Node> {
     let mut n = [0; 32];
     f.read_exact_at(&mut n, (i as u64) * 32)?;
     Ok(n)
+}
+/// Batch sequential writes without ever exposing unwritten bytes as parents.
+/// The active chunk is read from memory. Older chunks are already on the fd.
+/// All previous-layer accesses still read their exact positional parent.
+struct LabelWriter {
+    file: File,
+    first: usize,
+    bytes: Vec<u8>,
+}
+impl LabelWriter {
+    const LIMIT: usize = 1 << 20;
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            first: 0,
+            bytes: Vec::with_capacity(Self::LIMIT),
+        }
+    }
+    fn parent(&self, index: usize) -> Result<Node> {
+        if index < self.first {
+            return read(&self.file, index);
+        }
+        let slot = (index - self.first)
+            .checked_mul(32)
+            .ok_or_else(|| anyhow::anyhow!("invalid index"))?;
+        ensure!(slot < self.bytes.len(), "unwritten label parent");
+        Ok(self.bytes[slot..slot + 32].try_into()?)
+    }
+    fn push(&mut self, label: Node) -> Result<()> {
+        if self.bytes.len() == Self::LIMIT {
+            self.file.write_all(&self.bytes)?;
+            self.first += self.bytes.len() / 32;
+            self.bytes.clear();
+        }
+        self.bytes.extend_from_slice(&label);
+        Ok(())
+    }
+    fn finish(mut self) -> Result<File> {
+        self.file.write_all(&self.bytes)?;
+        self.file.sync_all()?;
+        Ok(self.file)
+    }
+}
+#[test]
+fn label_batch_matches_positional_reads() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("fort-labels-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let _guard = tests::Scratch(root.clone());
+    let mut out = LabelWriter::new(file(&root, "layer")?);
+    let n = LabelWriter::LIMIT / 32 + 9;
+    let value = |i: usize| {
+        let mut v = [0; 32];
+        v[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        v
+    };
+    for i in 0..n {
+        assert!(out.parent(i).is_err());
+        out.push(value(i))?;
+        assert_eq!(out.parent(i)?, value(i));
+        assert_eq!(out.parent(i / 2)?, value(i / 2));
+    }
+    let complete = out.finish()?;
+    for i in 0..n {
+        assert_eq!(read(&complete, i)?, value(i));
+    }
+    Ok(())
 }
 // Sequential readers share no file cursor and allocate at most 1 MiB each.
 // Positional reads elsewhere (including simultaneous challenges) remain safe.
@@ -158,7 +224,7 @@ impl Replica {
         let id = statement.replica();
         let mut labels: Vec<File> = vec![];
         for layer in 1..=LAYERS {
-            let mut current = file(root, &format!("layer-{layer}"))?;
+            let mut current = LabelWriter::new(file(root, &format!("layer-{layer}"))?);
             for i in 0..n {
                 if depth == DEPTH && i % (1 << 24) == 0 {
                     eprintln!("layer={layer} nodes={i}");
@@ -174,8 +240,12 @@ impl Replica {
                     let mut row = [[0; 32]; 14];
                     let k = if layer == 1 { 6 } else { 14 };
                     for j in 0..k {
-                        let f = if j < 6 { &current } else { &labels[layer - 2] };
-                        row[j] = read(f, indices[j] as usize)?;
+                        let index = indices[j] as usize;
+                        row[j] = if j < 6 {
+                            current.parent(index)?
+                        } else {
+                            read(&labels[layer - 2], index)?
+                        };
                     }
                     for j in 0..TOTAL_PARENTS {
                         Digest::update(&mut sha, row[j % k]);
@@ -183,10 +253,9 @@ impl Replica {
                 }
                 let mut node: Node = sha.finalize().into();
                 node[31] &= 63;
-                current.write_all(&node)?;
+                current.push(node)?;
             }
-            current.sync_all()?;
-            labels.push(current)
+            labels.push(current.finish()?)
         }
         let mut c = BufWriter::with_capacity(1 << 20, file(root, "columns")?);
         let mut streams: Vec<_> = labels.iter().map(|f| Scan::new(f, n)).collect();
