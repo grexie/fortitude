@@ -919,14 +919,17 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sha3 0.10.9",
  "solid-core",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -99,3 +99,44 @@ mod tests {
         assert!(role.resolve(pins).is_err());
     }
 }
+
+pub const MAINNET_CHAIN_ID: u64 = 4134;
+
+/// Mainnet draft only. Produce a fresh genesis batch, never a startup migration.
+/// The caller checks this component against the approved genesis code digest.
+/// Normal transaction dispatch cannot initialize or reconfigure a treasury.
+pub fn vesting_genesis(
+    chain_id: u64,
+    genesis_ms: u64,
+    component: &[u8],
+    expected_code_hash: [u8; 32],
+) -> Result<crate::StateWriteBatch> {
+    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS};
+    use MainnetTreasury::*;
+    ensure!(chain_id == MAINNET_CHAIN_ID, "vesting genesis belongs to Fortitude production 4134");
+    ensure!(genesis_ms.checked_add(TERM_MS).is_some(), "invalid genesis time");
+    ensure!(component.starts_with(b"\0asm") && sha3_256(component) == expected_code_hash,
+        "wrong genesis vesting component");
+    let mut batch = crate::StateWriteBatch::default();
+    batch.code.insert(expected_code_hash, component.to_vec());
+    for (i, role) in [GrexieTreasury, EcosystemGrants, CommunityAdoption, SecurityResearch]
+        .into_iter().enumerate() {
+        let address = vesting_contract_address(i as u8);
+        let receiver = role.recipient()?;
+        let mut config = vec![i as u8];
+        config.extend_from_slice(&genesis_ms.to_le_bytes());
+        config.extend_from_slice(&receiver.spend_pk);
+        config.extend_from_slice(&receiver.viewing_ek);
+        ensure!(config.len() == 1225, "invalid treasury address");
+        batch.accounts.insert(address, crate::Account {
+            balance: CAPS[i], code_hash: Some(expected_code_hash), ..Default::default()
+        });
+        batch.storage.insert((address, CONFIG.to_vec()), Some(config));
+        batch.storage.insert((address, RELEASED.to_vec()), Some(0u128.to_le_bytes().to_vec()));
+    }
+    Ok(batch)
+}
+
+pub fn vesting_contract_address(index: u8) -> fort_crypto::Address {
+    fort_crypto::Address(sha3_256(&[b"fort:4134:fip101:vesting:v1:".as_slice(), &[index]].concat()))
+}

@@ -43,7 +43,9 @@ tests/
 
 ```bash
 # 1. Build the example integer-only wasm32-wasip2 smart contract
-(cd examples/counter-contract && cargo build --target wasm32-wasip2 --release)
+for contract in counter-contract fir1-token treasury-vesting; do
+  (cd "examples/$contract" && cargo build --target wasm32-wasip2 --release --locked)
+done
 
 # 2. Run the full workspace & acceptance test suite
 cargo test --workspace
@@ -51,3 +53,11 @@ cargo test --workspace
 # 3. Start a local PoA node + bounded-queue RPC server
 cargo run -p fort-cli -- node --bind 127.0.0.1:8545 --slot-ms 300
 ```
+
+### Verified testnet faucet
+
+Run a single faucet writer with a durable --db volume and private filesystem permissions. Its adjacent .faucet SQLite file contains the verification key and spent-claim journal. Back these up and move them with the writer. Never run a second, independent journal or log request bodies. Permit HTTPS to api.github.com. GitHub rate limits and outages can suspend claims.
+
+For either asset, send the usual recipient fields plus `issue_code: true` to POST /faucet. Publish only the returned code as the sole file `fortitude.txt` in a new public GitHub Gist. Within ten minutes send the same recipient, the private `claim_token` and `gist_url`. One GitHub account can claim once per asset every 24 hours. Existing network and destination limits also apply. A submission with an uncertain result consumes the allowance to avoid double payouts. This verifies GitHub account control only. The token contract's own rules are independent of the HTTP faucet.
+
+The FIP-101 contract package and genesis builder are for chain 4134 only. The production genesis, reviewed code hash and release approval remain separate prerequisites. Never migrate or reset an existing testnet to activate vesting.

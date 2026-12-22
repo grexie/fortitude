@@ -3,6 +3,7 @@
 //! Mounted ONLY on the public rate-limited RPC node when `--enable-faucet` is configured
 //! (NEVER on root consensus validators or mainnet!).
 
+mod gist;
 use crate::node::FortNode;
 use crate::types::{ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness};
 use anyhow::{anyhow, Result};
@@ -34,12 +35,24 @@ pub struct FaucetRequest {
     /// Asset to request: `"FORT"` (default), `"FORT_SHIELDED"`, or `"FIR1"`.
     #[serde(default = "default_asset")]
     pub asset: String,
-    /// Public `fort1...` address (for `"FORT"` or `"FIR1"` tag derivation).
+    /// Encoded `forts1:` recipient. Transparent addresses are never accepted.
     pub address: Option<String>,
     /// Optional 32-byte hex `owner_tag` (for `"FIR1"` anonymous token drip).
     pub owner_tag_hex: Option<String>,
     /// Optional `ShieldedPaymentAddress` JSON (for `"FORT_SHIELDED"` unlinkable note drip).
     pub shielded_address: Option<ShieldedPaymentAddress>,
+}
+
+/// Both phases use the existing single-writer, rate-limited POST /faucet.
+/// Do not derive Debug or reflect a claim token in an error.
+#[derive(Deserialize)]
+pub(crate) struct FaucetCommand {
+    #[serde(flatten)]
+    target: FaucetRequest,
+    #[serde(default)]
+    issue_code: bool,
+    claim_token: Option<String>,
+    gist_url: Option<String>,
 }
 
 fn default_asset() -> String {
@@ -60,6 +73,7 @@ pub struct FaucetResponse {
 #[derive(Clone)]
 pub struct TestnetFaucet {
     cfg: Arc<FaucetConfig>,
+    guard: Option<Arc<gist::Guard>>,
     node: FortNode,
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     nonce_lock: Arc<tokio::sync::Mutex<()>>,
@@ -79,12 +93,14 @@ impl std::fmt::Debug for TestnetFaucet {
 pub(crate) enum FaucetRejection {
     Invalid(&'static str),
     Cooldown(u64),
+    ProofRequired,
 }
 
 impl std::fmt::Display for FaucetRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid(message) => f.write_str(message),
+            Self::ProofRequired => f.write_str("A GitHub gist code is required for this claim."),
             Self::Cooldown(n) => write!(f, "faucet cooldown active, retry in {n}s"),
         }
     }
@@ -100,13 +116,19 @@ impl FaucetRequest {
         use FaucetRejection::Invalid;
         match self.asset.trim().to_ascii_uppercase().as_str() {
             "FORT_SHIELDED" | "SHIELDED" | "FORT" => {
-                let address = self.shielded_address.ok_or(Invalid(
-                    "non-anonymous public FORT transfers are disabled at protocol v5+ (P0-14). Supply shielded_address (forts1...)"
-                ))?;
+                let address = match (self.shielded_address, self.address, self.owner_tag_hex) {
+                    (Some(a), None, None) => a,
+                    (None, Some(a), None) => ShieldedPaymentAddress::from_forts1(&a)
+                        .map_err(|_| Invalid("Expected a valid forts1: shielded payment address"))?,
+                    _ => return Err(Invalid("Provide exactly one shielded FORT recipient").into()),
+                };
                 address.validate_public_keys().map_err(|_| Invalid("invalid shielded_address"))?;
                 Ok(Recipient::Native(address))
             }
             "FRC20" | "TFRC20" | "FIR1" | "TFIR1" => {
+                if self.address.is_some() || self.shielded_address.is_some() {
+                    return Err(Invalid("Provide only a tFRC20 holder tag").into());
+                }
                 let tag=self.owner_tag_hex.ok_or(Invalid(
                     "non-anonymous public FRC-20 drips are disabled at protocol v5+ (P0-14). Supply owner_tag_hex (32-byte shielded contract tag)"
                 ))?;
@@ -144,9 +166,32 @@ impl TestnetFaucet {
     pub fn new(node: FortNode, cfg: FaucetConfig) -> Self {
         Self {
             cfg: Arc::new(cfg),
+            guard: None,
             node,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             nonce_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub fn with_gist_verification(mut self, path: &std::path::Path) -> Result<Self> {
+        self.guard = Some(Arc::new(gist::Guard::open(path,self.node.chain_id())?));
+        Ok(self)
+    }
+
+    pub(crate) async fn rpc_claim(&self, client: &str, cmd: FaucetCommand) -> Result<serde_json::Value> {
+        let guard = self.guard.as_deref().ok_or_else(|| anyhow!("no faucet verifier"))?;
+        let recipient = cmd.target.recipient()?;
+        if matches!(recipient, Recipient::Token(_)) && self.cfg.fir1_contract.is_none() {
+            return Err(anyhow!("tFRC20 unavailable"));
+        }
+        match (cmd.issue_code, cmd.claim_token, cmd.gist_url) {
+            (true, None, None) => guard.issue(&recipient),
+            (false, Some(token), Some(link)) => {
+                let permit = guard.verify(&recipient, &token, &link).await?;
+                let result = self.dispense(client, recipient, Some(permit)).await?;
+                Ok(serde_json::to_value(result)?)
+            }
+            _ => Err(FaucetRejection::ProofRequired.into()),
         }
     }
 
@@ -158,13 +203,16 @@ impl TestnetFaucet {
             .and_then(|acct| acct.code_hash)
             .map(hex::encode);
         serde_json::json!({
-            "enabled": true,
+            "enabled": self.guard.is_some(),
+            "verification": "github-gist-v1",
+            "code_ttl_seconds": gist::TTL,
+            "github_account_cooldown_seconds": gist::ACCOUNT_SECONDS,
             "network": format!("fortitude-testnet-v{}", env!("CARGO_PKG_VERSION")),
             "version": env!("CARGO_PKG_VERSION"),
             "chain_id": self.node.chain_id(),
             "protocol_version": self.node.active_protocol_params(self.node.latest_height() + 1).protocol_version,
             "shielded_only": self.node.active_protocol_params(self.node.latest_height() + 1).shielded_only,
-            "shielded_faucet_enabled": true,
+            "shielded_faucet_enabled": self.guard.is_some(),
             "public_faucet_disabled": true,
             "shielded_verifier": "winterfell-fri-stark-v2",
             "faucet_address": self.cfg.faucet_key.address().to_bech32m(),
@@ -182,7 +230,14 @@ impl TestnetFaucet {
     }
 
     pub async fn drip(&self, client_ip: &str, req: FaucetRequest) -> Result<FaucetResponse> {
-        match req.recipient()? {
+        // Unmounted, local acceptance fixtures only. The HTTP path always
+        // enters rpc_claim and refuses to run without a persistent guard.
+        if self.guard.is_some() { return Err(FaucetRejection::ProofRequired.into()); }
+        self.dispense(client_ip, req.recipient()?, None).await
+    }
+
+    async fn dispense(&self, client_ip: &str, recipient: Recipient, permit: Option<gist::Permit>) -> Result<FaucetResponse> {
+        match recipient {
             Recipient::Native(pay_addr) => {
                 let target_key = format!("shielded:{}", pay_addr.display_id.to_bech32m());
                 self.check_and_record_cooldown(format!("ip:{client_ip}:FORT_SHIELDED"),target_key)?;
@@ -282,7 +337,7 @@ impl TestnetFaucet {
                     body,
                     witness: TxWitness::Shielded(proof),
                 };
-                let hash = self.submit_or_relay(env).await?;
+                let hash = self.submit_or_relay(env, permit).await?;
                 Ok(FaucetResponse {
                     ok: true,
                     asset: "FORT_SHIELDED".into(),
@@ -390,7 +445,7 @@ impl TestnetFaucet {
                     body,
                     witness: TxWitness::Shielded(proof),
                 };
-                let hash = self.submit_or_relay(tx).await?;
+                let hash = self.submit_or_relay(tx, permit).await?;
                 Ok(FaucetResponse {
                     ok: true,
                     asset: "FRC20".into(),
@@ -404,7 +459,12 @@ impl TestnetFaucet {
         }
     }
 
-    async fn submit_or_relay(&self, tx: TxEnvelope) -> Result<[u8; 32]> {
+    async fn submit_or_relay(&self, tx: TxEnvelope, permit: Option<gist::Permit>) -> Result<[u8; 32]> {
+        match (&self.guard, permit) {
+            (Some(guard), Some(permit)) => guard.check_or_spend(&permit, true).await?,
+            (None, None) => {}
+            _ => return Err(FaucetRejection::ProofRequired.into()),
+        }
         if !self.cfg.upstream_sync_peers.is_empty() {
             let mut last_err = anyhow!("no upstream consensus peer accepted tx");
             for peer in &self.cfg.upstream_sync_peers {

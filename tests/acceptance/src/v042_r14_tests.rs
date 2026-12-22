@@ -1195,50 +1195,22 @@ fn r14_a13_pinned_committee_profile_caps_churn_handover_and_light_client() {
     assert_eq!(active_after_stall, c1_root, "stalled handover MUST keep prior committee unambiguous");
 }
 
-/// `[A14]` Exact Grexie 10-year treasury vesting boundaries (epochs `2,190` and `87,600`),
-/// duplicate release prevention, and beneficiary display ID preservation.
+/// FIP-101 uses millisecond timestamps for each of the four contracts.
 #[test]
-fn r14_a14_vesting_boundaries_2190_87600_duplicate_prevention_and_beneficiary() {
-    const TOTAL_TREASURY_BASE: u128 = 10_000_000u128 * 1_000_000_000_000_000_000u128;
-    const TRANCHES: u64 = 40;
-    const QUARTER_EPOCHS: u64 = 2_190;
-    const FINAL_EPOCH: u64 = QUARTER_EPOCHS * TRANCHES; // 87,600
-    assert_eq!(FINAL_EPOCH, 87_600);
-    let per_tranche: u128 = TOTAL_TREASURY_BASE / (TRANCHES as u128);
-    assert_eq!(per_tranche * (TRANCHES as u128), TOTAL_TREASURY_BASE);
-
-    struct VestingSchedule {
-        released_tranches: BTreeSet<u64>,
-        total_released: u128,
+fn r14_a14_timestamp_vesting_and_pinned_beneficiary() {
+    use fort_state::vesting::{CAPS, TERM_MS, vested};
+    assert_eq!(vested(4,0,0),None);
+    for (index,cap) in CAPS.into_iter().enumerate() {
+        let at=|t|vested(index as u8,1_000,t).unwrap();
+        assert_eq!(at(999),0);
+        assert_eq!(at(1_000),cap/10);
+        assert_eq!(at(1_001),cap/10+(cap-cap/10)/u128::from(TERM_MS));
+        assert!(at(1_001)>at(1_000));
+        assert_eq!(at(1_000+TERM_MS/2),cap*55/100);
+        assert!(at(999+TERM_MS)<cap);
+        assert_eq!(at(1_000+TERM_MS),cap);
+        assert_eq!(at(u64::MAX),cap);
     }
-    impl VestingSchedule {
-        fn claim_at(&mut self, epoch: u64, per_tranche: u128) -> u128 {
-            let unlocked = (epoch / QUARTER_EPOCHS).min(TRANCHES);
-            let mut delta = 0u128;
-            for k in 1..=unlocked {
-                if self.released_tranches.insert(k) {
-                    delta += per_tranche;
-                }
-            }
-            self.total_released += delta;
-            delta
-        }
-    }
-
-    let mut v = VestingSchedule {
-        released_tranches: BTreeSet::new(),
-        total_released: 0,
-    };
-    assert_eq!(v.claim_at(0, per_tranche), 0);
-    assert_eq!(v.claim_at(2_189, per_tranche), 0, "cliff before 2,190 must release 0");
-    assert_eq!(v.claim_at(2_190, per_tranche), per_tranche, "epoch 2,190 unlocks tranche 1");
-    assert_eq!(v.claim_at(2_190, per_tranche), 0, "duplicate release at epoch 2,190 MUST be 0");
-    assert_eq!(v.claim_at(87_599, per_tranche), 38 * per_tranche, "39/40 tranches unlocked by 87,599");
-    assert_eq!(v.claim_at(87_600, per_tranche), per_tranche, "epoch 87,600 unlocks final tranche 40");
-    assert_eq!(v.claim_at(87_600, per_tranche), 0, "duplicate release at 87,600 MUST be 0");
-    assert_eq!(v.claim_at(87_601, per_tranche), 0, "post-vesting release MUST be 0");
-    assert_eq!(v.total_released, TOTAL_TREASURY_BASE);
-
     let recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient().unwrap();
     let expected_display = "fort196v4fpv0k39ghydkq6snxhvu8tnwsqr43zufke2a6afrh5s3kn4s43ahq2";
     assert_eq!(recipient.display_id.to_bech32m(), expected_display);

@@ -1,7 +1,7 @@
 //! HTTP JSON-RPC / REST API server for `fort-node` (`rpc.fort.solid.grexie.com`),
 //! protected by per-IP and authenticated per-API-key bounded concurrency queues returning HTTP `429` on burst.
 
-use crate::faucet::{FaucetRejection, FaucetRequest, TestnetFaucet};
+use crate::faucet::{FaucetRejection, FaucetCommand, TestnetFaucet};
 use crate::node::FortNode;
 use crate::sync::relay_upgrade_vote_to_peer;
 use crate::types::TxEnvelope;
@@ -253,6 +253,7 @@ struct JsonRpcReq {
 struct StatusResponse {
     version: &'static str,
     chain_id: u64,
+    genesis_hash: String,
     protocol_version: u32,
     shielded_only: bool,
     shielded_proposer_tips: bool,
@@ -304,6 +305,8 @@ fn rate_limited(seconds: u64, body: Value) -> Response<Full<Bytes>> {
 
 fn faucet_error(error: anyhow::Error) -> Response<Full<Bytes>> {
     match error.downcast_ref::<FaucetRejection>() {
+        Some(FaucetRejection::ProofRequired) => json_response(
+            StatusCode::FORBIDDEN, json!({"ok":false,"error":error.to_string()})),
         Some(FaucetRejection::Invalid(message)) => json_response(
             StatusCode::BAD_REQUEST, json!({"ok":false,"error":message})),
         Some(FaucetRejection::Cooldown(seconds)) => rate_limited(
@@ -501,17 +504,17 @@ async fn handle_request(
                 );
             }
         };
-        let freq: FaucetRequest = match serde_json::from_slice(&collected) {
+        let freq: FaucetCommand = match serde_json::from_slice(&collected) {
             Ok(v) => v,
-            Err(e) => {
+            Err(_) => {
                 return json_response(
                     StatusCode::BAD_REQUEST,
-                    json!({ "error": format!("invalid faucet request: {e}") }),
+                    json!({ "error": "invalid faucet request" }),
                 );
             }
         };
-        return match faucet.drip(&client_key, freq).await {
-            Ok(resp) => json_response(StatusCode::OK, serde_json::to_value(resp).unwrap()),
+        return match faucet.rpc_claim(&client_key, freq).await {
+            Ok(resp) => json_response(StatusCode::OK, resp),
             Err(e) => faucet_error(e),
         };
     }
@@ -537,6 +540,7 @@ async fn handle_request(
                     serde_json::to_value(StatusResponse {
                         version: env!("CARGO_PKG_VERSION"),
                         chain_id: node.chain_id(),
+                        genesis_hash: hex::encode(node.genesis_hash()),
                         protocol_version: next_params.protocol_version,
                         shielded_only: next_params.shielded_only,
                         shielded_proposer_tips: next_params.shielded_proposer_tips,

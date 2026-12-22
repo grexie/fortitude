@@ -4,6 +4,7 @@
 
 pub mod archive;
 pub mod faucet;
+pub use fort_state::treasury::MAINNET_CHAIN_ID;
 pub mod fee;
 pub mod node;
 pub mod p2p;
@@ -65,7 +66,7 @@ pub use sync::{
 pub use types::{
     compute_list_root, default_genesis_hash, Block, BlockHeader, FeeSponsorAuth, ProposerTipNote,
     PublicTxBody, ShieldedTxBody, StateKey, TxBody, TxEnvelope, TxKind, TxReceipt, TxWitness,
-    CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
+    CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID, FINAL_TESTNET_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
     NATIVE_TRANSFER_FLAT_GAS, SHIELDED_TRANSFER_FLAT_GAS,
 };
 pub use upgrade::{

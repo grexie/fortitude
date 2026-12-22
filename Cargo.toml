@@ -12,6 +12,7 @@ members = [
 ]
 exclude = [
     "examples/counter-contract",
+    "examples/treasury-vesting",
     "examples/fir1-token",
 ]
 

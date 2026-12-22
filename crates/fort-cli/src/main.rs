@@ -667,10 +667,15 @@ async fn main() -> Result<()> {
             chain_id,
         } => {
             let role_norm = role.to_ascii_lowercase();
+            if chain_id == fort_node::MAINNET_CHAIN_ID &&
+                (enable_faucet || faucet_seed_hex.is_some()) {
+                anyhow::bail!("Production chain 4134 prohibits testnet faucet keys and funding");
+            }
             let db_label = db
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| ":memory:".to_string());
+            let claim_db = db.as_ref().map(|path| path.with_added_extension("faucet"));
             let provider: Arc<dyn StateProvider> = match db {
                 Some(path) => {
                     if let Some(parent) = path.parent() {
@@ -1198,7 +1203,9 @@ async fn main() -> Result<()> {
                                 Vec::new()
                             },
                         },
-                    ));
+                    ).with_gist_verification(claim_db.as_deref().ok_or_else(||
+                        anyhow!("--enable-faucet needs --db for durable GitHub account cooldowns")
+                    )?)?);
                 }
             }
 
