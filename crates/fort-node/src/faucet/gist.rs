@@ -385,6 +385,12 @@ impl Guard {
         self.check_or_spend(&permit, false).await?;
         Ok(permit)
     }
+    // Keep seconds compatible with existing journals. Round the starting
+    // instant UP so the next claim cannot be admitted a fraction early.
+    fn account_until(elapsed: Duration) -> u64 {
+        elapsed.as_secs() + u64::from(elapsed.subsec_nanos() != 0) + ACCOUNT_SECONDS
+    }
+
     // Recheck atomically immediately before submission. An ambiguous relay result
     // must leave the claim spent, even on writer restart.
     pub(super) async fn check_or_spend(&self, p: &Permit, spend: bool) -> Result<()> {
@@ -393,7 +399,8 @@ impl Guard {
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut db = db.lock().map_err(|_| anyhow!("faucet store unavailable"))?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let at = now()?;
+            let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
+            let at = elapsed.as_secs();
             if at >= expires || at < expires.saturating_sub(TTL) {
                 return Err(Invalid(INVALID).into());
             }
@@ -412,7 +419,7 @@ impl Guard {
             }
             if spend {
                 tx.execute("DELETE FROM spent WHERE until<=?", [i64::try_from(at)?])?;
-                for (key, until) in [(code, expires), (account, at + ACCOUNT_SECONDS)] {
+                for (key, until) in [(code, expires), (account, Self::account_until(elapsed))] {
                     tx.execute(
                         "INSERT INTO spent(key,until) VALUES(?,?)",
                         rusqlite::params![key.as_slice(), i64::try_from(until)?],
@@ -585,7 +592,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .downcast_ref(),
-            Some(Cooldown(1..=ACCOUNT_SECONDS))
+            Some(Cooldown(n)) if (1..=86_401).contains(n)
         ));
         let native = Recipient::Native(
             fort_crypto::ShieldedWallet::from_master_seed(&[5; 32])
@@ -594,10 +601,35 @@ mod tests {
         );
         let separate = g.permit(&native, 77, &[4; 56], exp);
         g.check_or_spend(&separate, true).await.unwrap();
+        let alternate = Recipient::Native(
+            fort_crypto::ShieldedWallet::from_master_seed(&[7; 32])
+                .unwrap()
+                .payment_address(),
+        );
+        let same_user = g.permit(&alternate, 77, &[6; 56], exp);
+        assert!(matches!(
+            g.check_or_spend(&same_user, true)
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(Cooldown(_))
+        ));
+        let other_user = g.permit(&alternate, 78, &[7; 56], exp);
+        g.check_or_spend(&other_user, true).await.unwrap();
         let stale = g.permit(&sample(), 90, &[5; 56], now().unwrap());
         assert!(g.check_or_spend(&stale, true).await.is_err());
         drop(g);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn full_day_from_reservation_even_at_subsecond_boundary() {
+        assert_eq!(Guard::account_until(Duration::from_secs(100)), 86_500);
+        assert_eq!(Guard::account_until(Duration::new(100, 1)), 86_501);
+        assert_eq!(
+            Guard::account_until(Duration::new(100, 999_999_999)),
+            86_501
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod legacy_mint;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -196,6 +197,9 @@ enum Commands {
         /// Enable rate-limited Testnet Faucet (`FORT` + `FIR1`) on `--role rpc` or `--role full`.
         #[arg(long, default_value_t = false)]
         enable_faucet: bool,
+        /// Operator opt-in on the existing 4080 writer only. Never retries a reserved call.
+        #[arg(long, default_value_t = false)]
+        disable_legacy_mint_4080: bool,
         /// Optional genesis faucet ML-DSA-65 seed hex (64 hex chars) funded at testnet genesis.
         #[arg(long, env = "FORT_FAUCET_SEED_HEX")]
         faucet_seed_hex: Option<String>,
@@ -661,6 +665,7 @@ async fn main() -> Result<()> {
             require_quorum_readiness,
             trusted_proxy_cidrs,
             enable_faucet,
+            disable_legacy_mint_4080,
             faucet_seed_hex,
             fir1_wasm,
             trusted_validators,
@@ -670,6 +675,12 @@ async fn main() -> Result<()> {
             if chain_id == fort_node::MAINNET_CHAIN_ID &&
                 (enable_faucet || faucet_seed_hex.is_some()) {
                 anyhow::bail!("Production chain 4134 prohibits testnet faucet keys and funding");
+            }
+            if disable_legacy_mint_4080 {
+                anyhow::ensure!(chain_id == 4080 && role_norm == "rpc" && require_quorum_readiness
+                    && enable_faucet && db.is_some() && fir1_wasm.is_some()
+                    && faucet_seed_hex.as_ref().is_some_and(|s| !s.trim().is_empty()),
+                    "mint retirement requires the existing durable quorum-checked Chain 4080 writer");
             }
             let db_label = db
                 .as_ref()
@@ -1005,89 +1016,102 @@ async fn main() -> Result<()> {
                 if let Some(wasm_path) = fir1_wasm {
                     let raw = std::fs::read(&wasm_path)?;
                     let prepared = node.vm().prepare_contract(&raw)?;
-                    if is_fresh_genesis {
-                        // Helper to spend the latest unspent shielded treasury note in a canonical V5 STARK tx!
-                        let build_shielded_tx = |target_contract: Option<Address>,
-                                                 deploy_salt: Option<[u8; 32]>,
-                                                 tag_salt: Option<[u8; 32]>,
-                                                 gas_limit: u64,
-                                                 fee: u128,
-                                                 payload: Vec<u8>|
-                         -> Result<TxEnvelope> {
-                            let notes = node.list_notes(0, 1000)?;
-                            let mut chosen = None;
-                            for rec in notes.iter().rev() {
-                                if let Some(n) =
-                                    faucet_shielded.try_open_note(&rec.commitment, &rec.encrypted_note)
-                                {
-                                    let nf = faucet_shielded.nullifier_for(&n);
-                                    if n.value >= fee && !node.provider().has_nullifier(&nf)? {
-                                        chosen = Some((rec.leaf_index, n, nf));
-                                        break;
-                                    }
+                    // Build a zero-value, shielded call using the existing writer in memory.
+                    let build_shielded_tx = |target_contract: Option<Address>,
+                                             deploy_salt: Option<[u8; 32]>,
+                                             tag_salt: Option<[u8; 32]>,
+                                             gas_limit: u64,
+                                             fee: u128,
+                                             payload: Vec<u8>|
+                     -> Result<TxEnvelope> {
+                        let notes = node.list_notes(0, 1000)?;
+                        let mut chosen = None;
+                        for rec in notes.iter().rev() {
+                            if let Some(n) =
+                                faucet_shielded.try_open_note(&rec.commitment, &rec.encrypted_note)
+                            {
+                                let nf = faucet_shielded.nullifier_for(&n);
+                                if n.asset_id == NATIVE_FORT_ASSET_ID && n.value >= fee && !node.provider().has_nullifier(&nf)? {
+                                    chosen = Some((rec.leaf_index, n, nf));
+                                    break;
                                 }
                             }
-                            let (leaf_idx, spend_note, nf0) =
-                                chosen.ok_or_else(|| anyhow!("missing unspent genesis treasury note"))?;
-                            let merkle_path = node
-                                .note_merkle_path(leaf_idx)?
-                                .ok_or_else(|| anyhow!("missing Merkle path for leaf {leaf_idx}"))?;
-                            let anchor_root = node.state_roots()?.note_root;
-                            let change = spend_note.value - fee;
-                            let (out_change, enc_change) = EncryptedNote::seal(
-                                &faucet_shielded.payment_address(),
-                                change,
-                                NATIVE_FORT_ASSET_ID,
-                                b"genesis-bootstrap-change",
-                            )?;
-                            let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
-                            let (dummy_sw, nf1) = faucet_shielded.dummy_spend()?;
-                            let val_blinding = random_bytes::<32>()?;
-                            let val_cm = compute_value_commitment(0, &val_blinding);
-                            let scope_addr = target_contract.unwrap_or(Address::ZERO);
-                            let caller_tag = faucet_shielded.derive_caller_tag(&scope_addr, tag_salt);
-                            let body = TxBody {
-                                chain_id: node.chain_id(),
-                                gas_limit,
-                                gas_price: 100,
-                                read_set: vec![],
-                                write_set: vec![],
-                                kind: TxKind::Shielded(ShieldedTxBody {
-                                    anchor_root,
-                                    nullifiers: vec![nf0, nf1],
-                                    output_commitments: vec![
-                                        out_change.commitment(),
-                                        out_decoy.commitment(),
-                                    ],
-                                    encrypted_notes: vec![enc_change, enc_decoy],
-                                    attached_value_commitment: val_cm,
-                                    disclosed_value: None,
-                                    fee,
-                                    caller_tag,
-                                    target_contract,
-                                    deploy_salt,
-                                    payload,
-                                    fee_sponsor: None,
-                                }),
-                            };
-                            let pub_inputs = body
-                                .shielded_public_inputs(node.genesis_hash())
-                                .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
-                            let proof = StarkShieldedEngine::prove(
-                                &faucet_shielded,
-                                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                                &[out_change, out_decoy],
-                                0,
-                                &val_blinding,
-                                tag_salt,
-                                &pub_inputs,
-                            )?;
-                            Ok(TxEnvelope {
-                                body,
-                                witness: TxWitness::Shielded(proof),
-                            })
+                        }
+                        let (leaf_idx, spend_note, nf0) =
+                            chosen.ok_or_else(|| anyhow!("missing unspent genesis treasury note"))?;
+                        let merkle_path = node
+                            .note_merkle_path(leaf_idx)?
+                            .ok_or_else(|| anyhow!("missing Merkle path for leaf {leaf_idx}"))?;
+                        let anchor_root = node.state_roots()?.note_root;
+                        let change = spend_note.value - fee;
+                        let (out_change, enc_change) = EncryptedNote::seal(
+                            &faucet_shielded.payment_address(),
+                            change,
+                            NATIVE_FORT_ASSET_ID,
+                            b"genesis-bootstrap-change",
+                        )?;
+                        let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
+                        let (dummy_sw, nf1) = faucet_shielded.dummy_spend()?;
+                        let val_blinding = random_bytes::<32>()?;
+                        let val_cm = compute_value_commitment(0, &val_blinding);
+                        let scope_addr = target_contract.unwrap_or(Address::ZERO);
+                        let caller_tag = faucet_shielded.derive_caller_tag(&scope_addr, tag_salt);
+                        let body = TxBody {
+                            chain_id: node.chain_id(),
+                            gas_limit,
+                            gas_price: 100,
+                            read_set: vec![],
+                            write_set: vec![],
+                            kind: TxKind::Shielded(ShieldedTxBody {
+                                anchor_root,
+                                nullifiers: vec![nf0, nf1],
+                                output_commitments: vec![
+                                    out_change.commitment(),
+                                    out_decoy.commitment(),
+                                ],
+                                encrypted_notes: vec![enc_change, enc_decoy],
+                                attached_value_commitment: val_cm,
+                                disclosed_value: None,
+                                fee,
+                                caller_tag,
+                                target_contract,
+                                deploy_salt,
+                                payload,
+                                fee_sponsor: None,
+                            }),
                         };
+                        let pub_inputs = body
+                            .shielded_public_inputs(node.genesis_hash())
+                            .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
+                        let proof = StarkShieldedEngine::prove(
+                            &faucet_shielded,
+                            &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                            &[out_change, out_decoy],
+                            0,
+                            &val_blinding,
+                            tag_salt,
+                            &pub_inputs,
+                        )?;
+                        Ok(TxEnvelope {
+                            body,
+                            witness: TxWitness::Shielded(proof),
+                        })
+                    };
 
+                    if disable_legacy_mint_4080 {
+                        let addr = Address::derive_contract(
+                            &deploy_caller_tag, &genesis_deploy_salt, &prepared.code_hash,
+                        );
+                        if legacy_mint::pending(&node, &faucet_shielded, addr)? {
+                            let journal = claim_db.as_deref().context("missing writer journal")?;
+                            anyhow::ensure!(journal.is_file(), "missing existing writer journal");
+                            let tx = build_shielded_tx(
+                                Some(addr), None, None, 2_000_000, legacy_mint::FEE, legacy_mint::payload(),
+                            )?;
+                            legacy_mint::submit_once(&tx, journal, &peers[0]).await?;
+                        }
+                    }
+                    if is_fresh_genesis {
                         // 1. Deploy FRC-20 contract anonymously via Winterfell PQ FRI STARK tx!
                         let deploy_tx = build_shielded_tx(
                             None,
@@ -1144,15 +1168,12 @@ async fn main() -> Result<()> {
                                 );
                             }
 
-                            // 3. Configure separate non-standard Testnet Faucet extension via shielded STARK call!
+                            // 3. Disable the optional mint on fresh testnets. Verified claims use transfers.
                             let mut cfg_pl = Vec::with_capacity(44);
                             cfg_pl.extend_from_slice(&fort_crypto::fip4_selector(
                                 "configureFaucet(uint256,u64)",
                             ));
-                            cfg_pl.extend_from_slice(
-                                &1_000_000_000_000_000_000_000u128.to_le_bytes(),
-                            );
-                            cfg_pl.extend_from_slice(&[0u8; 16]); // 1,000 tFRC20 (18 decimals, uint256 LE)
+                            cfg_pl.extend_from_slice(&[0u8; 32]); // zero uint256 disables faucetDrip
                             cfg_pl.extend_from_slice(&2u64.to_le_bytes());
                             let cfg_tx = build_shielded_tx(
                                 Some(addr),
@@ -1198,7 +1219,7 @@ async fn main() -> Result<()> {
                         node.clone(),
                         FaucetConfig {
                             faucet_key: faucet_kp,
-                            fort_drip_amount: 10_000_000_000_000_000_000, // 10 FORT (18 decimals)
+                            fort_drip_amount: fort_node::faucet::MAX_FORT_DRIP,
                             fir1_contract: fir1_addr,
                             cooldown: Duration::from_secs(30),
                             upstream_sync_peers: if role_norm == "rpc" {

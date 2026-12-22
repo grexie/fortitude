@@ -973,6 +973,25 @@ fn moving_peer_reconciles_only_the_verified_prefix() {
     assert_eq!(reconciliation_prefix(&h, 0, 8, 2), None);
 }
 
+// Keep import failures visible without logging peer URLs, certificate contents
+// or a warning per certificate on every 500 ms reconciliation tick.
+fn import_history(node: &FortNode, cert: FinalityCertificate) -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST_LOG: Mutex<Option<Instant>> = Mutex::new(None);
+    let height = cert.height;
+    if let Err(error) = node.import_verified_finality_certificate(cert) {
+        if let Ok(mut last) = LAST_LOG.lock() {
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                tracing::warn!(height, %error, "rejected historical certificate");
+                *last = Some(Instant::now());
+            }
+        }
+        return false;
+    }
+    true
+}
+
 /// Resumable, gap-aware, bounded historical finality certificate replication from agreeing
 /// consensus peers (`[A02]`, `[A07]`):
 /// - Persists per-peer sweep cursors inside `ChainMeta.cert_sync_peer_cursors` (survives restarts
@@ -1018,7 +1037,7 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                 if c.height > max_h {
                     max_h = c.height;
                 }
-                let _ = node.import_verified_finality_certificate(c);
+                import_history(node, c);
             }
             if max_h > prev_after {
                 after = max_h;
@@ -1133,19 +1152,15 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                         idx += 1;
                         continue;
                     }
-                    let mut progressed = false;
                     for c in certs {
                         let ch = c.height;
-                        if node.import_verified_finality_certificate(c).is_ok() {
+                        if import_history(node, c) {
                             local_window.insert(ch);
-                            if ch >= target_h {
-                                progressed = true;
-                            }
                         }
                     }
-                    if !progressed {
-                        idx += 1;
-                    }
+                    // A later valid certificate cannot repair the target. Avoid
+                    // spending the entire tick on the same gap and starving peers.
+                    idx += 1;
                 }
 
                 if aborted_mid_page {
