@@ -9,3 +9,16 @@ interface kv {
     /// Deletes `key` in the current transaction overlay (reverted on trap/OutOfFuel).
     delete: func(key: list<u8>);
 }
+
+/// Draft V7. Keys, fixed values and mapping inputs are exactly 32 bytes.
+/// Slot keys are contract-local. Integer words use big-endian byte order.
+interface slots {
+    load: func(key: list<u8>) -> list<u8>;
+    store: func(key: list<u8>, value: list<u8>);
+    /// Solidity short and long bytes. FIP-4 values are at most 65535 bytes.
+    load-bytes: func(key: list<u8>) -> list<u8>;
+    store-bytes: func(key: list<u8>, value: list<u8>);
+    /// Transaction-local event. Only successful receipts retain records.
+    emit-event: func(data: list<u8>);
+    mapping-slot: func(key: list<u8>, parent: list<u8>) -> list<u8>;
+}

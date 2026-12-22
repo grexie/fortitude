@@ -11,7 +11,16 @@
 pub mod abi;
 pub mod ast;
 pub mod codegen;
+pub mod layout;
 pub mod lexer;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum StorageTarget {
+    /// Reproduce the pre-V7 byte layout for existing contracts and Chain 4080.
+    Legacy,
+    /// Draft V7, for new deployments only.
+    Slots,
+}
 pub mod parser;
 
 use abi::{build_contract_abi, ContractAbi};
@@ -20,6 +29,7 @@ use solid_pkg::SolidArtifact;
 
 #[derive(Debug, Clone)]
 pub struct CompileOutput {
+    pub layout: Vec<layout::Field>,
     pub contract_name: String,
     pub wat: String,
     pub component_wasm: Vec<u8>,
@@ -33,6 +43,14 @@ pub struct CompileOutput {
 /// If `contract_name` is `None`, compiles the last `contract` declared in the source file
 /// (matching `solc` convention when interfaces precede the concrete contract).
 pub fn compile_source(src: &str, contract_name: Option<&str>) -> Result<CompileOutput> {
+    compile_for(src, contract_name, StorageTarget::Legacy)
+}
+
+pub fn compile_for(
+    src: &str,
+    contract_name: Option<&str>,
+    target: StorageTarget,
+) -> Result<CompileOutput> {
     let unit = parser::parse(src)?;
     let contract = match contract_name {
         Some(name) => unit
@@ -48,12 +66,23 @@ pub fn compile_source(src: &str, contract_name: Option<&str>) -> Result<CompileO
 
     abi::verify_interface_conformance(&unit, contract)?;
     let abi = build_contract_abi(&unit, contract);
-    let gen = codegen::generate_component(&unit, contract)?;
+    let layout = if target == StorageTarget::Slots {
+        layout::words(contract)?
+    } else {
+        vec![]
+    };
+    let gen = codegen::generate_for(&unit, contract, target, &layout)?;
     let solid_bytes =
         SolidArtifact::build_from_bytes(&gen.component_wasm, &contract.name, None, None)?
             .to_bytes()?;
 
+    if target == StorageTarget::Slots
+        && (gen.component_wasm.len() > 65536 || solid_bytes.len() > 65536)
+    {
+        anyhow::bail!("draft V7 deployment exceeds 65,536 bytes");
+    }
     Ok(CompileOutput {
+        layout,
         contract_name: contract.name.clone(),
         wat: gen.wat,
         component_wasm: gen.component_wasm,
@@ -66,8 +95,10 @@ pub fn compile_source(src: &str, contract_name: Option<&str>) -> Result<CompileO
 mod tests {
     use super::*;
     use fort_crypto::fip4_selector;
-    use fort_node::{FortNode, NodeConfig, PublicTxBody, TxBody, TxEnvelope, TxKind, DEFAULT_CHAIN_ID};
     use fort_crypto::{PqKeypair, SigAlg};
+    use fort_node::{
+        FortNode, NodeConfig, PublicTxBody, TxBody, TxEnvelope, TxKind, DEFAULT_CHAIN_ID,
+    };
     use fort_state::MemoryStateProvider;
     use fort_vm::FortVm;
     use std::sync::Arc;
@@ -207,14 +238,18 @@ contract FRC20 is IFRC20, IFRC165 {
         .unwrap();
         node.submit_tx(deploy).unwrap();
         let b1 = node.produce_block_now().await.unwrap();
-        let contract = b1.receipts[0].deployed_contract.expect("deployed FRC20.for");
+        let contract = b1.receipts[0]
+            .deployed_contract
+            .expect("deployed FRC20.for");
 
         let alice_tag = fort_crypto::derive_public_caller_tag(&alice.address(), &contract);
         let bob_tag = fort_crypto::derive_public_caller_tag(&bob.address(), &contract);
 
         // 2. Call constructor `init(string,string,u8,string,uint256,tag32)` with 1,000 * 10^18 initial supply!
         let mut init_pl = Vec::new();
-        init_pl.extend_from_slice(&fip4_selector("init(string,string,u8,string,uint256,tag32)"));
+        init_pl.extend_from_slice(&fip4_selector(
+            "init(string,string,u8,string,uint256,tag32)",
+        ));
         for s in ["Forlica Token", "FORC"] {
             init_pl.extend_from_slice(&(s.len() as u16).to_le_bytes());
             init_pl.extend_from_slice(s.as_bytes());
@@ -248,7 +283,11 @@ contract FRC20 is IFRC20, IFRC165 {
         .unwrap();
         node.submit_tx(tx_init).unwrap();
         let b2 = node.produce_block_now().await.unwrap();
-        assert!(b2.receipts[0].success, "init failed: {}", b2.receipts[0].status);
+        assert!(
+            b2.receipts[0].success,
+            "init failed: {}",
+            b2.receipts[0].status
+        );
 
         // 3. Transfer 250 * 10^18 from Alice to Bob using `transfer(tag32,uint256)` (`0x3b1f033a`)!
         let transfer_amt: u128 = 250_000_000_000_000_000_000;
@@ -277,7 +316,11 @@ contract FRC20 is IFRC20, IFRC165 {
         .unwrap();
         node.submit_tx(tx_xfer).unwrap();
         let b3 = node.produce_block_now().await.unwrap();
-        assert!(b3.receipts[0].success, "transfer failed: {}", b3.receipts[0].status);
+        assert!(
+            b3.receipts[0].success,
+            "transfer failed: {}",
+            b3.receipts[0].status
+        );
         assert_eq!(b3.receipts[0].output, vec![1u8]);
 
         // 4. Query `supportsInterface(0xb03c3088)`, `name()`, `decimals()`, `iconUrl()`, and `balanceOf(bob)`!
@@ -317,7 +360,11 @@ contract FRC20 is IFRC20, IFRC165 {
             node.submit_tx(q).unwrap();
         }
         let b4 = node.produce_block_now().await.unwrap();
-        assert_eq!(b4.receipts[0].output, vec![1u8], "FRC-165 must return true for 0xb03c3088");
+        assert_eq!(
+            b4.receipts[0].output,
+            vec![1u8],
+            "FRC-165 must return true for 0xb03c3088"
+        );
         assert_eq!(&b4.receipts[1].output[2..], b"Forlica Token");
         assert_eq!(b4.receipts[2].output, vec![18u8]);
         assert_eq!(&b4.receipts[3].output[2..], icon.as_bytes());
@@ -388,7 +435,10 @@ contract FakeToken is IFRC20 {
 }
 "#;
         let err = compile_source(incomplete, None).unwrap_err().to_string();
-        assert!(err.contains("transfer(tag32,uint256)"), "unexpected error: {err}");
+        assert!(
+            err.contains("transfer(tag32,uint256)"),
+            "unexpected error: {err}"
+        );
 
         // [P1-11] Dynamic array `uint256[]` parameter & return MUST compile to valid integer-only `.solid`!
         let batch_src = r#"

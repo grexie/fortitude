@@ -1445,7 +1445,7 @@ impl FortNode {
             block.header.proposer,
             &envs,
             self.provider.clone(),
-            &self.vm,
+            &self.vm.for_protocol(active_params.protocol_version),
             &fm_snapshot,
             active_params.max_tx_gas,
             allow_shielded,
@@ -1597,6 +1597,7 @@ impl FortNode {
         };
         let res = self
             .vm
+            .for_protocol(self.active_protocol_params(height).protocol_version)
             .execute_contract(
                 code_hash,
                 &code_bytes,
@@ -2068,7 +2069,7 @@ impl FortNode {
             proposer,
             &drained,
             self.provider.clone(),
-            &self.vm,
+            &self.vm.for_protocol(active_params.protocol_version),
             &fm_snapshot,
             active_params.max_tx_gas,
             allow_shielded,
@@ -2323,7 +2324,7 @@ impl FortNode {
             block.header.proposer,
             &envs,
             provider,
-            vm,
+            &vm.for_protocol(active_params.protocol_version),
             fee_market,
             active_params.max_tx_gas,
             allow_shielded,

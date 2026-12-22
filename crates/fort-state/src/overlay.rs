@@ -261,7 +261,8 @@ impl TxOverlay {
         Ok(())
     }
 
-    fn check_write_allowed(&self, key: &[u8]) -> Result<()> {
+    /// Check even a no-op SSTORE against the scheduler's declared footprint.
+    pub fn check_write_allowed(&self, key: &[u8]) -> Result<()> {
         if let AccessScope::Restricted { writes, .. } = &self.access_scope {
             if !writes.contains(key) {
                 bail!(
@@ -279,6 +280,13 @@ impl TxOverlay {
             return Ok(v.clone());
         }
         self.snapshot.get_storage(&self.contract, key)
+    }
+
+    /// A slot restored to its pre-call value no longer needs a persistent write.
+    pub fn discard_write(&mut self, key: &[u8]) -> Result<()> {
+        self.check_write_allowed(key)?;
+        self.writes.remove(key);
+        Ok(())
     }
 
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {

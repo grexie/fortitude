@@ -24,7 +24,7 @@ All numeric types align 1-for-1 with `solid:crypto/types` and `FIP-4`:
 | `bytes32` | `bytes32` | 32B raw | SHA3-256 / BLAKE3 hashes & commitments |
 | `tag32` | `tag32` | 32B raw | Privacy-preserving contract-scoped caller identity (`msg.sender`) |
 | `string` / `bytes` | `string` / `bytes` | `u16` LE len + UTF-8/raw | Dynamic data |
-| `mapping(K => V)` | *(KV storage)* | `for:m:<name>:<key>` | Single & nested persistent mappings |
+| `mapping(K => V)` | Persistent state | Target-specific | Single and nested mappings |
 
 Floating-point literals (`1.5`) and floating-point types (`f32`, `f64`, `float`, `double`, `fixed`) are **rejected at lex time** and again by `FortVm`'s integer-only validation gate. All `uint256` arithmetic (`+`, `-`, `*`, `/`, `%`) uses **checked overflow/underflow/div-by-zero** semantics that revert atomically.
 
@@ -34,7 +34,7 @@ Floating-point literals (`1.5`) and floating-point types (`f32`, `f64`, `float`,
 - `block.timestamp` (`uint64`): Maps to `solid:chain-ctx/context::block-timestamp()`.
 - `gasleft()` (`uint64`): Maps to `solid:chain-ctx/context::gas-remaining()`.
 - `sha3(x)` (`bytes32`): Maps to `solid:crypto-pq/primitives::sha3256(x)`.
-- `require(cond, "reason")` / `revert("reason")`: Atomically rolls back all `solid:chain-state/kv` writes and returns `Err("reason")`.
+- `require(cond, "reason")` / `revert("reason")`: Atomically rolls back storage writes and pending events and returns `Err("reason")`.
 - **Automatic FRC-165 Introspection:** Declaring `contract MyToken is IFRC20, IFRC165` automatically synthesizes `supportsInterface(bytes4)` (`0x80ada41b`) returning `true` for `0x80ada41b` and every declared interface's exact XOR ID (e.g. `0xb03c3088`).
 
 ## 4. `forc` CLI Usage
@@ -51,3 +51,30 @@ forc selectors examples/forlica/FRC20.for
 # Emit FIP-4 JSON ABI to stdout
 forc abi examples/forlica/FRC20.for
 ```
+
+## 5. Storage targets
+
+Chain 4080 runs V6. Use the default `--storage legacy` to reproduce deployed bytecode and the existing FRC-20 and FIP-108 key layouts. The following command builds a **new draft V7 contract** for isolated testing.
+
+```bash
+forc build examples/forlica/FRC20.for --storage slots --layout frc20.layout.json \
+  --out frc20.v7.wasm --solid frc20.v7.solid --abi frc20.v7.abi.json
+```
+
+The Rust entry point is `compile_for(source, name, StorageTarget::Slots)`. The legacy `compile_source` API is unchanged. Both targets expose identical FIP-4 call parameters, returns and selectors. The V7 compiler bounds the component and packaged deployment at 65,536 bytes each. There is no aggregate mapping size, holder count or contract data quota. Per-call fuel, access declarations and field encodings still apply.
+
+### Layout and upgrades
+
+The slot target imports only `solid:chain-state/slots@0.1.0` for state. A missing word reads as zero and storing zero removes the entry. The Wasm runtime meters first and subsequent accesses, and caps successful refunds at 20% of gross VM fuel. This is a storage model for Solid Wasm. It does not execute EVM bytecode.
+
+The layout file lists fields in declaration order. Slot numbering starts at zero. Consecutive fixed fields share a 32-byte word when they fit. Offsets count bytes from the least significant end. Values are big-endian integers or raw 32-byte tags and byte strings. FIP-4 integers on the call wire remain little-endian. Each mapping and dynamic byte field begins a fresh word. The all-ones slot is reserved for the one-time constructor flag. Keep every existing field's type, base and offset stable. Append new fields only after comparing both layouts. A KV contract needs an explicit successor and verified state migration.
+
+For a fixed-width mapping key and parent word, compute `keccak256(encodedKey || parent)`. Unsigned integers are zero-extended, signed keys are sign-extended, and bytes4 keys are right-padded. Use the result as the parent of the next key in a nested mapping. Dynamic keys and array state are rejected. This hash is distinct from FIP-4 SHA3-256 selectors.
+
+Strings and bytes use the [Solidity short and long layout](https://docs.soliditylang.org/en/latest/internals/layout_in_storage.html#bytes-and-string). At most 31 bytes go into the high end of the word, with twice the byte count at the low end. Longer values store twice the byte count plus one. Data begins at `keccak256(parent)` and spans successive words. Shrinking clears obsolete words. The FIP-4 length prefix allows 65,535 bytes per value and fuel can impose a smaller practical limit. Each touched word is metered and subject to the declared access scope.
+
+### Receipt events
+
+V7 slot contracts emit ordered public event records into successful receipts. The VM charges 375 fuel plus 8 per byte. It permits at most 64 nonempty events totaling 4,096 bytes per transaction. A failed call discards both events and writes. This removes the growing per-transfer event mapping from new token contracts. Token balances and allowances still occupy storage.
+
+Eventless receipts omit `events` and retain the exact `fort:rcpt:v2:` digest. For a receipt with events use `fort:rcpt:v3:`, the same field order through the length-prefixed output, then a little-endian u32 count and a little-endian u32 length followed by the raw bytes of each event in order. The receipt commitment binds both event contents and boundaries. Use a V7-aware client for these receipts.

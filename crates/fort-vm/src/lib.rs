@@ -10,6 +10,7 @@
 //! - Atomic revert-on-trap & revert-on-OutOfFuel semantics while preserving exact `fuel_consumed`
 
 pub mod host;
+pub mod slots;
 
 pub use host::{
     ChainCallContext, ContractCallState, FortHostExtension, MAX_RETURN_DATA_BYTES,
@@ -67,22 +68,25 @@ struct CachedContract {
     cwasm_bytes: Vec<u8>,
 }
 
+// A compiled V7 component must never make a new import linkable in V6 replay.
+type CacheKey = ([u8; 32], bool);
+
 #[derive(Default)]
 struct BoundedContractCache {
-    map: HashMap<[u8; 32], Arc<CachedContract>>,
-    order: VecDeque<[u8; 32]>,
+    map: HashMap<CacheKey, Arc<CachedContract>>,
+    order: VecDeque<CacheKey>,
 }
 
 impl BoundedContractCache {
-    fn get(&self, key: &[u8; 32]) -> Option<Arc<CachedContract>> {
+    fn get(&self, key: &CacheKey) -> Option<Arc<CachedContract>> {
         self.map.get(key).cloned()
     }
 
-    fn contains(&self, key: &[u8; 32]) -> bool {
+    fn contains(&self, key: &CacheKey) -> bool {
         self.map.contains_key(key)
     }
 
-    fn insert(&mut self, key: [u8; 32], val: Arc<CachedContract>) {
+    fn insert(&mut self, key: CacheKey, val: Arc<CachedContract>) {
         if !self.map.contains_key(&key) {
             while self.map.len() >= MAX_CACHED_CONTRACTS {
                 if let Some(oldest) = self.order.pop_front() {
@@ -119,6 +123,8 @@ impl VmStatus {
 /// Complete deterministic execution result returned by `FortVm::execute_contract`.
 #[derive(Debug, Clone)]
 pub struct VmExecutionResult {
+    /// Successful V7 receipt events in emission order, never contract state.
+    pub events: Vec<Vec<u8>>,
     pub status: VmStatus,
     pub fuel_consumed: u64,
     /// `Some(batch)` iff `status.is_success()`, `None` on revert / trap / OutOfFuel.
@@ -133,6 +139,7 @@ pub struct FortVm {
     engine: SolidEngine,
     supervisor: Supervisor,
     host_ext: FortHostExtension,
+    slot_storage: bool,
     max_bytecode_bytes: usize,
     slot_semaphore: Arc<Semaphore>,
     cache: Arc<RwLock<BoundedContractCache>>,
@@ -165,6 +172,7 @@ impl FortVm {
             engine,
             supervisor,
             host_ext,
+            slot_storage: false,
             max_bytecode_bytes,
             slot_semaphore: Arc::new(Semaphore::new(pool_slots)),
             cache: Arc::new(RwLock::new(BoundedContractCache::default())),
@@ -177,6 +185,14 @@ impl FortVm {
             StateFuelSchedule::default(),
             PqFuelSchedule::default(),
         )
+    }
+
+    /// Node callers derive the version from the consensus schedule for this block.
+    /// A cheap view shares the engine, bounded cache and concurrency semaphore.
+    pub fn for_protocol(&self, version: u32) -> Self {
+        let mut vm = self.clone();
+        vm.slot_storage = version >= 7;
+        vm
     }
 
     pub fn engine(&self) -> &SolidEngine {
@@ -259,7 +275,7 @@ impl FortVm {
         code_hash: [u8; 32],
         component_bytes: &[u8],
     ) -> Result<Arc<CachedContract>> {
-        if let Some(existing) = self.cache.read().unwrap().get(&code_hash) {
+        if let Some(existing) = self.cache.read().unwrap().get(&(code_hash, self.slot_storage)) {
             return Ok(existing);
         }
 
@@ -279,10 +295,20 @@ impl FortVm {
                 .context("failed to deserialize .cwasm artifact")?
         };
 
-        let linker = self
+        let mut linker = self
             .supervisor
             .build_chain_linker()
             .context("failed to build zero-ambient-authority chain linker")?;
+        if self.slot_storage {
+            let ty = hot_component.component_type();
+            let imports = || ty.imports(self.engine.engine()).map(|(name, _)| name);
+            if imports().any(|name| name == slots::INTERFACE) {
+                if imports().any(|name| name.split('@').next() == Some("solid:chain-state/kv")) {
+                    bail!("a slot contract cannot also import legacy key-value storage");
+                }
+                slots::link(&mut linker)?;
+            }
+        }
         let instance_pre = linker.instantiate_pre(&hot_component).map_err(|e| {
             anyhow::anyhow!("failed to pre-instantiate component against chain host interfaces: {e}")
         })?;
@@ -291,12 +317,12 @@ impl FortVm {
             instance_pre,
             cwasm_bytes,
         });
-        self.cache.write().unwrap().insert(code_hash, entry.clone());
+        self.cache.write().unwrap().insert((code_hash, self.slot_storage), entry.clone());
         Ok(entry)
     }
 
     pub fn is_cached(&self, code_hash: &[u8; 32]) -> bool {
-        self.cache.read().unwrap().contains(code_hash)
+        self.cache.read().unwrap().contains(&(*code_hash, self.slot_storage))
     }
 
     /// Executes a deployed contract deterministically in an isolated pooled Wasmtime slot,
@@ -327,6 +353,9 @@ impl FortVm {
             .supervisor
             .build_chain_store(gas_limit, |state| {
                 state.insert_extension(ContractCallState { ctx, overlay });
+                if self.slot_storage {
+                    state.insert_extension(slots::Journal::default());
+                }
             })
             .context("failed to build isolated chain store")?;
 
@@ -365,6 +394,7 @@ impl FortVm {
                             MAX_RETURN_DATA_BYTES
                         )),
                         fuel_consumed,
+                        events: vec![],
                         write_batch: None,
                         emitted_value_total: 0,
                     });
@@ -384,9 +414,14 @@ impl FortVm {
                     ),
                 );
                 let (batch, emitted_value_total) = overlay.into_write_batch();
+                // Refund only successful calls. It never increases executable fuel.
+                let refund = store.data().get_extension::<slots::Journal>()
+                    .map_or(0, |journal| journal.refund(fuel_consumed));
                 Ok(VmExecutionResult {
+                    events: store.data_mut().get_extension_mut::<slots::Journal>()
+                        .map(|j| std::mem::take(&mut j.events)).unwrap_or_default(),
                     status: VmStatus::Success(output),
-                    fuel_consumed,
+                    fuel_consumed: fuel_consumed - refund,
                     write_batch: Some(batch),
                     emitted_value_total,
                 })
@@ -394,6 +429,7 @@ impl FortVm {
             Ok(Err(reason)) => Ok(VmExecutionResult {
                 status: VmStatus::Reverted(reason),
                 fuel_consumed,
+                events: vec![],
                 write_batch: None,
                 emitted_value_total: 0,
             }),
@@ -416,6 +452,7 @@ impl FortVm {
                 Ok(VmExecutionResult {
                     status,
                     fuel_consumed,
+                    events: vec![],
                     write_batch: None,
                     emitted_value_total: 0,
                 })

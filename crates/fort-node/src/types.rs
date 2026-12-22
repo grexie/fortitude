@@ -570,13 +570,16 @@ pub struct TxReceipt {
     pub priority_tip: u128,
     pub deployed_contract: Option<Address>,
     pub output: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<Vec<u8>>,
 }
 
 impl TxReceipt {
     /// Canonical binary SHA3-256 digest of this receipt (`[L-03]`).
     pub fn digest(&self) -> [u8; 32] {
         let mut buf = Vec::with_capacity(192 + self.status.len() + self.output.len());
-        buf.extend_from_slice(b"fort:rcpt:v2:");
+        // Preserve every pre-V7 receipt byte. Only new eventful receipts use v3.
+        buf.extend_from_slice(if self.events.is_empty() { b"fort:rcpt:v2:" } else { b"fort:rcpt:v3:" });
         buf.extend_from_slice(&self.tx_hash);
         buf.extend_from_slice(&self.block_height.to_le_bytes());
         buf.extend_from_slice(&self.tx_index.to_le_bytes());
@@ -594,6 +597,10 @@ impl TxReceipt {
             None => buf.push(0),
         }
         push_bytes(&mut buf, &self.output);
+        if !self.events.is_empty() {
+            buf.extend_from_slice(&(self.events.len() as u32).to_le_bytes());
+            for event in &self.events { push_bytes(&mut buf, event); }
+        }
         sha3_256(&buf)
     }
 }

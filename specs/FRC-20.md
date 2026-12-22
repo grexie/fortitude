@@ -60,7 +60,7 @@ Compile the full reference implementation with `forc build examples/forlica/FRC2
 |---|---|---|
 | `0x012306a7` | `init(string,string,u8,string,uint256,tag32)` | `name`, `symbol`, `decimals`, `iconUrl` (SVG URL), `initialSupply: uint256`, `initialHolder: tag32` |
 
-`init` MUST revert if the contract has already been initialized (`m:init` key present).
+`init` MUST revert if the contract has already been initialized (legacy `m:init` or the V7 initialization word).
 
 ## Canonical Storage Layout (`solid:chain-state/kv`)
 Direct RPC storage proofs (`GET /storage/{contract}/{key_hex}`) allow wallets to verify token metadata and `uint256` balances without executing a transaction:
@@ -75,6 +75,10 @@ Direct RPC storage proofs (`GET /storage/{contract}/{key_hex}`) allow wallets to
 | `m:supply` | 32-byte `uint256` LE total supply |
 | `b:` \|\| `owner_tag (32B)` | 32-byte `uint256` LE balance |
 | `a:` \|\| `owner_tag (32B)` \|\| `spender_tag (32B)` | 32-byte `uint256` LE allowance |
+
+## Draft V7 reference layout
+
+For a new deployment of the reference example built with [Forlica slots](FORLICA.md), slots 0 to 6 hold name, symbol, decimals, icon URL, total supply, owner and frozen status in that order. Balances use `keccak256(ownerTag || word(7))`. Allowances use `keccak256(spenderTag || keccak256(ownerTag || word(8)))`. A word is 32 bytes, with integers in big-endian order. Zero clears an entry. The all-ones word identifies the constructor flag. Events are in receipts. An existing KV token keeps its original storage and wallet proof keys. A token's own layout manifest controls direct storage lookups. The public getter ABI works across both targets.
 
 ## Security & Conservation Invariants
 1. All `uint256` additions/subtractions MUST use checked 256-bit arithmetic; overflow or underflow MUST revert atomically.

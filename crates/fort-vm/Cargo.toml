@@ -11,6 +11,7 @@ fort-crypto.workspace = true
 fort-state.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha3.workspace = true
 solid-core.workspace = true
 solid-pkg.workspace = true
 tokio.workspace = true

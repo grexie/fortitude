@@ -1,6 +1,7 @@
 use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const SMT_LEAF_DOMAIN: &[u8] = b"fort:smt:leaf:v2:";
 const SMT_NODE_DOMAIN: &[u8] = b"fort:smt:node:v2:";
@@ -74,6 +75,8 @@ pub fn smt_value_hash(raw_val: &[u8]) -> [u8; 32] {
     sha3_256(&buf)
 }
 
+// A preview shares immutable siblings with committed state. Only nodes on
+// the changed path need fresh hashes. This does not affect proof encoding.
 #[derive(Debug, Clone)]
 enum SmtNode {
     Empty,
@@ -83,8 +86,8 @@ enum SmtNode {
         hash: [u8; 32],
     },
     Internal {
-        left: Box<SmtNode>,
-        right: Box<SmtNode>,
+        left: Arc<SmtNode>,
+        right: Arc<SmtNode>,
         hash: [u8; 32],
     },
 }
@@ -151,16 +154,16 @@ impl SmtNode {
                 };
                 let hash = smt_hash_internal(&left.hash(), &right.hash());
                 SmtNode::Internal {
-                    left: Box::new(left),
-                    right: Box::new(right),
+                    left: Arc::new(left),
+                    right: Arc::new(right),
                     hash,
                 }
             }
             SmtNode::Internal { left, right, .. } => {
                 let (new_left, new_right) = if !bit_at(&key_hash, depth) {
-                    (Box::new(left.insert(key_hash, value_hash, depth + 1)), right)
+                    (Arc::new(Arc::unwrap_or_clone(left).insert(key_hash, value_hash, depth + 1)), right)
                 } else {
-                    (left, Box::new(right.insert(key_hash, value_hash, depth + 1)))
+                    (left, Arc::new(Arc::unwrap_or_clone(right).insert(key_hash, value_hash, depth + 1)))
                 };
                 let hash = smt_hash_internal(&new_left.hash(), &new_right.hash());
                 SmtNode::Internal {
@@ -186,23 +189,19 @@ impl SmtNode {
                 }
             }
             SmtNode::Internal { left, right, .. } => {
-                let (new_left, new_right) = if !bit_at(key_hash, depth) {
-                    (left.remove(key_hash, depth + 1), *right)
+                let (l, r) = if !bit_at(key_hash, depth) {
+                    (Arc::new(Arc::unwrap_or_clone(left).remove(key_hash, depth + 1)), right)
                 } else {
-                    (*left, right.remove(key_hash, depth + 1))
+                    (left, Arc::new(Arc::unwrap_or_clone(right).remove(key_hash, depth + 1)))
                 };
-                // Collapse canonical invariant: never wrap 0 or 1 leaf inside an Internal node!
-                match (new_left, new_right) {
+                // Share the entire untouched sibling and preserve canonical collapse.
+                match (l.as_ref(), r.as_ref()) {
                     (SmtNode::Empty, SmtNode::Empty) => SmtNode::Empty,
                     (leaf @ SmtNode::Leaf { .. }, SmtNode::Empty)
-                    | (SmtNode::Empty, leaf @ SmtNode::Leaf { .. }) => leaf,
-                    (l, r) => {
+                    | (SmtNode::Empty, leaf @ SmtNode::Leaf { .. }) => leaf.clone(),
+                    _ => {
                         let hash = smt_hash_internal(&l.hash(), &r.hash());
-                        SmtNode::Internal {
-                            left: Box::new(l),
-                            right: Box::new(r),
-                            hash,
-                        }
+                        SmtNode::Internal { left: l, right: r, hash }
                     }
                 }
             }
