@@ -31,6 +31,12 @@ enum Commands {
         /// Optional output path for the FIP-4 JSON ABI.
         #[arg(long)]
         abi: Option<PathBuf>,
+        /// New V7 deployments use slots. Chain 4080 requires legacy.
+        #[arg(long, value_enum, default_value = "legacy")]
+        storage: forc::StorageTarget,
+        /// Export V7 field names, canonical types, base slots and packed offsets.
+        #[arg(long, requires = "storage")]
+        layout: Option<PathBuf>,
         /// Optional output path for the generated integer-only WAT disassembly.
         #[arg(long)]
         wat: Option<PathBuf>,
@@ -59,9 +65,19 @@ fn main() -> Result<()> {
             solid,
             abi,
             wat,
+            storage,
+            layout,
         } => {
             let src = std::fs::read_to_string(&input)?;
-            let compiled = forc::compile_source(&src, contract.as_deref())?;
+            anyhow::ensure!(
+                layout.is_none() || storage == forc::StorageTarget::Slots,
+                "--layout requires --storage slots"
+            );
+            let compiled = forc::compile_for(&src, contract.as_deref(), storage)?;
+            if let Some(p) = layout {
+                let manifest = serde_json::json!({"format":"forlica-slots-v1","protocol":7,"contract":compiled.contract_name,"storage":compiled.layout});
+                std::fs::write(p, serde_json::to_string_pretty(&manifest)?)?;
+            }
             let wasm_path = out.unwrap_or_else(|| input.with_extension("wasm"));
             std::fs::write(&wasm_path, &compiled.component_wasm)?;
             println!(

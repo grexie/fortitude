@@ -30,6 +30,8 @@ pub(crate) struct Journal {
     // A Fortitude transaction currently has a single contract call frame.
     original: BTreeMap<Word, Word>,
     credits: i64,
+    pub(crate) events: Vec<Vec<u8>>,
+    event_bytes: usize,
 }
 
 impl Journal {
@@ -112,8 +114,70 @@ fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<
     Ok((original, current))
 }
 
+fn write_slot(store: &mut Store<'_>, key: Word, new: Word) -> wasmtime::Result<()> {
+    consume_host_fuel(store, 0)?;
+    if store.get_fuel()? <= 2300 {
+        return consume_host_fuel(store, 2301);
+    }
+    let (original, current) = read_slot(store, key, true)?;
+    let (charge, refund) = transition(original, current, new);
+    consume_host_fuel(store, charge)?;
+    if new == current {
+        return Ok(());
+    }
+    let overlay = &mut call(store)?.overlay;
+    if new == original {
+        overlay.discard_write(&key)
+    } else if new == ZERO {
+        overlay.delete(key.to_vec())
+    } else {
+        overlay.set(key.to_vec(), new.to_vec())
+    }
+    .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+    journal(store)?.credits += refund;
+    Ok(())
+}
+
+fn byte_length(head: Word) -> wasmtime::Result<usize> {
+    if head[31] & 1 == 0 && head[31] < 64 {
+        return Ok((head[31] / 2) as usize);
+    }
+    let n = u32::from_be_bytes(head[28..].try_into().unwrap()) >> 1;
+    if head[31] & 1 == 1 && head[..28] == [0; 28] && (32..=65535).contains(&n) {
+        return Ok(n as usize);
+    }
+    Err(wasmtime::Error::msg("invalid FIP-4 bytes header"))
+}
+
+fn data_base(store: &mut Store<'_>, key: Word) -> wasmtime::Result<Word> {
+    consume_host_fuel(store, 36)?;
+    Ok(Keccak256::digest(key).into())
+}
+
+fn increment(at: &mut Word) {
+    for byte in at.iter_mut().rev() {
+        *byte = byte.wrapping_add(1);
+        if *byte != 0 {
+            break;
+        }
+    }
+}
+
 pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
     let mut slots = linker.instance(INTERFACE)?;
+    slots.func_wrap(
+        "emit-event",
+        |mut store, (record,): (Vec<u8>,)| -> wasmtime::Result<()> {
+            consume_host_fuel(&mut store, 375 + 8 * record.len() as u64)?;
+            let j = journal(&mut store)?;
+            if record.is_empty() || j.events.len() >= 64 || record.len() > 4096 - j.event_bytes {
+                return Err(wasmtime::Error::msg("receipt event limit"));
+            }
+            j.event_bytes += record.len();
+            j.events.push(record);
+            Ok(())
+        },
+    )?;
     slots.func_wrap(
         "mapping-slot",
         |mut store, (key, parent): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<(Vec<u8>,)> {
@@ -133,26 +197,58 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store, (key, value): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<()> {
             let key = word(key)?;
             let new = word(value)?;
-            consume_host_fuel(&mut store, 0)?;
-            if store.get_fuel()? <= 2300 {
-                return consume_host_fuel(&mut store, 2301);
+            write_slot(&mut store, key, new)
+        },
+    )?;
+    slots.func_wrap(
+        "load-bytes",
+        |mut store, (key,): (Vec<u8>,)| -> wasmtime::Result<(Vec<u8>,)> {
+            let key = word(key)?;
+            let (_, head) = read_slot(&mut store, key, false)?;
+            let len = byte_length(head)?;
+            if len <= 31 {
+                return Ok((head[..len].to_vec(),));
             }
-            let (original, current) = read_slot(&mut store, key, true)?;
-            let (charge, refund) = transition(original, current, new);
-            consume_host_fuel(&mut store, charge)?;
-            if new == current {
-                return Ok(());
+            let mut data = Vec::with_capacity(len);
+            let mut at = data_base(&mut store, key)?;
+            while data.len() < len {
+                let (_, chunk) = read_slot(&mut store, at, false)?;
+                data.extend_from_slice(&chunk[..32.min(len - data.len())]);
+                increment(&mut at);
             }
-            let overlay = &mut call(&mut store)?.overlay;
-            if new == original {
-                overlay.discard_write(&key)
-            } else if new == ZERO {
-                overlay.delete(key.to_vec())
+            Ok((data,))
+        },
+    )?;
+    slots.func_wrap(
+        "store-bytes",
+        |mut store, (key, data): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<()> {
+            let key = word(key)?;
+            let n = data.len();
+            if n > u16::MAX as usize {
+                return Err(wasmtime::Error::msg("FIP-4 bytes too long"));
+            }
+            let old = byte_length(read_slot(&mut store, key, false)?.1)?;
+            let mut head = ZERO;
+            if n <= 31 {
+                head[..n].copy_from_slice(&data);
+                head[31] = (n * 2) as u8;
             } else {
-                overlay.set(key.to_vec(), new.to_vec())
+                head[28..].copy_from_slice(&(2 * n as u32 + 1).to_be_bytes());
             }
-            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
-            journal(&mut store)?.credits += refund;
+            write_slot(&mut store, key, head)?;
+            // Zero trailing bytes and release every obsolete long-data word.
+            if old.max(n) >= 32 {
+                let mut at = data_base(&mut store, key)?;
+                for i in (0..old.max(n)).step_by(32) {
+                    let mut chunk = ZERO;
+                    if n >= 32 && i < n {
+                        let count = 32.min(n - i);
+                        chunk[..count].copy_from_slice(&data[i..i + count]);
+                    }
+                    write_slot(&mut store, at, chunk)?;
+                    increment(&mut at);
+                }
+            }
             Ok(())
         },
     )?;

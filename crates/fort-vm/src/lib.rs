@@ -123,6 +123,8 @@ impl VmStatus {
 /// Complete deterministic execution result returned by `FortVm::execute_contract`.
 #[derive(Debug, Clone)]
 pub struct VmExecutionResult {
+    /// Successful V7 receipt events in emission order, never contract state.
+    pub events: Vec<Vec<u8>>,
     pub status: VmStatus,
     pub fuel_consumed: u64,
     /// `Some(batch)` iff `status.is_success()`, `None` on revert / trap / OutOfFuel.
@@ -392,6 +394,7 @@ impl FortVm {
                             MAX_RETURN_DATA_BYTES
                         )),
                         fuel_consumed,
+                        events: vec![],
                         write_batch: None,
                         emitted_value_total: 0,
                     });
@@ -415,6 +418,8 @@ impl FortVm {
                 let refund = store.data().get_extension::<slots::Journal>()
                     .map_or(0, |journal| journal.refund(fuel_consumed));
                 Ok(VmExecutionResult {
+                    events: store.data_mut().get_extension_mut::<slots::Journal>()
+                        .map(|j| std::mem::take(&mut j.events)).unwrap_or_default(),
                     status: VmStatus::Success(output),
                     fuel_consumed: fuel_consumed - refund,
                     write_batch: Some(batch),
@@ -424,6 +429,7 @@ impl FortVm {
             Ok(Err(reason)) => Ok(VmExecutionResult {
                 status: VmStatus::Reverted(reason),
                 fuel_consumed,
+                events: vec![],
                 write_batch: None,
                 emitted_value_total: 0,
             }),
@@ -446,6 +452,7 @@ impl FortVm {
                 Ok(VmExecutionResult {
                     status,
                     fuel_consumed,
+                    events: vec![],
                     write_batch: None,
                     emitted_value_total: 0,
                 })

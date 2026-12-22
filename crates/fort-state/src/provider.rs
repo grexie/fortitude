@@ -3303,6 +3303,7 @@ impl StateProvider for SqliteStateProvider {
                 entries.insert(key, bytes);
             } else {
                 entries.remove(&key);
+                if entries.is_empty() { staged.storage.remove(&contract); }
             }
         }
         *guard = staged;

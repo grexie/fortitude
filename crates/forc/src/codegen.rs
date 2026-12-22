@@ -7,6 +7,10 @@
 
 use crate::abi::{canonical_signature, interface_id_of, public_getter_signature};
 use crate::ast::*;
+use crate::{
+    layout::{width, Field},
+    StorageTarget,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use fort_crypto::fip4_selector;
 use std::borrow::Cow;
@@ -30,7 +34,16 @@ pub struct GeneratedArtifact {
 
 /// Compile a parsed contract from `unit` into a deployable `fort:contract@0.1.0` WASI P2 Component.
 pub fn generate_component(unit: &SourceUnit, contract: &ContractDecl) -> Result<GeneratedArtifact> {
-    let mut cg = Codegen::new(unit, contract);
+    generate_for(unit, contract, StorageTarget::Legacy, &[])
+}
+
+pub(crate) fn generate_for(
+    unit: &SourceUnit,
+    contract: &ContractDecl,
+    target: StorageTarget,
+    layout: &[Field],
+) -> Result<GeneratedArtifact> {
+    let mut cg = Codegen::new(unit, contract, target == StorageTarget::Slots, layout);
     let wat = cg.emit_module()?;
     let mut core_wasm =
         wat::parse_str(&wat).with_context(|| format!("forc internal WAT error:\n{wat}"))?;
@@ -40,7 +53,12 @@ pub fn generate_component(unit: &SourceUnit, contract: &ContractDecl) -> Result<
     let _ = resolve.push_str("chain-state.wit", WIT_CHAIN_STATE)?;
     let _ = resolve.push_str("chain-ctx.wit", WIT_CHAIN_CTX)?;
     let _ = resolve.push_str("crypto-pq.wit", WIT_CRYPTO_PQ)?;
-    let contract_pkg_id = resolve.push_str("contract.wit", WIT_CONTRACT)?;
+    let world = if cg.slots {
+        Cow::Owned(WIT_CONTRACT.replace("solid:chain-state/kv@", "solid:chain-state/slots@"))
+    } else {
+        Cow::Borrowed(WIT_CONTRACT)
+    };
+    let contract_pkg_id = resolve.push_str("contract.wit", &world)?;
     let world_id = resolve.select_world(&[contract_pkg_id], Some("contract"))?;
 
     let meta =
@@ -90,7 +108,8 @@ pub fn parse_u256_limbs(lit: &str) -> Result<[u64; 4]> {
         for ch in s.chars() {
             let d = ch
                 .to_digit(10)
-                .ok_or_else(|| anyhow!("invalid decimal literal: {lit}"))? as u128;
+                .ok_or_else(|| anyhow!("invalid decimal literal: {lit}"))?
+                as u128;
             let mut carry = d;
             for limb in &mut limbs {
                 let v = (*limb as u128) * 10 + carry;
@@ -128,6 +147,8 @@ fn wasm_ty(ty: &Type) -> &'static str {
 }
 
 struct Codegen<'a> {
+    slots: bool,
+    layout: &'a [Field],
     unit: &'a SourceUnit,
     contract: &'a ContractDecl,
     /// Static data buffer placed starting at offset 0x0100.
@@ -139,7 +160,12 @@ struct Codegen<'a> {
 }
 
 impl<'a> Codegen<'a> {
-    fn new(unit: &'a SourceUnit, contract: &'a ContractDecl) -> Self {
+    fn new(
+        unit: &'a SourceUnit,
+        contract: &'a ContractDecl,
+        slots: bool,
+        layout: &'a [Field],
+    ) -> Self {
         let mut state_vars = HashMap::new();
         for sv in &contract.state_vars {
             state_vars.insert(sv.name.clone(), sv.clone());
@@ -149,6 +175,8 @@ impl<'a> Codegen<'a> {
             func_sigs.insert(f.sig.name.clone(), f.sig.clone());
         }
         Self {
+            slots,
+            layout,
             unit,
             contract,
             data: Vec::new(),
@@ -215,6 +243,74 @@ impl<'a> Codegen<'a> {
         (format!("for:m:{map_name}:"), ":".into())
     }
 
+    fn push_slot(&mut self, out: &mut String, name: &str) -> Result<usize> {
+        let f = self
+            .layout
+            .iter()
+            .find(|f| f.name == name)
+            .context("unknown state field")?;
+        let mut key = [0; 32];
+        key[24..].copy_from_slice(&f.slot.to_be_bytes());
+        let p = self.intern_bytes(&key).0;
+        writeln!(out, "    (i32.const {p})")?;
+        Ok(f.offset)
+    }
+
+    fn read_word(&self, out: &mut String, ty: &Type, offset: usize) -> Result<()> {
+        if ty.is_dynamic() {
+            writeln!(out, "    (call $get_bytes)")?;
+        } else if ty.is_bytes32_like() {
+            writeln!(out, "    (call $get_word)")?;
+        } else {
+            let n = width(ty)?;
+            writeln!(
+                out,
+                "    (i32.const {}) (i32.const {n}) (call $field)",
+                32 - offset - n
+            )?;
+            if ty.is_scalar_int() {
+                writeln!(out, "    (i64.load)")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_word(&self, out: &mut String, ty: &Type, offset: usize) -> Result<()> {
+        if ty.is_dynamic() {
+            writeln!(out, "    (call $put_bytes)")?;
+        } else if ty.is_bytes32_like() {
+            writeln!(out, "    (call $put_word)")?;
+        } else {
+            let n = width(ty)?;
+            if ty.is_scalar_int() {
+                writeln!(out, "    (call $u256_from_u64)")?;
+            }
+            writeln!(
+                out,
+                "    (i32.const {}) (i32.const {n}) (call $set_field)",
+                32 - offset - n
+            )?;
+        }
+        Ok(())
+    }
+
+    fn map_step(&self, out: &mut String, ty: &Type) -> Result<()> {
+        if !ty.is_bytes32_like() {
+            let n = width(ty)?;
+            let pos = if *ty == Type::Bytes4 { 0 } else { 32 - n };
+            if ty.is_scalar_int() {
+                writeln!(out, "    (call $u256_from_u64)")?;
+            }
+            writeln!(
+                out,
+                "    (i32.const {pos}) (i32.const {n}) (i32.const {}) (call $key_word)",
+                ty.is_signed() as u8
+            )?;
+        }
+        writeln!(out, "    (call $child)")?;
+        Ok(())
+    }
+
     fn emit_module(&mut self) -> Result<String> {
         // Pre-intern common revert strings
         let err_short = self.intern_str("payload shorter than 4-byte FIP-4 selector");
@@ -224,7 +320,9 @@ impl<'a> Codegen<'a> {
         let err_ovf = self.intern_str("integer overflow");
         let err_udf = self.intern_str("integer underflow");
         let err_div0 = self.intern_str("division by zero");
-        let key_init_flag = if self.is_frc20_contract() {
+        let key_init_flag = if self.slots {
+            self.intern_bytes(&[255; 32])
+        } else if self.is_frc20_contract() {
             self.intern_str("m:init")
         } else {
             self.intern_str("for:sys:init")
@@ -248,9 +346,19 @@ impl<'a> Codegen<'a> {
         let mut out = String::new();
         out.push_str("(module\n");
         // Imports matching fort:contract@0.1.0 canonical ABI
-        out.push_str("  (import \"solid:chain-state/kv@0.1.0\" \"get\" (func $kv_get (param i32 i32 i32)))\n");
-        out.push_str("  (import \"solid:chain-state/kv@0.1.0\" \"set\" (func $kv_set (param i32 i32 i32 i32)))\n");
-        out.push_str("  (import \"solid:chain-state/kv@0.1.0\" \"delete\" (func $kv_delete (param i32 i32)))\n");
+        if self.slots {
+            out.push_str(r#"  (import "solid:chain-state/slots@0.1.0" "load" (func $host_load (param i32 i32 i32)))
+  (import "solid:chain-state/slots@0.1.0" "store" (func $host_store (param i32 i32 i32 i32)))
+  (import "solid:chain-state/slots@0.1.0" "load-bytes" (func $host_load_bytes (param i32 i32 i32)))
+  (import "solid:chain-state/slots@0.1.0" "store-bytes" (func $host_store_bytes (param i32 i32 i32 i32)))
+  (import "solid:chain-state/slots@0.1.0" "emit-event" (func $host_event (param i32 i32)))
+  (import "solid:chain-state/slots@0.1.0" "mapping-slot" (func $host_map (param i32 i32 i32 i32 i32)))
+"#);
+        } else {
+            out.push_str("  (import \"solid:chain-state/kv@0.1.0\" \"get\" (func $kv_get (param i32 i32 i32)))\n");
+            out.push_str("  (import \"solid:chain-state/kv@0.1.0\" \"set\" (func $kv_set (param i32 i32 i32 i32)))\n");
+            out.push_str("  (import \"solid:chain-state/kv@0.1.0\" \"delete\" (func $kv_delete (param i32 i32)))\n");
+        }
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"block-height\" (func $ctx_block_height (result i64)))\n");
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"block-timestamp\" (func $ctx_block_timestamp (result i64)))\n");
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"caller-tag\" (func $ctx_caller_tag (param i32)))\n");
@@ -277,6 +385,9 @@ impl<'a> Codegen<'a> {
         // Exported execute entrypoint
         out.push_str(&dispatch_wat);
 
+        if self.slots && self.data.len() > 32768 - 256 {
+            bail!("static data overlaps slot scratch space");
+        }
         // Static data segment at 0x0100
         if !self.data.is_empty() {
             out.push_str("  (data (i32.const 256) \"");
@@ -589,53 +700,7 @@ impl<'a> Codegen<'a> {
     (local.get $buf)
   )
 
-  ;; KV load 32-byte value (returns zeroed 32B buffer if missing)
-  (func $kv_load_b32 (param $kp i32) (param $kl i32) (result i32)
-    (local $out i32) (local $vp i32) (local $vl i32)
-    (call $kv_get (local.get $kp) (local.get $kl) (i32.const 32768))
-    (local.set $out (call $b32_zero))
-    (if (i32.load8_u (i32.const 32768))
-      (then
-        (local.set $vp (i32.load (i32.const 32772)))
-        (local.set $vl (i32.load (i32.const 32776)))
-        (if (i32.gt_u (local.get $vl) (i32.const 32)) (then (local.set $vl (i32.const 32))))
-        (call $memcpy (local.get $out) (local.get $vp) (local.get $vl))
-      )
-    )
-    (local.get $out)
-  )
-
-  ;; KV load scalar i64 (0 if missing)
-  (func $kv_load_i64 (param $kp i32) (param $kl i32) (result i64)
-    (local $vp i32) (local $vl i32) (local $tmp i32)
-    (call $kv_get (local.get $kp) (local.get $kl) (i32.const 32768))
-    (if (i32.eqz (i32.load8_u (i32.const 32768))) (then (return (i64.const 0))))
-    (local.set $vp (i32.load (i32.const 32772)))
-    (local.set $vl (i32.load (i32.const 32776)))
-    (local.set $tmp (call $alloc (i32.const 8)))
-    (i64.store (local.get $tmp) (i64.const 0))
-    (if (i32.gt_u (local.get $vl) (i32.const 8)) (then (local.set $vl (i32.const 8))))
-    (call $memcpy (local.get $tmp) (local.get $vp) (local.get $vl))
-    (i64.load (local.get $tmp))
-  )
-
-  ;; KV store scalar i64 (8 bytes LE)
-  (func $kv_store_i64 (param $kp i32) (param $kl i32) (param $v i64)
-    (local $tmp i32)
-    (local.set $tmp (call $alloc (i32.const 8)))
-    (i64.store (local.get $tmp) (local.get $v))
-    (call $kv_set (local.get $kp) (local.get $kl) (local.get $tmp) (i32.const 8))
-  )
-
-  ;; KV load string/bytes -> [u32 len, bytes...]
-  (func $kv_load_str (param $kp i32) (param $kl i32) (result i32)
-    (call $kv_get (local.get $kp) (local.get $kl) (i32.const 32768))
-    (if (i32.eqz (i32.load8_u (i32.const 32768)))
-      (then (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
-    (call $str_from_raw (i32.load (i32.const 32772)) (i32.load (i32.const 32776)))
-  )
-
-  ;; Caller tag helper -> 32-byte heap ptr
+{storage_helpers}  ;; Caller tag helper -> 32-byte heap ptr
   (func $get_caller_tag (result i32)
     (local $out i32) (local $p i32) (local $l i32)
     (call $ctx_caller_tag (i32.const 32800))
@@ -666,6 +731,11 @@ impl<'a> Codegen<'a> {
   )
 
 "#,
+            storage_helpers = if self.slots {
+                include_str!("slots.wat")
+            } else {
+                include_str!("legacy.wat")
+            },
             ovf_p = err_ovf.0,
             ovf_l = err_ovf.1,
             udf_p = err_udf.0,
@@ -694,18 +764,23 @@ impl<'a> Codegen<'a> {
         collect_stmt_locals(&ctor.body, &mut locals, &mut local_decls);
 
         let mut body_wat = String::new();
-        // Guard against double initialization
-        let _ = writeln!(
+        if self.slots {
+            let key = key_init_flag.0;
+            writeln!(body_wat, "    (if (i32.wrap_i64 (i64.load (call $field (i32.const {key}) (i32.const 24) (i32.const 8)))) (then (call $set_revert (i32.const {}) (i32.const {})) (return)))",err_init.0,err_init.1)?;
+            writeln!(body_wat,"    (call $set_field (i32.const {key}) (call $u256_from_u64 (i64.const 1)) (i32.const 0) (i32.const 32))")?;
+        } else {
+            // Guard against double initialization
+            let _ = writeln!(
             body_wat,
             "    (if (i64.ne (call $kv_load_i64 (i32.const {}) (i32.const {})) (i64.const 0))\n      (then (call $set_revert (i32.const {}) (i32.const {})) (return)))",
             key_init_flag.0, key_init_flag.1, err_init.0, err_init.1
         );
-        let _ = writeln!(
-            body_wat,
-            "    (call $kv_store_i64 (i32.const {}) (i32.const {}) (i64.const 1))",
-            key_init_flag.0, key_init_flag.1
-        );
-
+            let _ = writeln!(
+                body_wat,
+                "    (call $kv_store_i64 (i32.const {}) (i32.const {}) (i64.const 1))",
+                key_init_flag.0, key_init_flag.1
+            );
+        }
         // Apply state variable default initializers (e.g. `uint8 public decimals = 18;`)
         for sv in &self.contract.state_vars {
             if let Some(init_expr) = &sv.init {
@@ -826,8 +901,16 @@ impl<'a> Codegen<'a> {
             Stmt::Emit { event, args } => {
                 // Persist deterministic TYPED event record (`u16 name_len || name || u8 argc || encoded_args...`)
                 // into KV log ring (`for:log:<seq>`) so indexers reconstruct every argument (`[P1-07]`)!
-                let (cnt_p, cnt_l) = self.intern_str("for:log:count");
-                let (pfx_p, pfx_l) = self.intern_str("for:log:");
+                let (cnt_p, cnt_l) = if self.slots {
+                    (0, 0)
+                } else {
+                    self.intern_str("for:log:count")
+                };
+                let (pfx_p, pfx_l) = if self.slots {
+                    (0, 0)
+                } else {
+                    self.intern_str("for:log:")
+                };
                 let mut header = Vec::with_capacity(2 + event.len() + 1);
                 header.extend_from_slice(&(event.len() as u16).to_le_bytes());
                 header.extend_from_slice(event.as_bytes());
@@ -862,6 +945,10 @@ impl<'a> Codegen<'a> {
                             );
                         }
                     }
+                }
+                if self.slots {
+                    out.push_str("    (call $host_event (i32.add (local.get $tmp_key) (i32.const 4)) (i32.load (local.get $tmp_key)))\n");
+                    return Ok(());
                 }
                 let _ = writeln!(
                     out,
@@ -992,6 +1079,22 @@ impl<'a> Codegen<'a> {
                     .ok_or_else(|| anyhow!("unknown mapping `{map_name}`"))?;
                 let (key_tys, val_ty) = unwrap_mapping(&sv.ty, indices.len())?;
 
+                if self.slots {
+                    self.emit_mapping_key_buf(out, &map_name, &indices, &key_tys, locals)?;
+                    if op != AssignOp::Assign {
+                        // Keep the original key on the operand stack while the RHS runs.
+                        out.push_str("    (local.tee $tmp_i32) (local.get $tmp_i32)\n");
+                        self.read_word(out, &val_ty, 0)?;
+                    }
+                    let ety = self.emit_expr(out, value, locals, Some(&val_ty))?;
+                    self.emit_coerce(out, &ety, &val_ty)?;
+                    if op != AssignOp::Assign {
+                        self.emit_compound_op(out, op, &val_ty)?;
+                    }
+                    self.write_word(out, &val_ty, 0)?;
+                    self.emit_revert_guard(out, ret_ty);
+                    return Ok(());
+                }
                 // Build KV key buffer -> save in `$tmp_i32`? Better: allocate key buffer, compute val, then store.
                 // Since `$tmp_i32` may be clobbered inside value expr, store key ptr into a scratch stack slot or emit key AFTER value!
                 // Compute new value first!
@@ -1042,6 +1145,10 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_state_var_read(&mut self, out: &mut String, name: &str, ty: &Type) -> Result<()> {
+        if self.slots {
+            let offset = self.push_slot(out, name)?;
+            return self.read_word(out, ty, offset);
+        }
         let key_s = self.state_var_storage_key(name);
         let (kp, kl) = self.intern_str(&key_s);
         if ty.is_scalar_int() {
@@ -1077,9 +1184,23 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_kv_store_for_type(&mut self, out: &mut String, name: &str, ty: &Type) -> Result<()> {
+        if self.slots {
+            let local = if ty.is_scalar_int() {
+                "$tmp_i64"
+            } else {
+                "$tmp_i32"
+            };
+            writeln!(out, "    (local.set {local})")?;
+            let offset = self.push_slot(out, name)?;
+            writeln!(out, "    (local.get {local})")?;
+            return self.write_word(out, ty, offset);
+        }
         let key_s = self.state_var_storage_key(name);
         let (kp, kl) = self.intern_str(&key_s);
-        if matches!(ty, Type::Bool | Type::Uint(8) | Type::Int(8)) && self.is_frc20_contract() && name == "decimals" {
+        if matches!(ty, Type::Bool | Type::Uint(8) | Type::Int(8))
+            && self.is_frc20_contract()
+            && name == "decimals"
+        {
             let _ = writeln!(
                 out,
                 "    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 1)))\n    (i32.store8 (local.get $tmp_i32) (i32.wrap_i64 (local.get $tmp_i64)))\n    (call $kv_set (i32.const {kp}) (i32.const {kl}) (local.get $tmp_i32) (i32.const 1))"
@@ -1114,6 +1235,18 @@ impl<'a> Codegen<'a> {
         key_tys: &[Type],
         locals: &HashMap<String, Type>,
     ) -> Result<()> {
+        if self.slots {
+            self.push_slot(out, map_name)?;
+            for (expr, kty) in indices.iter().zip(key_tys) {
+                let ty = self.emit_expr(out, expr, locals, Some(kty))?;
+                if &ty != kty && !(ty.is_bytes32_like() && kty.is_bytes32_like()) {
+                    bail!("expected mapping key {:?}, found {:?}", kty, ty);
+                }
+                self.emit_coerce(out, &ty, kty)?;
+                self.map_step(out, kty)?;
+            }
+            return Ok(());
+        }
         let (pfx_s, sep_s) = self.mapping_storage_prefix_and_sep(map_name);
         let (pfx_p, pfx_l) = self.intern_str(&pfx_s);
         let _ = writeln!(
@@ -1160,6 +1293,9 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_kv_load_from_keybuf(&mut self, out: &mut String, val_ty: &Type) -> Result<()> {
+        if self.slots {
+            return self.read_word(out, val_ty, 0);
+        }
         out.push_str("    (local.set $tmp_i32)\n");
         if val_ty.is_scalar_int() {
             out.push_str("    (call $kv_load_i64 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
@@ -1172,6 +1308,13 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_coerce(&mut self, out: &mut String, from: &Type, to: &Type) -> Result<()> {
+        if self.slots
+            && (from.is_dynamic() != to.is_dynamic()
+                || matches!(from, Type::Mapping(..))
+                || matches!(to, Type::Mapping(..)))
+        {
+            bail!("incompatible slot types {:?} and {:?}", from, to);
+        }
         if val_rep(from) == val_rep(to) {
             return Ok(());
         }
@@ -1208,6 +1351,19 @@ impl<'a> Codegen<'a> {
             }
             Expr::IntLit(lit) => {
                 let limbs = parse_u256_limbs(lit)?;
+                if self.slots {
+                    if let Some(ty @ (Type::Uint(_) | Type::Int(_) | Type::Bytes4 | Type::Bool)) =
+                        hint
+                    {
+                        let bits = if *ty == Type::Bool { 1 } else { width(ty)? * 8 };
+                        if limbs.iter().enumerate().any(|(i, x)| {
+                            let used = bits.saturating_sub(64 * i);
+                            used < 64 && (*x >> used) != 0
+                        }) {
+                            bail!("integer literal exceeds declared slot width");
+                        }
+                    }
+                }
                 let target_wide = match hint {
                     Some(t) if t.is_wide_int() || t.is_bytes32_like() => true,
                     Some(t) if t.is_scalar_int() => false,
@@ -1463,7 +1619,9 @@ impl<'a> Codegen<'a> {
                 "gasleft" => Some(Type::Uint(64)),
                 _ => self.func_sigs.get(callee).and_then(|s| s.returns.clone()),
             },
-            Expr::Unary { op: UnaryOp::Not, .. } => Some(Type::Bool),
+            Expr::Unary {
+                op: UnaryOp::Not, ..
+            } => Some(Type::Bool),
             Expr::Unary { expr, .. } => self.infer_expr_type(expr, locals),
             Expr::Binary { op, lhs, rhs } => {
                 if matches!(
@@ -1537,12 +1695,8 @@ impl<'a> Codegen<'a> {
                         "    (i64.extend_i32_u (i64.ge_u))\n"
                     }
                 }
-                BinaryOp::And => {
-                    "    (i64.extend_i32_u (i32.and (i32.wrap_i64) (i32.wrap_i64)))\n"
-                }
-                BinaryOp::Or => {
-                    "    (i64.extend_i32_u (i32.or (i32.wrap_i64) (i32.wrap_i64)))\n"
-                }
+                BinaryOp::And => "    (i64.extend_i32_u (i32.and (i32.wrap_i64) (i32.wrap_i64)))\n",
+                BinaryOp::Or => "    (i64.extend_i32_u (i32.or (i32.wrap_i64) (i32.wrap_i64)))\n",
                 BinaryOp::BitAnd => "    (i64.and)\n",
                 BinaryOp::BitOr => "    (i64.or)\n",
                 BinaryOp::BitXor => "    (i64.xor)\n",
@@ -1559,13 +1713,19 @@ impl<'a> Codegen<'a> {
         } else if ty.is_dynamic() {
             match op {
                 BinaryOp::Eq => out.push_str("    (call $str_eq)\n"),
-                BinaryOp::Ne => out.push_str("    (call $str_eq)\n    (i64.extend_i32_u (i64.eqz))\n"),
+                BinaryOp::Ne => {
+                    out.push_str("    (call $str_eq)\n    (i64.extend_i32_u (i64.eqz))\n")
+                }
                 _ => bail!("unsupported binary op {:?} on string/bytes", op),
             }
             Ok(())
         } else {
             // 32-byte wide int or tag32/bytes32
-            let lt_fn = if ty.is_signed() { "$i256_lt" } else { "$u256_lt" };
+            let lt_fn = if ty.is_signed() {
+                "$i256_lt"
+            } else {
+                "$u256_lt"
+            };
             match op {
                 BinaryOp::Add => out.push_str("    (call $u256_add)\n"),
                 BinaryOp::Sub => out.push_str("    (call $u256_sub)\n"),
@@ -1573,7 +1733,9 @@ impl<'a> Codegen<'a> {
                 BinaryOp::Div => out.push_str("    (call $u256_divmod (i32.const 0))\n"),
                 BinaryOp::Mod => out.push_str("    (call $u256_divmod (i32.const 1))\n"),
                 BinaryOp::Eq => out.push_str("    (call $b32_eq)\n"),
-                BinaryOp::Ne => out.push_str("    (call $b32_eq)\n    (i64.extend_i32_u (i64.eqz))\n"),
+                BinaryOp::Ne => {
+                    out.push_str("    (call $b32_eq)\n    (i64.extend_i32_u (i64.eqz))\n")
+                }
                 BinaryOp::Lt => {
                     let _ = writeln!(out, "    (call {lt_fn})");
                 }
@@ -1661,7 +1823,10 @@ impl<'a> Codegen<'a> {
         if let Some(ctor) = self.contract.constructor.clone() {
             let tys: Vec<Type> = ctor.params.iter().map(|p| p.ty.clone()).collect();
             let sel = u32::from_be_bytes(fip4_selector(&canonical_signature("init", &tys)));
-            let _ = writeln!(w, "      (if (i32.eq (local.get $sel) (i32.const {sel})) (then");
+            let _ = writeln!(
+                w,
+                "      (if (i32.eq (local.get $sel) (i32.const {sel})) (then"
+            );
             for (i, ty) in tys.iter().enumerate() {
                 self.emit_decode_param(&mut w, ty, 33024 + i * 8, err_trunc)?;
             }
@@ -1682,46 +1847,62 @@ impl<'a> Codegen<'a> {
             }
             let (keys, ret_ty) = public_getter_signature(&sv);
             let sel = u32::from_be_bytes(fip4_selector(&canonical_signature(&sv.name, &keys)));
-            let _ = writeln!(w, "      (if (i32.eq (local.get $sel) (i32.const {sel})) (then");
+            let _ = writeln!(
+                w,
+                "      (if (i32.eq (local.get $sel) (i32.const {sel})) (then"
+            );
             if keys.is_empty() {
                 self.emit_state_var_read(&mut w, &sv.name, &sv.ty)?;
             } else {
                 for (i, kty) in keys.iter().enumerate() {
                     self.emit_decode_param(&mut w, kty, 33024 + i * 8, err_trunc)?;
                 }
-                let (pfx_s, sep_s) = self.mapping_storage_prefix_and_sep(&sv.name);
-                let (pfx_p, pfx_l) = self.intern_str(&pfx_s);
-                let _ = writeln!(
+                if self.slots {
+                    self.push_slot(&mut w, &sv.name)?;
+                    for (i, kty) in keys.iter().enumerate() {
+                        writeln!(
+                            w,
+                            "    ({}.load (i32.const {}))",
+                            wasm_ty(kty),
+                            33024 + 8 * i
+                        )?;
+                        self.map_step(&mut w, kty)?;
+                    }
+                } else {
+                    let (pfx_s, sep_s) = self.mapping_storage_prefix_and_sep(&sv.name);
+                    let (pfx_p, pfx_l) = self.intern_str(&pfx_s);
+                    let _ = writeln!(
                     w,
                     "        (local.set $kbuf (call $str_from_raw (i32.const {pfx_p}) (i32.const {pfx_l})))"
                 );
-                for (i, kty) in keys.iter().enumerate() {
-                    if i > 0 && !sep_s.is_empty() {
-                        let (sep_p, sep_l) = self.intern_str(&sep_s);
-                        let _ = writeln!(
+                    for (i, kty) in keys.iter().enumerate() {
+                        if i > 0 && !sep_s.is_empty() {
+                            let (sep_p, sep_l) = self.intern_str(&sep_s);
+                            let _ = writeln!(
                             w,
                             "        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (i32.const {sep_p}) (i32.const {sep_l})))"
                         );
-                    }
-                    let slot = 33024 + i * 8;
-                    if kty.is_scalar_int() {
-                        let _ = writeln!(
+                        }
+                        let slot = 33024 + i * 8;
+                        if kty.is_scalar_int() {
+                            let _ = writeln!(
                             w,
                             "        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (i32.const {slot}) (i32.const 8)))"
                         );
-                    } else if kty.is_dynamic() {
-                        let _ = writeln!(
+                        } else if kty.is_dynamic() {
+                            let _ = writeln!(
                             w,
                             "        (local.set $tmp_i32 (i32.load (i32.const {slot})))\n        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32))))"
                         );
-                    } else {
-                        let _ = writeln!(
+                        } else {
+                            let _ = writeln!(
                             w,
                             "        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (i32.load (i32.const {slot})) (i32.const 32)))"
                         );
+                        }
                     }
+                    w.push_str("        (local.get $kbuf)\n");
                 }
-                w.push_str("        (local.get $kbuf)\n");
                 self.emit_kv_load_from_keybuf(&mut w, &ret_ty)?;
             }
             self.emit_encode_return(&mut w, &ret_ty)?;
@@ -1739,7 +1920,10 @@ impl<'a> Codegen<'a> {
             }
             let tys: Vec<Type> = f.sig.params.iter().map(|p| p.ty.clone()).collect();
             let sel = u32::from_be_bytes(fip4_selector(&canonical_signature(&f.sig.name, &tys)));
-            let _ = writeln!(w, "      (if (i32.eq (local.get $sel) (i32.const {sel})) (then");
+            let _ = writeln!(
+                w,
+                "      (if (i32.eq (local.get $sel) (i32.const {sel})) (then"
+            );
             for (i, ty) in tys.iter().enumerate() {
                 self.emit_decode_param(&mut w, ty, 33024 + i * 8, err_trunc)?;
             }
@@ -1823,6 +2007,9 @@ impl<'a> Codegen<'a> {
                 err_trunc.0, err_trunc.1
             );
         };
+        if self.slots && slot >= 36864 {
+            bail!("too many call arguments");
+        }
         match ty {
             Type::Bool | Type::Uint(8) | Type::Int(8) => {
                 check(w, 1);
@@ -1915,10 +2102,14 @@ impl<'a> Codegen<'a> {
                 w.push_str("        (local.set $ret_i64)\n        (local.set $tmp_i32 (call $alloc (i32.const 8)))\n        (i64.store (local.get $tmp_i32) (local.get $ret_i64))\n        (global.set $out_ptr (local.get $tmp_i32))\n        (global.set $out_len (i32.const 8))\n");
             }
             Type::Uint(128) | Type::Int(128) => {
-                w.push_str("        (global.set $out_ptr)\n        (global.set $out_len (i32.const 16))\n");
+                w.push_str(
+                    "        (global.set $out_ptr)\n        (global.set $out_len (i32.const 16))\n",
+                );
             }
             Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 => {
-                w.push_str("        (global.set $out_ptr)\n        (global.set $out_len (i32.const 32))\n");
+                w.push_str(
+                    "        (global.set $out_ptr)\n        (global.set $out_len (i32.const 32))\n",
+                );
             }
             Type::String | Type::Bytes => {
                 // FIP-4 dynamic string/bytes output: u16 LE length prefix + raw bytes
@@ -1950,11 +2141,7 @@ fn fixed_elem_byte_width(ty: &Type) -> Result<usize> {
     }
 }
 
-fn collect_stmt_locals(
-    stmts: &[Stmt],
-    locals: &mut HashMap<String, Type>,
-    decls: &mut String,
-) {
+fn collect_stmt_locals(stmts: &[Stmt], locals: &mut HashMap<String, Type>, decls: &mut String) {
     for s in stmts {
         match s {
             Stmt::VarDecl { ty, name, .. } => {

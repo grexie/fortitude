@@ -189,23 +189,19 @@ impl SmtNode {
                 }
             }
             SmtNode::Internal { left, right, .. } => {
-                let (new_left, new_right) = if !bit_at(key_hash, depth) {
-                    (Arc::unwrap_or_clone(left).remove(key_hash, depth + 1), Arc::unwrap_or_clone(right))
+                let (l, r) = if !bit_at(key_hash, depth) {
+                    (Arc::new(Arc::unwrap_or_clone(left).remove(key_hash, depth + 1)), right)
                 } else {
-                    (Arc::unwrap_or_clone(left), Arc::unwrap_or_clone(right).remove(key_hash, depth + 1))
+                    (left, Arc::new(Arc::unwrap_or_clone(right).remove(key_hash, depth + 1)))
                 };
-                // Collapse canonical invariant: never wrap 0 or 1 leaf inside an Internal node!
-                match (new_left, new_right) {
+                // Share the entire untouched sibling and preserve canonical collapse.
+                match (l.as_ref(), r.as_ref()) {
                     (SmtNode::Empty, SmtNode::Empty) => SmtNode::Empty,
                     (leaf @ SmtNode::Leaf { .. }, SmtNode::Empty)
-                    | (SmtNode::Empty, leaf @ SmtNode::Leaf { .. }) => leaf,
-                    (l, r) => {
+                    | (SmtNode::Empty, leaf @ SmtNode::Leaf { .. }) => leaf.clone(),
+                    _ => {
                         let hash = smt_hash_internal(&l.hash(), &r.hash());
-                        SmtNode::Internal {
-                            left: Arc::new(l),
-                            right: Arc::new(r),
-                            hash,
-                        }
+                        SmtNode::Internal { left: l, right: r, hash }
                     }
                 }
             }
