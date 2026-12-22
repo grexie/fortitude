@@ -246,3 +246,6 @@ mod tests {
         assert!(prove_shielded_stark(&w_mk, &pi_mk).is_err());
     }
 }
+
+#[cfg(feature="archive-lab")]
+pub mod archive_lab;

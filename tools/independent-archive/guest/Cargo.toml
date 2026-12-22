@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "fort-archive-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+winterfell = "=0.13.1"
+fort-zk = { path = "../../../crates/fort-zk" }
+risc0-zkvm = { version = "=3.2.0", default-features = false, features = ["std","heap-embedded-alloc"] }
+sha2 = "0.10"
+sha3 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = false
+panic = "abort"
+
+# Use the bounded LLVM analysis settings from the build instructions.
+[profile.release.package.fort-zk]
+opt-level = 3

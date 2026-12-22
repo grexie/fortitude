@@ -2392,7 +2392,7 @@ pub(crate) const ARCHIVE_4080: &[(u64, &str)] = &[
     (38, "68340631db5a178933672b83e91c31cc9e5925ddf0fec405fb3839d456861839"),
 ];
 
-const RECOVERY_MANIFESTS: &[(u64, &str)] = &[
+pub(crate) const RECOVERY_MANIFESTS: &[(u64, &str)] = &[
     (3, "228002586b9399acb13bf684c6d1faccecd327a1e5bb46e10b88f68f716d1594"),
     (10, "ec1f04682ae1c018b00989aae145fd1c7fb836e18ca0ca5669db1bf97a2164fb"),
     (20, "c7912d0cc8cab38013f1f0deac18827812da795037f8ad70ff987785a145e1dc"),

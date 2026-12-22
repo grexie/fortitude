@@ -28,7 +28,7 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn read(path: &Path, len: usize, hash: &str) -> Result<Vec<u8>> {
+pub(crate) fn read(path: &Path, len: usize, hash: &str) -> Result<Vec<u8>> {
     ensure!(
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "bad shard id"
@@ -49,7 +49,7 @@ fn read(path: &Path, len: usize, hash: &str) -> Result<Vec<u8>> {
 
 // Immutable, no clobber. A crash before the SQL transaction can leave an
 // unreferenced file. It cannot replace data belonging to another reader.
-fn publish(root: &Path, part: &[u8], hash: &str) -> Result<()> {
+pub(crate) fn publish(root: &Path, part: &[u8], hash: &str) -> Result<()> {
     let dst = root.join(hash);
     if !dst.try_exists()? {
         let nonce = hex::encode(fort_crypto::random_bytes::<16>()?);
@@ -65,8 +65,9 @@ fn publish(root: &Path, part: &[u8], hash: &str) -> Result<()> {
             }
             Ok(())
         })();
-        fs::remove_file(tmp)?;
+        let cleanup = fs::remove_file(tmp);
         result?;
+        cleanup?;
     }
     File::open(root)?.sync_all()?;
     // Re-read every shard, including those another writer published.
