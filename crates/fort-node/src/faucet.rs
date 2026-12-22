@@ -17,10 +17,26 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// One verified submission per numeric GitHub user and asset per rolling 24h.
+/// Both assets use 18 decimal places. Only the writer chooses the amounts.
+pub const MAX_FORT_DRIP: u128 = 500_000_000_000_000_000;
+pub const TFRC20_DRIP: u128 = 10_000_000_000_000_000_000;
+
+fn token_transfer(owner: &[u8; 32]) -> Vec<u8> {
+    // A reserve transfer specifies the amount in the call itself. Never use
+    // the optional mint extension, even on deployments with a legacy rate.
+    let mut payload = Vec::with_capacity(68);
+    payload.extend_from_slice(&fort_crypto::fip4_selector("transfer(tag32,uint256)"));
+    payload.extend_from_slice(owner);
+    payload.extend_from_slice(&TFRC20_DRIP.to_le_bytes());
+    payload.extend_from_slice(&[0; 16]); // high half of uint256 LE
+    payload
+}
+
 #[derive(Debug, Clone)]
 pub struct FaucetConfig {
     pub faucet_key: PqKeypair,
-    /// Native `FORT` base units dripped per request (default: `10_000_000_000` = 10B base units).
+    /// Native base units. The writer caps even legacy configurations at MAX_FORT_DRIP.
     pub fort_drip_amount: u128,
     /// Deployed `FIR1` testnet token contract address (if configured at genesis).
     pub fir1_contract: Option<Address>,
@@ -177,7 +193,8 @@ impl Recipient {
 }
 
 impl TestnetFaucet {
-    pub fn new(node: FortNode, cfg: FaucetConfig) -> Self {
+    pub fn new(node: FortNode, mut cfg: FaucetConfig) -> Self {
+        cfg.fort_drip_amount = cfg.fort_drip_amount.min(MAX_FORT_DRIP);
         Self {
             cfg: Arc::new(cfg),
             guard: None,
@@ -235,6 +252,7 @@ impl TestnetFaucet {
             "shielded_verifier": "winterfell-fri-stark-v2",
             "faucet_address": self.cfg.faucet_key.address().to_bech32m(),
             "fort_drip_amount": self.cfg.fort_drip_amount.to_string(),
+            "frc20_drip_amount": self.cfg.fir1_contract.map(|_| TFRC20_DRIP.to_string()),
             "frc20_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
             "frc20_code_hash": code_hash_hex,
             "fir1_contract": self.cfg.fir1_contract.map(|a| a.to_bech32m()),
@@ -375,11 +393,7 @@ impl TestnetFaucet {
                 })?;
 
 
-                // Encode FIP-4 4-byte selector for non-standard testnet extension `faucetDrip(tag32)`
-                let sel = fort_crypto::fip4_selector("faucetDrip(tag32)");
-                let mut payload = Vec::with_capacity(36);
-                payload.extend_from_slice(&sel);
-                payload.extend_from_slice(&owner_tag);
+                let payload = token_transfer(&owner_tag);
 
                 let seed32: [u8; 32] = self
                     .cfg
@@ -428,6 +442,10 @@ impl TestnetFaucet {
                 let val_blinding = random_bytes::<32>()?;
                 let val_cm = compute_value_commitment(0, &val_blinding);
                 let caller_tag = faucet_wallet.derive_caller_tag(&contract, None);
+                // The deployed token treats self transfers as successful no-ops.
+                if caller_tag == owner_tag {
+                    return Err(FaucetRejection::Invalid("Choose a different tFRC20 recipient").into());
+                }
 
                 let body = TxBody {
                     chain_id: self.node.chain_id(),
@@ -470,11 +488,11 @@ impl TestnetFaucet {
                 Ok(FaucetResponse {
                     ok: true,
                     asset: "FRC20".into(),
-                    amount: "1000000000000000000000".into(), // 1,000 tFRC20 (18 decimals)
+                    amount: TFRC20_DRIP.to_string(),
                     tx_hash: Some(hex::encode(hash)),
                     note_leaf_index: None,
                     fir1_contract: Some(contract.to_bech32m()),
-                    message: "Submitted anonymous Winterfell STARK FRC-20 faucetDrip transaction".into(),
+                    message: "Submitted shielded tFRC20 reserve transfer".into(),
                 })
             }
         }
@@ -522,4 +540,15 @@ fn invalid_faucet_inputs_are_validation_errors() {
         let error=req.recipient().err().unwrap();
         assert!(matches!(error.downcast_ref(),Some(FaucetRejection::Invalid(_))));
     }
+}
+
+#[test]
+fn token_drip_is_an_exact_transfer_with_no_mint() {
+    let call = token_transfer(&[7; 32]);
+    assert_eq!(call.len(), 68);
+    assert_eq!(&call[..4], &[0x3b, 0x1f, 0x03, 0x3a]);
+    assert_eq!(&call[4..36], &[7; 32]);
+    assert_eq!(&call[36..52], &(10 * 10u128.pow(18)).to_le_bytes());
+    assert_eq!(&call[52..], &[0; 16]);
+    assert_eq!(MAX_FORT_DRIP * 2, 10u128.pow(18));
 }

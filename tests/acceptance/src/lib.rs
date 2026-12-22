@@ -1809,9 +1809,13 @@ mod tests {
         let icon_url = b"https://fortitude.grexie.com/tokens/tfrc20.svg";
         init_pl.extend_from_slice(&(icon_url.len() as u16).to_le_bytes());
         init_pl.extend_from_slice(icon_url);
-        init_pl.extend_from_slice(&1_000_000u128.to_le_bytes());
+        let faucet_seed32: [u8; 32] = deployer.seed.as_slice().try_into().unwrap();
+        let faucet_wallet = ShieldedWallet::from_master_seed(&faucet_seed32).unwrap();
+        let holder = faucet_wallet.derive_caller_tag(&fir1_addr, None);
+        let supply = 1_000_000 * 10u128.pow(18);
+        init_pl.extend_from_slice(&supply.to_le_bytes());
         init_pl.extend_from_slice(&[0u8; 16]); // uint256 LE (32 bytes)
-        init_pl.extend_from_slice(&[0xAA; 32]); // initial holder tag
+        init_pl.extend_from_slice(&holder);
         let init_tx = TxEnvelope::sign_public(
             TxBody {
                 chain_id: DEFAULT_CHAIN_ID,
@@ -1905,16 +1909,14 @@ mod tests {
         assert!(b_meta.receipts[2].success, "configureFaucet failed");
 
         // 3. Testnet Faucet drip for FRC-20 (now executed via canonical Winterfell PQ FRI STARK tx)!
-        let faucet_seed32: [u8; 32] = deployer.seed.as_slice().try_into().unwrap();
-        let faucet_wallet = ShieldedWallet::from_master_seed(&faucet_seed32).unwrap();
         root1
-            .mint_genesis_shielded_note(&faucet_wallet.payment_address(), 100_000_000_000, b"faucet-treasury")
+            .mint_genesis_shielded_note(&faucet_wallet.payment_address(), 2 * 10u128.pow(18), b"faucet-treasury")
             .unwrap();
         let faucet = TestnetFaucet::new(
             root1.clone(),
             FaucetConfig {
                 faucet_key: deployer.clone(),
-                fort_drip_amount: 10_000_000,
+                fort_drip_amount: 10 * 10u128.pow(18), // legacy config must be capped
                 fir1_contract: Some(fir1_addr),
                 cooldown: Duration::from_secs(60),
                 upstream_sync_peers: vec![],
@@ -1936,9 +1938,17 @@ mod tests {
         assert!(drip_resp.ok);
         let b3 = root1.produce_block_now().await.unwrap();
         assert!(b3.receipts[0].success, "FRC-20 faucet drip failed: {}", b3.receipts[0].status);
-        let mut expected_u256 = [0u8; 32];
-        expected_u256[..16].copy_from_slice(&1_000u128.to_le_bytes());
-        assert_eq!(b3.receipts[0].output, expected_u256);
+        assert_eq!(drip_resp.amount, "10000000000000000000");
+        assert_eq!(b3.receipts[0].output, [1]);
+        // An unrelated legacy mint setting must never determine the payout.
+        let check = |key: &[u8], expected: u128| {
+            let mut word = [0u8; 32];
+            word[..16].copy_from_slice(&expected.to_le_bytes());
+            assert_eq!(root1.get_storage(&fir1_addr, key).unwrap().unwrap(), word);
+        };
+        check(b"m:supply", supply);
+        check(&[&b"b:"[..], &alice_tag].concat(), 10 * 10u128.pow(18));
+        check(&[&b"b:"[..], &holder].concat(), supply - 10 * 10u128.pow(18));
 
         // 4. Verify Consensus Upgradeability exact 2/3 distinct-validator signaling quorum (`[P1-10]`)!
         let mut hdrs = vec![b1.header.clone(), b2.header.clone(), b3.header.clone()];
@@ -1997,6 +2007,44 @@ mod tests {
         // Joiner can IMMEDIATELY start producing block #5 from quorum state!
         let b4 = joiner.produce_block_now().await.unwrap();
         assert_eq!(b4.header.height, 5);
+
+        // The other asset is independent even from the same client. Open
+        // the actual encrypted output and check the amount after fees.
+        let recipient = ShieldedWallet::generate().unwrap();
+        let native = faucet.drip("127.0.0.1", fort_node::FaucetRequest {
+            asset: "FORT".into(), address: None, owner_tag_hex: None,
+            shielded_address: Some(recipient.payment_address()),
+        }).await.unwrap();
+        assert_eq!(native.amount, "500000000000000000");
+        let paid = root1.produce_block_now().await.unwrap();
+        assert!(paid.receipts[0].success, "{}", paid.receipts[0].status);
+        let values: Vec<_> = root1.list_notes(0, 100).unwrap().iter()
+            .filter_map(|r| recipient.try_open_note(&r.commitment, &r.encrypted_note))
+            .map(|n| n.value).collect();
+        assert_eq!(values, [500_000_000_000_000_000]);
+
+        // Check the existing WASI implementation with a synthetic local admin.
+        // The legacy mint must stay closed and the verified payout conserved.
+        let mut disable = fort_crypto::fip4_selector("configureFaucet(uint256,u64)").to_vec();
+        disable.extend([0; 32]);
+        disable.extend(2u64.to_le_bytes());
+        let mut old_drip = fort_crypto::fip4_selector("faucetDrip(tag32)").to_vec();
+        old_drip.extend(alice_tag);
+        for (nonce, data, success) in [(5, disable, true), (6, old_drip, false)] {
+            let call = TxEnvelope::sign_public(TxBody {
+                chain_id: DEFAULT_CHAIN_ID, gas_limit: 1_000_000, gas_price: 100,
+                read_set: vec![], write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: None, nonce, to: Some(fir1_addr), value: 0, data,
+                }),
+            }, &deployer).unwrap();
+            root1.submit_tx(call).unwrap();
+            let block = root1.produce_block_now().await.unwrap();
+            assert_eq!(block.receipts[0].success, success, "{}", block.receipts[0].status);
+        }
+        check(b"f:amt", 0);
+        check(b"m:supply", supply);
+        check(&[&b"b:"[..], &alice_tag].concat(), 10 * 10u128.pow(18));
 
         sync1.shutdown().await;
         sync2.shutdown().await;

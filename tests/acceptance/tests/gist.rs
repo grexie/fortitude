@@ -19,7 +19,7 @@ async fn http_writer_requires_bound_gist_for_either_asset() {
         node.clone(),
         FaucetConfig {
             faucet_key: PqKeypair::generate(SigAlg::MlDsa65).unwrap(),
-            fort_drip_amount: 1,
+            fort_drip_amount: u128::MAX, // even stale operator settings cannot raise the cap
             fir1_contract: Some(Address([1; 32])),
             cooldown: Duration::from_secs(30),
             upstream_sync_peers: vec![],
@@ -29,6 +29,10 @@ async fn http_writer_requires_bound_gist_for_either_asset() {
     let faucet = faucet
         .with_gist_verification(std::path::Path::new(":memory:"))
         .unwrap();
+    let info = faucet.info();
+    assert_eq!(info["fort_drip_amount"], "500000000000000000");
+    assert_eq!(info["frc20_drip_amount"], "10000000000000000000");
+    assert_eq!(info["github_account_cooldown_seconds"], 86_400);
     let srv = start_rpc_server(
         node.clone(),
         "127.0.0.1:0".parse().unwrap(),

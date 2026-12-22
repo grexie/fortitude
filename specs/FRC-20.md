@@ -83,8 +83,12 @@ Direct RPC storage proofs (`GET /storage/{contract}/{key_hex}`) allow wallets to
 4. `iconUrl` MUST be a valid UTF-8 URL (<= 512 bytes) pointing to an SVG resource (`https://...` or `data:image/svg+xml;...`); wallets MUST render it safely in `<img>` (never inline `<script>`).
 
 ## Non-Standard Testnet Faucet Extension (Testnet Only)
-For developer testnets (such as Fortitude v0.1.2 Testnet `tFRC20`), a testnet token contract MAY additionally implement the non-standard faucet extension:
+For isolated developer networks, a testnet token contract MAY additionally implement the non-standard faucet extension:
 - `0x052d988e` — `configureFaucet(uint256,u64)` (admin-only configuration of `dripAmount` and `cooldownBlocks`)
 - `0x786bbb90` — `faucetDrip(tag32)` (mints `dripAmount` to `toTag` subject to per-recipient `cooldownBlocks`)
 
 This extension is **explicitly excluded** from the FRC-20 interface ID (`0xb03c3088`) and MUST NOT be used on mainnet.
+
+## Verified Chain 4080 distribution
+
+The public testnet MUST keep the optional mint disabled with a zero `dripAmount`. The verified writer transfers **10 tFRC20** from the existing reserve with `transfer(tag32,uint256)`. This debits the reserve by exactly `10000000000000000000` base units and leaves total supply unchanged. The rolling GitHub account limits are specified in [FIP-102](./FIP-102.md).
