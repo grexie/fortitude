@@ -25,6 +25,8 @@ use winterfell::{
 type Q = QuadExtension<F>;
 type H = Blake3_256<F>;
 mod auth;
+pub mod batch;
+mod dot;
 mod field;
 mod ood;
 mod relation;
@@ -109,8 +111,17 @@ struct Layout {
 }
 impl Layout {
     fn new(expected: &[Expected], headers: &[u8]) -> Result<Self> {
+        Self::specialize(expected, headers, false)
+    }
+    fn specialize(expected: &[Expected], headers: &[u8], batched: bool) -> Result<Self> {
         ensure!((1..=MAX).contains(&expected.len()) && headers.len() == expected.len() * HEADER);
-        let b = Builder::new();
+        let b = if batched {
+            let mut opts = binius_frontend::Options::default();
+            opts.enable_constant_propagation = true;
+            Builder::with_opts(opts)
+        } else {
+            Builder::new()
+        };
         let mut io = Public {
             b: &b,
             values: vec![],
@@ -130,7 +141,7 @@ impl Layout {
             message.extend(raw);
             message.extend(hash);
             message.extend(bytes);
-            let tape = relation::constrain(&mut io, &public, *hash, &header)?;
+            let tape = relation::constrain(&mut io, &public, *hash, &header, batched)?;
             if i == 0 {
                 checks = tape.checks;
             }
@@ -138,21 +149,7 @@ impl Layout {
         }
         let values = io.values;
         let circuit = b.try_build()?;
-        // Return an error before setup if the backend cannot index this circuit.
-        use binius_core::constraint_system::InoutSegment;
-        use binius_math::multilinear::sparse::SparseBitVector;
-        use binius_verifier::reduction::{log_constraint_point, LOG_OPERANDS};
-        let cs = circuit.constraint_system();
-        let bits = LOG_OPERANDS
-            + 18
-            + cs.log_segment_words(InoutSegment::Public)
-            + log_constraint_point(cs);
-        let width = 8 * std::mem::size_of_val(&SparseBitVector::new(1, vec![0]).indices()[0]);
-        ensure!(
-            bits < width,
-            "wiring requires {bits} bits. See AUTH.md for wide index build."
-        );
-
+        batch::check_width(circuit.constraint_system())?;
         ensure!(circuit.inout().len() == values.len());
         Ok(Self {
             circuit,

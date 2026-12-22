@@ -7,6 +7,7 @@ pub(super) fn constrain<'a>(
     public: &ShieldedStarkPublicInputs,
     signed: Hash,
     h: &Header,
+    batched: bool,
 ) -> Result<Tape<'a>> {
     let b = io.b;
     let opts = default_proof_options();
@@ -111,13 +112,18 @@ pub(super) fn constrain<'a>(
         let d0 = x - z;
         let d1 = x - z * Q::from(air.trace_domain_generator());
         ensure!(d0 != Q::ZERO && d1 != Q::ZERO);
-        let mut s = zero;
-        for (&w, &k) in trace[i].iter().zip(&deep) {
-            s += c(k).scale(Scalar::checked(b, w));
-        }
-        for (&v, &k) in decode(&quotient[i]).iter().zip(&deep[TRACE_WIDTH..]) {
-            s += v * c(k);
-        }
+        let s = if batched {
+            dot::project(b, &trace[i], &decode(&quotient[i]), &deep)
+        } else {
+            let mut s = zero;
+            for (&w, &k) in trace[i].iter().zip(&deep) {
+                s += c(k).scale(Scalar::checked(b, w));
+            }
+            for (&v, &k) in decode(&quotient[i]).iter().zip(&deep[TRACE_WIDTH..]) {
+                s += v * c(k);
+            }
+            s
+        };
         values.push((s - a) * c(d0.inv()) + (s - d) * c(d1.inv()));
     }
     let mut unique = positions;

@@ -22,6 +22,46 @@ fn main() -> Result<()> {
     #[cfg(feature = "auth")]
     if matches!(
         args.first().map(String::as_str),
+        Some("batch-build" | "batch-replay")
+    ) {
+        use fort_archive_independent::genesis::batch;
+        let writing = args[0] == "batch-build";
+        ensure!(
+            args.len() == if writing { 6 } else { 4 },
+            "batch-build SOURCE PIN HEIGHT WIDTH OUTPUT or batch-replay BUNDLE PIN HEIGHT"
+        );
+        let start = Instant::now();
+        let source = read(
+            &args[1],
+            if writing {
+                batch::MAX_SOURCE
+            } else {
+                batch::MAX_BYTES
+            },
+        )?;
+        let pin = hex::decode(&args[2])?.as_slice().try_into()?;
+        let height = args[3].parse()?;
+        if writing {
+            let width = args[4].parse()?;
+            let mut out = File::create_new(&args[5])?;
+            let payments = batch::build(pin, height, &source, width, &mut out)?;
+            out.sync_all()?;
+            println!(
+                "{}",
+                serde_json::json!({"mode":args[0],"total_us":start.elapsed().as_micros(),"payments":payments,"archive_bytes":out.metadata()?.len()})
+            );
+        } else {
+            let measurement = batch::measure(pin, height, &source)?;
+            println!(
+                "{}",
+                serde_json::json!({"mode":args[0],"total_us":start.elapsed().as_micros(),"measurement":measurement})
+            );
+        }
+        return Ok(());
+    }
+    #[cfg(feature = "auth")]
+    if matches!(
+        args.first().map(String::as_str),
         Some("auth-build" | "auth-replay")
     ) {
         use fort_archive_independent::genesis::authenticated::{build, measure, MAX_BYTES};

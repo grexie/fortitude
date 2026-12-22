@@ -4,6 +4,8 @@
 use super::*;
 #[cfg(feature = "auth")]
 pub mod authenticated;
+#[cfg(feature = "auth")]
+pub mod batch;
 pub mod direct;
 use fort_crypto::{sha3_256, SigAlg};
 use fort_node::{

@@ -26,3 +26,4 @@ winter-utils = "=0.13.1"
 sha2 = "0.10"
 
 binius-math = { git = "https://github.com/binius-zk/binius64", rev = "487127b4af96f5d0c0bf2c960fcd0c706ef13b11" }
+rayon = "1.12"

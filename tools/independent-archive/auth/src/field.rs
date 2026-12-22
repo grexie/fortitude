@@ -39,14 +39,17 @@ impl Mul for Scalar<'_> {
         // 2^64 = 2^32 - 1 and 2^96 = -1 in the field.
         let b = self.0;
         let (hi, lo) = b.imul(self.1, r.1);
-        let low32 = b.band(hi, b.add_constant_64(u32::MAX as u64));
-        let scaled = b
-            .isub_bin_bout(b.shl(low32, 32), low32, b.add_constant_64(0))
-            .0;
-        Self::reduced(b, lo) - Self(b, b.shr(hi, 32)) + Self(b, scaled)
+        reduce_pair(b, hi, lo)
     }
 }
 
+pub(super) fn reduce_pair(b: &Builder, hi: Wire, lo: Wire) -> Scalar<'_> {
+    let low32 = b.band(hi, b.add_constant_64(u32::MAX as u64));
+    let scaled = b
+        .isub_bin_bout(b.shl(low32, 32), low32, b.add_constant_64(0))
+        .0;
+    Scalar::reduced(b, lo) - Scalar(b, b.shr(hi, 32)) + Scalar(b, scaled)
+}
 #[derive(Clone, Copy)]
 pub struct Ext<'a>(pub Scalar<'a>, pub Scalar<'a>);
 impl<'a> Ext<'a> {
