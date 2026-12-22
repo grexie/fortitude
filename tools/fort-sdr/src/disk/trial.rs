@@ -1,0 +1,137 @@
+//! Opt-in, disposable synthetic archive. No live chain, credentials or policy.
+use super::*;
+use fort_crypto::{PqKeypair, SigAlg};
+use std::{
+    fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    time::Instant,
+};
+
+/// Use a new private directory on a dedicated volume. The operator owns
+/// retention of the resulting evidence. Refuse to reuse a previous run.
+pub fn full_trial(root: &Path) -> Result<()> {
+    trial(root, DEPTH)
+}
+
+fn save(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut f = file(root, name)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn trial(root: &Path, depth: usize) -> Result<()> {
+    let start = Instant::now();
+    let key = PqKeypair::generate(SigAlg::MlDsa65)?;
+    let mut context = [1u8; 281];
+    context[..8].copy_from_slice(&4099u64.to_le_bytes());
+    context[40..72].copy_from_slice(&profile());
+    context[72..104].copy_from_slice(&hash(b"provider", &[&key.pubkey]));
+    // Repeating, nonzero synthetic Fr32 input makes its expected data root
+    // independently computable in 30 hashes. This is not an actual archive.
+    let mut data_root = [1u8; 32];
+    for _ in 0..depth {
+        data_root = parent_d(data_root, data_root);
+    }
+    context[217..249].copy_from_slice(&data_root);
+    let bytes = 32u64 << depth;
+    fs::DirBuilder::new().mode(0o700).create(root)?;
+    save(root, "context", &context)?;
+    save(root, "public", &key.pubkey)?;
+    eprintln!("synthetic chain=4099 bytes={bytes} layers=11 depth={depth} activation=false pruning=false independent_hours=0");
+    let plan = Assignment {
+        context,
+        lost_provider: [9; 32],
+        detected_height: 2,
+        deadline_height: 9,
+    };
+    let replica = Replica::create(root, context, io::repeat(1).take(bytes), depth)?;
+    let meta = fs::metadata(root.join("replica"))?;
+    ensure!(
+        meta.len() == bytes && meta.blocks() * 512 >= bytes,
+        "sparse or incomplete replica"
+    );
+    let prove = |s: &Replica, stage: Stage| -> Result<Vec<u8>> {
+        let inputs = s
+            .statement(stage.clone())
+            .authenticate(depth, &s.open(stage)?)?;
+        let proof = encoding::prove(inputs.clone())?;
+        encoding::verify(&proof, inputs)?;
+        Ok(proof)
+    };
+    let screen = prove(&replica, Stage::Screen)?;
+    let pre = replica.statement(Stage::Screen);
+    save(root, "commitments", &[pre.comm_c, pre.comm_r].concat())?;
+    save(root, "screen.proof", &screen)?;
+    eprintln!(
+        "screen verified comm_d={} comm_c={} comm_r={} elapsed_s={}",
+        hex::encode(data_root),
+        hex::encode(pre.comm_c),
+        hex::encode(pre.comm_r),
+        start.elapsed().as_secs()
+    );
+    drop(replica);
+    let stage = Stage::Commit {
+        height: 3,
+        delay: 2,
+        window: 2,
+        inclusion: 7,
+        beacon: [4; 32],
+    };
+    let st = Statement {
+        stage: stage.clone(),
+        ..pre
+    };
+    let reopened = Replica::reopen_at(root, st.clone(), depth)?;
+    let commit = prove(&reopened, stage)?;
+    save(root, "commit.proof", &commit)?;
+    drop(reopened);
+    eprintln!("commit verified elapsed_s={}", start.elapsed().as_secs());
+    let window = Window {
+        epoch: 8,
+        cohort: 13,
+        anchor: [3; 32],
+        beacon: [5; 32],
+    };
+    let restarted = Replica::reopen_at(root, st.clone(), depth)?;
+    let response = restarted.respond(&window, &key)?;
+    save(root, "window.response", &response)?;
+    drop(restarted);
+    let read = Retention {
+        expected_predecessor: [1; 32],
+        accepted_height: 8,
+        draw_height: 10,
+        window: &window,
+        provider: &key.pubkey,
+        response: &response,
+    };
+    // Run from the original in-memory assignment and commitments, not a
+    // provider-selected statement from disk.
+    let verify = || Replica::retained_at(root, &plan, st.clone(), &screen, &commit, &read, depth);
+    verify()?;
+    eprintln!("reopened verified signed_regions=32 bytes_recovered={bytes} elapsed_s={} pruning=false independent_hours=0",start.elapsed().as_secs());
+    #[cfg(test)]
+    {
+        // Find a byte outside both admission draws and all 32 signed reads.
+        // Damage only the disposable reduced test fixture.
+        let (_, scheduled) = window.schedule(&st, &key.pubkey, depth)?;
+        let off = (0..1usize << (depth - 7))
+            .find(|i| !scheduled.contains(i))
+            .unwrap()
+            * 4096;
+        let f = OpenOptions::new().write(true).open(root.join("replica"))?;
+        f.write_all_at(&[255; 32], off as u64)?;
+        window.verify_at(&st, &key.pubkey, &response, depth)?;
+        ensure!(verify().is_err(), "full readback missed corruption");
+        eprintln!("rejected changed region outside signed draw");
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_recovery_followed_by_signed_retrieval() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("fort-trial-{}", std::process::id()));
+    ensure!(!dir.exists(), "fixture exists");
+    let _guard = super::tests::Scratch(dir.clone());
+    trial(&dir, 15)
+}
