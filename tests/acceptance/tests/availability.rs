@@ -42,6 +42,9 @@ async fn get(addr: SocketAddr, path: &str, code: u16) -> serde_json::Value {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), code, "{path}");
+    if code == 429 {
+        assert_eq!(r.headers()["retry-after"], "60");
+    }
     serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
@@ -130,7 +133,7 @@ async fn scenario(lost: usize) {
     );
     let root = Scratch(std::env::temp_dir().join(&name));
     std::fs::create_dir(&root.0).unwrap();
-    let keys: Vec<_> = (0..5)
+    let keys: Vec<_> = (0..6)
         .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
         .collect();
     let roster: Vec<_> = keys[..3].iter().map(|k| k.address()).collect();
@@ -170,7 +173,7 @@ async fn scenario(lost: usize) {
         ..Default::default()
     };
     let mut front = vec![];
-    for i in 3..5 {
+    for i in 3..6 {
         let (n, _) = open(&db(i), &cfg(i));
         let srv = start_rpc_server(n.clone(), local(), rpc_cfg())
             .await
@@ -189,14 +192,36 @@ async fn scenario(lost: usize) {
         get(srv.local_addr(), "faucet/info", 404).await;
         front.push(Some((n, srv)));
     }
+    // A live connection budget cannot multiply beyond 120 across the pool.
+    let mut pool = Vec::new();
+    for (reader, _) in front.iter().flatten() {
+        pool.push(start_rpc_server(reader.clone(), local(), RpcQueueConfig {
+            max_burst_per_client: 40,
+            burst_window_ms: 60_000, // hold the same window for the whole test
+            ..rpc_cfg()
+        }).await.unwrap());
+    }
+    for _ in 0..40 {
+        for edge in &pool { get(edge.local_addr(), "status", 200).await; }
+    }
+    for edge in pool {
+        get(edge.local_addr(), "status", 429).await;
+        get(edge.local_addr(), "readyz", 200).await;
+        edge.shutdown().await;
+    }
     let start = Instant::now();
     servers[lost].take().unwrap().shutdown().await;
     let former = roots[lost].take().unwrap();
     assert!(SqliteStateProvider::open(db(lost)).is_err());
     drop(former);
-    if lost < 2 {
+    {
         let (_n, srv) = front[lost].take().unwrap();
         srv.shutdown().await;
+    }
+    assert_eq!(front.iter().flatten().count(), 2);
+    for (survivor, endpoint) in front.iter().flatten() {
+        bootstrap_from_quorum(survivor, &peers, Some(&roster), 2).await.unwrap();
+        assert_eq!(get(endpoint.local_addr(), "status", 200).await["height"], 1);
     }
     let (reader, rpc) = front.iter().flatten().next().unwrap();
     // Use all configured peers, including the offline peer.
@@ -286,7 +311,7 @@ async fn scenario(lost: usize) {
         assert_eq!(n.state_roots().unwrap(), cert.roots);
         assert_eq!(n.signed_checkpoint().unwrap().block_hash, cert.block_hash);
     }
-    if lost < 2 {
+    {
         let (n, _) = open(&db(lost + 3), &cfg(lost + 3));
         assert!(!n.rpc_ready());
         let srv = start_rpc_server(n.clone(), local(), rpc_cfg())
@@ -311,5 +336,5 @@ async fn scenario(lost: usize) {
     for srv in servers.into_iter().flatten() {
         srv.shutdown().await;
     }
-    println!("A18 local probe_quota=ok websocket=certified loss={} remaining_read_ms={read_ms} new_finality_ms={final_ms} rejoin_ms={} height=2 hash={} roots=4 receipts=2",lost+1,start.elapsed().as_millis(),hex::encode(cert.block_hash));
+    println!("A18 local probe_quota=ok websocket=certified loss={} remaining_read_ms={read_ms} new_finality_ms={final_ms} rejoin_ms={} height=2 hash={} roots=4 receipts=3",lost+1,start.elapsed().as_millis(),hex::encode(cert.block_hash));
 }

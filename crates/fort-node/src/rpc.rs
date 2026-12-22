@@ -17,7 +17,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -88,7 +88,7 @@ pub struct RpcQueueConfig {
     pub max_body_bytes: usize,
     /// Hard cap on concurrent open TCP connections preventing FD exhaustion / Slowloris (`[N-03]`).
     pub max_concurrent_connections: usize,
-    /// Hard cap on distinct client buckets tracked in memory (evicts expired/oldest entries — `[H-02]`).
+    /// Hard cap on distinct client buckets tracked in memory (only expires inactive entries — `[H-02]`).
     pub max_tracked_clients: usize,
     /// Whether `fort_produceBlock` JSON-RPC method is enabled (MUST be `false` on public nodes — `[H-01]`).
     pub enable_dev_produce_block: bool,
@@ -130,9 +130,8 @@ impl Default for RpcQueueConfig {
 
 struct ClientBucket {
     sem: Arc<Semaphore>,
-    window_start: std::time::Instant,
+    arrivals: VecDeque<std::time::Instant>,
     last_seen: std::time::Instant,
-    window_count: usize,
 }
 
 struct BoundedQueueLimiter {
@@ -141,7 +140,12 @@ struct BoundedQueueLimiter {
     max_burst: usize,
     burst_window: std::time::Duration,
     max_tracked_clients: usize,
-    clients: Mutex<HashMap<String, ClientBucket>>,
+    clients: Mutex<ClientTable>,
+}
+
+struct ClientTable {
+    buckets: HashMap<String, ClientBucket>,
+    last_sweep: Option<std::time::Instant>,
 }
 
 impl BoundedQueueLimiter {
@@ -152,7 +156,7 @@ impl BoundedQueueLimiter {
             max_burst: cfg.max_burst_per_client,
             burst_window: std::time::Duration::from_millis(cfg.burst_window_ms.max(1)),
             max_tracked_clients: cfg.max_tracked_clients.max(64),
-            clients: Mutex::new(HashMap::new()),
+            clients: Mutex::new(ClientTable { buckets: HashMap::new(), last_sweep: None }),
         }
     }
 
@@ -164,48 +168,40 @@ impl BoundedQueueLimiter {
         tokio::sync::OwnedSemaphorePermit,
     )> {
         let g = self.global.clone().try_acquire_owned().ok()?;
-        let sem = {
-            let mut map = self.clients.lock().unwrap();
-            let now = std::time::Instant::now();
-
-            // Evict expired idle buckets when approaching `max_tracked_clients` (`[H-02]`).
-            if !map.contains_key(client_key) && map.len() >= self.max_tracked_clients {
-                let expiry = self.burst_window.saturating_mul(2);
-                map.retain(|_, b| {
+        let mut table = self.clients.lock().unwrap();
+        let now = std::time::Instant::now();
+        // Do not reset a live quota (or lose an in-flight semaphore) under
+        // churn. Amortize a full-table scan and shed new identities instead.
+        if table.buckets.len() >= self.max_tracked_clients
+            && !table.buckets.contains_key(client_key)
+        {
+            if table.last_sweep.is_none_or(|t| now.duration_since(t) >= self.burst_window) {
+                table.last_sweep = Some(now);
+                table.buckets.retain(|_, b| {
                     b.sem.available_permits() < self.per_client_limit
-                        || now.duration_since(b.last_seen) < expiry
+                        || now.duration_since(b.last_seen) < self.burst_window
                 });
-                if map.len() >= self.max_tracked_clients {
-                    if let Some(oldest_key) = map
-                        .iter()
-                        .min_by_key(|(_, b)| b.last_seen)
-                        .map(|(k, _)| k.clone())
-                    {
-                        map.remove(&oldest_key);
-                    }
-                }
             }
-
-            let entry = map
-                .entry(client_key.to_string())
-                .or_insert_with(|| ClientBucket {
-                    sem: Arc::new(Semaphore::new(self.per_client_limit)),
-                    window_start: now,
-                    last_seen: now,
-                    window_count: 0,
-                });
-            entry.last_seen = now;
-            if now.duration_since(entry.window_start) >= self.burst_window {
-                entry.window_start = now;
-                entry.window_count = 0;
-            }
-            if self.max_burst > 0 && entry.window_count >= self.max_burst {
+            if table.buckets.len() >= self.max_tracked_clients {
                 return None;
             }
-            entry.window_count += 1;
-            entry.sem.clone()
-        };
-        let c = sem.try_acquire_owned().ok()?;
+        }
+        let bucket = table.buckets.entry(client_key.to_owned()).or_insert_with(|| ClientBucket {
+            sem: Arc::new(Semaphore::new(self.per_client_limit)),
+            arrivals: VecDeque::new(),
+            last_seen: now,
+        });
+        let c = bucket.sem.clone().try_acquire_owned().ok()?;
+        if self.max_burst != 0 {
+            while bucket.arrivals.front().is_some_and(|t| now.duration_since(*t) >= self.burst_window) {
+                bucket.arrivals.pop_front();
+            }
+            if bucket.arrivals.len() >= self.max_burst {
+                return None;
+            }
+            bucket.arrivals.push_back(now);
+        }
+        bucket.last_seen = now;
         Some((g, c))
     }
 }
@@ -427,13 +423,14 @@ async fn handle_request(
     let _permits = match limiter.try_acquire(&client_key) {
         Some(p) => p,
         None => {
-            return json_response(
+            let mut reply = json_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                json!({
-                    "error": "rate_limited",
-                    "message": "bounded RPC queue capacity exceeded; retry shortly"
-                }),
+                json!({"error": "rate_limited", "message": "RPC request budget exhausted"}),
             );
+            let seconds = limiter.burst_window.as_millis().div_ceil(1000) as u64;
+            reply.headers_mut().insert(http::header::RETRY_AFTER, seconds.into());
+            reply.headers_mut().insert(http::header::ACCESS_CONTROL_EXPOSE_HEADERS, http::HeaderValue::from_static("Retry-After"));
+            return reply;
         }
     };
 
@@ -1377,4 +1374,31 @@ fn trusted_suffix_only_for_client_quota() {
     assert_eq!(forwarded_client(peer, &headers, trusted), peer);
     headers.insert("x-forwarded-for", "192.0.2.8, invalid".parse().unwrap());
     assert_eq!(forwarded_client(peer, &headers, trusted), peer);
+}
+
+#[test]
+fn bounded_rolling_budget_preserves_active_clients() {
+    let limiter = BoundedQueueLimiter::new(&RpcQueueConfig {
+        max_burst_per_client: 2,
+        max_inflight_per_client: 1,
+        max_tracked_clients: 64,
+        burst_window_ms: 60_000,
+        ..Default::default()
+    });
+    let held = limiter.try_acquire("reader").unwrap();
+    for i in 1..64 {
+        drop(limiter.try_acquire(&i.to_string()).unwrap());
+    }
+    assert!(limiter.try_acquire("overflow").is_none());
+    assert!(limiter.try_acquire("reader").is_none());
+    drop(held);
+    drop(limiter.try_acquire("reader").unwrap());
+    assert!(limiter.try_acquire("reader").is_none());
+    // Advance just the first arrival beyond the rolling window.
+    {
+        let mut clients = limiter.clients.lock().unwrap();
+        clients.buckets.get_mut("reader").unwrap().arrivals[0] -= limiter.burst_window;
+    }
+    drop(limiter.try_acquire("reader").unwrap());
+    assert!(limiter.try_acquire("reader").is_none());
 }

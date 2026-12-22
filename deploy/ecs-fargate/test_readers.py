@@ -9,8 +9,8 @@ class ReaderTopology(unittest.TestCase):
         res = stack["Resources"]
         self.assertEqual(len(stack["Rules"]), 3)
         self.assertEqual({k for k,v in res.items() if v["Type"] == "AWS::ECS::Service"},
-                         {"ReaderA", "ReaderB"})
-        for z in "AB":
+                         {"ReaderA", "ReaderB", "ReaderC"})
+        for z in "ABC":
             task = res["Task"+z]["Properties"]
             volume = task["Volumes"][0]["EFSVolumeConfiguration"]
             self.assertEqual(volume["FilesystemId"], ref("FileSystem"+z))
@@ -19,7 +19,7 @@ class ReaderTopology(unittest.TestCase):
             c, = task["ContainerDefinitions"]
             env = {item["Name"]:item["Value"] for item in c["Environment"]}
             self.assertEqual(env["FORT_TRUSTED_PROXY_CIDRS"], ref("TrustedProxyCidrs"))
-            attrs = res["Origin"+z]["Properties"]["LoadBalancerAttributes"]
+            attrs = res["Origin"]["Properties"]["LoadBalancerAttributes"]
             self.assertIn(dict(Key="routing.http.xff_header_processing.mode", Value="append"),attrs)
             self.assertNotIn("Secrets", c)
             self.assertNotIn("--enable-faucet", c["Command"])
@@ -31,13 +31,67 @@ class ReaderTopology(unittest.TestCase):
             self.assertEqual(net["Subnets"], [ref("Subnet"+z)])
             self.assertEqual(net["AssignPublicIp"], "DISABLED")
             self.assertEqual(res["Targets"+z]["Properties"]["HealthCheckPath"], "/readyz")
-            self.assertEqual(res["Origin"+z]["Properties"]["Scheme"], "internal")
-            self.assertTrue(res["Record"+z]["Properties"]["AliasTarget"]["EvaluateTargetHealth"])
-        self.assertEqual([res["Record"+z]["Properties"]["Failover"] for z in "AB"],
-                         ["PRIMARY", "SECONDARY"])
+            self.assertEqual(res["Origin"]["Properties"]["Scheme"], "internal")
+            self.assertEqual(res["Https"+z]["Properties"]["Port"], 8541+"ABC".index(z))
+            self.assertIn("FORT_IMAGE_DIGEST", env)
+            self.assertEqual(c["Command"][c["Command"].index("--rpc-requests-per-second")+1], "40")
+        self.assertTrue(all(len(r["Assertions"]) == 3 for r in stack["Rules"].values()))
+        self.assertEqual(res["ReaderC"]["DependsOn"], ["HttpsC", "ReaderB"])
+
+    def test_edge_budget_and_writer_isolation(self):
+        from edge.render import render
+        endpoints = ["rpc.test:8541", "rpc.test:8542", "rpc.test:8543"]
+        cfg = render(endpoints, ["192.0.2.4/32"], tls=True)
+        self.assertIn("verify required", cfg)
+        self.assertIn("http_req_rate(1s)", cfg)
+        self.assertIn("status 429", cfg)
+        faucet = cfg.split("backend faucet\n")[-1]
+        self.assertIn("server r1", faucet)
+        self.assertNotIn("server r2", faucet)
+        self.assertIn("track pool/r1", faucet)
+        for invalid in [endpoints[:2], endpoints[:2]+[endpoints[0]], endpoints[:2]+["x\n:23"]]:
+            with self.assertRaises(ValueError):
+                render(invalid)
+        with self.assertRaises(ValueError):
+            render(endpoints, ["0.0.0.0/0"])
 
     def test_task_count_does_not_replace_signer_identity(self):
         roles = {k: dict(allowed=[z], running=[z], stable=True)
                  for k,z in zip(("signer-1","signer-2","signer-9","rpc-1","rpc-2"),"abcab")}
         self.assertTrue(check(roles))
         self.assertFalse(zone_loss({k:v["running"] for k,v in roles.items()})["a"]["quorum_possible"])
+
+    def test_existing_services_do_not_duplicate_tasks(self):
+        from reader_stack import origins
+        for external in (True, False):
+            stack = origins(external)
+            self.assertEqual(set(stack['Outputs']), {'TargetsA', 'TargetsB', 'TargetsC'})
+            self.assertFalse(any('ECS' in v['Type'] for v in stack['Resources'].values()))
+            self.assertEqual(stack['Resources']['Origin']['Properties']['Scheme'],
+                             "internet-facing" if external else "internal")
+
+    def test_revision_preserves_only_one_writer(self):
+        import json
+        from pathlib import Path
+        from revision import revision
+        task = json.loads(Path(__file__).with_name('rpc-node-task-def.json').read_text()
+                          .replace('${FORT_ROOT_SYNC_PEERS}', 'a,b,c')
+                          .replace('${FORT_TRUSTED_VALIDATORS}', 'x,y,z'))
+        c, = task['containerDefinitions']
+        c['secrets'] = [dict(name="FAUCET",valueFrom="private")]
+        image = "example.test/node@sha256:"+"f"*64
+        arguments = (task, image, ["192.0.2.15/32"])
+        r = revision(*arguments, "reader-2", "readonly")
+        self.assertNotIn('private', json.dumps(r))
+        self.assertNotIn('volumes', r)
+        self.assertNotIn('faucet', json.dumps(r))
+        self.assertEqual(r["taskRoleArn"],"readonly")
+        writer = revision(*arguments)
+        self.assertEqual(writer['volumes'], task['volumes'])
+        primary, = writer['containerDefinitions']
+        self.assertIn("--enable-faucet", primary["command"])
+        self.assertEqual(primary['secrets'],c['secrets'])
+        self.assertEqual(primary["command"].count("--rpc-requests-per-second"),1)
+        self.assertIn(dict(name="FORT_IMAGE_DIGEST",value=image.split("@")[1]), primary["environment"])
+        with self.assertRaises(ValueError):
+            revision(task, "example.test/node:latest")
