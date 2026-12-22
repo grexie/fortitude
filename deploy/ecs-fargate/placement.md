@@ -187,3 +187,30 @@ network access to each hop. The ALB uses append mode. The reader walks
 the chain from the right through trusted hops only. Ambiguous inputs fall
 back to the immediate peer. The bounded connection limit still covers the
 two probes, which do not consume client transaction quotas.
+
+## Replacing a Chain 4080 RPC task
+
+Use the pinned image and its full historical certificate directory for
+every replacement. Compare each target directly to the pinned roster,
+genesis, finality statement, checkpoints 3, 10 and 20–37 and all state
+roots. Keep two healthy targets while replacing the third. Confirm
+the listener ports, health check and per-client budget on each target.
+Keep the existing gateway limits and single-attempt writes.
+
+Use a distinct read-only task role for the archive prefix. For an
+ephemeral reader that can still restore all blocks from peers,
+`revision.py --new-reader FAMILY --reader-role none` removes the task
+role, archive settings and secrets. This mode cannot fetch private
+archive history after the root retention horizon. Check cold restore
+before switching and provision scoped reads before that horizon.
+The ECS execution role remains separate.
+
+Check the writer mount, existing journal and funded identity before
+first adoption. Replace the writer last, stop before start, and retain
+the original volume throughout rollback. Never use the retired one-shot
+mint command. Keep both readers serving while the faucet is draining.
+Recheck cooldown continuity, readiness, one healthy writer and shared
+routing after the replacement. Record writer interruption separately
+from read availability. A second DNS name on the same gateway does not
+demonstrate independent ingress. Rehearse gateway and producer loss in
+isolation before claiming availability through either failure.

@@ -338,3 +338,51 @@ async fn scenario(lost: usize) {
     }
     println!("A18 local probe_quota=ok websocket=certified loss={} remaining_read_ms={read_ms} new_finality_ms={final_ms} rejoin_ms={} height=2 hash={} roots=4 receipts=3",lost+1,start.elapsed().as_millis(),hex::encode(cert.block_hash));
 }
+
+
+// Public headers only. The live audit separately validates transactions and receipts.
+#[test]
+fn rebuild_4080_sparse_index_from_release_bundle() {
+    let dir = Scratch(std::env::temp_dir().join(format!(
+        "fort-history-{}", hex::encode(fort_crypto::random_bytes::<12>().unwrap())
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut cfg = NodeConfig::shared_network_default().unwrap();
+    cfg.trusted_validators = [
+        "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+        "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
+        "fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk",
+    ].iter().map(|s| fort_crypto::Address::parse(s).unwrap()).collect();
+    let path = dir.0.join("rpc.sqlite");
+    let (n, db) = open(&path, &cfg);
+    let headers: Vec<serde_json::Value> = serde_json::from_str(include_str!("4080-headers.json")).unwrap();
+    assert_eq!(headers.len(), 37);
+    for (i, header) in headers.into_iter().enumerate() {
+        let block = serde_json::json!({"header":header,"txs":[],"witnesses":[],"receipts":[]});
+        let height = (i+1) as u64;
+        db.persist_block_and_receipts(height, &block.to_string(), &[]).unwrap();
+        let b = n.get_block(height).unwrap();
+        assert!(b.header.verify_proposer_sig());
+        if height > 1 {
+            assert_eq!(b.header.parent_hash, n.get_block(height-1).unwrap().header.block_hash());
+        }
+    }
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/historical-certs/chain-4080");
+    let import = |h| {
+        let raw = std::fs::read(base.join(format!("height-{h}.json"))).unwrap();
+        n.import_verified_finality_certificate(serde_json::from_slice(&raw).unwrap()).unwrap()
+    };
+    for h in [3,10].into_iter().chain(20..=37).filter(|&h| h != 35) {
+        assert!(import(h));
+    }
+    db.mark_reconciled(37).unwrap();
+    assert!(n.verify_4080_archive().is_err());
+    assert!(import(35));
+    n.verify_4080_archive().unwrap();
+    drop(n);
+    drop(db);
+    let (n, db) = open(&path, &cfg);
+    assert_eq!(db.first_certificate_heights(37).unwrap().len(),20);
+    n.verify_4080_archive().unwrap();
+    assert!(!n.rpc_ready(), "cold restart still needs a fresh quorum");
+}

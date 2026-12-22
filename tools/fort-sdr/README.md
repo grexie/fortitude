@@ -39,3 +39,21 @@ regions. The scan uses bounded positional buffers without moving any
 shared file cursor. Supply independently verified acceptance and draw
 heights to `Replica::audit_retention`. An epoch number is insufficient.
 No fixture tests real provider independence or grants pruning permission.
+
+## Transferring a recovered test share
+
+Version 2 of this isolated experiment fixes a prover failure on zero-carry
+openings. Two deterministic public padding terms after the final asserted
+zero carry encode a known carry and its return to zero. Both sides derive
+the same terms. All four live samples, boundary checks and Winterfell options
+remain in force. The changed experiment profile separates these artifacts
+from earlier trials. Keep unfinished version 1 data separate.
+
+Run the acceptance test with a fresh output path in
+`FORT_A12_PACKED_FIXTURE`. Transfer the resulting public synthetic prefix
+to a separate host and retain the printed `full_comm_d` independently.
+Invoke `fort-sdr --repair-fixture NEW_DIR PREFIX FULL_COMM_D`. The trial
+checks the full padded root from the prefix and assumed zero suffix before
+creating a reduced store. Compare `NEW_DIR/recovered.fr32` byte for byte
+on return. Never supply personal records or a live key. This synthetic
+test does not validate an external provider or activate a proof profile.

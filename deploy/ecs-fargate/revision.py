@@ -26,8 +26,8 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
     env = {x["name"]: x["value"] for x in c.get("environment", [])}
     rpc = cmd[cmd.index("--role")+1] == "rpc"
     if new_reader:
-        if not rpc or not reader_role or not re.fullmatch(r"[\w-]{1,255}", new_reader):
-            raise ValueError("expected RPC source, a new family and a reader role")
+        if not rpc or not reader_role or reader_role in (task.get("taskRoleArn"),task.get("executionRoleArn")) or not re.fullmatch(r"[\w-]{1,255}", new_reader):
+            raise ValueError("expected RPC source, new family and distinct reader role (or none for ephemeral readers)")
         # Build the new container from a whitelist. No faucet, writer volume,
         # credentials, env files, overrides or archive uploader are inherited.
         def value(flag, name):
@@ -48,7 +48,15 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
         if log.get("logDriver") == "awslogs":
             log["options"]["awslogs-stream-prefix"] = new_reader
         c.update(essential=True, user="65532:65532", portMappings=[{"containerPort":8545,"protocol":"tcp"}])
-        out.update(family=new_reader, taskRoleArn=reader_role, containerDefinitions=[c])
+        out.update(family=new_reader, containerDefinitions=[c])
+        if reader_role == "none":
+            # No task credentials for an ephemeral peer-only replica. The
+            # execution role is used solely by the ECS agent. Revisit S3 read
+            # access before the roots roll past their retained block horizon.
+            for key in ("FORT_ARCHIVE_S3_BUCKET","FORT_ARCHIVE_S3_PREFIX"):
+                env.pop(key, None)
+        else:
+            out["taskRoleArn"] = reader_role
         cmd = ["node", "--role", "rpc", "--db", "/tmp/reader.sqlite", "--chain-id", "4080",
                "--min-quorum", "2", "--max-inflight", "128", "--max-per-client", "8",
                "--bind", "0.0.0.0:8545", "--import-certificates", "/etc/fortitude/historical-certs"]

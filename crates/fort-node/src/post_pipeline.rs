@@ -310,9 +310,9 @@ fn verify_openings(
     }
     // Enforce FIP-107 §3.2: all 32 opening region indices MUST be strictly distinct when supplied!
     if let Some(idxs) = region_indices {
-        let mut seen = HashSet::with_capacity(32);
-        for &ri in idxs {
-            if ri >= (1 << 23) || !seen.insert(ri) {
+        // Fixed 32-element set. Avoid a fresh allocation and hash seed per job.
+        for (i, &ri) in idxs.iter().enumerate() {
+            if ri >= (1 << 23) || idxs[..i].contains(&ri) {
                 return false;
             }
         }
@@ -441,8 +441,9 @@ pub fn background_audit_thread() {
         extern "C" {
             fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
         }
-        // SAFETY: Apple <sys/qos.h> QOS_CLASS_UTILITY and relative priority zero.
-        if unsafe { pthread_set_qos_class_self_np(0x11, 0) } != 0 {
+        // SAFETY: Apple <sys/qos.h> QOS_CLASS_BACKGROUND, relative priority zero.
+        // Keep audit CPU and disk work below both UI and utility-class clients.
+        if unsafe { pthread_set_qos_class_self_np(0x09, 0) } != 0 {
             tracing::warn!("audit thread QoS unavailable");
         }
     }
@@ -491,14 +492,8 @@ impl PostAuditPipeline {
                     Ticket::Deferred(_) => job_keys(&job).expect("validated before enqueue"),
                 };
                 let cached_valid = {
-                    let mut st = shared_w.lock().unwrap();
-                    st.stats.max_queue_wait_us = st.stats.max_queue_wait_us.max(queue_wait_us);
-                    if st.verified_digests.contains(&digest) {
-                        st.stats.cache_hits += 1;
-                        Some(true)
-                    } else {
-                        None
-                    }
+                    let st = shared_w.lock().unwrap();
+                    st.verified_digests.contains(&digest).then_some(true)
                 };
                 let proof_valid = cached_valid.unwrap_or_else(|| {
                     verify_openings(
@@ -518,6 +513,8 @@ impl PostAuditPipeline {
                     proof_valid,
                 );
                 let mut st = shared_w.lock().unwrap();
+                st.stats.max_queue_wait_us = st.stats.max_queue_wait_us.max(queue_wait_us);
+                st.stats.cache_hits += u64::from(cached_valid.is_some());
                 st.stats.in_flight_items -= 1;
                 st.stats.in_flight_bytes -= job_len;
                 let elapsed = job

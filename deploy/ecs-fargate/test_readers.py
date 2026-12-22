@@ -101,6 +101,13 @@ class ReaderTopology(unittest.TestCase):
         self.assertNotIn('volumes', r)
         self.assertNotIn('faucet', json.dumps(r))
         self.assertEqual(r["taskRoleArn"],"readonly")
+        bare = revision(*arguments, "reader-3", "none")
+        self.assertNotIn("taskRoleArn", bare)
+        self.assertNotIn("FORT_ARCHIVE", json.dumps(bare))
+        self.assertNotIn("private", json.dumps(bare))
+        self.assertEqual(task["executionRoleArn"],bare["executionRoleArn"])
+        with self.assertRaises(ValueError):
+            revision(*arguments, "reader-3", task["executionRoleArn"])
         writer = revision(*arguments)
         self.assertEqual(writer['volumes'], task['volumes'])
         primary, = writer['containerDefinitions']

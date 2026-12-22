@@ -209,6 +209,12 @@ impl TestnetFaucet {
         Ok(self)
     }
 
+    pub fn resume_gist_verification(mut self, path: &std::path::Path) -> Result<Self> {
+        let address = self.cfg.faucet_key.address().to_bech32m();
+        self.guard = Some(Arc::new(gist::Guard::connect(path, self.node.chain_id(), Some(&address))?));
+        Ok(self)
+    }
+
     pub(crate) async fn rpc_claim(&self, client: &str, cmd: FaucetCommand) -> Result<serde_json::Value> {
         let guard = self.guard.as_deref().ok_or_else(|| anyhow!("no faucet verifier"))?;
         let recipient = cmd.target.recipient()?;

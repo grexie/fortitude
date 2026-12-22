@@ -288,10 +288,35 @@ impl FortNode {
         self.history.read().unwrap().history_synced_floor
     }
 
+    /// Immutable sparse checkpoint list for the public 4080 deployment.
+    /// Verify what was actually persisted, including pre-existing rows on EFS.
+    pub fn verify_4080_archive(&self) -> Result<()> {
+        anyhow::ensure!(self.chain_id() == 4080 && self.trusted_validators().len() == 3);
+        for &(height, expected) in ARCHIVE_4080 {
+            let raw = self.provider.load_finality_certificate_json(height)?
+                .ok_or_else(|| anyhow!("missing required checkpoint {height}"))?;
+            let cert: FinalityCertificate = serde_json::from_str(&raw)?;
+            anyhow::ensure!(cert.height == height && hex::encode(cert.block_hash) == expected,
+                "checkpoint {height} differs from the pinned public history");
+            // Full quorum, canonical block, parent and roots before the duplicate check.
+            self.import_verified_finality_certificate(cert)?;
+        }
+        Ok(())
+    }
+
     /// Called only after verifying a quorum against this node's pinned roster.
     /// Time the whole request, so a stalled backfill cannot renew a stale sample.
     pub(crate) fn observe_rpc_quorum(&self, ckpt: &StateCheckpoint, started: std::time::Instant) {
         if ckpt.height == 0 || self.state_roots().ok() != Some(ckpt.roots) {
+            return;
+        }
+        // Check the persistent index once per poll, never per request. A later
+        // reconciliation watermark alone does not prove earlier rows survived.
+        if self.chain_id() == 4080 && !self.provider
+            .first_certificate_heights(37)
+            .is_ok_and(|rows| archive_present(&rows))
+        {
+            self.history.write().unwrap().quorum_observation = None;
             return;
         }
         let mut h = self.history.write().unwrap();
@@ -2267,4 +2292,45 @@ impl BlockProducerHandle {
             let _ = j.await;
         }
     }
+}
+
+
+const ARCHIVE_4080: &[(u64, &str)] = &[
+    (3, "55f83f3f47784525f986c6e616d4a61903cc1d1a3f554d412384309e347ab7e3"),
+    (10, "d5bc0d055c90e642686e17239d436160e99ef7b86d639d6f606bfc2b0878dc1a"),
+    (20, "5deff14a1170c918bbdc573c4cbf7fa1ff57a44c722f99fde19608e3bd02a094"),
+    (21, "3ed67833e44c2496f77a950540db559c3aaae8b009c1946247f59c998a1e10ae"),
+    (22, "ed20e8e9e0358df2ecbece0741e5a8a0afcff4f4e895490be7a5f70f6761ac4f"),
+    (23, "beb8f36da3b9bd29ce1272e69039635026adcdffe961401ecc438717d9438e9d"),
+    (24, "9e936fadbc9cbdbb009152a6ace4d6318eb36e536eb6763a7667081024ecea62"),
+    (25, "242b22d79c0179bea48a9d0e737e992ff7776fe1f5c2b7878feafd9a59022be6"),
+    (26, "55e7c01555c0ed4a9ae9fdf3403d4d79a320471708bf8d4d96a4e59dd2968d35"),
+    (27, "57895ae37980bdb7cc7a04afc5928208bde28f90ffa8009310c519b549e6b2e5"),
+    (28, "7be331e96e5c6474706493e77079d4ec1cb3ac0bc119deee48324b6470175d71"),
+    (29, "11b50bd3d28098b75699967eb4c48b2a9957c9f2bbe31ce09426abe923a4c02a"),
+    (30, "1393c25000698eb49cf397b945665d62fa0a2059a4f88fe9ab8fd5255c5c96c9"),
+    (31, "264f2f2276834cc8460f96ed350c74870653d7f637936693838fcc4179a7df71"),
+    (32, "0fc84eb7b7ebd5817a51fa4f8c83fceba0e52e4a6585c864aa817a3c2c00da05"),
+    (33, "73013902ad3c43371e55afb20fcbf366c2fdd0eaa6822529b489be12f7764044"),
+    (34, "1329967cdf0984f56cccdab8b508a8352dd812b2d1d617093bb8beaf9f1570a2"),
+    (35, "7b43b4a8413bb6f11ef44017da459c39ef97cbffa27068cef0554b9ec9e8bcec"),
+    (36, "8e130bed2a6d45cb06bc52d4cdc40926a95a348c7bd77d91684a38fd702d83d8"),
+    (37, "e0a45b1594a568767d70de715f92a6bb94e0ce24bb9ba1ccc1be689d0ea2e20b"),
+];
+
+fn archive_present(rows: &[u64]) -> bool {
+    ARCHIVE_4080.iter().all(|(h, _)| rows.binary_search(h).is_ok())
+}
+
+#[test]
+fn sparse_public_index_preserves_every_checkpoint() {
+    let mut rows: Vec<_> = ARCHIVE_4080.iter().map(|p| p.0).collect();
+    assert!(archive_present(&rows));
+    rows.retain(|h| *h != 35);
+    rows.push(38);
+    assert!(!archive_present(&rows));
+    rows.push(35);
+    rows.extend([1, 2]);
+    rows.sort_unstable();
+    assert!(archive_present(&rows));
 }
