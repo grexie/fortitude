@@ -517,6 +517,10 @@ async fn handle_request(
         };
     }
 
+    if method == Method::GET && path == "/economics/preview" {
+        return json_response(StatusCode::OK, crate::economics::preview(node.chain_id()));
+    }
+
     if method == Method::GET && path == "/status" {
         let next_params = node.active_protocol_params(node.latest_height() + 1);
         return match node.state_roots() {

@@ -65,6 +65,7 @@ async fn probe_under_quota(node: &FortNode) {
     let addr = srv.local_addr();
     get(addr, "status", 200).await;
     get(addr, "status", 429).await;
+    get(addr, "economics/preview", 429).await;
     get(addr, "readyz", 200).await;
     get(addr, "healthz", 200).await;
     let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
@@ -189,6 +190,14 @@ async fn scenario(lost: usize) {
             .await
             .unwrap();
         assert_eq!(get(srv.local_addr(), "readyz", 200).await["height"], 1);
+        let preview = get(srv.local_addr(), "economics/preview", 200).await;
+        assert_eq!(preview["active"], false);
+        assert_eq!(preview["target_chain_id"], 4134);
+        assert_eq!(preview["serving_chain_id"], n.chain_id());
+        assert_eq!(preview["ordinary_load"]["transfer"], 5);
+        assert_eq!(preview["ordinary_load"]["simple_call"], 10);
+        assert_eq!(preview["automatic_repricing"], false);
+        assert_eq!(preview["ordinary_load"]["example_deploy"], 90536);
         get(srv.local_addr(), "faucet/info", 404).await;
         front.push(Some((n, srv)));
     }

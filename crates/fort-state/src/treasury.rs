@@ -140,3 +140,42 @@ pub fn vesting_genesis(
 pub fn vesting_contract_address(index: u8) -> fort_crypto::Address {
     fort_crypto::Address(sha3_256(&[b"fort:4134:fip101:vesting:v1:".as_slice(), &[index]].concat()))
 }
+
+/// FIP-101 company inventory limit in base units, within Grexie's first release.
+/// This is a planning constraint, never a new genesis allocation or a mint.
+pub const GREXIE_PRIVATE_SALE_CAP: u128 = 400_000 * crate::vesting::FORT;
+
+/// Inputs must come from a reconciled company ledger and finalized releases.
+/// Sold and outstanding reservations are counted once, including pending deliveries.
+/// Other commitments include fees charged to the original tranche.
+#[derive(Debug, Clone, Copy)]
+pub struct GenesisInventory {
+    pub released: u128,
+    pub other_committed: u128,
+    pub sold_or_reserved: u128,
+}
+
+impl GenesisInventory {
+    /// Remaining delivery capacity after the requested reservation. No chain write.
+    pub fn remaining_after(
+        &self,
+        chain_id: u64,
+        source: MainnetTreasury,
+        genesis_ms: u64,
+        block_ms: u64,
+        requested: u128,
+    ) -> Result<u128> {
+        use crate::vesting::{vested, CAPS, TERM_MS};
+        ensure!(chain_id == MAINNET_CHAIN_ID && source == MainnetTreasury::GrexieTreasury,
+            "only the Grexie development treasury on 4134");
+        ensure!(genesis_ms.checked_add(TERM_MS).is_some() && block_ms >= genesis_ms,
+            "outside mainnet history");
+        ensure!(self.released <= vested(0, genesis_ms, block_ms).unwrap(), "release exceeds vesting");
+        let inventory = self.released.min(CAPS[0] / 10)
+            .checked_sub(self.other_committed).ok_or_else(|| anyhow::anyhow!("insufficient initial release"))?;
+        let available = GREXIE_PRIVATE_SALE_CAP.min(inventory);
+        available.checked_sub(self.sold_or_reserved)
+            .and_then(|free| free.checked_sub(requested))
+            .ok_or_else(|| anyhow::anyhow!("private sale exceeds remaining inventory"))
+    }
+}
