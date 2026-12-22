@@ -138,6 +138,7 @@ fn main() -> Result<()> {
             | ("tree-merge", 4)
             | ("tree-root", 1)
             | ("tree-split", 1)
+            | ("direct-source", 1)
             | ("tree-attach", 3)
     ));
     ensure!(matches!(
@@ -173,6 +174,7 @@ fn main() -> Result<()> {
             | "tree-attach"
             | "tree-root"
             | "tree-split"
+            | "direct-source"
             | "tree-leaf"
             | "tree-execute"
     ) {
@@ -191,6 +193,10 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    if op == "direct-source" {
+        let source = complete.context("missing bootstrap")?.original_source(&p)?;
+        return write_new(Path::new(&rest[0]), &source);
+    }
     if op == "tree-split" {
         let dir = Path::new(&rest[0]);
         std::fs::create_dir(dir)?;

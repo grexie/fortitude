@@ -25,12 +25,14 @@ hex = "0.4"
 fort-state = { path = "../../crates/fort-state" }
 fort-vm = { path = "../../crates/fort-vm" }
 
+winterfell = "=0.13.1"
+winter-air = "=0.13.1"
+rayon = "1.12"
+
 [features]
 prove = ["risc0-zkvm/client"]
 
 [dev-dependencies]
-rayon = "1.12"
-winterfell = "=0.13.1"
 tokio = {version="1",features=["full"]}
 
 [[bin]]

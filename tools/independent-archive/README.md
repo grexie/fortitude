@@ -2,6 +2,8 @@
 
 **Offline on chain 4099 only. Keep the original blocks and proofs.** This is a separate Cargo workspace with no import into the validator. Neither a compact projection nor a partial proof can authorize a state transition, pruning or deployment. See [measurements and release gates](MEASUREMENTS.md).
 
+The [direct query circuit and cold replay control](DIRECT.md) batch DEEP and FRI arithmetic. All original proofs remain required.
+
 See the [dedicated wallet image and native recursion experiment](NATIVE_RECURSION.md) for the newer tree, Sentinel timings and rejection tests. The following describes the earlier single-image protocol.
 
 ## What the reader checks

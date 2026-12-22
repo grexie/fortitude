@@ -4,6 +4,7 @@
 mod cached;
 #[cfg(feature = "prove")]
 mod checkpoint;
+pub mod direct;
 pub mod genesis;
 mod leaf;
 mod statement;

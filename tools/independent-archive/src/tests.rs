@@ -293,6 +293,37 @@ async fn independent() -> Result<()> {
         ensure!(tree::measure_root(image, &history)? == plan.wallet_root(image)?);
         #[cfg(feature = "prove")]
         {
+            if n <= 16 {
+                let mut jobs = vec![];
+                p.visit_wallets(|_, job| {
+                    jobs.push(job.job_bytes()?.to_vec());
+                    Ok(())
+                })?;
+                direct::exercise(&jobs)?;
+                let source = plan.original_source(&p)?;
+                let pin = plan.pin();
+                let height = trust.end_height;
+                let control = genesis::direct::build(pin, height, source.clone())?;
+                let result = genesis::direct::measure(pin, height, &control)?;
+                ensure!(result.requires_originals && !result.budget_met && result.payments == n);
+                ensure!(result.history_and_pins == plan.charged_before_receipt());
+                ensure!(result.total_bytes == control.len() + genesis::EXTRA);
+                ensure!(
+                    result.state_commitment
+                        == hex::encode(leader.provider().export_snapshot()?.meta.commitment())
+                );
+                ensure!(genesis::direct::measure(pin, height, &source).is_err());
+                ensure!(genesis::direct::measure([0; 32], height, &control).is_err());
+                ensure!(genesis::direct::measure(pin, height + 1, &control).is_err());
+                ensure!(genesis::replay_tree(pin, image, height, &control).is_err());
+                ensure!(genesis::replay(pin, image, height, &control).is_err());
+                let mut bad = control.clone();
+                bad[source.len() - 1] ^= 1;
+                ensure!(genesis::direct::measure(pin, height, &bad).is_err());
+                let mut missing = control[..12 + result.history_and_pins - genesis::EXTRA].to_vec();
+                missing.extend(&control[source.len()..]);
+                ensure!(genesis::direct::measure(pin, height, &missing).is_err());
+            }
             let expected = tree::from_history(&history)?;
             ensure!(p.wallet_leaf(n).is_err());
             p.visit_wallets(|slot, job| {
