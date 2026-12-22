@@ -22,12 +22,14 @@ risc0-zkos-v1compat = "=2.2.3"
 bincode = "1.3"
 hex = "0.4"
 
+fort-state = { path = "../../crates/fort-state" }
+fort-vm = { path = "../../crates/fort-vm" }
+
 [features]
 prove = ["risc0-zkvm/client"]
 
 [dev-dependencies]
-fort-state = { path = "../../crates/fort-state" }
-fort-vm = { path = "../../crates/fort-vm" }
+winterfell = "=0.13.1"
 tokio = {version="1",features=["full"]}
 
 [[bin]]

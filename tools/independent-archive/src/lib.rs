@@ -1,5 +1,10 @@
 //! Offline chain 4099 only. No chain import, signing operation, raw deletion
 //! or certificate-only fallback is available here. Retain every original.
+#[cfg(test)]
+mod cached;
+#[cfg(feature = "prove")]
+mod checkpoint;
+pub mod genesis;
 mod statement;
 use anyhow::{ensure, Context, Result};
 use bincode::Options;
@@ -10,6 +15,7 @@ use fort_node::{
     ShieldedTxBody, TxBody, TxKind, TxReceipt, TxWitness,
 };
 use risc0_zkvm::{Digest, InnerReceipt, Receipt};
+pub use statement::MAX_ROWS;
 use statement::*;
 use std::{collections::HashSet, io::Read};
 type Hash = [u8; 32];
@@ -22,8 +28,8 @@ pub const PIN_LIMIT: usize = 1024;
 pub const FRAME_OVERHEAD: usize = 2360 + 80 + PIN_LIMIT + 32;
 const MAX_META: usize = 8 << 20;
 const MAX_SEAL: usize = 2 << 20;
-const MAX_SEGMENT: usize = MAX_ROWS * 5000;
-const MAX_INPUT: usize = 64 << 20;
+pub const MAX_SEGMENT: usize = MAX_ROWS * 5000;
+pub const MAX_INPUT: usize = 80 << 20;
 const MAX_BLOCKS: usize = 128;
 
 /// Supply the authenticated preceding checkpoint and terminal statement separately.
@@ -505,8 +511,9 @@ pub mod local {
     use std::path::Path;
     pub struct Runner {
         inner: ExternalProver,
-        elf: Vec<u8>,
-        id: Digest,
+        pub(super) path: std::path::PathBuf,
+        pub(super) elf: Vec<u8>,
+        pub(super) id: Digest,
     }
     pub fn image(user: &[u8]) -> Result<(Vec<u8>, Digest)> {
         let elf =
@@ -520,14 +527,15 @@ pub mod local {
             let (elf, id) = image(user)?;
             ensure!(id == approved);
             Ok(Self {
+                path: executable.to_owned(),
                 inner: ExternalProver::new("local", executable),
                 elf,
                 id,
             })
         }
-        fn env(p: &Prepared) -> Result<ExecutorEnv<'static>> {
+        pub(super) fn env(p: &Prepared) -> Result<ExecutorEnv<'static>> {
             ExecutorEnv::builder()
-                .segment_limit_po2(20)
+                .segment_limit_po2(17)
                 .session_limit(Some((p.count as u64) << 30))
                 .write_slice(&p.statements)
                 .build()

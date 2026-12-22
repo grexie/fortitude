@@ -653,6 +653,7 @@ dependencies = [
  "risc0-zkvm",
  "sha2",
  "sha3",
+ "winterfell",
 ]
 
 [[package]]

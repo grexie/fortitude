@@ -1,4 +1,6 @@
 #![no_main]
+#[path = "../../src/cached.rs"]
+mod cached;
 #[path = "../../src/statement.rs"]
 mod statement;
 use risc0_zkvm::guest::env;
@@ -20,7 +22,7 @@ fn main() {
         assert!((1..=MAX_PROOF).contains(&len));
         let mut proof = vec![0u8; len];
         env::read_slice(&mut proof);
-        fort_zk::verify_shielded_stark(&proof, &public).expect("invalid individual proof");
+        assert!(cached::verify(&proof, public), "invalid individual proof");
         transcript.push(&raw, witness_hash(&proof));
     }
     env::commit_slice(&transcript.finish());

@@ -1,49 +1,90 @@
-# Independent shielded wallet archive lab
+# Independent wallet archive experiment
 
-**Offline on chain 4099 only.** This separate Cargo workspace adds no guest or prover dependency to the node workspace. Keep original blocks, all original proofs and signer records. Never deploy this lab, publish wallet secrets, or use its output to authorize pruning.
+**Offline on chain 4099 only. Keep the original blocks and proofs.** This is a separate Cargo workspace with no import into the validator. Neither a compact projection nor a partial proof can authorize a state transition, pruning or deployment. See [measurements and release gates](MEASUREMENTS.md).
 
-## What a wallet can read
+## What the reader checks
 
-* `read_originals` accepts a separately pinned, packed V6 block store and a final certificate. It rechecks the signed range, the original proofs and all transaction, witness and receipt roots. A wallet can scan the returned encrypted notes locally. The test generates a separate sender and receiver per payment. The verifier and archive writer receive public blocks only. Private wallet openings stay within the fixture's wallet operations.
-* `read_wallet_segment` verifies a candidate history segment from a separate store. Its index counts segments. Never mix the two store types. A failed read returns an error. Obtain originals through a verified source if recovery is needed. Do not report missing data as an empty balance.
-* Both readers require a trusted starting height, time and block, a terminal block and manifest, a trusted three-member roster and a separate tip delivery pin. Derive the tip pin with `pin_tips` from authenticated, executed blocks. Pinning the ciphertext matters because verifying a tip commitment only checks its value. Obtain all pins through a trusted channel independent of the archive. Neither interface establishes chain choice or checks external state for double spends. Never ingest a self-supplied roster or image ID.
+The lab accepts contiguous V6 blocks starting at height one. It supports successful, two-output, native shielded payments with no access lists, disclosures, contracts, sponsorship or upgrade votes. The limit is 128 blocks and 1,024 payments per experiment. The funded genesis contains one or more encrypted notes, a fixed three-validator roster, chain ID, genesis hash and V6 activation at height one. The user must independently authenticate the digest of those exact genesis bytes, the reviewed guest image ID and the requested height. A pin computed by an archive supplier cannot establish its own authority.
 
-## Candidate format
+* A wallet produces its own Winterfell proof. Only public inputs and those proofs enter the prover. The host checks the originals with Fortitude's verifier before spending work on aggregation. No private keys, notes in plaintext, openings or witness traces pass between wallets and the aggregator.
+* The guest calls the pinned Winterfell verifier for each proof. It delegates to the original AIR and reuses the interpolation of public periodic columns only when every column matches. It uses the same hash functions, proof options policy and proof size limit as Fortitude. Its ordered journal binds the statement count, public inputs and the original witness hashes.
+* The reader reconstructs this journal from the compact payment data. It verifies a [RISC Zero succinct STARK receipt](https://dev.risczero.com/api/3.0/recursion) against the external image ID. A developer-mode result, Groth16 proof, certificate alone, missing proof or partial computation cannot pass this check.
+* The cold reader starts with an empty state provider, installs only authenticated genesis notes and recomputes the supported V6 transition independently of the original scheduler. It checks anchors, nullifiers, duplicate commitments, fuel, fees, burns, tip settlement and receipts. Each height requires matching transaction, receipt, witness and state roots, header chain, proposer signature, distinct roster quorum, timestamp and snapshot manifest including encrypted notes. The range labels are untrusted. The authenticated genesis binds the roster and each signed manifest must match replay.
+* Only `genesis::replay` returns reconstructed state. It enforces a strict total below 5,000 bytes per payment. `check-calibration` performs the same seal and transition checks on tiny, over-budget research fixtures and returns no state. Neither command accepts an original proof directory, a snapshot or a trusted intermediate state.
 
-A segment covers 1–128 non-empty contiguous V6 blocks and up to 512 successful plain shielded payments with two outputs each. Contracts, sponsors, disclosed amounts, failed transactions, other versions and unsupported shapes stay on the original path. The host limits proof input to 64 MiB, decompressed metadata to 8 MiB and the complete frame to 2,560,000 bytes. Source arrays, decoded blocks, metadata, verification workspace, wallet outputs, state and host runtime are separate from the retained history cache. This is an offline tool for already validated sources. Bound concurrency and isolate parsing before considering any service integration.
+This is a restricted payment model. It cannot recreate the original proof bytes, import V6 network blocks from the compressed data, handle arbitrary chain 4080 history or authenticate the latest chain tip by itself. Native differential tests are necessary because the transition code is separate from the scheduler.
 
-`FORTIW01` precedes a little-endian u32 count, a little-endian u32 compressed metadata size, canonical compressed metadata (headers, receipts, proposer notes, terminal certificate), and one 2,808-byte body plus 32-byte witness digest per payment. The remainder is exactly one fixed-integer bincode receipt. The size gate charges an extra 2,360 bytes for the frontier, 80 for an amortized index branch, 1,024 for range pins and 32 for the authorized image ID. The entire charge must be strictly below 5,000 bytes times the payment count. This gate is necessary but insufficient for the network budget.
+## Byte accounting
 
-The guest calls the original Winterfell verifier over each public statement and original proof. Its journal commits to the number and order of statements and their original witness digests. The host reconstructs these from the payments and the original signed witness roots. It checks the guest image, journal, receipt type and verification result. Only [RISC Zero succinct STARK receipts](https://dev.risczero.com/api/recursion) qualify. No developer mode, mock, Groth16 or certificate-only substitution is accepted. A compact receipt covers public proof verification only. It cannot reproduce original proof bytes, prove execution of the whole chain, or recover an unrecorded state change.
+A `FORTIG01` bundle holds three little-endian u32 length-prefixed fields followed by the payment frame.
 
-## Reproduce
+1. The funded genesis uses fixed-width chain fields, three 32-byte addresses and a count followed by 1,300 bytes per encrypted genesis note including its commitment.
+2. The range labels use canonical JSON with a 1,024-byte cap.
+3. All earlier finality certificates use deterministic compression of canonical JSON. The terminal certificate is already inside the frame.
 
-Use the release Rust toolchain for the host. Build the Fortitude runtime dependencies as for the main workspace, including the sibling Solid Wasm source. Run from this directory. The test cases create synthetic keys in memory. Optional export writes only public data to a new directory.
+The `FORTIW01` frame stores a u32 payment count and a u32 compressed metadata size, then canonical compressed headers, receipts, proposer notes and the terminal certificate. Each payment takes a 2,808-byte body and 32-byte witness digest. Exactly one fixed-integer bincode receipt completes the frame. The verifier rejects noncanonical bytes, excess lengths, truncated data and trailing bytes.
+
+Charge the entire bundle plus 2,360 bytes for a frontier, 80 for an index branch, 32 each for the independent funded-genesis digest and image ID, and eight for the desired height. The limit is decimal and strict. Fees, initial notes, every checkpoint, delivery ciphertext and verification metadata all count. The bound excludes verifier software, scratch space, replicas, live state, backups, parity and filesystem overhead. Temporary execution data and a small reader cache have different purposes. Neither is a storage estimate for a validator.
+
+The earlier segment-only commands `measure`, `prove`, `verify` and `read_wallet_segment` have different inputs. They require a trusted preceding checkpoint, terminal statement, authorized roster and tip-delivery pin. Their accounting omits funded genesis and intermediate certificates. They cannot qualify a genesis replay. `read_originals` remains available for a separately authenticated packed V6 store and verifies original proofs. Never mix the two store types. A missing or invalid record is an error, never an empty wallet balance.
+
+## Reproduce the experiments
+
+Run inside this directory with the normal Fortitude build dependencies, including the sibling Solid Wasm source. Set `CARGO_TARGET_DIR` to an absolute host build directory. Build the isolated guest with RISC Zero Rust r0.1.97.0, the locked dependencies and an absolute path to local r0vm 3.2.0. The LLVM flags bound compiler analysis during optimization of fort-zk. They leave the verification policy unchanged.
 
 ```sh
-cargo test --release --locked --lib -- --nocapture
-FORT_PAYMENTS=512 FORT_SYNTHETIC_EXPORT="$PWD/public-fixture" \
-  cargo test --release --locked --features prove --lib independent -- --nocapture
-cargo run --release --locked --features prove --bin fort-archive-lab -- \
-  measure public-fixture/pins.json public-fixture
-FORT_ROUNDS=40 cargo test --release --locked --features prove --lib sustained_v6 -- --ignored --nocapture
-```
-
-The sustained test uses three separate SQLite stores and keys on a single machine. Each block includes 32 newly proved transactions. Both followers import packed bytes. All three sign matching checkpoints. The harness persists the certificate at all three stores and packs older blocks after the 16-block window. It also writes a separate complete replay fixture with encrypted genesis notes, roster, chain rules, packed blocks and every signed checkpoint. After dropping the original nodes and wallets it loads the authenticated store on a fresh database with zero history cache, applies original blocks, and compares the block, roots and manifest at each height. This charges logical object bytes including the head and index, excluding the verifier software, independent trust anchor, working state, replicas and filesystem overhead. It has no real network, slot delay or distributed resource competition.
-
-For an execution check use the official RISC Zero Rust toolchain r0.1.97.0, the pinned v3.2.0 client and the matching local r0vm. Set RISC0_RUSTC and FORT_R0VM to absolute executable paths. Use an isolated target directory. The release profile disables optimization of the guest's fort-zk crate because optimized guest builds stalled on the test machine.
-
-```sh
-export FORT_GUEST_ELF="$PWD/guest/target/riscv32im-risc0-zkvm-elf/release/fort-archive-guest"
+export CARGO_TARGET_DIR="$PWD/target"
+cargo test --release --locked --lib
+cargo test --release --locked --features prove --lib
+cargo build --release --locked --features prove --bin fort-archive-lab
+lab="$CARGO_TARGET_DIR/release/fort-archive-lab"
 (
   cd guest
   export CARGO_TARGET_DIR="$PWD/target" RUSTC="$RISC0_RUSTC"
-  export CARGO_TARGET_RISCV32IM_RISC0_ZKVM_ELF_RUSTFLAGS='-C passes=lower-atomic -C link-arg=-Ttext=0x00200800 -C link-arg=--fatal-warnings -C panic=abort --cfg getrandom_backend="custom"'
-  cargo build --locked --release --target riscv32im-risc0-zkvm-elf
+  export CARGO_TARGET_RISCV32IM_RISC0_ZKVM_ELF_RUSTFLAGS='-C llvm-args=--scalar-evolution-max-arith-depth=3 -C llvm-args=--scalar-evolution-max-cast-depth=2 -C llvm-args=--scalar-evolution-huge-expr-threshold=16 -C llvm-args=--scalar-evolution-max-scev-operations-implication-depth=1 -C passes=lower-atomic -C link-arg=-Ttext=0x00200800 -C link-arg=--fatal-warnings -C panic=abort --cfg getrandom_backend="custom"'
+  cargo build --release --locked --target riscv32im-risc0-zkvm-elf
 )
-FORT_PAYMENTS=2 cargo test --release --locked --features prove --lib independent -- --nocapture
+guest="$PWD/guest/target/riscv32im-risc0-zkvm-elf/release/fort-archive-guest"
+"$lab" image-id "$guest"
 ```
 
-The local test derives its image ID from its own build. For a separate reader, independently authenticate the reviewed build first. The CLI supports `image-id GUEST`, `execute PINS SOURCE_DIR ID GUEST R0VM`, `prove PINS SOURCE_DIR ID GUEST R0VM NEW_FRAME` and `verify PINS FRAME ID`. Use the same reviewed ID for both proving and verification. The CLI refuses an existing output. Treat any partial output as invalid. Verification must succeed independently. Running the guest checks execution only. Generating a real receipt can require substantial time and resources. No full segment receipt, network-wide size or throughput claim follows from the preflight measurements.
+Leave `RISC0_DEV_MODE` unset. For a separate reader, authenticate the reviewed image independently. The following generates fresh wallets in memory. Export writes only synthetic public fixtures to a new directory. Keep the originals available. Use a separate directory per batch size.
 
-An independent review must cover [Winterfell's stated privacy limitations](https://github.com/meta/winterfell), Fortitude's additional blinding, the exact RISC Zero guest and dependencies, the cross-proof transcript, wallet unlinkability, replay, recovery, downgrade handling and actual proving cost. The research code grants no production clearance.
+```sh
+for n in 2 32 128 512 1024
+do
+  src="$PWD/public-$n"
+  FORT_PAYMENTS="$n" FORT_SYNTHETIC_EXPORT="$src" \
+    cargo test --release --locked --features prove --lib tests::independent -- --exact --nocapture
+  "$lab" budget "$src/pins.json" "$src"
+  "$lab" execute "$src/pins.json" "$src" "$IMAGE_ID" "$guest" "$FORT_R0VM"
+done
+```
+
+`budget` rechecks all original proofs and compares reconstructed state with the signed history. It reports the remaining receipt allowance. `execute` measures the guest, with no proof generation. The tests exercise three independent in-memory node instances, decryption of both outputs per payment, differential verification, replay from public genesis and malformed data rejection. The 80 MiB public input limit, 8 MiB decompression limits and 2 MiB receipt limit apply separately.
+
+## Prove and resume
+
+Use `prove-genesis PINS SOURCE_DIR IMAGE_ID GUEST R0VM NEW_BUNDLE` for one-shot generation when a positive byte allowance exists. For long runs use a private, single-writer working directory. One call to `resume` proves at most the requested number of additional segments. Repeat it with the same arguments until the entire proof finishes. A zero limit verifies existing progress or prepares an execution. Check the message and the existence of the final output. A successful partial step does not create a bundle.
+
+```sh
+src="$PWD/public-2"
+mkdir -m 700 "$PWD/work"
+"$lab" resume "$src/pins.json" "$src" "$IMAGE_ID" "$guest" "$FORT_R0VM" "$PWD/work" 1 "$PWD/result.lab"
+"$lab" resume "$src/pins.json" "$src" "$IMAGE_ID" "$guest" "$FORT_R0VM" "$PWD/work" 1 "$PWD/result.lab"
+```
+
+The prover records exactly one execution, checks its exit and journal, and stores ordered, hashed segments. Separate executions of the same input can have incompatible intermediate machine states. Reusing only the prefix and rerunning the guest failed the real join test. The corrected path verifies each segment, lifts it to a succinct receipt and joins it to the previous verified prefix. A checkpoint is bound to the execution manifest and is always reverified on restart. The final complete receipt must pass the ordinary pinned-image and ordered-journal checks. This sequential path favors bounded progress over speed. Do not supply an untrusted scratch directory or share it between writers.
+
+Each prover segment is limited to 2^17 cycles including overhead. The local execution file defaults to 4 GiB per job. Set `FORT_PROVER_SPOOL_GIB` to an integer from 1 through 32 to select a different private working-space cap. At most 524,288 segments are supported. Stop on exhausted space or failed verification. No temporary execution data or partial receipt belongs in a wallet archive.
+
+For a complete receipt exported separately by the harness, `calibrate PINS SOURCE_DIR IMAGE_ID RECEIPT NEW_BUNDLE` verifies and combines the parts. A clean process with only the resulting bundle and the independent reader arguments can run the following checks.
+
+```sh
+"$lab" check-calibration result.lab "$FUNDED_GENESIS_PIN" "$IMAGE_ID" "$HEIGHT"
+"$lab" replay result.lab "$FUNDED_GENESIS_PIN" "$IMAGE_ID" "$HEIGHT"
+```
+
+The first command allows measurement of a genuine small proof. The second also enforces the storage limit. The small two-payment fixture must fail the second check even if its proof is correct. Neither command grants production clearance.
+
+For the original-proof baseline run `FORT_ROUNDS=40 cargo test --release --locked --features prove --lib sustained_v6 -- --ignored --nocapture`. This uses three local SQLite databases with signed checkpoints, 32 new payments per block, and a fresh cold database with zero retained payload. It measures a serial pipeline on one machine. Sustained network throughput, graph privacy and cryptographic assurance require separate evidence, including review of [Winterfell's privacy caveat](https://github.com/facebook/winterfell), Fortitude's blinding, public metadata, guest dependencies and recursive composition.

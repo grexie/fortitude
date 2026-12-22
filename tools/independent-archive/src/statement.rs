@@ -3,7 +3,7 @@
 use fort_zk::{bytes32_to_felts_strict, felts_to_bytes32, ShieldedStarkPublicInputs as Inputs};
 use sha2::{Digest, Sha256};
 use sha3::Sha3_256;
-pub const MAX_ROWS: usize = 512;
+pub const MAX_ROWS: usize = 1024;
 pub const MAX_PROOF: usize = 512 * 1024;
 pub const INPUT_LEN: usize = 12 * 32 + 1;
 pub type Encoded = [u8; INPUT_LEN];

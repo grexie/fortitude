@@ -43,6 +43,8 @@ One wallet cannot aggregate unrelated customers' private openings. This experime
 
 [The separate lab](tools/independent-archive/README.md) checks each sender's original proof and supports wallet recovery using full V6 blocks. A second path attempts to compress public verification work into a STARK. This path requires a real, independently verified receipt. The compact history alone cannot reconstruct a V6 block or authorize deleting its original proof.
 
+See the [independent wallet measurements](tools/independent-archive/MEASUREMENTS.md) for the funded-genesis accounting, native proof timings and partial recursive proof results. Only a complete seal and a cold reconstruction within budget can satisfy the payment archive target.
+
 ## Review criteria
 
 * Cryptography. Review the complete note construction, commitments, proof system, parameters and implementation independently. ML-DSA signatures and ML-KEM encapsulation are only parts of the protocol.

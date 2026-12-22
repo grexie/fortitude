@@ -10,6 +10,22 @@ use fort_node::{
 use fort_state::{MemoryStateProvider, StateWriteBatch};
 use fort_vm::FortVm;
 use std::{sync::Arc, time::Instant};
+// Timing instrumentation is confined to the synthetic wallet harness.
+// No wallet inputs are logged. Sample only the actual prover call here.
+thread_local! {
+ static PROVER_US:std::cell::Cell<u128>=const{std::cell::Cell::new(0)};
+}
+fn distribution(label: &str, mut values: Vec<u128>) {
+    values.sort_unstable();
+    let n = values.len();
+    eprintln!(
+        "stage={label} n={n} total_us={} median_us={} p95_us={} max_us={}",
+        values.iter().sum::<u128>(),
+        values[(n - 1) / 2],
+        values[(n * 95).div_ceil(100) - 1],
+        values[n - 1]
+    );
+}
 fn make_payment(
     node: &FortNode,
     wallet: &ShieldedWallet,
@@ -82,6 +98,7 @@ fn make_payment(
 
     let spends = [SpendWitness::real(spend_note, path0), dummy_sw];
     let outputs = [out0, out1];
+    let t = Instant::now();
     let proof = StarkShieldedEngine::prove(
         wallet,
         &spends,
@@ -92,6 +109,7 @@ fn make_payment(
         &pub_inputs,
     )
     .unwrap();
+    PROVER_US.set(t.elapsed().as_micros());
     TxEnvelope {
         body,
         witness: TxWitness::Shielded(proof),
@@ -155,9 +173,14 @@ async fn independent() -> Result<()> {
     };
     let leader = make();
     let replica = make();
+    let third = make();
+    let mut checkpoints = vec![];
     let mut owners = std::collections::HashMap::new();
     let mut blocks = vec![];
     let mut original = 0;
+    let mut prove_us = vec![];
+    let mut verify_us = vec![];
+    let mut raw_proofs = 0usize;
     let width = if n <= 8 { 2 } else { 128 };
     for i in 0..n {
         let (from, to) = &wallets[i];
@@ -175,6 +198,33 @@ async fn independent() -> Result<()> {
             vec![],
             300_000,
         );
+        prove_us.push(PROVER_US.get());
+        let TxWitness::Shielded(ref proof) = tx.witness else {
+            unreachable!()
+        };
+        let inputs = tx
+            .body
+            .shielded_public_inputs(leader.genesis_hash())
+            .unwrap()
+            .to_stark_inputs()?;
+        let t = Instant::now();
+        fort_zk::verify_shielded_stark(&proof.stark_proof, &inputs).map_err(anyhow::Error::msg)?;
+        verify_us.push(t.elapsed().as_micros());
+        ensure!(cached::verify(&proof.stark_proof, inputs.clone()));
+        if i < 2 {
+            let mut altered = inputs;
+            altered.has_disclosed_value = !altered.has_disclosed_value;
+            ensure!(fort_zk::verify_shielded_stark(&proof.stark_proof, &altered).is_err());
+            ensure!(!cached::verify(&proof.stark_proof, altered));
+            ensure!(!cached::verify(
+                &[],
+                tx.body
+                    .shielded_public_inputs(leader.genesis_hash())
+                    .unwrap()
+                    .to_stark_inputs()?
+            ));
+        }
+        raw_proofs += proof.stark_proof.len();
         assert!(owners.insert(tx.body.tx_hash(), i).is_none());
         leader.submit_tx(tx)?;
         if (i + 1) % width == 0 || i + 1 == n {
@@ -182,24 +232,33 @@ async fn independent() -> Result<()> {
             ensure!(block.txs.len() == i % width + 1 && block.receipts.iter().all(|r| r.success));
             replica.apply_verified_block(block.clone()).await?;
             assert_eq!(replica.state_roots()?, leader.state_roots()?);
+            third.apply_verified_block(block.clone()).await?;
+            let cp = leader.signed_checkpoint()?;
+            let cert = FinalityCertificate {
+                chain_id: LAB,
+                genesis_hash: leader.genesis_hash(),
+                height: cp.height,
+                block_hash: cp.block_hash,
+                roots: cp.roots.clone(),
+                manifest_hash: cp.manifest_hash,
+                attestations: vec![cp, replica.signed_checkpoint()?, third.signed_checkpoint()?],
+            };
+            checkpoints.push(cert);
             original += fort_node::packed::encode_archive(block.clone())?.len();
             blocks.push(block);
             eprintln!("replayed payments={} elapsed={:?}", i + 1, start.elapsed());
         }
     }
+    distribution("wallet_prove", prove_us);
+    distribution("native_verify", verify_us);
+    eprintln!("individual_proof_bytes={raw_proofs}");
     let cp = leader.signed_checkpoint()?;
-    let k2 = PqKeypair::generate(SigAlg::MlDsa65)?;
-    let k3 = PqKeypair::generate(SigAlg::MlDsa65)?;
-    let keys = [leader.validator_key(), &k2, &k3];
-    let cert = FinalityCertificate {
-        chain_id: LAB,
-        genesis_hash: leader.genesis_hash(),
-        height: cp.height,
-        block_hash: cp.block_hash,
-        roots: cp.roots.clone(),
-        manifest_hash: cp.manifest_hash,
-        attestations: keys.iter().map(|k| cp.clone().sign(k).unwrap()).collect(),
-    };
+    let keys = [
+        leader.validator_key(),
+        replica.validator_key(),
+        third.validator_key(),
+    ];
+    let cert = checkpoints.pop().context("missing terminal certificate")?;
     let trust = Trust {
         prior_height: 0,
         prior_block: [0; 32],
@@ -215,6 +274,22 @@ async fn independent() -> Result<()> {
     let (_, expected, rest) = inspect(&trust, &p.history)?;
     ensure!(p.journal == expected && rest.is_empty() && p.count() == n);
     let preflight = now.elapsed();
+    let start_cold = Instant::now();
+    let plan = genesis::candidate(&p, &trust, &seed.new_notes, &checkpoints)?;
+    eprintln!("genesis preflight charged_before_seal={} seal_allowance={} transition_us={} height={} pin={}",plan.charged_before_receipt(),plan.allowance(),start_cold.elapsed().as_micros(),trust.end_height,hex::encode(plan.pin()));
+    ensure!(plan.calibrate(Digest::ZERO, &[]).is_err());
+    genesis::check_fixture(&plan, &leader.provider().export_snapshot()?)?;
+    if n > 1 {
+        let mut swapped = seed.new_notes.clone();
+        swapped.swap(0, 1);
+        ensure!(genesis::candidate(&p, &trust, &swapped, &checkpoints).is_err());
+    }
+    if !checkpoints.is_empty() {
+        let mut broken = checkpoints.clone();
+        broken[0].attestations[0].signature[0] ^= 1;
+        ensure!(genesis::candidate(&p, &trust, &seed.new_notes, &broken).is_err());
+        ensure!(genesis::candidate(&p, &trust, &seed.new_notes, &checkpoints[1..]).is_err());
+    }
     use fort_node::archive_reader::{ArchiveHead, BoundedReader};
     let dir = std::env::temp_dir().join(hex::encode(random_bytes::<16>()?));
     std::fs::create_dir(&dir)?;
@@ -244,6 +319,11 @@ async fn independent() -> Result<()> {
     if let Some(dir) = std::env::var_os("FORT_SYNTHETIC_EXPORT") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir(&dir)?;
+        std::fs::write(
+            dir.join("genesis.json"),
+            serde_json::to_vec(&seed.new_notes)?,
+        )?;
+        std::fs::write(dir.join("earlier.json"), serde_json::to_vec(&checkpoints)?)?;
         std::fs::write(dir.join("pins.json"), serde_json::to_vec(&trust)?)?;
         std::fs::write(dir.join("certificate.json"), serde_json::to_vec(&cert)?)?;
         for b in &blocks {
@@ -253,29 +333,34 @@ async fn independent() -> Result<()> {
             )?;
         }
     }
-    for record in hist.blocks {
-        for tx in record.payments {
-            let i = owners.remove(&tx.tx_hash()).unwrap();
-            let s = validate_record(&tx)?;
-            for (j, wallet, value) in [
-                (0, &wallets[i].1, 1000 + i as u128),
-                (
-                    1,
-                    &wallets[i].0,
-                    1_000_000_000 - 3_000_000 - 1000 - i as u128,
-                ),
-            ] {
-                assert_eq!(
-                    wallet
-                        .try_open_note(&s.output_commitments[j], &s.encrypted_notes[j])
-                        .unwrap()
-                        .value,
-                    value
-                );
+    let recover = |history: &CheckedHistory| -> Result<()> {
+        let mut owners = owners.clone();
+        for record in &history.blocks {
+            for tx in &record.payments {
+                let i = owners.remove(&tx.tx_hash()).unwrap();
+                let s = validate_record(tx)?;
+                for (j, wallet, value) in [
+                    (0, &wallets[i].1, 1000 + i as u128),
+                    (
+                        1,
+                        &wallets[i].0,
+                        1_000_000_000 - 3_000_000 - 1000 - i as u128,
+                    ),
+                ] {
+                    assert_eq!(
+                        wallet
+                            .try_open_note(&s.output_commitments[j], &s.encrypted_notes[j])
+                            .unwrap()
+                            .value,
+                        value
+                    );
+                }
             }
         }
-    }
-    ensure!(owners.is_empty());
+        ensure!(owners.is_empty());
+        Ok(())
+    };
+    recover(&hist)?;
     eprintln!("senders={n} blocks={} recovered={} original_packed={} input={} history={} charged_before_receipt={} receipt_allowance={} native={:?}",blocks.len(),n*2,original,p.input_bytes(),p.history_bytes(),p.history_bytes()+FRAME_OVERHEAD,p.remaining_receipt_bytes(),preflight);
     if n >= 128 {
         ensure!(p.remaining_receipt_bytes() > 0)
@@ -328,16 +413,65 @@ async fn independent() -> Result<()> {
         if std::env::var("FORT_PROVE").as_deref() == Ok("yes") {
             let start = Instant::now();
             let receipt = runner.prove(&p)?;
-            let size = wire().serialize(&receipt)?.len();
+            let encoded = wire().serialize(&receipt)?;
+            let size = encoded.len();
+            let proving = start.elapsed();
+            let check = Instant::now();
+            let decoded: Receipt = wire().deserialize(&encoded)?;
+            check_seal(id, p.journal, &decoded)?;
             eprintln!(
-                "verified succinct receipt={} elapsed={:?}",
-                size,
-                start.elapsed()
+                "cold receipt verification_us={}",
+                check.elapsed().as_micros()
             );
+            let bundle = plan.calibrate(id, &encoded)?;
+            genesis::check_calibration(plan.pin(), id, trust.end_height, &bundle)?;
+            ensure!(genesis::check_calibration(
+                plan.pin(),
+                Digest::ZERO,
+                trust.end_height,
+                &bundle
+            )
+            .is_err());
+            let mut broken = bundle.clone();
+            *broken.last_mut().unwrap() ^= 1;
+            ensure!(genesis::check_calibration(plan.pin(), id, trust.end_height, &broken).is_err());
+            if size <= plan.allowance() {
+                let out = plan.finish(id, &receipt)?;
+                let replayed = genesis::replay(plan.pin(), id, trust.end_height, &out)?;
+                ensure!(replayed.state.compute_manifest_hash(&cert.roots) == cert.manifest_hash);
+                recover(&replayed.history)?;
+                eprintln!(
+                    "verified cold replay charged={} payments={n}",
+                    out.len() + genesis::EXTRA
+                );
+            } else {
+                ensure!(plan.finish(id, &receipt).is_err());
+                ensure!(genesis::replay(plan.pin(), id, trust.end_height, &bundle).is_err());
+                eprintln!(
+                    "cold calibration verified, over budget, charged={}",
+                    bundle.len() + genesis::EXTRA
+                );
+            }
+            let mut changed = p.journal;
+            changed[0] ^= 1;
+            ensure!(check_seal(id, changed, &decoded).is_err());
+            let mut wrong_id: [u8; 32] = id.into();
+            wrong_id[0] ^= 1;
+            ensure!(check_seal(wrong_id.into(), p.journal, &decoded).is_err());
+            if let Some(dir) = std::env::var_os("FORT_SYNTHETIC_EXPORT") {
+                use std::io::Write;
+                let mut out = std::fs::File::options()
+                    .create_new(true)
+                    .write(true)
+                    .open(std::path::PathBuf::from(dir).join("calibration.receipt"))?;
+                out.write_all(&encoded)?;
+                out.sync_all()?;
+            }
+            eprintln!("verified succinct receipt={} elapsed={:?}", size, proving);
             if size > p.remaining_receipt_bytes() {
                 assert!(p.finish(&trust, id, &receipt).is_err());
-                ensure!(n == 1, "real receipt exceeds this segment budget");
-                eprintln!("single proof calibration only, over-budget frame rejected");
+                ensure!(n <= 2, "real receipt exceeds this segment budget");
+                eprintln!("small receipt calibration only, over-budget frame rejected");
                 return Ok(());
             }
             let frame = p.finish(&trust, id, &receipt)?;
