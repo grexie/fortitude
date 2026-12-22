@@ -10,6 +10,7 @@ pub mod fee;
 pub mod node;
 pub mod p2p;
 pub mod packed;
+pub mod history;
 pub mod porep;
 pub mod post_pipeline;
 pub mod post_window;

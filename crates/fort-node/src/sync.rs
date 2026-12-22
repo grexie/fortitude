@@ -359,7 +359,12 @@ async fn handle_sync_req(
                 }
             }
         }
-        let packed = query.split('&').any(|pair| pair == "format=packed-v1");
+        let mut formats = query.split('&').filter_map(|p| p.strip_prefix("format="));
+        let packed = match (formats.next(), formats.next()) {
+            (None | Some("json"), None) => false,
+            (Some("packed-v1"), None) => true,
+            _ => return json_resp(StatusCode::BAD_REQUEST, json!({"error":"invalid delta format"})),
+        };
         let res = node.delta_page(to_height.unwrap_or(from_height), limit, max_bytes, to_height.is_some(), packed);
         return match res {
             Ok(bundle) if packed => {

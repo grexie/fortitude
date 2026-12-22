@@ -490,8 +490,9 @@ pub async fn fetch_archived_block_from_s3(
         }
     } else {
         let tmp = std::env::temp_dir().join(format!(
-            "fort-fetch-{chain_id}-{height}-{}.json.gz",
-            hex::encode(&expected_block_hash[..4])
+            "fort-fetch-{chain_id}-{height}-{}.{}",
+            hex::encode(fort_crypto::random_bytes::<16>()?),
+            if packed { "fort" } else { "json.gz" }
         ));
         let mut cmd = tokio::process::Command::new("aws");
         cmd.args([

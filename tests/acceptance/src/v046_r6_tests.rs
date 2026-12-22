@@ -2087,6 +2087,9 @@ async fn r13_packed_history_roundtrip() {
     assert_eq!(old.status(), StatusCode::OK);
     let json = old.into_body().collect().await.unwrap().to_bytes();
     let legacy: fort_node::DeltaSyncBundle = serde_json::from_slice(&json).unwrap();
+    for arg in ["&format=unknown", "&format=packed-v1&format=json"] {
+        assert_eq!(get(arg).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
     let new = get("&format=packed-v1").await.unwrap();
     assert_eq!(new.status(), StatusCode::OK);
     let wire = new.into_body().collect().await.unwrap().to_bytes();
@@ -2131,5 +2134,124 @@ async fn r13_packed_history_roundtrip() {
         archive.len(),
         packed.len()
     );
+    // Independent SQLite readers, one operator-managed pool. This is a
+    // simulated placement test, not ten independent fault domains.
+    use fort_node::history::ShardedHistory;
+    use fort_state::StateProvider;
+    use std::fs;
+    let base = tmp_path("tier", "test");
+    fs::create_dir(&base).unwrap();
+    let mounts: Vec<_> = (0..10).map(|i| {
+        let p = base.join(format!("shard-{i}"));
+        fs::create_dir(&p).unwrap();
+        p
+    }).collect();
+    assert!(ShardedHistory::new(4099, vec![mounts[0].clone(); 10]).is_err());
+    let tier = Arc::new(ShardedHistory::new(4099, mounts.clone()).unwrap());
+    let bytes = serde_json::to_string(&block).unwrap();
+    let mut db_used = Vec::new();
+    let mut file_sizes = Vec::new();
+    let used = |p: &PathBuf| {
+        // SQLite releases pages for reuse. File length alone is a high-water mark.
+        let header = fs::read(p).unwrap();
+        let free = u32::from_be_bytes(header[36..40].try_into().unwrap()) as usize;
+        let pg = u16::from_be_bytes(header[16..18].try_into().unwrap()) as usize;
+        header.len() - free * (if pg == 1 {65536} else {pg})
+    };
+    {
+        use fort_node::history::InlineHistory;
+        use fort_state::provider::HistoryTier;
+        let inline = Arc::new(InlineHistory(4099));
+        let path = base.join("inline.db");
+        let db = SqliteStateProvider::open_with_history(&path, Some(inline.clone())).unwrap();
+        let mut meta = db.get_chain_meta().unwrap();
+        meta.height = 17;
+        meta.finalized_height = 1;
+        db.commit_chain_meta(meta).unwrap();
+        db.persist_block_and_receipts(1, &bytes, &[]).unwrap();
+        let before = used(&path);
+        assert_eq!(db.cool_history(16).unwrap(), Some(1));
+        let after = used(&path);
+        assert!(after < before);
+        println!("R15 inline SQLite before={before} after={after}");
+        drop(db);
+        assert!(SqliteStateProvider::open_with_history(&path, Some(tier.clone())).is_err());
+        let db=SqliteStateProvider::open_with_history(&path, Some(inline.clone())).unwrap();
+        assert_eq!(db.load_persisted_block_json(1).unwrap().unwrap(), bytes);
+        let mut damaged=inline.encode(1,&bytes).unwrap();
+        assert!(inline.decode(2,&damaged).is_err());
+        damaged[13]^=1;
+        assert!(inline.decode(1,&damaged).is_err());
+        assert_eq!(db.rehydrate_history().unwrap(),1);
+        drop(db);
+        let old=SqliteStateProvider::open(&path).unwrap();
+        assert_eq!(old.load_persisted_block_json(1).unwrap().unwrap(), bytes);
+    }
+    let mut elapsed = vec![];
+    for i in 0..3 {
+        let path = base.join(format!("{i}.db"));
+        let db = Arc::new(SqliteStateProvider::open_with_history(&path, Some(tier.clone())).unwrap());
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.protocol_schedule = fort_node::ProtocolSchedule::v5_to_v6_at(1, false);
+        cfg.chain_id = 4099;
+        cfg.genesis_hash = fort_node::default_genesis_hash(4099);
+        cfg.proposer_shielded_address = Some(bob.payment_address());
+        let reader = FortNode::new(cfg, db.clone(), FortVm::with_defaults().unwrap());
+        db.commit_batch(batch.clone()).unwrap();
+        reader.apply_verified_block(block.clone()).await.unwrap();
+        assert_eq!(db.cool_history(0).unwrap(), None);
+        reader.record_finalized_head(1, block.header.block_hash());
+        assert_eq!(db.cool_history(1).unwrap(), None);
+        if i == 0 {
+            fs::rename(&mounts[9], base.join("unavailable")).unwrap();
+            assert!(db.cool_history(0).is_err());
+            assert_eq!(db.load_persisted_block_json(1).unwrap().unwrap(),bytes);
+            fs::rename(base.join("unavailable"), &mounts[9]).unwrap();
+        }
+        let before = used(&path);
+        let now = Instant::now();
+        assert_eq!(db.cool_history(0).unwrap(),Some(1));
+        elapsed.push(now.elapsed().as_millis());
+        assert_eq!(db.cool_history(0).unwrap(),None);
+        db_used.push((before,used(&path)));
+        file_sizes.push(fs::metadata(&path).unwrap().len());
+        drop(reader);
+        drop(db);
+        assert!(SqliteStateProvider::open(&path).is_err());
+        let reopened = SqliteStateProvider::open_with_history(&path,Some(tier.clone())).unwrap();
+        assert_eq!(reopened.load_persisted_block_json(1).unwrap().unwrap(),bytes);
+        assert_eq!(reopened.state_roots().unwrap(),leader.state_roots().unwrap());
+        assert!(reopened.load_persisted_receipt_json(&block.receipts[0].tx_hash).unwrap().is_some());
+    }
+    let files:Vec<_> = mounts.iter().map(|dir| {
+        let files = fs::read_dir(dir).unwrap().map(|r|r.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(files.len(),1);
+        files[0].clone()
+    }).collect();
+    let cold:u64 = files.iter().map(|p|fs::metadata(p).unwrap().len()).sum();
+    assert_eq!(cold,10*packed.len().div_ceil(6) as u64);
+    let path = base.join("0.db");
+    let db = SqliteStateProvider::open_with_history(&path,Some(tier.clone())).unwrap();
+    let saved = fs::read(&files[0]).unwrap();
+    fs::write(&files[0],vec![0; saved.len()]).unwrap();
+    for f in &files[1..4] { fs::remove_file(f).unwrap(); }
+    let now = Instant::now();
+    let rebuilt = db.load_persisted_block_json(1).unwrap().unwrap();
+    let recovered_ms = now.elapsed().as_millis();
+    assert_eq!(rebuilt,bytes);
+    let fresh = make();
+    fresh.apply_verified_block(serde_json::from_str(&rebuilt).unwrap()).await.unwrap();
+    assert_eq!(fresh.state_roots().unwrap(),leader.state_roots().unwrap());
+    fs::remove_file(&files[4]).unwrap();
+    assert!(db.load_persisted_block_json(1).is_err());
+    assert!(db.rehydrate_history().is_err());
+    fs::write(&files[0], saved).unwrap();
+    assert_eq!(db.rehydrate_history().unwrap(),1);
+    drop(db);
+    let legacy = SqliteStateProvider::open(&path).unwrap();
+    assert_eq!(legacy.load_persisted_block_json(1).unwrap().unwrap(),bytes);
+    drop(legacy);
+    println!("R15 payments={width} JSONblock={} cold={cold} db_used={db_used:?} files={file_sizes:?} convert_ms={elapsed:?} recover_ms={recovered_ms}",bytes.len());
+    fs::remove_dir_all(base).unwrap();
     server.shutdown().await;
 }
