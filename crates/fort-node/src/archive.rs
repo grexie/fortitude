@@ -11,7 +11,7 @@ use bytes::Bytes;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use hmac::{Hmac, Mac};
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use sha2::{Digest, Sha256};
@@ -371,10 +371,33 @@ pub fn build_sigv4_s3_request(
     Ok(req.body(Full::new(Bytes::from(body)))?)
 }
 
+// A height boundary permits gradual rollout without rewriting any old object.
+// Unset means legacy layout. All archive readers must be upgraded before enabling.
+fn packed_at(height: u64) -> Result<bool> {
+    match std::env::var("FORT_PACKED_ARCHIVE_FROM_HEIGHT") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        value => {
+            let first = value?.parse::<u64>()?;
+            if first == 0 { bail!("packed archive activation requires a positive height"); }
+            Ok(height >= first)
+        }
+    }
+}
+
+fn storage_key(cfg: &S3ArchiveConfig, chain: u64, h: u64, hash: &[u8; 32], packed: bool) -> String {
+    if packed {
+        format!("{}/packed-v1/{chain}/{h:012}-{}.fort", cfg.prefix.trim_matches('/'), hex::encode(hash))
+    } else {
+        cfg.block_object_key(chain, h, hash)
+    }
+}
+
 async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> {
-    let gz = encode_archived_block_gz(block)?;
+    let packed = packed_at(block.header.height)?;
+    let payload = if packed { crate::packed::encode_archive(block.clone())? }
+        else { encode_archived_block_gz(block)? };
     let block_hash = block.header.block_hash();
-    let key = cfg.block_object_key(block.header.chain_id, block.header.height, &block_hash);
+    let key = storage_key(cfg, block.header.chain_id, block.header.height, &block_hash, packed);
     // Note: HTTP/1 client works directly for local/HTTP S3-compatible endpoints;
     // for AWS HTTPS endpoints in Fargate, invoke `aws s3 cp` or TLS-enabled client.
     if cfg
@@ -384,11 +407,12 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
         .unwrap_or(false)
     {
         let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-        let req = build_sigv4_s3_request(cfg, Method::PUT, &key, Some("application/gzip"), gz)?;
+        let mime = if packed { "application/vnd.fortitude.archive-v1" } else { "application/gzip" };
+        let req = build_sigv4_s3_request(cfg, Method::PUT, &key, Some(mime), payload)?;
         let resp = client.request(req).await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_body = resp.into_body().collect().await?.to_bytes();
+            let err_body = Limited::new(resp.into_body(), 4096).collect().await.map_err(|_| anyhow!("invalid S3 error body"))?.to_bytes();
             bail!(
                 "S3 PUT {key} failed with HTTP {status}: {}",
                 String::from_utf8_lossy(&err_body)
@@ -403,7 +427,7 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
         "fort-blk-{}-{}.json.gz",
         block.header.chain_id, block.header.height
     ));
-    tokio::fs::write(&tmp, &gz).await?;
+    tokio::fs::write(&tmp, &payload).await?;
     let mut cmd = tokio::process::Command::new("aws");
     cmd.args([
         "s3api",
@@ -416,10 +440,13 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
         &key,
         "--body",
         tmp.to_str().ok_or_else(|| anyhow!("invalid temp path"))?,
-        "--content-type",
-        "application/json",
-        "--content-encoding",
-        "gzip",
+    ]);
+    if packed {
+        cmd.args(["--content-type", "application/vnd.fortitude.archive-v1"]);
+    } else {
+        cmd.args(["--content-type", "application/json", "--content-encoding", "gzip"]);
+    }
+    cmd.args([
         "--request-payer",
         "requester",
     ]);
@@ -441,8 +468,9 @@ pub async fn fetch_archived_block_from_s3(
     height: u64,
     expected_block_hash: &[u8; 32],
 ) -> Result<Block> {
-    let key = cfg.block_object_key(chain_id, height, expected_block_hash);
-    let gz_bytes = if cfg
+    let packed = packed_at(height)?;
+    let key = storage_key(cfg, chain_id, height, expected_block_hash, packed);
+    let payload = if cfg
         .endpoint_override
         .as_deref()
         .map(|s| s.starts_with("http://"))
@@ -454,7 +482,12 @@ pub async fn fetch_archived_block_from_s3(
         if !resp.status().is_success() {
             bail!("S3 GET {key} failed with HTTP {}", resp.status());
         }
-        resp.into_body().collect().await?.to_bytes().to_vec()
+        if packed {
+            Limited::new(resp.into_body(), crate::packed::ARCHIVE_LIMIT).collect().await
+                .map_err(|_| anyhow!("invalid packed archive response"))?.to_bytes().to_vec()
+        } else {
+            resp.into_body().collect().await?.to_bytes().to_vec()
+        }
     } else {
         let tmp = std::env::temp_dir().join(format!(
             "fort-fetch-{chain_id}-{height}-{}.json.gz",
@@ -472,19 +505,28 @@ pub async fn fetch_archived_block_from_s3(
             &key,
             "--request-payer",
             "requester",
-            tmp.to_str().ok_or_else(|| anyhow!("invalid temp path"))?,
         ]);
+        if packed {
+            // Range is inclusive. Fetch at most one extra byte so oversize objects fail closed.
+            cmd.arg("--range").arg(format!("bytes=0-{}", crate::packed::ARCHIVE_LIMIT));
+        }
+        cmd.arg(tmp.to_str().ok_or_else(|| anyhow!("invalid temp path"))?);
         let status = cmd.status().await?;
         if !status.success() {
             let _ = tokio::fs::remove_file(&tmp).await;
             bail!("aws s3api get-object {key} exited with {status}");
+        }
+        if packed && tokio::fs::metadata(&tmp).await?.len() > crate::packed::ARCHIVE_LIMIT as u64 {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            bail!("oversize packed archive object");
         }
         let bytes = tokio::fs::read(&tmp).await?;
         let _ = tokio::fs::remove_file(&tmp).await;
         bytes
     };
 
-    let block = decode_archived_block_gz(&gz_bytes)?;
+    let block = if packed { crate::packed::decode_archive(&payload)? }
+        else { decode_archived_block_gz(&payload)? };
     if block.header.chain_id != chain_id || block.header.height != height {
         bail!(
             "archived block metadata mismatch: expected chain {chain_id} height {height}, got {} {}",

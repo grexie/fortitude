@@ -359,11 +359,20 @@ async fn handle_sync_req(
                 }
             }
         }
-        let res = match to_height {
-            Some(th) => node.export_delta_bundle_ending_at(th, limit, max_bytes),
-            None => node.export_delta_bundle(from_height, limit, max_bytes),
-        };
+        let packed = query.split('&').any(|pair| pair == "format=packed-v1");
+        let res = node.delta_page(to_height.unwrap_or(from_height), limit, max_bytes, to_height.is_some(), packed);
         return match res {
+            Ok(bundle) if packed => {
+                match crate::packed::encode_delta(bundle) {
+                    Ok(wire) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/vnd.fortitude.delta-v1")
+                        .header("x-content-type-options", "nosniff")
+                        .body(Full::new(Bytes::from(wire))).unwrap(),
+                    Err(_) => json_resp(StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({"error":"delta exceeds packed sync limits"})),
+                }
+            }
             Ok(bundle) => json_resp(StatusCode::OK, bundle),
             Err(e) => json_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -639,6 +648,20 @@ async fn handle_sync_req(
 }
 
 async fn fetch_json_bounded<T: serde::de::DeserializeOwned>(url: &str, max_bytes: usize) -> Result<T> {
+    Ok(serde_json::from_slice(&fetch_bytes_bounded(url, max_bytes).await?)?)
+}
+
+async fn fetch_delta(url: &str) -> Result<DeltaSyncBundle> {
+    // Old hosts ignore the format parameter and return their original JSON bundle.
+    let bytes = fetch_bytes_bounded(&format!("{url}&format=packed-v1"), crate::packed::DELTA_LIMIT).await?;
+    if bytes.starts_with(crate::packed::DELTA_MAGIC) {
+        crate::packed::decode_delta(&bytes)
+    } else {
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+async fn fetch_bytes_bounded(url: &str, max_bytes: usize) -> Result<Bytes> {
     let fut = async {
         let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
         let req = Request::builder()
@@ -654,7 +677,7 @@ async fn fetch_json_bounded<T: serde::de::DeserializeOwned>(url: &str, max_bytes
             .await
             .map_err(|e| anyhow!("response body error from {url}: {e}"))?
             .to_bytes();
-        Ok::<T, anyhow::Error>(serde_json::from_slice(&body)?)
+        Ok::<Bytes, anyhow::Error>(body)
     };
     tokio::time::timeout(PEER_REQUEST_TIMEOUT, fut)
         .await
@@ -727,7 +750,7 @@ async fn backfill_history_reverse(
                 8 * 1024 * 1024
             );
             let Ok(delta) =
-                fetch_json_bounded::<DeltaSyncBundle>(&delta_url, 16 * 1024 * 1024).await
+                fetch_delta(&delta_url).await
             else {
                 continue;
             };
@@ -1449,7 +1472,7 @@ pub async fn bootstrap_from_quorum_with_archive(
                     8 * 1024 * 1024
                 );
                 let Ok(delta) =
-                    fetch_json_bounded::<DeltaSyncBundle>(&delta_url, 16 * 1024 * 1024).await
+                    fetch_delta(&delta_url).await
                 else {
                     break;
                 };

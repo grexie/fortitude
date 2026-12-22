@@ -1103,77 +1103,52 @@ impl FortNode {
         })
     }
 
-    /// Exports up to `limit` contiguous blocks starting at `from_height` bounded strictly by
-    /// `max_bytes` (default `8 MiB`, always returning `>= 1` block when present) so incremental
-    /// paginated delta sync NEVER trips response size caps even on heavy 128-tx blocks (`[P1-13]`).
+    /// Budget additional blocks by encoded size. One whole block may exceed the
+    /// soft page target. Packed transport also enforces a hard wire limit.
     pub fn export_delta_bundle(
-        &self,
-        from_height: u64,
-        limit: usize,
-        max_bytes: usize,
+        &self, from_height: u64, limit: usize, max_bytes: usize,
+    ) -> Result<DeltaSyncBundle> {
+        self.delta_page(from_height, limit, max_bytes, false, false)
+    }
+
+    /// End at the requested height so reverse backfill anchors to the certified tip.
+    pub fn export_delta_bundle_ending_at(
+        &self, to_height: u64, limit: usize, max_bytes: usize,
+    ) -> Result<DeltaSyncBundle> {
+        self.delta_page(to_height, limit, max_bytes, true, false)
+    }
+
+    pub(crate) fn delta_page(
+        &self, anchor: u64, limit: usize, max_bytes: usize, reverse: bool, packed: bool,
     ) -> Result<DeltaSyncBundle> {
         let checkpoint = self.signed_checkpoint()?;
         let mut blocks = Vec::new();
         let cap = limit.clamp(1, 64) as u64;
         let byte_budget = max_bytes.clamp(512 * 1024, 12 * 1024 * 1024);
-        let mut used_bytes = 8 * 1024usize; // checkpoint + JSON framing overhead
-        for h in from_height..from_height.saturating_add(cap) {
-            let Some(blk) = self.get_block(h) else {
-                break;
-            };
-            let blk_len = serde_json::to_vec(&blk).map(|v| v.len()).unwrap_or(0);
-            if !blocks.is_empty() && used_bytes.saturating_add(blk_len) > byte_budget {
-                break;
-            }
-            used_bytes = used_bytes.saturating_add(blk_len);
-            blocks.push(blk);
-        }
-        Ok(DeltaSyncBundle {
-            checkpoint,
-            from_height,
-            blocks,
-        })
-    }
-
-    /// Exports up to `limit` contiguous blocks **ending at `to_height`** bounded strictly by
-    /// `max_bytes` (newest-first reverse backfill so fresh snapshot followers ALWAYS anchor to
-    /// `certified_tip_hash` on page 1 and walk backwards to height 1 with zero truncation — `[P1-06]`, `[P1-13]`).
-    pub fn export_delta_bundle_ending_at(
-        &self,
-        to_height: u64,
-        limit: usize,
-        max_bytes: usize,
-    ) -> Result<DeltaSyncBundle> {
-        let checkpoint = self.signed_checkpoint()?;
-        let mut rev_blocks = Vec::new();
-        let cap = limit.clamp(1, 64) as u64;
-        let byte_budget = max_bytes.clamp(512 * 1024, 12 * 1024 * 1024);
         let mut used_bytes = 8 * 1024usize;
-        let mut h = to_height;
-        let mut count = 0u64;
-        while h >= 1 && count < cap {
-            let Some(blk) = self.get_block(h) else {
-                break;
+        for offset in 0..cap {
+            let height = if reverse {
+                anchor.checked_sub(offset).filter(|h| *h > 0)
+            } else {
+                anchor.checked_add(offset)
             };
-            let blk_len = serde_json::to_vec(&blk).map(|v| v.len()).unwrap_or(0);
-            if !rev_blocks.is_empty() && used_bytes.saturating_add(blk_len) > byte_budget {
-                break;
+            let Some(mut block) = height.and_then(|h| self.get_block(h)) else { break };
+            // No sizing pass needed for a single-block request.
+            if cap > 1 {
+                let len = if packed {
+                    crate::packed::page_bytes(&mut block)?
+                } else {
+                    serde_json::to_vec(&block)?.len()
+                };
+                used_bytes = used_bytes.saturating_add(len);
+                if !blocks.is_empty() && used_bytes > byte_budget { break; }
             }
-            used_bytes = used_bytes.saturating_add(blk_len);
-            rev_blocks.push(blk);
-            count += 1;
-            if h == 1 {
-                break;
-            }
-            h -= 1;
+            blocks.push(block);
+            if used_bytes >= byte_budget { break; }
         }
-        rev_blocks.reverse();
-        let from_height = rev_blocks.first().map(|b| b.header.height).unwrap_or(to_height);
-        Ok(DeltaSyncBundle {
-            checkpoint,
-            from_height,
-            blocks: rev_blocks,
-        })
+        if reverse { blocks.reverse(); }
+        let from_height = blocks.first().map(|b| b.header.height).unwrap_or(anchor);
+        Ok(DeltaSyncBundle { checkpoint, from_height, blocks })
     }
 
     /// Hydrates this node from a quorum-verified snapshot, requiring a verified `manifest_hash`

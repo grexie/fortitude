@@ -2007,3 +2007,129 @@ fn read_restarted_registry() {
     }
     println!("registry-reopened");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r13_packed_history_roundtrip() {
+    use fort_node::packed::{decode_archive, decode_delta, encode_archive, DELTA_LIMIT};
+    let width = if std::env::var_os("FORT_PACKED_STRESS").is_some() {
+        100usize
+    } else {
+        4
+    };
+    let alice = ShieldedWallet::generate().unwrap();
+    let bob = ShieldedWallet::generate().unwrap();
+    let mut batch = StateWriteBatch::default();
+    for i in 0..width {
+        let (note, encrypted) = EncryptedNote::seal(
+            &alice.payment_address(),
+            1_000_000_000,
+            NATIVE_FORT_ASSET_ID,
+            format!("packed-{i}").as_bytes(),
+        )
+        .unwrap();
+        batch.new_notes.push((note.commitment(), encrypted));
+    }
+    let make = || {
+        let mut cfg = NodeConfig::shared_network_default().unwrap();
+        cfg.protocol_schedule = fort_node::ProtocolSchedule::v5_to_v6_at(1, false);
+        cfg.proposer_shielded_address = Some(bob.payment_address());
+        cfg.chain_id = 4099;
+        cfg.genesis_hash = fort_node::default_genesis_hash(4099);
+        let n = FortNode::new(
+            cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        n.provider().commit_batch(batch.clone()).unwrap();
+        n
+    };
+    let leader = make();
+    let follower = make();
+    let restored = make();
+    for leaf in 0..width {
+        let tx = build_shielded_tx(
+            &leader,
+            &alice,
+            &bob,
+            leaf as u64,
+            1000,
+            5_000_000,
+            None,
+            None,
+            vec![],
+            vec![],
+            vec![],
+            500_000,
+        );
+        leader.submit_tx(tx).unwrap();
+    }
+    let block = leader.produce_block_now().await.unwrap();
+    assert_eq!(block.receipts.len(), width);
+    assert!(block.receipts.iter().all(|r| r.success));
+    let archive = fort_node::encode_archived_block_gz(&block).unwrap();
+    let packed = encode_archive(block.clone()).unwrap();
+    assert!(packed.len() < archive.len());
+    let recovered = decode_archive(&packed).unwrap();
+    assert_eq!(block, recovered);
+    restored.apply_verified_block(recovered).await.unwrap();
+    let server = fort_node::start_sync_server(leader.clone(), "127.0.0.1:0".parse().unwrap(), 16)
+        .await
+        .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let get = |suffix: &str| {
+        let url = format!(
+            "http://{}/sync/delta?from_height=1&limit=1{suffix}",
+            server.local_addr()
+        );
+        client.get(url.parse().unwrap())
+    };
+    let old = get("").await.unwrap();
+    assert_eq!(old.status(), StatusCode::OK);
+    let json = old.into_body().collect().await.unwrap().to_bytes();
+    let legacy: fort_node::DeltaSyncBundle = serde_json::from_slice(&json).unwrap();
+    let new = get("&format=packed-v1").await.unwrap();
+    assert_eq!(new.status(), StatusCode::OK);
+    let wire = new.into_body().collect().await.unwrap().to_bytes();
+    assert!(wire.len() < json.len() && wire.len() <= DELTA_LIMIT);
+    if width == 100 {
+        assert!(json.len() > DELTA_LIMIT);
+    }
+    let delta = decode_delta(&wire).unwrap();
+    let reverse = get("&to_height=1&limit=64&format=packed-v1").await.unwrap();
+    let page = reverse.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(decode_delta(&page).unwrap().blocks, delta.blocks);
+    assert!(delta.checkpoint.verify(4099, leader.genesis_hash()));
+    assert_eq!(delta.blocks, legacy.blocks);
+    assert_eq!(delta.blocks[0], block);
+    follower
+        .apply_verified_block(delta.blocks.into_iter().next().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        leader.state_roots().unwrap(),
+        restored.state_roots().unwrap()
+    );
+    assert_eq!(
+        leader.state_roots().unwrap(),
+        follower.state_roots().unwrap()
+    );
+    assert!(decode_delta(&packed).is_err());
+    assert!(decode_archive(&wire).is_err());
+    for offset in [0, 8, 12, packed.len() - 1] {
+        let mut corrupt = packed.clone();
+        corrupt[offset] ^= 1;
+        assert!(decode_archive(&corrupt).is_err());
+    }
+    assert!(decode_delta(&wire[..wire.len() - 1]).is_err());
+    let mut trailing = wire.to_vec();
+    trailing.push(0);
+    assert!(decode_delta(&trailing).is_err());
+    println!(
+        "R13 {width} payments. JSON {} packed {}. Gzip {} packed archive {}. Roots match.",
+        json.len(),
+        wire.len(),
+        archive.len(),
+        packed.len()
+    );
+    server.shutdown().await;
+}
