@@ -5,7 +5,9 @@ mod cached;
 #[cfg(feature = "prove")]
 mod checkpoint;
 pub mod genesis;
+mod leaf;
 mod statement;
+pub mod tree;
 use anyhow::{ensure, Context, Result};
 use bincode::Options;
 use fort_crypto::{Address, EncryptedNote, ShieldedProofVerifier, StarkShieldedEngine};

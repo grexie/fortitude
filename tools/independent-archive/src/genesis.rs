@@ -395,6 +395,67 @@ pub fn candidate(
         count: p.count,
     })
 }
+impl Candidate {
+    pub fn wallet_root(&self, id: Digest) -> Result<Digest> {
+        let d = decode_bundle(self.pin, self.height, &self.bytes)?;
+        tree::measure_root(id, &d.history)
+    }
+
+    #[cfg(feature = "prove")]
+    pub fn aggregate_wallets(
+        &self,
+        id: Digest,
+        vm: &std::path::Path,
+        load: impl FnMut(usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let d = decode_bundle(self.pin, self.height, &self.bytes)?;
+        let journals = tree::from_history(&d.history)?;
+        let seal = tree::prove(vm, id, &journals, load)?;
+        self.attach_union(id, &seal)
+    }
+
+    pub fn attach_union(&self, id: Digest, seal: &[u8]) -> Result<Vec<u8>> {
+        ensure!((1..=MAX_SEAL).contains(&seal.len()));
+        let mut bytes = self.bytes.clone();
+        bytes.extend(seal);
+        check_tree_calibration(self.pin, id, self.height, &bytes)?;
+        Ok(bytes)
+    }
+}
+
+// The reader chooses the protocol. No fallback from a failed proof to
+// another verifier, signatures, original proofs or local state.
+fn verified_tree(pin: Hash, id: Digest, height: u64, bytes: &[u8]) -> Result<Rebuilt> {
+    let d = decode_bundle(pin, height, bytes)?;
+    let journals = tree::from_history(&d.history)?;
+    tree::verify(id, &journals, d.seal)?;
+    let state = transition(&d)?;
+    Ok(Rebuilt {
+        state,
+        history: d.history,
+    })
+}
+
+pub fn check_tree_calibration(pin: Hash, id: Digest, height: u64, bytes: &[u8]) -> Result<()> {
+    verified_tree(pin, id, height, bytes).map(|_| ())
+}
+
+pub fn replay_tree(pin: Hash, id: Digest, height: u64, bytes: &[u8]) -> Result<Rebuilt> {
+    ensure!(bytes.len() <= MAX_SEGMENT);
+    let rebuilt = verified_tree(pin, id, height, bytes)?;
+    let n = rebuilt
+        .history
+        .blocks
+        .iter()
+        .map(|b| b.payments.len())
+        .sum();
+    ensure!(
+        fits(bytes.len(), n),
+        "complete recursive history exceeds storage budget"
+    );
+    Ok(rebuilt)
+}
+
 pub struct Rebuilt {
     pub state: FullStateSnapshot,
     pub history: CheckedHistory,

@@ -285,6 +285,46 @@ async fn independent() -> Result<()> {
     eprintln!("genesis preflight charged_before_seal={} seal_allowance={} transition_us={} height={} pin={}",plan.charged_before_receipt(),plan.allowance(),start_cold.elapsed().as_micros(),trust.end_height,hex::encode(plan.pin()));
     ensure!(plan.calibrate(Digest::ZERO, &[]).is_err());
     genesis::check_fixture(&plan, &leader.provider().export_snapshot()?)?;
+    let image = Digest::from([99u8; 32]);
+    ensure!(plan.attach_union(image, b"FORTUN01").is_err());
+    ensure!(plan.wallet_root(Digest::ZERO).is_err());
+    if n >= 2 {
+        let (history, _, _) = inspect(&trust, &p.history)?;
+        ensure!(tree::measure_root(image, &history)? == plan.wallet_root(image)?);
+        #[cfg(feature = "prove")]
+        {
+            let expected = tree::from_history(&history)?;
+            ensure!(p.wallet_leaf(n).is_err());
+            p.visit_wallets(|slot, job| {
+                ensure!(
+                    job.journal == expected[slot] && job.count() == 1 && job.history.is_empty()
+                );
+                if slot == 0 || slot == n - 1 {
+                    let data = job.job_bytes()?;
+                    let (i, single) = tree::read_job(data)?;
+                    ensure!(
+                        i == slot && single.journal == expected[i] && data == single.job_bytes()?
+                    );
+                    ensure!(tree::read_job(&data[..data.len() - 1]).is_err());
+                    let mut bad = data.to_vec();
+                    bad.push(0);
+                    ensure!(tree::read_job(&bad).is_err());
+                    bad.pop();
+                    bad[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+                    ensure!(tree::read_job(&bad).is_err());
+                }
+                Ok(())
+            })?;
+            ensure!(plan
+                .aggregate_wallets(image, std::path::Path::new("/no-executor"), |_| Ok(vec![
+                    0;
+                    4
+                ]))
+                .is_err());
+        }
+    } else {
+        ensure!(plan.wallet_root(image).is_err());
+    }
     if n > 1 {
         let mut swapped = seed.new_notes.clone();
         swapped.swap(0, 1);

@@ -2,6 +2,8 @@
 
 **Offline on chain 4099 only. Keep the original blocks and proofs.** This is a separate Cargo workspace with no import into the validator. Neither a compact projection nor a partial proof can authorize a state transition, pruning or deployment. See [measurements and release gates](MEASUREMENTS.md).
 
+See the [dedicated wallet image and native recursion experiment](NATIVE_RECURSION.md) for the newer tree, Sentinel timings and rejection tests. The following describes the earlier single-image protocol.
+
 ## What the reader checks
 
 The lab accepts contiguous V6 blocks starting at height one. It supports successful, two-output, native shielded payments with no access lists, disclosures, contracts, sponsorship or upgrade votes. The limit is 128 blocks and 1,024 payments per experiment. The funded genesis contains one or more encrypted notes, a fixed three-validator roster, chain ID, genesis hash and V6 activation at height one. The user must independently authenticate the digest of those exact genesis bytes, the reviewed guest image ID and the requested height. A pin computed by an archive supplier cannot establish its own authority.
@@ -42,7 +44,7 @@ lab="$CARGO_TARGET_DIR/release/fort-archive-lab"
   cd guest
   export CARGO_TARGET_DIR="$PWD/target" RUSTC="$RISC0_RUSTC"
   export CARGO_TARGET_RISCV32IM_RISC0_ZKVM_ELF_RUSTFLAGS='-C llvm-args=--scalar-evolution-max-arith-depth=3 -C llvm-args=--scalar-evolution-max-cast-depth=2 -C llvm-args=--scalar-evolution-huge-expr-threshold=16 -C llvm-args=--scalar-evolution-max-scev-operations-implication-depth=1 -C passes=lower-atomic -C link-arg=-Ttext=0x00200800 -C link-arg=--fatal-warnings -C panic=abort --cfg getrandom_backend="custom"'
-  cargo build --release --locked --target riscv32im-risc0-zkvm-elf
+  cargo build --release --locked --bin fort-archive-guest --target riscv32im-risc0-zkvm-elf
 )
 guest="$PWD/guest/target/riscv32im-risc0-zkvm-elf/release/fort-archive-guest"
 "$lab" image-id "$guest"

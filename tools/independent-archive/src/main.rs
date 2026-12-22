@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use fort_archive_independent::{
     genesis,
     local::{image, Runner},
-    prepare, verify, Trust, FRAME_OVERHEAD, MAX_INPUT, MAX_ROWS, MAX_SEGMENT, PIN_LIMIT,
+    prepare, tree, verify, Trust, FRAME_OVERHEAD, MAX_INPUT, MAX_ROWS, MAX_SEGMENT, PIN_LIMIT,
 };
 use hex::FromHex;
 use risc0_zkvm::Digest;
@@ -21,24 +21,89 @@ fn read(path: impl AsRef<Path>, max: usize) -> Result<Vec<u8>> {
     ensure!(bytes.len() == info.len() as usize);
     Ok(bytes)
 }
+fn runner(id: Digest, elf: &str, vm: &str) -> Result<Runner> {
+    let r = Runner::new(Path::new(vm), &read(elf, 16 << 20)?, id)?;
+    match std::env::var_os("FORT_SEGMENT_PO2") {
+        None => Ok(r),
+        Some(v) => r.with_segment_limit(v.to_str().context("invalid exponent")?.parse()?),
+    }
+}
+
+fn prove_job(
+    r: &Runner,
+    id: Digest,
+    index: usize,
+    job: fort_archive_independent::Prepared,
+    work: &str,
+    steps: &str,
+    out: &str,
+) -> Result<()> {
+    let dst = Path::new(out);
+    ensure!(!dst.try_exists()?, "destination exists");
+    let Some(receipt) = r.resume(&job, Path::new(work), steps.parse()?)? else {
+        println!("Partial work only. No wallet receipt or archive.");
+        return Ok(());
+    };
+    let bytes = tree::encode_leaf(id, &job, &receipt)?;
+    write_new(dst, &bytes)?;
+    println!("verified wallet receipt slot={index} bytes={}", bytes.len());
+    Ok(())
+}
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [op, job, image, guest, vm, work, steps, out] = args.as_slice() {
+        if op == "tree-worker" {
+            let id = Digest::from_hex(image)?;
+            let (index, job) = tree::read_job(&read(job, tree::JOB_LIMIT)?)?;
+            return prove_job(&runner(id, guest, vm)?, id, index, job, work, steps, out);
+        }
+    }
     if let [op, user] = args.as_slice() {
         ensure!(op == "image-id");
         println!("{}", image(&read(user, 16 << 20)?)?.1);
         return Ok(());
     }
+    if let [op, a, b, proof] = args.as_slice() {
+        if op == "union-check" {
+            return tree::check_cost(
+                &read(a, 2 << 20)?,
+                &read(b, 2 << 20)?,
+                &read(proof, 2 << 20)?,
+            );
+        }
+    }
+    if let [op, vm, a, b, out] = args.as_slice() {
+        if op == "union-cost" {
+            let result = fort_archive_independent::tree::union_cost(
+                Path::new(vm),
+                &read(a, 2 << 20)?,
+                &read(b, 2 << 20)?,
+            )?;
+            return write_new(Path::new(out), &result);
+        }
+    }
     if let [op, file, genesis_pin, image_id, height] = args.as_slice() {
-        if op == "replay" || op == "check-calibration" {
+        if matches!(
+            op.as_str(),
+            "replay" | "check-calibration" | "tree-replay" | "tree-calibration"
+        ) {
             let data = read(file, genesis::LIMIT)?;
             let pin = <[u8; 32]>::from_hex(genesis_pin)?;
             let id = Digest::from_hex(image_id)?;
             let h = height.parse()?;
-            if op == "check-calibration" {
-                genesis::check_calibration(pin, id, h, &data)?;
+            if op == "check-calibration" || op == "tree-calibration" {
+                if op == "tree-calibration" {
+                    genesis::check_tree_calibration(pin, id, h, &data)?;
+                } else {
+                    genesis::check_calibration(pin, id, h, &data)?;
+                }
                 println!("Calibration only. Verified and reconstructed through height {h}. No budget clearance.");
             } else {
-                let rebuilt = genesis::replay(pin, id, h, &data)?;
+                let rebuilt = if op == "tree-replay" {
+                    genesis::replay_tree(pin, id, h, &data)?
+                } else {
+                    genesis::replay(pin, id, h, &data)?
+                };
                 println!("Verified from genesis through height {h}, notes {}, nullifiers {}, charged bytes {}",rebuilt.state.notes.len(),rebuilt.state.nullifiers.len(),data.len()+genesis::EXTRA);
             }
             return Ok(());
@@ -68,6 +133,12 @@ fn main() -> Result<()> {
             | ("calibrate", 3)
             | ("prove-genesis", 4)
             | ("resume", 6)
+            | ("tree-leaf", 7)
+            | ("tree-execute", 3)
+            | ("tree-merge", 4)
+            | ("tree-root", 1)
+            | ("tree-split", 1)
+            | ("tree-attach", 3)
     ));
     ensure!(matches!(
         trust.end_height.checked_sub(trust.prior_height),
@@ -94,7 +165,16 @@ fn main() -> Result<()> {
     }
     let complete = if matches!(
         op.as_str(),
-        "budget" | "calibrate" | "prove-genesis" | "resume"
+        "budget"
+            | "calibrate"
+            | "prove-genesis"
+            | "resume"
+            | "tree-merge"
+            | "tree-attach"
+            | "tree-root"
+            | "tree-split"
+            | "tree-leaf"
+            | "tree-execute"
     ) {
         let notes = serde_json::from_slice(&read(root.join("genesis.json"), 8 << 20)?)?;
         let earlier: Vec<_> = serde_json::from_slice(&read(root.join("earlier.json"), 8 << 20)?)?;
@@ -111,7 +191,58 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    if op == "tree-split" {
+        let dir = Path::new(&rest[0]);
+        std::fs::create_dir(dir)?;
+        let mut total = 0usize;
+        p.visit_wallets(|i, job| {
+            let data = job.job_bytes()?;
+            write_new(&dir.join(format!("{i}.job")), data)?;
+            total += data.len();
+            Ok(())
+        })?;
+        println!(
+            "temporary public jobs={} bytes={total}, retain originals",
+            p.count()
+        );
+        return Ok(());
+    }
     let id = Digest::from_hex(&rest[0])?;
+    if op == "tree-root" {
+        let t = std::time::Instant::now();
+        let root = complete.context("missing bootstrap")?.wallet_root(id)?;
+        println!(
+            "Expected claim only. No proof. root={root} reconstruct_us={}",
+            t.elapsed().as_micros()
+        );
+        return Ok(());
+    }
+    if op == "tree-merge" || op == "tree-attach" {
+        let plan = complete.context("missing bootstrap")?;
+        let dst = Path::new(rest.last().context("missing destination")?);
+        ensure!(!dst.try_exists()?, "destination exists");
+        let t = std::time::Instant::now();
+        let bytes = if op == "tree-merge" {
+            plan.aggregate_wallets(id, Path::new(&rest[1]), |i| {
+                read(Path::new(&rest[2]).join(format!("{i}.leaf")), 2 << 20)
+            })?
+        } else {
+            plan.attach_union(id, &read(&rest[1], 2 << 20)?)?
+        };
+        let charged = bytes.len() + genesis::EXTRA;
+        if charged < 5000 * p.count() {
+            genesis::replay_tree(plan.pin(), id, trust.end_height, &bytes)?;
+            println!("Verified recursive payment replay within budget. Retain originals.");
+        } else {
+            println!("Calibration only. Budget failed. Retain originals.");
+        }
+        write_new(dst, &bytes)?;
+        println!(
+            "charged_bytes={charged} merge_and_check_ms={}",
+            t.elapsed().as_millis()
+        );
+        return Ok(());
+    }
     if op == "calibrate" {
         let data = complete
             .context("missing bootstrap")?
@@ -123,11 +254,35 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let runner = Runner::new(Path::new(&rest[2]), &read(&rest[1], 16 << 20)?, id)?;
-    let runner = match std::env::var_os("FORT_SEGMENT_PO2") {
-        None => runner,
-        Some(v) => runner.with_segment_limit(v.to_str().context("invalid exponent")?.parse()?)?,
-    };
+    let runner = runner(id, &rest[1], &rest[2])?;
+    if op == "tree-execute" {
+        let t = std::time::Instant::now();
+        let mut cycles = 0u64;
+        p.visit_wallets(|i, leaf| {
+            let result = runner.execute(&leaf)?;
+            cycles = cycles.checked_add(result).context("cycle sum")?;
+            println!("slot={i} user_cycles={result}");
+            Ok(())
+        })?;
+        println!(
+            "execution only, independent leaves={} cycles={cycles} elapsed_ms={}",
+            p.count(),
+            t.elapsed().as_millis()
+        );
+        return Ok(());
+    }
+    if op == "tree-leaf" {
+        let index = rest[3].parse()?;
+        return prove_job(
+            &runner,
+            id,
+            index,
+            p.wallet_leaf(index)?,
+            &rest[4],
+            &rest[5],
+            &rest[6],
+        );
+    }
     if op == "resume" {
         let dst = Path::new(&rest[5]);
         ensure!(!dst.try_exists()?, "destination exists");
