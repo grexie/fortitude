@@ -125,3 +125,30 @@ async fn four_immutable_fort_vesting_contracts() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn grexie_sale_uses_only_released_initial_inventory() {
+    use MainnetTreasury::*;
+    let first = GenesisInventory { released: 1_000_000 * FORT, other_committed: 0, sold_or_reserved: 0 };
+    let available = |ledger: GenesisInventory, amount| ledger.remaining_after(4134,GrexieTreasury,10,10,amount);
+    let cap = GREXIE_PRIVATE_SALE_CAP;
+    assert_eq!(cap, 400_000 * FORT);
+    assert_eq!(CAPS[0]/10 - cap,600_000 * FORT);
+    assert_eq!(CAPS.iter().sum::<u128>(),40_000_000 * FORT);
+    assert_eq!(available(first,cap).unwrap(),0);
+    assert!(available(first,cap+1).is_err());
+    assert!(available(GenesisInventory{released:0,..first},1).is_err());
+    assert!(available(GenesisInventory{released:first.released+1,..first},0).is_err());
+    assert!(available(GenesisInventory{sold_or_reserved:1,..first},cap).is_err());
+    assert!(available(GenesisInventory{other_committed:600_000*FORT+1,..first},cap).is_err());
+    assert!(available(GenesisInventory{sold_or_reserved:u128::MAX,..first},1).is_err());
+    for role in [CommunityAdoption,EcosystemGrants,SecurityResearch] {
+        assert!(first.remaining_after(4134,role,10,10,1).is_err());
+    }
+    for id in [4080,4314] {
+        assert!(first.remaining_after(id,GrexieTreasury,10,10,1).is_err());
+    }
+    assert!(first.remaining_after(4134,GrexieTreasury,10,9,1).is_err());
+    let mature=GenesisInventory {released:CAPS[0], other_committed:700_000*FORT,..first};
+    assert_eq!(mature.remaining_after(4134,GrexieTreasury,10,10+TERM_MS,0).unwrap(),300_000*FORT);
+}

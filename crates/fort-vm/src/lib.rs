@@ -32,6 +32,26 @@ use wasmtime::Trap;
 pub const MAX_CACHED_CONTRACTS: usize = 1024;
 const WASM_BINARY_MAGIC: &[u8; 4] = b"\0asm";
 
+/// Inclusive draft V7 limit for both the submitted artifact and portable component.
+/// Contract state, call data and pre-existing code are outside this check.
+pub const MAX_DEPLOY_CODE_BYTES: usize = 64 * 1024;
+
+pub fn check_deploy_code_size(input: &[u8]) -> Result<()> {
+    if input.len() > MAX_DEPLOY_CODE_BYTES {
+        bail!("contract payload exceeds 65536 bytes");
+    }
+    // A .solid envelope contains its component verbatim. A raw core module can
+    // grow when wrapped. Invalid binaries still fail the normal VM preparation.
+    if input.starts_with(WASM_BINARY_MAGIC) {
+        if let Ok(component) = solid_pkg::ensure_component(input) {
+            if component.len() > MAX_DEPLOY_CODE_BYTES {
+                bail!("wrapped contract component exceeds 65536 bytes");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validated, precompiled contract ready for deployment & zero-JIT execution.
 #[derive(Debug, Clone)]
 pub struct PreparedContract {

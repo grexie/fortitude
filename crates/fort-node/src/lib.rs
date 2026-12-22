@@ -5,6 +5,7 @@
 pub mod archive;
 pub mod faucet;
 pub use fort_state::treasury::MAINNET_CHAIN_ID;
+pub mod economics;
 pub mod fee;
 pub mod node;
 pub mod p2p;

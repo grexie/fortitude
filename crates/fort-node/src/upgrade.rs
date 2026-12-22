@@ -44,6 +44,20 @@ pub struct ProtocolParams {
 }
 
 impl ProtocolParams {
+    /// Resolve from the schedule, never from a transaction or a local flag.
+    pub(crate) fn check_deployment(&self, kind: &crate::TxKind) -> anyhow::Result<()> {
+        if self.protocol_version < PROTOCOL_VERSION_V7_DRAFT_SPONSORED {
+            return Ok(());
+        }
+        match kind {
+            crate::TxKind::Shielded(s) if s.deploy_salt.is_some() =>
+                fort_vm::check_deploy_code_size(&s.payload),
+            crate::TxKind::Public(p) if p.to.is_none() =>
+                fort_vm::check_deploy_code_size(&p.data),
+            _ => Ok(()),
+        }
+    }
+
     pub fn v1_devnet() -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION_V1,
@@ -480,5 +494,50 @@ impl ProtocolSchedule {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod deployment_limits {
+    use super::ProtocolParams;
+    use crate::{ShieldedTxBody, TxKind};
+    use fort_vm::MAX_DEPLOY_CODE_BYTES;
+
+    #[test]
+    fn deployment_code_cap_is_inclusive_and_versioned() {
+        let v6 = ProtocolParams::v6_testnet_042_shielded_tips();
+        let v7 = ProtocolParams::v7_draft_sponsored();
+        let mut body = ShieldedTxBody {
+            anchor_root: [0; 32],
+            nullifiers: vec![],
+            output_commitments: vec![],
+            encrypted_notes: vec![],
+            attached_value_commitment: [0; 32],
+            disclosed_value: None,
+            fee: 0,
+            caller_tag: [0; 32],
+            target_contract: None,
+            deploy_salt: Some([0; 32]),
+            payload: vec![0; MAX_DEPLOY_CODE_BYTES],
+            fee_sponsor: None,
+        };
+        // This gate checks size only. The VM still validates the code itself.
+        assert!(v7.check_deployment(&TxKind::Shielded(body.clone())).is_ok());
+        body.payload.push(0);
+        let oversized = TxKind::Shielded(body.clone());
+        assert!(v6.check_deployment(&oversized).is_ok());
+        assert!(v7.check_deployment(&oversized).is_err());
+        body.deploy_salt = None;
+        body.target_contract = Some(fort_crypto::Address::ZERO);
+        assert!(v7.check_deployment(&TxKind::Shielded(body)).is_ok());
+    }
+
+    #[test]
+    fn wrapping_a_core_module_can_exceed_the_code_cap() {
+        // Valid core module with a custom section of length 65,524 (unsigned LEB128).
+        let mut input = b"\0asm\x01\0\0\0\0\xf4\xff\x03".to_vec();
+        input.resize(MAX_DEPLOY_CODE_BYTES, 0);
+        let err = fort_vm::check_deploy_code_size(&input).unwrap_err();
+        assert!(err.to_string().contains("wrapped contract"));
     }
 }

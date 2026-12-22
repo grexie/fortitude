@@ -1434,6 +1434,9 @@ impl FortNode {
             bail!("delta block tx/witness root mismatch at height {expected_height}");
         }
 
+        for body in &block.txs {
+            active_params.check_deployment(&body.kind)?;
+        }
         let envs: Vec<TxEnvelope> = block
             .txs
             .iter()
@@ -1719,6 +1722,7 @@ impl FortNode {
                 TxKind::Shielded(_) => {}
             }
         }
+        active_params.check_deployment(&tx.body.kind)?;
         let gas_cap = active_params.max_tx_gas.min(MAX_TX_GAS);
         if tx.body.gas_limit == 0 || tx.body.gas_limit > gas_cap {
             return Err(anyhow!(
@@ -2035,6 +2039,12 @@ impl FortNode {
                 let mut block_gas_used: u64 = 0;
                 let mut deferred: Vec<(usize, TxEnvelope, usize)> = Vec::new();
                 for (arrival_idx, _prio, tx, wire_sz) in candidates {
+                    // A pending deployment admitted before activation may no longer fit.
+                    if active_params.check_deployment(&tx.body.kind).is_err() {
+                        mp.seen_hashes.remove(&tx.tx_hash());
+                        mp.total_bytes = mp.total_bytes.saturating_sub(wire_sz);
+                        continue;
+                    }
                     // Drop any mempool tx that became prohibited across a V4 -> V5 activation boundary (`[P0-14]`)!
                     if active_params.shielded_only {
                         let prohibited = match &tx.body.kind {
@@ -2311,6 +2321,9 @@ impl FortNode {
             .params_for_height_with_activations(block.header.height, activated_upgrades)
             .clone();
 
+        for body in &block.txs {
+            active_params.check_deployment(&body.kind)?;
+        }
         let envs: Vec<TxEnvelope> = block
             .txs
             .iter()
