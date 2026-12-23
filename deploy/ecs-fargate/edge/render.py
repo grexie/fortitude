@@ -1,4 +1,4 @@
-"""Render an HAProxy edge for Chain 4080. No credentials or AWS access."""
+"""Render an HAProxy edge for Chain 4314. No credentials or AWS access."""
 import argparse
 import ipaddress
 import re
@@ -84,7 +84,7 @@ backend {name}
     option httpchk
     http-check send meth GET uri /readyz ver HTTP/1.1 hdr host rpc.internal
     http-check expect status 200
-    http-check expect string '"chain_id":4080,'
+    http-check expect string '"chain_id":4314,'
 """
         for idx, (host, port) in enumerate(servers[:1] if name == "faucet" else servers, 1):
             flags = "check inter 2s fastinter 1s downinter 2s fall 2 rise 2 init-state fully-down" if name == "pool" else f"track pool/r{idx}"
