@@ -91,7 +91,7 @@ impl Type {
     }
 
     pub fn is_dynamic(&self) -> bool {
-        matches!(self, Type::String | Type::Bytes)
+        matches!(self, Type::String | Type::Bytes | Type::Array(_))
     }
 }
 

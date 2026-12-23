@@ -13,11 +13,11 @@
 ## Key Properties
 
 1. **Bit-for-Bit Determinism (Integer Only):** `solid-core` Chain Mode enforces a `wasmparser` validation gate rejecting all `f32.*` / `f64.*` instructions, float types, SIMD/relaxed-SIMD, threads, and unbounded linear memory at deploy time.
-2. **NIST Post-Quantum Native (`solid:crypto-pq`):** Pure-Rust FIPS 204 **ML-DSA-65 / ML-DSA-87**, FIPS 205 **SLH-DSA (SHAKE-128f)**, FIPS 203 **ML-KEM-768**, **SHA3-256**, **SHAKE256**, and **BLAKE3**.
-3. **Unlinkable Privacy by Default:**
-   - Balances and transfers live in a versioned depth-20 shielded note commitment tree (`note_root`, with epoch rollover retaining archived roots) + unlinkable nullifier set (`nullifier_root`).
-   - Every output uses a fresh ML-KEM-768 encapsulation + one-time stealth owner hash + fixed-size 144-byte ciphertext padded to `>= 2` outputs, and signs with a fresh throwaway ephemeral ML-DSA-65 keypair—a transaction to one user cannot be correlated with a transaction to another user.
-   - Smart contracts never see a user's persistent `fort1...` address; `solid:chain-ctx` provides only an anonymous 32-byte `caller-tag` and a hiding `attached-value-commitment`.
+2. **NIST Post-Quantum Native (`solid:crypto-pq` & `fort-zk`):** Pure-Rust FIPS 204 **ML-DSA-65 / ML-DSA-87**, FIPS 205 **SLH-DSA (SHAKE-128f)**, FIPS 203 **ML-KEM-768**, **SHA3-256**, **SHAKE256**, **BLAKE3**, and **Plonky3 KoalaBear + Poseidon2-16 FRI ZK-STARKs** (`120–131`-bit classical / `110–121`-bit Grover-adjusted conjectured + `8`-bit outer commit PoW, `70–75`-bit proven Johnson bound, portable RFC 8439 `ChaCha12Rng`).
+3. **Unlinkable Privacy by Default (Protocol V8, Chain `4314`):**
+   - Balances and transfers live in a versioned depth-20 KoalaBear + Poseidon2-16 shielded note commitment tree (`note_root`, with epoch rollover retaining archived roots) + unlinkable Poseidon2-16 nullifier set (`nullifier_root`).
+   - Every output uses a fresh ML-KEM-768 encapsulation + one-time stealth owner hash + fixed-size 144-byte ciphertext padded to canonical 2-in/2-out arity, authenticated by a blinded `~54 KB` (`FTKOAL01`) Plonky3 KoalaBear FRI ZK-STARK proof with zero static sender field and zero public ML-DSA transaction witness—a native `FORT` transfer to one user cannot be correlated with a transfer to another user.
+   - Smart contracts never see a user's persistent `fort1...` address; `solid:chain-ctx` provides only an anonymous STARK-proven 32-byte `caller-tag`, a hiding `attached-value-commitment`, active `FIP-114` Level 1 ZK host primitives (`poseidon2`, `verify-stark`), and active `FIP-1967` `delegate-call`.
 4. **Sub-Second Parallel Execution:** Conflict-free parallel wave scheduler executing non-overlapping transactions concurrently across pooled zero-JIT `.cwasm` Wasmtime slots, with witness-separated blocks, 250ms–500ms PoA slots, and per-hotspot `u128` local fee markets.
 5. **Hosted on `solid-hosted`:** Bounded per-IP / per-key concurrency & burst RPC queues returning HTTP `429` on burst, backed by `SqliteStateProvider`.
 
@@ -28,11 +28,13 @@
 ```text
 wit/                        # WIT contracts: fort:contract, solid:chain-state, solid:crypto-pq, solid:chain-ctx
 crates/
-├── fort-crypto/            # ML-DSA-65/87, SLH-DSA, ML-KEM-768, fort1... Bech32m, shielded notes & proofs
-├── fort-state/             # SHA3-256 Merkle trie, versioned depth-20 note tree (epoch rollover), nullifiers, fenced signer WAL & SqliteStateProvider
-├── fort-vm/                # solid-core Chain Mode wrapper, integer-only gate, .cwasm cache, atomic revert
-├── fort-node/              # Parallel scheduler, witness-separated PoA producer, local fee market, PQ P2P & RPC
-└── fort-cli/               # `fort` CLI (keygen, wallet-init, scan, shielded-send, deploy, call, node)
+├── fort-zk/                # Plonky3 KoalaBear + Poseidon2-16 FRI ZK-STARK AIR, recursive BLAKE3 outer seals, wasm32 fort_zk.wasm & legacy FIP-106 StorageSealAir
+├── fort-crypto/            # StarkShieldedEngine, ML-DSA-65/87, SLH-DSA, ML-KEM-768, fort1.../forts2:/forts1:, NoteScanner & PqFuelSchedule
+├── fort-state/             # Incremental SHA3-256 Merkle trie, depth-20 Poseidon2 note tree (epoch rollover), nullifiers, fenced signer WAL & SqliteStateProvider
+├── fort-vm/                # solid-core Chain Mode wrapper, integer-only gate, kv/slots hosts, FIP-114 L1 & FIP-1967 delegate-call, .cwasm cache
+├── forc/                   # Standalone Forlica (.for -> .wasm/.solid/ABI) compiler supporting legacy kv and V7/V8 slots
+├── fort-node/              # Parallel scheduler, 2-of-3 finality certificates, local fee market, packed history, S3 archival & bounded-queue RPC
+└── fort-cli/               # `fort` CLI (keygen, wallet-init, scan, shielded-send, recursive batch-seal benchmarks, deploy, call, node)
 examples/
 └── counter-contract/       # 7.4 KiB integer-only no_std wasm32-wasip2 Fortitude smart contract
 tests/
@@ -58,7 +60,7 @@ cargo run -p fort-cli -- node --bind 127.0.0.1:8545 --slot-ms 300
 
 Run a single faucet writer with a durable --db volume and private filesystem permissions. Its adjacent .faucet SQLite file contains the verification key and spent-claim journal. Back these up and move them with the writer. Never run a second, independent journal or log request bodies. Permit HTTPS to api.github.com. On Unix the journal is owner-only (0600) with exclusive locking and a rollback journal. GitHub rate limits and outages can suspend claims. Before contacting GitHub, the writer checks the local cooldown and spent code. Lookup attempts, including failures, are limited to one every 30 seconds and six per rolling hour per client IP, with a shared ceiling of 48 per rolling hour. The journal stores a keyed digest of the IP for this accounting. Expired attempt rows are removed on the next admitted lookup.
 
-For either asset, send the usual recipient fields plus `issue_code: true` to POST /faucet. Publish only the returned code as the sole file `fortitude.txt` in a new public GitHub Gist. Within ten minutes send the same recipient, the private `claim_token` and `gist_url`. One verified GitHub account can claim up to **0.5 shielded FORT** and **10 tFRC20** per rolling 24 hours on Chain 4080. Each asset has its own clock. The writer keys the allowance to the numeric GitHub user ID and asset across all recipient addresses, tags and IPs. One submission uses the full allowance for that asset, even when the relay result is uncertain. Network and destination limits also apply. A Gist proves control of a GitHub account only.
+For either asset, send the usual recipient fields plus `issue_code: true` to POST /faucet. Publish only the returned code as the sole file `fortitude.txt` in a new public GitHub Gist. Within ten minutes send the same recipient, the private `claim_token` and `gist_url`. One verified GitHub account can claim up to **0.5 shielded FORT** and **10 tFRC20** per rolling 24 hours on active Testnet Chain 4314 (`v0.5.1`, carrying forward the retired Chain 4080 policy). Each asset has its own clock. The writer keys the allowance to the numeric GitHub user ID and asset across all recipient addresses, tags and IPs. One submission uses the full allowance for that asset, even when the relay result is uncertain. Network and destination limits also apply. A Gist proves control of a GitHub account only.
 
 The token payment uses the initial holder’s existing balance. Before enabling claims on a legacy network, disable the independent mint with the token administrator and verify the finalized storage value of `f:amt` is zero. Keep the same contract, reserve and claim journal across upgrades. Never restore the old mint as a fallback. The two amounts returned by `/faucet/info` are decimal strings of 18-decimal base units.
 

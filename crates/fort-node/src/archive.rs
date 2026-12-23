@@ -65,7 +65,7 @@ impl S3ArchiveConfig {
         let session_token = std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
         let endpoint_override = std::env::var("FORT_ARCHIVE_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
         let prefix =
-            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.4.0".into());
+            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.5.1".into());
         Some(Self {
             bucket,
             region,
@@ -217,11 +217,20 @@ pub fn encode_archived_block_gz(block: &Block) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 
-/// Decodes a gzipped historical `Block` fetched from the public Requester-Pays S3 archive.
+/// Decodes a gzipped historical `Block` fetched from the public Requester-Pays S3 archive,
+/// strictly bounded by `ARCHIVE_LIMIT` to prevent gzip-bomb OOM (`[NODE-H04]`).
 pub fn decode_archived_block_gz(gz: &[u8]) -> Result<Block> {
     let mut dec = GzDecoder::new(gz);
     let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)?;
+    (&mut dec)
+        .take(crate::packed::ARCHIVE_LIMIT as u64 + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > crate::packed::ARCHIVE_LIMIT {
+        bail!(
+            "decompressed archived block exceeds ARCHIVE_LIMIT ({} bytes)",
+            crate::packed::ARCHIVE_LIMIT
+        );
+    }
     Ok(serde_json::from_slice(&raw)?)
 }
 
@@ -409,10 +418,22 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
         let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
         let mime = if packed { "application/vnd.fortitude.archive-v1" } else { "application/gzip" };
         let req = build_sigv4_s3_request(cfg, Method::PUT, &key, Some(mime), payload)?;
-        let resp = client.request(req).await?;
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.request(req),
+        )
+        .await
+        .map_err(|_| anyhow!("S3 PUT {key} timed out"))??;
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_body = Limited::new(resp.into_body(), 4096).collect().await.map_err(|_| anyhow!("invalid S3 error body"))?.to_bytes();
+            let err_body = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                Limited::new(resp.into_body(), 4096).collect(),
+            )
+            .await
+            .map_err(|_| anyhow!("S3 PUT error body timed out"))?
+            .map_err(|_| anyhow!("invalid S3 error body"))?
+            .to_bytes();
             bail!(
                 "S3 PUT {key} failed with HTTP {status}: {}",
                 String::from_utf8_lossy(&err_body)
@@ -423,11 +444,26 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
 
     // For HTTPS AWS S3 endpoints, stream via `aws s3api put-object` if available (uses Fargate
     // ECS Task IAM Role seamlessly without bundling OpenSSL/rustls into the binary!).
+    // Randomize temp filename + create_new(true) to prevent symlink/collision races (`[NODE-L01]`).
     let tmp = std::env::temp_dir().join(format!(
-        "fort-blk-{}-{}.json.gz",
-        block.header.chain_id, block.header.height
+        "fort-blk-{}-{}-{}.{}",
+        block.header.chain_id,
+        block.header.height,
+        hex::encode(fort_crypto::random_bytes::<16>()?),
+        if packed { "fort" } else { "json.gz" }
     ));
-    tokio::fs::write(&tmp, &payload).await?;
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).await?;
+        f.write_all(&payload).await?;
+        f.flush().await?;
+    }
     let mut cmd = tokio::process::Command::new("aws");
     cmd.args([
         "s3api",
@@ -478,16 +514,22 @@ pub async fn fetch_archived_block_from_s3(
     {
         let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
         let req = build_sigv4_s3_request(cfg, Method::GET, &key, None, Vec::new())?;
-        let resp = client.request(req).await?;
-        if !resp.status().is_success() {
-            bail!("S3 GET {key} failed with HTTP {}", resp.status());
-        }
-        if packed {
-            Limited::new(resp.into_body(), crate::packed::ARCHIVE_LIMIT).collect().await
-                .map_err(|_| anyhow!("invalid packed archive response"))?.to_bytes().to_vec()
-        } else {
-            resp.into_body().collect().await?.to_bytes().to_vec()
-        }
+        let fetch_fut = async {
+            let resp = client.request(req).await?;
+            if !resp.status().is_success() {
+                bail!("S3 GET {key} failed with HTTP {}", resp.status());
+            }
+            let bytes = Limited::new(resp.into_body(), crate::packed::ARCHIVE_LIMIT)
+                .collect()
+                .await
+                .map_err(|_| anyhow!("archive response exceeded ARCHIVE_LIMIT or failed"))?
+                .to_bytes()
+                .to_vec();
+            Ok::<Vec<u8>, anyhow::Error>(bytes)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), fetch_fut)
+            .await
+            .map_err(|_| anyhow!("S3 GET {key} timed out"))??
     } else {
         let tmp = std::env::temp_dir().join(format!(
             "fort-fetch-{chain_id}-{height}-{}.{}",
@@ -507,19 +549,20 @@ pub async fn fetch_archived_block_from_s3(
             "--request-payer",
             "requester",
         ]);
-        if packed {
-            // Range is inclusive. Fetch at most one extra byte so oversize objects fail closed.
-            cmd.arg("--range").arg(format!("bytes=0-{}", crate::packed::ARCHIVE_LIMIT));
-        }
+        // Range is inclusive. Fetch at most one extra byte so oversize objects fail closed (`[NODE-H04]`).
+        cmd.arg("--range")
+            .arg(format!("bytes=0-{}", crate::packed::ARCHIVE_LIMIT));
         cmd.arg(tmp.to_str().ok_or_else(|| anyhow!("invalid temp path"))?);
-        let status = cmd.status().await?;
+        let status = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.status())
+            .await
+            .map_err(|_| anyhow!("aws s3api get-object {key} timed out"))??;
         if !status.success() {
             let _ = tokio::fs::remove_file(&tmp).await;
             bail!("aws s3api get-object {key} exited with {status}");
         }
-        if packed && tokio::fs::metadata(&tmp).await?.len() > crate::packed::ARCHIVE_LIMIT as u64 {
+        if tokio::fs::metadata(&tmp).await?.len() > crate::packed::ARCHIVE_LIMIT as u64 {
             let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("oversize packed archive object");
+            bail!("oversize archive object exceeds ARCHIVE_LIMIT");
         }
         let bytes = tokio::fs::read(&tmp).await?;
         let _ = tokio::fs::remove_file(&tmp).await;
@@ -558,7 +601,7 @@ pub async fn fetch_archived_chain_range(
     if min_height == 0 || tip_height < min_height {
         return Ok(Vec::new());
     }
-    let mut rev_blocks = Vec::with_capacity((tip_height - min_height + 1) as usize);
+    let mut rev_blocks = Vec::with_capacity(((tip_height - min_height + 1) as usize).min(1024));
     let mut cur_h = tip_height;
     let mut cur_hash = tip_block_hash;
     while cur_h >= min_height {
@@ -640,17 +683,34 @@ pub fn verify_smt_proof_hashed(
     &cur == expected_root
 }
 
-/// Verifies a FIP-113 chunk Merkle proof (`fort:fip113:lf:` / `nd1:`).
+/// Verifies an index-bound FIP-113 chunk Merkle proof (`fort:fip113:lf:` / `nd1:`, `[NODE-C03]`).
+/// Enforces `is_right_sibling == (((chunk_index >> level) & 1) == 0)` at every level,
+/// rejects out-of-range `chunk_index` bits above `steps.len()`, and verifies `steps.len() == expected_depth`
+/// when `expected_depth` is supplied.
 pub fn verify_fip113_chunk_proof(
+    chunk_index: u32,
     chunk_bytes: &[u8],
     steps: &[(bool, [u8; 32])],
+    expected_depth: Option<usize>,
     expected_shard_root: &[u8; 32],
 ) -> bool {
+    if let Some(depth) = expected_depth {
+        if steps.len() != depth {
+            return false;
+        }
+    }
+    if steps.len() > 31 || (u64::from(chunk_index) >> steps.len()) != 0 {
+        return false;
+    }
     let mut lb = Vec::with_capacity(16 + chunk_bytes.len());
     lb.extend_from_slice(b"fort:fip113:lf:");
     lb.extend_from_slice(chunk_bytes);
     let mut cur = fort_crypto::sha3_256(&lb);
-    for &(is_right_sibling, sib) in steps {
+    for (level, &(is_right_sibling, sib)) in steps.iter().enumerate() {
+        let expected_is_right = ((chunk_index >> level) & 1) == 0;
+        if is_right_sibling != expected_is_right {
+            return false;
+        }
         let mut nb = Vec::with_capacity(80);
         nb.extend_from_slice(b"fort:fip113:nd1:");
         if is_right_sibling {
@@ -665,22 +725,35 @@ pub fn verify_fip113_chunk_proof(
     &cur == expected_shard_root
 }
 
-/// Fresh-client end-to-end verifier (`FIP-108` + `FIP-113`, `[A11]`) enforcing:
+/// Fresh-client end-to-end verifier (`FIP-108` + `FIP-113`, `[A11]`, `[NODE-C03]`) enforcing:
 /// 1. Non-circular publication order: `manifest.end_height <= manifest.certified_checkpoint_height < cert_reg.height`.
 /// 2. Valid quorum finality certificate `cert_reg` against `trusted_roster`, `expected_chain_id`, `expected_genesis_hash`.
 /// 3. Unified state root recomputation (`accounts_root`, `note_root`, `nullifier_root` -> `state_root`).
-/// 4. 2-level SMT inclusion: `storage_root` contains `(manifest_storage_key -> manifest_digest)` AND
-///    `accounts_root` contains `(registry_address -> registry_account.commitment())`.
-/// 5. Exact placement match at canonical FIP-108 offsets (`shard_roots=352`, `providers=672`, `offsets=992`).
-/// 6. Chunk Merkle proofs against `shard_roots[shard_index]` and exact extracted byte interval match.
+/// 4. Pinned `expected_registry_address` (and optional canonical `expected_manifest_storage_key`) +
+///    2-level SMT inclusion into `cert_reg.roots.accounts_root`.
+/// 5. Exact placement match at canonical FIP-108 offsets (`shard_roots=352`, `providers=672`, `offsets=992`)
+///    and valid erasure parameters (`k > 0 && k <= n && n <= 10`).
+/// 6. Index-bound chunk Merkle proofs against `shard_roots[shard_index]`, exact `chunk_bytes` length for all
+///    non-final chunks, and exact extracted byte interval match.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_certified_archive_range_fresh(
     trusted_roster: &[fort_crypto::Address],
     expected_chain_id: u64,
     expected_genesis_hash: [u8; 32],
     min_quorum: usize,
+    expected_registry_address: fort_crypto::Address,
+    expected_manifest_storage_key: Option<&[u8]>,
     cert_reg: &crate::sync::FinalityCertificate,
     resp: &CertifiedArchiveRangeResponse,
 ) -> Result<[u8; 32], &'static str> {
+    if resp.registry_address != expected_registry_address {
+        return Err("response registry_address does not match pinned ArchiveRegistry address");
+    }
+    if let Some(expected_key) = expected_manifest_storage_key {
+        if resp.manifest_storage_key.as_slice() != expected_key {
+            return Err("response manifest_storage_key does not match expected canonical key");
+        }
+    }
     if !cert_reg.verify(
         expected_chain_id,
         expected_genesis_hash,
@@ -705,7 +778,8 @@ pub fn verify_certified_archive_range_fresh(
     let m_genesis = &body[8..40];
     let _start_h = u64::from_le_bytes(body[48..56].try_into().unwrap());
     let end_h = u64::from_le_bytes(body[56..64].try_into().unwrap());
-    let _k = u16::from_le_bytes(body[272..274].try_into().unwrap());
+    let compressed_len = u64::from_le_bytes(body[264..272].try_into().unwrap());
+    let k = u16::from_le_bytes(body[272..274].try_into().unwrap());
     let n = u16::from_le_bytes(body[274..276].try_into().unwrap());
     let chunk_bytes = u32::from_le_bytes(body[276..280].try_into().unwrap()) as usize;
     let seg_ckpt_h = u64::from_le_bytes(body[280..288].try_into().unwrap());
@@ -715,9 +789,17 @@ pub fn verify_certified_archive_range_fresh(
     if end_h > seg_ckpt_h || seg_ckpt_h >= cert_reg.height {
         return Err("manifest violates non-circular publication order (end_height <= seg_ckpt < reg_height)");
     }
-    if chunk_bytes == 0 || resp.shard_index >= n || resp.shard_index >= 10 {
-        return Err("invalid chunk size or shard index out of bounds");
+    if k == 0 || k > n || n > 10 {
+        return Err("invalid erasure coding parameters (require 0 < k <= n <= 10)");
     }
+    if chunk_bytes == 0 || compressed_len == 0 || resp.shard_index >= n {
+        return Err("invalid chunk size, compressed_len, or shard index out of bounds");
+    }
+    let stripe_bytes = u64::from(k)
+        .checked_mul(chunk_bytes as u64)
+        .ok_or("stripe size overflow")?;
+    let chunks_per_shard = compressed_len.div_ceil(stripe_bytes).max(1);
+    let expected_depth = chunks_per_shard.next_power_of_two().trailing_zeros() as usize;
 
     let mut m_in = Vec::with_capacity(24 + 1072);
     m_in.extend_from_slice(b"fort:fip108:manifest:v2:");
@@ -762,10 +844,27 @@ pub fn verify_certified_archive_range_fresh(
 
     let mut chunk_map = std::collections::BTreeMap::new();
     for ch in &resp.chunks {
-        if !verify_fip113_chunk_proof(&ch.chunk_bytes, &ch.steps, &expected_shard_root) {
-            return Err("chunk failed FIP-113 Merkle proof");
+        if u64::from(ch.chunk_index) >= chunks_per_shard {
+            return Err("chunk_index exceeds manifest shard chunk count");
         }
-        chunk_map.insert(ch.chunk_index, ch.chunk_bytes.as_slice());
+        let is_final_chunk = u64::from(ch.chunk_index) + 1 == chunks_per_shard;
+        if (!is_final_chunk && ch.chunk_bytes.len() != chunk_bytes)
+            || (is_final_chunk && (ch.chunk_bytes.is_empty() || ch.chunk_bytes.len() > chunk_bytes))
+        {
+            return Err("invalid chunk byte length");
+        }
+        if !verify_fip113_chunk_proof(
+            ch.chunk_index,
+            &ch.chunk_bytes,
+            &ch.steps,
+            Some(expected_depth),
+            &expected_shard_root,
+        ) {
+            return Err("chunk failed index-bound FIP-113 Merkle proof");
+        }
+        if chunk_map.insert(ch.chunk_index, ch.chunk_bytes.as_slice()).is_some() {
+            return Err("duplicate chunk_index in response");
+        }
     }
 
     let r_start = resp.range_offset as usize;
@@ -777,6 +876,9 @@ pub fn verify_certified_archive_range_fresh(
         let Some(cbytes) = chunk_map.get(&ci) else {
             return Err("missing chunk proof for requested interval");
         };
+        if ci < last_chunk && cbytes.len() != chunk_bytes {
+            return Err("non-final chunk has truncated length");
+        }
         let c_start = (ci as usize) * chunk_bytes;
         let s_start = r_start.saturating_sub(c_start);
         let s_end = (r_end - c_start).min(cbytes.len());
@@ -1397,7 +1499,7 @@ impl ArchiveRepairCoordinator {
             if p.shard_index >= 10 || !indices.insert(p.shard_index)
                 || !providers.insert(p.provider_id) || failed_providers.contains(&p.provider_id)
                 || p.endpoint_url.is_empty() || !endpoints.insert(&p.endpoint_url)
-                || p.provider_id != fort_crypto::sha3_256(&p.provider_pubkey)
+                || p.provider_id != crate::porep::derive_provider_id(&p.provider_pubkey)
                 || p.shard_root != plan.roots[p.shard_index as usize]
             {
                 bail!("placement differs from recovery manifest or duplicates provider");
@@ -1565,4 +1667,35 @@ fn recovered_data_must_recreate_parity_roots() {
     check_recovered_roots(&data, &roots).unwrap();
     roots[9][0] ^= 1;
     assert!(check_recovered_roots(&data, &roots).is_err());
+}
+
+#[test]
+fn node_c03_fip113_chunk_proof_binds_chunk_index_and_depth() {
+    let shard = vec![0xABu8; 4 * 4096];
+    let (root, leaves) = fip113_merkle_root_chunks(&shard, 4096);
+    assert_eq!(leaves.len(), 4);
+    let steps0 = fip113_build_chunk_proof(&leaves, 0);
+    let steps1 = fip113_build_chunk_proof(&leaves, 1);
+    assert!(verify_fip113_chunk_proof(0, &shard[0..4096], &steps0, Some(2), &root));
+    assert!(verify_fip113_chunk_proof(1, &shard[4096..8192], &steps1, Some(2), &root));
+    // Replaying chunk 0's proof at claimed chunk_index 1 MUST fail!
+    assert!(!verify_fip113_chunk_proof(1, &shard[0..4096], &steps0, Some(2), &root));
+    // Wrong expected depth MUST fail!
+    assert!(!verify_fip113_chunk_proof(0, &shard[0..4096], &steps0, Some(3), &root));
+    // Out-of-range chunk_index for proof depth MUST fail!
+    assert!(!verify_fip113_chunk_proof(4, &shard[0..4096], &steps0, None, &root));
+}
+
+#[test]
+fn node_h04_decode_archived_block_gz_rejects_gzip_bomb() {
+    // Compress 65 MiB of zeros (exceeds 64 MiB ARCHIVE_LIMIT) into a small gzip stream.
+    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+    let chunk = vec![0u8; 1024 * 1024];
+    for _ in 0..65 {
+        enc.write_all(&chunk).unwrap();
+    }
+    let bomb = enc.finish().unwrap();
+    assert!(bomb.len() < 512 * 1024);
+    let err = decode_archived_block_gz(&bomb).unwrap_err();
+    assert!(err.to_string().contains("ARCHIVE_LIMIT"));
 }

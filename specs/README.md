@@ -6,23 +6,23 @@
 Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte method selector** derived from its canonical signature string via NIST FIPS 202 **SHA3-256** (`SHA3-256(signature)[0..4]`), defined in [FIP-4](./FIP-4.md).
 
 ## Language & Compiler
-- **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling directly to Fortitude WASI Preview 2 `.wasm`/`.solid` components.
+- **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling directly to Fortitude WASI Preview 2 `.wasm`/`.solid` components (supporting legacy `kv` and active V7/V8 `slots` storage).
 
-## Core Protocol Standards (FIPs — Active on `v0.4.6` / Protocol V6)
+## Core Protocol Standards (FIPs — Active on `v0.5.1` / Protocol V8)
 
 | Spec | Title | Ethereum Analog | Status |
 |---|---|---|---|
 | [FIP-1](./FIP-1.md) | FIP & FRC Process, Lifecycle, and Storage-Weighted Governance | EIP-1 | Active |
 | [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`) & 4-Byte SHA3-256 Method Selectors | Solidity ABI | Final |
-| [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public, `fort:tx:body:v2:` shielded) | EIP-155 | Final |
+| [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public historical, `fort:tx:body:v2:` shielded) | EIP-155 | Final |
 | [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips | EIP-1559 | Final |
-| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots & Deterministic `delegate-call` Execution (UUPS / Transparent) | EIP-1967 | Draft |
+| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots & Deterministic `delegate-call` Execution (Host Active; UUPS / Transparent Stdlib Planned) | EIP-1967 | Active (`v0.5.0` / `v0.5.1`) |
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Final |
 | [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets | EIP-4337 | Draft |
 
-## Economics, Proof-of-Storage & Permissionless Consensus Roadmap (`FIP-100`–`FIP-113`, `v0.5`–`v1.0`)
+## Economics, Proof-of-Storage & Permissionless Consensus Roadmap (`FIP-100`–`FIP-114`, `v0.5`–`v1.0`)
 
-> **Implementation Posture:** `FIP-100`–`FIP-113` are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.4.6` Testnet (`Chain 4080`, Protocol V6 shielded-only) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. At the `v0.4.5` capture, all `30` blocks were present with `13` published checkpoint certificates (`3, 10, 20–30`; live counts exposed dynamically via `/status`). Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only pending open `A09`/`A10` field soak and independent PQ review.
+> **Implementation Posture:** `FIP-100`–`FIP-113` (and `FIP-114` Levels 2–3) are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.5.1` Testnet (`Chain 4314`, Protocol V8 KoalaBear + Poseidon2-16 shielded-only, clean genesis reset on `testnet-v0.5.1` retiring historical Chain `4080`) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. `FIP-114` Level 1 host ZK primitives and `FIP-1967` host `delegate-call` proxies are active on Chain `4314` (`v0.5.0` / `v0.5.1`). Historical retired Chain `4080` (`v0.4.6`) archived 38 blocks with 21 sparse checkpoints (`3, 10, 20–38`); live `Chain 4314` counts are exposed dynamically via `/status`. Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only pending open `A09`/`A10` field soak and independent PQ review.
 
 | Spec | Title | Target Phase | Status |
 |---|---|---|---|
@@ -40,7 +40,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-111](./FIP-111.md) | Storage Faults, Recovery, Equivocation Exclusion & Automatic Reassignment | `v0.6`–`v1.0` | Draft |
 | [FIP-112](./FIP-112.md) | Storage & Proof-Network Monetary Emissions (`60M FORT` 20+ Year Declining Halvings) | `v0.7`–`v1.0` | Draft |
 | [FIP-113](./FIP-113.md) | Decentralised Snapshot, Proof of Retrievability (`PoR`) & Historical Receipt Recovery | `v0.5`–`v1.0` | Draft |
-| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1 `v0.5.0`, L2 `v0.5.1`, L3 Post-`v1.0`) | `v0.5.0`–`v1.0+` | Draft |
+| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1 Active `v0.5.0`/`v0.5.1`, L2 Proof Network / V9, L3 Post-`v1.0`) | `v0.5.0`–`v1.0+` | L1 Active / L2–L3 Draft |
 
 ## Application & Contract Standards (FRCs)
 

@@ -4,8 +4,9 @@
 //! and mutually authenticated transport session keys bound to `(chain_id, genesis_hash, nonces)` (`[L-02]`).
 
 use anyhow::{bail, Result};
-use fort_crypto::{random_bytes, sha3_256, verify_signature, KemKeypair, PqKeypair, SigAlg};
+use fort_crypto::{random_bytes, sha3_256, verify_signature, Address, KemKeypair, PqKeypair, SigAlg};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct P2pHello {
@@ -36,36 +37,62 @@ pub struct P2pSessionKey {
     pub rx_key: [u8; 32],
 }
 
+fn sig_alg_tag(alg: SigAlg) -> u8 {
+    match alg {
+        SigAlg::MlDsa65 => 1,
+        SigAlg::MlDsa87 => 2,
+        SigAlg::SlhDsaShake128f => 3,
+    }
+}
+
 fn hello_transcript(
     chain_id: u64,
     genesis_hash: &[u8; 32],
     client_nonce: &[u8; 32],
+    node_sig_alg: SigAlg,
+    node_pubkey: &[u8],
     kem_ek: &[u8],
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(96 + kem_ek.len());
-    buf.extend_from_slice(b"fort:p2p:hello:v2:");
+    let mut buf = Vec::with_capacity(112 + node_pubkey.len() + kem_ek.len());
+    buf.extend_from_slice(b"fort:p2p:hello:v3:");
     buf.extend_from_slice(&chain_id.to_le_bytes());
     buf.extend_from_slice(genesis_hash);
     buf.extend_from_slice(client_nonce);
+    buf.push(sig_alg_tag(node_sig_alg));
+    buf.extend_from_slice(&(node_pubkey.len() as u32).to_le_bytes());
+    buf.extend_from_slice(node_pubkey);
     buf.extend_from_slice(&(kem_ek.len() as u32).to_le_bytes());
     buf.extend_from_slice(kem_ek);
     sha3_256(&buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accept_transcript(
     chain_id: u64,
     genesis_hash: &[u8; 32],
     client_nonce: &[u8; 32],
     server_nonce: &[u8; 32],
+    node_sig_alg: SigAlg,
+    node_pubkey: &[u8],
+    peer_sig_alg: SigAlg,
+    peer_pubkey: &[u8],
     kem_ek: &[u8],
     kem_ct: &[u8],
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(140 + kem_ek.len() + kem_ct.len());
-    buf.extend_from_slice(b"fort:p2p:accept:v2:");
+    let mut buf = Vec::with_capacity(
+        160 + node_pubkey.len() + peer_pubkey.len() + kem_ek.len() + kem_ct.len(),
+    );
+    buf.extend_from_slice(b"fort:p2p:accept:v3:");
     buf.extend_from_slice(&chain_id.to_le_bytes());
     buf.extend_from_slice(genesis_hash);
     buf.extend_from_slice(client_nonce);
     buf.extend_from_slice(server_nonce);
+    buf.push(sig_alg_tag(node_sig_alg));
+    buf.extend_from_slice(&(node_pubkey.len() as u32).to_le_bytes());
+    buf.extend_from_slice(node_pubkey);
+    buf.push(sig_alg_tag(peer_sig_alg));
+    buf.extend_from_slice(&(peer_pubkey.len() as u32).to_le_bytes());
+    buf.extend_from_slice(peer_pubkey);
     buf.extend_from_slice(&(kem_ek.len() as u32).to_le_bytes());
     buf.extend_from_slice(kem_ek);
     buf.extend_from_slice(&(kem_ct.len() as u32).to_le_bytes());
@@ -112,7 +139,14 @@ pub fn initiate_p2p_handshake(
 ) -> Result<(P2pHello, KemKeypair)> {
     let kem = KemKeypair::generate()?;
     let client_nonce = random_bytes::<32>()?;
-    let transcript = hello_transcript(chain_id, &genesis_hash, &client_nonce, &kem.encapsulation_key);
+    let transcript = hello_transcript(
+        chain_id,
+        &genesis_hash,
+        &client_nonce,
+        identity.alg,
+        &identity.pubkey,
+        &kem.encapsulation_key,
+    );
     let signature = identity.sign(&transcript)?;
     Ok((
         P2pHello {
@@ -128,21 +162,34 @@ pub fn initiate_p2p_handshake(
     ))
 }
 
-/// Responder verifies chain domain and initiator's ML-DSA signature, encapsulates an ML-KEM-768
-/// shared secret, signs the full transcript, and returns `(P2pAccept, P2pSessionKey)`.
+/// Responder verifies chain domain, optional peer allowlist (`[NODE-M05]`), and initiator's
+/// ML-DSA signature, encapsulates an ML-KEM-768 shared secret, signs the full transcript
+/// binding both peer identities, and returns `(P2pAccept, P2pSessionKey)`.
 pub fn respond_p2p_handshake(
     identity: &PqKeypair,
     expected_chain_id: u64,
     expected_genesis_hash: [u8; 32],
     hello: &P2pHello,
+    allowed_peers: Option<&[Address]>,
 ) -> Result<(P2pAccept, P2pSessionKey)> {
     if hello.chain_id != expected_chain_id || hello.genesis_hash != expected_genesis_hash {
         bail!("peer P2pHello chain_id / genesis_hash mismatch");
+    }
+    if let Some(allowlist) = allowed_peers {
+        let peer_addr = Address::from_pubkey(&hello.node_pubkey);
+        if !allowlist.contains(&peer_addr) {
+            bail!(
+                "peer {} is not in allowed_peers roster",
+                peer_addr.to_bech32m()
+            );
+        }
     }
     let h_tx = hello_transcript(
         hello.chain_id,
         &hello.genesis_hash,
         &hello.client_nonce,
+        hello.node_sig_alg,
+        &hello.node_pubkey,
         &hello.kem_encapsulation_key,
     );
     if !verify_signature(
@@ -160,6 +207,10 @@ pub fn respond_p2p_handshake(
         &hello.genesis_hash,
         &hello.client_nonce,
         &server_nonce,
+        hello.node_sig_alg,
+        &hello.node_pubkey,
+        identity.alg,
+        &identity.pubkey,
         &hello.kem_encapsulation_key,
         &kem_ciphertext,
     );
@@ -180,12 +231,14 @@ pub fn respond_p2p_handshake(
     ))
 }
 
-/// Initiator verifies responder's chain domain, echoed `client_nonce`, and ML-DSA signature,
-/// then decapsulates the ML-KEM-768 ciphertext.
+/// Initiator verifies responder's chain domain, echoed `client_nonce`, optional peer allowlist
+/// (`[NODE-M05]`), and ML-DSA signature over the full identity-bound transcript, then decapsulates
+/// the ML-KEM-768 ciphertext.
 pub fn finalize_p2p_handshake(
     hello: &P2pHello,
     kem: &KemKeypair,
     accept: &P2pAccept,
+    allowed_peers: Option<&[Address]>,
 ) -> Result<P2pSessionKey> {
     if accept.chain_id != hello.chain_id
         || accept.genesis_hash != hello.genesis_hash
@@ -193,11 +246,24 @@ pub fn finalize_p2p_handshake(
     {
         bail!("peer P2pAccept domain or client_nonce mismatch");
     }
+    if let Some(allowlist) = allowed_peers {
+        let peer_addr = Address::from_pubkey(&accept.peer_pubkey);
+        if !allowlist.contains(&peer_addr) {
+            bail!(
+                "responder {} is not in allowed_peers roster",
+                peer_addr.to_bech32m()
+            );
+        }
+    }
     let a_tx = accept_transcript(
         accept.chain_id,
         &accept.genesis_hash,
         &accept.client_nonce,
         &accept.server_nonce,
+        hello.node_sig_alg,
+        &hello.node_pubkey,
+        accept.peer_sig_alg,
+        &accept.peer_pubkey,
         &kem.encapsulation_key,
         &accept.kem_ciphertext,
     );
@@ -293,7 +359,7 @@ impl P2pTransportChannel {
             );
         }
         let expected_mac = Self::compute_mac(&self.session.rx_key, frame.seq, &frame.ciphertext);
-        if expected_mac != frame.mac {
+        if !bool::from(expected_mac.ct_eq(&frame.mac)) {
             bail!("P2P frame MAC verification failed");
         }
         self.rx_seq = self
@@ -342,5 +408,36 @@ impl CompactBlockAnnouncement {
             header: block.header.clone(),
             short_tx_ids,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_m05_p2p_handshake_enforces_allowlist_and_binds_identity() {
+        let val_a = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let val_b = PqKeypair::generate(SigAlg::MlDsa87).unwrap();
+        let rogue = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let genesis = [0x42u8; 32];
+
+        let (hello, kem_a) = initiate_p2p_handshake(&val_a, 4314, genesis).unwrap();
+        // Responder rejects initiator not in allowlist.
+        assert!(respond_p2p_handshake(&val_b, 4314, genesis, &hello, Some(&[rogue.address()])).is_err());
+        // Allowed initiator succeeds.
+        let (accept, sess_b) =
+            respond_p2p_handshake(&val_b, 4314, genesis, &hello, Some(&[val_a.address()])).unwrap();
+        // Initiator rejects responder not in allowlist.
+        assert!(finalize_p2p_handshake(&hello, &kem_a, &accept, Some(&[rogue.address()])).is_err());
+        let sess_a =
+            finalize_p2p_handshake(&hello, &kem_a, &accept, Some(&[val_b.address()])).unwrap();
+        assert_eq!(sess_a.tx_key, sess_b.rx_key);
+        assert_eq!(sess_a.rx_key, sess_b.tx_key);
+
+        // Mutating node_sig_alg invalidates hello transcript binding.
+        let mut tampered_hello = hello.clone();
+        tampered_hello.node_sig_alg = SigAlg::MlDsa87;
+        assert!(respond_p2p_handshake(&val_b, 4314, genesis, &tampered_hello, None).is_err());
     }
 }

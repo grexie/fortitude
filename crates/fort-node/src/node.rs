@@ -1,13 +1,14 @@
 use crate::archive::{BlockArchiver, NoopArchiver};
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
-    execute_block, execute_block_staged_with_sponsorship_epoch, parallel_pre_verify_with_policy,
+    execute_block_staged_with_sponsorship_epoch, parallel_pre_verify_with_policy,
     BlockExecutionOutput, ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
 use crate::types::{
     compute_list_root, default_genesis_hash, Block, BlockHeader, TxEnvelope, TxKind, TxReceipt,
-    DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
+    CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
+    SHIELDED_TRANSFER_FLAT_GAS,
 };
 use crate::upgrade::{ProtocolParams, ProtocolSchedule, SignedReadinessVote};
 use anyhow::{anyhow, bail, Result};
@@ -110,7 +111,65 @@ impl NodeConfig {
 struct MempoolState {
     queue: VecDeque<(TxEnvelope, usize)>,
     seen_hashes: HashSet<[u8; 32]>,
+    pending_nullifiers: HashSet<[u8; 32]>,
+    pending_sponsor_nonces: HashSet<([u8; 32], u64)>,
+    reserved_sponsor_fees: HashMap<[u8; 32], u128>,
     total_bytes: usize,
+}
+
+impl MempoolState {
+    fn track_tx(&mut self, tx: &TxEnvelope) {
+        if let TxKind::Shielded(ref s) = tx.body.kind {
+            for nf in &s.nullifiers {
+                self.pending_nullifiers.insert(*nf);
+            }
+            if let Some(ref sp) = s.fee_sponsor {
+                self.pending_sponsor_nonces
+                    .insert((sp.sponsor_id, sp.sponsor_nonce));
+                let e = self.reserved_sponsor_fees.entry(sp.sponsor_id).or_insert(0);
+                *e = e.saturating_add(sp.max_sponsored_fee);
+            }
+        }
+    }
+
+    fn untrack_tx(&mut self, tx: &TxEnvelope) {
+        if let TxKind::Shielded(ref s) = tx.body.kind {
+            for nf in &s.nullifiers {
+                self.pending_nullifiers.remove(nf);
+            }
+            if let Some(ref sp) = s.fee_sponsor {
+                self.pending_sponsor_nonces
+                    .remove(&(sp.sponsor_id, sp.sponsor_nonce));
+                if let Some(rem) = self.reserved_sponsor_fees.get_mut(&sp.sponsor_id) {
+                    *rem = rem.saturating_sub(sp.max_sponsored_fee);
+                    if *rem == 0 {
+                        self.reserved_sponsor_fees.remove(&sp.sponsor_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.pending_nullifiers.clear();
+        self.pending_sponsor_nonces.clear();
+        self.reserved_sponsor_fees.clear();
+        self.total_bytes = 0;
+        for (tx, sz) in &self.queue {
+            self.total_bytes = self.total_bytes.saturating_add(*sz);
+            if let TxKind::Shielded(ref s) = tx.body.kind {
+                for nf in &s.nullifiers {
+                    self.pending_nullifiers.insert(*nf);
+                }
+                if let Some(ref sp) = s.fee_sponsor {
+                    self.pending_sponsor_nonces
+                        .insert((sp.sponsor_id, sp.sponsor_nonce));
+                    let e = self.reserved_sponsor_fees.entry(sp.sponsor_id).or_insert(0);
+                    *e = e.saturating_add(sp.max_sponsored_fee);
+                }
+            }
+        }
+    }
 }
 
 /// Maximum number of `FinalityCertificate` records retained in the hot in-memory `BTreeMap` cache (`[A07]`).
@@ -216,6 +275,9 @@ impl FortNode {
             mempool: Arc::new(Mutex::new(MempoolState {
                 queue: VecDeque::new(),
                 seen_hashes: HashSet::new(),
+                pending_nullifiers: HashSet::new(),
+                pending_sponsor_nonces: HashSet::new(),
+                reserved_sponsor_fees: HashMap::new(),
                 total_bytes: 0,
             })),
             fee_market: Arc::new(RwLock::new(fee_market)),
@@ -262,21 +324,23 @@ impl FortNode {
         {
             bail!("readiness vote signer not in trusted_validators roster");
         }
-        let mut candidate_votes = self.history.read().unwrap().readiness_votes.clone();
-        if !candidate_votes
+        let mut hist = self.history.write().unwrap();
+        if !hist
+            .readiness_votes
             .iter()
             .any(|v| v.validator == vote.validator && v.target_version == vote.target_version)
         {
+            let mut candidate_votes = hist.readiness_votes.clone();
             candidate_votes.push(vote);
+            let votes_json: Vec<String> = candidate_votes
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut meta = self.provider.get_chain_meta()?;
+            meta.pending_upgrade_votes_json = votes_json;
+            self.provider.commit_chain_meta(meta)?;
+            hist.readiness_votes = candidate_votes;
         }
-        let votes_json: Vec<String> = candidate_votes
-            .iter()
-            .map(serde_json::to_string)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut meta = self.provider.get_chain_meta()?;
-        meta.pending_upgrade_votes_json = votes_json;
-        self.provider.commit_chain_meta(meta)?;
-        self.history.write().unwrap().readiness_votes = candidate_votes;
         Ok(())
     }
 
@@ -654,6 +718,13 @@ impl FortNode {
     /// 3. Parent linkage to canonical height `cert.height - 1` (or genesis at height 1) (`[A02]`).
     /// Never recreates or synthesizes signatures; rejects unverified or mismatched certificates!
     pub fn import_verified_finality_certificate(&self, cert: FinalityCertificate) -> Result<bool> {
+        if cert.height > self.latest_height() {
+            bail!(
+                "cannot import finality certificate at future height {} above local height {}",
+                cert.height,
+                self.latest_height()
+            );
+        }
         self.validate_historical_statement(&cert)?;
         if let Some(old) = self.provider.load_finality_certificate_json(cert.height)? {
             let previous = serde_json::from_str::<FinalityCertificate>(&old).ok();
@@ -924,183 +995,170 @@ impl FortNode {
     /// Produces (and caches per committed `(height, block_hash)`) a validator-signed consensus
     /// checkpoint over the current tip, 4 Merkle roots, and immutable `manifest_hash` (`[P0-04]`, `[P1-13]`).
     pub fn signed_checkpoint(&self) -> Result<StateCheckpoint> {
-        let (height, block_hash, timestamp_ms, activated, cached) = {
-            let hist = self.history.read().unwrap();
-            let hit = hist.cached_checkpoint.as_ref().and_then(|(ch, cbh, ck)| {
-                if *ch == hist.latest_height && *cbh == hist.last_block_hash {
-                    Some(ck.clone())
+        for _attempt in 0..3 {
+            let (height, block_hash, timestamp_ms, activated, cached) = {
+                let hist = self.history.read().unwrap();
+                let hit = if hist.latest_height > 0 {
+                    hist.cached_checkpoint.as_ref().and_then(|(ch, cbh, ck)| {
+                        if *ch == hist.latest_height && *cbh == hist.last_block_hash {
+                            Some(ck.clone())
+                        } else {
+                            None
+                        }
+                    })
                 } else {
                     None
-                }
-            });
-            (
-                hist.latest_height,
-                hist.last_block_hash,
-                hist.last_timestamp_ms.unwrap_or(0),
-                hist.activated_upgrades.clone(),
-                hit,
-            )
-        };
-        if let Some(ck) = cached {
-            return Ok(ck);
-        }
-        // Isolated durable anti-equivocation & signer-continuity guard (`[P0-02]`):
-        // Uses the dedicated `validator_signer_watermarks` store (independent of ledger snapshot
-        // imports & DB replacement) so local signing history can NEVER be erased or bypassed!
-        if height > 0 {
-            let validator = self.validator_address();
-            let recorded = self
-                .provider
-                .get_signed_checkpoint_hashes(self.config.chain_id, &validator)?;
-            if let Some(&prev_hash) = recorded.get(&height) {
-                if prev_hash != block_hash {
-                    bail!(
-                        "equivocation guard: validator {} already signed block {} at height {}, refusing conflicting block {}",
-                        validator.to_bech32m(),
-                        hex::encode(prev_hash),
-                        height,
-                        hex::encode(block_hash)
-                    );
-                }
-            } else {
-                if let Some((&highest_h, &highest_hash)) = recorded.iter().next_back() {
-                    if height < highest_h {
+                };
+                (
+                    hist.latest_height,
+                    hist.last_block_hash,
+                    hist.last_timestamp_ms.unwrap_or(0),
+                    hist.activated_upgrades.clone(),
+                    hit,
+                )
+            };
+            if let Some(ck) = cached {
+                return Ok(ck);
+            }
+            let roots = self.provider.state_roots()?;
+            let snapshot = self.provider.export_snapshot()?;
+            if snapshot.meta.height != height || snapshot.meta.last_block_hash != block_hash {
+                // Concurrent block commit in progress; retry so header, roots, and manifest stay consistent.
+                continue;
+            }
+            // Isolated durable anti-equivocation & signer-continuity guard (`[P0-02]`):
+            // Uses the dedicated `validator_signer_watermarks` store (independent of ledger snapshot
+            // imports & DB replacement) so local signing history can NEVER be erased or bypassed!
+            if height > 0 {
+                let validator = self.validator_address();
+                let recorded = self
+                    .provider
+                    .get_signed_checkpoint_hashes(self.config.chain_id, &validator)?;
+                if let Some(&prev_hash) = recorded.get(&height) {
+                    if prev_hash != block_hash {
                         bail!(
-                            "signer continuity guard: validator {} previously signed height {highest_h} ({}), refusing to regress and sign lower height {height}",
+                            "equivocation guard: validator {} already signed block {} at height {}, refusing conflicting block {}",
                             validator.to_bech32m(),
-                            hex::encode(highest_hash),
+                            hex::encode(prev_hash),
+                            height,
+                            hex::encode(block_hash)
                         );
                     }
-                    // Verify continuity from `highest_h` to `height`:
-                    // 1. If we retain block `height` locally and `height == highest_h + 1`, its `parent_hash`
-                    //    MUST equal `highest_hash`.
-                    // 2. Otherwise require local block history at `highest_h` matching `highest_hash`
-                    //    (and when `height` is retained, verify its `parent_hash` chain links back!).
-                    if self.config.max_retained_blocks > 0 {
-                        let continuity_ok = if height == highest_h + 1 {
-                            match self.get_block(height) {
-                                Some(b) => b.header.parent_hash == highest_hash,
-                                None => self
-                                    .get_block(highest_h)
-                                    .map(|b| b.header.block_hash() == highest_hash)
-                                    .unwrap_or(false),
-                            }
-                        } else {
-                            // Verify block at `highest_h` matches recorded hash AND if block `height`
-                            // is present, walk parent links back to `highest_h` (up to retained window).
-                            let anchor_matches = self
-                                .get_block(highest_h)
-                                .map(|b| b.header.block_hash() == highest_hash)
-                                .unwrap_or(false);
-                            if !anchor_matches {
-                                false
-                            } else if let Some(tip_blk) = self.get_block(height) {
-                                let mut cur_h = height;
-                                let mut cur_parent = tip_blk.header.parent_hash;
-                                let mut linked = false;
-                                while cur_h > highest_h {
-                                    let prev_h = cur_h - 1;
-                                    if prev_h == highest_h {
-                                        linked = cur_parent == highest_hash;
-                                        break;
-                                    }
-                                    match self.get_block(prev_h) {
-                                        Some(prev_blk) if prev_blk.header.block_hash() == cur_parent => {
-                                            cur_parent = prev_blk.header.parent_hash;
-                                            cur_h = prev_h;
-                                        }
-                                        _ => break,
-                                    }
-                                }
-                                linked
-                            } else {
-                                // Snapshot jumped ahead without backfilling `highest_h..=height` yet:
-                                // refuse to sign until continuity blocks are backfilled!
-                                false
-                            }
-                        };
-                        if !continuity_ok {
+                } else {
+                    if let Some((&highest_h, &highest_hash)) = recorded.iter().next_back() {
+                        if height < highest_h {
                             bail!(
-                                "signer continuity guard: validator {} cannot verify canonical chain continuity from previously signed height {highest_h} ({}) to height {height}",
+                                "signer continuity guard: validator {} previously signed height {highest_h} ({}), refusing to regress and sign lower height {height}",
                                 validator.to_bech32m(),
                                 hex::encode(highest_hash),
                             );
                         }
+                        if self.config.max_retained_blocks > 0 {
+                            let continuity_ok = if height == highest_h + 1 {
+                                match self.get_block(height) {
+                                    Some(b) => b.header.parent_hash == highest_hash,
+                                    None => self
+                                        .get_block(highest_h)
+                                        .map(|b| b.header.block_hash() == highest_hash)
+                                        .unwrap_or(false),
+                                }
+                            } else {
+                                let anchor_matches = self
+                                    .get_block(highest_h)
+                                    .map(|b| b.header.block_hash() == highest_hash)
+                                    .unwrap_or(false);
+                                if !anchor_matches {
+                                    false
+                                } else if let Some(tip_blk) = self.get_block(height) {
+                                    let mut cur_h = height;
+                                    let mut cur_parent = tip_blk.header.parent_hash;
+                                    let mut linked = false;
+                                    while cur_h > highest_h {
+                                        let prev_h = cur_h - 1;
+                                        if prev_h == highest_h {
+                                            linked = cur_parent == highest_hash;
+                                            break;
+                                        }
+                                        match self.get_block(prev_h) {
+                                            Some(prev_blk) if prev_blk.header.block_hash() == cur_parent => {
+                                                cur_parent = prev_blk.header.parent_hash;
+                                                cur_h = prev_h;
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                    linked
+                                } else {
+                                    false
+                                }
+                            };
+                            if !continuity_ok {
+                                bail!(
+                                    "signer continuity guard: validator {} cannot verify canonical chain continuity from previously signed height {highest_h} ({}) to height {height}",
+                                    validator.to_bech32m(),
+                                    hex::encode(highest_hash),
+                                );
+                            }
+                        }
                     }
+                    self.provider.record_signed_checkpoint(
+                        self.config.chain_id,
+                        &validator,
+                        height,
+                        block_hash,
+                    )?;
                 }
-                self.provider.record_signed_checkpoint(
-                    self.config.chain_id,
-                    &validator,
-                    height,
-                    block_hash,
-                )?;
             }
+            let manifest_hash = snapshot.compute_manifest_hash(&roots);
+            let protocol_version = self
+                .config
+                .protocol_schedule
+                .params_for_height_with_activations(height, &activated)
+                .protocol_version;
+            let signed = StateCheckpoint {
+                chain_id: self.config.chain_id,
+                genesis_hash: self.config.genesis_hash,
+                protocol_version,
+                height,
+                timestamp_ms,
+                block_hash,
+                roots,
+                manifest_hash,
+                validator: self.validator_address(),
+                sig_alg: self.config.validator_key.alg,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
+            }
+            .sign(&self.config.validator_key)?;
+            if height > 0 {
+                let mut hist = self.history.write().unwrap();
+                if hist.latest_height == height && hist.last_block_hash == block_hash {
+                    hist.cached_checkpoint = Some((height, block_hash, signed.clone()));
+                }
+            }
+            return Ok(signed);
         }
-        let roots = self.provider.state_roots()?;
-        let snapshot = self.provider.export_snapshot()?;
-        let manifest_hash = snapshot.compute_manifest_hash(&roots);
-        let protocol_version = self
-            .config
-            .protocol_schedule
-            .params_for_height_with_activations(height, &activated)
-            .protocol_version;
-        let signed = StateCheckpoint {
-            chain_id: self.config.chain_id,
-            genesis_hash: self.config.genesis_hash,
-            protocol_version,
-            height,
-            timestamp_ms,
-            block_hash,
-            roots,
-            manifest_hash,
-            validator: self.validator_address(),
-            sig_alg: self.config.validator_key.alg,
-            pubkey: Vec::new(),
-            signature: Vec::new(),
-        }
-        .sign(&self.config.validator_key)?;
-        self.history.write().unwrap().cached_checkpoint = Some((height, block_hash, signed.clone()));
-        Ok(signed)
+        bail!("concurrent state commit prevented consistent checkpoint signing; retry")
     }
 
-    /// Exports the live state snapshot + signed checkpoint for peer quorum state-sync.
+    /// Exports the live state snapshot + signed checkpoint for peer quorum state-sync,
+    /// routing through `signed_checkpoint()` for anti-equivocation & continuity enforcement
+    /// and verifying exact `(height, block_hash, manifest_hash)` consistency (`[NODE-H05]`).
     pub fn export_sync_bundle(&self) -> Result<StateSyncBundle> {
-        let roots = self.provider.state_roots()?;
-        let snapshot = self.provider.export_snapshot()?;
-        let manifest_hash = snapshot.compute_manifest_hash(&roots);
-        let (height, block_hash, timestamp_ms, activated) = {
-            let hist = self.history.read().unwrap();
-            (
-                hist.latest_height,
-                hist.last_block_hash,
-                hist.last_timestamp_ms.unwrap_or(0),
-                hist.activated_upgrades.clone(),
-            )
-        };
-        let protocol_version = self
-            .config
-            .protocol_schedule
-            .params_for_height_with_activations(height, &activated)
-            .protocol_version;
-        let checkpoint = StateCheckpoint {
-            chain_id: self.config.chain_id,
-            genesis_hash: self.config.genesis_hash,
-            protocol_version,
-            height,
-            timestamp_ms,
-            block_hash,
-            roots,
-            manifest_hash,
-            validator: self.validator_address(),
-            sig_alg: self.config.validator_key.alg,
-            pubkey: Vec::new(),
-            signature: Vec::new(),
+        for _attempt in 0..3 {
+            let checkpoint = self.signed_checkpoint()?;
+            let snapshot = self.provider.export_snapshot()?;
+            if snapshot.meta.height == checkpoint.height
+                && snapshot.meta.last_block_hash == checkpoint.block_hash
+                && snapshot.compute_manifest_hash(&checkpoint.roots) == checkpoint.manifest_hash
+            {
+                return Ok(StateSyncBundle {
+                    checkpoint,
+                    snapshot,
+                });
+            }
         }
-        .sign(&self.config.validator_key)?;
-        Ok(StateSyncBundle {
-            checkpoint,
-            snapshot,
-        })
+        bail!("concurrent state commit prevented consistent sync bundle export; retry")
     }
 
     /// Budget additional blocks by encoded size. One whole block may exceed the
@@ -1261,7 +1319,15 @@ impl FortNode {
             {
                 break;
             }
-            let tx_hashes: Vec<[u8; 32]> = blk.txs.iter().map(|b| b.tx_hash()).collect();
+            if blk.txs.len() != blk.witnesses.len() || blk.txs.len() != blk.receipts.len() {
+                break;
+            }
+            let tx_hashes: Vec<[u8; 32]> = blk
+                .txs
+                .iter()
+                .zip(blk.witnesses.iter())
+                .map(|(b, w)| TxEnvelope::tx_hash_parts(b, w))
+                .collect();
             let wit_hashes: Vec<[u8; 32]> = blk.witnesses.iter().map(|w| w.digest()).collect();
             let rcpt_hashes: Vec<[u8; 32]> = blk.receipts.iter().map(|r| r.digest()).collect();
             if compute_list_root(&tx_hashes) != blk.header.txs_root
@@ -1317,11 +1383,12 @@ impl FortNode {
     /// validates proposer signature, trusted membership, parent link, protocol version, tx/witness roots,
     /// deterministically executes the block, asserts exact state/receipt/fee root equality, and commits!
     pub async fn apply_verified_block(&self, block: Block) -> Result<()> {
-        let (expected_height, expected_parent, activated) = {
+        let (expected_height, expected_parent, prev_ts, activated) = {
             let hist = self.history.read().unwrap();
             (
                 hist.latest_height + 1,
                 hist.last_block_hash,
+                hist.last_timestamp_ms,
                 hist.activated_upgrades.clone(),
             )
         };
@@ -1337,6 +1404,15 @@ impl FortNode {
         }
         if block.header.parent_hash != expected_parent {
             bail!("delta block parent_hash mismatch at height {expected_height}");
+        }
+        if let Some(prev) = prev_ts {
+            if block.header.timestamp_ms <= prev {
+                bail!(
+                    "delta block timestamp {} is not strictly greater than parent timestamp {} at height {expected_height}",
+                    block.header.timestamp_ms,
+                    prev
+                );
+            }
         }
         if !block.header.verify_proposer_sig() {
             bail!("invalid proposer signature on delta block {expected_height}");
@@ -1400,17 +1476,34 @@ impl FortNode {
             .params_for_height_with_activations(expected_height, &next_activated)
             .clone();
 
-        // Validate body & witness roots before executing
-        let tx_hashes: Vec<[u8; 32]> = block.txs.iter().map(|b| b.tx_hash()).collect();
-        let wit_hashes: Vec<[u8; 32]> = block.witnesses.iter().map(|w| w.digest()).collect();
-        if compute_list_root(&tx_hashes) != block.header.txs_root
-            || compute_list_root(&wit_hashes) != block.header.witness_root
-        {
-            bail!("delta block tx/witness root mismatch at height {expected_height}");
+        // Complete structural, count, gas, and root validation (`[NODE-H01]`)
+        if block.txs.len() != block.witnesses.len() || block.txs.len() != block.receipts.len() {
+            bail!(
+                "delta block {expected_height} has mismatched txs/witnesses/receipts lengths ({}/{}/{})",
+                block.txs.len(),
+                block.witnesses.len(),
+                block.receipts.len()
+            );
         }
-
+        if block.txs.len() > active_params.max_txs_per_block {
+            bail!(
+                "delta block {expected_height} tx count {} exceeds max_txs_per_block {}",
+                block.txs.len(),
+                active_params.max_txs_per_block
+            );
+        }
+        let mut total_declared_gas: u64 = 0;
         for body in &block.txs {
             active_params.check_deployment(&body.kind)?;
+            total_declared_gas = total_declared_gas
+                .checked_add(body.gas_limit)
+                .ok_or_else(|| anyhow!("delta block {expected_height} gas_limit sum overflow"))?;
+        }
+        if total_declared_gas > active_params.max_block_gas {
+            bail!(
+                "delta block {expected_height} declared gas {total_declared_gas} exceeds max_block_gas {}",
+                active_params.max_block_gas
+            );
         }
         let envs: Vec<TxEnvelope> = block
             .txs
@@ -1420,13 +1513,23 @@ impl FortNode {
             .map(|(body, witness)| TxEnvelope { body, witness })
             .collect();
 
+        // Validate body & witness roots uniformly via `env.tx_hash()` before executing (`[NODE-H01]`)
+        let tx_hashes: Vec<[u8; 32]> = envs.iter().map(|e| e.tx_hash()).collect();
+        let wit_hashes: Vec<[u8; 32]> = block.witnesses.iter().map(|w| w.digest()).collect();
+        if compute_list_root(&tx_hashes) != block.header.txs_root
+            || compute_list_root(&wit_hashes) != block.header.witness_root
+        {
+            bail!("delta block tx/witness root mismatch at height {expected_height}");
+        }
+
         let mut fm_snapshot = self.fee_market.read().unwrap().clone();
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
         let allow_shielded = self.config.allow_shielded;
 
-        if !active_params.enable_proof_network() && block.batch_seal.is_some() {
+        // Reject unverified `batch_seal` until V9 header commitment + consensus Proof Network block aggregation activates (`[NODE-H01]`).
+        if block.batch_seal.is_some() {
             bail!(
-                "delta block {expected_height} attached batch_seal before protocol v8 activation"
+                "delta block {expected_height} attached unverified batch_seal (rejected until header commitment activation)"
             );
         }
 
@@ -1472,6 +1575,13 @@ impl FortNode {
             || exec_out.total_priority_tips != block.header.priority_tips
         {
             bail!("delta block execution roots/receipts/fees diverged from signed header at height {expected_height}");
+        }
+        // Verify supplied `block.receipts` match deterministically re-executed `exec_out.receipts`
+        // BEFORE persisting `batch.block_record` or populating in-memory receipt cache (`[NODE-C01]`)!
+        if block.receipts.len() != exec_out.receipts.len() || block.receipts != exec_out.receipts {
+            bail!(
+                "delta block supplied receipts do not match locally executed receipts at height {expected_height} (NODE-C01)"
+            );
         }
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
@@ -1525,16 +1635,46 @@ impl FortNode {
         self.provider.commit_batch(batch)?;
         *self.fee_market.write().unwrap() = fm_snapshot;
 
-        // Clear any included transactions from local mempool
+        // Clear any included transactions (and conflicting spent nullifiers/sponsor nonces) from local mempool
         {
             let mut mp = self.mempool.lock().unwrap();
+            let mut spent_nfs: HashSet<[u8; 32]> = HashSet::new();
+            let mut spent_sponsor_nonces: HashSet<([u8; 32], u64)> = HashSet::new();
             for env in &envs {
                 let h = env.tx_hash();
-                if mp.seen_hashes.remove(&h) {
-                    mp.queue.retain(|(q, _)| q.tx_hash() != h);
+                mp.seen_hashes.remove(&h);
+                if let TxKind::Shielded(ref s) = env.body.kind {
+                    spent_nfs.extend(s.nullifiers.iter().copied());
+                    if let Some(ref sp) = s.fee_sponsor {
+                        spent_sponsor_nonces.insert((sp.sponsor_id, sp.sponsor_nonce));
+                    }
                 }
             }
-            mp.total_bytes = mp.queue.iter().map(|(_, sz)| *sz).sum();
+            {
+                let MempoolState {
+                    queue, seen_hashes, ..
+                } = &mut *mp;
+                queue.retain(|(q, _)| {
+                    let h = q.tx_hash();
+                    if !seen_hashes.contains(&h) {
+                        return false;
+                    }
+                    if let TxKind::Shielded(ref s) = q.body.kind {
+                        if s.nullifiers.iter().any(|nf| spent_nfs.contains(nf)) {
+                            seen_hashes.remove(&h);
+                            return false;
+                        }
+                        if let Some(ref sp) = s.fee_sponsor {
+                            if spent_sponsor_nonces.contains(&(sp.sponsor_id, sp.sponsor_nonce)) {
+                                seen_hashes.remove(&h);
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+            }
+            mp.rebuild_indexes();
         }
 
         let tx_count = block.txs.len();
@@ -1664,6 +1804,7 @@ impl FortNode {
         let mut batch = StateWriteBatch::default();
         batch.new_notes.push((cm, enc));
         let roots = self.provider.commit_batch(batch)?;
+        self.history.write().unwrap().cached_checkpoint = None;
         Ok((note, before_len, roots))
     }
 
@@ -1673,11 +1814,15 @@ impl FortNode {
         acct.balance = acct.balance.saturating_add(amount);
         let mut batch = StateWriteBatch::default();
         batch.accounts.insert(addr, acct);
-        self.provider.commit_batch(batch)
+        let roots = self.provider.commit_batch(batch)?;
+        self.history.write().unwrap().cached_checkpoint = None;
+        Ok(roots)
     }
 
-    /// Validates and admits a signed transaction (`TxEnvelope`) to the bounded mempool (`[H-05]`, `[P0-01]`, `[P1-05]`, `[P1-13]`).
-    pub fn submit_tx(&self, tx: TxEnvelope) -> Result<[u8; 32]> {
+    /// Full admission pre-validation shared identically by `submit_tx`, RPC relay (`rpc.rs`),
+    /// and consensus sync relay (`sync.rs`) (`[NODE-H02]`, `[NODE-H03]`, `[NODE-M04]`).
+    /// Returns exact serialized wire byte size on success.
+    pub fn validate_tx_for_admission(&self, tx: &TxEnvelope) -> Result<usize> {
         if tx.body.chain_id != self.config.chain_id {
             return Err(anyhow!(
                 "wrong chain_id {}, expected {}",
@@ -1713,7 +1858,7 @@ impl FortNode {
             ));
         }
         // Measure exact serialized JSON wire bytes for the 32 MiB mempool cap (`[P1-13]`)!
-        let exact_wire_bytes = serde_json::to_vec(&tx)
+        let exact_wire_bytes = serde_json::to_vec(tx)
             .map(|v| v.len())
             .unwrap_or_else(|_| tx.estimated_size_bytes());
         if exact_wire_bytes > MAX_TX_SERIALIZED_BYTES {
@@ -1723,50 +1868,120 @@ impl FortNode {
         }
 
         let allow_shielded = self.config.allow_shielded;
-        if let TxKind::Shielded(ref s) = tx.body.kind {
-            if let Some(ref sp) = s.fee_sponsor {
-                if !active_params.allow_fee_sponsorship {
+        match &tx.body.kind {
+            TxKind::Public(p) => {
+                let base_fee = self.base_fee_for(p.to);
+                if tx.body.gas_price < base_fee {
                     return Err(anyhow!(
-                        "FIP-103 fee sponsorship is inactive at protocol v{}",
-                        active_params.protocol_version
+                        "public tx gas_price {} below local base_fee {}",
+                        tx.body.gas_price,
+                        base_fee
                     ));
                 }
-                let cur_h = self.latest_height();
-                if sp.expiry_height <= cur_h || sp.expiry_height > cur_h.saturating_add(64) {
+            }
+            TxKind::Shielded(s) => {
+                if s.target_contract == Some(Address::ZERO) {
                     return Err(anyhow!(
-                        "FIP-103 sponsor expiry_height {} outside ({cur_h}, {}]",
-                        sp.expiry_height,
-                        cur_h.saturating_add(64)
+                        "shielded target_contract cannot be Address::ZERO (NODE-H03)"
                     ));
                 }
-                if self.provider.has_sponsor_nonce(&sp.sponsor_id, sp.sponsor_nonce)? {
-                    return Err(anyhow!("FIP-103 sponsor nonce already consumed"));
+                let base_fee = self.base_fee_for(s.target_contract);
+                let pq_cost = if s.fee_sponsor.is_some()
+                    && s.nullifiers.is_empty()
+                    && s.output_commitments.is_empty()
+                {
+                    self.vm.pq_fuel().ml_dsa_65_verify
+                } else {
+                    self.vm.pq_fuel().shielded_proof_verify
+                };
+                if let Some(ref sp) = s.fee_sponsor {
+                    if !active_params.allow_fee_sponsorship {
+                        return Err(anyhow!(
+                            "FIP-103 fee sponsorship is inactive at protocol v{}",
+                            active_params.protocol_version
+                        ));
+                    }
+                    let min_fee_needed = base_fee.saturating_mul(tx.body.gas_limit as u128);
+                    if sp.max_sponsored_fee < min_fee_needed {
+                        return Err(anyhow!(
+                            "FIP-103 max_sponsored_fee {} below base fee floor {}",
+                            sp.max_sponsored_fee,
+                            min_fee_needed
+                        ));
+                    }
+                    let cur_h = self.latest_height();
+                    if sp.expiry_height <= cur_h || sp.expiry_height > cur_h.saturating_add(64) {
+                        return Err(anyhow!(
+                            "FIP-103 sponsor expiry_height {} outside ({cur_h}, {}]",
+                            sp.expiry_height,
+                            cur_h.saturating_add(64)
+                        ));
+                    }
+                    if self.provider.has_sponsor_nonce(&sp.sponsor_id, sp.sponsor_nonce)? {
+                        return Err(anyhow!("FIP-103 sponsor nonce already consumed"));
+                    }
+                    let budget = self
+                        .provider
+                        .get_sponsor_budget(&sp.sponsor_id)?
+                        .ok_or_else(|| anyhow!("FIP-103 unknown sponsor_id"))?;
+                    if sp.max_sponsored_fee > budget.max_fee_per_tx {
+                        return Err(anyhow!(
+                            "FIP-103 max_sponsored_fee {} exceeds sponsor cap {}",
+                            sp.max_sponsored_fee,
+                            budget.max_fee_per_tx
+                        ));
+                    }
+                    if sp.max_sponsored_fee > budget.remaining_budget {
+                        return Err(anyhow!("FIP-103 insufficient sponsor remaining budget"));
+                    }
+                    let epoch_blocks = self.config.sponsor_epoch_blocks.max(1);
+                    let cur_epoch = cur_h.saturating_add(1) / epoch_blocks;
+                    let last_epoch = self.provider.get_sponsor_epoch(&sp.sponsor_id)?;
+                    let eff_spent =
+                        crate::scheduler::effective_sponsor_epoch_spent(&budget, last_epoch, cur_epoch);
+                    if eff_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
+                        return Err(anyhow!("FIP-103 sponsor epoch spending cap exceeded"));
+                    }
+                } else {
+                    // Enforce fee floor matching scheduler execution rules (`[NODE-H02]`).
+                    let min_gas = if s.target_contract.is_none() && s.deploy_salt.is_none() {
+                        SHIELDED_TRANSFER_FLAT_GAS
+                            .saturating_add(pq_cost)
+                            .min(tx.body.gas_limit)
+                    } else if s.deploy_salt.is_some() {
+                        CONTRACT_DEPLOY_BASE_GAS
+                            .saturating_add(pq_cost)
+                            .saturating_add((s.payload.len() as u64).saturating_mul(20))
+                            .min(tx.body.gas_limit)
+                    } else {
+                        tx.body.gas_limit
+                    };
+                    let min_fee_needed = base_fee.saturating_mul(min_gas as u128);
+                    if s.fee < min_fee_needed {
+                        return Err(anyhow!(
+                            "insufficient shielded fee: {} < base fee floor {}",
+                            s.fee,
+                            min_fee_needed
+                        ));
+                    }
                 }
-                let budget = self
-                    .provider
-                    .get_sponsor_budget(&sp.sponsor_id)?
-                    .ok_or_else(|| anyhow!("FIP-103 unknown sponsor_id"))?;
-                if sp.max_sponsored_fee > budget.max_fee_per_tx {
-                    return Err(anyhow!(
-                        "FIP-103 max_sponsored_fee {} exceeds sponsor cap {}",
-                        sp.max_sponsored_fee,
-                        budget.max_fee_per_tx
-                    ));
-                }
-                if sp.max_sponsored_fee > budget.remaining_budget {
-                    return Err(anyhow!("FIP-103 insufficient sponsor remaining budget"));
-                }
-                let epoch_blocks = self.config.sponsor_epoch_blocks.max(1);
-                let cur_epoch = cur_h.saturating_add(1) / epoch_blocks;
-                let last_epoch = self.provider.get_sponsor_epoch(&sp.sponsor_id)?;
-                let eff_spent = crate::scheduler::effective_sponsor_epoch_spent(&budget, last_epoch, cur_epoch);
-                if eff_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
-                    return Err(anyhow!("FIP-103 sponsor epoch spending cap exceeded"));
+                // Check known note anchor_root & spent nullifiers BEFORE entering mempool (`[NODE-H02]`).
+                if !s.nullifiers.is_empty() || s.fee_sponsor.is_none() {
+                    if !self.provider.is_known_note_root(&s.anchor_root)? {
+                        return Err(anyhow!("unknown shielded anchor_root"));
+                    }
+                    for nf in &s.nullifiers {
+                        if self.provider.has_nullifier(nf)? {
+                            return Err(anyhow!(
+                                "shielded note double-spend (nullifier already spent)"
+                            ));
+                        }
+                    }
                 }
             }
         }
         let outcomes = parallel_pre_verify_with_policy(
-            std::slice::from_ref(&tx),
+            std::slice::from_ref(tx),
             self.config.chain_id,
             self.config.genesis_hash,
             self.vm.pq_fuel(),
@@ -1783,11 +1998,59 @@ impl FortNode {
                 ));
             }
         }
+        Ok(exact_wire_bytes)
+    }
 
+    /// Validates and admits a signed transaction (`TxEnvelope`) to the bounded mempool (`[H-05]`, `[P0-01]`, `[P1-05]`, `[P1-13]`).
+    pub fn submit_tx(&self, tx: TxEnvelope) -> Result<[u8; 32]> {
+        let exact_wire_bytes = self.validate_tx_for_admission(&tx)?;
         let hash = tx.tx_hash();
         let mut mp = self.mempool.lock().unwrap();
         if mp.seen_hashes.contains(&hash) {
             return Err(anyhow!("duplicate transaction already in mempool"));
+        }
+        if let TxKind::Shielded(ref s) = tx.body.kind {
+            for nf in &s.nullifiers {
+                if mp.pending_nullifiers.contains(nf) {
+                    return Err(anyhow!("conflicting shielded nullifier already pending in mempool"));
+                }
+            }
+            if let Some(ref sp) = s.fee_sponsor {
+                if mp
+                    .pending_sponsor_nonces
+                    .contains(&(sp.sponsor_id, sp.sponsor_nonce))
+                {
+                    return Err(anyhow!(
+                        "FIP-103 duplicate pending sponsor nonce already in mempool"
+                    ));
+                }
+                let budget = self
+                    .provider
+                    .get_sponsor_budget(&sp.sponsor_id)?
+                    .ok_or_else(|| anyhow!("FIP-103 unknown sponsor_id"))?;
+                let reserved = mp
+                    .reserved_sponsor_fees
+                    .get(&sp.sponsor_id)
+                    .copied()
+                    .unwrap_or(0);
+                let total_reserved = reserved.saturating_add(sp.max_sponsored_fee);
+                if total_reserved > budget.remaining_budget {
+                    return Err(anyhow!(
+                        "FIP-103 pending mempool sponsor fees exceed remaining budget"
+                    ));
+                }
+                let cur_h = self.latest_height();
+                let epoch_blocks = self.config.sponsor_epoch_blocks.max(1);
+                let cur_epoch = cur_h.saturating_add(1) / epoch_blocks;
+                let last_epoch = self.provider.get_sponsor_epoch(&sp.sponsor_id)?;
+                let eff_spent =
+                    crate::scheduler::effective_sponsor_epoch_spent(&budget, last_epoch, cur_epoch);
+                if eff_spent.saturating_add(total_reserved) > budget.max_spend_per_epoch {
+                    return Err(anyhow!(
+                        "FIP-103 pending mempool sponsor fees exceed epoch spending cap"
+                    ));
+                }
+            }
         }
         if mp.queue.len() >= self.config.max_mempool_txs {
             return Err(anyhow!(
@@ -1802,6 +2065,7 @@ impl FortNode {
             ));
         }
         mp.seen_hashes.insert(hash);
+        mp.track_tx(&tx);
         mp.total_bytes = mp.total_bytes.saturating_add(exact_wire_bytes);
         mp.queue.push_back((tx, exact_wire_bytes));
         Ok(hash)
@@ -1816,6 +2080,7 @@ impl FortNode {
             .unwrap_or_else(|_| tx.estimated_size_bytes());
         let mut mp = self.mempool.lock().unwrap();
         mp.seen_hashes.insert(hash);
+        mp.track_tx(&tx);
         mp.total_bytes = mp.total_bytes.saturating_add(sz);
         mp.queue.push_back((tx, sz));
         Ok(hash)
@@ -1835,6 +2100,10 @@ impl FortNode {
 
     pub fn latest_height(&self) -> u64 {
         self.history.read().unwrap().latest_height
+    }
+
+    pub fn last_block_hash(&self) -> [u8; 32] {
+        self.history.read().unwrap().last_block_hash
     }
 
     pub fn state_roots(&self) -> Result<StateRoots> {
@@ -2018,12 +2287,17 @@ impl FortNode {
 
                 candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+                let effective_max_txs = self
+                    .config
+                    .max_txs_per_block
+                    .min(active_params.max_txs_per_block);
                 let mut block_gas_used: u64 = 0;
                 let mut deferred: Vec<(usize, TxEnvelope, usize)> = Vec::new();
                 for (arrival_idx, _prio, tx, wire_sz) in candidates {
                     // A pending deployment admitted before activation may no longer fit.
                     if active_params.check_deployment(&tx.body.kind).is_err() {
                         mp.seen_hashes.remove(&tx.tx_hash());
+                        mp.untrack_tx(&tx);
                         mp.total_bytes = mp.total_bytes.saturating_sub(wire_sz);
                         continue;
                     }
@@ -2035,6 +2309,7 @@ impl FortNode {
                         };
                         if prohibited {
                             mp.seen_hashes.remove(&tx.tx_hash());
+                            mp.untrack_tx(&tx);
                             mp.total_bytes = mp.total_bytes.saturating_sub(wire_sz);
                             continue;
                         }
@@ -2042,9 +2317,10 @@ impl FortNode {
                     let gas = tx.body.gas_limit;
                     let fits_gas = drained.is_empty()
                         || block_gas_used.saturating_add(gas) <= effective_block_gas;
-                    if drained.len() < self.config.max_txs_per_block && fits_gas {
+                    if drained.len() < effective_max_txs && fits_gas {
                         block_gas_used = block_gas_used.saturating_add(gas);
                         mp.seen_hashes.remove(&tx.tx_hash());
+                        mp.untrack_tx(&tx);
                         mp.total_bytes = mp.total_bytes.saturating_sub(wire_sz);
                         drained.push(tx);
                     } else {
@@ -2055,6 +2331,7 @@ impl FortNode {
                 for (_, tx, wire_sz) in deferred {
                     mp.queue.push_back((tx, wire_sz));
                 }
+                mp.rebuild_indexes();
             }
         }
         let proposer = self.validator_address();
@@ -2304,8 +2581,38 @@ impl FortNode {
             .params_for_height_with_activations(block.header.height, activated_upgrades)
             .clone();
 
+        if block.txs.len() != block.witnesses.len() || block.txs.len() != block.receipts.len() {
+            bail!(
+                "replay rejected block {} with mismatched txs/witnesses/receipts lengths",
+                block.header.height
+            );
+        }
+        if block.txs.len() > active_params.max_txs_per_block {
+            bail!(
+                "replay rejected block {} exceeding max_txs_per_block {}",
+                block.header.height,
+                active_params.max_txs_per_block
+            );
+        }
+        let mut total_declared_gas: u64 = 0;
         for body in &block.txs {
             active_params.check_deployment(&body.kind)?;
+            total_declared_gas = total_declared_gas
+                .checked_add(body.gas_limit)
+                .ok_or_else(|| anyhow!("replay block gas_limit sum overflow"))?;
+        }
+        if total_declared_gas > active_params.max_block_gas {
+            bail!(
+                "replay rejected block {} exceeding max_block_gas {}",
+                block.header.height,
+                active_params.max_block_gas
+            );
+        }
+        if block.batch_seal.is_some() {
+            bail!(
+                "replay rejected block {} with unverified batch_seal",
+                block.header.height
+            );
         }
         let envs: Vec<TxEnvelope> = block
             .txs
@@ -2323,19 +2630,34 @@ impl FortNode {
             bail!("replay rejected block with tampered tx or witness root");
         }
 
-        let out = execute_block(
+        let tip_policy = if active_params.shielded_proposer_tips {
+            ProposerTipPolicy::V6Verify(block.proposer_tip_note.as_ref())
+        } else {
+            if block.proposer_tip_note.is_some() {
+                bail!(
+                    "replay rejected block {} with proposer_tip_note before protocol v6 activation",
+                    block.header.height
+                );
+            }
+            ProposerTipPolicy::LegacyPublicAccount
+        };
+
+        let (out, batch) = execute_block_staged_with_sponsorship_epoch(
             block.header.chain_id,
             genesis_hash,
             block.header.height,
             block.header.timestamp_ms,
             block.header.proposer,
             &envs,
-            provider,
+            provider.clone(),
             &vm.for_protocol(active_params.protocol_version),
             fee_market,
             active_params.max_tx_gas,
             allow_shielded,
             active_params.shielded_only,
+            active_params.allow_fee_sponsorship,
+            12_000,
+            tip_policy,
         )
         .await?;
 
@@ -2353,6 +2675,13 @@ impl FortNode {
                 block.header.height
             );
         }
+        if block.receipts != out.receipts {
+            bail!(
+                "replay mismatch at height {}: supplied receipts differ from executed receipts",
+                block.header.height
+            );
+        }
+        provider.commit_batch(batch)?;
 
         Ok(out)
     }
@@ -2438,4 +2767,310 @@ fn sparse_public_index_preserves_every_checkpoint() {
     rows.extend([1, 2]);
     rows.sort_unstable();
     assert!(archive_present(&rows));
+}
+
+#[cfg(test)]
+mod v051_audit_tests {
+    use super::*;
+    use crate::scheduler::partition_parallel_waves;
+    use crate::types::{FeeSponsorAuth, ShieldedTxBody, TxBody, TxWitness};
+    use fort_crypto::{
+        compute_value_commitment, random_bytes, ShieldedProof, ShieldedWallet, SpendWitness,
+        StarkShieldedEngine,
+    };
+    use fort_state::{MemoryStateProvider, SponsorBudget};
+
+    fn mk_sponsored_tx(
+        chain_id: u64,
+        genesis: [u8; 32],
+        sponsor_kp: &PqKeypair,
+        target: Address,
+        nonce: u64,
+        max_fee: u128,
+        gas_limit: u64,
+        expiry_height: u64,
+    ) -> TxEnvelope {
+        let mut body = TxBody {
+            chain_id,
+            gas_limit,
+            gas_price: 10,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root: [0; 32],
+                nullifiers: vec![],
+                output_commitments: vec![],
+                encrypted_notes: vec![],
+                attached_value_commitment: [0; 32],
+                disclosed_value: None,
+                fee: 0,
+                caller_tag: [0x11; 32],
+                target_contract: Some(target),
+                deploy_salt: None,
+                payload: vec![1, 2, 3, 4],
+                fee_sponsor: None,
+            }),
+        };
+        let digest = body.unsigned_sponsored_body_digest().unwrap();
+        let auth = FeeSponsorAuth::sign(
+            chain_id,
+            genesis,
+            [0xAA; 32],
+            nonce,
+            max_fee,
+            expiry_height,
+            Some(target),
+            &digest,
+            sponsor_kp,
+        )
+        .unwrap();
+        if let TxKind::Shielded(ref mut s) = body.kind {
+            s.fee_sponsor = Some(auth);
+        }
+        TxEnvelope {
+            body,
+            witness: TxWitness::Shielded(ShieldedProof {
+                version: 3,
+                stark_proof: vec![],
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn node_c01_and_h01_reject_tampered_receipts_batch_seal_and_timestamp() {
+        let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.validator_key = val_kp.clone();
+        cfg.trusted_validators = vec![val_kp.address()];
+        let leader = FortNode::new(cfg.clone(), Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        let follower = FortNode::new(cfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+
+        let alice = ShieldedWallet::generate().unwrap();
+        let bob = ShieldedWallet::generate().unwrap();
+        let (note, leaf, _) = leader
+            .mint_genesis_shielded_note(&alice.payment_address(), 1_000_000_000, b"gen")
+            .unwrap();
+        // Mirror identical genesis note into follower.
+        let rec = leader.list_notes(0, 1).unwrap().pop().unwrap();
+        let mut gb = StateWriteBatch::default();
+        gb.new_notes.push((rec.commitment, rec.encrypted_note));
+        follower.provider().commit_batch(gb).unwrap();
+
+        let path = leader.note_merkle_path(leaf).unwrap().unwrap();
+        let anchor_root = path.compute_root(&note.commitment());
+        let (o0, e0) = EncryptedNote::seal(&bob.payment_address(), 100_000, NATIVE_FORT_ASSET_ID, b"p").unwrap();
+        let (o1, e1) = EncryptedNote::seal(&alice.payment_address(), note.value - 100_000 - 5_000_000, NATIVE_FORT_ASSET_ID, b"c").unwrap();
+        let (dsw, nf1) = alice.dummy_spend().unwrap();
+        let vb = random_bytes::<32>().unwrap();
+        let body = TxBody {
+            chain_id: leader.chain_id(),
+            gas_limit: 200_000,
+            gas_price: 10,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root,
+                nullifiers: vec![alice.nullifier_for(&note), nf1],
+                output_commitments: vec![o0.commitment(), o1.commitment()],
+                encrypted_notes: vec![e0, e1],
+                attached_value_commitment: compute_value_commitment(0, &vb),
+                disclosed_value: None,
+                fee: 5_000_000,
+                caller_tag: alice.derive_caller_tag(&Address::ZERO, None),
+                target_contract: None,
+                deploy_salt: None,
+                payload: vec![],
+                fee_sponsor: None,
+            }),
+        };
+        let pi = body.shielded_public_inputs(leader.genesis_hash()).unwrap();
+        let pf = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(note, path), dsw], &[o0, o1], 0, &vb, None, &pi).unwrap();
+        let env = TxEnvelope { body, witness: TxWitness::Shielded(pf) };
+        let tx_hash = env.tx_hash();
+        leader.submit_tx(env).unwrap();
+        let blk1 = leader.produce_block_with_timestamp(1000).await.unwrap();
+
+        // [NODE-C01] Tampering `block.receipts` while keeping signed header intact MUST be rejected!
+        let mut tampered_rcpt = blk1.clone();
+        tampered_rcpt.receipts[0].status = "ForgedStatus".into();
+        assert!(follower.apply_verified_block(tampered_rcpt).await.is_err());
+        assert_eq!(follower.latest_height(), 0);
+        assert!(follower.get_receipt(&tx_hash).is_none());
+
+        // [NODE-H01] Attaching unverified `batch_seal` MUST be rejected!
+        let mut with_seal = blk1.clone();
+        with_seal.batch_seal = Some(fort_crypto::KoalaBatchSeal {
+            chain_id: leader.chain_id() as u32,
+            batch_size: 2,
+            statements_root: [1; 32],
+            context_hash: [2; 32],
+            prover_payout: [3; 32],
+            verifier_id: [4; 32],
+            seal_bytes: vec![9; 32],
+        });
+        assert!(follower.apply_verified_block(with_seal).await.is_err());
+
+        // Valid block 1 applies cleanly.
+        follower.apply_verified_block(blk1.clone()).await.unwrap();
+        assert_eq!(follower.latest_height(), 1);
+
+        // [NODE-H01] Non-monotonic timestamp on block 2 MUST be rejected!
+        let mut blk2 = leader.produce_block_with_timestamp(2000).await.unwrap();
+        blk2.header.timestamp_ms = 1000; // <= parent timestamp 1000!
+        blk2.header.proposer_sig = val_kp.sign(&blk2.header.signing_digest()).unwrap();
+        assert!(follower.apply_verified_block(blk2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn node_c02_and_h07_sponsor_wave_serialization_mempool_flood_and_early_fail_nonce() {
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.protocol_schedule = ProtocolSchedule {
+            base: ProtocolParams::v7_draft_sponsored(),
+            upgrades: vec![],
+            local_upgrade_signal: None,
+        };
+        let node = FortNode::new(cfg, Arc::new(MemoryStateProvider::new()), FortVm::with_defaults().unwrap());
+        let sponsor = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let sponsor_id = FeeSponsorAuth::derive_sponsor_id(&sponsor.pubkey);
+        node.register_sponsor_budget(SponsorBudget {
+            sponsor_id,
+            remaining_budget: 15_000_000,
+            max_fee_per_tx: 10_000_000,
+            max_spend_per_epoch: 15_000_000,
+            epoch_spent: 0,
+        })
+        .unwrap();
+
+        let target_a = Address([0xA1; 32]);
+        let target_b = Address([0xB2; 32]);
+        let tx1 = mk_sponsored_tx(node.chain_id(), node.genesis_hash(), &sponsor, target_a, 1, 10_000_000, 500_000, 10);
+        let tx2 = mk_sponsored_tx(node.chain_id(), node.genesis_hash(), &sponsor, target_b, 2, 10_000_000, 500_000, 10);
+
+        // [NODE-C02] Even with disjoint target contracts, same sponsor MUST serialize into 2 waves!
+        let waves = partition_parallel_waves(&[tx1.clone(), tx2.clone()]);
+        assert_eq!(waves.len(), 2, "same-sponsor txs MUST serialize across waves");
+
+        // [NODE-H07] gas_limit <= pq_fuel MUST be rejected at pre-verification!
+        let low_gas = mk_sponsored_tx(node.chain_id(), node.genesis_hash(), &sponsor, target_a, 99, 10_000_000, 10_000, 10);
+        assert!(node.submit_tx(low_gas).is_err());
+
+        // [NODE-H03] target_contract == Some(Address::ZERO) MUST be rejected!
+        let zero_target = mk_sponsored_tx(node.chain_id(), node.genesis_hash(), &sponsor, Address::ZERO, 98, 10_000_000, 500_000, 10);
+        assert!(node.submit_tx(zero_target).is_err());
+
+        // [NODE-C02] Admit tx1 (reserves 10M of 15M budget). Duplicate nonce 1 OR over-budget tx2 (10M + 10M > 15M) MUST fail!
+        node.submit_tx(tx1.clone()).unwrap();
+        let dup_nonce = mk_sponsored_tx(node.chain_id(), node.genesis_hash(), &sponsor, target_b, 1, 5_000_000, 500_000, 10);
+        assert!(node.submit_tx(dup_nonce).is_err(), "duplicate pending sponsor nonce must be rejected");
+        assert!(node.submit_tx(tx2).is_err(), "over-budget pending sponsor fees must be rejected");
+
+        // [NODE-H07] Executing tx1 against missing contract (`ContractNotFound`) MUST consume sponsor nonce 1 and debit fee!
+        let blk = node.produce_block_now().await.unwrap();
+        assert!(!blk.receipts[0].success);
+        assert_eq!(blk.receipts[0].status, "ContractNotFound");
+        assert!(blk.receipts[0].gas_paid > 0, "sponsored early failure MUST debit sponsor fee");
+        assert!(
+            node.provider().has_sponsor_nonce(&sponsor_id, 1).unwrap(),
+            "sponsored early failure MUST consume sponsor nonce to prevent free replay"
+        );
+        // Replaying tx1 is now strictly rejected!
+        assert!(node.submit_tx(tx1).is_err());
+    }
+
+    #[tokio::test]
+    async fn node_h02_and_h05_mempool_guards_and_export_sync_anti_equivocation() {
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.validator_key = kp.clone();
+        let provider = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(cfg, provider.clone(), FortVm::with_defaults().unwrap());
+
+        let blk1 = node.produce_block_with_timestamp(1000).await.unwrap();
+        // Record conflicting hash at height 1 in signer watermark store -> export_sync_bundle MUST fail closed!
+        provider
+            .record_signed_checkpoint(node.chain_id(), &kp.address(), 1, [0xEE; 32])
+            .unwrap();
+        assert!(
+            node.export_sync_bundle().is_err(),
+            "export_sync_bundle MUST enforce anti-equivocation watermark"
+        );
+        assert_eq!(blk1.header.height, 1);
+
+        // [NODE-H02] Unknown anchor_root and duplicate pending nullifiers rejected at submit_tx.
+        let alice = ShieldedWallet::generate().unwrap();
+        let bob = ShieldedWallet::generate().unwrap();
+        let (note, leaf, _) = node
+            .mint_genesis_shielded_note(&alice.payment_address(), 500_000_000, b"h02")
+            .unwrap();
+        let path = node.note_merkle_path(leaf).unwrap().unwrap();
+        let good_root = path.compute_root(&note.commitment());
+        let (o0, e0) = EncryptedNote::seal(&bob.payment_address(), 1000, NATIVE_FORT_ASSET_ID, b"1").unwrap();
+        let (o1, e1) = EncryptedNote::seal(&alice.payment_address(), note.value - 1000 - 5_000_000, NATIVE_FORT_ASSET_ID, b"c").unwrap();
+        let (dsw, nf1) = alice.dummy_spend().unwrap();
+        let vb = random_bytes::<32>().unwrap();
+        let mut body = TxBody {
+            chain_id: node.chain_id(),
+            gas_limit: 200_000,
+            gas_price: 10,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root: [0x99; 32], // unknown root
+                nullifiers: vec![alice.nullifier_for(&note), nf1],
+                output_commitments: vec![o0.commitment(), o1.commitment()],
+                encrypted_notes: vec![e0.clone(), e1.clone()],
+                attached_value_commitment: compute_value_commitment(0, &vb),
+                disclosed_value: None,
+                fee: 5_000_000,
+                caller_tag: alice.derive_caller_tag(&Address::ZERO, None),
+                target_contract: None,
+                deploy_salt: None,
+                payload: vec![],
+                fee_sponsor: None,
+            }),
+        };
+        assert!(node.submit_tx(TxEnvelope {
+            body: body.clone(),
+            witness: TxWitness::Shielded(ShieldedProof { version: 3, stark_proof: vec![] }),
+        }).is_err());
+
+        // Valid tx enters mempool; second tx spending the same nullifier while pending MUST be rejected!
+        if let TxKind::Shielded(ref mut s) = body.kind {
+            s.anchor_root = good_root;
+        }
+        let pi = body.shielded_public_inputs(node.genesis_hash()).unwrap();
+        let pf = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(note.clone(), path.clone()), dsw], &[o0, o1], 0, &vb, None, &pi).unwrap();
+        node.submit_tx(TxEnvelope { body: body.clone(), witness: TxWitness::Shielded(pf) }).unwrap();
+
+        // Build distinct tx (different dummy nullifier/change) spending the SAME real note nullifier!
+        let (o2, e2) = EncryptedNote::seal(&bob.payment_address(), 2000, NATIVE_FORT_ASSET_ID, b"2").unwrap();
+        let (o3, e3) = EncryptedNote::seal(&alice.payment_address(), note.value - 2000 - 5_000_000, NATIVE_FORT_ASSET_ID, b"c2").unwrap();
+        let (dsw2, nf2) = alice.dummy_spend().unwrap();
+        let vb2 = random_bytes::<32>().unwrap();
+        let body2 = TxBody {
+            chain_id: node.chain_id(),
+            gas_limit: 200_000,
+            gas_price: 10,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root: good_root,
+                nullifiers: vec![alice.nullifier_for(&note), nf2],
+                output_commitments: vec![o2.commitment(), o3.commitment()],
+                encrypted_notes: vec![e2, e3],
+                attached_value_commitment: compute_value_commitment(0, &vb2),
+                disclosed_value: None,
+                fee: 5_000_000,
+                caller_tag: alice.derive_caller_tag(&Address::ZERO, None),
+                target_contract: None,
+                deploy_salt: None,
+                payload: vec![],
+                fee_sponsor: None,
+            }),
+        };
+        let pi2 = body2.shielded_public_inputs(node.genesis_hash()).unwrap();
+        let pf2 = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(note, path), dsw2], &[o2, o3], 0, &vb2, None, &pi2).unwrap();
+        let err = node.submit_tx(TxEnvelope { body: body2, witness: TxWitness::Shielded(pf2) }).unwrap_err();
+        assert!(err.to_string().contains("nullifier already pending"));
+    }
 }

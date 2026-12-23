@@ -21,10 +21,20 @@
       (i32.store8 (local.get $dest) (i32.load8_u (i32.add (local.get $src) (local.get $n))))
       (local.set $dest (i32.add (local.get $dest) (i32.const 1)))
       (br_if $next (local.get $n))))
-  (func $field (param $k i32) (param $pos i32) (param $n i32) (result i32)
-    (local $v i32)
+  (func $field (param $k i32) (param $pos i32) (param $n i32) (param $signed i32) (result i32)
+    (local $v i32) (local $i i32)
     (local.set $v (call $b32_zero))
     (call $reverse (local.get $v) (i32.add (call $get_word (local.get $k)) (local.get $pos)) (local.get $n))
+    (if (i32.and (local.get $signed)
+        (i32.shr_u (i32.load8_u (i32.add (local.get $v) (i32.sub (local.get $n) (i32.const 1)))) (i32.const 7)))
+      (then
+        (local.set $i (local.get $n))
+        (block $end
+          (loop $extend
+            (br_if $end (i32.ge_u (local.get $i) (i32.const 32)))
+            (i32.store8 (i32.add (local.get $v) (local.get $i)) (i32.const 255))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $extend)))))
     (local.get $v))
   (func $set_field (param $k i32) (param $v i32) (param $pos i32) (param $n i32)
     (local $w i32)

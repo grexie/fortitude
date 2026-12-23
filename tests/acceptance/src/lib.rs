@@ -497,9 +497,16 @@ mod tests {
         let val_b = PqKeypair::generate(SigAlg::MlDsa87).unwrap();
         let (hello, kem_a) =
             initiate_p2p_handshake(&val_a, DEFAULT_CHAIN_ID, node.genesis_hash()).unwrap();
-        let (accept, sess_b) =
-            respond_p2p_handshake(&val_b, DEFAULT_CHAIN_ID, node.genesis_hash(), &hello).unwrap();
-        let sess_a = finalize_p2p_handshake(&hello, &kem_a, &accept).unwrap();
+        let (accept, sess_b) = respond_p2p_handshake(
+            &val_b,
+            DEFAULT_CHAIN_ID,
+            node.genesis_hash(),
+            &hello,
+            Some(&[val_a.address()]),
+        )
+        .unwrap();
+        let sess_a =
+            finalize_p2p_handshake(&hello, &kem_a, &accept, Some(&[val_b.address()])).unwrap();
         assert_eq!(sess_a.tx_key, sess_b.rx_key);
         assert_eq!(sess_a.rx_key, sess_b.tx_key);
     }
@@ -683,8 +690,10 @@ mod tests {
         assert_eq!(node.get_account(&bob.payment_address().display_id).unwrap().balance, 0);
         assert_eq!(node.get_account(&carol.payment_address().display_id).unwrap().balance, 0);
 
-        // Verify double-spending Alice's already-spent note is REJECTED!
-        node.submit_tx(tx_to_bob).unwrap();
+        // Verify double-spending Alice's already-spent note is REJECTED at BOTH mempool admission
+        // (`[NODE-H02]`) AND consensus block execution!
+        assert!(node.submit_tx(tx_to_bob.clone()).is_err());
+        node.submit_tx_unchecked_for_test(tx_to_bob).unwrap();
         let b_double = node.produce_block_now().await.unwrap();
         assert!(!b_double.receipts[0].success);
         assert!(b_double.receipts[0].status.contains("double-spend"));
@@ -1121,7 +1130,8 @@ mod tests {
         let b1 = node.produce_block_now().await.unwrap();
         let contract = b1.receipts[0].deployed_contract.unwrap();
 
-        // Zero-fee shielded contract call -> MUST fail with insufficient shielded fee!
+        // Zero-fee shielded contract call -> MUST fail at mempool admission (`[NODE-H02]`)
+        // AND during block execution with insufficient shielded fee!
         let free_call = make_shielded_contract_call(
             &node,
             &alice,
@@ -1135,7 +1145,8 @@ mod tests {
             0, // fee = 0!
             false,
         );
-        node.submit_tx(free_call).unwrap();
+        assert!(node.submit_tx(free_call.clone()).is_err());
+        node.submit_tx_unchecked_for_test(free_call).unwrap();
         let b2 = node.produce_block_now().await.unwrap();
         assert!(!b2.receipts[0].success);
         assert!(b2.receipts[0].status.contains("insufficient shielded fee"));
@@ -1595,8 +1606,8 @@ mod tests {
         let ghash = fort_node::default_genesis_hash(DEFAULT_CHAIN_ID);
         let (hello, kem_a) = initiate_p2p_handshake(&val_a, DEFAULT_CHAIN_ID, ghash).unwrap();
         let (accept, sess_b) =
-            respond_p2p_handshake(&val_b, DEFAULT_CHAIN_ID, ghash, &hello).unwrap();
-        let sess_a = finalize_p2p_handshake(&hello, &kem_a, &accept).unwrap();
+            respond_p2p_handshake(&val_b, DEFAULT_CHAIN_ID, ghash, &hello, None).unwrap();
+        let sess_a = finalize_p2p_handshake(&hello, &kem_a, &accept, None).unwrap();
 
         let mut ch_a = P2pTransportChannel::new(sess_a);
         let mut ch_b = P2pTransportChannel::new(sess_b);
@@ -2396,6 +2407,7 @@ mod tests {
                     protocol_version: 6,
                     max_tx_gas: 5_000_000,
                     max_block_gas: 25_000_000,
+                    max_txs_per_block: 1024,
                     min_base_fee: 20,
                     require_stark_proofs: true,
                     shielded_only: true,
@@ -2723,6 +2735,7 @@ mod tests {
                 protocol_version: 6,
                 max_tx_gas: 5_000_000,
                 max_block_gas: 25_000_000,
+                max_txs_per_block: 1024,
                 min_base_fee: 10,
                 require_stark_proofs: true,
                 shielded_only: true,

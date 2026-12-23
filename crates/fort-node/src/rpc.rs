@@ -206,6 +206,9 @@ impl BoundedQueueLimiter {
     }
 }
 
+const RPC_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_WS_CONNECTIONS_PER_IP: usize = 8;
+
 struct RpcRuntimePolicy {
     require_quorum_readiness: bool,
     max_body_bytes: usize,
@@ -216,6 +219,52 @@ struct RpcRuntimePolicy {
     faucet: Option<TestnetFaucet>,
     upstream_sync_peers: Vec<String>,
     ws_sem: Arc<Semaphore>,
+    ws_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+struct WsIpGuard {
+    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for WsIpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            if let Some(cnt) = map.get_mut(&self.ip) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    map.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+async fn collect_body_bounded(
+    body: Incoming,
+    limit: usize,
+    too_large_msg: &str,
+) -> std::result::Result<Bytes, Response<Full<Bytes>>> {
+    match tokio::time::timeout(RPC_BODY_READ_TIMEOUT, Limited::new(body, limit).collect()).await {
+        Ok(Ok(c)) => Ok(c.to_bytes()),
+        Ok(Err(e)) => {
+            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                Err(json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": too_large_msg }),
+                ))
+            } else {
+                Err(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("body read failed: {e}") }),
+                ))
+            }
+        }
+        Err(_) => Err(json_response(
+            StatusCode::REQUEST_TIMEOUT,
+            json!({ "error": "request body read timed out" }),
+        )),
+    }
 }
 
 pub struct RpcServerHandle {
@@ -348,6 +397,7 @@ pub async fn start_rpc_server(
         faucet: queue_cfg.faucet,
         upstream_sync_peers: queue_cfg.upstream_sync_peers,
         ws_sem: Arc::new(Semaphore::new(256)),
+        ws_per_ip: Arc::new(Mutex::new(HashMap::new())),
     });
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -473,7 +523,7 @@ async fn handle_request(
         && (path == "/" || path == "/rpc" || path == "/ws")
         && is_websocket_upgrade(&req)
     {
-        return handle_ws_upgrade(req, node, policy);
+        return handle_ws_upgrade(req, ip, node, policy);
     }
 
     if method == Method::GET && path == "/faucet/info" {
@@ -493,14 +543,9 @@ async fn handle_request(
                 json!({ "error": "faucet is disabled on this node" }),
             );
         };
-        let collected = match Limited::new(req.into_body(), 64 * 1024).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return json_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": "faucet payload too large" }),
-                );
-            }
+        let collected = match collect_body_bounded(req.into_body(), 64 * 1024, "faucet payload too large").await {
+            Ok(b) => b,
+            Err(resp) => return resp,
         };
         let freq: FaucetCommand = match serde_json::from_slice(&collected) {
             Ok(v) => v,
@@ -529,6 +574,8 @@ async fn handle_request(
         return json_response(
             StatusCode::OK,
             json!({
+                "active": false,
+                "status": "draft_baseline_only",
                 "chain_id": node.chain_id(),
                 "height": height,
                 "finalized_height": finalized_height,
@@ -787,14 +834,15 @@ async fn handle_request(
     }
 
     if method == Method::POST && path == "/upgrade-vote" {
-        let collected = match Limited::new(req.into_body(), 64 * 1024).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return json_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": "upgrade vote payload too large" }),
-                );
-            }
+        let collected = match collect_body_bounded(
+            req.into_body(),
+            64 * 1024,
+            "upgrade vote payload too large",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(resp) => return resp,
         };
         let vote: SignedReadinessVote = match serde_json::from_slice(&collected) {
             Ok(v) => v,
@@ -981,14 +1029,15 @@ async fn handle_request(
     }
 
     if method == Method::POST && path == "/call" {
-        let collected = match Limited::new(req.into_body(), 256 * 1024).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return json_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": "call payload too large" }),
-                );
-            }
+        let collected = match collect_body_bounded(
+            req.into_body(),
+            256 * 1024,
+            "call payload too large",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(resp) => return resp,
         };
         let v: Value = match serde_json::from_slice(&collected) {
             Ok(v) => v,
@@ -1039,25 +1088,17 @@ async fn handle_request(
     }
 
     if method == Method::POST && (path == "/tx" || path == "/rpc") {
-        // Streaming byte-capped body read (`[H-02]`): stops reading immediately once `max_body_bytes`
-        // is exceeded instead of buffering multi-gigabyte bodies into RAM.
-        let collected = match Limited::new(req.into_body(), policy.max_body_bytes)
-            .collect()
-            .await
+        // Streaming byte-capped + slow-POST timed body read (`[H-02]`, `[NODE-H06]`):
+        // stops reading immediately on size limit OR timeout instead of holding permits forever.
+        let collected = match collect_body_bounded(
+            req.into_body(),
+            policy.max_body_bytes,
+            "request body exceeds max_body_bytes",
+        )
+        .await
         {
-            Ok(c) => c.to_bytes(),
-            Err(e) => {
-                if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
-                    return json_response(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        json!({ "error": "request body exceeds max_body_bytes" }),
-                    );
-                }
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": format!("body read failed: {e}") }),
-                );
-            }
+            Ok(b) => b,
+            Err(resp) => return resp,
         };
 
         if path == "/tx" {
@@ -1111,28 +1152,11 @@ async fn submit_or_relay_tx(
     policy: &RpcRuntimePolicy,
     env: TxEnvelope,
 ) -> std::result::Result<([u8; 32], bool), (StatusCode, String)> {
-    // Always verify PQ signatures / Winterfell FRI STARK proofs locally before relaying upstream (`[P0-01]`)!
+    // Always run full local admission checks (size cap, deployment cap, fee floor, anchor root,
+    // nullifiers, sponsorship policy, PQ signatures / STARK proofs) before relaying upstream (`[NODE-H02]`)!
     if !policy.upstream_sync_peers.is_empty() {
-        let active = node.active_protocol_params(node.latest_height() + 1);
-        let outcomes = crate::scheduler::parallel_pre_verify(
-            std::slice::from_ref(&env),
-            node.chain_id(),
-            node.genesis_hash(),
-            node.vm().pq_fuel(),
-            active.max_tx_gas,
-            node.allow_shielded(),
-            active.shielded_only,
-        );
-        if let Some(out) = outcomes.first() {
-            if !out.valid {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    out.reason
-                        .clone()
-                        .unwrap_or_else(|| "transaction failed cryptographic verification".into()),
-                ));
-            }
-        }
+        node.validate_tx_for_admission(&env)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         let mut last_err = "failed to relay transaction to upstream consensus peers".to_string();
         for peer in &policy.upstream_sync_peers {
             match crate::sync::relay_tx_to_peer(peer, &env).await {
@@ -1265,6 +1289,7 @@ fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
 
 fn handle_ws_upgrade(
     req: Request<Incoming>,
+    client_ip: IpAddr,
     node: FortNode,
     policy: Arc<RpcRuntimePolicy>,
 ) -> Response<Full<Bytes>> {
@@ -1280,7 +1305,25 @@ fn handle_ws_upgrade(
         );
     };
 
+    // Enforce per-IP WebSocket connection cap (`[NODE-H06]`) with RAII drop guard.
+    let ip_guard = {
+        let mut map = policy.ws_per_ip.lock().unwrap();
+        let entry = map.entry(client_ip).or_insert(0);
+        if *entry >= MAX_WS_CONNECTIONS_PER_IP {
+            return rate_limited(
+                5,
+                json!({ "error": "per-IP websocket connection limit reached" }),
+            );
+        }
+        *entry += 1;
+        WsIpGuard {
+            map: policy.ws_per_ip.clone(),
+            ip: client_ip,
+        }
+    };
+
     let Ok(ws_permit) = policy.ws_sem.clone().try_acquire_owned() else {
+        drop(ip_guard);
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "error": "websocket subscriber capacity reached; retry shortly" }),
@@ -1292,16 +1335,23 @@ fn handle_ws_upgrade(
     let mut rx = node.subscribe_blocks();
     tokio::spawn(async move {
         use futures::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{protocol::Role, Message};
+        use tokio_tungstenite::tungstenite::{
+            protocol::{Role, WebSocketConfig},
+            Message,
+        };
 
+        let _ip_guard = ip_guard;
         let _permit = ws_permit;
         let Ok(upgraded) = hyper::upgrade::on(req).await else {
             return;
         };
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(4096);
+        ws_cfg.max_frame_size = Some(4096);
         let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
             TokioIo::new(upgraded),
             Role::Server,
-            None,
+            Some(ws_cfg),
         )
         .await;
 

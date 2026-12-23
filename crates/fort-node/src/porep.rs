@@ -51,13 +51,22 @@ pub fn derive_provider_id(pubkey: &[u8]) -> [u8; 32] {
 /// FIP-106 §3.2 deterministic challenge index drawer (`SHAKE256("fort:porep:indices:v2:" || seed)`).
 /// Keeps low 30 bits, discards index `0` and duplicates, preserves first-seen order.
 pub fn derive_fip106_challenge_indices(seed: &[u8; 32], count: usize) -> Option<Vec<u32>> {
+    derive_fip106_challenge_indices_masked(seed, count, 0x3FFF_FFFF)
+}
+
+/// Mask-parameterized FIP-106 §3.2 deterministic challenge index drawer (`mask = (1 << depth) - 1`).
+pub fn derive_fip106_challenge_indices_masked(
+    seed: &[u8; 32],
+    count: usize,
+    mask: u32,
+) -> Option<Vec<u32>> {
     let mut pre = Vec::with_capacity(22 + 32);
     pre.extend_from_slice(b"fort:porep:indices:v2:");
     pre.extend_from_slice(seed);
     let words = shake256_xof(&pre, MAX_SEAL_INDEX_DRAWS * 4);
     let mut out = Vec::with_capacity(count);
     for w in words.chunks_exact(4) {
-        let idx = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & 0x3FFF_FFFF;
+        let idx = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & mask;
         if idx == 0 || out.contains(&idx) {
             continue;
         }
@@ -232,6 +241,10 @@ pub struct Fip106SectorEntry {
 pub struct Fip106AdmissionEngine {
     provider: Arc<dyn StateProvider>,
     reg_addr: Address,
+    /// Optional pinned `(chain_id, genesis_hash)` network identity (`[NODE-M10]`).
+    expected_network: Option<(u64, [u8; 32])>,
+    /// Sector Merkle tree depth (production 32 GiB = `30`; reduced fixtures may configure `6..=30`).
+    sector_depth: usize,
 }
 
 impl Fip106AdmissionEngine {
@@ -239,7 +252,30 @@ impl Fip106AdmissionEngine {
         Self {
             provider,
             reg_addr: fip106_registry_address(),
+            expected_network: None,
+            sector_depth: 30,
         }
+    }
+
+    /// Creates a network-bound FIP-106 admission engine rejecting any sector record whose
+    /// `(chain_id, genesis_hash)` differs from the pinned network (`[NODE-M10]`).
+    pub fn new_for_network(
+        provider: Arc<dyn StateProvider>,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            provider,
+            reg_addr: fip106_registry_address(),
+            expected_network: Some((chain_id, genesis_hash)),
+            sector_depth: 30,
+        }
+    }
+
+    /// Configures a reduced sector tree depth (`6..=30`) for bounded acceptance/unit fixtures.
+    pub fn with_sector_depth(mut self, depth: usize) -> Self {
+        self.sector_depth = depth.clamp(6, 30);
+        self
     }
 
     fn key(prefix: &[u8], id: &[u8; 32]) -> Vec<u8> {
@@ -311,12 +347,20 @@ impl Fip106AdmissionEngine {
     ) -> Result<StorageSealPublicInputs> {
         let (_, _, ticket, pc_id) = rec.derive_ids()?;
         let replica_id = rec.replica_id()?;
-        let derived = derive_fip106_challenge_indices(&stage_seed, STORAGE_SEAL_SAMPLES)
+        let mask = ((1u64 << self.sector_depth) - 1) as u32;
+        let derived = derive_fip106_challenge_indices_masked(&stage_seed, STORAGE_SEAL_SAMPLES, mask)
             .ok_or_else(|| anyhow::anyhow!("FIP-106 index derivation exhausted"))?;
         let indices: [u32; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|i| derived[i]);
         for i in 0..STORAGE_SEAL_SAMPLES {
             if openings[i].index != indices[i] {
                 bail!("opening {i} index {} != derived index {}", openings[i].index, indices[i]);
+            }
+            if openings[i].col_merkle_proof.siblings.len() != self.sector_depth {
+                bail!(
+                    "opening {i} Merkle depth {} != expected sector depth {}",
+                    openings[i].col_merkle_proof.siblings.len(),
+                    self.sector_depth
+                );
             }
         }
         Ok(StorageSealPublicInputs {
@@ -346,6 +390,30 @@ impl Fip106AdmissionEngine {
         proof_bytes: &[u8],
         signature: &[u8],
     ) -> Result<Fip106SectorEntry> {
+        if rec.chain_id == 0 || rec.genesis_hash == [0u8; 32] {
+            bail!("FIP-106 requires non-zero (chain_id, genesis_hash)");
+        }
+        if let Some((exp_chain, exp_gen)) = self.expected_network {
+            if rec.chain_id != exp_chain || rec.genesis_hash != exp_gen {
+                bail!(
+                    "FIP-106 network identity mismatch: got chain {}, expected {}",
+                    rec.chain_id,
+                    exp_chain
+                );
+            }
+        }
+        // Durable registry-wide network binding (`[NODE-M10]`): once bound, a registry cannot mix networks.
+        let mut net_bytes = [0u8; 40];
+        net_bytes[..8].copy_from_slice(&rec.chain_id.to_le_bytes());
+        net_bytes[8..40].copy_from_slice(&rec.genesis_hash);
+        if let Some(bound_net) = self.provider.get_storage(&self.reg_addr, b"net_id")? {
+            if bound_net.as_slice() != net_bytes.as_slice() {
+                bail!("FIP-106 sector (chain_id, genesis_hash) does not match registry network");
+            }
+        }
+        if rec.comm_d == [0u8; 32] || rec.comm_c == [0u8; 32] || rec.comm_r == [0u8; 32] {
+            bail!("FIP-106 sector commitments (comm_d, comm_c, comm_r) must be non-zero");
+        }
         if rec.min_delay == 0 || rec.prove_window == 0 {
             bail!("FIP-106 requires strictly positive min_delay and prove_window");
         }
@@ -355,6 +423,9 @@ impl Fip106AdmissionEngine {
         if rec.kind == 1 {
             if rec.assignment_id == [0u8; 32] || !self.is_assignment_authorized(&rec.assignment_id)? {
                 bail!("unauthorized AC assignment_id");
+            }
+            if rec.comm_d == crate::reference_data::reserved_comm_d() {
+                bail!("AC sector cannot claim reserved zero-data comm_d");
             }
         } else if rec.kind == 0 {
             if rec.assignment_id != [0u8; 32] {
@@ -428,6 +499,7 @@ impl Fip106AdmissionEngine {
         };
 
         let mut batch = StateWriteBatch::default();
+        batch.storage.insert((self.reg_addr, b"net_id".to_vec()), Some(net_bytes.to_vec()));
         batch.storage.insert(
             (self.reg_addr, Self::key(b"hw:", &provider_id)),
             Some(rec.sector_number.to_le_bytes().to_vec()),
@@ -567,5 +639,88 @@ impl Fip106AdmissionEngine {
         );
         self.provider.commit_batch(batch)?;
         Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fort_crypto::PqKeypair;
+    use fort_state::MemoryStateProvider;
+
+    #[test]
+    fn node_m10_porep_rejects_wrong_network_and_ac_reserved_comm_d() {
+        let provider = Arc::new(MemoryStateProvider::new());
+        let eng = Fip106AdmissionEngine::new_for_network(provider, 4314, [0x42; 32])
+            .with_sector_depth(6);
+        let profile = fip106_storage_seal_profile_v2();
+        eng.register_profile(profile).unwrap();
+        let assignment = [0xAA; 32];
+        eng.authorize_assignment(assignment).unwrap();
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+
+        let dummy_openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES] =
+            std::array::from_fn(|i| StorageSealSampleOpening {
+                index: (i + 1) as u32,
+                parent_index: 0,
+                parent_col_digest: [0; 32],
+                data_node: [0; 32],
+                col_leaf: Default::default(),
+                replica_leaf: Default::default(),
+                col_merkle_proof: fort_crypto::StorageSealMerkleProof {
+                    leaf_index: (i + 1) as u32,
+                    siblings: vec![],
+                },
+                replica_merkle_proof: fort_crypto::StorageSealMerkleProof {
+                    leaf_index: (i + 1) as u32,
+                    siblings: vec![],
+                },
+                data_merkle_proof: fort_crypto::StorageSealMerkleProof {
+                    leaf_index: (i + 1) as u32,
+                    siblings: vec![],
+                },
+                parent_merkle_proof: fort_crypto::StorageSealMerkleProof {
+                    leaf_index: 0,
+                    siblings: vec![],
+                },
+            });
+
+        // Wrong chain_id MUST be rejected.
+        let wrong_net = Fip106SectorRecord {
+            chain_id: 4080,
+            genesis_hash: [0x42; 32],
+            profile,
+            provider_pubkey: kp.pubkey.clone(),
+            sector_number: 1,
+            reg_epoch: 1,
+            reg_anchor: [1; 32],
+            beacon_0: [2; 32],
+            kind: 1,
+            assignment_id: assignment,
+            comm_d: [3; 32],
+            comm_c: [4; 32],
+            comm_r: [5; 32],
+            replaces_pc_id: [0; 32],
+            precommit_height: 10,
+            min_delay: 5,
+            prove_window: 10,
+        };
+        let (_, _, _, pc_wrong) = wrong_net.derive_ids().unwrap();
+        let err = eng
+            .precommit(&wrong_net, pc_wrong, dummy_openings.clone(), &[1], &[1])
+            .unwrap_err();
+        assert!(err.to_string().contains("network identity mismatch"));
+
+        // AC sector using reserved_comm_d() MUST be rejected.
+        let ac_reserved = Fip106SectorRecord {
+            chain_id: 4314,
+            comm_d: crate::reference_data::reserved_comm_d(),
+            ..wrong_net
+        };
+        let (_, _, _, pc_res) = ac_reserved.derive_ids().unwrap();
+        let err2 = eng
+            .precommit(&ac_reserved, pc_res, dummy_openings, &[1], &[1])
+            .unwrap_err();
+        assert!(err2.to_string().contains("reserved zero-data comm_d"));
     }
 }

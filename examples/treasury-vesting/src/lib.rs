@@ -23,8 +23,8 @@ unsafe impl GlobalAlloc for BumpAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = self.pos.get();
         let align = layout.align().max(8);
-        let start = (*p + align - 1) & !(align - 1);
-        let end = start + layout.size();
+        let start = (*p).saturating_add(align - 1) & !(align - 1);
+        let end = start.saturating_add(layout.size());
         if end > 256 * 1024 {
             return core::ptr::null_mut();
         }
@@ -66,6 +66,10 @@ use solid::chain_state::kv;
 #[path = "../../../crates/fort-state/src/vesting.rs"]
 mod vesting;
 
+/// Minimum non-final release floor (1e12 base units = 0.000001 FORT) preventing sub-dust
+/// note-tree spam while still permitting 1ms granularity and full final settlement (`[VM-L01]`).
+const MIN_RELEASE_DUST: u128 = 1_000_000_000_000;
+
 struct Treasury;
 impl Guest for Treasury {
     fn execute(input: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -76,6 +80,7 @@ impl Guest for Treasury {
             return Err("invalid vesting configuration".into());
         }
         let role = config[0];
+        let cap = *vesting::CAPS.get(usize::from(role)).ok_or("invalid treasury")?;
         let genesis = u64::from_le_bytes(config[1..9].try_into().unwrap());
         let paid = u128::from_le_bytes(
             kv::get(vesting::RELEASED)
@@ -88,13 +93,19 @@ impl Guest for Treasury {
         let due = vested
             .checked_sub(paid)
             .ok_or("inconsistent timestamp or counter")?;
-        if context::disclosed_value_le().is_some_and(|v| v.iter().any(|b| *b != 0)) {
+        // Reject both disclosed AND hidden attached shielded value commitments (`[VM-L01]`).
+        if context::attached_value_commitment().iter().any(|&b| b != 0)
+            || context::disclosed_value_le().is_some_and(|v| v.iter().any(|&b| b != 0))
+        {
             return Err("treasury does not take deposits".into());
         }
         match input.as_slice() {
             [0x30, 0x79, 0x26, 0x62] => Ok(due.to_le_bytes().to_vec()),
             [0x21, 0xad, 0x03, 0x09] => {
                 if due > 0 {
+                    if due < MIN_RELEASE_DUST && vested < cap {
+                        return Err("release amount below minimum dust floor".into());
+                    }
                     context::emit_shielded_output(
                         &config[41..],
                         &config[9..41],

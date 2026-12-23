@@ -1,13 +1,16 @@
 //! ZK-Blinded KoalaBear Wallet Leaf Prover & Verifier (`FortV05KoalaAir`).
 //!
 //! Uses `HidingFriPcs` (4 random blinding codewords) + `MerkleTreeHidingMmcs` (`LEAF_SALT = 4` =>
-//! 124-bit per-leaf hiding salts) + `log_blowup = 8, num_queries = 13, pow_bits = 16`
-//! (`8 * 13 + 16 = 120`-bit conjectured post-quantum FRI security, zero trusted setup).
+//! 124-bit per-leaf hiding salts) + portable RFC 8439 `ChaCha12Rng` +
+//! `log_blowup = 8, num_queries = 13, query_pow_bits = 18, commit_pow_bits = 0`
+//! (`8 * 13 + 18 = 122`-bit classical conjectured security, `8 * 13 + 18/2 = 113`-bit Grover-adjusted
+//! conjectured security, `4 * 13 + 18 = 70`-bit Johnson bound, zero trusted setup).
 
 use super::air::{
     build_main_trace_unchecked, validate_koala_witness, FortV05KoalaAir, KoalaPublic, KoalaWitness,
     LOG_ROWS,
 };
+use core::convert::Infallible;
 use p3_challenger::DuplexChallenger;
 use p3_commit::ExtensionMmcs;
 use p3_dft::Radix2DitParallel;
@@ -21,10 +24,142 @@ use p3_uni_stark::{
     prove_with_preprocessed, setup_preprocessed, verify_with_preprocessed, PreprocessedProverData,
     PreprocessedVerifierKey, Proof, StarkConfig,
 };
-use rand::rngs::StdRng;
-use rand::SeedableRng;
+use rand::{SeedableRng, TryCryptoRng, TryRng};
 use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::sync::OnceLock;
+use zeroize::Zeroize;
+
+/// Portable, version-independent RFC 8439 ChaCha12 CSPRNG (6 double-rounds = 12 rounds)
+/// with 64-bit little-endian block counter and automatic zeroization on drop.
+///
+/// Replaces `rand::rngs::StdRng` so `HidingMmcs` / `LeafPcs` hiding randomness never drifts
+/// across `rand` crate releases or native/WASM targets.
+#[derive(Clone)]
+pub struct ChaCha12Rng {
+    state: [u32; 16],
+    buf: [u32; 16],
+    idx: usize,
+}
+
+impl core::fmt::Debug for ChaCha12Rng {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChaCha12Rng").finish_non_exhaustive()
+    }
+}
+
+impl Drop for ChaCha12Rng {
+    fn drop(&mut self) {
+        self.state.zeroize();
+        self.buf.zeroize();
+        self.idx.zeroize();
+    }
+}
+
+impl ChaCha12Rng {
+    #[inline]
+    fn quarter_round(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        x[a] = x[a].wrapping_add(x[b]);
+        x[d] = (x[d] ^ x[a]).rotate_left(16);
+        x[c] = x[c].wrapping_add(x[d]);
+        x[b] = (x[b] ^ x[c]).rotate_left(12);
+        x[a] = x[a].wrapping_add(x[b]);
+        x[d] = (x[d] ^ x[a]).rotate_left(8);
+        x[c] = x[c].wrapping_add(x[d]);
+        x[b] = (x[b] ^ x[c]).rotate_left(7);
+    }
+
+    fn refill(&mut self) {
+        let mut x = self.state;
+        // 6 double-rounds = 12 ChaCha rounds.
+        for _ in 0..6 {
+            Self::quarter_round(&mut x, 0, 4, 8, 12);
+            Self::quarter_round(&mut x, 1, 5, 9, 13);
+            Self::quarter_round(&mut x, 2, 6, 10, 14);
+            Self::quarter_round(&mut x, 3, 7, 11, 15);
+            Self::quarter_round(&mut x, 0, 5, 10, 15);
+            Self::quarter_round(&mut x, 1, 6, 11, 12);
+            Self::quarter_round(&mut x, 2, 7, 8, 13);
+            Self::quarter_round(&mut x, 3, 4, 9, 14);
+        }
+        for i in 0..16 {
+            self.buf[i] = x[i].wrapping_add(self.state[i]);
+        }
+        let (lo, carry) = self.state[12].overflowing_add(1);
+        self.state[12] = lo;
+        if carry {
+            self.state[13] = self.state[13].wrapping_add(1);
+        }
+        self.idx = 0;
+    }
+
+    #[inline]
+    fn next_word(&mut self) -> u32 {
+        if self.idx >= 16 {
+            self.refill();
+        }
+        let w = self.buf[self.idx];
+        self.idx += 1;
+        w
+    }
+}
+
+impl SeedableRng for ChaCha12Rng {
+    type Seed = [u8; 32];
+
+    fn from_seed(seed: Self::Seed) -> Self {
+        let mut state = [0u32; 16];
+        // Standard RFC 8439 "expand 32-byte k" constants.
+        state[0] = 0x6170_7865;
+        state[1] = 0x3320_646e;
+        state[2] = 0x7962_2d32;
+        state[3] = 0x6b20_6574;
+        for i in 0..8 {
+            state[4 + i] = u32::from_le_bytes([
+                seed[i * 4],
+                seed[i * 4 + 1],
+                seed[i * 4 + 2],
+                seed[i * 4 + 3],
+            ]);
+        }
+        // Words 12..14 = 64-bit block counter (0), words 14..16 = 64-bit nonce (0).
+        Self {
+            state,
+            buf: [0u32; 16],
+            idx: 16,
+        }
+    }
+}
+
+impl TryRng for ChaCha12Rng {
+    type Error = Infallible;
+
+    #[inline]
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.next_word())
+    }
+
+    #[inline]
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let lo = self.next_word() as u64;
+        let hi = self.next_word() as u64;
+        Ok(lo | (hi << 32))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let mut chunks = dst.chunks_exact_mut(4);
+        for chunk in &mut chunks {
+            chunk.copy_from_slice(&self.next_word().to_le_bytes());
+        }
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            let w = self.next_word().to_le_bytes();
+            rem.copy_from_slice(&w[..rem.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for ChaCha12Rng {}
 
 pub type Challenge = BinomialExtensionField<F, 4>;
 pub type Dft = Radix2DitParallel<F>;
@@ -36,14 +171,15 @@ pub type Comp16 = TruncatedPermutation<Perm16, 2, 8, 16>;
 pub const LEAF_SALT: usize = 4;
 pub const LEAF_LOG_BLOWUP: usize = 8;
 pub const LEAF_NUM_QUERIES: usize = 13;
-pub const LEAF_POW_BITS: usize = 16;
+pub const LEAF_POW_BITS: usize = 18;
+pub const LEAF_COMMIT_POW_BITS: usize = 0;
 pub const LEAF_CAP_HEIGHT: usize = 4;
 pub const LEAF_LOG_FINAL_POLY_LEN: usize = 7;
 pub const LEAF_NUM_RANDOM_CODEWORDS: usize = 4;
 
-/// Canonical wire magic for Fortitude v0.5.0 blinded KoalaBear wallet leaf proofs.
+/// Canonical wire magic for Fortitude v0.5.1 blinded KoalaBear wallet leaf proofs.
 pub const KOALA_LEAF_MAGIC: &[u8; 8] = b"FTKOAL01";
-/// Maximum allowed serialized blinded leaf proof size (64 KiB, well above ~54 KB payload).
+/// Maximum allowed serialized blinded leaf proof size (64 KiB, well above ~58 KB payload).
 pub const MAX_KOALA_LEAF_BYTES: usize = 65_536;
 
 pub type HidingMmcs = MerkleTreeHidingMmcs<
@@ -51,7 +187,7 @@ pub type HidingMmcs = MerkleTreeHidingMmcs<
     <F as Field>::Packing,
     Hash16,
     Comp16,
-    StdRng,
+    ChaCha12Rng,
     2,
     8,
     LEAF_SALT,
@@ -60,7 +196,7 @@ pub type HidingChallengeMmcs = ExtensionMmcs<F, Challenge, HidingMmcs>;
 pub type PlainMmcs16 =
     MerkleTreeMmcs<<F as Field>::Packing, <F as Field>::Packing, Hash16, Comp16, 2, 8>;
 pub type P2Challenger = DuplexChallenger<F, Perm16, 16, 8>;
-pub type LeafPcs = HidingFriPcs<F, Dft, HidingMmcs, HidingChallengeMmcs, StdRng>;
+pub type LeafPcs = HidingFriPcs<F, Dft, HidingMmcs, HidingChallengeMmcs, ChaCha12Rng>;
 pub type LeafCfg = StarkConfig<LeafPcs, Challenge, P2Challenger>;
 pub type LeafProof = Proof<LeafCfg>;
 
@@ -86,7 +222,7 @@ pub fn make_leaf_config(
         hash16.clone(),
         comp16.clone(),
         LEAF_CAP_HEIGHT,
-        StdRng::from_seed(mmcs_seed),
+        ChaCha12Rng::from_seed(mmcs_seed),
     );
     let plain_mmcs = PlainMmcs16::new(hash16, comp16, LEAF_CAP_HEIGHT);
     let fri_params = FriParameters {
@@ -95,7 +231,7 @@ pub fn make_leaf_config(
         max_log_arity: 2,
         num_queries: LEAF_NUM_QUERIES,
         batch_proof_of_work_bits: 0,
-        commit_proof_of_work_bits: 0,
+        commit_proof_of_work_bits: LEAF_COMMIT_POW_BITS,
         query_proof_of_work_bits: LEAF_POW_BITS,
         mmcs: HidingChallengeMmcs::new(h_mmcs.clone()),
     };
@@ -104,8 +240,10 @@ pub fn make_leaf_config(
         h_mmcs.clone(),
         fri_params.clone(),
         LEAF_NUM_RANDOM_CODEWORDS,
-        StdRng::from_seed(pcs_seed),
+        ChaCha12Rng::from_seed(pcs_seed),
     );
+    mmcs_seed.zeroize();
+    pcs_seed.zeroize();
     let cfg = LeafCfg::new(pcs, P2Challenger::new(perm16));
     (cfg, h_mmcs, plain_mmcs, fri_params)
 }
@@ -127,7 +265,15 @@ fn leaf_preprocessed() -> &'static CachedLeafPreprocessed {
             .expect("FortV05KoalaAir has preprocessed columns");
 
         let mut hasher = Sha3_256::new();
-        hasher.update(b"fort:v05:verifier:koala-leaf:v1:");
+        hasher.update(b"fort:v051:verifier:koala-leaf:v1:");
+        hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
+        hasher.update(&(LEAF_NUM_QUERIES as u32).to_le_bytes());
+        hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
+        hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
+        hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
+        hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
+        hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
+        hasher.update(&(LEAF_SALT as u32).to_le_bytes());
         for root in verifier_key.commitment.roots() {
             for el in root {
                 hasher.update(el.as_canonical_u32().to_le_bytes());
@@ -193,6 +339,9 @@ pub fn prove_koala_shielded_leaf(
     pub_in: &KoalaPublic,
     zk_seed: [u8; 32],
 ) -> Result<Vec<u8>, String> {
+    if zk_seed == [0u8; 32] {
+        return Err("zk_seed must be non-zero random entropy".into());
+    }
     validate_koala_witness(witness, pub_in)?;
     let trace = build_main_trace_unchecked(witness, pub_in);
     let pvs = pub_in.to_felts();
@@ -233,6 +382,9 @@ pub(crate) fn prove_koala_shielded_leaf_unchecked(
 
 /// Cryptographically verifies a canonical `FTKOAL01` blinded KoalaBear wallet proof against `pub_in`.
 pub fn verify_koala_shielded_leaf(proof_bytes: &[u8], pub_in: &KoalaPublic) -> Result<(), String> {
+    if pub_in.nf0 == pub_in.nf1 {
+        return Err("duplicate nullifiers (nf0 == nf1)".into());
+    }
     let proof = decode_koala_leaf_proof(proof_bytes)?;
     let pvs = pub_in.to_felts();
     let (cfg, _, _, _) = make_leaf_config([0u8; 32]);

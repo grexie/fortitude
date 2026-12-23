@@ -231,6 +231,21 @@ pub fn koala_derive_stealth_pk_hash(spend_pk: &KoalaDigest, tweak: &KoalaDigest)
     p2_sponge(DOM_STEALTH_PK, &[*spend_pk, *tweak])
 }
 
+/// Strictly derives stealth public key hash from a canonical KoalaBear `spend_pk_bytes`.
+/// Rejects non-canonical `spend_pk_bytes` instead of silently hashing them.
+#[inline]
+pub fn try_koala_derive_stealth_pk_hash_bytes(
+    spend_pk_bytes: &[u8; 32],
+    shared_secret: &[u8; 32],
+    blinding: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let spk = bytes32_to_koala_strict(spend_pk_bytes)?;
+    let tweak = koala_derive_stealth_tweak(shared_secret, blinding);
+    Ok(koala_digest_to_bytes32(&koala_derive_stealth_pk_hash(
+        &spk, &tweak,
+    )))
+}
+
 #[inline]
 pub fn koala_derive_stealth_pk_hash_bytes(
     spend_pk_bytes: &[u8; 32],
@@ -272,6 +287,22 @@ pub fn koala_compute_note_commitment(
     )
 }
 
+/// Strictly computes canonical KoalaBear note commitment, rejecting non-canonical `stealth_pk_hash_bytes`.
+#[inline]
+pub fn try_koala_compute_note_commitment_bytes(
+    value: u128,
+    stealth_pk_hash_bytes: &[u8; 32],
+    asset_id_bytes: &[u8; 32],
+    blinding_raw: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let stealth = bytes32_to_koala_strict(stealth_pk_hash_bytes)?;
+    let asset = koala_asset_id_to_digest(asset_id_bytes);
+    let blind = bytes32_to_koala_hashed(blinding_raw);
+    Ok(koala_digest_to_bytes32(&koala_compute_note_commitment(
+        value, &stealth, &asset, &blind,
+    )))
+}
+
 #[inline]
 pub fn koala_compute_note_commitment_bytes(
     value: u128,
@@ -294,6 +325,17 @@ pub fn koala_compute_nullifier(sk: &KoalaDigest, cm: &KoalaDigest) -> KoalaDiges
     p2_sponge(DOM_NULLIFIER, &[*sk, *cm])
 }
 
+/// Strictly computes canonical KoalaBear nullifier, rejecting non-canonical `cm_bytes`.
+#[inline]
+pub fn try_koala_compute_nullifier_bytes(
+    spend_key_raw: &[u8; 32],
+    cm_bytes: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let sk = bytes32_to_koala_hashed(spend_key_raw);
+    let cm = bytes32_to_koala_strict(cm_bytes)?;
+    Ok(koala_digest_to_bytes32(&koala_compute_nullifier(&sk, &cm)))
+}
+
 #[inline]
 pub fn koala_compute_nullifier_bytes(spend_key_raw: &[u8; 32], cm_bytes: &[u8; 32]) -> [u8; 32] {
     let sk = bytes32_to_koala_hashed(spend_key_raw);
@@ -314,14 +356,21 @@ pub fn koala_compute_value_commitment(
     )
 }
 
+/// Computes hiding value commitment for an explicit `asset_id_bytes`.
+#[inline]
+pub fn koala_compute_value_commitment_for_asset_bytes(
+    asset_id_bytes: &[u8; 32],
+    value: u128,
+    blinding_raw: &[u8; 32],
+) -> [u8; 32] {
+    let asset = koala_asset_id_to_digest(asset_id_bytes);
+    let blind = bytes32_to_koala_hashed(blinding_raw);
+    koala_digest_to_bytes32(&koala_compute_value_commitment(&asset, value, &blind))
+}
+
 #[inline]
 pub fn koala_compute_value_commitment_bytes(value: u128, blinding_raw: &[u8; 32]) -> [u8; 32] {
-    let blind = bytes32_to_koala_hashed(blinding_raw);
-    koala_digest_to_bytes32(&koala_compute_value_commitment(
-        &[KoalaBear::ZERO; 8],
-        value,
-        &blind,
-    ))
+    koala_compute_value_commitment_for_asset_bytes(&[0u8; 32], value, blinding_raw)
 }
 
 #[inline]

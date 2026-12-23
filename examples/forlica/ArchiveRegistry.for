@@ -5,9 +5,17 @@ pragma forlica ^0.1.0;
 /// @notice Records immutable `ArchiveSegmentManifest` digests on-chain so any unseeded
 ///         follower replaying blocks reproduces the exact same `storage_root` & `accounts_root`.
 contract ArchiveRegistry {
+    tag32 public registrar;
     mapping(bytes32 => bytes32) public manifests;
 
+    constructor(tag32 _registrar) {
+        require(_registrar != tag32(0), "ArchiveRegistry: zero registrar");
+        registrar = _registrar;
+    }
+
     function registerSegment(bytes32 segmentKey, bytes32 manifestDigest) external returns (bool) {
+        require(msg.sender == registrar, "ArchiveRegistry: unauthorized registrar");
+        require(manifestDigest != bytes32(0), "ArchiveRegistry: zero manifest digest");
         require(manifests[segmentKey] == bytes32(0), "ArchiveRegistry: already registered");
         manifests[segmentKey] = manifestDigest;
         return true;

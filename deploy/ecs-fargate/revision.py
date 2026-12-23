@@ -47,7 +47,14 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
         log = c["logConfiguration"]
         if log.get("logDriver") == "awslogs":
             log["options"]["awslogs-stream-prefix"] = new_reader
-        c.update(essential=True, user="65532:65532", portMappings=[{"containerPort":8545,"protocol":"tcp"}])
+        chain_id = cmd[cmd.index("--chain-id")+1] if "--chain-id" in cmd else env.get("FORT_CHAIN_ID", "4314")
+        # Ephemeral readers have no EFS volume and write to image /tmp (mode 1777); Fargate empty
+        # bind volumes mount root:root 0755 (unwritable by uid 65532), so keep readonlyRootFilesystem=False
+        # while enforcing non-root user 65532:65532 and dropping ALL Linux capabilities (`[RA-06]`).
+        c.update(essential=True, user="65532:65532",
+                 readonlyRootFilesystem=False,
+                 linuxParameters={"capabilities": {"drop": ["ALL"]}},
+                 portMappings=[{"containerPort":8545,"protocol":"tcp"}])
         out.update(family=new_reader, containerDefinitions=[c])
         if reader_role == "none":
             # No task credentials for an ephemeral peer-only replica. The
@@ -57,9 +64,11 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
                 env.pop(key, None)
         else:
             out["taskRoleArn"] = reader_role
-        cmd = ["node", "--role", "rpc", "--db", "/tmp/reader.sqlite", "--chain-id", "4080",
+        cmd = ["node", "--role", "rpc", "--db", "/tmp/reader.sqlite", "--chain-id", chain_id,
                "--min-quorum", "2", "--max-inflight", "128", "--max-per-client", "8",
-               "--bind", "0.0.0.0:8545", "--import-certificates", "/etc/fortitude/historical-certs"]
+               "--bind", "0.0.0.0:8545"]
+        if chain_id == "4080":
+            cmd.extend(["--import-certificates", "/etc/fortitude/historical-certs"])
     if rpc:
         networks = [ipaddress.ip_network(p) for p in proxies]
         if not networks or any(not p.prefixlen for p in networks):

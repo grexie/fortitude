@@ -14,7 +14,7 @@ pub mod proxy;
 pub mod slots;
 
 pub use host::{
-    ChainCallContext, ContractCallState, FortHostExtension, MAX_RETURN_DATA_BYTES,
+    ChainCallContext, ContractCallState, FortHostExtension, StorageMode, MAX_RETURN_DATA_BYTES,
     MAX_STARK_PROOF_BYTES, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES,
 };
 pub use proxy::{
@@ -71,6 +71,7 @@ pub struct PreparedContract {
 struct CachedContract {
     instance_pre: InstancePre<WorkerState>,
     cwasm_bytes: Vec<u8>,
+    storage_mode: StorageMode,
 }
 
 // A compiled V7/V8 component must never make a new import linkable in older protocol replay.
@@ -153,16 +154,25 @@ pub struct FortVm {
 
 impl FortVm {
     pub fn new(
-        chain_config: ChainConfig,
+        mut chain_config: ChainConfig,
         state_fuel: StateFuelSchedule,
         pq_fuel: PqFuelSchedule,
     ) -> Result<Self> {
         let max_bytecode_bytes = chain_config.max_bytecode_bytes;
+        // Reserve `MAX_DELEGATE_DEPTH + 1` pool instances per top-level permit (`[VM-C01]`)
+        // so nested `FIP-1967` delegate-calls NEVER fail nondeterministically under pool saturation!
+        let slots_per_call = (MAX_DELEGATE_DEPTH as usize) + 1;
+        if let Some(ref mut p) = chain_config.pooling {
+            if (p.total_component_instances as usize) < slots_per_call {
+                p.total_component_instances = slots_per_call as u32;
+            }
+        }
         let pool_slots = chain_config
             .pooling
             .as_ref()
             .map(|p| p.total_component_instances.max(1) as usize)
             .unwrap_or(64);
+        let top_level_permits = (pool_slots / slots_per_call).max(1);
 
         let engine = SolidEngine::new_chain_mode(chain_config)
             .context("failed to initialize solid-core Chain Mode engine")?;
@@ -181,7 +191,7 @@ impl FortVm {
             slot_storage: false,
             v8_features: false,
             max_bytecode_bytes,
-            slot_semaphore: Arc::new(Semaphore::new(pool_slots)),
+            slot_semaphore: Arc::new(Semaphore::new(top_level_permits)),
             cache: Arc::new(RwLock::new(BoundedContractCache::default())),
         })
     }
@@ -313,16 +323,23 @@ impl FortVm {
             .supervisor
             .build_chain_linker()
             .context("failed to build zero-ambient-authority chain linker")?;
-        if self.slot_storage {
-            let ty = hot_component.component_type();
-            let imports = || ty.imports(self.engine.engine()).map(|(name, _)| name);
-            if imports().any(|name| name == slots::INTERFACE) {
-                if imports().any(|name| name.split('@').next() == Some("solid:chain-state/kv")) {
-                    bail!("a slot contract cannot also import legacy key-value storage");
-                }
-                slots::link(&mut linker)?;
+        let ty = hot_component.component_type();
+        let imports = || ty.imports(self.engine.engine()).map(|(name, _)| name);
+        let uses_slots = imports().any(|name| name == slots::INTERFACE);
+        let uses_kv = imports().any(|name| name.split('@').next() == Some("solid:chain-state/kv"));
+        if self.slot_storage && uses_slots {
+            if uses_kv {
+                bail!("a slot contract cannot also import legacy key-value storage");
             }
+            slots::link(&mut linker)?;
         }
+        let storage_mode = if uses_slots {
+            StorageMode::Slots
+        } else if uses_kv {
+            StorageMode::Kv
+        } else {
+            StorageMode::None
+        };
         let instance_pre = linker.instantiate_pre(&hot_component).map_err(|e| {
             anyhow::anyhow!("failed to pre-instantiate component against chain host interfaces: {e}")
         })?;
@@ -330,6 +347,7 @@ impl FortVm {
         let entry = Arc::new(CachedContract {
             instance_pre,
             cwasm_bytes,
+            storage_mode,
         });
         self.cache.write().unwrap().insert(key, entry.clone());
         Ok(entry)
@@ -344,6 +362,10 @@ impl FortVm {
 
     /// Executes a nested `FIP-1967` `delegate-call` frame in a child `Store` sharing the caller's
     /// `TxOverlay` and `slots::Journal` (rolled back atomically by the caller on error/trap).
+    ///
+    /// Concurrency capacity for up to `MAX_DELEGATE_DEPTH` nested frames is pre-reserved by the
+    /// parent's top-level `slot_semaphore` permit (`[VM-C01]`), eliminating nondeterministic
+    /// pool-saturation errors. Any internal pool/engine fault propagates as `Err(anyhow::Error)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_delegate_frame(
         &self,
@@ -355,65 +377,120 @@ impl FortVm {
         overlay: TxOverlay,
         journal: Option<slots::Journal>,
         delegate_depth: u8,
-    ) -> (
+        caller_storage_mode: StorageMode,
+    ) -> Result<(
         std::result::Result<Vec<u8>, String>,
         TxOverlay,
         Option<slots::Journal>,
         u64,
         bool,
-    ) {
-        let Ok(_slot_permit) = self.slot_semaphore.try_acquire() else {
-            return (
-                Err("VM pooling slot capacity exhausted during delegate-call".to_string()),
-                overlay,
-                journal,
-                0,
-                false,
-            );
-        };
+        StorageMode,
+    )> {
         let cached = match self.compile_and_cache(code_hash, component_bytes) {
             Ok(c) => c,
             Err(e) => {
-                return (
+                return Ok((
                     Err(format!("delegate-call target compilation failed: {e}")),
                     overlay,
                     journal,
                     0,
                     false,
-                );
+                    caller_storage_mode,
+                ));
             }
         };
+        // Reject cross-mode `kv` <-> `slots` delegation cleanly (`[VM-C02]`).
+        if (caller_storage_mode == StorageMode::Kv && cached.storage_mode == StorageMode::Slots)
+            || (caller_storage_mode == StorageMode::Slots && cached.storage_mode == StorageMode::Kv)
+        {
+            return Ok((
+                Err(format!(
+                    "delegate-call storage mode mismatch: caller uses {:?} but target uses {:?}",
+                    caller_storage_mode, cached.storage_mode
+                )),
+                overlay,
+                journal,
+                0,
+                false,
+                caller_storage_mode,
+            ));
+        }
+        let child_storage_mode = if caller_storage_mode == StorageMode::None {
+            cached.storage_mode
+        } else {
+            caller_storage_mode
+        };
+
         let contract_addr = ctx.contract_address;
         let snapshot_clone = overlay.snapshot().clone();
         let vm_clone = self.clone();
-        let mut store = match self.supervisor.build_chain_store(gas_limit, |state| {
-            state.insert_extension(ContractCallState {
-                ctx,
-                overlay,
-                delegate_depth,
-                v8_features: self.v8_features,
-                vm_handle: Some(vm_clone),
-            });
-            if let Some(j) = journal {
-                state.insert_extension(j);
-            } else if self.slot_storage {
-                state.insert_extension(slots::Journal::default());
-            }
-        }) {
+        // Build the empty Store FIRST so on `Err(e)` the original `overlay` & `journal` are
+        // returned completely UNMODIFIED (`[VM-C02]`).
+        let mut store = match self.supervisor.build_chain_store(gas_limit, |_| {}) {
             Ok(s) => s,
             Err(e) => {
-                return (
+                return Ok((
                     Err(format!("delegate-call store init failed: {e}")),
-                    TxOverlay::new(contract_addr, snapshot_clone),
-                    None,
+                    overlay,
+                    journal,
                     0,
                     false,
+                    caller_storage_mode,
+                ));
+            }
+        };
+        store.data_mut().insert_extension(ContractCallState {
+            ctx,
+            overlay,
+            delegate_depth,
+            v8_features: self.v8_features,
+            vm_handle: Some(vm_clone),
+            storage_mode: child_storage_mode,
+        });
+        if let Some(j) = journal {
+            store.data_mut().insert_extension(j);
+        } else if self.slot_storage {
+            store.data_mut().insert_extension(slots::Journal::default());
+        }
+
+        let instance = match cached.instance_pre.instantiate_async(&mut store).await {
+            Ok(inst) => inst,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if msg.contains("maximum concurrent")
+                    || msg.contains("pooling")
+                    || msg.contains("allocation limit")
+                {
+                    // Internal pool fault MUST NOT surface as a nondeterministic guest `Ok(Err(...))` (`[VM-C01]`).
+                    bail!("internal VM pooling capacity exhausted during delegate-call: {msg}");
+                }
+                let remaining = store.get_fuel().unwrap_or(0);
+                let fuel_used = gas_limit.saturating_sub(remaining);
+                let out_overlay = std::mem::replace(
+                    &mut store
+                        .data_mut()
+                        .get_extension_mut::<ContractCallState>()
+                        .expect("ContractCallState present")
+                        .overlay,
+                    TxOverlay::new(contract_addr, snapshot_clone),
                 );
+                let out_journal = store.data().get_extension::<slots::Journal>().cloned();
+                let is_oof = store.data().out_of_fuel
+                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
+                    || msg.contains("all fuel consumed")
+                    || msg.contains("OutOfFuel");
+                return Ok((
+                    Err(format!("delegate-call trapped: {err}")),
+                    out_overlay,
+                    out_journal,
+                    fuel_used,
+                    is_oof,
+                    caller_storage_mode,
+                ));
             }
         };
 
         let exec_res: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
-            let instance = cached.instance_pre.instantiate_async(&mut store).await?;
             if let Ok(func) = instance
                 .get_typed_func::<(Vec<u8>,), (std::result::Result<Vec<u8>, String>,)>(
                     &mut store,
@@ -435,6 +512,11 @@ impl FortVm {
 
         let remaining = store.get_fuel().unwrap_or(0);
         let fuel_used = gas_limit.saturating_sub(remaining);
+        let effective_storage_mode = store
+            .data()
+            .get_extension::<ContractCallState>()
+            .map(|s| s.storage_mode)
+            .unwrap_or(child_storage_mode);
         let out_overlay = std::mem::replace(
             &mut store
                 .data_mut()
@@ -445,9 +527,9 @@ impl FortVm {
         );
         let out_journal = store.data().get_extension::<slots::Journal>().cloned();
 
-        match exec_res {
-            Ok(Ok(bytes)) => (Ok(bytes), out_overlay, out_journal, fuel_used, false),
-            Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false),
+        Ok(match exec_res {
+            Ok(Ok(bytes)) => (Ok(bytes), out_overlay, out_journal, fuel_used, false, effective_storage_mode),
+            Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false, caller_storage_mode),
             Err(err) => {
                 let is_oof = store.data().out_of_fuel
                     || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
@@ -459,9 +541,10 @@ impl FortVm {
                     out_journal,
                     fuel_used,
                     is_oof,
+                    caller_storage_mode,
                 )
             }
-        }
+        })
     }
 
     /// Executes a deployed contract deterministically in an isolated pooled Wasmtime slot,
@@ -489,6 +572,7 @@ impl FortVm {
         let overlay = TxOverlay::new_scoped(contract_addr, snapshot, access_scope, payout_budget);
 
         let vm_clone = self.clone();
+        let storage_mode = cached.storage_mode;
         let mut store = self
             .supervisor
             .build_chain_store(gas_limit, |state| {
@@ -498,6 +582,7 @@ impl FortVm {
                     delegate_depth: 0,
                     v8_features: self.v8_features,
                     vm_handle: Some(vm_clone),
+                    storage_mode,
                 });
                 if self.slot_storage {
                     state.insert_extension(slots::Journal::default());
@@ -731,5 +816,18 @@ mod tests {
             provider.get_storage(&Address([0x44; 32]), b"any").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn vm_c01_h03_semaphore_reserves_delegate_depth_and_stark_cap_matches_outer_seal() {
+        assert_eq!(MAX_STARK_PROOF_BYTES, 256 * 1024 + 256);
+        assert!(MAX_STARK_PROOF_BYTES >= 165_501);
+        let vm = FortVm::with_v8_defaults().unwrap();
+        assert_eq!(vm.state_fuel().emit_note_cost, 40_000);
+        // Top-level semaphore permits are capped so every concurrent top-level call
+        // has `MAX_DELEGATE_DEPTH + 1` exclusive pool slots reserved (`[VM-C01]`).
+        let permits = vm.slot_semaphore.available_permits();
+        assert!(permits >= 1);
+        assert!(permits * ((MAX_DELEGATE_DEPTH as usize) + 1) <= 1024);
     }
 }

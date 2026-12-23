@@ -396,9 +396,11 @@ fn build_real_fip107_response(kp: &PqKeypair, region_bytes: &[u8; 4096], reg_see
     }
     let tree = FullOctaryTree::from_regions(&regions);
     let comm_r = tree.root;
-    let region_indices = fort_node::derive_fip107_region_indices(&post_h("challenge", &reg_seed.to_le_bytes()), 63).unwrap();
+    let challenge_seed = post_h("challenge", &reg_seed.to_le_bytes());
+    let region_indices = fort_node::derive_fip107_region_indices(&challenge_seed, 63).unwrap();
     let mut body = vec![0u8; FIP107_BODY_BYTES];
     body[0] = 0x01;
+    body[117..149].copy_from_slice(&challenge_seed);
     for (q, &ri) in region_indices.iter().enumerate() {
         let sibs = tree.open_region_siblings(ri);
         let off = 149 + q * FIP107_OPENING_BYTES;
@@ -1054,9 +1056,10 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
     }
 
     let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-    let verify_drawn = |f: &std::fs::File, idxs: &[u32]| -> bool {
+    let verify_drawn = |f: &std::fs::File, seed: &[u8; 32], idxs: &[u32]| -> bool {
         let mut body = vec![0u8; FIP107_BODY_BYTES];
         body[0] = 0x01;
+        body[117..149].copy_from_slice(seed);
         let mut reg_arr = [0u32; 32];
         let mut buf = [0u8; REGION_BYTES];
         for q in 0..32 {
@@ -1086,7 +1089,7 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
             rf.read_exact_at(&mut tmp, (ri as u64) * (REGION_BYTES as u64)).unwrap();
         }
         read_lats.push(t0.elapsed().as_micros() as u64);
-        if ep <= 2 && !verify_drawn(&rf, &idxs) {
+        if ep <= 2 && !verify_drawn(&rf, &seed, &idxs) {
             healthy_fails += 1;
         }
     }
@@ -1119,7 +1122,7 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
         let seed = post_h("challenge", &ep.to_le_bytes());
         let idxs = draw_fip107_indices(&seed, 32, (NUM_REGIONS as u32) - 1);
         if idxs.iter().any(|&ri| corrupt_set.contains(&(ri as usize))) {
-            assert!(!verify_drawn(&rf2, &idxs), "corrupted region must fail octary comm_r opening");
+            assert!(!verify_drawn(&rf2, &seed, &idxs), "corrupted region must fail octary comm_r opening");
             detected = true;
             hit_epoch = Some(ep);
             break;
@@ -1540,14 +1543,53 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
     let reg_addr = blk6.receipts[0].deployed_contract.expect("deployed ArchiveRegistry");
     for n in [&r1, &r2, &observer] { n.apply_verified_block(blk6.clone()).await.unwrap(); }
 
+    // Initialize ArchiveRegistry constructor `init(tag32)` in block 7:
+    {
+        let i_anchor = leader.state_roots().unwrap().note_root;
+        let i_rec = leader.list_notes(1, 1).unwrap().into_iter().next().unwrap();
+        let i_note = alice.try_open_note(&i_rec.commitment, &i_rec.encrypted_note).unwrap();
+        let i_path = leader.provider().note_merkle_path(1).unwrap().unwrap();
+        let (i_dummy, i_nf1) = alice.dummy_spend().unwrap();
+        let (i_out0, i_enc0) = EncryptedNote::seal(&bob.payment_address(), 0, NATIVE_FORT_ASSET_ID, b"i").unwrap();
+        let (i_out1, i_enc1) = EncryptedNote::seal(&alice.payment_address(), i_note.value - 200_000_000, NATIVE_FORT_ASSET_ID, b"c").unwrap();
+        let i_vb = random_bytes::<32>().unwrap();
+        let registrar_tag = alice.derive_caller_tag(&reg_addr, None);
+        let mut i_payload = Vec::with_capacity(36);
+        i_payload.extend_from_slice(&fort_crypto::fip4_selector("init(tag32)"));
+        i_payload.extend_from_slice(&registrar_tag);
+        let init_key = fort_node::StateKey { contract: reg_addr, key: b"for:sys:init".to_vec() };
+        let reg_var_key = fort_node::StateKey { contract: reg_addr, key: b"for:v:registrar".to_vec() };
+        let i_body = TxBody {
+            chain_id, gas_limit: 4_000_000, gas_price: 10,
+            read_set: vec![init_key.clone()],
+            write_set: vec![init_key, reg_var_key],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root: i_anchor, nullifiers: vec![alice.nullifier_for(&i_note), i_nf1],
+                output_commitments: vec![i_out0.commitment(), i_out1.commitment()],
+                encrypted_notes: vec![i_enc0, i_enc1],
+                attached_value_commitment: compute_value_commitment(0, &i_vb),
+                disclosed_value: None, fee: 200_000_000,
+                caller_tag: registrar_tag,
+                target_contract: Some(reg_addr), deploy_salt: None, payload: i_payload, fee_sponsor: None,
+            }),
+        };
+        let i_pi = i_body.shielded_public_inputs(genesis).unwrap();
+        let i_proof = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(i_note, i_path), i_dummy], &[i_out0, i_out1], 0, &i_vb, None, &i_pi).unwrap();
+        leader.submit_tx(TxEnvelope { body: i_body, witness: TxWitness::Shielded(i_proof) }).unwrap();
+        let blk7_init = leader.produce_block_now().await.unwrap();
+        assert_eq!(blk7_init.header.height, 7);
+        assert!(blk7_init.receipts[0].success, "ArchiveRegistry init failed: {:?}", blk7_init.receipts[0]);
+        for n in [&r1, &r2, &observer] { n.apply_verified_block(blk7_init.clone()).await.unwrap(); }
+    }
+
     let seg_key32 = sha3_256(b"fort:fip108:seg:1-5:r10");
     let mut reg_key = b"for:m:manifests:".to_vec();
     reg_key.extend_from_slice(&seg_key32);
-    // Invoke registerSegment(bytes32,bytes32) in block 7 with explicit access lists:
+    // Invoke registerSegment(bytes32,bytes32) in block 8 with explicit access lists:
     let c_anchor = leader.state_roots().unwrap().note_root;
-    let c_rec = leader.list_notes(1, 1).unwrap().into_iter().next().unwrap();
+    let c_rec = leader.list_notes(2, 1).unwrap().into_iter().next().unwrap();
     let c_note = alice.try_open_note(&c_rec.commitment, &c_rec.encrypted_note).unwrap();
-    let c_path = leader.provider().note_merkle_path(1).unwrap().unwrap();
+    let c_path = leader.provider().note_merkle_path(2).unwrap().unwrap();
     let (c_dummy, c_nf1) = alice.dummy_spend().unwrap();
     let (c_out0, c_enc0) = EncryptedNote::seal(&bob.payment_address(), 0, NATIVE_FORT_ASSET_ID, b"r").unwrap();
     let (c_out1, c_enc1) = EncryptedNote::seal(&alice.payment_address(), c_note.value - 200_000_000, NATIVE_FORT_ASSET_ID, b"c").unwrap();
@@ -1556,9 +1598,10 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
     c_payload.extend_from_slice(&fort_crypto::fip4_selector("registerSegment(bytes32,bytes32)"));
     c_payload.extend_from_slice(&seg_key32);
     c_payload.extend_from_slice(&manifest_digest);
+    let reg_var_key = fort_node::StateKey { contract: reg_addr, key: b"for:v:registrar".to_vec() };
     let sk = fort_node::StateKey { contract: reg_addr, key: reg_key.clone() };
     let c_body = TxBody {
-        chain_id, gas_limit: 4_000_000, gas_price: 10, read_set: vec![sk.clone()], write_set: vec![sk],
+        chain_id, gas_limit: 4_000_000, gas_price: 10, read_set: vec![reg_var_key, sk.clone()], write_set: vec![sk],
         kind: TxKind::Shielded(ShieldedTxBody {
             anchor_root: c_anchor, nullifiers: vec![alice.nullifier_for(&c_note), c_nf1],
             output_commitments: vec![c_out0.commitment(), c_out1.commitment()],
@@ -1573,18 +1616,18 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
     let c_proof = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(c_note, c_path), c_dummy], &[c_out0, c_out1], 0, &c_vb, None, &c_pi).unwrap();
     leader.submit_tx(TxEnvelope { body: c_body, witness: TxWitness::Shielded(c_proof) }).unwrap();
     let blk7 = leader.produce_block_now().await.unwrap();
-    assert_eq!(blk7.header.height, 7);
-    assert!(blk7.receipts[0].success);
+    assert_eq!(blk7.header.height, 8);
+    assert!(blk7.receipts[0].success, "registerSegment failed: {:?}", blk7.receipts[0]);
     for n in [&r1, &r2, &observer] { n.apply_verified_block(blk7.clone()).await.unwrap(); }
     assert_eq!(observer.state_roots().unwrap(), leader.state_roots().unwrap());
     let reg_acct = observer.provider().get_account(&reg_addr).unwrap().unwrap();
     let votes6 = vec![leader.signed_checkpoint().unwrap(), r1.signed_checkpoint().unwrap(), r2.signed_checkpoint().unwrap()];
     let cert_reg6 = FinalityCertificate {
-        chain_id, genesis_hash: genesis, height: 7, block_hash: votes6[0].block_hash,
+        chain_id, genesis_hash: genesis, height: 8, block_hash: votes6[0].block_hash,
         roots: votes6[0].roots, manifest_hash: votes6[0].manifest_hash, attestations: votes6,
     };
 
-    // Build genuine 2-level SMT proofs directly from observer's replayed state at height 7
+    // Build genuine 2-level SMT proofs directly from observer's replayed state at height 8
     let storage_proof = observer.provider().prove_storage_smt(&reg_addr, &reg_key).unwrap().unwrap();
     let account_proof = observer.provider().prove_account_smt(&reg_addr).unwrap().unwrap();
 
@@ -1612,22 +1655,23 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
         }],
     };
 
-    // Fresh client verifies using ONLY (roster, chain_id, genesis, 2, cert_reg6, resp)!
-    assert_eq!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &resp), Ok(manifest_digest));
+    // Fresh client verifies using ONLY (roster, chain_id, genesis, 2, reg_addr, key, cert_reg6, resp)!
+    assert_eq!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&resp.manifest_storage_key), &cert_reg6, &resp), Ok(manifest_digest));
 
-    // 6 negative tamper tests (including circular seg_ckpt == reg_height!)
-    let mut bad_circ = resp.clone(); bad_circ.manifest_body = mk_manifest(5, 7);
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_circ).is_err());
+    // 7 negative tamper tests (including circular seg_ckpt == reg_height and spoofed registry address!)
+    let mut bad_circ = resp.clone(); bad_circ.manifest_body = mk_manifest(5, 8);
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&resp.manifest_storage_key), &cert_reg6, &bad_circ).is_err());
     let mut bad_prov = resp.clone(); bad_prov.provider = providers[6];
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_prov).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&resp.manifest_storage_key), &cert_reg6, &bad_prov).is_err());
     let mut bad_sh = resp.clone(); bad_sh.shard_index = 8;
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_sh).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&resp.manifest_storage_key), &cert_reg6, &bad_sh).is_err());
     let mut bad_off = resp.clone(); bad_off.sector_offset += 1;
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_off).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&resp.manifest_storage_key), &cert_reg6, &bad_off).is_err());
     let mut bad_acct = resp.clone(); bad_acct.registry_account.nonce += 1;
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_acct).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&resp.manifest_storage_key), &cert_reg6, &bad_acct).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, Address([0xEE; 32]), Some(&resp.manifest_storage_key), &cert_reg6, &resp).is_err());
     let mut bad_bytes = resp; bad_bytes.requested_bytes[0] ^= 0xFF;
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_bytes).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&bad_bytes.manifest_storage_key), &cert_reg6, &bad_bytes).is_err());
     println!("[V045-A11] PASS: real blocks 1..=5 -> seg_ckpt(5) -> registered in real block 6 -> fresh-client 2-level SMT verified; 6 tampers incl. circular rejected");
 }
 

@@ -22,12 +22,20 @@ pub const PROTOCOL_VERSION_V7_DRAFT_SPONSORED: u32 = 7;
 /// FIP-114 Level 1 host ZK primitives, FIP-1967 proxy `delegate-call`, and Proof Network seals.
 pub const PROTOCOL_VERSION_V8_050_KOALA: u32 = 8;
 
+pub const DEFAULT_MAX_TXS_PER_BLOCK: usize = 1024;
+
+fn default_max_txs_per_block() -> usize {
+    DEFAULT_MAX_TXS_PER_BLOCK
+}
+
 /// Consensus-critical parameters resolved deterministically BEFORE executing a block (`[U-02]`, `[P1-10]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolParams {
     pub protocol_version: u32,
     pub max_tx_gas: u64,
     pub max_block_gas: u64,
+    #[serde(default = "default_max_txs_per_block")]
+    pub max_txs_per_block: usize,
     pub min_base_fee: u128,
     /// When `true`, blocks MUST reject mock shielded proofs (production / shared-network gate — `[P0-01]`).
     pub require_stark_proofs: bool,
@@ -67,6 +75,7 @@ impl ProtocolParams {
             protocol_version: PROTOCOL_VERSION_V1,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
             min_base_fee: 10,
             require_stark_proofs: false,
             shielded_only: false,
@@ -80,6 +89,7 @@ impl ProtocolParams {
             protocol_version: PROTOCOL_VERSION_V2_TESTNET,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
             min_base_fee: 10,
             require_stark_proofs: false,
             shielded_only: false,
@@ -93,6 +103,7 @@ impl ProtocolParams {
             protocol_version: PROTOCOL_VERSION_V3_020,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: false,
@@ -106,6 +117,7 @@ impl ProtocolParams {
             protocol_version: PROTOCOL_VERSION_V4_030,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: false,
@@ -119,6 +131,7 @@ impl ProtocolParams {
             protocol_version: PROTOCOL_VERSION_V5_040,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: true,
@@ -132,6 +145,7 @@ impl ProtocolParams {
             protocol_version: PROTOCOL_VERSION_V6_042,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: true,
@@ -166,6 +180,7 @@ impl ProtocolParams {
             protocol_version: PROTOCOL_VERSION_V7_DRAFT_SPONSORED,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: true,
@@ -180,6 +195,7 @@ impl ProtocolParams {
             protocol_version: PROTOCOL_VERSION_V8_050_KOALA,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: true,
@@ -458,8 +474,9 @@ impl ProtocolSchedule {
         if recent_headers.is_empty() || quorum_den == 0 || quorum_num == 0 {
             return false;
         }
-        let trusted_set: Option<HashSet<Address>> =
-            trusted_validators.map(|vs| vs.iter().copied().collect());
+        let trusted_set: Option<HashSet<Address>> = trusted_validators
+            .filter(|vs| !vs.is_empty())
+            .map(|vs| vs.iter().copied().collect());
         let mut distinct_voters: HashSet<Address> = HashSet::new();
         let mut distinct_all: HashSet<Address> = HashSet::new();
 
@@ -475,8 +492,8 @@ impl ProtocolSchedule {
             }
         }
 
-        let total = match trusted_validators {
-            Some(vs) if !vs.is_empty() => vs.len() as u128,
+        let total = match trusted_set {
+            Some(ref set) if !set.is_empty() => set.len() as u128,
             _ => distinct_all.len() as u128,
         };
         if total == 0 {
@@ -606,5 +623,47 @@ mod deployment_limits {
         input.resize(MAX_DEPLOY_CODE_BYTES, 0);
         let err = fort_vm::check_deploy_code_size(&input).unwrap_err();
         assert!(err.to_string().contains("wrapped contract"));
+    }
+
+    #[test]
+    fn node_l01_signaling_quorum_deduplicates_trusted_validators() {
+        use super::ProtocolSchedule;
+        use crate::types::BlockHeader;
+        use fort_crypto::{Address, SigAlg};
+
+        let a = Address([1u8; 32]);
+        let b = Address([2u8; 32]);
+        let c = Address([3u8; 32]);
+        let mk_hdr = |proposer: Address| BlockHeader {
+            chain_id: 4314,
+            protocol_version: 8,
+            upgrade_signal: Some(9),
+            height: 1,
+            timestamp_ms: 1,
+            parent_hash: [0; 32],
+            state_root: [0; 32],
+            accounts_root: [0; 32],
+            note_root: [0; 32],
+            nullifier_root: [0; 32],
+            txs_root: [0; 32],
+            witness_root: [0; 32],
+            receipts_root: [0; 32],
+            base_fee_burned: 0,
+            priority_tips: 0,
+            proposer,
+            proposer_sig_alg: SigAlg::MlDsa65,
+            proposer_pubkey: vec![],
+            proposer_sig: vec![],
+        };
+        // Duplicate `a` in trusted_validators slice must still treat unique roster size as 3 (so 2/3 = 2 votes!).
+        let dup_roster = [a, a, b, c];
+        let headers = [mk_hdr(a), mk_hdr(b)];
+        assert!(ProtocolSchedule::signaling_quorum_reached(
+            &headers,
+            9,
+            Some(&dup_roster),
+            2,
+            3
+        ));
     }
 }

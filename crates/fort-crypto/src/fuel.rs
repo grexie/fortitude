@@ -7,7 +7,7 @@ fn default_poseidon2_per_perm() -> u64 {
     90
 }
 fn default_verify_stark_base() -> u64 {
-    45_000
+    65_000
 }
 fn default_verify_stark_per_kib() -> u64 {
     500
@@ -59,7 +59,7 @@ impl Default for PqFuelSchedule {
             ml_dsa_87_verify: 28_000,
             slh_dsa_verify: 85_000,
             verify_note_commitment: 600,
-            shielded_proof_verify: 24_000,
+            shielded_proof_verify: 75_000,
             poseidon2_base: default_poseidon2_base(),
             poseidon2_per_perm: default_poseidon2_per_perm(),
             verify_stark_base: default_verify_stark_base(),
@@ -71,13 +71,13 @@ impl Default for PqFuelSchedule {
 
 impl PqFuelSchedule {
     pub fn sha3_256_cost(&self, len: usize) -> u64 {
-        let kib = ((len + 1023) / 1024) as u64;
+        let kib = len.div_ceil(1024) as u64;
         self.sha3_256_base
             .saturating_add(kib.saturating_mul(self.sha3_256_per_kib))
     }
 
     pub fn blake3_cost(&self, len: usize) -> u64 {
-        let kib = ((len + 1023) / 1024) as u64;
+        let kib = len.div_ceil(1024) as u64;
         self.blake3_base
             .saturating_add(kib.saturating_mul(self.blake3_per_kib))
     }
@@ -97,7 +97,7 @@ impl PqFuelSchedule {
 
     /// Deterministic fuel cost for `verify-stark(verifier_id, proof, public_inputs)`.
     pub fn verify_stark_cost(&self, total_bytes: usize) -> u64 {
-        let kib = ((total_bytes + 1023) / 1024) as u64;
+        let kib = total_bytes.div_ceil(1024) as u64;
         self.verify_stark_base
             .saturating_add(kib.saturating_mul(self.verify_stark_per_kib))
     }

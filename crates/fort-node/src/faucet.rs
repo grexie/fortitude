@@ -278,12 +278,72 @@ impl TestnetFaucet {
         self.dispense(client_ip, req.recipient()?, None).await
     }
 
+    /// Finds the newest unspent shielded treasury note owned by `faucet_wallet` with `value >= min_value`
+    /// by binary-searching the latest leaf index and paginating backwards in bounded chunks (`[NODE-M07]`),
+    /// avoiding any 100,000-note ceiling as the chain grows.
+    fn select_unspent_treasury_note(
+        &self,
+        faucet_wallet: &ShieldedWallet,
+        min_value: u128,
+    ) -> Result<(u64, fort_crypto::ShieldedNote, [u8; 32])> {
+        const PAGE: u64 = 1000;
+        if self.node.list_notes(0, 1)?.is_empty() {
+            return Err(anyhow!(
+                "shielded faucet treasury note currently settling; retry in 1 second"
+            ));
+        }
+        // Exponential + binary search for the highest leaf_index present in O(log N) indexed queries.
+        let mut lo = 0u64;
+        let mut hi = 1u64;
+        while !self.node.list_notes(hi, 1)?.is_empty() {
+            lo = hi;
+            hi = hi.saturating_mul(2);
+            if hi == u64::MAX {
+                break;
+            }
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.node.list_notes(mid, 1)?.is_empty() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let mut page_end = lo.saturating_add(1);
+        while page_end > 0 {
+            let page_start = page_end.saturating_sub(PAGE);
+            let limit = (page_end - page_start) as usize;
+            let notes = self.node.list_notes(page_start, limit)?;
+            for rec in notes.iter().rev() {
+                if let Some(note) =
+                    faucet_wallet.try_open_note(&rec.commitment, &rec.encrypted_note)
+                {
+                    let nf = faucet_wallet.nullifier_for(&note);
+                    if note.value >= min_value && !self.node.provider().has_nullifier(&nf)? {
+                        return Ok((rec.leaf_index, note, nf));
+                    }
+                }
+            }
+            page_end = page_start;
+        }
+        Err(anyhow!(
+            "shielded faucet treasury note currently settling; retry in 1 second"
+        ))
+    }
+
     async fn dispense(&self, client_ip: &str, recipient: Recipient, permit: Option<gist::Permit>) -> Result<FaucetResponse> {
         if matches!(recipient, Recipient::Token(_)) && self.cfg.fir1_contract.is_none() {
             return Err(anyhow!("FRC-20 testnet token contract is not configured on this node"));
         }
-        let [ip,target] = recipient.keys(client_ip);
-        self.check_and_record_cooldown(ip,target)?;
+        let [ip, target] = recipient.keys(client_ip);
+        // Check cooldown BEFORE scanning/locking, but record it ONLY after note selection succeeds (`[NODE-M07]`)!
+        available(
+            &self.cooldowns.lock().unwrap(),
+            &[ip.clone(), target.clone()],
+            Instant::now(),
+            self.cfg.cooldown,
+        )?;
         match recipient {
             Recipient::Native(pay_addr) => {
 
@@ -297,29 +357,18 @@ impl TestnetFaucet {
                 let faucet_wallet = ShieldedWallet::from_master_seed(&seed32)?;
 
                 let _guard = self.nonce_lock.lock().await;
-                let notes = self.node.list_notes(0, 100_000)?;
                 let fee: u128 = 5_000_000;
                 let needed = self.cfg.fort_drip_amount.saturating_add(fee);
-
-                let mut chosen: Option<(u64, fort_crypto::ShieldedNote, [u8; 32])> = None;
-                for rec in notes.iter().rev() {
-                    if let Some(note) = faucet_wallet.try_open_note(&rec.commitment, &rec.encrypted_note) {
-                        let nf = faucet_wallet.nullifier_for(&note);
-                        if note.value >= needed && !self.node.provider().has_nullifier(&nf)? {
-                            chosen = Some((rec.leaf_index, note, nf));
-                            break;
-                        }
-                    }
-                }
-                let (leaf_idx, spend_note, nf0) = chosen.ok_or_else(|| {
-                    anyhow!("shielded faucet treasury note currently settling; retry in 1 second")
-                })?;
+                let (leaf_idx, spend_note, nf0) =
+                    self.select_unspent_treasury_note(&faucet_wallet, needed)?;
 
                 let merkle_path = self
                     .node
                     .note_merkle_path(leaf_idx)?
                     .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
-                let anchor_root = self.node.state_roots()?.note_root;
+                // Derive anchor_root directly from `(merkle_path, commitment)` to avoid block-commit race (`[NODE-M07]`).
+                let anchor_root = merkle_path.compute_root(&spend_note.commitment());
+                self.check_and_record_cooldown(ip, target)?;
                 let change = spend_note.value - needed;
 
                 let (out_recip, enc_recip) = EncryptedNote::seal(
@@ -411,27 +460,21 @@ impl TestnetFaucet {
                 let faucet_wallet = ShieldedWallet::from_master_seed(&seed32)?;
 
                 let _guard = self.nonce_lock.lock().await;
-                let notes = self.node.list_notes(0, 100_000)?;
-                let fee: u128 = 20_000_000;
-                let mut chosen: Option<(u64, fort_crypto::ShieldedNote, [u8; 32])> = None;
-                for rec in notes.iter().rev() {
-                    if let Some(note) = faucet_wallet.try_open_note(&rec.commitment, &rec.encrypted_note) {
-                        let nf = faucet_wallet.nullifier_for(&note);
-                        if note.value >= fee && !self.node.provider().has_nullifier(&nf)? {
-                            chosen = Some((rec.leaf_index, note, nf));
-                            break;
-                        }
-                    }
+                let caller_tag = faucet_wallet.derive_caller_tag(&contract, None);
+                // The deployed token treats self transfers as successful no-ops.
+                if caller_tag == owner_tag {
+                    return Err(FaucetRejection::Invalid("Choose a different tFRC20 recipient").into());
                 }
-                let (leaf_idx, spend_note, nf0) = chosen.ok_or_else(|| {
-                    anyhow!("shielded faucet treasury note currently settling; retry in 1 second")
-                })?;
+                let fee: u128 = 20_000_000;
+                let (leaf_idx, spend_note, nf0) =
+                    self.select_unspent_treasury_note(&faucet_wallet, fee)?;
 
                 let merkle_path = self
                     .node
                     .note_merkle_path(leaf_idx)?
                     .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
-                let anchor_root = self.node.state_roots()?.note_root;
+                let anchor_root = merkle_path.compute_root(&spend_note.commitment());
+                self.check_and_record_cooldown(ip, target)?;
                 let change = spend_note.value - fee;
                 let (out_change, enc_change) = if change > 0 {
                     EncryptedNote::seal(
@@ -447,11 +490,6 @@ impl TestnetFaucet {
                 let (dummy_sw, nf1) = faucet_wallet.dummy_spend()?;
                 let val_blinding = random_bytes::<32>()?;
                 let val_cm = compute_value_commitment(0, &val_blinding);
-                let caller_tag = faucet_wallet.derive_caller_tag(&contract, None);
-                // The deployed token treats self transfers as successful no-ops.
-                if caller_tag == owner_tag {
-                    return Err(FaucetRejection::Invalid("Choose a different tFRC20 recipient").into());
-                }
 
                 let body = TxBody {
                     chain_id: self.node.chain_id(),

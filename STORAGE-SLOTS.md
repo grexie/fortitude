@@ -1,12 +1,12 @@
-# Contract storage for draft V7
+# Contract storage for Protocol V7/V8 (Active on Chain 4314)
 
 A token holder occupies its own entry. Adding a holder never enlarges deployed code. The 65,536-byte deployment check covers the submitted artifact and wrapped component. It places no quota on holders, mappings or accumulated state. Each call must fit the transaction fuel budget and declared access scope.
 
 ## Version and compatibility
 
-The block's protocol schedule selects the VM interface for proposal, verified import, replay and local calls. The compiled cache separates pre-V7 instances. Chain 4080 V6 remains on its existing interface. V7 adds the opt-in Wasm import `solid:chain-state/slots@0.1.0` defined in [chain-state.wit](wit/deps/chain-state/chain-state.wit). A slot component cannot simultaneously import the legacy key-value API. Legacy Wasm, including existing Forlica outputs, retains its original keys, byte order, limits and fuel accounting. No existing token balance or treasury is rewritten.
+The block's protocol schedule selects the VM interface for proposal, verified import, replay and local calls. The compiled cache separates pre-V7 instances. Historical retired Chain 4080 V6 remained on its legacy interface; active Chain 4314 (Protocol V8, `v0.5.1`) enables the opt-in Wasm import `solid:chain-state/slots@0.1.0` defined in [chain-state.wit](wit/deps/chain-state/chain-state.wit). A slot component cannot simultaneously import the legacy key-value API (nor cross-mode `delegate-call` between `kv` and `slots`). Legacy Wasm, including existing Forlica outputs, retains its original keys, byte order, limits and fuel accounting. No existing token balance or treasury is rewritten.
 
-This implements persistent storage semantics within Fortitude's single-contract Wasm call frame. It does not provide an EVM bytecode interpreter, Ethereum RPC compatibility, a Solidity compiler, nested call semantics or a change to Fortitude's state commitments. Forlica now has an explicit V7 target. Compile new deployments with `--storage slots --layout layout.json` and review the field types and offsets. Keep the default legacy target on Chain 4080. Wallet simulation, explicit migration, independent conformance and cost tests precede any live protocol activation.
+This implements persistent storage semantics within Fortitude's Wasm call frame (alongside active V8 `FIP-1967` homogeneous `delegate-call`). It does not provide an EVM bytecode interpreter, Ethereum RPC compatibility, a Solidity compiler, arbitrary cross-contract calls or a change to Fortitude's state commitments. Forlica supports `--storage slots --layout layout.json` for active V7/V8 deployments on Chain 4314; review field types and offsets carefully before deployment, and keep `--storage legacy` only when reproducing legacy KV contract bytecode.
 
 ## Slot layout
 

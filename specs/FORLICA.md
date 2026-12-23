@@ -11,7 +11,7 @@
 **Forlica** is a Solidity-familiar, statically typed, strictly integer-only smart contract language engineered specifically for the **Fortitude (`FORT`)** Solid Wasm runtime. Its standalone compiler **`forc`** compiles `.for` source files directly into validated WASI Preview 2 `.wasm` components and `.solid` envelopes — with **zero floating-point opcodes** and **zero external toolchain dependencies** (`rustc` is not required).
 
 ## 2. Type System (Deterministic Integer-Only)
-All numeric types align 1-for-1 with `solid:crypto/types` and `FIP-4`:
+All numeric types align 1-for-1 with `solid:crypto-pq/types` and `FIP-4`:
 
 | Forlica Type | Canonical FIP-4 Type | Wire Encoding | Notes |
 |---|---|---|---|
@@ -34,6 +34,9 @@ Floating-point literals (`1.5`) and floating-point types (`f32`, `f64`, `float`,
 - `block.timestamp` (`uint64`): Maps to `solid:chain-ctx/context::block-timestamp()`.
 - `gasleft()` (`uint64`): Maps to `solid:chain-ctx/context::gas-remaining()`.
 - `sha3(x)` (`bytes32`): Maps to `solid:crypto-pq/primitives::sha3256(x)`.
+- `crypto.poseidon2(x)` / `crypto.poseidon2Compress(l, r)` (`bytes32`): Active `FIP-114` Level 1 KoalaBear width-16 Poseidon2 algebraic hash & 2-to-1 compression (`solid:crypto-pq/primitives::poseidon2-hash` / `poseidon2-compress`).
+- `zk.verify(verifier_id, proof, public_inputs)` (`bool`): Active `FIP-114` Level 1 host Plonky3 STARK verification (`solid:crypto-pq/primitives::verify-stark`).
+- `msg.attachedCommitment` (`bytes32`), `msg.hasDisclosedValue` (`bool`), `msg.disclosedValue` (`uint128`): Shielded call value context accessors.
 - `require(cond, "reason")` / `revert("reason")`: Atomically rolls back storage writes and pending events and returns `Err("reason")`.
 - **Automatic FRC-165 Introspection:** Declaring `contract MyToken is IFRC20, IFRC165` automatically synthesizes `supportsInterface(bytes4)` (`0x80ada41b`) returning `true` for `0x80ada41b` and every declared interface's exact XOR ID (e.g. `0xb03c3088`).
 
@@ -54,7 +57,7 @@ forc abi examples/forlica/FRC20.for
 
 ## 5. Storage targets
 
-Chain 4080 runs V6. Use the default `--storage legacy` to reproduce deployed bytecode and the existing FRC-20 and FIP-108 key layouts. The following command builds a **new draft V7 contract** for isolated testing.
+Active Chain `4314` (`v0.5.1`) runs Protocol V8 with both `--storage legacy` (`solid:chain-state/kv@0.1.0`) and `--storage slots` (`solid:chain-state/slots@0.1.0`) enabled (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **Protocol V7/V8 slots contract** as follows:
 
 ```bash
 forc build examples/forlica/FRC20.for --storage slots --layout frc20.layout.json \

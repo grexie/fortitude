@@ -4,18 +4,39 @@ use crate::ast::*;
 use crate::lexer::{tokenize, Token, TokenKind};
 use anyhow::{anyhow, bail, Result};
 
+/// Maximum recursive nesting depth for types, blocks, statements, and expressions (`[VM-L01]`).
+const MAX_PARSE_DEPTH: usize = 128;
+
 pub fn parse(src: &str) -> Result<SourceUnit> {
     let tokens = tokenize(src)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_unit()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            let t = self.peek();
+            let line = t.line;
+            let col = t.col;
+            self.depth -= 1;
+            bail!("line {line}:{col}: maximum nesting depth ({MAX_PARSE_DEPTH}) exceeded");
+        }
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
@@ -491,6 +512,10 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<Type> {
+        self.with_depth(|p| p.parse_type_inner())
+    }
+
+    fn parse_type_inner(&mut self) -> Result<Type> {
         if *self.peek_kind() == TokenKind::Mapping {
             self.bump();
             self.expect(&TokenKind::LParen)?;
@@ -516,13 +541,15 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>> {
-        self.expect(&TokenKind::LBrace)?;
-        let mut stmts = Vec::new();
-        while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
-            stmts.push(self.parse_stmt()?);
-        }
-        self.expect(&TokenKind::RBrace)?;
-        Ok(stmts)
+        self.with_depth(|p| {
+            p.expect(&TokenKind::LBrace)?;
+            let mut stmts = Vec::new();
+            while *p.peek_kind() != TokenKind::RBrace && *p.peek_kind() != TokenKind::Eof {
+                stmts.push(p.parse_stmt()?);
+            }
+            p.expect(&TokenKind::RBrace)?;
+            Ok(stmts)
+        })
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
@@ -663,7 +690,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_or()
+        self.with_depth(|p| p.parse_or())
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
@@ -794,23 +821,23 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
-        match self.peek_kind() {
+        self.with_depth(|p| match p.peek_kind() {
             TokenKind::Bang => {
-                self.bump();
+                p.bump();
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
-                    expr: Box::new(self.parse_unary()?),
+                    expr: Box::new(p.parse_unary()?),
                 })
             }
             TokenKind::Minus => {
-                self.bump();
+                p.bump();
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
-                    expr: Box::new(self.parse_unary()?),
+                    expr: Box::new(p.parse_unary()?),
                 })
             }
-            _ => self.parse_postfix(),
-        }
+            _ => p.parse_postfix(),
+        })
     }
 
     fn parse_postfix(&mut self) -> Result<Expr> {

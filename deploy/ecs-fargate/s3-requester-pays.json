@@ -7,8 +7,8 @@
       "Principal": "*",
       "Action": ["s3:GetObject", "s3:ListBucket"],
       "Resource": [
-        "arn:aws:s3:::fortitude-testnet-v0-1-2-archive",
-        "arn:aws:s3:::fortitude-testnet-v0-1-2-archive/*"
+        "arn:aws:s3:::fortitude-testnet-v0-5-1-archive",
+        "arn:aws:s3:::fortitude-testnet-v0-5-1-archive/*"
       ]
     }
   ]

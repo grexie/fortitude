@@ -1,9 +1,15 @@
 # syntax=docker/dockerfile:1
-# Ultra-slim multi-stage build for Fortitude v0.5.0 ECS Fargate nodes (root validator & public RPC/faucet)
+# Ultra-slim multi-stage build for Fortitude v0.5.1 ECS Fargate nodes (root validator & public RPC/faucet)
+# Release CI MUST pass pinned immutable digests via --build-arg RUST_BUILDER_IMAGE=... and RUNTIME_BASE_IMAGE=... (`[NODE-M08]`).
 
-FROM rust:1-bookworm AS builder
+ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm
+ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_BUILDER_IMAGE} AS builder
 ARG FORT_GIT_SHA=unknown
+ARG CARGO_BUILD_JOBS=2
 ENV FORT_GIT_SHA=${FORT_GIT_SHA}
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /src
 
 # Copy Fortitude workspace and upstream Solid dependency
@@ -13,9 +19,9 @@ COPY solid-wasm ./solid-wasm
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     rustup target add wasm32-wasip2 && \
     (cd /src/fort/examples/fir1-token && cargo build --target wasm32-wasip2 --release) && \
-    cargo build --manifest-path /src/fort/Cargo.toml --release -p fort-cli
+    cargo build --manifest-path /src/fort/Cargo.toml --release -p fort-cli -j "${CARGO_BUILD_JOBS}"
 
-FROM debian:bookworm-slim
+FROM ${RUNTIME_BASE_IMAGE}
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl awscli && \
     rm -rf /var/lib/apt/lists/* && \

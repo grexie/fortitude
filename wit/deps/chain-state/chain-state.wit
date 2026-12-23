@@ -10,7 +10,7 @@ interface kv {
     delete: func(key: list<u8>);
 }
 
-/// Draft V7. Keys, fixed values and mapping inputs are exactly 32 bytes.
+/// Active in Protocol V7/V8 (Chain 4314). Keys, fixed values and mapping inputs are exactly 32 bytes.
 /// Slot keys are contract-local. Integer words use big-endian byte order.
 interface slots {
     load: func(key: list<u8>) -> list<u8>;

@@ -104,7 +104,7 @@ fn main() {
     let simd = detect_cpu_simd();
     let model = cpu_model();
     eprintln!(
-        "=== Fortitude v0.5.0 KoalaBear + Poseidon2 AWS Benchmark ({} / {} / compiled={} / runtime={} / {} vCPUs) ===",
+        "=== Fortitude v0.5.1 KoalaBear + Poseidon2 AWS Benchmark ({} / {} / compiled={} / runtime={} / {} vCPUs) ===",
         model, simd.arch, simd.compiled_simd, simd.runtime_simd, simd.logical_cpus
     );
 

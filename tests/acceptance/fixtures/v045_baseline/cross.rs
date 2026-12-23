@@ -279,7 +279,7 @@ async fn archive_interop_and_replay() {
     };
 
 
-    assert_eq!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &resp), Ok(manifest_digest));
+    assert_eq!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&resp.manifest_storage_key), &cert_reg6, &resp), Ok(manifest_digest));
     let ch = &resp.chunks[0];
     let sample=serde_json::json!({
         "roster": roster, "chain":chain_id,"genesis":genesis,"cert":cert_reg6,

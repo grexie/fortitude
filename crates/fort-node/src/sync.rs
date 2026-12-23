@@ -36,7 +36,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore};
 
 const PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DELTA_BLOCKS: usize = 64;
+const MAX_CONCURRENT_SNAPSHOT_EXPORTS: usize = 2;
 
 /// Validator-signed canonical consensus checkpoint committing to live state roots, protocol version,
 /// and immutable `manifest_hash` covering code blobs, encrypted notes, note-root history & fee state (`[P0-04]`).
@@ -231,6 +233,7 @@ pub async fn start_sync_server_with_upstream(
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let conn_sem = Arc::new(Semaphore::new(max_connections.max(16)));
+    let snapshot_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SNAPSHOT_EXPORTS));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let upstream = Arc::new(upstream_leader_peers);
     // Opt-in isolated drill observation pipeline (`[A10]`): STRICTLY DISABLED by default on Chain 4080!
@@ -249,7 +252,7 @@ pub async fn start_sync_server_with_upstream(
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 res = listener.accept() => {
-                    let (stream, _peer) = match res {
+                    let (stream, peer) = match res {
                         Ok(v) => v,
                         Err(e) => {
                             tracing::warn!("sync accept error: {e}");
@@ -264,13 +267,15 @@ pub async fn start_sync_server_with_upstream(
                     let node_c = node.clone();
                     let up_c = upstream.clone();
                     let pipe_c = post_pipe.clone();
+                    let snap_c = snapshot_sem.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let node = node_c.clone();
                             let up = up_c.clone();
                             let pipe = pipe_c.clone();
-                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, node, up, pipe).await) }
+                            let snap = snap_c.clone();
+                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, peer, node, up, pipe, snap).await) }
                         });
                         let mut builder = http1::Builder::new();
                         builder.timer(hyper_util::rt::TokioTimer::new());
@@ -289,11 +294,40 @@ pub async fn start_sync_server_with_upstream(
     })
 }
 
+async fn read_sync_body(
+    body: Incoming,
+    limit: usize,
+    too_large_msg: &str,
+) -> std::result::Result<Bytes, Response<Full<Bytes>>> {
+    match tokio::time::timeout(SYNC_BODY_READ_TIMEOUT, Limited::new(body, limit).collect()).await {
+        Ok(Ok(c)) => Ok(c.to_bytes()),
+        Ok(Err(e)) => {
+            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                Err(json_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": too_large_msg }),
+                ))
+            } else {
+                Err(json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sync body read failed: {e}") }),
+                ))
+            }
+        }
+        Err(_) => Err(json_resp(
+            StatusCode::REQUEST_TIMEOUT,
+            json!({ "error": "sync request body timed out" }),
+        )),
+    }
+}
+
 async fn handle_sync_req(
     req: Request<Incoming>,
+    peer: SocketAddr,
     node: FortNode,
     upstream_leader_peers: Arc<Vec<String>>,
     post_pipe: Option<Arc<crate::post_pipeline::PostAuditPipeline>>,
+    snapshot_sem: Arc<Semaphore>,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -438,14 +472,15 @@ async fn handle_sync_req(
     }
 
     if method == Method::POST && path == "/sync/certificates/import" {
-        let body = match Limited::new(req.into_body(), 4 * 1024 * 1024).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return json_resp(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": "certificate import payload too large" }),
-                );
-            }
+        let body = match read_sync_body(
+            req.into_body(),
+            4 * 1024 * 1024,
+            "certificate import payload too large",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(resp) => return resp,
         };
         let certs: Vec<FinalityCertificate> =
             if let Ok(list) = serde_json::from_slice::<Vec<FinalityCertificate>>(&body) {
@@ -479,14 +514,15 @@ async fn handle_sync_req(
     }
 
     if method == Method::POST && path == "/sync/upgrade-vote" {
-        let body = match Limited::new(req.into_body(), 64 * 1024).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return json_resp(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": "upgrade vote payload too large" }),
-                );
-            }
+        let body = match read_sync_body(
+            req.into_body(),
+            64 * 1024,
+            "upgrade vote payload too large",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(resp) => return resp,
         };
         let vote: SignedReadinessVote = match serde_json::from_slice(&body) {
             Ok(v) => v,
@@ -508,6 +544,12 @@ async fn handle_sync_req(
     }
 
     if method == Method::GET && path == "/sync/snapshot" {
+        let Ok(_snap_permit) = snapshot_sem.try_acquire() else {
+            return json_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": "snapshot export concurrency limit reached; retry shortly" }),
+            );
+        };
         return match node.export_sync_bundle() {
             Ok(bundle) => json_resp(StatusCode::OK, bundle),
             Err(e) => json_resp(
@@ -518,14 +560,15 @@ async fn handle_sync_req(
     }
 
     if method == Method::POST && path == "/sync/tx" {
-        let body = match Limited::new(req.into_body(), 2 * 1024 * 1024).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return json_resp(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": "tx payload too large" }),
-                );
-            }
+        let body = match read_sync_body(
+            req.into_body(),
+            crate::types::MAX_TX_SERIALIZED_BYTES,
+            "tx payload too large",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(resp) => return resp,
         };
         let env: TxEnvelope = match serde_json::from_slice(&body) {
             Ok(v) => v,
@@ -537,6 +580,10 @@ async fn handle_sync_req(
             }
         };
         if !upstream_leader_peers.is_empty() {
+            // Pre-verify size cap, policy, PQ sig / STARK proof, fee floor, and nullifiers BEFORE forwarding (`[NODE-M04]`)!
+            if let Err(e) = node.validate_tx_for_admission(&env) {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
+            }
             let mut last_err = String::from("no upstream leader reachable");
             for peer in upstream_leader_peers.iter() {
                 match relay_tx_to_peer(peer, &env).await {
@@ -577,6 +624,15 @@ async fn handle_sync_req(
                 json!({ "error": "PoSt observation pipeline disabled" }),
             );
         };
+        // Reject non-local observation callers unless explicitly opted in for isolated drill hosts (`[NODE-M10]`).
+        let allow_remote =
+            std::env::var("FORT_ALLOW_REMOTE_POST_OBSERVE").ok().as_deref() == Some("1");
+        if !peer.ip().is_loopback() && !allow_remote {
+            return json_resp(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "non-local PoSt observation rejected" }),
+            );
+        }
         use crate::post_pipeline::{PostVerifyJob, OBSERVE_BYTES};
         // Reserve bounded parsing and ingress capacity independently of the
         // verifier queue. A stalled observation cannot occupy every sync slot.
@@ -628,11 +684,22 @@ async fn handle_sync_req(
                 enqueued_at: None,
             }
         };
-        if job.expected_comm_r.is_none() || job.region_indices.is_none()
+        if job.expected_comm_r.is_none()
+            || job.region_indices.is_none()
             || job.response_bytes.len() != crate::post_pipeline::FIP107_RESPONSE_BYTES
             || job.provider_pubkey.len() != 1952
+            || job.required_opportunities == 0
+            || job.close_slot == 0
+            || job.valid_opportunities > job.required_opportunities.saturating_mul(100).max(1000)
+            || !crate::post_pipeline::verify_region_schedule_seed(
+                &job.response_bytes[..crate::post_pipeline::FIP107_BODY_BYTES],
+                job.region_indices.as_ref().unwrap(),
+            )
         {
-            return json_resp(StatusCode::BAD_REQUEST, json!({"error":"incomplete observation context"}));
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"incomplete or invalid observation context"}),
+            );
         }
         job.enqueued_at = Some(started);
         let pending = match pipe.try_submit(job) {
@@ -864,7 +931,7 @@ pub async fn bootstrap_from_archive(
     }
 
     let mut rev_blocks: Vec<Block> =
-        Vec::with_capacity((trusted_cert.height - start_h + 1) as usize);
+        Vec::with_capacity(((trusted_cert.height - start_h + 1) as usize).min(1024));
     let mut cur_h = trusted_cert.height;
     let mut cur_hash = trusted_cert.block_hash;
     while cur_h >= start_h {
@@ -1071,19 +1138,31 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
                 break;
             }
             let page_len = certs.len();
+            let local_tip = node.latest_height();
             let mut max_h = after;
+            let mut saw_unverified_or_future = false;
             for c in certs {
-                if c.height > max_h {
-                    max_h = c.height;
+                let ch = c.height;
+                if ch > local_tip {
+                    saw_unverified_or_future = true;
+                    continue;
                 }
-                import_history(node, base, c);
+                if import_history(node, base, c) {
+                    if ch > max_h {
+                        max_h = ch;
+                    }
+                } else {
+                    saw_unverified_or_future = true;
+                }
             }
             if max_h > prev_after {
                 after = max_h;
                 let _ = node.set_cert_sync_peer_cursor(base, after);
             }
             if page_len < PAGE_LIMIT || max_h <= prev_after {
-                reached_eof = true;
+                if !saw_unverified_or_future {
+                    reached_eof = true;
+                }
                 break;
             }
         }
@@ -1439,6 +1518,32 @@ pub async fn bootstrap_from_quorum_with_archive(
 
     let local_height = node.latest_height();
     if winning_height <= local_height && local_height > 0 {
+        // Verify local chain agreement BEFORE recording sync certificate (`[NODE-M02]`)!
+        if winning_height == local_height {
+            let local_roots = node.state_roots()?;
+            let local_hash = node.last_block_hash();
+            if local_hash != winning_hash || local_roots != cert.roots {
+                bail!(
+                    "local state diverged from quorum at height {winning_height} (local hash {} != quorum {})",
+                    hex::encode(local_hash),
+                    hex::encode(winning_hash)
+                );
+            }
+        }
+        let mut local_block_verified = winning_height == local_height;
+        if let Some(local_blk) = node.get_block(winning_height) {
+            if local_blk.header.block_hash() != winning_hash
+                || local_blk.header.state_root != cert.roots.state_root
+                || local_blk.header.accounts_root != cert.roots.accounts_root
+                || local_blk.header.note_root != cert.roots.note_root
+                || local_blk.header.nullifier_root != cert.roots.nullifier_root
+            {
+                bail!(
+                    "local block at height {winning_height} diverged from quorum certificate"
+                );
+            }
+            local_block_verified = true;
+        }
         // Resume interrupted reverse history backfill even when tip height already matches (`[P1-06]`, `[P1-13]`)!
         if !node.is_history_complete() {
             backfill_history_reverse(
@@ -1450,7 +1555,9 @@ pub async fn bootstrap_from_quorum_with_archive(
             )
             .await;
         }
-        record_sync_certificate(node, cert)?;
+        if local_block_verified {
+            record_sync_certificate(node, cert)?;
+        }
         sync_historical_certificates_from_peers(node, &agreeing_urls).await;
         observe(&agreeing_peers[0].1);
         return Ok(agreeing_peers[0].1.clone());

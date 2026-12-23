@@ -17,7 +17,7 @@ use fort_node::{
 use fort_state::{MemoryStateProvider, ShieldedNoteRecord, SqliteStateProvider, StateProvider};
 use fort_vm::FortVm;
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
@@ -196,19 +196,24 @@ enum Commands {
         /// Repair pinned 4080 history on a fenced validator with its existing durable signer.
         #[arg(long, conflicts_with = "import_certificates")]
         repair_4080_history: Option<PathBuf>,
-        /// Optional path to a `ShieldedPaymentAddress` JSON file (or hex-encoded seed) receiving
-        /// Protocol V6+ shielded proposer tip notes (`[A16]`); omitted -> 100% deterministic tip burn.
-        #[arg(long, env = "FORT_PROPOSER_SHIELDED_SEED_HEX")]
+        /// Optional hex-encoded 32-byte seed receiving Protocol V6+ shielded proposer tip notes (`[A16]`);
+        /// omitted -> 100% deterministic tip burn. Pass via `FORT_PROPOSER_SHIELDED_SEED_HEX` env/secret (`[NODE-M09]`).
+        #[arg(long, env = "FORT_PROPOSER_SHIELDED_SEED_HEX", hide = true)]
         proposer_shielded_seed_hex: Option<String>,
         /// Optional FIP-1 target protocol version to sign and broadcast a readiness vote for on startup (`[A16]`).
         #[arg(long, env = "FORT_SIGNAL_UPGRADE")]
         signal_upgrade: Option<u32>,
         /// Optional validator seed hex (32 bytes = 64 hex chars) for deterministic root validator identity.
-        #[arg(long, env = "FORT_VALIDATOR_SEED_HEX")]
+        /// Pass via `FORT_VALIDATOR_SEED_HEX` env/secret rather than CLI argv (`[NODE-M09]`).
+        #[arg(long, env = "FORT_VALIDATOR_SEED_HEX", hide = true)]
         validator_seed_hex: Option<String>,
         /// Gate public RPC on a recent pinned quorum poll and full history.
         #[arg(long, env = "FORT_REQUIRE_QUORUM_READINESS", default_value_t = false)]
         require_quorum_readiness: bool,
+        /// Explicit one-time opt-in to create a fresh `.faucet` claim journal on a brand-new chain bootstrap
+        /// (e.g., initial Chain 4314 reset); subsequent restarts MUST omit this so missing journals fail closed (`[NODE-M06]`).
+        #[arg(long, env = "FORT_ALLOW_FRESH_FAUCET_JOURNAL", default_value_t = false)]
+        allow_fresh_faucet_journal: bool,
         /// Comma-separated CIDRs reserved for trusted, append-mode proxy hops.
         #[arg(long, env = "FORT_TRUSTED_PROXY_CIDRS", value_delimiter = ',')]
         trusted_proxy_cidrs: Vec<fort_node::rpc::ProxyNetwork>,
@@ -219,7 +224,8 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         disable_legacy_mint_4080: bool,
         /// Optional genesis faucet ML-DSA-65 seed hex (64 hex chars) funded at testnet genesis.
-        #[arg(long, env = "FORT_FAUCET_SEED_HEX")]
+        /// Pass via `FORT_FAUCET_SEED_HEX` env/secret rather than CLI argv (`[NODE-M09]`).
+        #[arg(long, env = "FORT_FAUCET_SEED_HEX", hide = true)]
         faucet_seed_hex: Option<String>,
         /// Optional path to compiled FRC-20 / FIR1 `.wasm`/`.solid` contract to deploy & initialize at testnet genesis.
         #[arg(long, env = "FORT_FIR1_WASM")]
@@ -277,52 +283,97 @@ enum Commands {
     },
 }
 
+const CLI_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const CLI_HTTP_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Atomically creates a new private key / wallet file with `0600` permissions from creation
+/// (and `O_NOFOLLOW` on Unix) so secret material is never world-readable or written through a symlink (`[NODE-M09]`).
 async fn write_secret_file(path: &PathBuf, contents: &str) -> Result<()> {
-    std::fs::write(path, contents)?;
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "macos")]
+        {
+            opts.custom_flags(0x0100); // O_NOFOLLOW
+        }
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            opts.custom_flags(0o100000); // O_NOFOLLOW on ARM/AArch64 Linux
+        }
+        #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+        {
+            opts.custom_flags(0o400000); // O_NOFOLLOW on x86_64/other Linux
+        }
     }
+    let mut file = opts.open(path).with_context(|| {
+        format!(
+            "refusing to overwrite existing file or follow symlink when writing secret {}",
+            path.display()
+        )
+    })?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 
 async fn http_get_json(url: &str) -> Result<Value> {
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri(url)
-        .body(Full::new(Bytes::new()))?;
-    let resp = client.request(req).await.context("HTTP GET failed")?;
-    let status = resp.status();
-    let body = resp.into_body().collect().await?.to_bytes();
-    if !status.is_success() {
-        return Err(anyhow!(
-            "HTTP {status}: {}",
-            String::from_utf8_lossy(&body)
-        ));
-    }
-    Ok(serde_json::from_slice(&body)?)
+    let fut = async {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(url)
+            .body(Full::new(Bytes::new()))?;
+        let resp = client.request(req).await.context("HTTP GET failed")?;
+        let status = resp.status();
+        let body = Limited::new(resp.into_body(), CLI_HTTP_MAX_BODY_BYTES)
+            .collect()
+            .await
+            .map_err(|e| anyhow!("HTTP GET response body exceeded limit or failed: {e}"))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        Ok::<Value, anyhow::Error>(serde_json::from_slice(&body)?)
+    };
+    tokio::time::timeout(CLI_HTTP_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow!("HTTP GET {url} timed out after {}s", CLI_HTTP_TIMEOUT.as_secs()))?
 }
 
 async fn http_post_json(url: &str, payload: &impl serde::Serialize) -> Result<Value> {
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let bytes = serde_json::to_vec(payload)?;
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri(url)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(bytes)))?;
-    let resp = client.request(req).await.context("HTTP POST failed")?;
-    let status = resp.status();
-    let body = resp.into_body().collect().await?.to_bytes();
-    if !status.is_success() {
-        return Err(anyhow!(
-            "HTTP {status}: {}",
-            String::from_utf8_lossy(&body)
-        ));
-    }
-    Ok(serde_json::from_slice(&body)?)
+    let fut = async {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let bytes = serde_json::to_vec(payload)?;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(url)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(bytes)))?;
+        let resp = client.request(req).await.context("HTTP POST failed")?;
+        let status = resp.status();
+        let body = Limited::new(resp.into_body(), CLI_HTTP_MAX_BODY_BYTES)
+            .collect()
+            .await
+            .map_err(|e| anyhow!("HTTP POST response body exceeded limit or failed: {e}"))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        Ok::<Value, anyhow::Error>(serde_json::from_slice(&body)?)
+    };
+    tokio::time::timeout(CLI_HTTP_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow!("HTTP POST {url} timed out after {}s", CLI_HTTP_TIMEOUT.as_secs()))?
 }
 
 #[tokio::main]
@@ -395,27 +446,45 @@ async fn main() -> Result<()> {
         Commands::Scan { wallet, rpc } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
             let scanner = w.scanner()?;
-            let notes_val = http_get_json(&format!("{rpc}/notes?from=0&limit=1000")).await?;
-            let records: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
-            let pairs: Vec<([u8; 32], EncryptedNote)> = records
-                .iter()
-                .map(|r| (r.commitment, r.encrypted_note.clone()))
-                .collect();
-            let found = scanner.scan_notes_parallel(&pairs);
+            let mut cursor = 0u64;
+            let mut owned_count = 0usize;
             let mut total: u128 = 0;
-            for (idx, note) in &found {
-                let rec = &records[*idx];
-                total = total.saturating_add(note.value);
-                println!(
-                    "leaf={} value={} cm={}",
-                    rec.leaf_index,
-                    note.value,
-                    hex::encode(rec.commitment)
-                );
+            const PAGE_LIMIT: usize = 1000;
+            loop {
+                let notes_val =
+                    http_get_json(&format!("{rpc}/notes?from={cursor}&limit={PAGE_LIMIT}")).await?;
+                let records: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
+                if records.is_empty() {
+                    break;
+                }
+                let page_len = records.len();
+                let next_cursor = records
+                    .last()
+                    .map(|r| r.leaf_index.saturating_add(1))
+                    .unwrap_or(cursor.saturating_add(page_len as u64));
+                let pairs: Vec<([u8; 32], EncryptedNote)> = records
+                    .iter()
+                    .map(|r| (r.commitment, r.encrypted_note.clone()))
+                    .collect();
+                let found = scanner.scan_notes_parallel(&pairs);
+                for (idx, note) in &found {
+                    let rec = &records[*idx];
+                    owned_count += 1;
+                    total = total.saturating_add(note.value);
+                    println!(
+                        "leaf={} value={} cm={}",
+                        rec.leaf_index,
+                        note.value,
+                        hex::encode(rec.commitment)
+                    );
+                }
+                if page_len < PAGE_LIMIT || next_cursor <= cursor {
+                    break;
+                }
+                cursor = next_cursor;
             }
             println!(
-                "Owned notes: {} | Total private balance: {total} base units",
-                found.len()
+                "Owned notes: {owned_count} | Total private balance: {total} base units"
             );
         }
 
@@ -551,8 +620,11 @@ async fn main() -> Result<()> {
                 .value
                 .checked_sub(fee)
                 .ok_or_else(|| anyhow!("insufficient shielded note value for deploy fee"))?;
-            let (out_change, enc_change) =
-                EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"deploy-change")?;
+            let (out_change, enc_change) = if change > 0 {
+                EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"deploy-change")?
+            } else {
+                EncryptedNote::seal_decoy()?
+            };
             let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
             let (dummy_sw, nf1) = w.dummy_spend()?;
             let nf = w.nullifier_for(&spend_note);
@@ -644,8 +716,11 @@ async fn main() -> Result<()> {
                 .checked_sub(value.saturating_add(fee))
                 .ok_or_else(|| anyhow!("insufficient shielded note value for value + fee"))?;
 
-            let (out_change, enc_change) =
-                EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"change")?;
+            let (out_change, enc_change) = if change > 0 {
+                EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"change")?
+            } else {
+                EncryptedNote::seal_decoy()?
+            };
             let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
 
             let (dummy_sw, nf1) = w.dummy_spend()?;
@@ -733,6 +808,7 @@ async fn main() -> Result<()> {
             signal_upgrade,
             validator_seed_hex,
             require_quorum_readiness,
+            allow_fresh_faucet_journal,
             trusted_proxy_cidrs,
             enable_faucet,
             disable_legacy_mint_4080,
@@ -741,13 +817,24 @@ async fn main() -> Result<()> {
             trusted_validators,
             chain_id,
         } => {
+            if std::env::args().any(|a| {
+                a.starts_with("--validator-seed-hex")
+                    || a.starts_with("--faucet-seed-hex")
+                    || a.starts_with("--proposer-shielded-seed-hex")
+            }) {
+                tracing::warn!(
+                    "SECURITY [NODE-M09]: seed material passed on CLI argv is visible in process listings; use environment variables / AWS Secrets Manager instead"
+                );
+            }
             let role_norm = role.to_ascii_lowercase();
             if chain_id == fort_node::MAINNET_CHAIN_ID &&
                 (enable_faucet || faucet_seed_hex.is_some()) {
                 anyhow::bail!("Production chain 4134 prohibits testnet faucet keys and funding");
             }
             let public_4080 = require_quorum_readiness && chain_id == 4080;
-            if public_4080 {
+            // Extend public RPC role-isolation & fail-closed faucet guards to ANY chain when
+            // `require_quorum_readiness` is enabled (including Chain 4314 and Chain 4080, `[NODE-M06]`)!
+            if require_quorum_readiness {
                 anyhow::ensure!(role_norm == "rpc" && validator_seed_hex.is_none()
                     && proposer_shielded_seed_hex.is_none() && signal_upgrade.is_none()
                     && hydrate_from_peers.trim().is_empty() && !require_durable_signer,
@@ -755,8 +842,14 @@ async fn main() -> Result<()> {
                 anyhow::ensure!(enable_faucet == faucet_seed_hex.is_some()
                     && faucet_seed_hex.as_ref().is_none_or(|s| !s.trim().is_empty()),
                     "only the fenced writer can carry the funded faucet identity");
-                anyhow::ensure!(!enable_faucet || db.as_ref().is_some_and(|p| p.is_file()),
-                    "existing writer database required");
+                anyhow::ensure!(
+                    !(public_4080 && allow_fresh_faucet_journal),
+                    "fresh faucet journal creation is prohibited on Chain 4080"
+                );
+                anyhow::ensure!(
+                    !enable_faucet || allow_fresh_faucet_journal || db.as_ref().is_some_and(|p| p.is_file()),
+                    "existing writer database required (pass --allow-fresh-faucet-journal only for initial chain bootstrap)"
+                );
             }
             if disable_legacy_mint_4080 {
                 anyhow::ensure!(chain_id == 4080 && role_norm == "rpc" && require_quorum_readiness
@@ -1102,7 +1195,7 @@ async fn main() -> Result<()> {
                 Some(h) if !h.trim().is_empty() => {
                     Some(PqKeypair::from_seed(SigAlg::MlDsa65, &hex::decode(h.trim())?)?)
                 }
-                _ if enable_faucet && role_norm != "validator" => {
+                _ if enable_faucet && role_norm != "validator" && !require_quorum_readiness => {
                     Some(PqKeypair::generate(SigAlg::MlDsa65)?)
                 }
                 _ => None,
@@ -1356,7 +1449,7 @@ async fn main() -> Result<()> {
                         },
                     );
                     let path = claim_db.as_deref().context("durable claim journal required")?;
-                    faucet_opt = Some(if public_4080 {
+                    faucet_opt = Some(if require_quorum_readiness && !allow_fresh_faucet_journal {
                         faucet.resume_gist_verification(path)?
                     } else {
                         faucet.with_gist_verification(path)?
@@ -2035,4 +2128,41 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn node_m09_write_secret_file_atomic_0600_and_refuses_overwrite_or_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort-cli-secret-test-{}",
+            hex::encode(random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret_path = dir.join("wallet.json");
+        write_secret_file(&secret_path, "{\"secret\":true}").await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret file MUST be created atomically with mode 0600");
+        }
+        // Refuses overwriting existing file.
+        assert!(write_secret_file(&secret_path, "overwrite").await.is_err());
+
+        // Refuses writing through symlink.
+        #[cfg(unix)]
+        {
+            let target = dir.join("target.txt");
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write_secret_file(&link, "via-symlink").await.is_err());
+            assert!(!target.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

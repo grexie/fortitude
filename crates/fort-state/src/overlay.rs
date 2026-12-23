@@ -274,6 +274,28 @@ impl TxOverlay {
         s
     }
 
+    pub fn peek_emit_seq(&self) -> u32 {
+        self.emit_seq
+    }
+
+    pub fn advance_emit_seq(&mut self) {
+        self.emit_seq = self.emit_seq.saturating_add(1);
+    }
+
+    pub fn access_scope(&self) -> &AccessScope {
+        &self.access_scope
+    }
+
+    pub fn payout_budget_remaining(&self) -> u128 {
+        self.payout_budget.saturating_sub(self.emitted_value_total)
+    }
+
+    pub fn can_emit_value(&self, value: u128) -> bool {
+        self.emitted_value_total
+            .checked_add(value)
+            .is_some_and(|total| total <= self.payout_budget)
+    }
+
     pub fn contract(&self) -> Address {
         self.contract
     }

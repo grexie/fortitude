@@ -37,6 +37,8 @@ enum ResourceKey {
     ContractStorage(Address, Vec<u8>),
     ContractWhole(Address),
     Nullifier([u8; 32]),
+    /// Serializes concurrent FIP-103 transactions sharing the same sponsor across waves (`[NODE-C02]`).
+    Sponsor([u8; 32]),
 }
 
 struct TxFootprint {
@@ -59,6 +61,9 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
         TxKind::Shielded(s) => {
             for nf in &s.nullifiers {
                 writes.insert(ResourceKey::Nullifier(*nf));
+            }
+            if let Some(ref sp) = s.fee_sponsor {
+                writes.insert(ResourceKey::Sponsor(sp.sponsor_id));
             }
             if let Some(target) = s.target_contract {
                 // If caller attached disclosed value, serialize account balance updates on `target`.
@@ -321,6 +326,16 @@ pub fn parallel_pre_verify_with_policy(
                             public_sender: None,
                         };
                     }
+                    if s.target_contract == Some(Address::ZERO) {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some(
+                                "shielded target_contract cannot be Address::ZERO (NODE-H03)".into(),
+                            ),
+                            pq_fuel: 0,
+                            public_sender: None,
+                        };
+                    }
                     if shielded_only && s.disclosed_value.unwrap_or(0) > 0 {
                         return PreVerifyOutcome {
                             valid: false,
@@ -408,6 +423,17 @@ pub fn parallel_pre_verify_with_policy(
                                     public_sender: None,
                                 };
                             }
+                            if env.body.gas_limit <= pq_fuel.ml_dsa_65_verify {
+                                return PreVerifyOutcome {
+                                    valid: false,
+                                    reason: Some(format!(
+                                        "gas_limit {} must exceed PQ verification fuel {}",
+                                        env.body.gas_limit, pq_fuel.ml_dsa_65_verify
+                                    )),
+                                    pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                    public_sender: None,
+                                };
+                            }
                             return PreVerifyOutcome {
                                 valid: true,
                                 reason: None,
@@ -415,6 +441,17 @@ pub fn parallel_pre_verify_with_policy(
                                 public_sender: None,
                             };
                         }
+                    }
+                    if env.body.gas_limit <= pq_fuel.shielded_proof_verify {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some(format!(
+                                "gas_limit {} must exceed shielded PQ verification fuel {}",
+                                env.body.gas_limit, pq_fuel.shielded_proof_verify
+                            )),
+                            pq_fuel: pq_fuel.shielded_proof_verify,
+                            public_sender: None,
+                        };
                     }
                     if s.output_commitments.len() != s.encrypted_notes.len() {
                         return PreVerifyOutcome {
@@ -483,6 +520,17 @@ pub fn parallel_pre_verify_with_policy(
                         SigAlg::MlDsa87 => pq_fuel.ml_dsa_87_verify,
                         SigAlg::SlhDsaShake128f => pq_fuel.slh_dsa_verify,
                     };
+                    if env.body.gas_limit <= cost {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some(format!(
+                                "gas_limit {} must exceed PQ signature fuel {}",
+                                env.body.gas_limit, cost
+                            )),
+                            pq_fuel: cost,
+                            public_sender: None,
+                        };
+                    }
                     let derived_sender = Address::from_pubkey(pubkey);
                     if let Some(declared) = pub_body.sender {
                         if declared != derived_sender {
@@ -1269,84 +1317,6 @@ async fn execute_shielded_tx(
         None
     };
 
-    let contract_acct = match snapshot.get_account(&contract_addr) {
-        Ok(a) => a,
-        Err(e) => {
-            return failed_shielded(
-                tx_index,
-                tx_hash,
-                block_height,
-                &format!("StateError: {e}"),
-                pq_fuel,
-                s.fee,
-                base_fee,
-                s,
-                Some(contract_addr),
-            );
-        }
-    };
-    let Some(code_hash) = contract_acct.code_hash else {
-        return failed_shielded(
-            tx_index,
-            tx_hash,
-            block_height,
-            "ContractNotFound",
-            pq_fuel,
-            s.fee,
-            base_fee,
-            s,
-            Some(contract_addr),
-        );
-    };
-    let Some(code_bytes) = snapshot.get_code(&code_hash).ok().flatten() else {
-        return failed_shielded(
-            tx_index,
-            tx_hash,
-            block_height,
-            "ContractCodeMissing",
-            pq_fuel,
-            s.fee,
-            base_fee,
-            s,
-            Some(contract_addr),
-        );
-    };
-
-    if pq_fuel >= env.body.gas_limit {
-        return failed_shielded(
-            tx_index,
-            tx_hash,
-            block_height,
-            "OutOfFuel",
-            env.body.gas_limit,
-            s.fee,
-            base_fee,
-            s,
-            Some(contract_addr),
-        );
-    }
-
-    let vm_gas_limit = env.body.gas_limit - pq_fuel;
-    let attached_value = s.disclosed_value.unwrap_or(0);
-    // Payout budget (`[C-02]`): exclusive wave calls may draw from `contract.balance + attached_value`;
-    // concurrent key-sharded wave calls cannot race on shared contract balance.
-    let payout_budget = if target_exclusive {
-        contract_acct.balance.saturating_add(attached_value)
-    } else {
-        attached_value
-    };
-    let access_scope = build_access_scope(env, contract_addr);
-
-    let ctx = ChainCallContext {
-        block_height,
-        block_timestamp: block_timestamp_ms,
-        tx_hash,
-        caller_tag: s.caller_tag,
-        contract_address: contract_addr,
-        attached_value_commitment: s.attached_value_commitment,
-        disclosed_value: s.disclosed_value,
-    };
-
     let failed_sponsored_or_shielded = |status: String, fuel: u64| {
         if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
             let actual_fee = base_fee
@@ -1360,6 +1330,11 @@ async fn execute_shielded_tx(
             fee_only_batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
             fee_only_batch.sponsor_epoch_updates.insert(sp.sponsor_id, cur_ep);
             fee_only_batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
+            // Also persist any user nullifiers/change notes if present on a hybrid sponsored call.
+            fee_only_batch.nullifiers.extend(s.nullifiers.iter().copied());
+            for (cm, enc) in s.output_commitments.iter().zip(s.encrypted_notes.iter()) {
+                fee_only_batch.new_notes.push((*cm, enc.clone()));
+            }
             SingleTxOutcome {
                 tx_index,
                 receipt: TxReceipt {
@@ -1392,6 +1367,44 @@ async fn execute_shielded_tx(
                 Some(contract_addr),
             )
         }
+    };
+
+    let contract_acct = match snapshot.get_account(&contract_addr) {
+        Ok(a) => a,
+        Err(e) => {
+            return failed_sponsored_or_shielded(format!("StateError: {e}"), pq_fuel);
+        }
+    };
+    let Some(code_hash) = contract_acct.code_hash else {
+        return failed_sponsored_or_shielded("ContractNotFound".into(), pq_fuel);
+    };
+    let Some(code_bytes) = snapshot.get_code(&code_hash).ok().flatten() else {
+        return failed_sponsored_or_shielded("ContractCodeMissing".into(), pq_fuel);
+    };
+
+    if pq_fuel >= env.body.gas_limit {
+        return failed_sponsored_or_shielded("OutOfFuel".into(), env.body.gas_limit);
+    }
+
+    let vm_gas_limit = env.body.gas_limit - pq_fuel;
+    let attached_value = s.disclosed_value.unwrap_or(0);
+    // Payout budget (`[C-02]`): exclusive wave calls may draw from `contract.balance + attached_value`;
+    // concurrent key-sharded wave calls cannot race on shared contract balance.
+    let payout_budget = if target_exclusive {
+        contract_acct.balance.saturating_add(attached_value)
+    } else {
+        attached_value
+    };
+    let access_scope = build_access_scope(env, contract_addr);
+
+    let ctx = ChainCallContext {
+        block_height,
+        block_timestamp: block_timestamp_ms,
+        tx_hash,
+        caller_tag: s.caller_tag,
+        contract_address: contract_addr,
+        attached_value_commitment: s.attached_value_commitment,
+        disclosed_value: s.disclosed_value,
     };
 
     match vm
@@ -1779,9 +1792,36 @@ async fn execute_public_tx(
     }
 
     // 3. Public contract invocation (still passes hashed caller_tag to `solid:chain-ctx`!).
+    if pq_fuel >= env.body.gas_limit {
+        let (gas_paid, burned, tip) =
+            fee_market.split_fee(Some(to), env.body.gas_limit, env.body.gas_price);
+        sender_acct.nonce += 1;
+        sender_acct.balance = sender_acct.balance.saturating_sub(gas_paid);
+        let mut batch = StateWriteBatch::default();
+        batch.accounts.insert(sender, sender_acct);
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: false,
+                status: "OutOfFuel".into(),
+                fuel_consumed: env.body.gas_limit,
+                gas_paid,
+                base_fee_burned: burned,
+                priority_tip: tip,
+                deployed_contract: None,
+                events: vec![],
+                output: Vec::new(),
+            },
+            write_batch: Some(batch),
+            hotspot_target: Some(to),
+        };
+    }
     let code_hash = to_acct.code_hash.unwrap();
     let code_bytes = snapshot.get_code(&code_hash).ok().flatten().unwrap_or_default();
-    let vm_gas_limit = env.body.gas_limit.saturating_sub(pq_fuel);
+    let vm_gas_limit = env.body.gas_limit - pq_fuel;
 
     let caller_tag = {
         let mut buf = Vec::with_capacity(80);

@@ -16,11 +16,13 @@ pub mod wasm_api;
 
 pub use air::{ShieldedStarkPublicInputs, ShieldedTxAir, TRACE_LEN, TRACE_WIDTH};
 pub use storage_seal::{
-    compute_storage_seal_sample, digest32_to_u32_limbs, prove_storage_seal_stark,
-    storage_seal_proof_options, verify_storage_seal_stark, StorageSealAir,
-    StorageSealPublicInputs, StorageSealSampleOpening, StorageSealSampleWitness,
-    CAP_SEAL_COLUMN, CAP_SEAL_ENCODE, CAP_SEAL_LABEL, MAX_SEAL_INDEX_DRAWS,
-    MAX_STORAGE_SEAL_PROOF_BYTES, STORAGE_SEAL_SAMPLES,
+    compute_storage_merkle_root, compute_storage_seal_sample, digest32_to_u32_limbs,
+    prove_storage_seal_stark, storage_seal_proof_options, verify_storage_merkle_proof,
+    verify_storage_seal_openings, verify_storage_seal_stark, StorageSealAir,
+    StorageSealMerkleProof, StorageSealPublicInputs, StorageSealSampleOpening,
+    StorageSealSampleWitness, CAP_SEAL_COLUMN, CAP_SEAL_ENCODE, CAP_SEAL_LABEL,
+    MAX_SEAL_INDEX_DRAWS, MAX_STORAGE_MERKLE_DEPTH, MAX_STORAGE_SEAL_PROOF_BYTES,
+    STORAGE_SEAL_SAMPLES,
 };
 pub use hash::{
     asset_id_to_felts, bytes32_to_felts_hashed, bytes32_to_felts_strict,
@@ -32,6 +34,7 @@ pub use hash::{
     limbs_to_u128, merkle_hash_bytes32, merkle_hash_felts, rp_hash_8, tag_salt_to_felts,
     target_contract_to_felts, u128_to_limbs, Felt4, GOLDILOCKS_MODULUS, SHIELDED_TREE_DEPTH,
 };
+#[allow(deprecated)]
 pub use prover::{
     build_shielded_trace, compute_merkle_root_felts, default_proof_options,
     derive_expected_public_outputs, prove_shielded_stark, verify_shielded_stark,
@@ -40,6 +43,7 @@ pub use prover::{
 pub use wasm_api::{exec_hash_op_json, exec_prove_json, WasmHashOp, WasmProveRequest};
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use winterfell::math::fields::f64::BaseElement;
@@ -248,5 +252,13 @@ mod tests {
         let (mut w_mk, pi_mk) = make_valid_fixture(ten_fort, false, 0, ten_fort - 100, 0, 100, 0, None);
         w_mk.inputs[0].merkle_siblings[0].1[0] += BaseElement::ONE;
         assert!(prove_shielded_stark(&w_mk, &pi_mk).is_err());
+
+        // 4. Out-of-range fee_limbs / disclosed_limbs (> u32::MAX) MUST be rejected by verifier!
+        let (_, mut bad_fee_pi) = make_valid_fixture(ten_fort, false, 0, ten_fort - 100, 0, 100, 0, None);
+        bad_fee_pi.fee_limbs[0] = BaseElement::new((u32::MAX as u64) + 1);
+        assert!(verify_shielded_stark(&[1u8; 64], &bad_fee_pi).is_err());
+        let (_, mut bad_disc_pi) = make_valid_fixture(ten_fort, false, 0, ten_fort - 100, 0, 100, 0, Some(0));
+        bad_disc_pi.disclosed_limbs[0] = BaseElement::new((u32::MAX as u64) + 1);
+        assert!(verify_shielded_stark(&[1u8; 64], &bad_disc_pi).is_err());
     }
 }

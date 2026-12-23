@@ -9,13 +9,15 @@
 //!   and `Batch1024` (1,024-tx production Proof Network batch)
 
 use super::air::{FortV05KoalaAir, KoalaPublic, PUB_N};
-use super::hash::{bytes32_to_koala_hashed, KoalaDigest};
+use super::hash::{bytes32_to_koala_hashed, KoalaDigest, KOALABEAR_MODULUS};
 use super::prover::{
-    decode_koala_leaf_proof, koala_leaf_preprocessed_vk, make_leaf_config, Challenge, Comp16, Dft,
-    Hash16, LeafCfg, LeafProof, P2Challenger, PlainMmcs16, LEAF_LOG_BLOWUP,
-    LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES, LEAF_POW_BITS, LEAF_SALT,
+    decode_koala_leaf_proof, koala_leaf_preprocessed_vk, make_leaf_config, ChaCha12Rng, Challenge,
+    Comp16, Dft, Hash16, LeafCfg, LeafProof, P2Challenger, PlainMmcs16, LEAF_COMMIT_POW_BITS,
+    LEAF_LOG_BLOWUP, LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES, LEAF_POW_BITS, LEAF_SALT,
 };
 use anyhow::{bail, ensure, Context, Result};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use p3_air::BaseAir;
 use p3_batch_stark::common::{GlobalPreprocessed, PreprocessedInstanceMeta};
 use p3_batch_stark::{CommonData, StarkGenericConfig};
@@ -85,10 +87,22 @@ pub const OUTER_DOM: u32 = 0x4654_0203;
 
 /// Maximum compact verifier descriptor size (`<= 4,096 B` per FIP-114 / Proof Network spec).
 pub const MAX_DESCRIPTOR_BYTES: usize = 4_096;
-/// Maximum outer BLAKE3 batch seal size (256 KiB ceiling; actual seals are ~135–150 KiB).
+/// Maximum outer BLAKE3 batch seal size (256 KiB ceiling; actual seals are ~135–160 KiB).
 pub const MAX_OUTER_SEAL_BYTES: usize = 256 * 1024;
 pub const SEAL_WIRE_MAGIC: &[u8; 8] = b"FTSEAL01";
 pub const DESC_WIRE_MAGIC: &[u8; 8] = b"FTDESC01";
+/// Versioned statement-bound public-input envelope for `verify_host_stark`:
+/// `[FTSTMT01 (8B) | desc_len (u32 LE) | desc | chain_id (u32 LE) | batch_size (u32 LE) | statements_root (32B) | context_hash (32B) | prover_payout (32B)]`.
+pub const STMT_WIRE_MAGIC: &[u8; 8] = b"FTSTMT01";
+
+const MAX_DESC_PUBLIC_LANES: usize = 64;
+const MAX_DESC_ALU_LANES: usize = 64;
+const MAX_DESC_HORNER_STEPS: usize = 16;
+const MAX_DESC_NON_PRIMITIVES: usize = 16;
+const MAX_DESC_RECOMPOSE_LANES: usize = 64;
+const MAX_DESC_DEGREE_BITS: usize = 24;
+const MAX_DESC_MIN_HEIGHT: usize = 1 << MAX_DESC_DEGREE_BITS;
+const COLD_VERIFIER_CACHE_CAP: usize = 32;
 
 type Perm32 = Poseidon2KoalaBear<32>;
 type Hash32 = PaddingFreeSponge<Perm32, 32, 24, 8>;
@@ -96,7 +110,7 @@ type Comp32 = TruncatedPermutation<Perm32, 4, 8, 32>;
 type PlainMmcs32 =
     MerkleTreeMmcs<<F as Field>::Packing, <F as Field>::Packing, Hash32, Comp32, 4, 8>;
 
-type RecHiding = RecValHidingMmcs<F, 8, LEAF_SALT, Hash16, Comp16, rand::rngs::StdRng>;
+type RecHiding = RecValHidingMmcs<F, 8, LEAF_SALT, Hash16, Comp16, ChaCha12Rng>;
 type LeafFriTargets = HidingFriProofTargets<
     F,
     Challenge,
@@ -135,10 +149,12 @@ pub type OutConfig =
 pub type OuterSealProof = BatchStarkProof<OutConfig>;
 pub type OuterSealVerifier = CircuitVerifier<OutConfig>;
 
-/// Outer BLAKE3 FRI parameters (120-bit PQ soundness: `5 * 20 + 20 = 120` bits).
+/// Outer BLAKE3 FRI parameters (120-bit Grover-adjusted conjectured security: `5 * 22 + 20/2 = 120`,
+/// 130-bit classical conjectured + 8-bit commit PoW).
 pub const OUTER_LOG_BLOWUP: usize = 5;
-pub const OUTER_NUM_QUERIES: usize = 20;
+pub const OUTER_NUM_QUERIES: usize = 22;
 pub const OUTER_POW_BITS: usize = 20;
+pub const OUTER_COMMIT_POW_BITS: usize = 8;
 pub const OUTER_CAP_HEIGHT: usize = 2;
 
 /// Supported canonical recursive batch tree topologies.
@@ -312,6 +328,10 @@ pub fn compute_batch_statements_root(
     publics: &[KoalaPublic],
 ) -> Result<KoalaDigest> {
     ensure!(
+        chain_id < KOALABEAR_MODULUS,
+        "chain_id {chain_id} >= KOALABEAR_MODULUS {KOALABEAR_MODULUS}"
+    );
+    ensure!(
         publics.len() == shape.batch_size(),
         "expected {} statements for {:?}, got {}",
         shape.batch_size(),
@@ -355,14 +375,14 @@ pub fn compute_batch_statements_root(
     }
 }
 
-fn make_quat_cfg(lb: u32, q: u32, pow: u32, fin: u32) -> QuatCfg {
+fn make_quat_cfg(lb: u32, q: u32, commit_pow: u32, pow: u32, fin: u32) -> QuatCfg {
     let desc = FriConfigV1::new(
         SuiteIdV1::KoalaBearD4Poseidon2QuaternaryFri,
         lb,
         fin,
         2,
         q,
-        0,
+        commit_pow,
         pow,
         0,
         0,
@@ -372,14 +392,14 @@ fn make_quat_cfg(lb: u32, q: u32, pow: u32, fin: u32) -> QuatCfg {
     koala_bear_d4_poseidon2_quaternary(&desc, &VerifierLimits::default()).unwrap()
 }
 
-fn make_bin_cfg(lb: u32, q: u32, pow: u32, fin: u32) -> BinCfg {
+fn make_bin_cfg(lb: u32, q: u32, commit_pow: u32, pow: u32, fin: u32) -> BinCfg {
     let desc = FriConfigV1::new(
         SuiteIdV1::KoalaBearD4Poseidon2BinaryFri,
         lb,
         fin,
         2,
         q,
-        0,
+        commit_pow,
         pow,
         0,
         0,
@@ -398,7 +418,7 @@ pub fn make_out_cfg() -> OutConfig {
         max_log_arity: 2,
         num_queries: OUTER_NUM_QUERIES,
         batch_proof_of_work_bits: 0,
-        commit_proof_of_work_bits: 0,
+        commit_proof_of_work_bits: OUTER_COMMIT_POW_BITS,
         query_proof_of_work_bits: OUTER_POW_BITS,
         mmcs: OutChallengeMmcs::new(mmcs.clone()),
     };
@@ -526,7 +546,7 @@ where
 // Compact Verifier Descriptor (<= 4,096 B) & Non-Malleable Outer Seal Codecs
 // -----------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum NpoWire {
     Poseidon2W16Shared { rows: usize, lanes: usize },
     RecomposeCoeff { rows: usize, lanes: usize },
@@ -573,6 +593,14 @@ pub fn encode_koala_descriptor(
     batch_size: u32,
     v: &OuterSealVerifier,
 ) -> Result<Vec<u8>> {
+    ensure!(
+        chain_id < KOALABEAR_MODULUS,
+        "chain_id {chain_id} >= KOALABEAR_MODULUS {KOALABEAR_MODULUS}"
+    );
+    ensure!(
+        matches!(batch_size, 2 | 16 | 256 | 1024),
+        "unsupported batch_size {batch_size}"
+    );
     let rel = v.relation();
     let p2_w16_shared = Poseidon2Config::KOALA_BEAR_D4_W16.for_shared_challenger_table();
     let mut non_primitives = Vec::with_capacity(rel.non_primitives().len());
@@ -725,19 +753,97 @@ pub fn decode_koala_descriptor(bytes: &[u8]) -> Result<(u32, u32, ColdOuterSealV
     let canonical = postcard::to_allocvec(&desc).context("re-encode koala verifier descriptor")?;
     ensure!(canonical == body, "non-canonical koala verifier descriptor encoding");
 
+    ensure!(
+        desc.chain_id < KOALABEAR_MODULUS,
+        "descriptor chain_id {} >= KOALABEAR_MODULUS {}",
+        desc.chain_id,
+        KOALABEAR_MODULUS
+    );
+    ensure!(
+        matches!(desc.batch_size, 2 | 16 | 256 | 1024),
+        "descriptor unsupported batch_size {}",
+        desc.batch_size
+    );
+    desc.table_packing
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid table packing: {e:?}"))?;
+    desc.rows
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid row counts: {e:?}"))?;
+
     let packing = &desc.table_packing;
+    ensure!(
+        (1..=MAX_DESC_PUBLIC_LANES).contains(&packing.public_lanes()),
+        "public_lanes {} out of bounds 1..={MAX_DESC_PUBLIC_LANES}",
+        packing.public_lanes()
+    );
+    ensure!(
+        (1..=MAX_DESC_ALU_LANES).contains(&packing.alu_lanes()),
+        "alu_lanes {} out of bounds 1..={MAX_DESC_ALU_LANES}",
+        packing.alu_lanes()
+    );
+    ensure!(
+        (1..=MAX_DESC_HORNER_STEPS).contains(&packing.horner_packed_steps()),
+        "horner_packed_steps {} out of bounds 1..={MAX_DESC_HORNER_STEPS}",
+        packing.horner_packed_steps()
+    );
+    ensure!(
+        desc.non_primitives.len() <= MAX_DESC_NON_PRIMITIVES,
+        "non_primitives count {} exceeds ceiling {MAX_DESC_NON_PRIMITIVES}",
+        desc.non_primitives.len()
+    );
+
     let global_min_height = packing.min_trace_height();
+    ensure!(
+        global_min_height <= MAX_DESC_MIN_HEIGHT,
+        "min_trace_height {global_min_height} exceeds ceiling {MAX_DESC_MIN_HEIGHT}"
+    );
+    let const_min = packing.const_min_height().unwrap_or(global_min_height);
+    let public_min = packing.public_min_height().unwrap_or(global_min_height);
+    let alu_min = packing.alu_min_height().unwrap_or(global_min_height);
+    ensure!(
+        const_min <= MAX_DESC_MIN_HEIGHT
+            && public_min <= MAX_DESC_MIN_HEIGHT
+            && alu_min <= MAX_DESC_MIN_HEIGHT,
+        "primitive table min_height exceeds ceiling {MAX_DESC_MIN_HEIGHT}"
+    );
+    ensure!(
+        desc.rows[PrimitiveTable::Const] <= MAX_DESC_MIN_HEIGHT
+            && desc.rows[PrimitiveTable::Public] <= MAX_DESC_MIN_HEIGHT
+            && desc.rows[PrimitiveTable::Alu] <= MAX_DESC_MIN_HEIGHT,
+        "primitive table row count exceeds ceiling {MAX_DESC_MIN_HEIGHT}"
+    );
+
+    let expected_roots = 1usize << OUTER_CAP_HEIGHT;
+    ensure!(
+        desc.preprocessed.roots.len() == expected_roots,
+        "preprocessed cap root count {} != expected {expected_roots}",
+        desc.preprocessed.roots.len()
+    );
+
+    for &degree_bits in &desc.trace_degree_bits {
+        let bits = u32::try_from(degree_bits)
+            .map_err(|_| anyhow::anyhow!("trace degree_bits {degree_bits} exceeds u32"))?;
+        ensure!(
+            bits <= MAX_DESC_DEGREE_BITS as u32,
+            "trace degree_bits {bits} exceeds ceiling {MAX_DESC_DEGREE_BITS}"
+        );
+        ensure!(
+            1usize.checked_shl(bits).is_some(),
+            "trace degree_bits {bits} shift overflow"
+        );
+    }
+
     let p2_w16_shared = Poseidon2Config::KOALA_BEAR_D4_W16.for_shared_challenger_table();
 
     let mut airs: Vec<CircuitTableAir<OutConfig, 4>> =
         Vec::with_capacity(NUM_PRIMITIVE_TABLES + desc.non_primitives.len());
     airs.push(CircuitTableAir::Const(
-        ConstAir::<F, 4>::new(desc.rows[PrimitiveTable::Const])
-            .with_min_height(packing.const_min_height().unwrap_or(global_min_height)),
+        ConstAir::<F, 4>::new(desc.rows[PrimitiveTable::Const]).with_min_height(const_min),
     ));
     airs.push(CircuitTableAir::Public(
         PublicAir::<F, 4>::new(desc.rows[PrimitiveTable::Public], packing.public_lanes())
-            .with_min_height(packing.public_min_height().unwrap_or(global_min_height)),
+            .with_min_height(public_min),
     ));
     airs.push(CircuitTableAir::Alu(
         AluAir::<F, 4>::from_reduction(
@@ -748,7 +854,7 @@ pub fn decode_koala_descriptor(bytes: &[u8]) -> Result<(u32, u32, ColdOuterSealV
             },
         )
         .with_horner_pack_k(packing.horner_packed_steps())
-        .with_min_height(packing.alu_min_height().unwrap_or(global_min_height)),
+        .with_min_height(alu_min),
     ));
 
     let statement_index = desc
@@ -758,23 +864,43 @@ pub fn decode_koala_descriptor(bytes: &[u8]) -> Result<(u32, u32, ColdOuterSealV
     let mut saw_statement = false;
     for (idx, npo) in desc.non_primitives.iter().enumerate() {
         let dyn_air: DynamicAirEntry<OutConfig> = match *npo {
-            NpoWire::Poseidon2W16Shared { lanes, .. } => {
+            NpoWire::Poseidon2W16Shared { rows, lanes } => {
                 ensure!(lanes == 1, "Poseidon2 artifact AIR must use 1 lane");
+                ensure!(
+                    rows <= MAX_DESC_MIN_HEIGHT,
+                    "Poseidon2 row count {rows} exceeds ceiling {MAX_DESC_MIN_HEIGHT}"
+                );
                 let op_type = p3_circuit::NpoTypeId::poseidon2_perm(p2_w16_shared);
                 if let Some(packed) = packing.npo_lanes(&op_type) {
                     ensure!(packed == lanes, "Poseidon2 lane metadata mismatch");
                 }
                 let min_height = packing.npo_min_height(&op_type).unwrap_or(global_min_height);
+                ensure!(
+                    min_height <= MAX_DESC_MIN_HEIGHT,
+                    "Poseidon2 min_height {min_height} exceeds ceiling {MAX_DESC_MIN_HEIGHT}"
+                );
                 Poseidon2Prover::new(p2_w16_shared, ConstraintProfile::Standard)
                     .wrapper_from_config_with_preprocessed::<OutConfig>(Vec::new(), min_height, 4)
                     .context("construct Poseidon2 W16 shared verifier AIR")?
             }
-            NpoWire::RecomposeCoeff { lanes, .. } => {
+            NpoWire::RecomposeCoeff { rows, lanes } => {
+                ensure!(
+                    (1..=MAX_DESC_RECOMPOSE_LANES).contains(&lanes),
+                    "RecomposeCoeff lanes {lanes} out of bounds 1..={MAX_DESC_RECOMPOSE_LANES}"
+                );
+                ensure!(
+                    rows <= MAX_DESC_MIN_HEIGHT,
+                    "RecomposeCoeff row count {rows} exceeds ceiling {MAX_DESC_MIN_HEIGHT}"
+                );
                 let op_type = p3_circuit::NpoTypeId::recompose_with_coeff_lookups();
                 if let Some(packed) = packing.npo_lanes(&op_type) {
                     ensure!(packed == lanes, "Recompose lane metadata mismatch");
                 }
                 let min_height = packing.npo_min_height(&op_type).unwrap_or(global_min_height);
+                ensure!(
+                    min_height <= MAX_DESC_MIN_HEIGHT,
+                    "RecomposeCoeff min_height {min_height} exceeds ceiling {MAX_DESC_MIN_HEIGHT}"
+                );
                 DynamicAirEntry::new(Box::new(RecomposeAir::<F, 4>::new_with_preprocessed(
                     lanes,
                     Vec::new(),
@@ -783,6 +909,7 @@ pub fn decode_koala_descriptor(bytes: &[u8]) -> Result<(u32, u32, ColdOuterSealV
                 )))
             }
             NpoWire::Statement { public_width } => {
+                ensure!(!saw_statement, "duplicate Statement table in descriptor");
                 ensure!(
                     idx == statement_index && public_width == 8,
                     "outer seal statement table index or width mismatch"
@@ -790,6 +917,10 @@ pub fn decode_koala_descriptor(bytes: &[u8]) -> Result<(u32, u32, ColdOuterSealV
                 saw_statement = true;
                 let op_type = p3_circuit::NpoTypeId::statement();
                 let min_height = packing.npo_min_height(&op_type).unwrap_or(global_min_height);
+                ensure!(
+                    min_height <= MAX_DESC_MIN_HEIGHT,
+                    "Statement min_height {min_height} exceeds ceiling {MAX_DESC_MIN_HEIGHT}"
+                );
                 DynamicAirEntry::new(Box::new(StatementAir::<F, 4>::new_with_preprocessed(
                     public_width,
                     Vec::new(),
@@ -860,8 +991,9 @@ pub fn decode_koala_descriptor(bytes: &[u8]) -> Result<(u32, u32, ColdOuterSealV
         .iter()
         .zip(&desc.trace_degree_bits)
         .map(|(air, &degree_bits)| {
+            let bits = u32::try_from(degree_bits).context("trace degree overflow")?;
             let trace_len = 1usize
-                .checked_shl(degree_bits as u32)
+                .checked_shl(bits)
                 .context("trace degree overflow")?;
             Ok(lookups_for_circuit_table_air::<OutConfig, 4>(
                 air,
@@ -882,6 +1014,122 @@ pub fn decode_koala_descriptor(bytes: &[u8]) -> Result<(u32, u32, ColdOuterSealV
             statement_table_instance: desc.statement_table_instance,
             common,
         },
+    ))
+}
+
+struct ColdVerifierCache {
+    map: HashMap<[u8; 32], (u32, u32, Arc<ColdOuterSealVerifier>)>,
+    order: VecDeque<[u8; 32]>,
+}
+
+static COLD_VERIFIER_CACHE: OnceLock<Mutex<ColdVerifierCache>> = OnceLock::new();
+
+/// Returns a cached (bounded, 32-entry FIFO) `ColdOuterSealVerifier` for `descriptor_bytes`,
+/// avoiding repeated AIR reconstruction on repeated cold batch seal verifications (`ZK-M05`).
+pub fn get_or_decode_koala_descriptor(
+    descriptor_bytes: &[u8],
+) -> Result<(u32, u32, Arc<ColdOuterSealVerifier>)> {
+    let vid = descriptor_verifier_id(descriptor_bytes);
+    let cache = COLD_VERIFIER_CACHE.get_or_init(|| {
+        Mutex::new(ColdVerifierCache {
+            map: HashMap::with_capacity(COLD_VERIFIER_CACHE_CAP),
+            order: VecDeque::with_capacity(COLD_VERIFIER_CACHE_CAP),
+        })
+    });
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.map.get(&vid) {
+            return Ok(entry.clone());
+        }
+    }
+    let (chain_id, batch_size, verifier) = decode_koala_descriptor(descriptor_bytes)?;
+    let entry = (chain_id, batch_size, Arc::new(verifier));
+    if let Ok(mut guard) = cache.lock() {
+        if !guard.map.contains_key(&vid) {
+            if guard.order.len() >= COLD_VERIFIER_CACHE_CAP {
+                if let Some(evict) = guard.order.pop_front() {
+                    guard.map.remove(&evict);
+                }
+            }
+            guard.order.push_back(vid);
+            guard.map.insert(vid, entry.clone());
+        }
+    }
+    Ok(entry)
+}
+
+/// Encodes a statement-bound `FTSTMT01` public-input envelope for `verify_host_stark` (`ZK-C01`):
+/// `[FTSTMT01 (8B) | desc_len (u32 LE) | desc | chain_id (u32 LE) | batch_size (u32 LE) | statements_root (32B) | context_hash (32B) | prover_payout (32B)]`.
+pub fn encode_host_stark_seal_public_inputs(
+    descriptor_bytes: &[u8],
+    chain_id: u32,
+    batch_size: u32,
+    statements_root: [u8; 32],
+    context_hash: [u8; 32],
+    prover_payout: [u8; 32],
+) -> Result<Vec<u8>> {
+    ensure!(
+        descriptor_bytes.len() > DESC_WIRE_MAGIC.len()
+            && descriptor_bytes.len() <= MAX_DESCRIPTOR_BYTES
+            && descriptor_bytes.starts_with(DESC_WIRE_MAGIC),
+        "invalid FTDESC01 descriptor for FTSTMT01 envelope"
+    );
+    ensure!(
+        chain_id < KOALABEAR_MODULUS,
+        "chain_id {chain_id} >= KOALABEAR_MODULUS"
+    );
+    ensure!(
+        matches!(batch_size, 2 | 16 | 256 | 1024),
+        "unsupported batch_size {batch_size}"
+    );
+    let mut out = Vec::with_capacity(STMT_WIRE_MAGIC.len() + 4 + descriptor_bytes.len() + 104);
+    out.extend_from_slice(STMT_WIRE_MAGIC);
+    out.extend_from_slice(&(descriptor_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(descriptor_bytes);
+    out.extend_from_slice(&chain_id.to_le_bytes());
+    out.extend_from_slice(&batch_size.to_le_bytes());
+    out.extend_from_slice(&statements_root);
+    out.extend_from_slice(&context_hash);
+    out.extend_from_slice(&prover_payout);
+    Ok(out)
+}
+
+/// Strictly decodes a statement-bound `FTSTMT01` public-input envelope.
+pub fn decode_host_stark_seal_public_inputs(
+    bytes: &[u8],
+) -> Result<(&[u8], u32, u32, [u8; 32], [u8; 32], [u8; 32])> {
+    let rest = bytes
+        .strip_prefix(STMT_WIRE_MAGIC)
+        .context("wrong host STARK statement magic (expected FTSTMT01)")?;
+    ensure!(rest.len() >= 4 + 104, "truncated FTSTMT01 envelope");
+    let desc_len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+    ensure!(
+        desc_len > DESC_WIRE_MAGIC.len() && desc_len <= MAX_DESCRIPTOR_BYTES,
+        "FTSTMT01 descriptor length {desc_len} out of bounds"
+    );
+    ensure!(
+        rest.len() == 4 + desc_len + 104,
+        "FTSTMT01 trailing or missing bytes: got {}, expected {}",
+        rest.len(),
+        4 + desc_len + 104
+    );
+    let desc = &rest[4..4 + desc_len];
+    ensure!(
+        desc.starts_with(DESC_WIRE_MAGIC),
+        "FTSTMT01 embedded descriptor missing FTDESC01 magic"
+    );
+    let tail = &rest[4 + desc_len..];
+    let chain_id = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+    let batch_size = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
+    let statements_root: [u8; 32] = tail[8..40].try_into().unwrap();
+    let context_hash: [u8; 32] = tail[40..72].try_into().unwrap();
+    let prover_payout: [u8; 32] = tail[72..104].try_into().unwrap();
+    Ok((
+        desc,
+        chain_id,
+        batch_size,
+        statements_root,
+        context_hash,
+        prover_payout,
     ))
 }
 
@@ -923,7 +1171,7 @@ pub fn verify_koala_batch_seal(descriptor_bytes: &[u8], seal: &KoalaBatchSeal) -
         seal.verifier_id == expected_vid,
         "batch seal verifier_id mismatch"
     );
-    let (chain_id, batch_size, verifier) = decode_koala_descriptor(descriptor_bytes)?;
+    let (chain_id, batch_size, verifier) = get_or_decode_koala_descriptor(descriptor_bytes)?;
     ensure!(
         chain_id == seal.chain_id && batch_size == seal.batch_size,
         "batch seal chain_id/batch_size mismatch against descriptor"
@@ -1140,7 +1388,7 @@ fn build_leaf_agg_circuit(
         LEAF_LOG_BLOWUP,
         LEAF_LOG_FINAL_POLY_LEN,
         2,
-        0,
+        LEAF_COMMIT_POW_BITS,
         LEAF_POW_BITS,
         LEAF_NUM_QUERIES,
         Poseidon2Config::KOALA_BEAR_D4_W16,
@@ -1204,7 +1452,7 @@ struct PreparedL1Bin {
 #[inline(never)]
 fn prepare_l1_bin(chain_id: u32, arity: usize, sample_leaf: &LeafProof) -> Result<PreparedL1Bin> {
     let (circ, schema, vis, ops) = build_leaf_agg_circuit(chain_id, arity, sample_leaf)?;
-    let cfg = make_bin_cfg(3, 34, 20, 5);
+    let cfg = make_bin_cfg(3, 37, 0, 20, 5);
     let p2_w16_sh = Poseidon2Config::KOALA_BEAR_D4_W16.for_shared_challenger_table();
     let preps: Vec<Box<dyn NpoPreprocessor<F>>> = vec![
         Box::new(Poseidon2SharedPreprocessor::new(vec![p2_w16_sh])),
@@ -1242,7 +1490,7 @@ struct PreparedL1Quat {
 #[inline(never)]
 fn prepare_l1_quat(chain_id: u32, sample_leaf: &LeafProof) -> Result<PreparedL1Quat> {
     let (circ, schema, vis, ops) = build_leaf_agg_circuit(chain_id, 16, sample_leaf)?;
-    let cfg = make_quat_cfg(1, 100, 20, 5);
+    let cfg = make_quat_cfg(1, 100, 0, 20, 5);
     let p2_w16_sh = Poseidon2Config::KOALA_BEAR_D4_W16.for_shared_challenger_table();
     let preps: Vec<Box<dyn NpoPreprocessor<F>>> = vec![
         Box::new(Poseidon2SharedPreprocessor::new(vec![p2_w16_sh])),
@@ -1431,7 +1679,7 @@ fn prepare_l2_quat(
     sample_st: &[F],
 ) -> Result<PreparedL2Quat> {
     let (circ, schema, vis, ops) = build_quat_children_circuit(l1_cfg, l1_v, sample_pf, sample_st, 8, 16)?;
-    let cfg = make_quat_cfg(2, 52, 20, 5);
+    let cfg = make_quat_cfg(2, 55, 0, 20, 5);
     let p2_q_cfgs = vec![
         Poseidon2Config::KOALA_BEAR_D4_W16.for_challenger(),
         Poseidon2Config::KOALA_BEAR_D4_W32,
@@ -1493,7 +1741,7 @@ fn prepare_l3_bin(
     let span = arity * 128;
     let (circ, schema, vis, ops) =
         build_quat_children_circuit(l2_cfg, l2_v, sample_pf, sample_st, arity, 128)?;
-    let cfg = make_bin_cfg(3, 34, 20, 5);
+    let cfg = make_bin_cfg(3, 37, 0, 20, 5);
     let p2_q_cfgs = vec![
         Poseidon2Config::KOALA_BEAR_D4_W16.for_challenger(),
         Poseidon2Config::KOALA_BEAR_D4_W32,
@@ -1675,6 +1923,10 @@ pub fn aggregate_koala_batch(
     context_hash: [u8; 32],
     prover_payout: [u8; 32],
 ) -> Result<(KoalaBatchSeal, Vec<u8>)> {
+    ensure!(
+        chain_id < KOALABEAR_MODULUS,
+        "chain_id {chain_id} >= KOALABEAR_MODULUS {KOALABEAR_MODULUS}"
+    );
     let n = shape.batch_size();
     ensure!(
         leaves.len() == n,
@@ -2064,4 +2316,151 @@ pub fn benchmark_l1_worker_loop(
         let _ = prove_l1_quat(&st1, chain_id, &decoded_leaves)?;
     }
     Ok(t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+#[cfg(test)]
+mod descriptor_audit_tests {
+    use super::*;
+
+    fn encode_raw_desc(desc: &CompactKoalaDescriptor) -> Vec<u8> {
+        let mut out = DESC_WIRE_MAGIC.to_vec();
+        out.extend_from_slice(&postcard::to_allocvec(desc).unwrap());
+        out
+    }
+
+    fn base_desc() -> CompactKoalaDescriptor {
+        CompactKoalaDescriptor {
+            chain_id: 4314,
+            batch_size: 2,
+            table_packing: TablePacking::new(1, 2)
+                .with_fri_params(OUTER_LOG_BLOWUP, OUTER_CAP_HEIGHT),
+            rows: RowCounts::new([16, 16, 16]),
+            trace_degree_bits: vec![8, 8, 8, 8],
+            non_primitives: vec![NpoWire::Statement { public_width: 8 }],
+            statement_table_instance: 3,
+            preprocessed: GlobalPrepWire {
+                roots: vec![[0u8; 32]; 1 << OUTER_CAP_HEIGHT],
+                instances: vec![None, None, None, None],
+                matrix_to_instance: vec![],
+            },
+        }
+    }
+
+    fn mutated_packing(field: &str, val: usize) -> TablePacking {
+        let mut v = serde_json::to_value(
+            TablePacking::new(1, 2).with_fri_params(OUTER_LOG_BLOWUP, OUTER_CAP_HEIGHT),
+        )
+        .unwrap();
+        v[field] = serde_json::json!(val);
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn malformed_descriptors_return_err_with_zero_panics() {
+        // 1. public_lanes = 0 and 65 (exceeds ceiling 64)
+        let mut d = base_desc();
+        d.table_packing = mutated_packing("public_lanes", 0);
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+        let mut d = base_desc();
+        d.table_packing = mutated_packing("public_lanes", 65);
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+
+        // 2. alu_lanes = 0 and 65
+        let mut d = base_desc();
+        d.table_packing = mutated_packing("alu_lanes", 0);
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+        let mut d = base_desc();
+        d.table_packing = mutated_packing("alu_lanes", 65);
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+
+        // 3. horner_packed_steps = 0 and 17
+        let mut d = base_desc();
+        d.table_packing = mutated_packing("horner_packed_steps", 0);
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+        let mut d = base_desc();
+        d.table_packing = mutated_packing("horner_packed_steps", 17);
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+
+        // 5. preprocessed.roots.len() = 3 (non-power-of-two -> would panic MerkleCap::new!) and 0
+        let mut d = base_desc();
+        d.preprocessed.roots = vec![[1u8; 32]; 3];
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+        let mut d = base_desc();
+        d.preprocessed.roots = vec![];
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+
+        // 6. degree_bits = 1usize << 32 (on 64-bit) and 25 (> 24 ceiling)
+        let mut d = base_desc();
+        d.trace_degree_bits[0] = 25;
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut d = base_desc();
+            d.trace_degree_bits[0] = 1usize << 32;
+            assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+        }
+
+        // 7. RecomposeCoeff lanes = 0 and 65
+        let mut d = base_desc();
+        d.non_primitives = vec![
+            NpoWire::RecomposeCoeff { rows: 16, lanes: 0 },
+            NpoWire::Statement { public_width: 8 },
+        ];
+        d.statement_table_instance = 4;
+        d.trace_degree_bits = vec![8, 8, 8, 8, 8];
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+        let mut d = base_desc();
+        d.non_primitives = vec![
+            NpoWire::RecomposeCoeff { rows: 16, lanes: 65 },
+            NpoWire::Statement { public_width: 8 },
+        ];
+        d.statement_table_instance = 4;
+        d.trace_degree_bits = vec![8, 8, 8, 8, 8];
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+
+        // 8. non_primitives.len() > 16
+        let mut d = base_desc();
+        d.non_primitives = vec![NpoWire::RecomposeCoeff { rows: 16, lanes: 1 }; 17];
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+
+        // 9. unsupported batch_size and chain_id >= KOALABEAR_MODULUS
+        let mut d = base_desc();
+        d.batch_size = 3;
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+        let mut d = base_desc();
+        d.chain_id = KOALABEAR_MODULUS;
+        assert!(decode_koala_descriptor(&encode_raw_desc(&d)).is_err());
+
+        // 10. Trailing garbage bytes on descriptor
+        let mut raw = encode_raw_desc(&base_desc());
+        raw.push(0x42);
+        assert!(decode_koala_descriptor(&raw).is_err());
+
+        // 11. verify_host_stark with oversized proof and malformed FTSTMT01 never panics
+        let oversized = vec![0u8; MAX_OUTER_SEAL_BYTES + 257];
+        assert!(!super::super::verify_host_stark(&[0x55; 32], &oversized, &raw));
+        let bad_stmt = encode_host_stark_seal_public_inputs(
+            &encode_raw_desc(&base_desc()),
+            4314,
+            2,
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+        )
+        .unwrap();
+        let vid = descriptor_verifier_id(&encode_raw_desc(&base_desc()));
+        assert!(!super::super::verify_host_stark(&vid, b"not-a-seal", &bad_stmt));
+    }
+
+    #[test]
+    fn aggregate_rejects_noncanonical_chain_id() {
+        assert!(aggregate_koala_batch(
+            KOALABEAR_MODULUS,
+            BatchTreeShape::Compact2,
+            &[],
+            [0u8; 32],
+            [0u8; 32]
+        )
+        .is_err());
+    }
 }

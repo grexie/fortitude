@@ -7,7 +7,7 @@ use fort_crypto::{
     koala_merkle_hash_bytes32_strict, sha3_256, verify_host_stark, verify_signature, Address,
     EncryptedNote, PqFuelSchedule, ShieldedPaymentAddress, SigAlg, NATIVE_FORT_ASSET_ID,
 };
-use fort_state::{StateFuelSchedule, TxOverlay};
+use fort_state::{AccessScope, StateFuelSchedule, TxOverlay};
 use solid_core::{consume_host_fuel, HostExtension, WorkerState};
 use wasmtime::component::Linker;
 
@@ -16,10 +16,22 @@ pub const MAX_STORAGE_VALUE_BYTES: usize = 65_536;
 pub const MAX_RETURN_DATA_BYTES: usize = 65_536;
 /// Hard per-call caps on host crypto primitives (`[S-01]`, `FIP-114` Level 1).
 pub const MAX_CRYPTO_INPUT_BYTES: usize = 65_536;
-pub const MAX_STARK_PROOF_BYTES: usize = 160 * 1024;
+/// Matches `MAX_OUTER_SEAL_BYTES = 256 KiB` plus small framing headroom (`[VM-H03]`, `[SPEC-H03]`).
+pub const MAX_STARK_PROOF_BYTES: usize = 256 * 1024 + 256;
 pub const MAX_PUBKEY_BYTES: usize = 4_096;
 pub const MAX_SIG_BYTES: usize = 20_000;
 pub const MAX_MEMO_BYTES: usize = 64;
+
+/// Storage interface mode imported by a compiled contract component (`[VM-C02]`).
+/// Cross-mode `delegate-call` (`Kv` <-> `Slots`) is deterministically rejected to prevent
+/// storage namespace and EIP-2200 journal corruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageMode {
+    #[default]
+    None,
+    Kv,
+    Slots,
+}
 
 /// Deterministic, privacy-preserving execution context for a single contract call.
 /// Never contains the caller's real `fort1...` address or static public key!
@@ -48,6 +60,8 @@ pub struct ContractCallState {
     pub v8_features: bool,
     /// Handle to the active `FortVm` used to compile/instantiate nested `FIP-1967` delegate frames.
     pub vm_handle: Option<crate::FortVm>,
+    /// Storage mode (`None`, `Kv`, or `Slots`) of the active call chain (`[VM-C02]`).
+    pub storage_mode: StorageMode,
 }
 
 /// Registers `solid:chain-state/kv@0.1.0`, `solid:crypto-pq/primitives@0.1.0`, and
@@ -365,6 +379,11 @@ impl HostExtension for FortHostExtension {
                             "verify-stark requires protocol version >= 8 (FIP-114 Level 1)",
                         ));
                     }
+                    // Validate `verifier_id` length BEFORE charging extra work or verifying (`[VM-L01]`).
+                    if verifier_id.len() != 32 {
+                        consume_host_fuel(&mut store, 50)?;
+                        return Ok((false,));
+                    }
                     if proof.len() > MAX_STARK_PROOF_BYTES
                         || public_inputs.len() > MAX_CRYPTO_INPUT_BYTES
                     {
@@ -374,9 +393,7 @@ impl HostExtension for FortHostExtension {
                     }
                     let fuel = pf.verify_stark_cost(proof.len().saturating_add(public_inputs.len()));
                     consume_host_fuel(&mut store, fuel)?;
-                    let Ok(vid) = <[u8; 32]>::try_from(verifier_id) else {
-                        return Ok((false,));
-                    };
+                    let vid: [u8; 32] = verifier_id.try_into().expect("checked 32 bytes");
                     Ok((verify_host_stark(&vid, &proof, &public_inputs),))
                 },
             )?;
@@ -500,17 +517,26 @@ impl HostExtension for FortHostExtension {
                     if value == 0 {
                         return Ok((Err("shielded payout value must be > 0".to_string()),));
                     }
-                    let (tx_hash, contract_addr, seq) = {
+                    let (tx_hash, contract_addr, seq, can_emit, remaining_budget) = {
                         let st = store
-                            .data_mut()
-                            .get_extension_mut::<ContractCallState>()
+                            .data()
+                            .get_extension::<ContractCallState>()
                             .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
                         (
                             st.ctx.tx_hash,
                             st.ctx.contract_address,
-                            st.overlay.next_emit_seq(),
+                            st.overlay.peek_emit_seq(),
+                            st.overlay.can_emit_value(value),
+                            st.overlay.payout_budget_remaining(),
                         )
                     };
+                    // Verify payout budget BEFORE running expensive ML-KEM-768 encapsulation (`[VM-L01]`),
+                    // and only advance `emit_seq` on successful emission!
+                    if !can_emit {
+                        return Ok((Err(format!(
+                            "insufficient contract balance for shielded payout: requested {value}, remaining {remaining_budget}"
+                        )),));
+                    }
                     // Derive deterministic FIPS 203 ML-KEM-768 seed & blinding strictly from consensus
                     // inputs so every validator & block replay produces identical note_root (`[S-02]`).
                     let mut kem_buf = Vec::with_capacity(88);
@@ -549,7 +575,10 @@ impl HostExtension for FortHostExtension {
                         .get_extension_mut::<ContractCallState>()
                         .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
                     match st.overlay.emit_shielded_output(value, cm, enc) {
-                        Ok(()) => Ok((Ok(cm.to_vec()),)),
+                        Ok(()) => {
+                            st.overlay.advance_emit_seq();
+                            Ok((Ok(cm.to_vec()),))
+                        }
                         Err(e) => Ok((Err(e.to_string()),)),
                     }
                 },
@@ -562,7 +591,7 @@ impl HostExtension for FortHostExtension {
                 move |mut store, (impl_addr_bytes, payload): (Vec<u8>, Vec<u8>)| {
                     let pf = pf.clone();
                     Box::new(async move {
-                        let (v8, depth, ctx, vm_handle) = {
+                        let (v8, depth, ctx, vm_handle, caller_storage_mode) = {
                             let st = store
                                 .data()
                                 .get_extension::<ContractCallState>()
@@ -572,6 +601,7 @@ impl HostExtension for FortHostExtension {
                                 st.delegate_depth,
                                 st.ctx.clone(),
                                 st.vm_handle.clone(),
+                                st.storage_mode,
                             )
                         };
                         if !v8 {
@@ -579,7 +609,13 @@ impl HostExtension for FortHostExtension {
                                 "delegate-call requires protocol version >= 8 (FIP-1967)",
                             ));
                         }
-                        consume_host_fuel(&mut store, pf.delegate_call_base)?;
+                        let payload_fuel = (payload.len().min(MAX_DELEGATE_PAYLOAD_BYTES) as u64)
+                            .div_ceil(32)
+                            .saturating_mul(16);
+                        consume_host_fuel(
+                            &mut store,
+                            pf.delegate_call_base.saturating_add(payload_fuel),
+                        )?;
                         if payload.len() > MAX_DELEGATE_PAYLOAD_BYTES {
                             return Ok((Err(format!(
                                 "delegate-call payload {} exceeds limit {}",
@@ -608,12 +644,26 @@ impl HostExtension for FortHostExtension {
                             return Ok((Err("VM handle unavailable for delegate-call".to_string()),));
                         };
 
-                        // Resolve deployed implementation code from snapshot.
+                        // Enforce AccessScope check when running in a restricted parallel wave (`[VM-L01]`)
+                        // and resolve deployed implementation code from snapshot.
                         let (impl_code_hash, impl_component) = {
                             let st = store
                                 .data()
                                 .get_extension::<ContractCallState>()
                                 .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            if let AccessScope::Restricted { reads, writes } =
+                                st.overlay.access_scope()
+                            {
+                                if impl_addr != ctx.contract_address
+                                    && !reads.contains(impl_addr.as_bytes().as_slice())
+                                    && !writes.contains(impl_addr.as_bytes().as_slice())
+                                {
+                                    return Ok((Err(
+                                        "delegate-call target impl_addr not declared in restricted AccessScope"
+                                            .to_string(),
+                                    ),));
+                                }
+                            }
                             let snap = st.overlay.snapshot();
                             let acct = match snap.get_account(&impl_addr) {
                                 Ok(a) => a,
@@ -646,7 +696,7 @@ impl HostExtension for FortHostExtension {
                         let child_journal = journal_cp.clone();
 
                         let remaining_fuel = store.get_fuel().unwrap_or(0);
-                        let (res, mut returned_overlay, returned_journal, child_fuel_used, child_oof) = vm
+                        let (res, mut returned_overlay, returned_journal, child_fuel_used, child_oof, returned_storage_mode) = vm
                             .execute_delegate_frame(
                                 impl_code_hash,
                                 &impl_component,
@@ -656,8 +706,10 @@ impl HostExtension for FortHostExtension {
                                 child_overlay,
                                 child_journal,
                                 depth + 1,
+                                caller_storage_mode,
                             )
-                            .await;
+                            .await
+                            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
 
                         // Restore overlay & journal on revert/trap; commit mutations on success!
                         let succeeded = matches!(res, Ok(ref out) if out.len() <= MAX_RETURN_DATA_BYTES);
@@ -670,6 +722,14 @@ impl HostExtension for FortHostExtension {
                                 .get_extension_mut::<ContractCallState>()
                                 .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
                             st.overlay = returned_overlay;
+                            // Latch `StorageMode` on a `None` caller once a nested frame touches
+                            // `Kv` or `Slots` so `None -> Kv -> Slots` trampolines are blocked (`[VM-C02]`).
+                            if succeeded
+                                && st.storage_mode == crate::StorageMode::None
+                                && returned_storage_mode != crate::StorageMode::None
+                            {
+                                st.storage_mode = returned_storage_mode;
+                            }
                         }
                         if succeeded {
                             if let Some(j) = returned_journal {

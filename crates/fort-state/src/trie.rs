@@ -12,6 +12,8 @@ const STATE_ROOT_DOMAIN: &[u8] = b"fort:state-root:v1:";
 /// Depth of the global append-only shielded note commitment tree (`2^20 = 1,048,576` notes),
 /// matching `fort-zk`'s v0.5.0 KoalaBear + Poseidon2-16 STARK AIR bit-for-bit.
 pub const NOTE_TREE_DEPTH: usize = fort_zk::SHIELDED_TREE_DEPTH;
+/// Maximum leaves storable in a single depth-`NOTE_TREE_DEPTH` shielded note commitment tree (`2^20`).
+pub const MAX_NOTE_TREE_LEAVES: usize = 1usize << NOTE_TREE_DEPTH;
 
 /// Account state record stored in the state trie.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -387,6 +389,13 @@ impl NoteCommitmentTree {
     /// Bottom-up `O(2N)` Merkle tree construction (16× faster than repeated depth-32 appends for
     /// large epochs such as `2^20 = 1,048,576` leaves — `[A07]`).
     pub fn from_leaves_fast(leaves: Vec<[u8; 32]>) -> Self {
+        assert!(
+            leaves.len() <= MAX_NOTE_TREE_LEAVES,
+            "NoteCommitmentTree::from_leaves_fast leaf count {} exceeds depth-{} capacity {}",
+            leaves.len(),
+            NOTE_TREE_DEPTH,
+            MAX_NOTE_TREE_LEAVES
+        );
         let zero_hashes = Self::precompute_zero_hashes();
         let mut levels = vec![Vec::new(); NOTE_TREE_DEPTH + 1];
         if leaves.is_empty() {
@@ -449,9 +458,14 @@ impl NoteCommitmentTree {
         &self.zero_hashes
     }
 
-    /// Appends `commitment` and incrementally updates only the 32 ancestor nodes (`O(depth)`).
+    /// Appends `commitment` and incrementally updates only the `NOTE_TREE_DEPTH` ancestor nodes (`O(depth)`).
     pub fn append(&mut self, commitment: [u8; 32]) -> u64 {
         let idx = self.levels[0].len();
+        assert!(
+            idx < MAX_NOTE_TREE_LEAVES,
+            "NoteCommitmentTree::append capacity {} exceeded",
+            MAX_NOTE_TREE_LEAVES
+        );
         self.levels[0].push(commitment);
 
         let mut cur_idx = idx;

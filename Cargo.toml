@@ -17,7 +17,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/grexie/fortitude"
@@ -43,9 +43,10 @@ tokio-tungstenite = "0.26"
 rayon = "1.10"
 
 # Post-Quantum Cryptography (NIST FIPS 203 / 204 / 205) & Hashing
-ml-dsa = "0.1.3"
-slh-dsa = "0.2.0"
-ml-kem = { version = "0.3.8", features = ["getrandom"] }
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
+subtle = "2.6"
 # RustCrypto dispatches to the SHA3 extension on supported AArch64 CPUs.
 sha3 = { version = "0.10", features = ["asm"] }
 blake3 = "1.8"
@@ -170,7 +171,7 @@ debug = false
 debug-assertions = false
 overflow-checks = false
 [profile.dev.package.p3-recursion]
-opt-level = 3
+opt-level = 0
 debug = false
 debug-assertions = false
 overflow-checks = false

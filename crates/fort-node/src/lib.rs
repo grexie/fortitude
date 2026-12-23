@@ -33,15 +33,17 @@ pub use archive::{
     ShardRepairJob, ShardSealConfirmation, VerifiedShardPlacement,
 };
 pub use porep::{
-    derive_fip106_challenge_indices, derive_provider_id, encode_precommit_unsigned_body,
-    encode_provecommit_unsigned_body, fip106_registry_address, fip106_storage_seal_profile_v2,
-    porep_hash, Fip106AdmissionEngine, Fip106SectorEntry, Fip106SectorRecord, Fip106SectorStatus,
+    derive_fip106_challenge_indices, derive_fip106_challenge_indices_masked, derive_provider_id,
+    encode_precommit_unsigned_body, encode_provecommit_unsigned_body, fip106_registry_address,
+    fip106_storage_seal_profile_v2, porep_hash, Fip106AdmissionEngine, Fip106SectorEntry,
+    Fip106SectorRecord, Fip106SectorStatus,
 };
 pub use post_pipeline::{
     classify_post_audit_window, derive_fip107_region_indices, octary_hash8,
-    verify_fip107_response_bytes, PostAuditOutcome, PostAuditPipeline, PostPipelineStats,
-    PostVerifyJob, DEFAULT_MAX_QUEUE_BYTES, DEFAULT_MAX_QUEUE_ITEMS, FIP107_BODY_BYTES,
-    FIP107_OPENING_BYTES, FIP107_RESPONSE_BYTES, FIP107_SIG_BYTES,
+    verify_fip107_response_bytes, verify_region_schedule_seed, PostAuditOutcome,
+    PostAuditPipeline, PostPipelineStats, PostVerifyJob, DEFAULT_MAX_QUEUE_BYTES,
+    DEFAULT_MAX_QUEUE_ITEMS, FIP107_BODY_BYTES, FIP107_OPENING_BYTES, FIP107_RESPONSE_BYTES,
+    FIP107_SIG_BYTES,
 };
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;

@@ -28,6 +28,7 @@ use p3_koala_bear::{
 };
 use p3_matrix::dense::RowMajorMatrix;
 use p3_poseidon2::GenericPoseidon2LinearLayers;
+use zeroize::Zeroize;
 
 pub const LOG_ROWS: usize = 9;
 pub const ROWS: usize = 1 << LOG_ROWS; // 512 rows
@@ -92,7 +93,18 @@ const P_LIMB_END2: usize = 36;
 const P_LIMB_END3: usize = 37;
 const P_LIMB_END4: usize = 38;
 
-/// Private spend input witness for `FortV05KoalaAir`.
+#[inline(never)]
+fn zeroize_digest(d: &mut KoalaDigest) {
+    for el in d.iter_mut() {
+        // SAFETY: `el` is a valid, aligned mutable reference to a `Copy` field element.
+        unsafe {
+            core::ptr::write_volatile(el, F::ZERO);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Private spend input witness for `FortV05KoalaAir` (zeroized automatically on drop).
 #[derive(Clone, Debug)]
 pub struct KoalaSpendInput {
     pub active: bool,
@@ -105,7 +117,20 @@ pub struct KoalaSpendInput {
     pub merkle_siblings: [(bool, KoalaDigest); KOALA_TREE_DEPTH],
 }
 
-/// Private output note witness for `FortV05KoalaAir`.
+impl Drop for KoalaSpendInput {
+    fn drop(&mut self) {
+        self.active.zeroize();
+        self.value.zeroize();
+        zeroize_digest(&mut self.tweak);
+        zeroize_digest(&mut self.blinding);
+        for (dir, sib) in &mut self.merkle_siblings {
+            dir.zeroize();
+            zeroize_digest(sib);
+        }
+    }
+}
+
+/// Private output note witness for `FortV05KoalaAir` (zeroized automatically on drop).
 #[derive(Clone, Debug)]
 pub struct KoalaOutputNote {
     pub owner_pk: KoalaDigest,
@@ -113,7 +138,15 @@ pub struct KoalaOutputNote {
     pub blinding: KoalaDigest,
 }
 
-/// Complete private transaction witness (never leaves the user's wallet).
+impl Drop for KoalaOutputNote {
+    fn drop(&mut self) {
+        zeroize_digest(&mut self.owner_pk);
+        self.value.zeroize();
+        zeroize_digest(&mut self.blinding);
+    }
+}
+
+/// Complete private transaction witness (never leaves the user's wallet; zeroized automatically on drop).
 #[derive(Clone, Debug)]
 pub struct KoalaWitness {
     pub spend_key: KoalaDigest,
@@ -123,6 +156,16 @@ pub struct KoalaWitness {
     pub attached_value: u128,
     pub attached_blinding: KoalaDigest,
     pub tag_salt: KoalaDigest,
+}
+
+impl Drop for KoalaWitness {
+    fn drop(&mut self) {
+        zeroize_digest(&mut self.spend_key);
+        self.fee.zeroize();
+        self.attached_value.zeroize();
+        zeroize_digest(&mut self.attached_blinding);
+        zeroize_digest(&mut self.tag_salt);
+    }
 }
 
 /// Canonical public statement verified by `FortV05KoalaAir` and folded into recursive seals.
@@ -280,6 +323,9 @@ pub fn derive_koala_public(
 
 /// Validates every semantic witness invariant before generating a STARK proof.
 pub fn validate_koala_witness(w: &KoalaWitness, pub_in: &KoalaPublic) -> Result<(), String> {
+    if pub_in.nf0 == pub_in.nf1 {
+        return Err("duplicate nullifiers (nf0 == nf1)".into());
+    }
     if !w.inputs[0].active {
         return Err("input 0 must be active".into());
     }

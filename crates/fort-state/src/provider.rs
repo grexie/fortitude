@@ -16,6 +16,8 @@ pub const MAX_RETAINED_NOTE_ROOTS: usize = 1024;
 pub const DEFAULT_NOTE_TREE_EPOCH_CAPACITY: u64 = 1u64 << 20;
 /// Maximum finality certificates kept in hot RAM cache (SQLite retains full unbounded history `[A02]`, `[A07]`).
 const MAX_RAM_FINALITY_CERTS: usize = 256;
+/// Safe upper bound on SQLite query `LIMIT` clauses so `limit as i64` never wraps negative (`[VM-M01]`).
+const MAX_QUERY_LIMIT: usize = 100_000;
 
 /// Calibrated deterministic fuel costs for `solid:chain-state` KV operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,7 +38,7 @@ impl Default for StateFuelSchedule {
             write_base: 800,
             write_per_byte: 10,
             delete_base: 300,
-            emit_note_cost: 2_500,
+            emit_note_cost: 40_000,
         }
     }
 }
@@ -693,7 +695,9 @@ impl MemoryStateInner {
             }
         }
 
-        let cap = self.note_tree_epoch_capacity.max(1);
+        let cap = self
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
         for (id, b) in &batch.sponsor_updates {
             self.sponsor_budgets.insert(*id, b.clone());
         }
@@ -835,24 +839,41 @@ impl MemoryStateInner {
             }
         }
 
-        // 3. Load storage & rebuild per-contract SMTs.
+        // 3. Load storage & rebuild per-contract SMTs (reject duplicate `(addr, key)` entries `[VM-H02]`).
         for (addr, k, v) in &snapshot.storage {
-            next.storage_tries.entry(*addr).or_default().insert_kv(k, v);
-            next.storage
+            if next
+                .storage
                 .entry(*addr)
                 .or_default()
-                .insert(k.clone(), v.clone());
+                .insert(k.clone(), v.clone())
+                .is_some()
+            {
+                bail!(
+                    "duplicate storage entry ({}, 0x{}) in snapshot",
+                    addr.to_bech32m(),
+                    hex::encode(k)
+                );
+            }
+            next.storage_tries.entry(*addr).or_default().insert_kv(k, v);
         }
 
-        // 4. Load nullifiers & rebuild nullifier SMT.
+        // 4. Load nullifiers & rebuild nullifier SMT (reject duplicate nullifiers `[VM-H02]`).
         let present = smt_value_hash(&[1u8]);
         for nf in &snapshot.nullifiers {
-            if next.nullifiers.insert(*nf) {
-                next.nullifier_trie.insert_hashed(*nf, present);
+            if !next.nullifiers.insert(*nf) {
+                bail!("duplicate nullifier {} in snapshot", hex::encode(nf));
             }
+            next.nullifier_trie.insert_hashed(*nf, present);
         }
 
-        // 5. Verify notes are strictly ordered `0..N` with zero gaps or duplicates!
+        // 5. Verify notes are strictly ordered `0..N`, bounded by depth-20 capacity, with zero gaps or duplicates!
+        if snapshot.notes.len() > (1usize << NOTE_TREE_DEPTH) {
+            bail!(
+                "snapshot notes length {} exceeds note tree capacity {}",
+                snapshot.notes.len(),
+                1usize << NOTE_TREE_DEPTH
+            );
+        }
         let mut leaves = Vec::with_capacity(snapshot.notes.len());
         for (expected_idx, rec) in snapshot.notes.iter().enumerate() {
             if rec.leaf_index != expected_idx as u64 {
@@ -1037,11 +1058,13 @@ impl StateProvider for MemoryStateProvider {
 
     fn list_notes(&self, from_index: u64, limit: usize) -> Result<Vec<ShieldedNoteRecord>> {
         let guard = self.inner.read().unwrap();
-        let start = from_index as usize;
+        let Ok(start) = usize::try_from(from_index) else {
+            return Ok(Vec::new());
+        };
         if start >= guard.notes.len() {
             return Ok(Vec::new());
         }
-        let end = (start + limit).min(guard.notes.len());
+        let end = start.saturating_add(limit).min(guard.notes.len());
         Ok(guard.notes[start..end].to_vec())
     }
 
@@ -1311,7 +1334,8 @@ impl StateProvider for MemoryStateProvider {
     }
 
     fn set_note_tree_epoch_capacity(&self, capacity: u64) {
-        self.inner.write().unwrap().note_tree_epoch_capacity = capacity.max(1);
+        self.inner.write().unwrap().note_tree_epoch_capacity =
+            capacity.clamp(1, 1u64 << NOTE_TREE_DEPTH);
     }
 
     fn note_tree_epoch_capacity(&self) -> u64 {
@@ -1332,11 +1356,13 @@ impl StateProvider for MemoryStateProvider {
         } else {
             return Ok(Vec::new());
         };
-        let start = from_index as usize;
+        let Ok(start) = usize::try_from(from_index) else {
+            return Ok(Vec::new());
+        };
         if start >= slice.len() {
             return Ok(Vec::new());
         }
-        let end = (start + limit).min(slice.len());
+        let end = start.saturating_add(limit).min(slice.len());
         Ok(slice[start..end].to_vec())
     }
 
@@ -2008,6 +2034,13 @@ impl SqliteStateProvider {
     /// Fast bottom-up seeding & atomic chunked rollover of an entire note-tree epoch (used for
     /// full `2^20 = 1,048,576`-note rollover, cold reopen, and witness tail benchmarks — `[A07]`).
     pub fn seed_and_rollover_epoch_fast(&self, leaves: Vec<[u8; 32]>) -> Result<(u64, [u8; 32])> {
+        if leaves.len() > (1usize << NOTE_TREE_DEPTH) {
+            bail!(
+                "seed_and_rollover_epoch_fast leaf count {} exceeds tree capacity {}",
+                leaves.len(),
+                1usize << NOTE_TREE_DEPTH
+            );
+        }
         let leaf_count = leaves.len() as u64;
         let tree = NoteCommitmentTree::from_leaves_fast(leaves);
         let archived_root = tree.root();
@@ -2020,6 +2053,18 @@ impl SqliteStateProvider {
         next_meta.note_tree_epoch = next_meta.note_tree_epoch.saturating_add(1);
         let new_tree = NoteCommitmentTree::default();
         let new_root = new_tree.root();
+        let mut next_known = guard.known_note_roots.clone();
+        let mut next_history = guard.note_root_history.clone();
+        for r in [archived_root, new_root] {
+            if next_known.insert(r) {
+                next_history.push_back(r);
+                while next_history.len() > MAX_RETAINED_NOTE_ROOTS {
+                    if let Some(evicted) = next_history.pop_front() {
+                        next_known.remove(&evicted);
+                    }
+                }
+            }
+        }
         let meta_json = serde_json::to_string(&next_meta)?;
         {
             let mut conn = self.conn.lock().unwrap();
@@ -2030,14 +2075,13 @@ impl SqliteStateProvider {
             )?;
             write_chunked_epoch_levels(&tx, archived_epoch, tree.levels())?;
             tx.execute("DELETE FROM shielded_notes", [])?;
-            tx.execute(
-                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
-                params![archived_root.as_slice()],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
-                params![new_root.as_slice()],
-            )?;
+            tx.execute("DELETE FROM note_roots", [])?;
+            {
+                let mut root_stmt = tx.prepare_cached("INSERT INTO note_roots (root) VALUES (?1)")?;
+                for r in &next_history {
+                    root_stmt.execute(params![r.as_slice()])?;
+                }
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![meta_json],
@@ -2047,8 +2091,8 @@ impl SqliteStateProvider {
         guard.meta = next_meta;
         guard.notes.clear();
         guard.note_tree = new_tree;
-        guard.record_note_root(archived_root);
-        guard.record_note_root(new_root);
+        guard.known_note_roots = next_known;
+        guard.note_root_history = next_history;
         guard.roots.note_root = new_root;
         guard.roots.state_root = compute_unified_state_root(
             &guard.roots.accounts_root,
@@ -2189,10 +2233,11 @@ impl SqliteStateProvider {
             })?;
             for row in rows {
                 let (addr_bytes, json) = row?;
-                if let Ok(arr) = <[u8; 32]>::try_from(addr_bytes) {
-                    let acct: Account = serde_json::from_str(&json)?;
-                    inner.accounts.insert(Address(arr), acct);
-                }
+                let arr: [u8; 32] = addr_bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("corrupt account address length in SQLite"))?;
+                let acct: Account = serde_json::from_str(&json)?;
+                inner.accounts.insert(Address(arr), acct);
             }
 
             let mut stmt = conn.prepare("SELECT contract, key, value FROM storage")?;
@@ -2205,15 +2250,16 @@ impl SqliteStateProvider {
             })?;
             for row in rows {
                 let (c, k, v) = row?;
-                if let Ok(arr) = <[u8; 32]>::try_from(c) {
-                    let addr = Address(arr);
-                    inner
-                        .storage_tries
-                        .entry(addr)
-                        .or_default()
-                        .insert_kv(&k, &v);
-                    inner.storage.entry(addr).or_default().insert(k, v);
-                }
+                let arr: [u8; 32] = c
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("corrupt storage contract address length in SQLite"))?;
+                let addr = Address(arr);
+                inner
+                    .storage_tries
+                    .entry(addr)
+                    .or_default()
+                    .insert_kv(&k, &v);
+                inner.storage.entry(addr).or_default().insert(k, v);
             }
 
             let mut stmt = conn.prepare("SELECT code_hash, bytecode FROM code")?;
@@ -2222,22 +2268,24 @@ impl SqliteStateProvider {
             })?;
             for row in rows {
                 let (h, b) = row?;
-                if let Ok(arr) = <[u8; 32]>::try_from(h) {
-                    if sha3_256(&b) != arr {
-                        bail!("corrupt code blob in SQLite for {}", hex::encode(arr));
-                    }
-                    inner.code.insert(arr, b);
+                let arr: [u8; 32] = h
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("corrupt code_hash length in SQLite"))?;
+                if sha3_256(&b) != arr {
+                    bail!("corrupt code blob in SQLite for {}", hex::encode(arr));
                 }
+                inner.code.insert(arr, b);
             }
 
             let present_val = smt_value_hash(&[1u8]);
             let mut stmt = conn.prepare("SELECT nullifier FROM nullifiers")?;
             let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
             for row in rows {
-                if let Ok(arr) = <[u8; 32]>::try_from(row?) {
-                    if inner.nullifiers.insert(arr) {
-                        inner.nullifier_trie.insert_hashed(arr, present_val);
-                    }
+                let arr: [u8; 32] = row?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("corrupt nullifier length in SQLite"))?;
+                if inner.nullifiers.insert(arr) {
+                    inner.nullifier_trie.insert_hashed(arr, present_val);
                 }
             }
 
@@ -2265,6 +2313,14 @@ impl SqliteStateProvider {
                     encrypted_note,
                 });
             }
+            if leaves.len() > (1usize << NOTE_TREE_DEPTH) {
+                bail!(
+                    "corrupt shielded_notes table in SQLite: {} rows exceed depth-{} capacity {}",
+                    leaves.len(),
+                    NOTE_TREE_DEPTH,
+                    1usize << NOTE_TREE_DEPTH
+                );
+            }
             inner.note_tree = NoteCommitmentTree::from_leaves_fast(leaves);
 
             // Preserve chronological insertion order for `note_roots`!
@@ -2273,9 +2329,10 @@ impl SqliteStateProvider {
             let mut stmt = conn.prepare("SELECT root FROM note_roots ORDER BY rowid ASC")?;
             let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
             for row in rows {
-                if let Ok(arr) = <[u8; 32]>::try_from(row?) {
-                    inner.record_note_root(arr);
-                }
+                let arr: [u8; 32] = row?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("corrupt note_root length in SQLite"))?;
+                inner.record_note_root(arr);
             }
 
             // Load persisted ChainMeta (height, parent_hash, timestamp, fee map, protocol activation!)
@@ -2313,9 +2370,10 @@ impl SqliteStateProvider {
                 })?;
                 for row in rows {
                     let (cid, val_b) = row?;
-                    if let Ok(val_arr) = <[u8; 32]>::try_from(val_b) {
-                        inner.initialized_signers.insert((cid, Address(val_arr)));
-                    }
+                    let val_arr: [u8; 32] = val_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt validator address in validator_signer_identities")
+                    })?;
+                    inner.initialized_signers.insert((cid, Address(val_arr)));
                 }
             }
 
@@ -2335,17 +2393,19 @@ impl SqliteStateProvider {
                 })?;
                 for row in rows {
                     let (cid, val_b, h, hash_b) = row?;
-                    if let (Ok(val_arr), Ok(hash_arr)) =
-                        (<[u8; 32]>::try_from(val_b), <[u8; 32]>::try_from(hash_b))
-                    {
-                        inner.initialized_signers.insert((cid, Address(val_arr)));
-                        inner
-                            .local_signer_watermarks
-                            .entry((cid, Address(val_arr)))
-                            .or_default()
-                            .insert(h, hash_arr);
-                        inner.meta.signed_checkpoint_hashes.insert(h, hash_arr);
-                    }
+                    let val_arr: [u8; 32] = val_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt validator address in validator_signer_watermarks")
+                    })?;
+                    let hash_arr: [u8; 32] = hash_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt block_hash in validator_signer_watermarks")
+                    })?;
+                    inner.initialized_signers.insert((cid, Address(val_arr)));
+                    inner
+                        .local_signer_watermarks
+                        .entry((cid, Address(val_arr)))
+                        .or_default()
+                        .insert(h, hash_arr);
+                    inner.meta.signed_checkpoint_hashes.insert(h, hash_arr);
                 }
             }
             if let Some(ref sidecar_path) = signer_sidecar_path {
@@ -2391,11 +2451,12 @@ impl SqliteStateProvider {
                 })?;
                 for row in rows {
                     let (id_b, bjson) = row?;
-                    if let Ok(id) = <[u8; 32]>::try_from(id_b) {
-                        if let Ok(budget) = serde_json::from_str::<SponsorBudget>(&bjson) {
-                            inner.sponsor_budgets.insert(id, budget);
-                        }
-                    }
+                    let id: [u8; 32] = id_b
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt sponsor_id length in sponsor_budgets"))?;
+                    let budget: SponsorBudget = serde_json::from_str(&bjson)
+                        .with_context(|| format!("corrupt SponsorBudget JSON in SQLite for {}", hex::encode(id)))?;
+                    inner.sponsor_budgets.insert(id, budget);
                 }
             }
             {
@@ -2405,9 +2466,10 @@ impl SqliteStateProvider {
                 })?;
                 for row in rows {
                     let (id_b, nonce) = row?;
-                    if let Ok(id) = <[u8; 32]>::try_from(id_b) {
-                        inner.sponsor_used_nonces.insert((id, nonce));
-                    }
+                    let id: [u8; 32] = id_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt sponsor_id length in sponsor_used_nonces")
+                    })?;
+                    inner.sponsor_used_nonces.insert((id, nonce));
                 }
             }
             {
@@ -2417,9 +2479,10 @@ impl SqliteStateProvider {
                 })?;
                 for row in rows {
                     let (id_b, ep) = row?;
-                    if let Ok(id) = <[u8; 32]>::try_from(id_b) {
-                        inner.sponsor_budget_epochs.insert(id, ep);
-                    }
+                    let id: [u8; 32] = id_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt sponsor_id length in sponsor_budget_epochs")
+                    })?;
+                    inner.sponsor_budget_epochs.insert(id, ep);
                 }
             }
 
@@ -2645,6 +2708,9 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn load_persisted_block_json(&self, height: u64) -> Result<Option<String>> {
+        if height > i64::MAX as u64 {
+            return Ok(None);
+        }
         let row: Option<SqlValue> = self.conn.lock().unwrap().query_row(
             "SELECT block_json FROM blocks WHERE height = ?1",
             params![height as i64], |r| r.get(0),
@@ -2692,19 +2758,21 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn repair_finality_row(&self, height: u64, old: &str, new: &str) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE finality_certificates SET cert_json=?1 WHERE height=?2 AND cert_json=?3",
-            params![new, i64::try_from(height)?, old],
-        )?;
-        if changed != 1 { return Ok(false); }
-        // Keep a local audit copy, outside all exported history indices.
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS replaced_finality_certificates (
-            height INTEGER PRIMARY KEY, previous_json TEXT NOT NULL)")?;
-        tx.execute("INSERT OR IGNORE INTO replaced_finality_certificates VALUES (?1, ?2)",
-                   params![i64::try_from(height)?, old])?;
-        tx.commit()?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE finality_certificates SET cert_json=?1 WHERE height=?2 AND cert_json=?3",
+                params![new, i64::try_from(height)?, old],
+            )?;
+            if changed != 1 { return Ok(false); }
+            // Keep a local audit copy, outside all exported history indices.
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS replaced_finality_certificates (
+                height INTEGER PRIMARY KEY, previous_json TEXT NOT NULL)")?;
+            tx.execute("INSERT OR IGNORE INTO replaced_finality_certificates VALUES (?1, ?2)",
+                       params![i64::try_from(height)?, old])?;
+            tx.commit()?;
+        }
         let mut cache = self.cache.inner.write().unwrap();
         if let Some(row) = cache.finality_certs.get_mut(&height) {
             *row = new.to_owned();
@@ -2713,6 +2781,9 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn load_finality_certificate_json(&self, height: u64) -> Result<Option<String>> {
+        if height > i64::MAX as u64 {
+            return Ok(None);
+        }
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT cert_json FROM finality_certificates WHERE height = ?1",
@@ -2735,6 +2806,9 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn load_nearest_finality_certificate_json(&self, min_height: u64) -> Result<Option<String>> {
+        if min_height > i64::MAX as u64 {
+            return Ok(None);
+        }
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT cert_json FROM finality_certificates WHERE height >= ?1 ORDER BY height ASC LIMIT 1",
@@ -2746,11 +2820,12 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn first_certificate_heights(&self, limit: usize) -> Result<Vec<u64>> {
+        let safe_limit = limit.min(MAX_QUERY_LIMIT);
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT height FROM finality_certificates WHERE height > 0 ORDER BY height LIMIT ?1",
         )?;
-        let rows = stmt.query_map([i64::try_from(limit)?], |r| r.get::<_, i64>(0).map(|h| h as u64))?;
+        let rows = stmt.query_map([safe_limit as i64], |r| r.get::<_, i64>(0).map(|h| h as u64))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -2811,13 +2886,17 @@ impl StateProvider for SqliteStateProvider {
             [],
             |r| Ok(r.get::<_, i64>(0)? as u64),
         )?;
+        if after_height > i64::MAX as u64 {
+            return Ok((Vec::new(), total));
+        }
+        let safe_limit = limit.min(MAX_QUERY_LIMIT);
         let mut stmt = conn.prepare_cached(
             "SELECT height FROM finality_certificates WHERE height > ?1 ORDER BY height ASC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![after_height as i64, limit as i64], |r| {
+        let rows = stmt.query_map(params![after_height as i64, safe_limit as i64], |r| {
             Ok(r.get::<_, i64>(0)? as u64)
         })?;
-        let mut out = Vec::with_capacity(limit.min(1024));
+        let mut out = Vec::with_capacity(safe_limit.min(1024));
         for row in rows {
             out.push(row?);
         }
@@ -2829,14 +2908,18 @@ impl StateProvider for SqliteStateProvider {
         after_height: u64,
         limit: usize,
     ) -> Result<Vec<(u64, String)>> {
+        if after_height > i64::MAX as u64 {
+            return Ok(Vec::new());
+        }
+        let safe_limit = limit.min(MAX_QUERY_LIMIT);
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT height, cert_json FROM finality_certificates WHERE height > ?1 ORDER BY height ASC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![after_height as i64, limit as i64], |r| {
+        let rows = stmt.query_map(params![after_height as i64, safe_limit as i64], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
         })?;
-        let mut out = Vec::with_capacity(limit.min(256));
+        let mut out = Vec::with_capacity(safe_limit.min(256));
         for row in rows {
             out.push(row?);
         }
@@ -2995,12 +3078,16 @@ impl StateProvider for SqliteStateProvider {
         if epoch == self.note_tree_epoch() {
             return self.list_notes(from_index, limit);
         }
+        if epoch > i64::MAX as u64 || from_index > i64::MAX as u64 {
+            return Ok(Vec::new());
+        }
+        let safe_limit = limit.min(MAX_QUERY_LIMIT);
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT local_index, commitment, encrypted_json FROM historical_epoch_notes WHERE epoch = ?1 AND local_index >= ?2 ORDER BY local_index ASC LIMIT ?3",
         )?;
         let rows = stmt.query_map(
-            params![epoch as i64, from_index as i64, limit as i64],
+            params![epoch as i64, from_index as i64, safe_limit as i64],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)? as u64,
@@ -3032,6 +3119,9 @@ impl StateProvider for SqliteStateProvider {
     ) -> Result<Option<(NoteMerklePath, [u8; 32])>> {
         if epoch == self.note_tree_epoch() {
             return self.cache.historical_note_merkle_path(epoch, local_index);
+        }
+        if epoch > i64::MAX as u64 || local_index > i64::MAX as u64 {
+            return Ok(None);
         }
         let conn = self.conn.lock().unwrap();
         // Fast O(depth) indexed lookup using persisted `historical_epoch_roots` + `historical_epoch_nodes` (`[A07]`)!
@@ -3135,6 +3225,18 @@ impl StateProvider for SqliteStateProvider {
         next_meta.note_tree_epoch = next_meta.note_tree_epoch.saturating_add(1);
         let new_tree = NoteCommitmentTree::default();
         let new_root = new_tree.root();
+        let mut next_known = guard.known_note_roots.clone();
+        let mut next_history = guard.note_root_history.clone();
+        for r in [archived_root, new_root] {
+            if next_known.insert(r) {
+                next_history.push_back(r);
+                while next_history.len() > MAX_RETAINED_NOTE_ROOTS {
+                    if let Some(evicted) = next_history.pop_front() {
+                        next_known.remove(&evicted);
+                    }
+                }
+            }
+        }
         let meta_json = serde_json::to_string(&next_meta)?;
         {
             let mut conn = self.conn.lock().unwrap();
@@ -3159,14 +3261,13 @@ impl StateProvider for SqliteStateProvider {
             )?;
             write_chunked_epoch_levels(&tx, archived_epoch, &archived_all_levels)?;
             tx.execute("DELETE FROM shielded_notes", [])?;
-            tx.execute(
-                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
-                params![archived_root.as_slice()],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
-                params![new_root.as_slice()],
-            )?;
+            tx.execute("DELETE FROM note_roots", [])?;
+            {
+                let mut root_stmt = tx.prepare_cached("INSERT INTO note_roots (root) VALUES (?1)")?;
+                for r in &next_history {
+                    root_stmt.execute(params![r.as_slice()])?;
+                }
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![meta_json],
@@ -3176,8 +3277,8 @@ impl StateProvider for SqliteStateProvider {
         guard.meta = next_meta;
         guard.notes.clear();
         guard.note_tree = new_tree;
-        guard.record_note_root(archived_root);
-        guard.record_note_root(new_root);
+        guard.known_note_roots = next_known;
+        guard.note_root_history = next_history;
         guard.roots.note_root = new_root;
         guard.roots.state_root = compute_unified_state_root(
             &guard.roots.accounts_root,
@@ -3299,8 +3400,6 @@ impl StateProvider for SqliteStateProvider {
             let mut epoch_root_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
             )?;
-            let mut root_stmt =
-                tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
             for rollover in &applied.rollovers {
                 for rec in &rollover.notes {
                     let enc_json = serde_json::to_string(&rec.encrypted_note)?;
@@ -3320,7 +3419,6 @@ impl StateProvider for SqliteStateProvider {
                 all_levels.push(rollover.notes.iter().map(|r| r.commitment).collect());
                 all_levels.extend(rollover.internal_levels.iter().cloned());
                 write_chunked_epoch_levels(&tx, rollover.epoch, &all_levels)?;
-                root_stmt.execute(params![rollover.root.as_slice()])?;
             }
             tx.execute("DELETE FROM shielded_notes", [])?;
         }
@@ -3337,10 +3435,14 @@ impl StateProvider for SqliteStateProvider {
                 ])?;
             }
         }
-        {
-            let mut root_stmt =
-                tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
-            root_stmt.execute(params![roots.note_root.as_slice()])?;
+        // Persist the EXACT bounded FIFO `staged.note_root_history` window atomically (`[VM-H01]`)
+        // so RAM and SQLite match bit-for-bit across rollovers, evictions, and cold restarts.
+        if staged.note_root_history != guard.note_root_history {
+            tx.execute("DELETE FROM note_roots", [])?;
+            let mut root_stmt = tx.prepare_cached("INSERT INTO note_roots (root) VALUES (?1)")?;
+            for r in &staged.note_root_history {
+                root_stmt.execute(params![r.as_slice()])?;
+            }
         }
         if batch.meta.is_some() || !applied.rollovers.is_empty() {
             let meta_json = serde_json::to_string(&staged.meta)?;
@@ -3423,27 +3525,30 @@ impl StateProvider for SqliteStateProvider {
             expected_manifest_hash,
         )?;
 
+        // Hold write lock across watermark preservation, SQLite durable commit, and atomic RAM swap
+        // (`[VM-H02]`) so concurrent `record_signed_checkpoint` / `persist_finality_certificate` writes
+        // can NEVER be erased during snapshot import!
+        let mut guard = self.cache.inner.write().unwrap();
+
         // Preserve local validator signing history & locally verified finality certificates INDEPENDENTLY
         // of imported ledger snapshots (`[P0-02]`): NEVER erase `validator_signer_watermarks` or sidecar!
-        {
-            let guard = self.cache.inner.read().unwrap();
-            next_inner.local_signer_watermarks = guard.local_signer_watermarks.clone();
-            next_inner.initialized_signers = guard.initialized_signers.clone();
-            next_inner.finality_certs = guard.finality_certs.clone();
-            next_inner.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
-            next_inner.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
-            next_inner.meta.cert_sync_peer_cursors = guard.meta.cert_sync_peer_cursors.clone();
-            next_inner.meta.cert_reconcile_peer_cursors = guard.meta.cert_reconcile_peer_cursors.clone();
-            let mut merged_signed = BTreeMap::new();
-            for heights in guard.local_signer_watermarks.values() {
-                for (h, bh) in heights {
-                    merged_signed.insert(*h, *bh);
-                }
+        next_inner.local_signer_watermarks = guard.local_signer_watermarks.clone();
+        next_inner.initialized_signers = guard.initialized_signers.clone();
+        next_inner.finality_certs = guard.finality_certs.clone();
+        next_inner.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
+        next_inner.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
+        next_inner.meta.cert_sync_peer_cursors = guard.meta.cert_sync_peer_cursors.clone();
+        next_inner.meta.cert_reconcile_peer_cursors = guard.meta.cert_reconcile_peer_cursors.clone();
+        let mut merged_signed = BTreeMap::new();
+        for heights in guard.local_signer_watermarks.values() {
+            for (h, bh) in heights {
+                merged_signed.insert(*h, *bh);
             }
-            next_inner.meta.signed_checkpoint_hashes = merged_signed;
         }
+        next_inner.meta.signed_checkpoint_hashes = merged_signed;
 
-        // 2. Commit durably to SQLite in ONE atomic transaction BEFORE exposing replacement cache (`[P0-03]`)!
+        // 2. Commit durably to SQLite in ONE atomic transaction from the deduplicated `next_inner` maps
+        //    BEFORE exposing replacement cache (`[P0-03]`, `[VM-H02]`)!
         {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
@@ -3463,25 +3568,27 @@ impl StateProvider for SqliteStateProvider {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO storage (contract, key, value) VALUES (?1, ?2, ?3)",
                 )?;
-                for (addr, k, v) in &snapshot.storage {
-                    stmt.execute(params![
-                        addr.as_bytes().as_slice(),
-                        k.as_slice(),
-                        v.as_slice()
-                    ])?;
+                for (addr, kv) in &next_inner.storage {
+                    for (k, v) in kv {
+                        stmt.execute(params![
+                            addr.as_bytes().as_slice(),
+                            k.as_slice(),
+                            v.as_slice()
+                        ])?;
+                    }
                 }
             }
             {
                 let mut stmt =
                     tx.prepare_cached("INSERT INTO code (code_hash, bytecode) VALUES (?1, ?2)")?;
-                for (h, b) in &snapshot.code {
+                for (h, b) in &next_inner.code {
                     stmt.execute(params![h.as_slice(), b.as_slice()])?;
                 }
             }
             {
                 let mut stmt =
                     tx.prepare_cached("INSERT INTO nullifiers (nullifier) VALUES (?1)")?;
-                for nf in &snapshot.nullifiers {
+                for nf in &next_inner.nullifiers {
                     stmt.execute(params![nf.as_slice()])?;
                 }
             }
@@ -3489,7 +3596,7 @@ impl StateProvider for SqliteStateProvider {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES (?1, ?2, ?3)",
                 )?;
-                for rec in &snapshot.notes {
+                for rec in &next_inner.notes {
                     let json = serde_json::to_string(&rec.encrypted_note)?;
                     stmt.execute(params![
                         rec.leaf_index as i64,
@@ -3500,7 +3607,7 @@ impl StateProvider for SqliteStateProvider {
             }
             {
                 let mut stmt =
-                    tx.prepare_cached("INSERT OR IGNORE INTO note_roots (root) VALUES (?1)")?;
+                    tx.prepare_cached("INSERT INTO note_roots (root) VALUES (?1)")?;
                 for r in &next_inner.note_root_history {
                     stmt.execute(params![r.as_slice()])?;
                 }
@@ -3541,7 +3648,7 @@ impl StateProvider for SqliteStateProvider {
         }
 
         // 3. Only after durable SQLite commit succeeds, swap the live in-memory cache atomically!
-        *self.cache.inner.write().unwrap() = next_inner;
+        *guard = next_inner;
         Ok(roots)
     }
 }
@@ -3583,5 +3690,148 @@ mod storage_staging_tests {
         assert_eq!(db.export_snapshot().unwrap().storage, reference.export_snapshot().unwrap().storage);
         assert_eq!(db.get_storage(&addr, &1u32.to_be_bytes()).unwrap(), None);
         assert_eq!(db.get_storage(&addr, &256u32.to_be_bytes()).unwrap(), Some(vec![1; 32]));
+    }
+
+    fn dummy_encrypted_note() -> EncryptedNote {
+        EncryptedNote {
+            kem_ciphertext: vec![0u8; 32],
+            ephemeral_tag: [0u8; 4],
+            ciphertext: vec![0u8; 144],
+            mac: [0u8; 32],
+        }
+    }
+
+    #[test]
+    fn vm_h01_sqlite_note_roots_rollover_and_bounded_window_parity_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort-vm-h01-{}",
+            hex::encode(fort_crypto::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+
+        let ram_history = {
+            let db = SqliteStateProvider::open(&db_path).unwrap();
+            db.set_note_tree_epoch_capacity(2);
+            // Commit 3 notes -> triggers automatic rollover after 2 notes (producing archived_root, fresh_root, new note_root)
+            let mut b1 = StateWriteBatch::default();
+            for i in 0..3u8 {
+                b1.new_notes.push(([i + 1; 32], dummy_encrypted_note()));
+            }
+            db.commit_batch(b1).unwrap();
+            let ram_snap = db.export_snapshot().unwrap();
+            // Verify SQLite table matches RAM bit-for-bit immediately
+            let mut db_roots: Vec<[u8; 32]> = Vec::new();
+            {
+                let conn = db.conn.lock().unwrap();
+                let mut stmt = conn.prepare("SELECT root FROM note_roots ORDER BY rowid ASC").unwrap();
+                for r in stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)).unwrap() {
+                    db_roots.push(r.unwrap().try_into().unwrap());
+                }
+            }
+            assert_eq!(db_roots, ram_snap.known_note_roots);
+            // Fresh empty root MUST be present in both RAM and SQLite after rollover
+            let empty_root = NoteCommitmentTree::default().root();
+            assert!(db_roots.contains(&empty_root));
+            ram_snap.known_note_roots
+        };
+
+        // Cold reopen MUST reproduce the exact same FIFO `known_note_roots` window!
+        let reopened = SqliteStateProvider::open(&db_path).unwrap();
+        assert_eq!(reopened.export_snapshot().unwrap().known_note_roots, ram_history);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm_h02_import_snapshot_rejects_duplicates_and_preserves_watermarks() {
+        let db = SqliteStateProvider::open_in_memory().unwrap();
+        let addr = Address([0x42; 32]);
+        let validator = Address([0x77; 32]);
+        db.record_signed_checkpoint(4314, &validator, 10, [0xAA; 32]).unwrap();
+
+        let mut b = StateWriteBatch::default();
+        b.storage.insert((addr, b"k1".to_vec()), Some(b"v1".to_vec()));
+        b.nullifiers.push([0x55; 32]);
+        let roots = db.commit_batch(b).unwrap();
+
+        let snap = db.export_snapshot().unwrap();
+
+        // Duplicate storage entry MUST be rejected
+        let mut dup_storage = snap.clone();
+        dup_storage.storage.push((addr, b"k1".to_vec(), b"v1".to_vec()));
+        assert!(db.import_snapshot_verified(dup_storage, roots, None).is_err());
+
+        // Duplicate nullifier MUST be rejected
+        let mut dup_nf = snap.clone();
+        dup_nf.nullifiers.push([0x55; 32]);
+        assert!(db.import_snapshot_verified(dup_nf, roots, None).is_err());
+
+        // Valid snapshot import preserves local signer watermarks
+        db.import_snapshot_verified(snap, roots, None).unwrap();
+        let wms = db.get_signed_checkpoint_hashes(4314, &validator).unwrap();
+        assert_eq!(wms.get(&10), Some(&[0xAA; 32]));
+    }
+
+    #[test]
+    fn vm_m01_l01_bounds_pagination_overflow_and_corrupt_sqlite_fail_closed() {
+        assert_eq!(StateFuelSchedule::default().emit_note_cost, 40_000);
+
+        let mem = MemoryStateProvider::new();
+        mem.set_note_tree_epoch_capacity(0);
+        assert_eq!(mem.note_tree_epoch_capacity(), 1);
+        mem.set_note_tree_epoch_capacity(u64::MAX);
+        assert_eq!(mem.note_tree_epoch_capacity(), 1u64 << NOTE_TREE_DEPTH);
+
+        let mut b = StateWriteBatch::default();
+        b.new_notes.push(([1u8; 32], dummy_encrypted_note()));
+        mem.commit_batch(b).unwrap();
+        // Saturating arithmetic: no panic on start + usize::MAX or u64::MAX
+        assert_eq!(mem.list_notes(0, usize::MAX).unwrap().len(), 1);
+        assert!(mem.list_notes(u64::MAX, usize::MAX).unwrap().is_empty());
+        assert_eq!(mem.list_epoch_notes(0, 0, usize::MAX).unwrap().len(), 1);
+        assert!(mem.list_epoch_notes(0, u64::MAX, usize::MAX).unwrap().is_empty());
+
+        // SQLite large u64 / usize::MAX pagination safety
+        let dir = std::env::temp_dir().join(format!(
+            "fort-vm-m01-{}",
+            hex::encode(fort_crypto::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+        {
+            let db = SqliteStateProvider::open(&db_path).unwrap();
+            db.persist_finality_certificate(5, r#"{"h":5}"#).unwrap();
+            assert_eq!(db.load_finality_certificate_json(u64::MAX).unwrap(), None);
+            assert_eq!(db.load_nearest_finality_certificate_json(u64::MAX).unwrap(), None);
+            assert_eq!(db.load_persisted_block_json(u64::MAX).unwrap(), None);
+            assert_eq!(db.first_certificate_heights(usize::MAX).unwrap(), vec![5]);
+            let (heights, total) = db
+                .list_finality_certificate_heights_paged(u64::MAX, usize::MAX)
+                .unwrap();
+            assert!(heights.is_empty());
+            assert_eq!(total, 1);
+            assert!(db
+                .list_finality_certificate_jsons_paged(u64::MAX, usize::MAX)
+                .unwrap()
+                .is_empty());
+            assert!(db.list_epoch_notes(99, u64::MAX, usize::MAX).unwrap().is_empty());
+            assert_eq!(db.historical_note_merkle_path(99, u64::MAX).unwrap(), None);
+
+            // Inject corrupt sponsor_budgets row -> reopen MUST fail closed!
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO sponsor_budgets (sponsor_id, budget_json) VALUES (?1, ?2)",
+                    params![[0x11u8; 32].as_slice(), "not-valid-json"],
+                )
+                .unwrap();
+        }
+        assert!(
+            SqliteStateProvider::open(&db_path).is_err(),
+            "corrupt SponsorBudget JSON in SQLite must fail closed on open"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

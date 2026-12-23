@@ -17,7 +17,10 @@
 //!   4. `replica_leaf = RpHash(CAP_SEAL_ENCODE, data_node || label_1)`
 //! - No wallet secrets, note openings, or spend keys enter the trace.
 
-use crate::hash::{concat_felt4, hash_bytes_to_felts, rp_hash_8, Felt4};
+use crate::hash::{
+    bytes32_to_felts_strict, concat_felt4, felts_to_bytes32, hash_bytes_to_felts,
+    merkle_hash_felts, rp_hash_8, Felt4,
+};
 use winterfell::crypto::hashers::{Blake3_256, Rp64_256};
 use winterfell::crypto::{DefaultRandomCoin, MerkleTree};
 use winterfell::math::fields::f64::BaseElement;
@@ -65,12 +68,17 @@ const P_CARRY_L1_HI: usize = 30; // period 128: 1 on end of slot 1 (carries cur[
 const P_L1_HOLD: usize = 31; // period 128: 1 on rows of slot 2 and slot 3 except slot-3 end
 const P_L1_TO_HI: usize = 32; // period 128: 1 on start of slot 3 (binds hash[8..12] == COL_L1)
 
-/// Pinned exact Winterfell `ProofOptions` for `StorageSealAir` (`OptionSet` per FIP-106 §4).
+/// Maximum allowed Rescue-Prime Merkle depth for `StorageSealAir` openings (up to `2^30` nodes).
+pub const MAX_STORAGE_MERKLE_DEPTH: usize = 30;
+
+/// Pinned exact Winterfell `ProofOptions` for `StorageSealAir` (`OptionSet` per FIP-106 §4):
+/// `num_queries = 36, blowup_factor = 8, grinding_factor = 16`
+/// (`36 * 3 + 16 = 124`-bit conjectured / `70`-bit Johnson, well above Fortitude's 96-bit minimum).
 pub fn storage_seal_proof_options() -> ProofOptions {
     ProofOptions::new(
-        28, // num_queries
+        36, // num_queries
         8,  // blowup_factor (degree-7 Rescue-Prime transition)
-        8,  // grinding_factor
+        16, // grinding_factor
         FieldExtension::Quadratic,
         4,  // fri_folding_factor
         31, // fri_max_remainder_degree
@@ -96,12 +104,77 @@ pub struct StorageSealSampleWitness {
     pub data_node: [u8; 32],
 }
 
-/// Public outputs proven for each challenged index inside `StorageSealAir`.
+/// Index-bound Rescue-Prime Merkle inclusion proof binding a leaf at `leaf_index` into a commitment root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageSealMerkleProof {
+    /// Leaf position in the binary Merkle tree; bit `lvl` of `leaf_index` fixes left (`0`) vs right (`1`).
+    pub leaf_index: u32,
+    /// Sibling digests from leaf level (`0`) upward to the root (`depth - 1`).
+    pub siblings: Vec<Felt4>,
+}
+
+/// Computes the Rescue-Prime binary Merkle root for `leaf` at `proof.leaf_index` using index-bound directions.
+pub fn compute_storage_merkle_root(
+    leaf: &Felt4,
+    proof: &StorageSealMerkleProof,
+) -> Result<[u8; 32], String> {
+    let depth = proof.siblings.len();
+    if depth == 0 || depth > MAX_STORAGE_MERKLE_DEPTH {
+        return Err(format!(
+            "invalid storage Merkle proof depth {depth} (expected 1..={MAX_STORAGE_MERKLE_DEPTH})"
+        ));
+    }
+    if (proof.leaf_index as u64) >= (1u64 << depth) {
+        return Err(format!(
+            "storage Merkle leaf_index {} out of range for depth {depth}",
+            proof.leaf_index
+        ));
+    }
+    let mut cur = *leaf;
+    for (lvl, sib) in proof.siblings.iter().enumerate() {
+        let is_right = ((proof.leaf_index as u64) >> lvl) & 1 == 1;
+        cur = if is_right {
+            merkle_hash_felts(sib, &cur)
+        } else {
+            merkle_hash_felts(&cur, sib)
+        };
+    }
+    Ok(felts_to_bytes32(&cur))
+}
+
+/// Verifies an index-bound Rescue-Prime Merkle inclusion proof against `expected_root`.
+pub fn verify_storage_merkle_proof(
+    leaf: &Felt4,
+    proof: &StorageSealMerkleProof,
+    expected_root: &[u8; 32],
+) -> Result<(), String> {
+    let root = compute_storage_merkle_root(leaf, proof)?;
+    if &root != expected_root {
+        return Err("storage Merkle inclusion root mismatch".into());
+    }
+    Ok(())
+}
+
+/// Public outputs and Merkle inclusion proofs verified for each challenged index inside `StorageSealAir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageSealSampleOpening {
     pub index: u32,
+    /// DRG parent node index strictly `< index`.
+    pub parent_index: u32,
+    /// Committed parent column digest bound inside the AIR and into `comm_c` via `parent_merkle_proof`.
+    pub parent_col_digest: [u8; 32],
+    /// Committed unsealed data node bound inside the AIR and into `comm_d` via `data_merkle_proof`.
+    pub data_node: [u8; 32],
     pub col_leaf: Felt4,
     pub replica_leaf: Felt4,
+    /// Index-bound Rescue-Prime Merkle proof binding `col_leaf ∈ comm_c` at `index`.
+    pub col_merkle_proof: StorageSealMerkleProof,
+    /// Index-bound Rescue-Prime Merkle proof binding `replica_leaf ∈ comm_r` at `index`.
+    pub replica_merkle_proof: StorageSealMerkleProof,
+    /// Index-bound Rescue-Prime Merkle proof binding `hash_bytes_to_felts(&data_node) ∈ comm_d` at `index`.
+    pub data_merkle_proof: StorageSealMerkleProof,
+    /// Index-bound Rescue-Prime Merkle proof binding `bytes32_to_felts_strict(&parent_col_digest) ∈ comm_c` at `parent_index`.
+    pub parent_merkle_proof: StorageSealMerkleProof,
 }
 
 /// Public inputs committed to the `StorageSealAir` Fiat-Shamir transcript.
@@ -127,7 +200,7 @@ pub struct StorageSealPublicInputs {
 
 impl ToElements<BaseElement> for StorageSealPublicInputs {
     fn to_elements(&self) -> Vec<BaseElement> {
-        let mut out = Vec::with_capacity(1 + 9 * 8 + 4 + STORAGE_SEAL_SAMPLES * 9);
+        let mut out = Vec::with_capacity(1 + 9 * 8 + 4 + STORAGE_SEAL_SAMPLES * 26);
         out.push(BaseElement::new(self.stage as u64));
         for d in [
             &self.profile,
@@ -151,6 +224,9 @@ impl ToElements<BaseElement> for StorageSealPublicInputs {
         }
         for op in &self.openings {
             out.push(BaseElement::new(op.index as u64));
+            out.push(BaseElement::new(op.parent_index as u64));
+            out.extend_from_slice(&digest32_to_u32_limbs(&op.parent_col_digest));
+            out.extend_from_slice(&digest32_to_u32_limbs(&op.data_node));
             out.extend_from_slice(&op.col_leaf);
             out.extend_from_slice(&op.replica_leaf);
         }
@@ -169,13 +245,17 @@ fn index_to_felt4(index: u32) -> Felt4 {
 }
 
 /// Computes the exact algebraic outputs `(label0, label1, col_leaf, replica_leaf)` for one sample.
+/// `w.parent_col_digest` MUST be a canonical 32-byte little-endian encoding of the parent's `Felt4`
+/// `col_leaf` (`felts_to_bytes32(&col_leaves[parent_index])`) so `col_leaf` and parent openings
+/// share the exact same `comm_c` leaf domain (`[ZK-C02]`).
 pub fn compute_storage_seal_sample(
     replica_id: &[u8; 32],
     w: &StorageSealSampleWitness,
 ) -> (Felt4, Felt4, Felt4, Felt4) {
     let rid = hash_bytes_to_felts(replica_id);
     let idx_f = index_to_felt4(w.index);
-    let parent_f = hash_bytes_to_felts(&w.parent_col_digest);
+    let parent_f = bytes32_to_felts_strict(&w.parent_col_digest)
+        .expect("parent_col_digest must be a canonical Goldilocks Felt4 encoding");
     let data_f = hash_bytes_to_felts(&w.data_node);
 
     let l0 = rp_hash_8(CAP_SEAL_LABEL, concat_felt4(&rid, &idx_f));
@@ -245,9 +325,11 @@ impl Air for StorageSealAir {
 
         // Assertions per sample:
         //   slot 0 start: replica_id (4) + index (4) = 8
+        //   slot 1 start: parent_col_digest (4)
         //   slot 2 end:   col_leaf (4)
+        //   slot 3 start: data_node (4)
         //   slot 3 end:   replica_leaf (4)
-        let num_assertions = STORAGE_SEAL_SAMPLES * 16;
+        let num_assertions = STORAGE_SEAL_SAMPLES * 24;
         let context = AirContext::new(trace_info, degrees, num_assertions, options);
         Self {
             context,
@@ -421,14 +503,21 @@ impl Air for StorageSealAir {
     }
 
     fn get_assertions(&self) -> Vec<Assertion<BaseElement>> {
-        let mut a = Vec::with_capacity(STORAGE_SEAL_SAMPLES * 16);
+        let mut a = Vec::with_capacity(STORAGE_SEAL_SAMPLES * 24);
         let rid = hash_bytes_to_felts(&self.pub_inputs.replica_id);
         for s in 0..STORAGE_SEAL_SAMPLES {
             let base = s * SEAL_SLOTS_PER_SAMPLE * 8;
             let idx_f = index_to_felt4(self.pub_inputs.indices[s]);
+            let parent_f = bytes32_to_felts_strict(&self.pub_inputs.openings[s].parent_col_digest)
+                .unwrap_or([BaseElement::ZERO; 4]);
+            let data_f = hash_bytes_to_felts(&self.pub_inputs.openings[s].data_node);
             for k in 0..4 {
                 a.push(Assertion::single(COL_HASH + 4 + k, base, rid[k]));
                 a.push(Assertion::single(COL_HASH + 8 + k, base, idx_f[k]));
+            }
+            let slot1_start = base + 8;
+            for k in 0..4 {
+                a.push(Assertion::single(COL_HASH + 8 + k, slot1_start, parent_f[k]));
             }
             let col_end = base + 2 * 8 + 7;
             for k in 0..4 {
@@ -437,6 +526,10 @@ impl Air for StorageSealAir {
                     col_end,
                     self.pub_inputs.openings[s].col_leaf[k],
                 ));
+            }
+            let slot3_start = base + 3 * 8;
+            for k in 0..4 {
+                a.push(Assertion::single(COL_HASH + 4 + k, slot3_start, data_f[k]));
             }
             let enc_end = base + 3 * 8 + 7;
             for k in 0..4 {
@@ -551,15 +644,23 @@ fn build_storage_seal_trace(
 
     for s in 0..STORAGE_SEAL_SAMPLES {
         let w = &witnesses[s];
-        if w.index != pub_inputs.indices[s] {
+        let op = &pub_inputs.openings[s];
+        if w.index != pub_inputs.indices[s] || op.index != pub_inputs.indices[s] {
             return Err(format!(
-                "sample {s} index {} != public input index {}",
-                w.index, pub_inputs.indices[s]
+                "sample {s} index mismatch (witness={}, opening={}, pub_input={})",
+                w.index, op.index, pub_inputs.indices[s]
             ));
+        }
+        if w.parent_col_digest != op.parent_col_digest {
+            return Err(format!("sample {s} parent_col_digest mismatch"));
+        }
+        if w.data_node != op.data_node {
+            return Err(format!("sample {s} data_node mismatch"));
         }
         let base = s * SEAL_SLOTS_PER_SAMPLE * 8;
         let idx_f = index_to_felt4(w.index);
-        let parent_f = hash_bytes_to_felts(&w.parent_col_digest);
+        let parent_f = bytes32_to_felts_strict(&w.parent_col_digest)
+            .map_err(|e| format!("sample {s} non-canonical parent_col_digest: {e}"))?;
         let data_f = hash_bytes_to_felts(&w.data_node);
 
         let l0 = fill_rp_slot(&mut cols, base, CAP_SEAL_LABEL, &rid, &idx_f, &zero4, &zero4);
@@ -593,8 +694,86 @@ pub fn prove_storage_seal_stark(
     Ok(proof.to_bytes())
 }
 
+/// Verifies all index invariants and index-bound Rescue-Prime Merkle inclusion proofs
+/// binding every sample opening `(col_leaf, replica_leaf, data_node, parent_col_digest)` into
+/// `(comm_c, comm_r, comm_d)` (`ZK-C02`).
+pub fn verify_storage_seal_openings(pub_inputs: &StorageSealPublicInputs) -> Result<(), String> {
+    let mut expected_depth: Option<usize> = None;
+    for s in 0..STORAGE_SEAL_SAMPLES {
+        let idx = pub_inputs.indices[s];
+        if idx == 0 {
+            return Err(format!("sample {s} challenge index must be non-zero"));
+        }
+        for prev in 0..s {
+            if pub_inputs.indices[prev] == idx {
+                return Err(format!("duplicate challenge index {idx}"));
+            }
+        }
+        let op = &pub_inputs.openings[s];
+        if op.index != idx {
+            return Err(format!(
+                "sample {s} opening index {} != challenge index {idx}",
+                op.index
+            ));
+        }
+        if op.parent_index >= op.index {
+            return Err(format!(
+                "sample {s} parent_index {} must be strictly < index {}",
+                op.parent_index, op.index
+            ));
+        }
+        let d = op.col_merkle_proof.siblings.len();
+        if op.replica_merkle_proof.siblings.len() != d
+            || op.data_merkle_proof.siblings.len() != d
+            || op.parent_merkle_proof.siblings.len() != d
+        {
+            return Err(format!(
+                "sample {s} inconsistent Merkle tree depths across comm_c/comm_r/comm_d"
+            ));
+        }
+        match expected_depth {
+            Some(prev_d) if prev_d != d => {
+                return Err(format!(
+                    "sample {s} Merkle depth {d} != sector depth {prev_d}"
+                ));
+            }
+            None => expected_depth = Some(d),
+            _ => {}
+        }
+        if op.col_merkle_proof.leaf_index != op.index {
+            return Err(format!("sample {s} col_merkle_proof leaf_index mismatch"));
+        }
+        if op.replica_merkle_proof.leaf_index != op.index {
+            return Err(format!("sample {s} replica_merkle_proof leaf_index mismatch"));
+        }
+        if op.data_merkle_proof.leaf_index != op.index {
+            return Err(format!("sample {s} data_merkle_proof leaf_index mismatch"));
+        }
+        if op.parent_merkle_proof.leaf_index != op.parent_index {
+            return Err(format!("sample {s} parent_merkle_proof leaf_index mismatch"));
+        }
+
+        verify_storage_merkle_proof(&op.col_leaf, &op.col_merkle_proof, &pub_inputs.comm_c)
+            .map_err(|e| format!("sample {s} col_leaf ∉ comm_c: {e}"))?;
+        verify_storage_merkle_proof(
+            &op.replica_leaf,
+            &op.replica_merkle_proof,
+            &pub_inputs.comm_r,
+        )
+        .map_err(|e| format!("sample {s} replica_leaf ∉ comm_r: {e}"))?;
+        let data_leaf = hash_bytes_to_felts(&op.data_node);
+        verify_storage_merkle_proof(&data_leaf, &op.data_merkle_proof, &pub_inputs.comm_d)
+            .map_err(|e| format!("sample {s} data_node ∉ comm_d: {e}"))?;
+        let parent_leaf = bytes32_to_felts_strict(&op.parent_col_digest)
+            .map_err(|e| format!("sample {s} non-canonical parent_col_digest: {e}"))?;
+        verify_storage_merkle_proof(&parent_leaf, &op.parent_merkle_proof, &pub_inputs.comm_c)
+            .map_err(|e| format!("sample {s} parent_col_digest ∉ comm_c: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Verifies a `StorageSealAir` proof strictly against `AcceptableOptions::OptionSet(vec![storage_seal_proof_options()])`
-/// (rejects any mismatched proof options even at equal security, per FIP-106 §4!).
+/// AND validates every index-bound Rescue-Prime Merkle inclusion proof (`comm_c`, `comm_r`, `comm_d`).
 pub fn verify_storage_seal_stark(
     proof_bytes: &[u8],
     pub_inputs: &StorageSealPublicInputs,
@@ -605,6 +784,7 @@ pub fn verify_storage_seal_stark(
             proof_bytes.len()
         ));
     }
+    verify_storage_seal_openings(pub_inputs)?;
     let proof = Proof::from_bytes(proof_bytes)
         .map_err(|e| format!("malformed StorageSealAir proof bytes: {e}"))?;
     let acceptable = AcceptableOptions::OptionSet(vec![storage_seal_proof_options()]);
@@ -621,23 +801,99 @@ pub fn verify_storage_seal_stark(
 mod tests {
     use super::*;
 
-    fn mk_fixture(stage: u8) -> ([StorageSealSampleWitness; STORAGE_SEAL_SAMPLES], StorageSealPublicInputs) {
+    fn build_rp_tree(leaves: &[Felt4]) -> (Vec<Vec<Felt4>>, [u8; 32]) {
+        assert!(leaves.len().is_power_of_two() && leaves.len() >= 2);
+        let mut levels = vec![leaves.to_vec()];
+        while levels.last().unwrap().len() > 1 {
+            let prev = levels.last().unwrap();
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for pair in prev.chunks_exact(2) {
+                next.push(merkle_hash_felts(&pair[0], &pair[1]));
+            }
+            levels.push(next);
+        }
+        let root = felts_to_bytes32(&levels.last().unwrap()[0]);
+        (levels, root)
+    }
+
+    fn extract_proof(levels: &[Vec<Felt4>], leaf_index: u32) -> StorageSealMerkleProof {
+        let depth = levels.len() - 1;
+        let mut siblings = Vec::with_capacity(depth);
+        let mut pos = leaf_index as usize;
+        for lvl in 0..depth {
+            siblings.push(levels[lvl][pos ^ 1]);
+            pos >>= 1;
+        }
+        StorageSealMerkleProof {
+            leaf_index,
+            siblings,
+        }
+    }
+
+    fn mk_fixture(
+        stage: u8,
+    ) -> (
+        [StorageSealSampleWitness; STORAGE_SEAL_SAMPLES],
+        StorageSealPublicInputs,
+    ) {
+        // Build a complete depth-4 (16-leaf) Rescue-Prime sector with valid comm_d, comm_c, comm_r.
         let replica_id = [0x33u8; 32];
-        let witnesses: [StorageSealSampleWitness; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|i| {
+        let n = 16usize;
+        let data_nodes: Vec<[u8; 32]> = (0..n).map(|i| [0x80u8 + i as u8; 32]).collect();
+        let data_leaves: Vec<Felt4> = data_nodes.iter().map(|d| hash_bytes_to_felts(d)).collect();
+        let mut col_leaves = vec![[BaseElement::ZERO; 4]; n];
+        let mut rep_leaves = vec![[BaseElement::ZERO; 4]; n];
+        let mut parent_digests = vec![[0u8; 32]; n];
+
+        // True chained DRG sector: node 0 is genesis column leaf, and every node i >= 1
+        // depends on parent(i) = i - 1 (`parent_col_digest == felts_to_bytes32(&col_leaves[i - 1])`),
+        // verified on adjacent indices [1, 2, 3, 4] (`[ZK-C02]`).
+        col_leaves[0] = hash_bytes_to_felts(&[0x01u8; 32]);
+        rep_leaves[0] = hash_bytes_to_felts(&[0x02u8; 32]);
+        for i in 1..n {
+            let p_dig = felts_to_bytes32(&col_leaves[i - 1]);
+            parent_digests[i] = p_dig;
+            let w = StorageSealSampleWitness {
+                index: i as u32,
+                parent_col_digest: p_dig,
+                data_node: data_nodes[i],
+            };
+            let (_, _, col_leaf, replica_leaf) = compute_storage_seal_sample(&replica_id, &w);
+            col_leaves[i] = col_leaf;
+            rep_leaves[i] = replica_leaf;
+        }
+        let challenged = [1u32, 2, 3, 4];
+        let parents = [0u32, 1, 2, 3];
+        let witnesses: [StorageSealSampleWitness; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|s| {
+            let idx = challenged[s] as usize;
             StorageSealSampleWitness {
-                index: (i as u32 + 1) * 1024,
-                parent_col_digest: [0x40u8 + i as u8; 32],
-                data_node: [0x80u8 + i as u8; 32],
+                index: challenged[s],
+                parent_col_digest: parent_digests[idx],
+                data_node: data_nodes[idx],
             }
         });
-        let indices: [u32; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|i| witnesses[i].index);
-        let openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|i| {
+
+        let (data_tree, comm_d) = build_rp_tree(&data_leaves);
+        let (col_tree, comm_c) = build_rp_tree(&col_leaves);
+        let (rep_tree, comm_r) = build_rp_tree(&rep_leaves);
+
+        let indices: [u32; STORAGE_SEAL_SAMPLES] = challenged;
+        let openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|s| {
+            let idx = challenged[s];
+            let p_idx = parents[s];
             let (_, _, col_leaf, replica_leaf) =
-                compute_storage_seal_sample(&replica_id, &witnesses[i]);
+                compute_storage_seal_sample(&replica_id, &witnesses[s]);
             StorageSealSampleOpening {
-                index: witnesses[i].index,
+                index: idx,
+                parent_index: p_idx,
+                parent_col_digest: witnesses[s].parent_col_digest,
+                data_node: witnesses[s].data_node,
                 col_leaf,
                 replica_leaf,
+                col_merkle_proof: extract_proof(&col_tree, idx),
+                replica_merkle_proof: extract_proof(&rep_tree, idx),
+                data_merkle_proof: extract_proof(&data_tree, idx),
+                parent_merkle_proof: extract_proof(&col_tree, p_idx),
             }
         });
         let pub_inputs = StorageSealPublicInputs {
@@ -646,9 +902,9 @@ mod tests {
             pc_id: [0x22; 32],
             ticket: [0x23; 32],
             replica_id,
-            comm_d: [0x51; 32],
-            comm_c: [0x52; 32],
-            comm_r: [0x53; 32],
+            comm_d,
+            comm_c,
+            comm_r,
             stage_seed: [0x61; 32],
             beacon: [0x71; 32],
             precommit_height: 100,
@@ -666,12 +922,18 @@ mod tests {
             let proof = prove_storage_seal_stark(&w, &pi).expect("seal prove");
             verify_storage_seal_stark(&proof, &pi).expect("seal verify");
 
-            // Tamper checks: pc_id, comm_r, stage, profile, flipped byte
+            // Tamper checks: pc_id, comm_r, comm_c, comm_d, stage, profile, flipped byte
             let mut bad = pi.clone();
             bad.pc_id[0] ^= 1;
             assert!(verify_storage_seal_stark(&proof, &bad).is_err());
             let mut bad = pi.clone();
             bad.comm_r[0] ^= 1;
+            assert!(verify_storage_seal_stark(&proof, &bad).is_err());
+            let mut bad = pi.clone();
+            bad.comm_c[0] ^= 1;
+            assert!(verify_storage_seal_stark(&proof, &bad).is_err());
+            let mut bad = pi.clone();
+            bad.comm_d[0] ^= 1;
             assert!(verify_storage_seal_stark(&proof, &bad).is_err());
             let mut bad = pi.clone();
             bad.stage ^= 1;
@@ -683,15 +945,35 @@ mod tests {
             let mid = bad_p.len() / 2;
             bad_p[mid] ^= 1;
             assert!(verify_storage_seal_stark(&bad_p, &pi).is_err());
+
+            // ZK-C02 checks: mismatched opening index, parent_index >= index, forged Merkle siblings
+            let mut bad = pi.clone();
+            bad.openings[0].index += 1;
+            assert!(verify_storage_seal_stark(&proof, &bad).is_err());
+            let mut bad = pi.clone();
+            bad.openings[0].parent_index = bad.openings[0].index;
+            assert!(verify_storage_seal_stark(&proof, &bad).is_err());
+            let mut bad = pi.clone();
+            bad.openings[0].col_merkle_proof.siblings[0][0] += BaseElement::ONE;
+            assert!(verify_storage_seal_stark(&proof, &bad).is_err());
+            let mut bad = pi.clone();
+            bad.openings[0].replica_merkle_proof.siblings[0][0] += BaseElement::ONE;
+            assert!(verify_storage_seal_stark(&proof, &bad).is_err());
+            let mut bad = pi.clone();
+            bad.openings[0].data_merkle_proof.siblings[0][0] += BaseElement::ONE;
+            assert!(verify_storage_seal_stark(&proof, &bad).is_err());
+            let mut bad = pi.clone();
+            bad.openings[0].parent_merkle_proof.siblings[0][0] += BaseElement::ONE;
+            assert!(verify_storage_seal_stark(&proof, &bad).is_err());
         }
 
-        // Wrong ProofOptions (even HIGHER security!) MUST be rejected by OptionSet pinning!
+        // Wrong ProofOptions (even HIGHER security or legacy 28/8!) MUST be rejected by OptionSet pinning!
         let (w, pi) = mk_fixture(1);
         let trace = build_storage_seal_trace(&w, &pi).unwrap();
         let alt_opts = ProofOptions::new(
-            32, // != pinned 28
+            40, // != pinned 36
             8,
-            10, // != pinned 8
+            18, // != pinned 16
             FieldExtension::Quadratic,
             4,
             31,

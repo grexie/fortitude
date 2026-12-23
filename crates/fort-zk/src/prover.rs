@@ -70,6 +70,9 @@ pub struct ShieldedStarkWitness {
 /// - Blowup factor = `8` (matches Rescue-Prime degree-7 transition constraints)
 /// - `36` FRI queries (`36 * log2(8) = 108` bits) + `12` bits PoW grinding -> >100-bit security
 /// - Blake3-256 commitments (128-bit post-quantum collision resistance, zero trusted setup)
+#[deprecated(
+    note = "Legacy v0.4 Goldilocks Winterfell shielded STARK; use fort_zk::koala (v0.5.1 KoalaBear + Poseidon2 Plonky3) instead"
+)]
 pub fn default_proof_options() -> ProofOptions {
     ProofOptions::new(
         36, // num_queries
@@ -158,10 +161,23 @@ fn fill_rp_slot(
 }
 
 /// Builds the full 71 × 1024 execution trace for a Fortitude shielded transaction STARK.
+#[deprecated(
+    note = "Legacy v0.4 Goldilocks Winterfell shielded STARK; use fort_zk::koala instead"
+)]
 pub fn build_shielded_trace(
     witness: &ShieldedStarkWitness,
     pub_inputs: &ShieldedStarkPublicInputs,
 ) -> Result<TraceTable<BaseElement>, String> {
+    for (i, limb) in pub_inputs.fee_limbs.iter().enumerate() {
+        if limb.as_int() > u32::MAX as u64 {
+            return Err(format!("fee_limbs[{i}] exceeds u32::MAX"));
+        }
+    }
+    for (i, limb) in pub_inputs.disclosed_limbs.iter().enumerate() {
+        if limb.as_int() > u32::MAX as u64 {
+            return Err(format!("disclosed_limbs[{i}] exceeds u32::MAX"));
+        }
+    }
     let in0_val = if witness.inputs[0].active {
         witness.inputs[0].value
     } else {
@@ -500,6 +516,10 @@ impl Prover for ShieldedStarkProver {
 }
 
 /// Generates a real post-quantum Winterfell FRI ZK-STARK proof serialized to canonical bytes.
+#[deprecated(
+    note = "Legacy v0.4 Goldilocks Winterfell shielded STARK; use fort_zk::koala::prove_koala_shielded_leaf instead"
+)]
+#[allow(deprecated)]
 pub fn prove_shielded_stark(
     witness: &ShieldedStarkWitness,
     pub_inputs: &ShieldedStarkPublicInputs,
@@ -516,7 +536,11 @@ pub fn prove_shielded_stark(
 }
 
 /// Deterministically verifies a serialized post-quantum Winterfell FRI ZK-STARK proof against
-/// `pub_inputs` enforcing `>= MIN_CONJECTURED_SECURITY_BITS` (96+ bits PQ security).
+/// `pub_inputs`, pinning `AcceptableOptions::OptionSet(vec![default_proof_options()])`.
+#[deprecated(
+    note = "Legacy v0.4 Goldilocks Winterfell shielded STARK; use fort_zk::koala::verify_koala_shielded_leaf instead"
+)]
+#[allow(deprecated)]
 pub fn verify_shielded_stark(
     proof_bytes: &[u8],
     pub_inputs: &ShieldedStarkPublicInputs,
@@ -524,9 +548,19 @@ pub fn verify_shielded_stark(
     if proof_bytes.is_empty() || proof_bytes.len() > 512 * 1024 {
         return Err(format!("invalid STARK proof byte length: {}", proof_bytes.len()));
     }
+    for (i, limb) in pub_inputs.fee_limbs.iter().enumerate() {
+        if limb.as_int() > u32::MAX as u64 {
+            return Err(format!("fee_limbs[{i}] exceeds u32::MAX"));
+        }
+    }
+    for (i, limb) in pub_inputs.disclosed_limbs.iter().enumerate() {
+        if limb.as_int() > u32::MAX as u64 {
+            return Err(format!("disclosed_limbs[{i}] exceeds u32::MAX"));
+        }
+    }
     let proof = Proof::from_bytes(proof_bytes)
         .map_err(|e| format!("malformed STARK proof bytes: {e}"))?;
-    let acceptable = AcceptableOptions::MinConjecturedSecurity(MIN_CONJECTURED_SECURITY_BITS);
+    let acceptable = AcceptableOptions::OptionSet(vec![default_proof_options()]);
     winterfell::verify::<
         ShieldedTxAir,
         Blake3_256<BaseElement>,
@@ -538,6 +572,9 @@ pub fn verify_shielded_stark(
 
 /// Helper to compute expected public outputs (`nullifiers`, `out_cms`, `val_cm`, `caller_tag`)
 /// directly from a witness + public context (useful for clients building transactions).
+#[deprecated(
+    note = "Legacy v0.4 Goldilocks Winterfell shielded STARK; use fort_zk::koala::derive_koala_public instead"
+)]
 pub fn derive_expected_public_outputs(
     witness: &ShieldedStarkWitness,
     asset_id: &Felt4,
@@ -586,6 +623,9 @@ pub fn derive_expected_public_outputs(
 }
 
 /// Computes the depth-20 Merkle root for a leaf & sibling path `(sibling_is_right, sibling)`.
+#[deprecated(
+    note = "Legacy v0.4 Goldilocks Merkle helper; use fort_zk::koala instead"
+)]
 pub fn compute_merkle_root_felts(
     leaf: &Felt4,
     siblings: &[(bool, Felt4); SHIELDED_TREE_DEPTH],

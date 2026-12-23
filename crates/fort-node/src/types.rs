@@ -478,21 +478,26 @@ pub struct TxEnvelope {
 }
 
 impl TxEnvelope {
+    /// Computes the unique sender-bound transaction ID directly from `(body, witness)` without cloning.
+    pub fn tx_hash_parts(body: &TxBody, witness: &TxWitness) -> [u8; 32] {
+        match (&body.kind, witness) {
+            (TxKind::Public(p), TxWitness::PqSig { pubkey, .. }) if p.sender.is_none() => {
+                let mut buf = Vec::with_capacity(80);
+                buf.extend_from_slice(b"fort:tx:env:v2:");
+                buf.extend_from_slice(&body.tx_hash());
+                buf.extend_from_slice(Address::from_pubkey(pubkey).as_bytes());
+                sha3_256(&buf)
+            }
+            _ => body.tx_hash(),
+        }
+    }
+
     /// Returns the unique sender-bound transaction ID (`[P1-05]`).
     /// For v3 public transactions (`sender: Some(addr)`), `body.tx_hash()` already binds `sender`.
     /// For legacy v2 envelopes without `sender`, binds `Address::from_pubkey(pubkey)` so two
     /// distinct buyers can NEVER collide on tx_hash or receipt lookup.
     pub fn tx_hash(&self) -> [u8; 32] {
-        match (&self.body.kind, &self.witness) {
-            (TxKind::Public(p), TxWitness::PqSig { pubkey, .. }) if p.sender.is_none() => {
-                let mut buf = Vec::with_capacity(80);
-                buf.extend_from_slice(b"fort:tx:env:v2:");
-                buf.extend_from_slice(&self.body.tx_hash());
-                buf.extend_from_slice(Address::from_pubkey(pubkey).as_bytes());
-                sha3_256(&buf)
-            }
-            _ => self.body.tx_hash(),
-        }
+        Self::tx_hash_parts(&self.body, &self.witness)
     }
 
     /// Computes exact wire byte size in `O(1)` without JSON allocation (`[P-04]`).

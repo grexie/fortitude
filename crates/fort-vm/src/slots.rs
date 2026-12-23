@@ -110,7 +110,25 @@ fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<
         Some(data) => word(data)?,
         None => ZERO,
     };
-    let original = *journal(store)?.original.entry(key).or_insert(current);
+    let original = if let Some(&orig) = journal(store)?.original.get(&key) {
+        orig
+    } else {
+        // Initialize EIP-2200 `original` strictly from the pre-transaction committed snapshot
+        // (`[VM-C02]`), never from dirty writes in `overlay.get()`.
+        let (contract, snapshot) = {
+            let ov = &call(store)?.overlay;
+            (ov.contract(), ov.snapshot().clone())
+        };
+        let snap_val = match snapshot
+            .get_storage(&contract, &key)
+            .map_err(|e| wasmtime::Error::msg(e.to_string()))?
+        {
+            Some(data) => word(data)?,
+            None => ZERO,
+        };
+        journal(store)?.original.insert(key, snap_val);
+        snap_val
+    };
     Ok((original, current))
 }
 
@@ -140,7 +158,13 @@ fn write_slot(store: &mut Store<'_>, key: Word, new: Word) -> wasmtime::Result<(
 
 fn byte_length(head: Word) -> wasmtime::Result<usize> {
     if head[31] & 1 == 0 && head[31] < 64 {
-        return Ok((head[31] / 2) as usize);
+        let len = (head[31] / 2) as usize;
+        if head[len..31].iter().any(|&b| b != 0) {
+            return Err(wasmtime::Error::msg(
+                "invalid FIP-4 short bytes non-zero padding",
+            ));
+        }
+        return Ok(len);
     }
     let n = u32::from_be_bytes(head[28..].try_into().unwrap()) >> 1;
     if head[31] & 1 == 1 && head[..28] == [0; 28] && (32..=65535).contains(&n) {
@@ -227,7 +251,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             if n > u16::MAX as usize {
                 return Err(wasmtime::Error::msg("FIP-4 bytes too long"));
             }
-            let old = byte_length(read_slot(&mut store, key, false)?.1)?;
+            // Pass `write = true` so warming/checking the head slot does not double-charge
+            // `WARM` (100 gas) before `write_slot` immediately writes it (`[VM-L01]`).
+            let old = byte_length(read_slot(&mut store, key, true)?.1)?;
             let mut head = ZERO;
             if n <= 31 {
                 head[..n].copy_from_slice(&data);
@@ -285,6 +311,14 @@ mod tests {
         assert_eq!(meter.refund(5000), 1000);
         assert_eq!(meter.refund(100000), 4800);
         assert!(word(vec![0; 31]).is_err() && word(vec![0; 33]).is_err());
+        // Short FIP-4 bytes header MUST reject non-zero trailing padding bytes (`[VM-L01]`).
+        let mut valid_short = ZERO;
+        valid_short[0] = 0x41;
+        valid_short[31] = 2; // len = 1
+        assert_eq!(byte_length(valid_short).unwrap(), 1);
+        let mut bad_short = valid_short;
+        bad_short[10] = 0x01; // non-zero trailing padding
+        assert!(byte_length(bad_short).is_err());
         // Solidity mapping(bytes32 => uint256) at base 0, key 0.
         assert_eq!(
             mapping_slot(ZERO, ZERO),

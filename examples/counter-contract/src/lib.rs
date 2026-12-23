@@ -84,6 +84,10 @@ impl Guest for CounterContract {
                     return Err("truncated increment payload".to_string());
                 }
                 let klen = payload[1] as usize;
+                // Enforce `klen <= 251` so `b"last:" || key` never exceeds `MAX_STORAGE_KEY_BYTES` (256) (`[VM-L01]`).
+                if klen > 251 {
+                    return Err("key length exceeds 251-byte limit".to_string());
+                }
                 if payload.len() < 2 + klen + 8 {
                     return Err("truncated key/delta".to_string());
                 }
@@ -170,12 +174,16 @@ impl Guest for CounterContract {
             }
 
             // 0x05 || ek_len(u16 LE) || recipient_ek || spend_pk(32) || value_le(16) || memo
-            // Emits a balance-checked shielded payout note atomically!
+            // TEST-ONLY HARNESS FIXTURE (`[VM-L01]`): Emits a balance-checked shielded payout note
+            // atomically for VM/acceptance payout-budget tests. NOT for production deployment!
             0x05 => {
                 if payload.len() < 3 {
                     return Err("truncated shielded payout payload".to_string());
                 }
                 let ek_len = u16::from_le_bytes([payload[1], payload[2]]) as usize;
+                if ek_len == 0 {
+                    return Err("empty recipient_ek".to_string());
+                }
                 let pk_off = 3 + ek_len;
                 let val_off = pk_off + 32;
                 let memo_off = val_off + 16;
@@ -186,6 +194,9 @@ impl Guest for CounterContract {
                 let spend_pk = &payload[pk_off..val_off];
                 let value_le = &payload[val_off..memo_off];
                 let memo = &payload[memo_off..];
+                if memo.len() > 64 {
+                    return Err("memo exceeds 64-byte limit".to_string());
+                }
                 solid::chain_ctx::context::emit_shielded_output(
                     recipient_ek,
                     spend_pk,

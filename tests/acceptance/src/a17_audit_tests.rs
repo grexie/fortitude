@@ -1504,7 +1504,9 @@ fn a14_mainnet_treasury_pins_and_vesting_vectors() {
         (SecurityResearch, "Security & Research", "security_research", 5_000_000u64),
     ] {
         let recipient = role.recipient().unwrap();
-        let address = recipient.to_forts1().unwrap();
+        // Draft mainnet pins carry legacy Goldilocks spend_pk pending KoalaBear custody re-derivation (SPEC-C01).
+        assert!(recipient.to_forts1().is_err(), "strict KoalaBear encoder must reject legacy Goldilocks pin");
+        let address = recipient.to_forts1_legacy().unwrap();
         let section = spec.split_once(&format!("### {name}\n")).unwrap().1
             .split("\n##").next().unwrap();
         assert_eq!(manifest[bucket]["allocation_fort"], cap);

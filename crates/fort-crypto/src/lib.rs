@@ -13,14 +13,17 @@ pub use fort_zk::koala::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use fort_zk::koala::{
-    aggregate_koala_batch, compute_batch_statements_root, descriptor_verifier_id,
-    verify_koala_batch_seal, BatchTreeShape, KoalaBatchSeal,
+    aggregate_koala_batch, compute_batch_statements_root, decode_host_stark_seal_public_inputs,
+    descriptor_verifier_id, encode_host_stark_seal_public_inputs, verify_koala_batch_seal,
+    BatchTreeShape, KoalaBatchSeal, STMT_WIRE_MAGIC,
 };
 pub use fort_zk::{
-    compute_storage_seal_sample, digest32_to_u32_limbs, prove_storage_seal_stark,
-    storage_seal_proof_options, verify_storage_seal_stark, StorageSealAir,
-    StorageSealPublicInputs, StorageSealSampleOpening, StorageSealSampleWitness,
-    MAX_SEAL_INDEX_DRAWS, MAX_STORAGE_SEAL_PROOF_BYTES, STORAGE_SEAL_SAMPLES,
+    compute_storage_merkle_root, compute_storage_seal_sample, digest32_to_u32_limbs,
+    prove_storage_seal_stark, storage_seal_proof_options, verify_storage_merkle_proof,
+    verify_storage_seal_openings, verify_storage_seal_stark, StorageSealAir,
+    StorageSealMerkleProof, StorageSealPublicInputs, StorageSealSampleOpening,
+    StorageSealSampleWitness, MAX_SEAL_INDEX_DRAWS, MAX_STORAGE_MERKLE_DEPTH,
+    MAX_STORAGE_SEAL_PROOF_BYTES, STORAGE_SEAL_SAMPLES,
 };
 
 pub use address::{Address, FORT_ADDRESS_HRP};
@@ -196,5 +199,106 @@ mod tests {
             user.derive_caller_tag(&contract_a, Some(salt1)),
             user.derive_caller_tag(&contract_a, Some(salt2))
         );
+    }
+
+    #[test]
+    fn audit_bech32m_strict_encrypted_note_and_fuel_schedule() {
+        // 1. Strict Bech32m address decoding rejects Bech32 v0, uppercase, and wrong HRP
+        let addr = Address([0xAB; 32]);
+        let canon = addr.to_bech32m();
+        assert_eq!(Address::from_bech32m(&canon).unwrap(), addr);
+        assert!(Address::from_bech32m(&canon.to_ascii_uppercase()).is_err());
+        let hrp = bech32::Hrp::parse_unchecked(FORT_ADDRESS_HRP);
+        let legacy_bech32_v0 = bech32::encode::<bech32::Bech32>(hrp, addr.as_bytes()).unwrap();
+        assert!(Address::from_bech32m(&legacy_bech32_v0).is_err());
+        let wrong_hrp = bech32::encode::<bech32::Bech32m>(
+            bech32::Hrp::parse_unchecked("bc"),
+            addr.as_bytes(),
+        )
+        .unwrap();
+        assert!(Address::from_bech32m(&wrong_hrp).is_err());
+
+        // 2. EncryptedNote::seal & seal_deterministic reject non-KoalaBear spend_pk and memo > 64 bytes
+        let bob = ShieldedWallet::generate().unwrap();
+        let bob_addr = bob.payment_address();
+        assert!(EncryptedNote::seal(&bob_addr, 100, NATIVE_FORT_ASSET_ID, &[0x41; 64]).is_ok());
+        assert!(EncryptedNote::seal(&bob_addr, 100, NATIVE_FORT_ASSET_ID, &[0x41; 65]).is_err());
+        assert!(EncryptedNote::seal_deterministic(
+            &bob_addr,
+            100,
+            NATIVE_FORT_ASSET_ID,
+            &[0x41; 65],
+            &[0x11; 32],
+            [0x22; 32]
+        )
+        .is_err());
+
+        let mut non_koala = bob_addr.clone();
+        non_koala.spend_pk[0..4].copy_from_slice(&fort_zk::koala::KOALABEAR_MODULUS.to_le_bytes());
+        assert!(EncryptedNote::seal(&non_koala, 100, NATIVE_FORT_ASSET_ID, b"hi").is_err());
+        assert!(EncryptedNote::seal_deterministic(
+            &non_koala,
+            100,
+            NATIVE_FORT_ASSET_ID,
+            b"hi",
+            &[0x11; 32],
+            [0x22; 32]
+        )
+        .is_err());
+
+        // 3. Single-note hash is domain-separated from list hash
+        let (_, enc) =
+            EncryptedNote::seal(&bob_addr, 100, NATIVE_FORT_ASSET_ID, b"domain-sep").unwrap();
+        assert_ne!(enc.canonical_hash(), hash_encrypted_notes(&[enc.clone()]));
+
+        // 4. StarkShieldedEngine::prove rejects inactive spend with non-zero note.value
+        let (mut dummy, nf1) = bob.dummy_spend().unwrap();
+        dummy.note.value = 1; // invalid for active == false!
+        let (real_note, _) =
+            EncryptedNote::seal(&bob_addr, 100, NATIVE_FORT_ASSET_ID, b"in0").unwrap();
+        let nf0 = bob.nullifier_for(&real_note);
+        let (out0, enc0) =
+            EncryptedNote::seal(&bob_addr, 90, NATIVE_FORT_ASSET_ID, b"out0").unwrap();
+        let (out1, enc1) = EncryptedNote::seal_decoy().unwrap();
+        let zero_path = NoteMerklePath {
+            leaf_index: 0,
+            siblings: vec![(true, [0u8; 32]); fort_zk::koala::KOALA_TREE_DEPTH],
+        };
+        let pub_in = ShieldedPublicInputs {
+            chain_id: 4314,
+            genesis_hash: [0u8; 32],
+            anchor_root: zero_path.compute_root(&real_note.commitment()),
+            nullifiers: vec![nf0, nf1],
+            output_commitments: vec![out0.commitment(), out1.commitment()],
+            encrypted_notes_hash: hash_encrypted_notes(&[enc0, enc1]),
+            attached_value_commitment: compute_value_commitment(0, &[0x33; 32]),
+            disclosed_value: None,
+            fee: 10,
+            gas_limit: 0,
+            gas_price: 0,
+            access_list_hash: [0u8; 32],
+            caller_tag: bob.derive_caller_tag(&Address::ZERO, None),
+            target_contract: Address::ZERO,
+            deploy_salt: None,
+            payload_hash: [0u8; 32],
+        };
+        assert!(StarkShieldedEngine::prove(
+            &bob,
+            &[SpendWitness::real(real_note, zero_path), dummy],
+            &[out0, out1],
+            0,
+            &[0x33; 32],
+            None,
+            &pub_in,
+        )
+        .is_err());
+
+        // 5. Fuel schedule recalibration and overflow-safe div_ceil on usize::MAX
+        let fuel = PqFuelSchedule::default();
+        assert_eq!(fuel.shielded_proof_verify, 75_000);
+        assert_eq!(fuel.verify_stark_base, 65_000);
+        assert!(fuel.sha3_256_cost(usize::MAX) >= fuel.sha3_256_base);
+        assert!(fuel.blake3_cost(usize::MAX) >= fuel.blake3_base);
+        assert!(fuel.verify_stark_cost(usize::MAX) >= fuel.verify_stark_base);
     }
 }

@@ -1,5 +1,5 @@
 {
-  "family": "fortitude-testnet-v0-5-0-root",
+  "family": "fortitude-testnet-v0-5-1-root",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "512",
@@ -18,9 +18,12 @@
         "transitEncryption": "ENABLED",
         "authorizationConfig": {
           "accessPointId": "${FORT_ROOT_EFS_ACCESS_POINT_ID}",
-          "iam": "DISABLED"
+          "iam": "ENABLED"
         }
       }
+    },
+    {
+      "name": "fort-tmp"
     }
   ],
   "containerDefinitions": [
@@ -28,6 +31,12 @@
       "name": "fort-root-validator",
       "image": "${FORT_ECR_IMAGE}",
       "essential": true,
+      "readonlyRootFilesystem": true,
+      "linuxParameters": {
+        "capabilities": {
+          "drop": ["ALL"]
+        }
+      },
       "command": [
         "node",
         "--role", "validator",
@@ -43,6 +52,11 @@
           "sourceVolume": "fort-data",
           "containerPath": "/data",
           "readOnly": false
+        },
+        {
+          "sourceVolume": "fort-tmp",
+          "containerPath": "/tmp",
+          "readOnly": false
         }
       ],
       "portMappings": [
@@ -50,6 +64,9 @@
           "containerPort": 9090,
           "protocol": "tcp"
         }
+      ],
+      "secrets": [
+        { "name": "FORT_VALIDATOR_SEED_HEX", "valueFrom": "${FORT_ROOT_VALIDATOR_SEED_SECRET_ARN}" }
       ],
       "environment": [
         { "name": "FORT_IMAGE_DIGEST", "value": "${FORT_IMAGE_DIGEST}" },
@@ -59,7 +76,7 @@
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
         { "name": "FORT_MIN_QUORUM", "value": "2" },
         { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
-        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.5.0" },
+        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.5.1" },
         { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/data/archive-backlog-4314" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
@@ -73,9 +90,9 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/fortitude-testnet-v0.1.2",
+          "awslogs-group": "/ecs/fortitude-testnet-v0.5.1",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "root-v050"
+          "awslogs-stream-prefix": "root-v051"
         }
       }
     }

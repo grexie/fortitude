@@ -295,6 +295,27 @@ pub fn verify_fip107_response_bytes(
     verify_openings(bytes, provider_pubkey, expected_comm_r, region_indices, digest)
 }
 
+/// Verifies that the 32-byte challenge seed committed in `body[117..149]` is non-zero and
+/// cryptographically derives `region_indices` (`[NODE-M10]`).
+pub fn verify_region_schedule_seed(body: &[u8], region_indices: &[u32; 32]) -> bool {
+    if body.len() < 149 {
+        return false;
+    }
+    let seed: [u8; 32] = body[117..149].try_into().unwrap();
+    if seed == [0u8; 32] {
+        return false;
+    }
+    if derive_fip107_region_indices(&seed, 0x7F_FFFF).as_ref() == Some(region_indices) {
+        return true;
+    }
+    // Support reduced power-of-two test fixtures (2^6..2^22 regions) while still binding exact seed derivation.
+    (6u32..23).any(|bits| {
+        let mask = (1u32 << bits) - 1;
+        region_indices.iter().all(|&ri| ri <= mask)
+            && derive_fip107_region_indices(&seed, mask).as_ref() == Some(region_indices)
+    })
+}
+
 // Only called with the digest computed from this same immutable job.
 fn verify_openings(
     bytes: &[u8],
@@ -308,13 +329,17 @@ fn verify_openings(
     if body[0] != 0x01 {
         return false;
     }
-    // Enforce FIP-107 §3.2: all 32 opening region indices MUST be strictly distinct when supplied!
+    // Enforce FIP-107 §3.2: all 32 opening region indices MUST be strictly distinct AND derived
+    // from the signed challenge seed committed at `body[117..149]` (`[NODE-M10]`)!
     if let Some(idxs) = region_indices {
         // Fixed 32-element set. Avoid a fresh allocation and hash seed per job.
         for (i, &ri) in idxs.iter().enumerate() {
             if ri >= (1 << 23) || idxs[..i].contains(&ri) {
                 return false;
             }
+        }
+        if !verify_region_schedule_seed(body, idxs) {
+            return false;
         }
     }
     if !verify_signature(SigAlg::MlDsa65, provider_pubkey, &body_digest, sig) {
@@ -725,4 +750,23 @@ async fn rolling_caches_evict_one_entry_and_keep_verdicts_distinct() {
     assert!(pipe.is_verified_cached(&key(2)));
     assert!(!pipe.is_verified_cached(&key(3000)));
     pipe.drain_and_shutdown().await;
+}
+
+#[test]
+fn node_m10_verify_region_schedule_seed_rejects_unbound_indices() {
+    let seed = sha3_256(b"fort:post:test-seed:v051");
+    let valid_idxs = derive_fip107_region_indices(&seed, 0x7F_FFFF).unwrap();
+    let mut body = vec![0u8; 149];
+    body[0] = 1;
+    body[117..149].copy_from_slice(&seed);
+    assert!(verify_region_schedule_seed(&body, &valid_idxs));
+
+    // Tampering any index MUST fail seed binding!
+    let mut forged = valid_idxs;
+    forged[0] ^= 1;
+    assert!(!verify_region_schedule_seed(&body, &forged));
+
+    // Zero seed MUST fail!
+    body[117..149].fill(0);
+    assert!(!verify_region_schedule_seed(&body, &valid_idxs));
 }

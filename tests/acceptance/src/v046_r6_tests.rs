@@ -10,14 +10,14 @@ use fort_crypto::{
     compute_storage_seal_sample, compute_value_commitment, fip4_selector,
     prove_storage_seal_stark, random_bytes, sha3_256, Address, EncryptedNote,
     PqKeypair, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
-    StorageSealPublicInputs, StorageSealSampleOpening, StorageSealSampleWitness,
-    NATIVE_FORT_ASSET_ID, STORAGE_SEAL_SAMPLES,
+    StorageSealMerkleProof, StorageSealPublicInputs, StorageSealSampleOpening,
+    StorageSealSampleWitness, NATIVE_FORT_ASSET_ID, STORAGE_SEAL_SAMPLES,
 };
 use fort_node::{
     build_fip108_manifest_v2, cauchy_decode_6_10, cauchy_encode_6_10,
     classify_post_audit_window, compress_fip108_deterministic_v1, compute_fip108_manifest_digest,
-    decompress_fip108_deterministic_v1, derive_fip106_challenge_indices,
-    derive_fip107_region_indices, encode_precommit_unsigned_body,
+    decompress_fip108_deterministic_v1, derive_fip106_challenge_indices_masked,
+    derive_fip107_region_indices, derive_provider_id, encode_precommit_unsigned_body,
     encode_provecommit_unsigned_body, fip106_storage_seal_profile_v2, fip113_build_chunk_proof,
     fip113_merkle_root_chunks, octary_hash8, porep_hash, verify_certified_archive_range_fresh,
     verify_fip107_response_bytes, ArchiveAppealRecord, ArchiveChunkProof, ArchiveRepairCoordinator,
@@ -362,9 +362,51 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
         n.apply_verified_block(blk1.clone()).await.unwrap();
     }
 
-    // Blocks 2..=5: real shielded native transfers.
+    // Block 2: initialize ArchiveRegistry registrar = alice's caller_tag for reg_addr.
     let mut blocks_1_5 = vec![blk1];
-    for h in 2..=5u64 {
+    {
+        let alice_registrar = alice.derive_caller_tag(&reg_addr, None);
+        let mut init_calldata = Vec::with_capacity(4 + 32);
+        init_calldata.extend_from_slice(&fip4_selector("init(tag32)"));
+        init_calldata.extend_from_slice(&alice_registrar);
+        let init_tx = build_shielded_tx(
+            &leader,
+            &alice,
+            &bob,
+            1,
+            0,
+            200_000_000,
+            Some(reg_addr),
+            None,
+            init_calldata,
+            vec![StateKey {
+                contract: reg_addr,
+                key: b"for:sys:init".to_vec(),
+            }],
+            vec![
+                StateKey {
+                    contract: reg_addr,
+                    key: b"for:sys:init".to_vec(),
+                },
+                StateKey {
+                    contract: reg_addr,
+                    key: b"for:v:registrar".to_vec(),
+                },
+            ],
+            4_000_000,
+        );
+        leader.submit_tx(init_tx).unwrap();
+        let blk2 = leader.produce_block_now().await.unwrap();
+        assert_eq!(blk2.header.height, 2);
+        assert!(blk2.receipts[0].success, "ArchiveRegistry init failed: {:?}", blk2.receipts[0]);
+        for n in [&r1, &r2, &observer] {
+            n.apply_verified_block(blk2.clone()).await.unwrap();
+        }
+        blocks_1_5.push(blk2);
+    }
+
+    // Blocks 3..=5: real shielded native transfers.
+    for h in 3..=5u64 {
         let tx = build_shielded_tx(
             &leader,
             &alice,
@@ -482,10 +524,16 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
         Some(reg_addr),
         None,
         calldata.clone(),
-        vec![StateKey {
-            contract: reg_addr,
-            key: storage_key.clone(),
-        }],
+        vec![
+            StateKey {
+                contract: reg_addr,
+                key: b"for:v:registrar".to_vec(),
+            },
+            StateKey {
+                contract: reg_addr,
+                key: storage_key.clone(),
+            },
+        ],
         vec![StateKey {
             contract: reg_addr,
             key: storage_key.clone(),
@@ -566,29 +614,31 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
         }],
     };
     assert_eq!(
-        verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &resp),
+        verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&storage_key), &cert_reg6, &resp),
         Ok(manifest_digest)
     );
 
-    // 6 tamper rejections (including circular seg_ckpt == reg_height).
+    // 8 tamper rejections (including circular seg_ckpt == reg_height, spoofed registry, wrong key, wrong chunk index).
     let mut bad_circ = resp.clone();
     bad_circ.manifest_body = build_m(6);
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_circ).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&storage_key), &cert_reg6, &bad_circ).is_err());
     let mut bad_prov = resp.clone();
     bad_prov.provider = providers[6];
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_prov).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&storage_key), &cert_reg6, &bad_prov).is_err());
     let mut bad_sh = resp.clone();
     bad_sh.shard_index = 8;
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_sh).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&storage_key), &cert_reg6, &bad_sh).is_err());
     let mut bad_off = resp.clone();
     bad_off.sector_offset += 1;
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_off).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&storage_key), &cert_reg6, &bad_off).is_err());
     let mut bad_acct = resp.clone();
     bad_acct.registry_account.nonce += 1;
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_acct).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&storage_key), &cert_reg6, &bad_acct).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, Address([0xDD; 32]), Some(&storage_key), &cert_reg6, &resp).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(b"wrong-key"), &cert_reg6, &resp).is_err());
     let mut bad_bytes = resp.clone();
     bad_bytes.requested_bytes[0] ^= 0xFF;
-    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, &cert_reg6, &bad_bytes).is_err());
+    assert!(verify_certified_archive_range_fresh(&roster, chain_id, genesis, 2, reg_addr, Some(&storage_key), &cert_reg6, &bad_bytes).is_err());
 
     // Block 7: duplicate registration MUST revert while leaving stored digest untouched!
     let dup_tx = build_shielded_tx(
@@ -601,10 +651,16 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
         Some(reg_addr),
         None,
         calldata,
-        vec![StateKey {
-            contract: reg_addr,
-            key: storage_key.clone(),
-        }],
+        vec![
+            StateKey {
+                contract: reg_addr,
+                key: b"for:v:registrar".to_vec(),
+            },
+            StateKey {
+                contract: reg_addr,
+                key: storage_key.clone(),
+            },
+        ],
         vec![StateKey {
             contract: reg_addr,
             key: storage_key.clone(),
@@ -689,6 +745,89 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
 // ================================================================================================
 #[test]
 fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
+    use fort_zk::{felts_to_bytes32, hash_bytes_to_felts, merkle_hash_felts, Felt4};
+
+    const TEST_SECTOR_DEPTH: usize = 6;
+    const TEST_SECTOR_LEAVES: usize = 1 << TEST_SECTOR_DEPTH; // 64
+    const TEST_SECTOR_MASK: u32 = (TEST_SECTOR_LEAVES as u32) - 1;
+
+    fn build_rp_tree(leaves: &[Felt4]) -> (Vec<Vec<Felt4>>, [u8; 32]) {
+        assert!(leaves.len().is_power_of_two() && leaves.len() >= 2);
+        let mut levels = vec![leaves.to_vec()];
+        while levels.last().unwrap().len() > 1 {
+            let prev = levels.last().unwrap();
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for pair in prev.chunks_exact(2) {
+                next.push(merkle_hash_felts(&pair[0], &pair[1]));
+            }
+            levels.push(next);
+        }
+        let root = felts_to_bytes32(&levels.last().unwrap()[0]);
+        (levels, root)
+    }
+
+    fn extract_rp_proof(levels: &[Vec<Felt4>], leaf_index: u32) -> StorageSealMerkleProof {
+        let mut siblings = Vec::with_capacity(levels.len() - 1);
+        let mut idx = leaf_index as usize;
+        for lvl in &levels[..levels.len() - 1] {
+            siblings.push(lvl[idx ^ 1]);
+            idx >>= 1;
+        }
+        StorageSealMerkleProof {
+            leaf_index,
+            siblings,
+        }
+    }
+
+    struct SealedFixture {
+        rec: Fip106SectorRecord,
+        parent_col_digest: [u8; 32],
+        data_nodes: Vec<[u8; 32]>,
+        data_tree: Vec<Vec<Felt4>>,
+        col_tree: Vec<Vec<Felt4>>,
+        rep_tree: Vec<Vec<Felt4>>,
+    }
+
+    // Commits all 64 Rescue-Prime leaves genuinely into (comm_d, comm_c, comm_r) BEFORE
+    // pc_id / screen_seed / challenge_seed are derived so BOTH stage 0 and stage 1 open
+    // against the exact same Merkle commitments (`[ZK-C02]`).
+    let seal_fixture = |mut rec: Fip106SectorRecord, tag: u8| -> SealedFixture {
+        let data_nodes: Vec<[u8; 32]> = (0..TEST_SECTOR_LEAVES)
+            .map(|i| sha3_256(&[tag, i as u8, 0xD1]))
+            .collect();
+        let data_leaves: Vec<Felt4> = data_nodes.iter().map(|d| hash_bytes_to_felts(d)).collect();
+        let (data_tree, comm_d) = build_rp_tree(&data_leaves);
+        rec.comm_d = comm_d;
+        // `replica_id` binds `(provider, sector_number, ticket, comm_d)` and is independent of `comm_c`/`comm_r`.
+        let replica_id = rec.replica_id().unwrap();
+        let genesis_col = hash_bytes_to_felts(&sha3_256(&[tag, 0x00, 0xC0]));
+        let parent_col_digest = fort_zk::felts_to_bytes32(&genesis_col);
+        let mut col_leaves = vec![genesis_col; TEST_SECTOR_LEAVES];
+        let mut rep_leaves = vec![hash_bytes_to_felts(&data_nodes[0]); TEST_SECTOR_LEAVES];
+        for i in 1..TEST_SECTOR_LEAVES {
+            let w = StorageSealSampleWitness {
+                index: i as u32,
+                parent_col_digest,
+                data_node: data_nodes[i],
+            };
+            let (_, _, col_leaf, replica_leaf) = compute_storage_seal_sample(&replica_id, &w);
+            col_leaves[i] = col_leaf;
+            rep_leaves[i] = replica_leaf;
+        }
+        let (col_tree, comm_c) = build_rp_tree(&col_leaves);
+        let (rep_tree, comm_r) = build_rp_tree(&rep_leaves);
+        rec.comm_c = comm_c;
+        rec.comm_r = comm_r;
+        SealedFixture {
+            rec,
+            parent_col_digest,
+            data_nodes,
+            data_tree,
+            col_tree,
+            rep_tree,
+        }
+    };
+
     let chain_id: u64 = 4080;
     let genesis = [0x22u8; 32];
     let profile = fip106_storage_seal_profile_v2();
@@ -699,40 +838,50 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
 
     let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
 
-    let mk_seal_proof = |rec: &Fip106SectorRecord, stage: u8, beacon: [u8; 32], seed: [u8; 32]| {
-        let (_, _, ticket, pc_id) = rec.derive_ids().unwrap();
-        let replica_id = rec.replica_id().unwrap();
-        let indices_vec = derive_fip106_challenge_indices(&seed, STORAGE_SEAL_SAMPLES).unwrap();
+    let mk_seal_proof = |fx: &SealedFixture, stage: u8, beacon: [u8; 32], seed: [u8; 32]| {
+        let (_, _, ticket, pc_id) = fx.rec.derive_ids().unwrap();
+        let replica_id = fx.rec.replica_id().unwrap();
+        let indices_vec =
+            derive_fip106_challenge_indices_masked(&seed, STORAGE_SEAL_SAMPLES, TEST_SECTOR_MASK)
+                .unwrap();
         let indices: [u32; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|i| indices_vec[i]);
         let witnesses: [StorageSealSampleWitness; STORAGE_SEAL_SAMPLES] =
             std::array::from_fn(|i| StorageSealSampleWitness {
                 index: indices[i],
-                parent_col_digest: sha3_256(&[stage, i as u8, 0xA1]),
-                data_node: sha3_256(&[stage, i as u8, 0xB2]),
+                parent_col_digest: fx.parent_col_digest,
+                data_node: fx.data_nodes[indices[i] as usize],
             });
         let openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES] =
             std::array::from_fn(|i| {
+                let idx = indices[i];
                 let (_, _, col_leaf, replica_leaf) =
                     compute_storage_seal_sample(&replica_id, &witnesses[i]);
                 StorageSealSampleOpening {
-                    index: indices[i],
+                    index: idx,
+                    parent_index: 0,
+                    parent_col_digest: fx.parent_col_digest,
+                    data_node: witnesses[i].data_node,
                     col_leaf,
                     replica_leaf,
+                    col_merkle_proof: extract_rp_proof(&fx.col_tree, idx),
+                    replica_merkle_proof: extract_rp_proof(&fx.rep_tree, idx),
+                    data_merkle_proof: extract_rp_proof(&fx.data_tree, idx),
+                    parent_merkle_proof: extract_rp_proof(&fx.col_tree, 0),
                 }
             });
         let pi = StorageSealPublicInputs {
             stage,
-            profile: rec.profile,
+            profile: fx.rec.profile,
             pc_id,
             ticket,
             replica_id,
-            comm_d: rec.comm_d,
-            comm_c: rec.comm_c,
-            comm_r: rec.comm_r,
+            comm_d: fx.rec.comm_d,
+            comm_c: fx.rec.comm_c,
+            comm_r: fx.rec.comm_r,
             stage_seed: seed,
             beacon,
-            precommit_height: rec.precommit_height,
-            challenge_height: rec.precommit_height + rec.min_delay,
+            precommit_height: fx.rec.precommit_height,
+            challenge_height: fx.rec.precommit_height + fx.rec.min_delay,
             indices,
             openings: openings.clone(),
         };
@@ -766,35 +915,44 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
         (kp.sign(&digest).unwrap(), digest, body.len())
     };
 
-    let r42 = Fip106SectorRecord {
-        chain_id,
-        genesis_hash: genesis,
-        profile,
-        provider_pubkey: kp.pubkey.clone(),
-        sector_number: 42,
-        reg_epoch: 7,
-        reg_anchor,
-        beacon_0,
-        kind: 0,
-        assignment_id: [0u8; 32],
-        comm_d: [0x01; 32],
-        comm_c: [0x02; 32],
-        comm_r: [0x03; 32],
-        replaces_pc_id: [0u8; 32],
-        precommit_height: 100,
-        min_delay: 10,
-        prove_window: 50,
-    };
+    let fx42 = seal_fixture(
+        Fip106SectorRecord {
+            chain_id,
+            genesis_hash: genesis,
+            profile,
+            provider_pubkey: kp.pubkey.clone(),
+            sector_number: 42,
+            reg_epoch: 7,
+            reg_anchor,
+            beacon_0,
+            kind: 0,
+            assignment_id: [0u8; 32],
+            comm_d: [0u8; 32],
+            comm_c: [0u8; 32],
+            comm_r: [0u8; 32],
+            replaces_pc_id: [0u8; 32],
+            precommit_height: 100,
+            min_delay: 10,
+            prove_window: 50,
+        },
+        42,
+    );
+    let r42 = fx42.rec.clone();
     let (prov_id, _, t42, pc42) = r42.derive_ids().unwrap();
-    let (op42_0, p42_0, idx42_0) = mk_seal_proof(&r42, 0, beacon_0, r42.screen_seed().unwrap());
+    let (op42_0, p42_0, idx42_0) = mk_seal_proof(&fx42, 0, beacon_0, r42.screen_seed().unwrap());
     let (sig42_0, pc42_msg_digest, pc42_body_len) = sign_pc(&r42, &p42_0);
     let (op42_1, p42_1, idx42_1) =
-        mk_seal_proof(&r42, 1, beacon_1, r42.challenge_seed(&beacon_1).unwrap());
+        mk_seal_proof(&fx42, 1, beacon_1, r42.challenge_seed(&beacon_1).unwrap());
     let (sig42_1, pv42_msg_digest, pv42_body_len) = sign_pv(&r42, pc42, &p42_1);
 
     let db = tmp_path("a08-sqlite", "sqlite");
     {
-        let eng = Fip106AdmissionEngine::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
+        let eng = Fip106AdmissionEngine::new_for_network(
+            Arc::new(SqliteStateProvider::open(&db).unwrap()),
+            chain_id,
+            genesis,
+        )
+        .with_sector_depth(TEST_SECTOR_DEPTH);
         // Unregistered profile MUST fail.
         assert!(eng.precommit(&r42, pc42, op42_0.clone(), &p42_0, &sig42_0).is_err());
 
@@ -803,17 +961,20 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
         eng.authorize_assignment(assignment_id).unwrap();
 
         // Unauthorized AC assignment MUST fail.
-        let r_unauth = Fip106SectorRecord {
-            sector_number: 99,
-            kind: 1,
-            assignment_id: [0x99; 32],
-            comm_r: [0xAA; 32],
-            ..r42.clone()
-        };
-        let (_, _, _, pc_u) = r_unauth.derive_ids().unwrap();
-        let (opu, pu, _) = mk_seal_proof(&r_unauth, 0, beacon_0, r_unauth.screen_seed().unwrap());
-        let (sigu, _, _) = sign_pc(&r_unauth, &pu);
-        assert!(eng.precommit(&r_unauth, pc_u, opu, &pu, &sigu).is_err());
+        let fx_unauth = seal_fixture(
+            Fip106SectorRecord {
+                sector_number: 99,
+                kind: 1,
+                assignment_id: [0x99; 32],
+                ..r42.clone()
+            },
+            99,
+        );
+        let (_, _, _, pc_u) = fx_unauth.rec.derive_ids().unwrap();
+        let (opu, pu, _) =
+            mk_seal_proof(&fx_unauth, 0, beacon_0, fx_unauth.rec.screen_seed().unwrap());
+        let (sigu, _, _) = sign_pc(&fx_unauth.rec, &pu);
+        assert!(eng.precommit(&fx_unauth.rec, pc_u, opu, &pu, &sigu).is_err());
 
         // Bad signature rejected before STARK.
         let mut bad_sig = sig42_0.clone();
@@ -823,6 +984,13 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
             .unwrap_err()
             .to_string()
             .contains("signature"));
+
+        // Tampered Merkle opening rejected (`[ZK-C02]`).
+        let mut bad_openings = op42_0.clone();
+        bad_openings[0].data_node[0] ^= 1;
+        assert!(eng
+            .precommit(&r42, pc42, bad_openings, &p42_0, &sig42_0)
+            .is_err());
 
         // Tampered STARK proof rejected.
         let mut bad_proof = p42_0.clone();
@@ -846,41 +1014,50 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
     }
 
     // Reopen #1: fresh SqliteStateProvider + Fip106AdmissionEngine!
-    let r43 = Fip106SectorRecord {
-        sector_number: 43,
-        reg_epoch: 8,
-        kind: 1,
-        assignment_id,
-        comm_d: [0x07; 32],
-        comm_c: [0x08; 32],
-        comm_r: [0x09; 32],
-        replaces_pc_id: pc42,
-        precommit_height: 130,
-        ..r42.clone()
-    };
+    let fx43 = seal_fixture(
+        Fip106SectorRecord {
+            sector_number: 43,
+            reg_epoch: 8,
+            kind: 1,
+            assignment_id,
+            replaces_pc_id: pc42,
+            precommit_height: 130,
+            ..r42.clone()
+        },
+        43,
+    );
+    let r43 = fx43.rec.clone();
     let (_, _, t43, pc43) = r43.derive_ids().unwrap();
     {
-        let eng = Fip106AdmissionEngine::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
+        let eng = Fip106AdmissionEngine::new_for_network(
+            Arc::new(SqliteStateProvider::open(&db).unwrap()),
+            chain_id,
+            genesis,
+        )
+        .with_sector_depth(TEST_SECTOR_DEPTH);
         assert_eq!(eng.high_water_sector(&prov_id).unwrap(), Some(42));
         assert!(eng.is_comm_r_reserved(&r42.comm_r).unwrap());
         assert!(eng.is_profile_registered(&profile).unwrap());
         assert!(eng.is_assignment_authorized(&assignment_id).unwrap());
         assert_eq!(eng.credited_lineage_count().unwrap(), 1);
 
-        let (op43_0, p43_0, _) = mk_seal_proof(&r43, 0, beacon_0, r43.screen_seed().unwrap());
+        let (op43_0, p43_0, _) = mk_seal_proof(&fx43, 0, beacon_0, r43.screen_seed().unwrap());
         let (sig43_0, _, _) = sign_pc(&r43, &p43_0);
         eng.precommit(&r43, pc43, op43_0, &p43_0, &sig43_0).unwrap();
 
         // <= 1 pending replacement MUST reject a concurrent second successor for pc42!
-        let r43_dup = Fip106SectorRecord {
-            sector_number: 45,
-            comm_r: [0x19; 32],
-            ..r43.clone()
-        };
-        let (_, _, _, pc43_dup) = r43_dup.derive_ids().unwrap();
-        let (opd, pd, _) = mk_seal_proof(&r43_dup, 0, beacon_0, r43_dup.screen_seed().unwrap());
-        let (sigd, _, _) = sign_pc(&r43_dup, &pd);
-        assert!(eng.precommit(&r43_dup, pc43_dup, opd, &pd, &sigd).is_err());
+        let fx43_dup = seal_fixture(
+            Fip106SectorRecord {
+                sector_number: 45,
+                ..r43.clone()
+            },
+            45,
+        );
+        let (_, _, _, pc43_dup) = fx43_dup.rec.derive_ids().unwrap();
+        let (opd, pd, _) =
+            mk_seal_proof(&fx43_dup, 0, beacon_0, fx43_dup.rec.screen_seed().unwrap());
+        let (sigd, _, _) = sign_pc(&fx43_dup.rec, &pd);
+        assert!(eng.precommit(&fx43_dup.rec, pc43_dup, opd, &pd, &sigd).is_err());
 
         // Expire sector 43 past height 190.
         let exp = eng.expire_pending(pc43, 191).unwrap();
@@ -888,50 +1065,59 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
     }
 
     // Reopen #2: expired sector 43's comm_r MUST remain permanently reserved & hw == 43!
-    let r44 = Fip106SectorRecord {
-        sector_number: 44,
-        reg_epoch: 9,
-        comm_r: [0x0B; 32],
-        precommit_height: 200,
-        ..r43.clone()
-    };
+    let fx44 = seal_fixture(
+        Fip106SectorRecord {
+            sector_number: 44,
+            reg_epoch: 9,
+            precommit_height: 200,
+            ..r43.clone()
+        },
+        44,
+    );
+    let r44 = fx44.rec.clone();
     let (_, _, t44, pc44) = r44.derive_ids().unwrap();
     {
-        let eng = Fip106AdmissionEngine::new(Arc::new(SqliteStateProvider::open(&db).unwrap()));
+        let eng = Fip106AdmissionEngine::new_for_network(
+            Arc::new(SqliteStateProvider::open(&db).unwrap()),
+            chain_id,
+            genesis,
+        )
+        .with_sector_depth(TEST_SECTOR_DEPTH);
         assert_eq!(eng.high_water_sector(&prov_id).unwrap(), Some(43));
         assert!(eng.is_comm_r_reserved(&r43.comm_r).unwrap());
 
         // Reusing sector number 43 MUST fail.
-        let r_low = Fip106SectorRecord {
-            sector_number: 43,
-            comm_r: [0x22; 32],
-            precommit_height: 200,
-            ..r43.clone()
-        };
-        let (_, _, _, pc_low) = r_low.derive_ids().unwrap();
-        let (opl, pl, _) = mk_seal_proof(&r_low, 0, beacon_0, r_low.screen_seed().unwrap());
-        let (sigl, _, _) = sign_pc(&r_low, &pl);
-        assert!(eng.precommit(&r_low, pc_low, opl, &pl, &sigl).is_err());
+        let fx_low = seal_fixture(
+            Fip106SectorRecord {
+                sector_number: 43,
+                precommit_height: 200,
+                ..r43.clone()
+            },
+            143,
+        );
+        let (_, _, _, pc_low) = fx_low.rec.derive_ids().unwrap();
+        let (opl, pl, _) = mk_seal_proof(&fx_low, 0, beacon_0, fx_low.rec.screen_seed().unwrap());
+        let (sigl, _, _) = sign_pc(&fx_low.rec, &pl);
+        assert!(eng.precommit(&fx_low.rec, pc_low, opl, &pl, &sigl).is_err());
 
-        // Reusing expired sector 43's comm_r MUST fail.
+        // Reusing expired sector 43's comm_r MUST fail (rejected before STARK).
         let r_reuse = Fip106SectorRecord {
             comm_r: r43.comm_r,
             ..r44.clone()
         };
         let (_, _, _, pc_ru) = r_reuse.derive_ids().unwrap();
-        let (opru, pru, _) = mk_seal_proof(&r_reuse, 0, beacon_0, r_reuse.screen_seed().unwrap());
-        let (sigru, _, _) = sign_pc(&r_reuse, &pru);
-        assert!(eng.precommit(&r_reuse, pc_ru, opru, &pru, &sigru).is_err());
+        let (op44_0, p44_0, _) = mk_seal_proof(&fx44, 0, beacon_0, r44.screen_seed().unwrap());
+        let (sigru, _, _) = sign_pc(&r_reuse, &p44_0);
+        assert!(eng.precommit(&r_reuse, pc_ru, op44_0.clone(), &p44_0, &sigru).is_err());
 
         // Stale pc43 ID MUST fail for sector 44.
-        let (op44_0, p44_0, _) = mk_seal_proof(&r44, 0, beacon_0, r44.screen_seed().unwrap());
         let (sig44_0, _, _) = sign_pc(&r44, &p44_0);
         assert!(eng.precommit(&r44, pc43, op44_0.clone(), &p44_0, &sig44_0).is_err());
 
         // Valid replacement sector 44 stage-0 & stage-1 with real Winterfell proofs!
         eng.precommit(&r44, pc44, op44_0, &p44_0, &sig44_0).unwrap();
         let (op44_1, p44_1, _) =
-            mk_seal_proof(&r44, 1, beacon_1, r44.challenge_seed(&beacon_1).unwrap());
+            mk_seal_proof(&fx44, 1, beacon_1, r44.challenge_seed(&beacon_1).unwrap());
         let (sig44_1, _, _) = sign_pv(&r44, pc44, &p44_1);
         eng.prove_commit(pc44, 211, beacon_1, op44_1, &p44_1, &sig44_1)
             .unwrap();
@@ -1035,7 +1221,7 @@ async fn spawn_shard_server(
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let provider_id = sha3_256(&kp.pubkey);
+    let provider_id = derive_provider_id(&kp.pubkey);
     let handle = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -1184,7 +1370,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let mk_placement = |shard_idx: usize, prov_idx: usize, sig: Option<Vec<u8>>| VerifiedShardPlacement {
         shard_index: shard_idx as u16,
-        provider_id: sha3_256(&kps[prov_idx].pubkey),
+        provider_id: derive_provider_id(&kps[prov_idx].pubkey),
         provider_pubkey: kps[prov_idx].pubkey.clone(),
         endpoint_url: format!("http://{}", addrs[prov_idx]),
         shard_root: shard_roots[shard_idx],
@@ -1272,8 +1458,8 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
             let confirm: ShardSealConfirmation = serde_json::from_slice(&body).unwrap();
             assert!(confirm.verify(&kps[cand].pubkey), "spare seal confirmation sig invalid");
             assert_eq!(confirm.shard_root, shard_roots[lost]);
-            let failed_pid = sha3_256(&kps[lost].pubkey);
-            let spare_pid = sha3_256(&kps[cand].pubkey);
+            let failed_pid = derive_provider_id(&kps[lost].pubkey);
+            let spare_pid = derive_provider_id(&kps[cand].pubkey);
             assert_ne!(failed_pid, spare_pid);
             updated_placements.push(mk_placement(lost, cand, Some(confirm.signature.clone())));
             jobs.push(ShardRepairJob {
@@ -1322,7 +1508,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
 
     let plan = fort_node::archive::RecoveryPlan {
         segment_id: seg_id, roots: shard_roots,
-        failed: (0..4).map(|i| (i as u16, sha3_256(&kps[i].pubkey))).collect(),
+        failed: (0..4).map(|i| (i as u16, derive_provider_id(&kps[i].pubkey))).collect(),
         detected_epoch: 12, deadline_epoch: 14,
         required_appeals: vec![fort_node::archive::RequiredAppeal {
             challenge_id, challenger_id: sha3_256(&challenger.pubkey), digest: appeal.digest(),

@@ -31,7 +31,11 @@ pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
             depth += 1;
         }
         ensure!(depth <= 480, "too many mapping indices");
-        let value_size = if ty.is_dynamic() { 32 } else { width(ty)? };
+        let value_size = if matches!(ty, Type::String | Type::Bytes) {
+            32
+        } else {
+            width(ty)?
+        };
         let len = if depth > 0 { 32 } else { value_size };
         if offset + len > 32 {
             slot += 1;

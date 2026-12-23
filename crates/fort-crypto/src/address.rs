@@ -44,18 +44,24 @@ impl Address {
     }
 
     pub fn from_bech32m(s: &str) -> Result<Self> {
-        let (hrp, data) = bech32::decode(s).context("invalid bech32m address")?;
-        if hrp.as_str() != FORT_ADDRESS_HRP {
+        let checked = bech32::primitives::decode::CheckedHrpstring::new::<Bech32m>(s)
+            .context("invalid bech32m address")?;
+        if checked.hrp().as_str() != FORT_ADDRESS_HRP {
             return Err(anyhow!(
                 "unexpected address HRP '{}', expected '{}'",
-                hrp.as_str(),
+                checked.hrp().as_str(),
                 FORT_ADDRESS_HRP
             ));
         }
+        let data: Vec<u8> = checked.byte_iter().collect();
         let arr: [u8; 32] = data
             .try_into()
             .map_err(|v: Vec<u8>| anyhow!("expected 32 address bytes, got {}", v.len()))?;
-        Ok(Self(arr))
+        let addr = Self(arr);
+        if addr.to_bech32m() != s {
+            return Err(anyhow!("non-canonical bech32m address encoding"));
+        }
+        Ok(addr)
     }
 
     pub fn to_hex(&self) -> String {

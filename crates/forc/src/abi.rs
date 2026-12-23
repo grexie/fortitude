@@ -67,36 +67,82 @@ pub fn public_getter_signature(sv: &StateVarDecl) -> (Vec<Type>, Type) {
 }
 
 /// Verifies that `contract` implements EVERY method declared in each base interface in `contract.bases`
-/// before advertising its FRC-165 interface ID (`[P1-07]`).
+/// with matching return types, compatible mutability, and known base declarations before advertising
+/// its FRC-165 interface ID (`[P1-07]`, `[FORC-M03]`).
 pub fn verify_interface_conformance(unit: &SourceUnit, contract: &ContractDecl) -> anyhow::Result<()> {
-    let mut implemented_sigs = std::collections::HashSet::new();
+    let mut implemented: std::collections::HashMap<String, (Option<Type>, Mutability)> =
+        std::collections::HashMap::new();
     // Auto-synthesized FRC-165
-    implemented_sigs.insert("supportsInterface(bytes4)".to_string());
+    implemented.insert(
+        "supportsInterface(bytes4)".to_string(),
+        (Some(Type::Bool), Mutability::View),
+    );
     for sv in &contract.state_vars {
         if sv.visibility == Visibility::Public {
-            let (keys, _) = public_getter_signature(sv);
-            implemented_sigs.insert(canonical_signature(&sv.name, &keys));
+            let (keys, ret) = public_getter_signature(sv);
+            implemented.insert(
+                canonical_signature(&sv.name, &keys),
+                (Some(ret), Mutability::View),
+            );
         }
     }
     for f in &contract.functions {
         if matches!(f.sig.visibility, Visibility::External | Visibility::Public) {
             let tys: Vec<Type> = f.sig.params.iter().map(|p| p.ty.clone()).collect();
-            implemented_sigs.insert(canonical_signature(&f.sig.name, &tys));
+            implemented.insert(
+                canonical_signature(&f.sig.name, &tys),
+                (f.sig.returns.clone(), f.sig.mutability.clone()),
+            );
         }
     }
     for base in &contract.bases {
-        if let Some(iface) = unit.interfaces.iter().find(|i| &i.name == base) {
-            for f in &iface.functions {
-                let tys: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
-                let sig = canonical_signature(&f.name, &tys);
-                if !implemented_sigs.contains(&sig) {
-                    anyhow::bail!(
-                        "contract `{}` declares `is {}` but does not implement `{}`",
-                        contract.name,
-                        base,
-                        sig
-                    );
-                }
+        let Some(iface) = unit.interfaces.iter().find(|i| &i.name == base) else {
+            anyhow::bail!(
+                "contract `{}` declares `is {}`, but interface `{}` is not declared",
+                contract.name,
+                base,
+                base
+            );
+        };
+        for f in &iface.functions {
+            let tys: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+            let sig = canonical_signature(&f.name, &tys);
+            let Some((impl_ret, impl_mut)) = implemented.get(&sig) else {
+                anyhow::bail!(
+                    "contract `{}` declares `is {}` but does not implement `{}`",
+                    contract.name,
+                    base,
+                    sig
+                );
+            };
+            if impl_ret != &f.returns {
+                anyhow::bail!(
+                    "contract `{}` method `{}` return type {:?} does not match interface `{}` return type {:?}",
+                    contract.name,
+                    sig,
+                    impl_ret,
+                    base,
+                    f.returns
+                );
+            }
+            let mut_ok = match f.mutability {
+                Mutability::Pure => *impl_mut == Mutability::Pure,
+                Mutability::View => matches!(impl_mut, Mutability::View | Mutability::Pure),
+                Mutability::Payable => *impl_mut == Mutability::Payable,
+                Mutability::Mutable => matches!(
+                    impl_mut,
+                    Mutability::Mutable | Mutability::View | Mutability::Pure
+                ),
+            };
+            if !mut_ok {
+                anyhow::bail!(
+                    "contract `{}` method `{}` mutability {:?} is incompatible with interface `{}` mutability {:?}",
+                    contract.name,
+                    sig,
+                    impl_mut,
+                    base,
+                    f.mutability
+                );
             }
         }
     }
@@ -123,6 +169,19 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
                     ty: p.ty.canonical_fip4(),
                 })
                 .collect(),
+            outputs: vec![],
+            mutability: "mutable".into(),
+        });
+    } else if contract.state_vars.iter().any(|sv| sv.init.is_some()) {
+        // Synthesized default constructor `init()` for state-var initializers (`[FORC-H04]`).
+        let sig = "init()".to_string();
+        let sel = fip4_selector(&sig);
+        entries.push(AbiEntry {
+            kind: "constructor".into(),
+            name: "init".into(),
+            signature: sig,
+            selector: format!("0x{}", hex::encode(sel)),
+            inputs: vec![],
             outputs: vec![],
             mutability: "mutable".into(),
         });

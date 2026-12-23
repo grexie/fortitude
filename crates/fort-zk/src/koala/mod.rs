@@ -15,31 +15,36 @@ pub use hash::{
     bytes32_to_koala_hashed, bytes32_to_koala_strict, hash_bytes_to_koala,
     hash_bytes_to_koala_bytes32, koala_asset_id_to_digest, koala_compute_note_commitment,
     koala_compute_note_commitment_bytes, koala_compute_nullifier, koala_compute_nullifier_bytes,
-    koala_compute_value_commitment, koala_compute_value_commitment_bytes, koala_derive_caller_tag,
+    koala_compute_value_commitment, koala_compute_value_commitment_bytes,
+    koala_compute_value_commitment_for_asset_bytes, koala_derive_caller_tag,
     koala_derive_caller_tag_bytes, koala_derive_spend_pk, koala_derive_spend_pk_bytes,
     koala_derive_stealth_pk_hash, koala_derive_stealth_pk_hash_bytes, koala_derive_stealth_tweak,
     koala_digest_to_bytes32, koala_empty_note_tree_root_bytes, koala_empty_subtree_hashes,
     koala_merkle_hash_bytes32, koala_merkle_hash_bytes32_strict, koala_tag_salt_to_digest,
     koala_target_contract_to_digest, limbs5_pad8, limbs5_to_u128, p2_merkle, p2_sponge,
-    poseidon2_16_permute, u128_to_limbs5, KoalaDigest, DOM_BYTES_HASH, DOM_CALLER_TAG,
-    DOM_NOTE_CM, DOM_NULLIFIER, DOM_SPEND_PK, DOM_STEALTH_PK, DOM_TAG_CTX, DOM_VAL_CM,
-    KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
+    poseidon2_16_permute, try_koala_compute_note_commitment_bytes,
+    try_koala_compute_nullifier_bytes, try_koala_derive_stealth_pk_hash_bytes, u128_to_limbs5,
+    KoalaDigest, DOM_BYTES_HASH, DOM_CALLER_TAG, DOM_NOTE_CM, DOM_NULLIFIER, DOM_SPEND_PK,
+    DOM_STEALTH_PK, DOM_TAG_CTX, DOM_VAL_CM, KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
 };
 pub use prover::{
     decode_koala_leaf_proof, encode_koala_leaf_proof, koala_leaf_preprocessed_vk,
     koala_leaf_verifier_id, make_leaf_config, prove_koala_shielded_leaf,
-    verify_koala_shielded_leaf, LeafCfg, LeafProof, KOALA_LEAF_MAGIC, MAX_KOALA_LEAF_BYTES,
+    verify_koala_shielded_leaf, ChaCha12Rng, LeafCfg, LeafProof, KOALA_LEAF_MAGIC,
+    LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP, LEAF_NUM_QUERIES, LEAF_POW_BITS, MAX_KOALA_LEAF_BYTES,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use agg::{
     aggregate_koala_batch, benchmark_koala_1024_stages, benchmark_l1_worker_loop,
-    compute_batch_statements_root, compute_outer_statement, decode_koala_descriptor,
-    decode_outer_seal, descriptor_verifier_id, encode_koala_descriptor, encode_outer_seal,
-    hash_leaf_statement_native, hash_node_native, make_out_cfg, verify_koala_batch_seal,
-    BatchTreeShape, ColdOuterSealVerifier, KoalaBatchSeal, KoalaStageEconomics, OuterSealProof,
-    OuterSealVerifier,
-    DESC_WIRE_MAGIC, MAX_DESCRIPTOR_BYTES, MAX_OUTER_SEAL_BYTES, SEAL_WIRE_MAGIC,
+    compute_batch_statements_root, compute_outer_statement, decode_host_stark_seal_public_inputs,
+    decode_koala_descriptor, decode_outer_seal, descriptor_verifier_id,
+    encode_host_stark_seal_public_inputs, encode_koala_descriptor, encode_outer_seal,
+    get_or_decode_koala_descriptor, hash_leaf_statement_native, hash_node_native, make_out_cfg,
+    verify_koala_batch_seal, BatchTreeShape, ColdOuterSealVerifier, KoalaBatchSeal,
+    KoalaStageEconomics, OuterSealProof, OuterSealVerifier, DESC_WIRE_MAGIC, MAX_DESCRIPTOR_BYTES,
+    MAX_OUTER_SEAL_BYTES, OUTER_COMMIT_POW_BITS, OUTER_LOG_BLOWUP, OUTER_NUM_QUERIES,
+    OUTER_POW_BITS, SEAL_WIRE_MAGIC, STMT_WIRE_MAGIC,
 };
 
 /// Detected CPU SIMD vectorization profile for Proof Network aggregation workers (AVX-512 / AVX2 / NEON).
@@ -116,11 +121,11 @@ pub fn detect_cpu_simd() -> CpuSimdInfo {
 /// Supports:
 /// 1. Built-in `koala_leaf_verifier_id()`: verifies a canonical `FTKOAL01` `FortV05KoalaAir` proof
 ///    against 364-byte (`91 × u32 LE`) public inputs.
-/// 2. Compact `FTDESC01` outer batch seals: when `public_inputs` is a compact `FTDESC01` descriptor
-///    whose `descriptor_verifier_id` matches `verifier_id`, and `proof` is a `postcard`-encoded
-///    `KoalaBatchSeal`, cold-verifies the outer `BLAKE3-256` seal directly!
-/// 3. Self-contained registered descriptors (native targets): callers may also verify via
-///    `verify_host_stark_with_descriptor`.
+/// 2. Statement-bound `FTSTMT01` outer batch seals (native targets): `public_inputs` MUST be a
+///    canonical `FTSTMT01` envelope binding `(desc, chain_id, batch_size, statements_root,
+///    context_hash, prover_payout)` whose embedded `FTDESC01` descriptor hashes to `verifier_id`,
+///    and `proof` MUST be a canonical `postcard`-encoded `KoalaBatchSeal` (<= `MAX_OUTER_SEAL_BYTES + 256`)
+///    matching every expected statement field. Raw unbound `FTDESC01` payloads are rejected (`ZK-C01`).
 pub fn verify_host_stark(verifier_id: &[u8; 32], proof: &[u8], public_inputs: &[u8]) -> bool {
     if *verifier_id == koala_leaf_verifier_id() {
         let Ok(pub_in) = KoalaPublic::from_bytes(public_inputs) else {
@@ -130,16 +135,44 @@ pub fn verify_host_stark(verifier_id: &[u8; 32], proof: &[u8], public_inputs: &[
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if public_inputs.starts_with(DESC_WIRE_MAGIC)
-            && descriptor_verifier_id(public_inputs) == *verifier_id
-        {
-            let Ok(seal) = postcard::from_bytes::<KoalaBatchSeal>(proof) else {
-                return false;
-            };
-            return verify_koala_batch_seal(public_inputs, &seal).is_ok();
+        if proof.is_empty() || proof.len() > MAX_OUTER_SEAL_BYTES + 256 {
+            return false;
         }
+        if !public_inputs.starts_with(STMT_WIRE_MAGIC) {
+            return false;
+        }
+        let Ok((desc, chain_id, batch_size, statements_root, context_hash, prover_payout)) =
+            decode_host_stark_seal_public_inputs(public_inputs)
+        else {
+            return false;
+        };
+        if descriptor_verifier_id(desc) != *verifier_id {
+            return false;
+        }
+        let Ok(seal) = postcard::from_bytes::<KoalaBatchSeal>(proof) else {
+            return false;
+        };
+        let Ok(canonical_proof) = postcard::to_allocvec(&seal) else {
+            return false;
+        };
+        if canonical_proof.as_slice() != proof {
+            return false;
+        }
+        if seal.verifier_id != *verifier_id
+            || seal.chain_id != chain_id
+            || seal.batch_size != batch_size
+            || seal.statements_root != statements_root
+            || seal.context_hash != context_hash
+            || seal.prover_payout != prover_payout
+        {
+            return false;
+        }
+        return verify_koala_batch_seal(desc, &seal).is_ok();
     }
-    false
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -331,9 +364,41 @@ mod tests {
         assert!(desc.len() <= MAX_DESCRIPTOR_BYTES);
         verify_koala_batch_seal(&desc, &seal).expect("cold descriptor verification must pass");
 
-        // FIP-114 host verify_stark works directly on the compact outer seal too!
+        // FIP-114 host verify_stark requires statement-bound FTSTMT01 envelope (rejects raw FTDESC01)!
         let seal_wire = postcard::to_allocvec(&seal).unwrap();
-        assert!(verify_host_stark(&seal.verifier_id, &seal_wire, &desc));
+        assert!(
+            !verify_host_stark(&seal.verifier_id, &seal_wire, &desc),
+            "raw unbound FTDESC01 MUST be rejected by verify_host_stark"
+        );
+        let stmt_env = encode_host_stark_seal_public_inputs(
+            &desc,
+            seal.chain_id,
+            seal.batch_size,
+            seal.statements_root,
+            seal.context_hash,
+            seal.prover_payout,
+        )
+        .unwrap();
+        assert!(verify_host_stark(&seal.verifier_id, &seal_wire, &stmt_env));
+
+        // Non-canonical trailing byte on seal_wire MUST be rejected!
+        let mut trailing_seal = seal_wire.clone();
+        trailing_seal.push(0x00);
+        assert!(!verify_host_stark(&seal.verifier_id, &trailing_seal, &stmt_env));
+
+        // Statement mismatch in FTSTMT01 envelope MUST be rejected!
+        let mut bad_root = seal.statements_root;
+        bad_root[0] ^= 0x01;
+        let bad_stmt_env = encode_host_stark_seal_public_inputs(
+            &desc,
+            seal.chain_id,
+            seal.batch_size,
+            bad_root,
+            seal.context_hash,
+            seal.prover_payout,
+        )
+        .unwrap();
+        assert!(!verify_host_stark(&seal.verifier_id, &seal_wire, &bad_stmt_env));
 
         // Anti-front-running check: swapping prover_payout MUST fail verification!
         let mut stolen = seal.clone();
@@ -344,5 +409,64 @@ mod tests {
         let mut bad_ctx = seal.clone();
         bad_ctx.context_hash[0] ^= 0x01;
         assert!(verify_koala_batch_seal(&desc, &bad_ctx).is_err());
+
+        // Cold verifier cache returns the same Arc on repeated lookups (ZK-M05)
+        let (_, _, v1) = get_or_decode_koala_descriptor(&desc).unwrap();
+        let (_, _, v2) = get_or_decode_koala_descriptor(&desc).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&v1, &v2));
+
+        println!(
+            "V051_IDS leaf_vid={} compact2_seal_vid={} leaf_bytes={} seal_bytes={} desc_bytes={}",
+            hex::encode(koala_leaf_verifier_id()),
+            hex::encode(seal.verifier_id),
+            pf0.len(),
+            seal.seal_bytes.len(),
+            desc.len()
+        );
+    }
+
+    #[test]
+    fn koala_audit_checks_zero_seed_duplicate_nf_strict_hash_and_chacha12() {
+        use rand::{SeedableRng, TryRng};
+
+        // 1. Portable ChaCha12Rng determinism & RFC 8439 sanity
+        let mut r1 = ChaCha12Rng::from_seed([0x42; 32]);
+        let mut r2 = ChaCha12Rng::from_seed([0x42; 32]);
+        let mut r3 = ChaCha12Rng::from_seed([0x43; 32]);
+        let mut b1 = [0u8; 128];
+        let mut b2 = [0u8; 128];
+        let mut b3 = [0u8; 128];
+        r1.try_fill_bytes(&mut b1).unwrap();
+        r2.try_fill_bytes(&mut b2).unwrap();
+        r3.try_fill_bytes(&mut b3).unwrap();
+        assert_eq!(b1, b2);
+        assert_ne!(b1, b3);
+        assert_ne!(b1, [0u8; 128]);
+
+        // 2. Zero zk_seed MUST be rejected by prove_koala_shielded_leaf (ZK-H03)
+        let (w_pay, p_pay) = make_tx(5, false);
+        assert!(prove_koala_shielded_leaf(&w_pay, &p_pay, [0u8; 32]).is_err());
+
+        // 3. Duplicate nullifiers (nf0 == nf1) MUST be rejected by validate & verify
+        let mut dup_pub = p_pay.clone();
+        dup_pub.nf1 = dup_pub.nf0;
+        assert!(validate_koala_witness(&w_pay, &dup_pub).is_err());
+        let valid_pf = prove_koala_shielded_leaf(&w_pay, &p_pay, [0x55; 32]).unwrap();
+        assert!(verify_koala_shielded_leaf(&valid_pf, &dup_pub).is_err());
+
+        // 4. Strict hash helpers reject non-canonical KoalaBear inputs (>= KOALABEAR_MODULUS)
+        let mut bad_bytes = [0u8; 32];
+        bad_bytes[0..4].copy_from_slice(&KOALABEAR_MODULUS.to_le_bytes());
+        assert!(try_koala_derive_stealth_pk_hash_bytes(&bad_bytes, &[1; 32], &[2; 32]).is_err());
+        assert!(try_koala_compute_note_commitment_bytes(10, &bad_bytes, &[0; 32], &[2; 32]).is_err());
+        assert!(try_koala_compute_nullifier_bytes(&[1; 32], &bad_bytes).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore]
+    fn batch1024_stage_economics_and_verifier_id() {
+        let econ = benchmark_koala_1024_stages().expect("batch1024 4-level recursion must succeed");
+        println!("BATCH1024_ECON={}", serde_json::to_string(&econ).unwrap());
     }
 }

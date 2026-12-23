@@ -170,6 +170,34 @@ pub fn epoch_ceiling(
     hourly.min(remaining_headroom)
 }
 
+/// Hard per-seal proof weight cap preventing `saturating_mul` pro-rata distortion (`[NODE-L01]`).
+pub const MAX_SEAL_VERIFIED_PROOF_WEIGHT: u64 = 1_000_000;
+
+/// Exact overflow-free `floor(a * b / denom)` for `u128` operands.
+#[inline]
+fn mul_div_floor_u128(a: u128, b: u128, denom: u128) -> u128 {
+    if denom == 0 || a == 0 || b == 0 {
+        return 0;
+    }
+    if let Some(prod) = a.checked_mul(b) {
+        return prod / denom;
+    }
+    // Split `a = q * denom + r` so `a * b / denom = q * b + floor(r * b / denom)`.
+    let q = a / denom;
+    let r = a % denom;
+    let term1 = q.saturating_mul(b);
+    let term2 = match r.checked_mul(b) {
+        Some(rb) => rb / denom,
+        None => {
+            // `r < denom`; split `b = qb * denom + rb`
+            let qb = b / denom;
+            let rb = b % denom;
+            r.saturating_mul(qb).saturating_add(r.saturating_mul(rb) / denom)
+        }
+    };
+    term1.saturating_add(term2)
+}
+
 /// Verified non-duplicate batch seal credit submitted for an epoch (`FIP-110`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedSealWork {
@@ -252,7 +280,8 @@ pub fn compute_five_pillar_emission(
     };
 
     // Deduplicate batch seals by `batch_id` (first canonical winning seal per batch earns credit;
-    // duplicate or zero-weight seals earn 0).
+    // duplicate or zero-weight seals earn 0). Cap per-seal weight to `MAX_SEAL_VERIFIED_PROOF_WEIGHT`
+    // (`[NODE-L01]`) so extreme weights can never distort pro-rata division via `saturating_mul`.
     let mut seen_batches = BTreeSet::new();
     let mut canonical_seals = Vec::new();
     let mut total_weight: u128 = 0;
@@ -260,8 +289,9 @@ pub fn compute_five_pillar_emission(
         if seal.verified_proof_weight == 0 || !seen_batches.insert(seal.batch_id) {
             continue;
         }
-        total_weight = total_weight.saturating_add(u128::from(seal.verified_proof_weight));
-        canonical_seals.push(seal);
+        let capped_w = seal.verified_proof_weight.min(MAX_SEAL_VERIFIED_PROOF_WEIGHT);
+        total_weight = total_weight.saturating_add(u128::from(capped_w));
+        canonical_seals.push((seal, capped_w));
     }
 
     let proof_pillar_cap = ceiling * PILLAR_PROOF_NETWORK_BPS / BPS_DENOMINATOR;
@@ -275,11 +305,9 @@ pub fn compute_five_pillar_emission(
     let mut proof_network_payouts = Vec::with_capacity(canonical_seals.len());
     let mut proof_network_share: u128 = 0;
     if total_weight > 0 && useful_work_budget > 0 {
-        for seal in canonical_seals {
-            // Exact integer floor share per canonical seal (remainder stays unminted!)
-            let share = useful_work_budget
-                .saturating_mul(u128::from(seal.verified_proof_weight))
-                / total_weight;
+        for (seal, capped_w) in canonical_seals {
+            // Exact integer floor share per canonical seal without intermediate overflow (remainder stays unminted!)
+            let share = mul_div_floor_u128(useful_work_budget, u128::from(capped_w), total_weight);
             if share > 0 {
                 proof_network_share = proof_network_share.saturating_add(share);
                 proof_network_payouts.push((seal.batch_id, seal.prover_payout, share));
@@ -730,5 +758,34 @@ mod tests {
         .unwrap();
         assert_eq!(q4.prover_fee_escrow, q1.prover_fee_escrow * 4);
         assert_eq!(q1.total, TRANSFER + PROVER_FEE_PER_WEIGHT + 5);
+    }
+
+    #[test]
+    fn node_l01_pro_rata_caps_extreme_proof_weight_without_overflow_distortion() {
+        let out = compute_five_pillar_emission(
+            0,
+            0,
+            0,
+            &EpochParticipation {
+                accepted_batch_seals: vec![
+                    VerifiedSealWork {
+                        batch_id: [1u8; 32],
+                        prover_payout: [0x11; 32],
+                        verified_proof_weight: u64::MAX,
+                    },
+                    VerifiedSealWork {
+                        batch_id: [2u8; 32],
+                        prover_payout: [0x22; 32],
+                        verified_proof_weight: MAX_SEAL_VERIFIED_PROOF_WEIGHT,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        // Both seals are capped at MAX_SEAL_VERIFIED_PROOF_WEIGHT -> equal 50/50 split!
+        assert_eq!(out.unique_verified_proof_weight, 2 * u128::from(MAX_SEAL_VERIFIED_PROOF_WEIGHT));
+        assert_eq!(out.proof_network_payouts.len(), 2);
+        assert_eq!(out.proof_network_payouts[0].2, out.proof_network_payouts[1].2);
+        assert_eq!(out.total_accrued + out.unminted_remainder, out.epoch_ceiling);
     }
 }

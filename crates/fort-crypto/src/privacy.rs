@@ -1,16 +1,16 @@
-//! Post-Quantum Privacy & Unlinkable Shielded Transactions for Fortitude (FORT) v0.3.0.
+//! Post-Quantum Privacy & Unlinkable Shielded Transactions for Fortitude (FORT) v0.5.1.
 //!
-//! Design guarantees (cryptographically enforced by `fort-zk` Winterfell PQ FRI ZK-STARK):
-//! 1. **Private Balances & Amounts:** Funds live in shielded Rescue-Prime (`Rp64_256`) note commitments
-//!    over the Goldilocks prime field (`p = 2^64 - 2^32 + 1`), verified with 128-bit bit-decomposition
-//!    range proofs and exact integer value conservation.
+//! Design guarantees (cryptographically enforced by `fort-zk` Plonky3 KoalaBear + Poseidon2 FRI ZK-STARK):
+//! 1. **Private Balances & Amounts:** Funds live in shielded Poseidon2-16 note commitments over
+//!    the KoalaBear prime field (`p = 2^31 - 2^24 + 1`), verified with 128-bit bit-decomposition
+//!    range proofs (4×26-bit + 1×24-bit limbs) and exact integer value conservation.
 //! 2. **Zero Recipient Correlation:** Every output uses a fresh ML-KEM-768 encapsulation to derive
 //!    a one-time `stealth_pk_hash` and fixed-size encrypted note (`EncryptedNote`). No static
 //!    recipient address or static view tag ever appears on-chain; two transactions to the same or
 //!    different users are statistically indistinguishable.
-//! 3. **Zero Sender Correlation:** Spending publishes only 2 unlinkable nullifiers (canonical 2-in/2-out
-//!    shape hiding real input arity) against a historical depth-20 `note_root` anchor, proven in
-//!    zero knowledge with 536 rows of statistical ZK blinding and zero trusted setup.
+//! 3. **Zero Sender Correlation:** Spending publishes only 2 distinct unlinkable nullifiers
+//!    (canonical 2-in/2-out shape hiding real input arity) against a historical depth-20 `note_root`
+//!    anchor, proven in zero knowledge with `HidingFriPcs` + `MerkleTreeHidingMmcs` and zero trusted setup.
 //! 4. **Unforgeable Anonymous Contract Calls:** Smart contracts only ever see a STARK-proven 32-byte
 //!    `caller_tag` derived from the user's private `spend_key` and a hiding `attached_value_commitment`
 //!    — never the user's real `fort1...` address or persistent ML-DSA-65 public key.
@@ -30,14 +30,16 @@ use fort_zk::koala::{
     koala_derive_stealth_pk_hash_bytes as derive_stealth_pk_hash_bytes,
     koala_derive_stealth_tweak, koala_digest_to_bytes32, koala_empty_subtree_hashes,
     koala_merkle_hash_bytes32 as merkle_hash_bytes32, koala_tag_salt_to_digest,
-    koala_target_contract_to_digest, prove_koala_shielded_leaf, u128_to_limbs5,
-    verify_koala_shielded_leaf, KoalaDigest, KoalaOutputNote, KoalaPublic, KoalaSpendInput,
-    KoalaWitness, KOALA_TREE_DEPTH as SHIELDED_TREE_DEPTH,
+    koala_target_contract_to_digest, prove_koala_shielded_leaf,
+    try_koala_derive_stealth_pk_hash_bytes, u128_to_limbs5, verify_koala_shielded_leaf,
+    KoalaDigest, KoalaOutputNote, KoalaPublic, KoalaSpendInput, KoalaWitness,
+    KOALA_TREE_DEPTH as SHIELDED_TREE_DEPTH,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use zeroize::Zeroize;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const NATIVE_FORT_ASSET_ID: [u8; 32] = [0u8; 32];
 /// Canonical fixed shielded arity (`2` inputs / `2` outputs) so 1-in/1-out, 1-in/2-out,
@@ -46,9 +48,10 @@ pub const CANONICAL_MIN_OUTPUTS: usize = 2;
 pub const CANONICAL_SHIELDED_INPUTS: usize = 2;
 /// Fixed plaintext note payload size: value(16) + asset_id(32) + blinding(32) + memo(64) = 144 bytes.
 pub const FIXED_NOTE_PLAINTEXT_LEN: usize = 16 + 32 + 32 + 64;
-/// Shielded proof wire version for Fortitude v0.5.0 KoalaBear + Poseidon2 Plonky3 FRI ZK-STARK.
+/// Shielded proof wire version for Fortitude v0.5.1 KoalaBear + Poseidon2 Plonky3 FRI ZK-STARK.
 pub const SHIELDED_STARK_PROOF_VERSION: u8 = 3;
 
+const ENC_NOTE_SINGLE_DOMAIN: &[u8] = b"fort:enc-note:v1:";
 const ENC_NOTES_HASH_DOMAIN: &[u8] = b"fort:enc-notes:v1:";
 const ETAG_DOMAIN: &[u8] = b"fort:etag:v1:";
 const ENC_KEY_DOMAIN: &[u8] = b"fort:enc:v1:";
@@ -62,13 +65,13 @@ const PROOF_CHALLENGE_DOMAIN: &[u8] = b"fort:zk:fs:v2:";
 pub struct ShieldedPaymentAddress {
     /// Human-readable Bech32m identifier derived from `(spend_pk || viewing_ek)` (never placed on-chain!).
     pub display_id: Address,
-    /// Public spending commitment `Rp64_256(CAP_SPEND_PK, spend_key)` bound into stealth notes.
+    /// Public spending commitment `P2Sponge(DOM_SPEND_PK, spend_key)` bound into stealth notes.
     pub spend_pk: [u8; 32],
     /// ML-KEM-768 encapsulation key used by senders to seal private notes.
     pub viewing_ek: Vec<u8>,
 }
 
-/// Computes the canonical Goldilocks/Rescue-Prime public spending commitment from a 32-byte `spend_key`.
+/// Computes the canonical KoalaBear/Poseidon2 public spending commitment from a 32-byte `spend_key`.
 pub fn derive_spend_pk(spend_key: &[u8; 32]) -> [u8; 32] {
     derive_spend_pk_bytes(spend_key)
 }
@@ -113,7 +116,7 @@ impl ShieldedWallet {
 
     /// Deterministically creates a wallet from a 32-byte master seed (useful for tests/recovery/faucet).
     pub fn from_master_seed(master: &[u8; 32]) -> Result<Self> {
-        let expanded = shake256_xof(master, 32 + 64 + 32);
+        let expanded = Zeroizing::new(shake256_xof(master, 32 + 64 + 32));
         let spend_key: [u8; 32] = expanded[0..32].try_into().unwrap();
         let viewing_key = KemKeypair::from_seed(&expanded[32..96])?;
         let identity_key = PqKeypair::from_seed(SigAlg::MlDsa65, &expanded[96..128])?;
@@ -250,12 +253,12 @@ impl NoteScanner {
 }
 
 /// Plaintext shielded note (strictly off-chain private witness: only visible to sender during
-/// creation and recipient after ML-KEM-768 decryption).
+/// creation and recipient after ML-KEM-768 decryption; zeroized automatically on drop).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedNote {
     /// Amount in smallest indivisible base units (`u128`, integer-only).
     pub value: u128,
-    /// Fresh one-time Rescue-Prime stealth owner hash derived from `(spend_pk, shared_secret, blinding)`.
+    /// Fresh one-time Poseidon2 stealth owner hash derived from `(spend_pk, shared_secret, blinding)`.
     pub stealth_pk_hash: [u8; 32],
     /// Asset identifier (`NATIVE_FORT_ASSET_ID` = all-zero for native `FORT`).
     pub asset_id: [u8; 32],
@@ -269,8 +272,17 @@ pub struct ShieldedNote {
     pub shared_secret: [u8; 32],
 }
 
+impl Drop for ShieldedNote {
+    fn drop(&mut self) {
+        self.value.zeroize();
+        self.blinding.zeroize();
+        self.memo.zeroize();
+        self.shared_secret.zeroize();
+    }
+}
+
 impl ShieldedNote {
-    /// Computes the canonical algebraic Rescue-Prime (`Rp64_256`) note commitment.
+    /// Computes the canonical algebraic KoalaBear/Poseidon2 note commitment.
     pub fn commitment(&self) -> [u8; 32] {
         compute_note_commitment(
             self.value,
@@ -280,13 +292,13 @@ impl ShieldedNote {
         )
     }
 
-    /// Computes the unlinkable Rescue-Prime nullifier that marks this note spent without revealing `commitment`.
+    /// Computes the unlinkable Poseidon2 nullifier that marks this note spent without revealing `commitment`.
     pub fn nullifier(&self, spend_key: &[u8; 32]) -> [u8; 32] {
         compute_nullifier_bytes(spend_key, &self.commitment())
     }
 }
 
-/// Pure function computing canonical Rescue-Prime note commitment over Goldilocks.
+/// Pure function computing canonical KoalaBear/Poseidon2 note commitment.
 pub fn compute_note_commitment(
     value: u128,
     stealth_pk_hash: &[u8; 32],
@@ -296,28 +308,30 @@ pub fn compute_note_commitment(
     compute_note_commitment_bytes(value, stealth_pk_hash, asset_id, blinding)
 }
 
-/// Computes a hiding Rescue-Prime commitment to an attached contract call value.
+/// Computes a hiding KoalaBear/Poseidon2 commitment to an attached contract call value.
 pub fn compute_value_commitment(value: u128, blinding: &[u8; 32]) -> [u8; 32] {
     compute_value_commitment_bytes(value, blinding)
 }
 
 fn derive_ephemeral_tag(shared_secret: &[u8; 32]) -> [u8; 4] {
-    let mut buf = Vec::with_capacity(ETAG_DOMAIN.len() + 32);
+    let mut buf = Zeroizing::new(Vec::with_capacity(ETAG_DOMAIN.len() + 32));
     buf.extend_from_slice(ETAG_DOMAIN);
     buf.extend_from_slice(shared_secret);
     let h = sha3_256(&buf);
     [h[0], h[1], h[2], h[3]]
 }
 
-fn derive_keystream(shared_secret: &[u8; 32], len: usize) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(ENC_KEY_DOMAIN.len() + 32);
+fn derive_keystream(shared_secret: &[u8; 32], len: usize) -> Zeroizing<Vec<u8>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(ENC_KEY_DOMAIN.len() + 32));
     buf.extend_from_slice(ENC_KEY_DOMAIN);
     buf.extend_from_slice(shared_secret);
-    shake256_xof(&buf, len)
+    Zeroizing::new(shake256_xof(&buf, len))
 }
 
 fn compute_note_mac(shared_secret: &[u8; 32], kem_ct: &[u8], ciphertext: &[u8]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(MAC_DOMAIN.len() + 32 + kem_ct.len() + ciphertext.len());
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        MAC_DOMAIN.len() + 32 + kem_ct.len() + ciphertext.len(),
+    ));
     buf.extend_from_slice(MAC_DOMAIN);
     buf.extend_from_slice(shared_secret);
     buf.extend_from_slice(kem_ct);
@@ -344,24 +358,34 @@ pub struct EncryptedNote {
 
 impl EncryptedNote {
     /// Seals a new shielded note for `recipient` using a fresh ML-KEM-768 encapsulation
-    /// cryptographically bound to `recipient.spend_pk`.
+    /// cryptographically bound to `recipient.spend_pk` (strictly requires canonical KoalaBear `spend_pk`
+    /// and `memo.len() <= 64`, `ZK-H01`).
     pub fn seal(
         recipient: &ShieldedPaymentAddress,
         value: u128,
         asset_id: [u8; 32],
         memo: &[u8],
     ) -> Result<(ShieldedNote, Self)> {
+        let _ = bytes32_to_koala_strict(&recipient.spend_pk)
+            .map_err(|e| anyhow!("cannot seal note to non-KoalaBear spend_pk: {e}"))?;
+        if memo.len() > 64 {
+            bail!(
+                "encrypted note memo length {} exceeds 64-byte maximum",
+                memo.len()
+            );
+        }
         let (kem_ciphertext, shared_secret) = KemKeypair::encapsulate(&recipient.viewing_ek)?;
-        let blinding = random_bytes::<32>()?;
-        Ok(Self::seal_with_shared_secret(
+        let shared_secret = Zeroizing::new(shared_secret);
+        let blinding = Zeroizing::new(random_bytes::<32>()?);
+        Self::seal_with_shared_secret(
             recipient,
             value,
             asset_id,
             memo,
             kem_ciphertext,
-            shared_secret,
-            blinding,
-        ))
+            *shared_secret,
+            *blinding,
+        )
     }
 
     /// Deterministically seals a shielded note from explicit consensus-derived `(kem_seed, blinding)`
@@ -375,17 +399,27 @@ impl EncryptedNote {
         kem_seed: &[u8; 32],
         blinding: [u8; 32],
     ) -> Result<(ShieldedNote, Self)> {
+        let _ = bytes32_to_koala_strict(&recipient.spend_pk)
+            .map_err(|e| anyhow!("cannot seal note to non-KoalaBear spend_pk: {e}"))?;
+        if memo.len() > 64 {
+            bail!(
+                "encrypted note memo length {} exceeds 64-byte maximum",
+                memo.len()
+            );
+        }
         let (kem_ciphertext, shared_secret) =
             KemKeypair::encapsulate_deterministic(&recipient.viewing_ek, kem_seed)?;
-        Ok(Self::seal_with_shared_secret(
+        let shared_secret = Zeroizing::new(shared_secret);
+        let blinding = Zeroizing::new(blinding);
+        Self::seal_with_shared_secret(
             recipient,
             value,
             asset_id,
             memo,
             kem_ciphertext,
-            shared_secret,
-            blinding,
-        ))
+            *shared_secret,
+            *blinding,
+        )
     }
 
     fn seal_with_shared_secret(
@@ -396,19 +430,19 @@ impl EncryptedNote {
         kem_ciphertext: Vec<u8>,
         shared_secret: [u8; 32],
         blinding: [u8; 32],
-    ) -> (ShieldedNote, Self) {
+    ) -> Result<(ShieldedNote, Self)> {
         let stealth_pk_hash =
-            derive_stealth_pk_hash_bytes(&recipient.spend_pk, &shared_secret, &blinding);
+            try_koala_derive_stealth_pk_hash_bytes(&recipient.spend_pk, &shared_secret, &blinding)
+                .map_err(|e| anyhow!("invalid recipient spend_pk: {e}"))?;
 
-        let mut padded_memo = [0u8; 64];
-        let copy_len = memo.len().min(64);
-        padded_memo[..copy_len].copy_from_slice(&memo[..copy_len]);
+        let mut padded_memo = Zeroizing::new([0u8; 64]);
+        padded_memo[..memo.len()].copy_from_slice(memo);
 
-        let mut plaintext = Vec::with_capacity(FIXED_NOTE_PLAINTEXT_LEN);
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(FIXED_NOTE_PLAINTEXT_LEN));
         plaintext.extend_from_slice(&value.to_le_bytes());
         plaintext.extend_from_slice(&asset_id);
         plaintext.extend_from_slice(&blinding);
-        plaintext.extend_from_slice(&padded_memo);
+        plaintext.extend_from_slice(&*padded_memo);
         debug_assert_eq!(plaintext.len(), FIXED_NOTE_PLAINTEXT_LEN);
 
         let keystream = derive_keystream(&shared_secret, FIXED_NOTE_PLAINTEXT_LEN);
@@ -429,7 +463,7 @@ impl EncryptedNote {
             shared_secret,
         };
 
-        (
+        Ok((
             note,
             Self {
                 kem_ciphertext,
@@ -437,14 +471,15 @@ impl EncryptedNote {
                 ciphertext,
                 mac,
             },
-        )
+        ))
     }
 
     /// Creates an indistinguishable zero-value decoy/padding note encrypted to a fresh throwaway
     /// ML-KEM-768 key so transaction output arity never leaks recipient count.
     pub fn seal_decoy() -> Result<(ShieldedNote, Self)> {
         let throwaway = KemKeypair::generate()?;
-        let dummy_spend_pk = derive_spend_pk(&random_bytes::<32>()?);
+        let dummy_sk = Zeroizing::new(random_bytes::<32>()?);
+        let dummy_spend_pk = derive_spend_pk(&dummy_sk);
         let dummy_addr = ShieldedPaymentAddress {
             display_id: Address::ZERO,
             spend_pk: dummy_spend_pk,
@@ -453,12 +488,18 @@ impl EncryptedNote {
         Self::seal(&dummy_addr, 0, NATIVE_FORT_ASSET_ID, &[])
     }
 
-    /// Computes a canonical binary digest over an encrypted note envelope (prevents relayer malleability).
+    /// Computes a canonical binary digest over a single encrypted note envelope (prevents relayer malleability).
     pub fn canonical_hash(&self) -> [u8; 32] {
         let mut buf = Vec::with_capacity(
-            ENC_NOTES_HASH_DOMAIN.len() + 4 + self.kem_ciphertext.len() + 4 + 4 + self.ciphertext.len() + 32,
+            ENC_NOTE_SINGLE_DOMAIN.len()
+                + 4
+                + self.kem_ciphertext.len()
+                + 4
+                + 4
+                + self.ciphertext.len()
+                + 32,
         );
-        buf.extend_from_slice(ENC_NOTES_HASH_DOMAIN);
+        buf.extend_from_slice(ENC_NOTE_SINGLE_DOMAIN);
         buf.extend_from_slice(&(self.kem_ciphertext.len() as u32).to_le_bytes());
         buf.extend_from_slice(&self.kem_ciphertext);
         buf.extend_from_slice(&self.ephemeral_tag);
@@ -475,7 +516,7 @@ impl EncryptedNote {
         spend_pk: &[u8; 32],
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
-        let shared_secret = viewing_key.decapsulate(&self.kem_ciphertext).ok()?;
+        let shared_secret = Zeroizing::new(viewing_key.decapsulate(&self.kem_ciphertext).ok()?);
         self.try_open_with_shared_secret(&shared_secret, spend_pk, expected_commitment)
     }
 
@@ -486,7 +527,7 @@ impl EncryptedNote {
         spend_pk: &[u8; 32],
         expected_commitment: &[u8; 32],
     ) -> Option<ShieldedNote> {
-        let shared_secret = decapsulator.decapsulate(&self.kem_ciphertext).ok()?;
+        let shared_secret = Zeroizing::new(decapsulator.decapsulate(&self.kem_ciphertext).ok()?);
         self.try_open_with_shared_secret(&shared_secret, spend_pk, expected_commitment)
     }
 
@@ -499,27 +540,30 @@ impl EncryptedNote {
         if self.ciphertext.len() != FIXED_NOTE_PLAINTEXT_LEN {
             return None;
         }
-        if derive_ephemeral_tag(shared_secret) != self.ephemeral_tag {
-            return None;
-        }
-        if compute_note_mac(shared_secret, &self.kem_ciphertext, &self.ciphertext) != self.mac {
+        // Evaluate BOTH tag and MAC in constant time before branching to prevent timing side channels.
+        let tag_ok = derive_ephemeral_tag(shared_secret).ct_eq(&self.ephemeral_tag);
+        let mac_ok = compute_note_mac(shared_secret, &self.kem_ciphertext, &self.ciphertext)
+            .ct_eq(&self.mac);
+        if !bool::from(tag_ok & mac_ok) {
             return None;
         }
 
         let keystream = derive_keystream(shared_secret, FIXED_NOTE_PLAINTEXT_LEN);
-        let plaintext: Vec<u8> = self
-            .ciphertext
-            .iter()
-            .zip(keystream.iter())
-            .map(|(c, k)| c ^ k)
-            .collect();
+        let plaintext = Zeroizing::new(
+            self.ciphertext
+                .iter()
+                .zip(keystream.iter())
+                .map(|(c, k)| c ^ k)
+                .collect::<Vec<u8>>(),
+        );
 
         let value = u128::from_le_bytes(plaintext[0..16].try_into().ok()?);
         let asset_id: [u8; 32] = plaintext[16..48].try_into().ok()?;
         let blinding: [u8; 32] = plaintext[48..80].try_into().ok()?;
         let memo = plaintext[80..144].to_vec();
 
-        let stealth_pk_hash = derive_stealth_pk_hash_bytes(spend_pk, shared_secret, &blinding);
+        let stealth_pk_hash =
+            try_koala_derive_stealth_pk_hash_bytes(spend_pk, shared_secret, &blinding).ok()?;
         let note = ShieldedNote {
             value,
             stealth_pk_hash,
@@ -528,7 +572,7 @@ impl EncryptedNote {
             memo,
             shared_secret: *shared_secret,
         };
-        if &note.commitment() == expected_commitment {
+        if bool::from(note.commitment().ct_eq(expected_commitment)) {
             Some(note)
         } else {
             None
@@ -536,7 +580,7 @@ impl EncryptedNote {
     }
 }
 
-/// Depth-20 Rescue-Prime Merkle authentication path for a note commitment in the global note tree.
+/// Depth-20 Poseidon2 Merkle authentication path for a note commitment in the global note tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteMerklePath {
     pub leaf_index: u64,
@@ -545,7 +589,7 @@ pub struct NoteMerklePath {
 }
 
 impl NoteMerklePath {
-    /// Recomputes the algebraic Rescue-Prime (`Rp64_256`) Merkle root from `leaf_commitment` and this path.
+    /// Recomputes the algebraic KoalaBear/Poseidon2 Merkle root from `leaf_commitment` and this path.
     pub fn compute_root(&self, leaf_commitment: &[u8; 32]) -> [u8; 32] {
         let mut cur = *leaf_commitment;
         for (sibling_is_right, sibling) in &self.siblings {
@@ -706,10 +750,10 @@ impl ShieldedPublicInputs {
     }
 }
 
-/// Post-quantum Winterfell FRI ZK-STARK shielded transaction proof (`version == 2`).
+/// Post-quantum Plonky3 KoalaBear + Poseidon2 FRI ZK-STARK shielded transaction proof (`version == 3`).
 ///
 /// Cryptographically proves without revealing addresses, balances, amounts, or note positions:
-/// - Depth-20 Rescue-Prime Merkle membership in `anchor_root`
+/// - Depth-20 Poseidon2-16 Merkle membership in `anchor_root`
 /// - Knowledge of `spend_key` deriving `spend_pk`, `stealth_pk_hash`, `note_commitment`, and `nullifier`
 /// - 128-bit boolean range decomposition of all 5 private values (zero wrap-around / inflation)
 /// - Exact integer conservation `in0 + in1 == out0 + out1 + fee + attached_value`
@@ -718,7 +762,7 @@ impl ShieldedPublicInputs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedProof {
     pub version: u8,
-    /// Canonical Winterfell 0.13 FRI STARK proof bytes (~61 KB, >=100-bit PQ security, zero trusted setup).
+    /// Canonical `FTKOAL01` Plonky3 FRI STARK proof bytes (~54 KB, 122-bit classical / 113-bit Grover-adjusted conjectured security, zero trusted setup).
     pub stark_proof: Vec<u8>,
 }
 
@@ -727,15 +771,17 @@ pub trait ShieldedProofVerifier: Send + Sync {
     fn verify(&self, public_inputs: &ShieldedPublicInputs, proof: &ShieldedProof) -> bool;
 }
 
-/// Production Post-Quantum Winterfell FRI ZK-STARK Shielded Proof Engine (`v0.3.0`).
+/// Production Post-Quantum Plonky3 FRI ZK-STARK Shielded Proof Engine (`v0.5.1`).
 ///
-/// Zero trusted setup, 100+ bit post-quantum FRI security over Goldilocks (`f64`), Rescue-Prime
-/// `Rp64_256` algebraic hashing, statistical ZK blinding, ~80 ms prove / ~2 ms verify.
+/// Zero trusted setup, 122-bit classical / 113-bit Grover-adjusted conjectured leaf FRI security
+/// (130-bit classical / 120-bit Grover-adjusted + 8-bit commit PoW on outer BLAKE3 batch seals) over
+/// KoalaBear (`p = 2^31 - 2^24 + 1`), Poseidon2-16 algebraic hashing, `HidingFriPcs` +
+/// `MerkleTreeHidingMmcs` ZK blinding.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StarkShieldedEngine;
 
 impl StarkShieldedEngine {
-    /// Generates a real post-quantum Winterfell FRI ZK-STARK proof from private spend & output witnesses.
+    /// Generates a real post-quantum Plonky3 FRI ZK-STARK proof from private spend & output witnesses.
     ///
     /// - `spends`: must contain exactly 2 `SpendWitness` entries (use `wallet.dummy_spend()` to pad 1-input sends).
     /// - `outputs`: must contain exactly 2 `ShieldedNote` entries (use `EncryptedNote::seal_decoy()` to pad 1-output sends).
@@ -765,6 +811,12 @@ impl StarkShieldedEngine {
         let sk_digest = bytes32_to_koala_hashed(&wallet.spend_key);
 
         let convert_spend = |sw: &SpendWitness| -> Result<KoalaSpendInput> {
+            if !sw.active && sw.note.value != 0 {
+                bail!(
+                    "inactive spend witness must have value 0, got {}",
+                    sw.note.value
+                );
+            }
             if sw.merkle_path.siblings.len() != SHIELDED_TREE_DEPTH {
                 bail!(
                     "expected depth-{} Merkle path, got {}",
@@ -785,7 +837,7 @@ impl StarkShieldedEngine {
             }
             Ok(KoalaSpendInput {
                 active: sw.active,
-                value: if sw.active { sw.note.value } else { 0 },
+                value: sw.note.value,
                 tweak: koala_derive_stealth_tweak(&sw.note.shared_secret, &sw.note.blinding),
                 blinding: bytes32_to_koala_hashed(&sw.note.blinding),
                 merkle_siblings,
@@ -811,8 +863,8 @@ impl StarkShieldedEngine {
             tag_salt: koala_tag_salt_to_digest(tag_salt.as_ref()),
         };
 
-        let zk_seed = random_bytes::<32>()?;
-        let stark_proof = prove_koala_shielded_leaf(&witness, &koala_pub, zk_seed)
+        let zk_seed = Zeroizing::new(random_bytes::<32>()?);
+        let stark_proof = prove_koala_shielded_leaf(&witness, &koala_pub, *zk_seed)
             .map_err(|e| anyhow!("KoalaBear STARK prove: {e}"))?;
         Ok(ShieldedProof {
             version: SHIELDED_STARK_PROOF_VERSION,

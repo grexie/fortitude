@@ -151,24 +151,24 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
 
         let start_col = col;
 
-        // String literal
+        // String literal (UTF-8 aware via `char_indices()`, `[VM-L01]`)
         if c == '"' {
             i += 1;
             col += 1;
             let mut s = String::new();
             let mut closed = false;
-            while i < n {
-                let ch = bytes[i] as char;
+            let mut chars = src[i..].char_indices();
+            while let Some((rel, ch)) = chars.next() {
                 if ch == '"' {
-                    i += 1;
+                    i += rel + 1;
                     col += 1;
                     closed = true;
                     break;
                 }
-                if ch == '\\' && i + 1 < n {
-                    i += 1;
-                    col += 1;
-                    let esc = bytes[i] as char;
+                if ch == '\\' {
+                    let Some((_, esc)) = chars.next() else {
+                        bail!("unterminated string escape at line {line}");
+                    };
                     match esc {
                         'n' => s.push('\n'),
                         'r' => s.push('\r'),
@@ -177,13 +177,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                         '\\' => s.push('\\'),
                         other => s.push(other),
                     }
-                    i += 1;
-                    col += 1;
+                    col += 2;
                 } else if ch == '\n' {
                     bail!("unterminated string literal at line {line}");
                 } else {
                     s.push(ch);
-                    i += 1;
                     col += 1;
                 }
             }

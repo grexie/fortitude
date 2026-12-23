@@ -53,8 +53,8 @@ unsafe impl GlobalAlloc for BumpAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = self.pos.get();
         let align = layout.align().max(8);
-        let start = (*p + align - 1) & !(align - 1);
-        let end = start + layout.size();
+        let start = (*p).saturating_add(align - 1) & !(align - 1);
+        let end = start.saturating_add(layout.size());
         if end > 256 * 1024 {
             return core::ptr::null_mut();
         }
@@ -227,6 +227,25 @@ fn write_u64(key: &[u8], val: u64) {
     kv::set(key, &val.to_le_bytes());
 }
 
+/// Reads an optional `u64` stored with an explicit `0x01` initialized prefix (`[EX-H07]`),
+/// distinguishing an unset key from a recorded block height of `0`.
+fn read_opt_u64(key: &[u8]) -> Option<u64> {
+    match kv::get(key) {
+        Some(v) if v.len() == 9 && v[0] == 1 => {
+            Some(u64::from_le_bytes(v[1..9].try_into().unwrap()))
+        }
+        Some(v) if v.len() == 8 => Some(u64::from_le_bytes(v.try_into().unwrap())),
+        _ => None,
+    }
+}
+
+fn write_opt_u64(key: &[u8], val: u64) {
+    let mut buf = [0u8; 9];
+    buf[0] = 1;
+    buf[1..9].copy_from_slice(&val.to_le_bytes());
+    kv::set(key, &buf);
+}
+
 fn caller_tag_32() -> Result<[u8; 32], String> {
     let raw = context::caller_tag();
     raw.try_into()
@@ -294,9 +313,16 @@ impl Guest for Frc20Token {
             }
 
             // init(string name, string symbol, u8 decimals, string iconUrl, uint256 initialSupply, tag32 holder)
+            // SECURITY: Deployers MUST invoke `init()` atomically in the deployment bundle so no
+            // third party can front-run initialization and claim `m:admin`. Once `m:init` is set,
+            // subsequent `init()` calls always revert (`[EX-H07]`).
             SEL_INIT => {
                 if kv::get(b"m:init").is_some() {
                     return Err("FRC20: already initialized".to_string());
+                }
+                let admin = caller_tag_32()?;
+                if admin == [0u8; 32] {
+                    return Err("FRC20: zero admin caller_tag".to_string());
                 }
                 let mut pos = 0usize;
                 let name = read_fip4_str(args, &mut pos, 64)?;
@@ -321,7 +347,9 @@ impl Guest for Frc20Token {
                 }
                 let initial_supply = parse_u256(&args[pos..pos + 32])?;
                 let holder = parse_tag(&args[pos + 32..pos + 64])?;
-                let admin = caller_tag_32()?;
+                if !initial_supply.is_zero() && holder == [0u8; 32] {
+                    return Err("FRC20: zero initial holder".to_string());
+                }
 
                 kv::set(b"m:init", &[1u8]);
                 kv::set(b"m:name", name);
@@ -399,21 +427,24 @@ impl Guest for Frc20Token {
                 let from = caller_tag_32()?;
                 let to = parse_tag(&args[0..32])?;
                 let amount = parse_u256(&args[32..64])?;
-                if amount.is_zero() || from == to {
+                if amount.is_zero() {
                     return Ok(alloc::vec![1u8]);
                 }
+                // Always verify `balanceOf[from] >= amount`, even on self-transfer (`from == to`) (`[EX-H07]`).
                 let fk = bal_key(&from);
-                let tk = bal_key(&to);
                 let from_bal = read_u256(&fk);
                 let new_from = from_bal
                     .checked_sub(amount)
                     .ok_or_else(|| "FRC20: insufficient balance".to_string())?;
-                let to_bal = read_u256(&tk);
-                let new_to = to_bal
-                    .checked_add(amount)
-                    .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
-                write_u256(&fk, new_from);
-                write_u256(&tk, new_to);
+                if from != to {
+                    let tk = bal_key(&to);
+                    let to_bal = read_u256(&tk);
+                    let new_to = to_bal
+                        .checked_add(amount)
+                        .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
+                    write_u256(&fk, new_from);
+                    write_u256(&tk, new_to);
+                }
                 Ok(alloc::vec![1u8])
             }
 
@@ -456,15 +487,16 @@ impl Guest for Frc20Token {
                 let new_allow = cur_allow
                     .checked_sub(amount)
                     .ok_or_else(|| "FRC20: insufficient allowance".to_string())?;
+                // Always verify `balanceOf[from] >= amount`, even when `from == to` (`[EX-H07]`).
+                let fk = bal_key(&from);
+                let from_bal = read_u256(&fk);
+                let new_from = from_bal
+                    .checked_sub(amount)
+                    .ok_or_else(|| "FRC20: insufficient balance".to_string())?;
                 write_u256(&ak, new_allow);
 
                 if from != to {
-                    let fk = bal_key(&from);
                     let tk = bal_key(&to);
-                    let from_bal = read_u256(&fk);
-                    let new_from = from_bal
-                        .checked_sub(amount)
-                        .ok_or_else(|| "FRC20: insufficient balance".to_string())?;
                     let to_bal = read_u256(&tk);
                     let new_to = to_bal
                         .checked_add(amount)
@@ -501,13 +533,17 @@ impl Guest for Frc20Token {
                 if drip.is_zero() {
                     return Err("TestnetFaucet: faucet is disabled on this contract".to_string());
                 }
+                let caller = caller_tag_32()?;
                 let recipient = parse_tag(args)?;
                 let now_h = context::block_height();
                 let cooldown = read_u64(b"f:cd");
-                let fk = faucet_last_key(&recipient);
-                let last_h = read_u64(&fk);
-                if last_h > 0 && now_h < last_h.saturating_add(cooldown) {
-                    return Err("TestnetFaucet: cooldown active for recipient".to_string());
+                // Rate-limit strictly by `caller_tag` using an explicit initialized flag (`[EX-H07]`),
+                // preventing Sybil recipient-rotation and block-0 (`last_h == 0`) cooldown bypasses.
+                let fk = faucet_last_key(&caller);
+                if let Some(last_h) = read_opt_u64(&fk) {
+                    if now_h < last_h.saturating_add(cooldown) {
+                        return Err("TestnetFaucet: cooldown active for caller".to_string());
+                    }
                 }
                 let supply = read_u256(b"m:supply");
                 let new_supply = supply
@@ -519,7 +555,7 @@ impl Guest for Frc20Token {
                     .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
                 write_u256(b"m:supply", new_supply);
                 write_u256(&bk, new_bal);
-                write_u64(&fk, now_h);
+                write_opt_u64(&fk, now_h);
                 Ok(drip.to_le_bytes().to_vec())
             }
 

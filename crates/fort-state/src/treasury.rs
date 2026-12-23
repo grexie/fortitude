@@ -1,5 +1,5 @@
 //! Public recipients for the FIP-101 mainnet draft. No issuance or testnet state changes.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use fort_crypto::{sha3_256, ShieldedPaymentAddress};
 use serde::Deserialize;
 
@@ -69,9 +69,9 @@ impl MainnetTreasury {
                 && hex::encode(sha3_256(pin.address.as_bytes())) == digest,
             "wrong FIP-101 recipient"
         );
-        let address = ShieldedPaymentAddress::from_forts1(&pin.address)?;
+        let address = ShieldedPaymentAddress::from_forts1_legacy(&pin.address)?;
         ensure!(
-            address.to_forts1()? == pin.address
+            address.to_forts1_legacy()? == pin.address
                 && address.display_id.to_bech32m() == pin.display_id
                 && hex::encode(address.spend_pk) == pin.spend_pk,
             "inconsistent FIP-101 public keys"
@@ -98,6 +98,31 @@ mod tests {
         pins.grexie_treasury.allocation_fort += 1;
         assert!(role.resolve(pins).is_err());
     }
+
+    #[test]
+    fn vesting_genesis_fails_closed_on_legacy_goldilocks_pins() {
+        // Archived draft manifest can still be inspected via recipient() (using legacy decoder)
+        for role in [
+            MainnetTreasury::GrexieTreasury,
+            MainnetTreasury::EcosystemGrants,
+            MainnetTreasury::CommunityAdoption,
+            MainnetTreasury::SecurityResearch,
+        ] {
+            let addr = role.recipient().expect("archived draft pin resolves");
+            // Draft pins carry legacy Goldilocks spend_pk and fail strict KoalaBear validation
+            assert!(addr.validate_koala_spend_pk().is_err());
+        }
+        // Mainnet Chain 4134 genesis MUST fail closed until custody keys are re-derived on KoalaBear!
+        let fake_wasm = b"\0asm\x01\x00\x00\x00";
+        let hash = sha3_256(fake_wasm);
+        let err = vesting_genesis(MAINNET_CHAIN_ID, 1_900_000_000_000, fake_wasm, hash)
+            .expect_err("vesting_genesis must fail closed on legacy Goldilocks treasury pins");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("KoalaBear") && msg.contains("Goldilocks"),
+            "unexpected error: {msg}"
+        );
+    }
 }
 
 pub const MAINNET_CHAIN_ID: u64 = 4134;
@@ -123,6 +148,9 @@ pub fn vesting_genesis(
         .into_iter().enumerate() {
         let address = vesting_contract_address(i as u8);
         let receiver = role.recipient()?;
+        receiver.validate_koala_spend_pk().context(
+            "FIP-101 mainnet treasury addresses carry legacy Goldilocks spend_pk and must be re-derived on KoalaBear before mainnet genesis",
+        )?;
         let mut config = vec![i as u8];
         config.extend_from_slice(&genesis_ms.to_le_bytes());
         config.extend_from_slice(&receiver.spend_pk);

@@ -14,7 +14,7 @@ use sha3::{
 use slh_dsa::{
     Shake128f, Signature as SlhSig, SigningKey as SlhSigningKey, VerifyingKey as SlhVerifyingKey,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const FORT_SIG_CONTEXT: &[u8] = b"fort:sig:v1";
 
@@ -108,12 +108,12 @@ impl PqKeypair {
     pub fn generate(alg: SigAlg) -> Result<Self> {
         match alg {
             SigAlg::MlDsa65 | SigAlg::MlDsa87 => {
-                let seed = random_bytes::<32>()?;
-                Self::from_seed(alg, &seed)
+                let seed = Zeroizing::new(random_bytes::<32>()?);
+                Self::from_seed(alg, &*seed)
             }
             SigAlg::SlhDsaShake128f => {
-                let seed = random_bytes::<48>()?;
-                Self::from_seed(alg, &seed)
+                let seed = Zeroizing::new(random_bytes::<48>()?);
+                Self::from_seed(alg, &*seed)
             }
         }
     }
@@ -122,10 +122,11 @@ impl PqKeypair {
     pub fn from_seed(alg: SigAlg, seed: &[u8]) -> Result<Self> {
         match alg {
             SigAlg::MlDsa65 => {
-                let seed_arr: [u8; 32] = seed
-                    .try_into()
-                    .map_err(|_| anyhow!("ML-DSA-65 requires a 32-byte seed"))?;
-                let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_arr.into());
+                let seed_arr = Zeroizing::new(
+                    <[u8; 32]>::try_from(seed)
+                        .map_err(|_| anyhow!("ML-DSA-65 requires a 32-byte seed"))?,
+                );
+                let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&(*seed_arr).into());
                 let pk = sk.verifying_key().encode().to_vec();
                 Ok(Self {
                     alg,
@@ -134,10 +135,11 @@ impl PqKeypair {
                 })
             }
             SigAlg::MlDsa87 => {
-                let seed_arr: [u8; 32] = seed
-                    .try_into()
-                    .map_err(|_| anyhow!("ML-DSA-87 requires a 32-byte seed"))?;
-                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_arr.into());
+                let seed_arr = Zeroizing::new(
+                    <[u8; 32]>::try_from(seed)
+                        .map_err(|_| anyhow!("ML-DSA-87 requires a 32-byte seed"))?,
+                );
+                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&(*seed_arr).into());
                 let pk = sk.verifying_key().encode().to_vec();
                 Ok(Self {
                     alg,
@@ -172,12 +174,11 @@ impl PqKeypair {
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
         match self.alg {
             SigAlg::MlDsa65 => {
-                let seed_arr: [u8; 32] = self
-                    .seed
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid ML-DSA-65 seed length"))?;
-                let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_arr.into());
+                let seed_arr = Zeroizing::new(
+                    <[u8; 32]>::try_from(self.seed.as_slice())
+                        .map_err(|_| anyhow!("invalid ML-DSA-65 seed length"))?,
+                );
+                let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&(*seed_arr).into());
                 let sig = sk
                     .expanded_key()
                     .sign_deterministic(msg, FORT_SIG_CONTEXT)
@@ -185,12 +186,11 @@ impl PqKeypair {
                 Ok(sig.encode().to_vec())
             }
             SigAlg::MlDsa87 => {
-                let seed_arr: [u8; 32] = self
-                    .seed
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid ML-DSA-87 seed length"))?;
-                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_arr.into());
+                let seed_arr = Zeroizing::new(
+                    <[u8; 32]>::try_from(self.seed.as_slice())
+                        .map_err(|_| anyhow!("invalid ML-DSA-87 seed length"))?,
+                );
+                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&(*seed_arr).into());
                 let sig = sk
                     .expanded_key()
                     .sign_deterministic(msg, FORT_SIG_CONTEXT)
@@ -299,15 +299,16 @@ impl std::fmt::Debug for KemKeypair {
 
 impl KemKeypair {
     pub fn generate() -> Result<Self> {
-        let seed = random_bytes::<64>()?;
-        Self::from_seed(&seed)
+        let seed = Zeroizing::new(random_bytes::<64>()?);
+        Self::from_seed(&*seed)
     }
 
     pub fn from_seed(seed: &[u8]) -> Result<Self> {
-        let arr: [u8; 64] = seed
-            .try_into()
-            .map_err(|_| anyhow!("ML-KEM-768 requires a 64-byte seed"))?;
-        let dk = DecapsulationKey::<MlKem768>::from_seed(arr.into());
+        let arr = Zeroizing::new(
+            <[u8; 64]>::try_from(seed)
+                .map_err(|_| anyhow!("ML-KEM-768 requires a 64-byte seed"))?,
+        );
+        let dk = DecapsulationKey::<MlKem768>::from_seed((*arr).into());
         let ek = dk.encapsulation_key().to_bytes().to_vec();
         Ok(Self {
             seed: seed.to_vec(),
@@ -350,24 +351,22 @@ impl KemKeypair {
 
     /// Expands this keypair's decapsulation key once for high-throughput batch scanning (`[P-05]`).
     pub fn expand_decapsulation_key(&self) -> Result<ExpandedKemDecapsulator> {
-        let arr: [u8; 64] = self
-            .seed
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("invalid ML-KEM-768 seed length"))?;
+        let arr = Zeroizing::new(
+            <[u8; 64]>::try_from(self.seed.as_slice())
+                .map_err(|_| anyhow!("invalid ML-KEM-768 seed length"))?,
+        );
         Ok(ExpandedKemDecapsulator {
-            dk: DecapsulationKey::<MlKem768>::from_seed(arr.into()),
+            dk: DecapsulationKey::<MlKem768>::from_seed((*arr).into()),
         })
     }
 
     /// Decapsulates `ct_bytes` using this keypair's decapsulation key to recover the 32-byte shared secret.
     pub fn decapsulate(&self, ct_bytes: &[u8]) -> Result<[u8; 32]> {
-        let arr: [u8; 64] = self
-            .seed
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("invalid ML-KEM-768 seed length"))?;
-        let dk = DecapsulationKey::<MlKem768>::from_seed(arr.into());
+        let arr = Zeroizing::new(
+            <[u8; 64]>::try_from(self.seed.as_slice())
+                .map_err(|_| anyhow!("invalid ML-KEM-768 seed length"))?,
+        );
+        let dk = DecapsulationKey::<MlKem768>::from_seed((*arr).into());
         let ct = ml_kem::Ciphertext::<MlKem768>::try_from(ct_bytes)
             .map_err(|_| anyhow!("invalid ML-KEM-768 ciphertext length: {}", ct_bytes.len()))?;
         let ss = dk.decapsulate(&ct);
