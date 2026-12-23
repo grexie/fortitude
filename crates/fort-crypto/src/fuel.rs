@@ -1,9 +1,25 @@
 use serde::{Deserialize, Serialize};
 
-/// Calibrated deterministic fuel schedule for `solid:crypto-pq` host calls.
+fn default_poseidon2_base() -> u64 {
+    180
+}
+fn default_poseidon2_per_perm() -> u64 {
+    90
+}
+fn default_verify_stark_base() -> u64 {
+    45_000
+}
+fn default_verify_stark_per_kib() -> u64 {
+    500
+}
+fn default_delegate_call_base() -> u64 {
+    2_600
+}
+
+/// Calibrated deterministic fuel schedule for `solid:crypto-pq` and `FIP-1967` host calls.
 ///
 /// Every call deducts an exact fixed integer fuel cost from the caller's Wasmtime `Store`
-/// so post-quantum verification cannot be used to DoS validators.
+/// so post-quantum verification and delegate execution cannot be used to DoS validators.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PqFuelSchedule {
     pub sha3_256_base: u64,
@@ -15,6 +31,21 @@ pub struct PqFuelSchedule {
     pub slh_dsa_verify: u64,
     pub verify_note_commitment: u64,
     pub shielded_proof_verify: u64,
+    /// FIP-114 Level 1: base fuel for KoalaBear width-16 Poseidon2 sponge/compress.
+    #[serde(default = "default_poseidon2_base")]
+    pub poseidon2_base: u64,
+    /// FIP-114 Level 1: per-permutation fuel for Poseidon2-16 (each 24-byte/8-felt block).
+    #[serde(default = "default_poseidon2_per_perm")]
+    pub poseidon2_per_perm: u64,
+    /// FIP-114 Level 1: base fuel for host Plonky3 STARK verification (`zk.verify`).
+    #[serde(default = "default_verify_stark_base")]
+    pub verify_stark_base: u64,
+    /// FIP-114 Level 1: per-KiB fuel over `(proof.len() + public_inputs.len())`.
+    #[serde(default = "default_verify_stark_per_kib")]
+    pub verify_stark_per_kib: u64,
+    /// FIP-1967: base fuel for deterministic host `delegate-call` invocation.
+    #[serde(default = "default_delegate_call_base")]
+    pub delegate_call_base: u64,
 }
 
 impl Default for PqFuelSchedule {
@@ -29,6 +60,11 @@ impl Default for PqFuelSchedule {
             slh_dsa_verify: 85_000,
             verify_note_commitment: 600,
             shielded_proof_verify: 24_000,
+            poseidon2_base: default_poseidon2_base(),
+            poseidon2_per_perm: default_poseidon2_per_perm(),
+            verify_stark_base: default_verify_stark_base(),
+            verify_stark_per_kib: default_verify_stark_per_kib(),
+            delegate_call_base: default_delegate_call_base(),
         }
     }
 }
@@ -44,5 +80,25 @@ impl PqFuelSchedule {
         let kib = ((len + 1023) / 1024) as u64;
         self.blake3_base
             .saturating_add(kib.saturating_mul(self.blake3_per_kib))
+    }
+
+    /// Deterministic fuel cost for `poseidon2-hash(data)` (8 × 3-byte = 24 bytes per permutation).
+    pub fn poseidon2_hash_cost(&self, len: usize) -> u64 {
+        let felts = 2usize.saturating_add(len.div_ceil(3));
+        let perms = felts.div_ceil(8).max(1) as u64;
+        self.poseidon2_base
+            .saturating_add(perms.saturating_mul(self.poseidon2_per_perm))
+    }
+
+    /// Deterministic fuel cost for single-permutation `poseidon2-compress(left, right)`.
+    pub fn poseidon2_compress_cost(&self) -> u64 {
+        self.poseidon2_base.saturating_add(self.poseidon2_per_perm)
+    }
+
+    /// Deterministic fuel cost for `verify-stark(verifier_id, proof, public_inputs)`.
+    pub fn verify_stark_cost(&self, total_bytes: usize) -> u64 {
+        let kib = ((total_bytes + 1023) / 1024) as u64;
+        self.verify_stark_base
+            .saturating_add(kib.saturating_mul(self.verify_stark_per_kib))
     }
 }

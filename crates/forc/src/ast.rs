@@ -21,6 +21,7 @@ pub struct ContractDecl {
     pub state_vars: Vec<StateVarDecl>,
     pub events: Vec<EventDecl>,
     pub constructor: Option<ConstructorDecl>,
+    pub fallback: Option<FunctionDecl>,
     pub functions: Vec<FunctionDecl>,
 }
 

@@ -422,7 +422,7 @@ async fn handle_request(
                 "ok": true,
                 "service": "fort-node-rpc",
                 "version": env!("CARGO_PKG_VERSION"),
-                "shielded_verifier": "winterfell-fri-stark-v2",
+                "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
             }),
         );
     }
@@ -521,6 +521,24 @@ async fn handle_request(
         return json_response(StatusCode::OK, crate::economics::preview(node.chain_id()));
     }
 
+    if method == Method::GET && path == "/supply" {
+        let finalized_height = node.finalized_height();
+        let height = node.latest_height();
+        let snap = crate::economics::SupplySnapshot::genesis_baseline(node.chain_id());
+        let root = hex::encode(snap.supply_root());
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "chain_id": node.chain_id(),
+                "height": height,
+                "finalized_height": finalized_height,
+                "supply_root": root,
+                "invariants_ok": snap.verify_invariants().is_ok(),
+                "snapshot": snap.to_json_strings(),
+            }),
+        );
+    }
+
     if method == Method::GET && path == "/status" {
         let next_params = node.active_protocol_params(node.latest_height() + 1);
         return match node.state_roots() {
@@ -567,7 +585,7 @@ async fn handle_request(
                             .iter()
                             .map(|a| a.to_bech32m())
                             .collect(),
-                        shielded_verifier: "winterfell-fri-stark-v2",
+                        shielded_verifier: "plonky3-koalabear-poseidon2-v3",
                         state_root: hex::encode(roots.state_root),
                         accounts_root: hex::encode(roots.accounts_root),
                         note_root: hex::encode(roots.note_root),

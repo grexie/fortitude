@@ -131,6 +131,32 @@ Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorit
 - **Local Fee Markets:** EIP-1559-style dynamic congestion pricing tracks per-account/per-contract hot spots strictly in `u128` integer math so one busy dApp cannot spike gas costs for unrelated transactions.
 - **Revert-Safe Metering:** Integer-only fuel metering charges only exact Wasm instructions executed plus calibrated `solid:chain-state` byte writes and `solid:crypto-pq` calls.
 
+### 4.4 Node Roles, Suggested Hardware Requirements & Network Comparisons (`v0.5+` Draft)
+
+> **Design Separation:** In the proposed **`v0.5.0`** KoalaBear + Poseidon2 architecture (**Testnet Chain `4314`**, Mainnet **Chain `4134`** scheduled for `v1.0.0`), **validators do not need to be provers**. Independent wallets prove locally (~1–2 s), stateless permissionless aggregation workers fold 256- to 1,024-tx batches into compact `~135–148 KB` BLAKE3-256 outer seals (binding `prover_payout` inside the outer seal context hash), and ordinary validators verify each batch seal in **`~2.0–4.2 ms`** alongside ML-DSA finality checks and `fort-vm` execution.
+
+#### Suggested Fortitude Hardware Targets (Proposed — Not Yet Production-Validated Minimums)
+
+| Role | CPU | RAM | Storage | Network | Notes |
+|---|---|---|---|---|---|
+| **Light Node / Wallet** | 2 cores | 4 GB | 20–50 GB SSD | 10–25 Mbps | Header/certificate sync, local note scanning, client-side blinded leaf proving (`~54 KB` leaf, secrets stay local). |
+| **Validator** | 4–8 cores | 16–32 GB | 2–4 TB NVMe | 100 Mbps–1 Gbps | Comparable to an Ethereum home validator: verifies batch seals (`~2–4 ms`), executes `fort-vm` calls, updates SMTs, signs `ML-DSA-65` finality votes. |
+| **Archive Node** | 8–16 cores | 32–64 GB | 4–24 TB NVMe | 1 Gbps | Stores full genesis-to-tip verifiable history (`~4.58 GB/M` dense payments in local simulation), erasure-coded `FIP-108` shards, and receipts. |
+| **Aggregation / Prover Worker** | 32–64+ cores (ARM64 NEON, x86_64 AVX2/AVX-512, or optional GPU) | 16–64 GB *(CPU-bound; `< 2–4 GB` RSS per shard)* | 100 GB NVMe | 1–10 Gbps | Horizontally scalable stateless proving tier funded by the `20%` `FIP-110` Proof Network pillar + escrowed `prover_fee`s. Local Apple M2 NEON simulation measured **`0.305–0.341 core-s/tx`** (`4.0×–4.5×` faster than Goldilocks `1.38 core-s/tx`); 16-wide x86_64 AVX-512 (`c7i`/`c8i`) and GPU workers are expected well below `0.25 core-s/tx` once directly benchmarked. |
+| **RPC Gateway** | 4–8 cores | 16 GB | 2–4 TB NVMe | 1 Gbps | Public rate-limited HTTPS/WSS query edge and ephemeral leaf-proof relay to the proving tier. |
+
+#### Cross-Network Comparison (Throughput, Transaction Size, Daily 1M Tx Storage & Node Hardware)
+
+| Network | Typical Throughput | Typical Tx Size | Daily Size @ 1M Tx / Day | Typical Full / Validator Node Hardware | Privacy & PQ Posture |
+|---|---|---|---|---|---|
+| **Bitcoin** (L1) | ~7 TPS | ~250–400 B | ~0.25–0.40 GB / day | 2–4 cores, 4–8 GB RAM, 1–2 TB SSD, 25+ Mbps | Transparent · Classical (ECDSA/Schnorr) |
+| **Ethereum** (L1) | ~15–30 TPS | ~150–400 B | ~0.15–0.40 GB / day | Home validator: 4–8 cores, 16–32 GB RAM, 2–4 TB NVMe (Archive: 16–32 cores, 64–128 GB RAM, 4–24 TB NVMe) | Transparent · Classical (ECDSA/BLS) |
+| **Base** (Typical L2) | ~130–250 TPS *(30d mean ~129, peak ~248)* | ~150–300 B *(+ L1 DA blobs)* | ~0.15–0.30 GB / day *(compressed batch)* | 8–16 cores, 32–64 GB RAM, 4+ TB NVMe, 1 Gbps | Transparent · Classical (L1 DA) |
+| **Zcash** (Shielded) | ~6–27 TPS | ~2.5–9.0 KB *(Orchard/Sapling)* | ~2.5–9.0 GB / day | 4–8 cores, 8–16 GB RAM, 500 GB–1 TB SSD | Shielded private pool · Classical curves |
+| **Fortitude** (`v0.5` Draft) | **250+ TPS target** *(horizontal provers)* | **`~4.58–4.99 KB`** *(full genesis archive)* | **`~4.58–4.99 GB / day`** *(`< 5 GB/M` gate)* | Validator: 4–8 cores, 16–32 GB RAM, 2–4 TB NVMe · Separate horizontal provers (AVX-512 / NEON / GPU) | **Shielded by default · Post-quantum** (120-bit PQ FRI + ML-DSA/ML-KEM; independent audit pending) |
+
+*Caveats:* Bitcoin, Ethereum, Base, and Zcash rows reflect indicative public ranges. Fortitude's `~4.58 GB/M` (`N = 1,024`) and `~4.99 GB/M` (`N = 256`) figures reflect dense synthetic payment batches before replication, SQLite overhead, sparse blocks, or contract calldata/deployment bytes; full genesis cold replay, AWS AVX-512/Graviton benchmarks, and independent cryptographic review remain mandatory before mainnet `v1.0.0`.
+
 ---
 
 ## 5. State Layer & Consensus
@@ -213,7 +239,8 @@ Following the Phase 1 security audit, the following hard invariants are enforced
 - **Permissionless Proof of Storage + Fast BFT Finality ([FIP-102](./specs/FIP-102.md), [FIP-105](./specs/FIP-105.md)–[FIP-111](./specs/FIP-111.md), [FIP-113](./specs/FIP-113.md)):**
   - Zero initial `FORT` required to validate (`FIP-102`): operators commit standardized **`32 GiB`** sectors (`Reserved Capacity` atomically replaceable by `Archive Capacity` containing `6`-of-`10` erasure-coded historical blocks, ZK-STARK witnesses, receipts, snapshots, bytecode, encrypted notes, nullifiers, and finality certificates per `FIP-108`).
   - Three working cryptographic layers (`FIP-105`–`FIP-107`, `FIP-113`): post-quantum-compatible **Proof of Replication (`PoRep`)**, asynchronous recurring **Proof of Spacetime (`PoSt`)**, and beacon-audited **Proof of Retrievability (`PoR`)**—decoupled from the `300–500 ms` rotating `100`-seat BFT finality cycle (`> 2/3` uniform `1×` per-GiB voting weight, `< 1/3` Byzantine safety, `FIP-109`).
-  - **Shielded Validator Rewards (`FIP-110`):** Paid directly into `forts1:...` shielded notes (`40%` sustained capacity, `30%` useful archive preservation, `20%` BFT consensus participation, `10%` verified retrieval; illustrative archive reward multipliers `1×` / `1.25×` / `1.5×` from a capped budget; `7`-day initial reward maturity; `FIP-111` fault suspension & automatic shard reassignment).
+  - **Shielded Validator & Proof Network Rewards (`FIP-110`):** Paid directly into `forts1:...` shielded notes across five pillars inside the capped `60M` pool (`30%` sustained storage capacity, `25%` useful archive preservation, **`20%` permissionless Proof Network aggregate seals** with anti-front-running `prover_payout` binding, `15%` BFT consensus participation, `10%` verified retrieval; illustrative archive reward multipliers `1×` / `1.25×` / `1.5×` from a capped budget; `7`-day initial reward maturity; `FIP-111` fault suspension & automatic shard reassignment).
+  - **Programmable Shielded Contracts & Upgradeability (`FIP-114`, `FIP-1967`):** Draft `FIP-114` exposes fuel-metered `poseidon2` and `zk.verify` host primitives in Forlica at `v0.5.0` (Level 1), opt-in `shielded external` circuits folded by the Proof Network with higher gas and weight-metered `prover_fee`s at `v0.5.1` (Level 2), and post-`v1.0` full private contract state (Level 3). Draft `FIP-1967` specifies EIP-1967 / UUPS-style deterministic `delegate-call` proxying with canonical `SHA3-256` storage slots and opt-in immutability locks (excluding immutable `FIP-101` vesting contracts).
   - **Staged Rollout:** `v0.5` distributed archive & retrieval → `v0.6` storage commitments & proof evaluation → `v0.7` testnet storage rewards & simulations → `v0.8` observation-mode committee selection → `v0.9` permissionless trials & independent PQ/consensus audit → `v1.0` mainnet.
 
 

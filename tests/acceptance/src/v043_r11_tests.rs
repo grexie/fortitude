@@ -1100,6 +1100,8 @@ async fn r11_a11_full_1072b_fip108_manifest_certified_assignment_and_fip113_rang
     let roster: Vec<Address> = keys.iter().map(|k| k.address()).collect();
     let mk = |i: usize| {
         let mut c = NodeConfig::shared_network_default().unwrap();
+        c.chain_id = chain_id;
+        c.genesis_hash = genesis;
         c.validator_key = keys[i].clone();
         c.trusted_validators = roster.clone();
         c.protocol_schedule = ProtocolSchedule::v5_to_v6_at(1, false);

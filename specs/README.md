@@ -16,6 +16,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`) & 4-Byte SHA3-256 Method Selectors | Solidity ABI | Final |
 | [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public, `fort:tx:body:v2:` shielded) | EIP-155 | Final |
 | [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips | EIP-1559 | Final |
+| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots & Deterministic `delegate-call` Execution (UUPS / Transparent) | EIP-1967 | Draft |
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Final |
 | [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets | EIP-4337 | Draft |
 
@@ -35,10 +36,11 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-107](./FIP-107.md) | Proof of Spacetime (`PoSt`) for Sealed Fortitude Sectors (32-Region Observation Profile, Transcript v2) | `v0.6`–`v0.9` | Draft (Research Programme) |
 | [FIP-108](./FIP-108.md) | Distributed Historical Archive & Erasure Coding (`6`-of-`10` Immutable Segments) | `v0.5`–`v1.0` | Draft |
 | [FIP-109](./FIP-109.md) | Storage-Weighted BFT Committee Selection, Uniform `1×` Weight & Leader Recovery | `v0.8`–`v1.0` | Draft (Research) |
-| [FIP-110](./FIP-110.md) | Shielded Validator Rewards, Coinbase Issuance & `7`-Day Maturity | `v0.7`–`v1.0` | Draft |
+| [FIP-110](./FIP-110.md) | Shielded Validator & Proof Network Rewards, Five-Pillar Split (`30/25/20/15/10%`) & `7`-Day Maturity | `v0.7`–`v1.0` | Draft |
 | [FIP-111](./FIP-111.md) | Storage Faults, Recovery, Equivocation Exclusion & Automatic Reassignment | `v0.6`–`v1.0` | Draft |
-| [FIP-112](./FIP-112.md) | Storage-Based Monetary Emissions (`60M FORT` 20+ Year Declining Halvings) | `v0.7`–`v1.0` | Draft |
+| [FIP-112](./FIP-112.md) | Storage & Proof-Network Monetary Emissions (`60M FORT` 20+ Year Declining Halvings) | `v0.7`–`v1.0` | Draft |
 | [FIP-113](./FIP-113.md) | Decentralised Snapshot, Proof of Retrievability (`PoR`) & Historical Receipt Recovery | `v0.5`–`v1.0` | Draft |
+| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1 `v0.5.0`, L2 `v0.5.1`, L3 Post-`v1.0`) | `v0.5.0`–`v1.0+` | Draft |
 
 ## Application & Contract Standards (FRCs)
 

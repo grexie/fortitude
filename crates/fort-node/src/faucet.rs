@@ -255,7 +255,7 @@ impl TestnetFaucet {
             "shielded_only": self.node.active_protocol_params(self.node.latest_height() + 1).shielded_only,
             "shielded_faucet_enabled": self.guard.is_some(),
             "public_faucet_disabled": true,
-            "shielded_verifier": "winterfell-fri-stark-v2",
+            "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
             "faucet_address": self.cfg.faucet_key.address().to_bech32m(),
             "fort_drip_amount": self.cfg.fort_drip_amount.to_string(),
             "frc20_drip_amount": self.cfg.fir1_contract.map(|_| TFRC20_DRIP.to_string()),

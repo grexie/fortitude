@@ -44,7 +44,7 @@ interface primitives {
     mldsa87-verify: func(pubkey: list<u8>, msg: list<u8>, sig: list<u8>) -> bool;
     /// Verifies an SLH-DSA (FIPS 205, SHAKE-128f) signature over `msg` using `pubkey`.
     slh-dsa-verify: func(pubkey: list<u8>, msg: list<u8>, sig: list<u8>) -> bool;
-    /// Verifies a SHA3-256 shielded note commitment opening.
+    /// Verifies a shielded note commitment opening.
     verify-note-commitment: func(
         commitment: list<u8>,
         value-le: list<u8>,
@@ -52,4 +52,10 @@ interface primitives {
         asset-id: list<u8>,
         blinding: list<u8>,
     ) -> bool;
+    /// FIP-114 Level 1: KoalaBear width-16 Poseidon2 algebraic sponge hash over arbitrary bytes -> 32-byte canonical digest.
+    poseidon2-hash: func(data: list<u8>) -> list<u8>;
+    /// FIP-114 Level 1: Strict KoalaBear width-16 Poseidon2 2-to-1 Merkle compression (`left(32B) || right(32B)` -> 32-byte digest).
+    poseidon2-compress: func(left: list<u8>, right: list<u8>) -> result<list<u8>, string>;
+    /// FIP-114 Level 1: Host-metered post-quantum Plonky3 STARK verification against a pinned verifier ID.
+    verify-stark: func(verifier-id: list<u8>, proof: list<u8>, public-inputs: list<u8>) -> bool;
 }

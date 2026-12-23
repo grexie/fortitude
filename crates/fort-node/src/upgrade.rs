@@ -15,8 +15,12 @@ pub const PROTOCOL_VERSION_V3_020: u32 = 3;
 pub const PROTOCOL_VERSION_V4_030: u32 = 4;
 pub const PROTOCOL_VERSION_V5_040: u32 = 5;
 pub const PROTOCOL_VERSION_V6_042: u32 = 6;
-/// Draft Protocol Version 7 enabling canonical FIP-103 fee sponsorship (NOT active on Chain 4080!).
+/// Draft Protocol Version 7 enabling canonical FIP-103 fee sponsorship & EVM word slots.
 pub const PROTOCOL_VERSION_V7_DRAFT_SPONSORED: u32 = 7;
+/// Fortitude v0.5.0 Protocol Version 8 (fresh Chain `4314` testnet / `4134` mainnet):
+/// native KoalaBear + Poseidon2 STARKs, V7 word slots + 64 KiB deploy cap,
+/// FIP-114 Level 1 host ZK primitives, FIP-1967 proxy `delegate-call`, and Proof Network seals.
+pub const PROTOCOL_VERSION_V8_050_KOALA: u32 = 8;
 
 /// Consensus-critical parameters resolved deterministically BEFORE executing a block (`[U-02]`, `[P1-10]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +140,26 @@ impl ProtocolParams {
         }
     }
 
+    /// True when Protocol V8 (`v0.5.0` KoalaBear + Poseidon2) rules are active.
+    pub fn is_v05_koala(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V8_050_KOALA
+    }
+
+    /// True when `FIP-114` Level 1 (`poseidon2`, `zk.verify`, shielded helpers) host primitives are active.
+    pub fn enable_fip114_level1(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V8_050_KOALA
+    }
+
+    /// True when `FIP-1967` deterministic `delegate-call` proxying is active.
+    pub fn enable_fip1967_proxy(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V8_050_KOALA
+    }
+
+    /// True when Permissionless Proof Network batch seal accounting (`FIP-100`/`FIP-110`) is active.
+    pub fn enable_proof_network(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V8_050_KOALA
+    }
+
     /// Draft V7 parameters enabling canonical FIP-103 fee sponsorship in isolated testing only.
     pub fn v7_draft_sponsored() -> Self {
         Self {
@@ -147,6 +171,20 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: true,
             allow_fee_sponsorship: true,
+        }
+    }
+
+    /// Fortitude v0.5.0 Protocol V8 parameters (Chain `4314` testnet & `4134` mainnet candidate).
+    pub fn v8_050_koala() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V8_050_KOALA,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
+            allow_fee_sponsorship: false,
         }
     }
 }
@@ -276,6 +314,35 @@ impl Default for ProtocolSchedule {
 }
 
 impl ProtocolSchedule {
+    /// Clean fresh genesis schedule for Fortitude `v0.5.0` (Chain `4314` testnet / `4134` mainnet):
+    /// activates Protocol V8 (`KoalaBear` + `Poseidon2`, V7 slots, `FIP-114` Level 1, `FIP-1967`,
+    /// 64 KiB deploy cap, Proof Network seals) directly from height 1 with zero Chain `4080` baggage.
+    pub fn v8_050_genesis() -> Self {
+        Self {
+            base: ProtocolParams::v8_050_koala(),
+            upgrades: vec![UpgradeActivation {
+                name: "fortitude-v0.5.0-koala-genesis".into(),
+                activation_height: 1,
+                params: ProtocolParams::v8_050_koala(),
+                quorum_num: 2,
+                quorum_den: 3,
+                require_signaling: false,
+            }],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Resolves the canonical protocol schedule for a given `chain_id`.
+    /// - Chain `4314` (`v0.5.0` testnet) and `4134` (`v1.0` mainnet): clean `v8_050_genesis()`.
+    /// - Chain `4080` (retired legacy testnet): historical `V1..V6` schedule.
+    pub fn for_chain(chain_id: u64) -> Self {
+        if chain_id == crate::LEGACY_TESTNET_4080_CHAIN_ID {
+            Self::default()
+        } else {
+            Self::v8_050_genesis()
+        }
+    }
+
     /// Schedule starting at Protocol V5 and transitioning to Protocol V6 (shielded proposer tips / burn)
     /// at `v6_height`, optionally gated by 2/3 FIP-1 validator signaling (`[A16]`).
     pub fn v5_to_v6_at(v6_height: u64, require_signaling: bool) -> Self {

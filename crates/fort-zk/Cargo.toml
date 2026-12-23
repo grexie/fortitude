@@ -4,13 +4,40 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Post-quantum FRI ZK-STARK shielded prover and verifier for Fortitude (FORT) — native Rust and browser WebAssembly."
+description = "Post-quantum KoalaBear + Poseidon2 FRI ZK-STARK shielded prover, recursive aggregator, and verifier for Fortitude (FORT) v0.5.0."
 
 [lib]
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-winterfell = { workspace = true, default-features = false, features = ["std"] }
+anyhow = { workspace = true }
+p3-air = { workspace = true }
+p3-challenger = { workspace = true }
+p3-commit = { workspace = true }
+p3-dft = { workspace = true }
+p3-field = { workspace = true }
+p3-fri = { workspace = true }
+p3-koala-bear = { workspace = true }
+p3-matrix = { workspace = true }
+p3-merkle-tree = { workspace = true }
+p3-poseidon2 = { workspace = true }
+p3-symmetric = { workspace = true }
+p3-uni-stark = { workspace = true }
+postcard = { workspace = true }
+rand = { workspace = true }
+winterfell = { workspace = true, features = ["std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
+sha3 = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+p3-batch-stark = { workspace = true }
+p3-blake3 = { workspace = true }
+p3-circuit = { workspace = true }
+p3-circuit-prover = { workspace = true }
+p3-lookup = { workspace = true }
+p3-maybe-rayon = { workspace = true, features = ["parallel"] }
+p3-poseidon2-circuit-air = { workspace = true }
+p3-recursion = { workspace = true }
+rayon = { workspace = true }

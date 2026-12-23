@@ -10,11 +10,16 @@
 //! - Atomic revert-on-trap & revert-on-OutOfFuel semantics while preserving exact `fuel_consumed`
 
 pub mod host;
+pub mod proxy;
 pub mod slots;
 
 pub use host::{
     ChainCallContext, ContractCallState, FortHostExtension, MAX_RETURN_DATA_BYTES,
-    MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES,
+    MAX_STARK_PROOF_BYTES, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES,
+};
+pub use proxy::{
+    is_immutable_vesting_contract, MAX_DELEGATE_DEPTH, MAX_DELEGATE_PAYLOAD_BYTES,
+    PROXY_ADMIN_SLOT, PROXY_FROZEN_SLOT, PROXY_IMPLEMENTATION_SLOT, PROXY_TIMELOCK_SLOT,
 };
 
 use anyhow::{bail, Context, Result};
@@ -68,8 +73,8 @@ struct CachedContract {
     cwasm_bytes: Vec<u8>,
 }
 
-// A compiled V7 component must never make a new import linkable in V6 replay.
-type CacheKey = ([u8; 32], bool);
+// A compiled V7/V8 component must never make a new import linkable in older protocol replay.
+type CacheKey = ([u8; 32], bool, bool);
 
 #[derive(Default)]
 struct BoundedContractCache {
@@ -140,6 +145,7 @@ pub struct FortVm {
     supervisor: Supervisor,
     host_ext: FortHostExtension,
     slot_storage: bool,
+    v8_features: bool,
     max_bytecode_bytes: usize,
     slot_semaphore: Arc<Semaphore>,
     cache: Arc<RwLock<BoundedContractCache>>,
@@ -173,6 +179,7 @@ impl FortVm {
             supervisor,
             host_ext,
             slot_storage: false,
+            v8_features: false,
             max_bytecode_bytes,
             slot_semaphore: Arc::new(Semaphore::new(pool_slots)),
             cache: Arc::new(RwLock::new(BoundedContractCache::default())),
@@ -187,11 +194,17 @@ impl FortVm {
         )
     }
 
+    /// Convenience constructor with Protocol V8 (`v0.5.0`: V7 slots + FIP-114 Level 1 + FIP-1967) enabled.
+    pub fn with_v8_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(8))
+    }
+
     /// Node callers derive the version from the consensus schedule for this block.
     /// A cheap view shares the engine, bounded cache and concurrency semaphore.
     pub fn for_protocol(&self, version: u32) -> Self {
         let mut vm = self.clone();
         vm.slot_storage = version >= 7;
+        vm.v8_features = version >= 8;
         vm
     }
 
@@ -275,7 +288,8 @@ impl FortVm {
         code_hash: [u8; 32],
         component_bytes: &[u8],
     ) -> Result<Arc<CachedContract>> {
-        if let Some(existing) = self.cache.read().unwrap().get(&(code_hash, self.slot_storage)) {
+        let key = (code_hash, self.slot_storage, self.v8_features);
+        if let Some(existing) = self.cache.read().unwrap().get(&key) {
             return Ok(existing);
         }
 
@@ -317,12 +331,137 @@ impl FortVm {
             instance_pre,
             cwasm_bytes,
         });
-        self.cache.write().unwrap().insert((code_hash, self.slot_storage), entry.clone());
+        self.cache.write().unwrap().insert(key, entry.clone());
         Ok(entry)
     }
 
     pub fn is_cached(&self, code_hash: &[u8; 32]) -> bool {
-        self.cache.read().unwrap().contains(&(*code_hash, self.slot_storage))
+        self.cache
+            .read()
+            .unwrap()
+            .contains(&(*code_hash, self.slot_storage, self.v8_features))
+    }
+
+    /// Executes a nested `FIP-1967` `delegate-call` frame in a child `Store` sharing the caller's
+    /// `TxOverlay` and `slots::Journal` (rolled back atomically by the caller on error/trap).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_delegate_frame(
+        &self,
+        code_hash: [u8; 32],
+        component_bytes: &[u8],
+        ctx: ChainCallContext,
+        payload: Vec<u8>,
+        gas_limit: u64,
+        overlay: TxOverlay,
+        journal: Option<slots::Journal>,
+        delegate_depth: u8,
+    ) -> (
+        std::result::Result<Vec<u8>, String>,
+        TxOverlay,
+        Option<slots::Journal>,
+        u64,
+        bool,
+    ) {
+        let Ok(_slot_permit) = self.slot_semaphore.try_acquire() else {
+            return (
+                Err("VM pooling slot capacity exhausted during delegate-call".to_string()),
+                overlay,
+                journal,
+                0,
+                false,
+            );
+        };
+        let cached = match self.compile_and_cache(code_hash, component_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    Err(format!("delegate-call target compilation failed: {e}")),
+                    overlay,
+                    journal,
+                    0,
+                    false,
+                );
+            }
+        };
+        let contract_addr = ctx.contract_address;
+        let snapshot_clone = overlay.snapshot().clone();
+        let vm_clone = self.clone();
+        let mut store = match self.supervisor.build_chain_store(gas_limit, |state| {
+            state.insert_extension(ContractCallState {
+                ctx,
+                overlay,
+                delegate_depth,
+                v8_features: self.v8_features,
+                vm_handle: Some(vm_clone),
+            });
+            if let Some(j) = journal {
+                state.insert_extension(j);
+            } else if self.slot_storage {
+                state.insert_extension(slots::Journal::default());
+            }
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    Err(format!("delegate-call store init failed: {e}")),
+                    TxOverlay::new(contract_addr, snapshot_clone),
+                    None,
+                    0,
+                    false,
+                );
+            }
+        };
+
+        let exec_res: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
+            let instance = cached.instance_pre.instantiate_async(&mut store).await?;
+            if let Ok(func) = instance
+                .get_typed_func::<(Vec<u8>,), (std::result::Result<Vec<u8>, String>,)>(
+                    &mut store,
+                    "execute",
+                )
+            {
+                let (res,) = func.call_async(&mut store, (payload,)).await?;
+                Ok(res)
+            } else if let Ok(func) = instance.get_typed_func::<(), ()>(&mut store, "run") {
+                func.call_async(&mut store, ()).await?;
+                Ok(Ok(Vec::new()))
+            } else {
+                Err(wasmtime::Error::msg(
+                    "delegate-call target exports neither `execute` nor `run`",
+                ))
+            }
+        }
+        .await;
+
+        let remaining = store.get_fuel().unwrap_or(0);
+        let fuel_used = gas_limit.saturating_sub(remaining);
+        let out_overlay = std::mem::replace(
+            &mut store
+                .data_mut()
+                .get_extension_mut::<ContractCallState>()
+                .expect("ContractCallState present")
+                .overlay,
+            TxOverlay::new(contract_addr, snapshot_clone),
+        );
+        let out_journal = store.data().get_extension::<slots::Journal>().cloned();
+
+        match exec_res {
+            Ok(Ok(bytes)) => (Ok(bytes), out_overlay, out_journal, fuel_used, false),
+            Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false),
+            Err(err) => {
+                let is_oof = store.data().out_of_fuel
+                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
+                    || err.to_string().contains("all fuel consumed")
+                    || err.to_string().contains("OutOfFuel");
+                (
+                    Err(format!("delegate-call trapped: {err}")),
+                    out_overlay,
+                    out_journal,
+                    fuel_used,
+                    is_oof,
+                )
+            }
+        }
     }
 
     /// Executes a deployed contract deterministically in an isolated pooled Wasmtime slot,
@@ -349,10 +488,17 @@ impl FortVm {
         let contract_addr = ctx.contract_address;
         let overlay = TxOverlay::new_scoped(contract_addr, snapshot, access_scope, payout_budget);
 
+        let vm_clone = self.clone();
         let mut store = self
             .supervisor
             .build_chain_store(gas_limit, |state| {
-                state.insert_extension(ContractCallState { ctx, overlay });
+                state.insert_extension(ContractCallState {
+                    ctx,
+                    overlay,
+                    delegate_depth: 0,
+                    v8_features: self.v8_features,
+                    vm_handle: Some(vm_clone),
+                });
                 if self.slot_storage {
                     state.insert_extension(slots::Journal::default());
                 }
@@ -442,7 +588,7 @@ impl FortVm {
                         other => VmStatus::Trapped(other.to_string()),
                     }
                 } else {
-                    let msg = err.to_string();
+                    let msg = format!("{err:#}");
                     if msg.contains("all fuel consumed") || msg.contains("OutOfFuel") {
                         VmStatus::OutOfFuel
                     } else {

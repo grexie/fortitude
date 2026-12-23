@@ -1,0 +1,348 @@
+//! Fortitude v0.5.0 Native KoalaBear (`p = 2^31 - 2^24 + 1`) + Poseidon2-16 ZK Stack.
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agg;
+pub mod air;
+pub mod hash;
+pub mod prover;
+
+pub use air::{
+    build_main_trace_unchecked, build_prep_trace, derive_koala_public, validate_koala_witness,
+    FortV05KoalaAir, KoalaOutputNote, KoalaPublic, KoalaSpendInput, KoalaWitness, ACTIVE_ROWS,
+    LOG_ROWS, MAIN_W, PREP_W, PUB_N, ROWS,
+};
+pub use hash::{
+    bytes32_to_koala_hashed, bytes32_to_koala_strict, hash_bytes_to_koala,
+    hash_bytes_to_koala_bytes32, koala_asset_id_to_digest, koala_compute_note_commitment,
+    koala_compute_note_commitment_bytes, koala_compute_nullifier, koala_compute_nullifier_bytes,
+    koala_compute_value_commitment, koala_compute_value_commitment_bytes, koala_derive_caller_tag,
+    koala_derive_caller_tag_bytes, koala_derive_spend_pk, koala_derive_spend_pk_bytes,
+    koala_derive_stealth_pk_hash, koala_derive_stealth_pk_hash_bytes, koala_derive_stealth_tweak,
+    koala_digest_to_bytes32, koala_empty_note_tree_root_bytes, koala_empty_subtree_hashes,
+    koala_merkle_hash_bytes32, koala_merkle_hash_bytes32_strict, koala_tag_salt_to_digest,
+    koala_target_contract_to_digest, limbs5_pad8, limbs5_to_u128, p2_merkle, p2_sponge,
+    poseidon2_16_permute, u128_to_limbs5, KoalaDigest, DOM_BYTES_HASH, DOM_CALLER_TAG,
+    DOM_NOTE_CM, DOM_NULLIFIER, DOM_SPEND_PK, DOM_STEALTH_PK, DOM_TAG_CTX, DOM_VAL_CM,
+    KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
+};
+pub use prover::{
+    decode_koala_leaf_proof, encode_koala_leaf_proof, koala_leaf_preprocessed_vk,
+    koala_leaf_verifier_id, make_leaf_config, prove_koala_shielded_leaf,
+    verify_koala_shielded_leaf, LeafCfg, LeafProof, KOALA_LEAF_MAGIC, MAX_KOALA_LEAF_BYTES,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use agg::{
+    aggregate_koala_batch, benchmark_koala_1024_stages, benchmark_l1_worker_loop,
+    compute_batch_statements_root, compute_outer_statement, decode_koala_descriptor,
+    decode_outer_seal, descriptor_verifier_id, encode_koala_descriptor, encode_outer_seal,
+    hash_leaf_statement_native, hash_node_native, make_out_cfg, verify_koala_batch_seal,
+    BatchTreeShape, ColdOuterSealVerifier, KoalaBatchSeal, KoalaStageEconomics, OuterSealProof,
+    OuterSealVerifier,
+    DESC_WIRE_MAGIC, MAX_DESCRIPTOR_BYTES, MAX_OUTER_SEAL_BYTES, SEAL_WIRE_MAGIC,
+};
+
+/// Detected CPU SIMD vectorization profile for Proof Network aggregation workers (AVX-512 / AVX2 / NEON).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CpuSimdInfo {
+    pub arch: &'static str,
+    pub compiled_simd: &'static str,
+    pub runtime_simd: &'static str,
+    pub logical_cpus: usize,
+}
+
+/// Reports compile-time & runtime SIMD instruction sets available for Plonky3 `KoalaBear` proving.
+pub fn detect_cpu_simd() -> CpuSimdInfo {
+    let arch = std::env::consts::ARCH;
+    let compiled_simd = {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        {
+            "avx512"
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(target_feature = "avx512f"),
+            target_feature = "avx2"
+        ))]
+        {
+            "avx2"
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            "neon"
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "avx512f"),
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon"),
+        )))]
+        {
+            "scalar"
+        }
+    };
+    let runtime_simd = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                "avx512"
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                "avx2"
+            } else {
+                "sse2"
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            "neon"
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            "scalar"
+        }
+    };
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    CpuSimdInfo {
+        arch,
+        compiled_simd,
+        runtime_simd,
+        logical_cpus,
+    }
+}
+
+/// `FIP-114` Level 1 Host STARK Verification entry point (`solid:crypto-pq/primitives::verify-stark`).
+///
+/// Supports:
+/// 1. Built-in `koala_leaf_verifier_id()`: verifies a canonical `FTKOAL01` `FortV05KoalaAir` proof
+///    against 364-byte (`91 × u32 LE`) public inputs.
+/// 2. Compact `FTDESC01` outer batch seals: when `public_inputs` is a compact `FTDESC01` descriptor
+///    whose `descriptor_verifier_id` matches `verifier_id`, and `proof` is a `postcard`-encoded
+///    `KoalaBatchSeal`, cold-verifies the outer `BLAKE3-256` seal directly!
+/// 3. Self-contained registered descriptors (native targets): callers may also verify via
+///    `verify_host_stark_with_descriptor`.
+pub fn verify_host_stark(verifier_id: &[u8; 32], proof: &[u8], public_inputs: &[u8]) -> bool {
+    if *verifier_id == koala_leaf_verifier_id() {
+        let Ok(pub_in) = KoalaPublic::from_bytes(public_inputs) else {
+            return false;
+        };
+        return verify_koala_shielded_leaf(proof, &pub_in).is_ok();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if public_inputs.starts_with(DESC_WIRE_MAGIC)
+            && descriptor_verifier_id(public_inputs) == *verifier_id
+        {
+            let Ok(seal) = postcard::from_bytes::<KoalaBatchSeal>(proof) else {
+                return false;
+            };
+            return verify_koala_batch_seal(public_inputs, &seal).is_ok();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p3_field::PrimeCharacteristicRing;
+    use p3_koala_bear::{default_koalabear_poseidon2_16, KoalaBear as F};
+    use p3_symmetric::Permutation;
+
+    fn sample_digest(seed: u32) -> KoalaDigest {
+        std::array::from_fn(|i| F::from_u32(seed * 97 + i as u32 + 1))
+    }
+
+    fn make_tx(seed: u32, is_contract_call: bool) -> (KoalaWitness, KoalaPublic) {
+        let mut sibs0 = [(false, [F::ZERO; 8]); KOALA_TREE_DEPTH];
+        let mut sibs1 = [(false, [F::ZERO; 8]); KOALA_TREE_DEPTH];
+        for i in 0..KOALA_TREE_DEPTH {
+            sibs0[i] = (
+                (i + seed as usize) % 2 == 1,
+                sample_digest(seed * 100 + i as u32 + 10),
+            );
+            sibs1[i] = (
+                (i + seed as usize) % 2 == 0,
+                sample_digest(seed * 100 + i as u32 + 50),
+            );
+        }
+        let asset_id = if is_contract_call {
+            sample_digest(777)
+        } else {
+            [F::ZERO; 8]
+        };
+        let target_contract = if is_contract_call {
+            sample_digest(888)
+        } else {
+            [F::ZERO; 8]
+        };
+        let fee = 50_000_000_000u128;
+        let attached = if is_contract_call {
+            2_500_000_000_000_000_000u128
+        } else {
+            0u128
+        };
+        let in0_val = 5_000_000_000_000_000_000u128;
+        let in1_val = if is_contract_call {
+            1_000_000_000_000_000_000u128
+        } else {
+            0u128
+        };
+        let out0_val = 1_500_000_000_000_000_000u128;
+        let out1_val = in0_val + in1_val - out0_val - fee - attached;
+
+        let mut w = KoalaWitness {
+            spend_key: sample_digest(seed + 1),
+            inputs: [
+                KoalaSpendInput {
+                    active: true,
+                    value: in0_val,
+                    tweak: sample_digest(seed + 2),
+                    blinding: sample_digest(seed + 3),
+                    merkle_siblings: sibs0,
+                },
+                KoalaSpendInput {
+                    active: is_contract_call,
+                    value: in1_val,
+                    tweak: sample_digest(seed + 4),
+                    blinding: sample_digest(seed + 5),
+                    merkle_siblings: sibs1,
+                },
+            ],
+            outputs: [
+                KoalaOutputNote {
+                    owner_pk: sample_digest(seed + 6),
+                    value: out0_val,
+                    blinding: sample_digest(seed + 7),
+                },
+                KoalaOutputNote {
+                    owner_pk: sample_digest(seed + 8),
+                    value: out1_val,
+                    blinding: sample_digest(seed + 9),
+                },
+            ],
+            fee,
+            attached_value: attached,
+            attached_blinding: sample_digest(seed + 10),
+            tag_salt: sample_digest(seed + 11),
+        };
+        if is_contract_call {
+            let spk = p2_sponge(DOM_SPEND_PK, &[w.spend_key]);
+            let st0 = koala_derive_stealth_pk_hash(&spk, &w.inputs[0].tweak);
+            let cm0 = koala_compute_note_commitment(in0_val, &st0, &asset_id, &w.inputs[0].blinding);
+            let st1 = koala_derive_stealth_pk_hash(&spk, &w.inputs[1].tweak);
+            let cm1 = koala_compute_note_commitment(in1_val, &st1, &asset_id, &w.inputs[1].blinding);
+            w.inputs[0].merkle_siblings[0] = (false, cm1);
+            w.inputs[1].merkle_siblings[0] = (true, cm0);
+            for lv in 1..KOALA_TREE_DEPTH {
+                w.inputs[1].merkle_siblings[lv] = w.inputs[0].merkle_siblings[lv];
+            }
+        }
+        let disclosed = if is_contract_call {
+            Some(attached)
+        } else {
+            None
+        };
+        let pub_in = derive_koala_public(
+            &w,
+            asset_id,
+            target_contract,
+            disclosed,
+            sample_digest(seed + 999),
+        );
+        (w, pub_in)
+    }
+
+    #[test]
+    fn poseidon2_air_matches_plonky3_permutation_bit_for_bit() {
+        let perm16 = default_koalabear_poseidon2_16();
+        let ref_in: [F; 16] = std::array::from_fn(|i| F::from_u32((i as u32 + 1) * 1234567));
+        let mut ref_out = ref_in;
+        perm16.permute_mut(&mut ref_out);
+        let mut tmp = F::zero_vec(ROWS * MAIN_W);
+        let air_out = air::fill_poseidon2_slot(&mut tmp, 0, ref_in);
+        assert_eq!(air_out, ref_out);
+    }
+
+    #[test]
+    fn koala_leaf_proves_payment_contract_and_rejects_forgeries() {
+        let (w_pay, p_pay) = make_tx(1, false);
+        let (w_call, p_call) = make_tx(2, true);
+
+        let pay_proof = prove_koala_shielded_leaf(&w_pay, &p_pay, [0x11; 32]).unwrap();
+        verify_koala_shielded_leaf(&pay_proof, &p_pay).unwrap();
+        assert!(verify_host_stark(
+            &koala_leaf_verifier_id(),
+            &pay_proof,
+            &p_pay.to_bytes()
+        ));
+
+        let call_proof = prove_koala_shielded_leaf(&w_call, &p_call, [0x22; 32]).unwrap();
+        verify_koala_shielded_leaf(&call_proof, &p_call).unwrap();
+
+        // 1. Wrong pub_inputs_digest (relayer malleability) MUST fail!
+        let mut bad_digest = p_pay.clone();
+        bad_digest.pub_inputs_digest[0] += F::ONE;
+        assert!(verify_koala_shielded_leaf(&pay_proof, &bad_digest).is_err());
+
+        // 2. Forged caller_tag MUST fail!
+        let mut bad_tag = p_call.clone();
+        bad_tag.caller_tag[0] += F::ONE;
+        assert!(verify_koala_shielded_leaf(&call_proof, &bad_tag).is_err());
+
+        // 3. Value inflation (+1) MUST fail cryptographically even if unchecked!
+        let mut bad_w = w_pay.clone();
+        bad_w.outputs[1].value += 1;
+        let bad_pub = derive_koala_public(&bad_w, [F::ZERO; 8], [F::ZERO; 8], None, p_pay.pub_inputs_digest);
+        let bad_proof = prover::prove_koala_shielded_leaf_unchecked(&bad_w, &bad_pub, [0x33; 32]).unwrap();
+        assert!(verify_koala_shielded_leaf(&bad_proof, &bad_pub).is_err());
+
+        // 4. Wrong disclosed_value MUST fail cryptographically!
+        let mut bad_disc = p_call.clone();
+        bad_disc.disclosed_limbs = u128_to_limbs5(w_call.attached_value + 1);
+        let bad_p2 = prover::prove_koala_shielded_leaf_unchecked(&w_call, &bad_disc, [0x44; 32]).unwrap();
+        assert!(verify_koala_shielded_leaf(&bad_p2, &bad_disc).is_err());
+
+        // 5. Trailing malleable byte MUST be rejected!
+        let mut trailing = pay_proof.clone();
+        trailing.push(0x00);
+        assert!(verify_koala_shielded_leaf(&trailing, &p_pay).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recursive_outer_seal_aggregates_payment_and_contract_with_payout_binding() {
+        let (w_pay, p_pay) = make_tx(10, false);
+        let (w_call, p_call) = make_tx(11, true);
+        let pf0 = prove_koala_shielded_leaf(&w_pay, &p_pay, [0xA1; 32]).unwrap();
+        let pf1 = prove_koala_shielded_leaf(&w_call, &p_call, [0xB2; 32]).unwrap();
+
+        let ctx_hash = [0x42; 32];
+        let prover_payout = [0x77; 32];
+        let (seal, desc) = aggregate_koala_batch(
+            4314,
+            BatchTreeShape::Compact2,
+            &[(&pf0, &p_pay), (&pf1, &p_call)],
+            ctx_hash,
+            prover_payout,
+        )
+        .expect("aggregate compact 2-tx batch");
+
+        assert!(desc.len() <= MAX_DESCRIPTOR_BYTES);
+        verify_koala_batch_seal(&desc, &seal).expect("cold descriptor verification must pass");
+
+        // FIP-114 host verify_stark works directly on the compact outer seal too!
+        let seal_wire = postcard::to_allocvec(&seal).unwrap();
+        assert!(verify_host_stark(&seal.verifier_id, &seal_wire, &desc));
+
+        // Anti-front-running check: swapping prover_payout MUST fail verification!
+        let mut stolen = seal.clone();
+        stolen.prover_payout[0] ^= 0x01;
+        assert!(verify_koala_batch_seal(&desc, &stolen).is_err());
+
+        // Swapping context_hash MUST fail verification!
+        let mut bad_ctx = seal.clone();
+        bad_ctx.context_hash[0] ^= 0x01;
+        assert!(verify_koala_batch_seal(&desc, &bad_ctx).is_err());
+    }
+}

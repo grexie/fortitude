@@ -79,7 +79,8 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
-    /// Local isolated devnet configuration (full Winterfell PQ FRI ZK-STARK shielded verifier active).
+    /// Local isolated devnet / v0.5.0 testnet configuration (Chain `4314`, Protocol V8 from genesis:
+    /// native KoalaBear + Poseidon2 STARKs, V7 word slots, `FIP-114` Level 1, `FIP-1967` proxy).
     pub fn devnet_default() -> Result<Self> {
         Ok(Self {
             chain_id: DEFAULT_CHAIN_ID,
@@ -91,7 +92,7 @@ impl NodeConfig {
             max_mempool_bytes: DEFAULT_MAX_MEMPOOL_BYTES,
             max_retained_blocks: 4_096,
             max_retained_receipts: 65_536,
-            protocol_schedule: ProtocolSchedule::default(),
+            protocol_schedule: ProtocolSchedule::for_chain(DEFAULT_CHAIN_ID),
             allow_shielded: true,
             trusted_validators: Vec::new(),
             validator_key: PqKeypair::generate(SigAlg::MlDsa65)?,
@@ -100,8 +101,7 @@ impl NodeConfig {
         })
     }
 
-    /// Shared network configuration (`--role validator`, `--role follower`, `--role rpc`):
-    /// enforces v0.3.0 Winterfell PQ FRI ZK-STARK shielded verification & full consensus rules.
+    /// Shared network configuration (`--role validator`, `--role follower`, `--role rpc`).
     pub fn shared_network_default() -> Result<Self> {
         Self::devnet_default()
     }
@@ -1424,6 +1424,12 @@ impl FortNode {
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
         let allow_shielded = self.config.allow_shielded;
 
+        if !active_params.enable_proof_network() && block.batch_seal.is_some() {
+            bail!(
+                "delta block {expected_height} attached batch_seal before protocol v8 activation"
+            );
+        }
+
         let tip_policy = if active_params.shielded_proposer_tips {
             ProposerTipPolicy::V6Verify(block.proposer_tip_note.as_ref())
         } else {
@@ -2169,6 +2175,7 @@ impl FortNode {
             witnesses,
             receipts: exec_out.receipts,
             proposer_tip_note: exec_out.proposer_tip_note,
+            batch_seal: None,
         };
 
         // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts (`[P0-03]`)!

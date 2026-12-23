@@ -1,21 +1,19 @@
 //! Clean JSON-over-linear-memory WebAssembly ABI (`wasm32-unknown-unknown`) so `libfortitude`
-//! and `honeypot.grexie.com` execute the exact same Rust `fort-zk` Winterfell STARK prover
-//! and Rescue-Prime `Rp64_256` hash functions client-side with zero JS re-implementation drift.
+//! and `honeypot.grexie.com` execute the exact same Rust `fort-zk` v0.5.0 KoalaBear + Poseidon2
+//! Plonky3 STARK prover and algebraic hash functions client-side with zero JS drift.
 
-use crate::air::ShieldedStarkPublicInputs;
-use crate::hash::{
-    asset_id_to_felts, bytes32_to_felts_hashed, bytes32_to_felts_strict,
-    compute_note_commitment_bytes, compute_nullifier_bytes, compute_value_commitment_bytes,
-    derive_caller_tag_bytes, derive_spend_pk_bytes, derive_stealth_pk_hash_bytes,
-    derive_stealth_tweak_felts, felts_to_bytes32, tag_salt_to_felts, target_contract_to_felts,
-    u128_to_limbs, Felt4, SHIELDED_TREE_DEPTH,
+use crate::koala::{
+    bytes32_to_koala_hashed, bytes32_to_koala_strict, koala_asset_id_to_digest,
+    koala_compute_note_commitment_bytes, koala_compute_nullifier_bytes,
+    koala_compute_value_commitment_bytes, koala_derive_caller_tag_bytes,
+    koala_derive_spend_pk_bytes, koala_derive_stealth_pk_hash_bytes, koala_derive_stealth_tweak,
+    koala_digest_to_bytes32, koala_tag_salt_to_digest, koala_target_contract_to_digest,
+    prove_koala_shielded_leaf, u128_to_limbs5, verify_koala_shielded_leaf, KoalaDigest,
+    KoalaOutputNote, KoalaPublic, KoalaSpendInput, KoalaWitness, KOALA_TREE_DEPTH,
 };
-use crate::prover::{
-    prove_shielded_stark, verify_shielded_stark, OutputNoteWitness, ShieldedStarkWitness,
-    SpendInputWitness,
-};
+use p3_field::PrimeCharacteristicRing;
+use p3_koala_bear::KoalaBear;
 use serde::{Deserialize, Serialize};
-use winterfell::math::FieldElement;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WasmSpendInput {
@@ -99,9 +97,9 @@ fn parse_u128(s: &str) -> Result<u128, String> {
         .map_err(|e| format!("invalid u128 '{s}': {e}"))
 }
 
-fn strict_felt4(h: &str) -> Result<Felt4, String> {
+fn strict_koala(h: &str) -> Result<KoalaDigest, String> {
     let b = decode_hex32(h)?;
-    bytes32_to_felts_strict(&b)
+    bytes32_to_koala_strict(&b)
 }
 
 /// Executes a JSON hash operation request (usable from both native Rust tests and Browser Wasm).
@@ -110,13 +108,13 @@ pub fn exec_hash_op_json(req_json: &str) -> String {
         let op: WasmHashOp = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
         let out = match op {
             WasmHashOp::DeriveSpendPk { spend_key_hex } => {
-                derive_spend_pk_bytes(&decode_hex32(&spend_key_hex)?)
+                koala_derive_spend_pk_bytes(&decode_hex32(&spend_key_hex)?)
             }
             WasmHashOp::DeriveStealthPkHash {
                 spend_pk_hex,
                 shared_secret_hex,
                 blinding_hex,
-            } => derive_stealth_pk_hash_bytes(
+            } => koala_derive_stealth_pk_hash_bytes(
                 &decode_hex32(&spend_pk_hex)?,
                 &decode_hex32(&shared_secret_hex)?,
                 &decode_hex32(&blinding_hex)?,
@@ -126,7 +124,7 @@ pub fn exec_hash_op_json(req_json: &str) -> String {
                 stealth_pk_hash_hex,
                 asset_id_hex,
                 blinding_hex,
-            } => compute_note_commitment_bytes(
+            } => koala_compute_note_commitment_bytes(
                 parse_u128(&value)?,
                 &decode_hex32(&stealth_pk_hash_hex)?,
                 &decode_hex32(&asset_id_hex)?,
@@ -135,14 +133,17 @@ pub fn exec_hash_op_json(req_json: &str) -> String {
             WasmHashOp::Nullifier {
                 spend_key_hex,
                 commitment_hex,
-            } => compute_nullifier_bytes(
+            } => koala_compute_nullifier_bytes(
                 &decode_hex32(&spend_key_hex)?,
                 &decode_hex32(&commitment_hex)?,
             ),
             WasmHashOp::ValueCommitment {
                 value,
                 blinding_hex,
-            } => compute_value_commitment_bytes(parse_u128(&value)?, &decode_hex32(&blinding_hex)?),
+            } => koala_compute_value_commitment_bytes(
+                parse_u128(&value)?,
+                &decode_hex32(&blinding_hex)?,
+            ),
             WasmHashOp::CallerTag {
                 spend_key_hex,
                 target_contract_hex,
@@ -152,7 +153,7 @@ pub fn exec_hash_op_json(req_json: &str) -> String {
                     Some(h) if !h.trim().is_empty() => Some(decode_hex32(&h)?),
                     _ => None,
                 };
-                derive_caller_tag_bytes(
+                koala_derive_caller_tag_bytes(
                     &decode_hex32(&spend_key_hex)?,
                     &decode_hex32(&target_contract_hex)?,
                     salt_b.as_ref(),
@@ -171,81 +172,82 @@ pub fn exec_hash_op_json(req_json: &str) -> String {
 pub fn exec_prove_json(req_json: &str) -> String {
     let res: Result<String, String> = (|| {
         let req: WasmProveRequest = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
-        let parse_inp = |w: &WasmSpendInput| -> Result<SpendInputWitness, String> {
-            if w.siblings.len() != SHIELDED_TREE_DEPTH {
+        let sk_raw = decode_hex32(&req.inputs[0].spend_key_hex)?;
+        let parse_inp = |w: &WasmSpendInput| -> Result<KoalaSpendInput, String> {
+            if w.siblings.len() != KOALA_TREE_DEPTH {
                 return Err(format!(
                     "expected {} Merkle siblings, got {}",
-                    SHIELDED_TREE_DEPTH,
+                    KOALA_TREE_DEPTH,
                     w.siblings.len()
                 ));
             }
-            let sk_raw = decode_hex32(&w.spend_key_hex)?;
             let ss_raw = decode_hex32(&w.shared_secret_hex)?;
             let blind_raw = decode_hex32(&w.blinding_hex)?;
-            let mut merkle_siblings = [(false, [winterfell::math::fields::f64::BaseElement::ZERO; 4]); SHIELDED_TREE_DEPTH];
-            for (i, (is_right, h)) in w.siblings.iter().enumerate() {
-                merkle_siblings[i] = (*is_right, strict_felt4(h)?);
+            let mut merkle_siblings = [(false, [KoalaBear::ZERO; 8]); KOALA_TREE_DEPTH];
+            for (i, (sibling_is_right, h)) in w.siblings.iter().enumerate() {
+                merkle_siblings[i] = (!*sibling_is_right, strict_koala(h)?);
             }
-            Ok(SpendInputWitness {
+            Ok(KoalaSpendInput {
                 active: w.active,
-                spend_key: bytes32_to_felts_hashed(&sk_raw),
-                stealth_tweak: derive_stealth_tweak_felts(&ss_raw, &blind_raw),
                 value: parse_u128(&w.value)?,
-                blinding: bytes32_to_felts_hashed(&blind_raw),
+                tweak: koala_derive_stealth_tweak(&ss_raw, &blind_raw),
+                blinding: bytes32_to_koala_hashed(&blind_raw),
                 merkle_siblings,
             })
         };
-        let parse_out = |w: &WasmOutputNote| -> Result<OutputNoteWitness, String> {
+        let parse_out = |w: &WasmOutputNote| -> Result<KoalaOutputNote, String> {
             let blind_raw = decode_hex32(&w.blinding_hex)?;
-            Ok(OutputNoteWitness {
+            Ok(KoalaOutputNote {
+                owner_pk: strict_koala(&w.stealth_pk_hash_hex)?,
                 value: parse_u128(&w.value)?,
-                stealth_pk_hash: strict_felt4(&w.stealth_pk_hash_hex)?,
-                blinding: bytes32_to_felts_hashed(&blind_raw),
+                blinding: bytes32_to_koala_hashed(&blind_raw),
             })
         };
 
         let att_val = parse_u128(&req.attached_value)?;
         let att_blind_raw = decode_hex32(&req.attached_value_blinding_hex)?;
+        let fee = parse_u128(&req.fee)?;
         let salt_raw = match &req.tag_salt_hex {
             Some(h) if !h.trim().is_empty() => Some(decode_hex32(h)?),
             _ => None,
         };
-        let witness = ShieldedStarkWitness {
+        let witness = KoalaWitness {
+            spend_key: bytes32_to_koala_hashed(&sk_raw),
             inputs: [parse_inp(&req.inputs[0])?, parse_inp(&req.inputs[1])?],
             outputs: [parse_out(&req.outputs[0])?, parse_out(&req.outputs[1])?],
+            fee,
             attached_value: att_val,
-            attached_value_blinding: bytes32_to_felts_hashed(&att_blind_raw),
-            tag_salt: tag_salt_to_felts(salt_raw.as_ref()),
-            zk_blinding_seed: decode_hex32(&req.zk_blinding_seed_hex)?,
+            attached_blinding: bytes32_to_koala_hashed(&att_blind_raw),
+            tag_salt: koala_tag_salt_to_digest(salt_raw.as_ref()),
         };
 
         let disc_opt = match &req.disclosed_value {
             Some(s) if !s.trim().is_empty() => Some(parse_u128(s)?),
             _ => None,
         };
-        let pub_inputs = ShieldedStarkPublicInputs {
-            anchor_root: strict_felt4(&req.anchor_root_hex)?,
-            nullifiers: [
-                strict_felt4(&req.nullifiers_hex[0])?,
-                strict_felt4(&req.nullifiers_hex[1])?,
-            ],
-            output_commitments: [
-                strict_felt4(&req.output_commitments_hex[0])?,
-                strict_felt4(&req.output_commitments_hex[1])?,
-            ],
-            attached_value_commitment: strict_felt4(&req.attached_value_commitment_hex)?,
-            fee_limbs: u128_to_limbs(parse_u128(&req.fee)?),
-            asset_id: asset_id_to_felts(&decode_hex32(&req.asset_id_hex)?),
-            target_contract: target_contract_to_felts(&decode_hex32(&req.target_contract_hex)?),
-            caller_tag: strict_felt4(&req.caller_tag_hex)?,
-            has_disclosed_value: disc_opt.is_some(),
-            disclosed_limbs: u128_to_limbs(disc_opt.unwrap_or(0)),
-            pub_inputs_digest: bytes32_to_felts_hashed(&decode_hex32(&req.pub_inputs_digest_hex)?),
+        let pub_inputs = KoalaPublic {
+            anchor_root: strict_koala(&req.anchor_root_hex)?,
+            nf0: strict_koala(&req.nullifiers_hex[0])?,
+            nf1: strict_koala(&req.nullifiers_hex[1])?,
+            out_cm0: strict_koala(&req.output_commitments_hex[0])?,
+            out_cm1: strict_koala(&req.output_commitments_hex[1])?,
+            val_cm: strict_koala(&req.attached_value_commitment_hex)?,
+            caller_tag: strict_koala(&req.caller_tag_hex)?,
+            asset_id: koala_asset_id_to_digest(&decode_hex32(&req.asset_id_hex)?),
+            target_contract: koala_target_contract_to_digest(&decode_hex32(&req.target_contract_hex)?),
+            fee_limbs: u128_to_limbs5(fee),
+            has_disclosed_value: if disc_opt.is_some() {
+                KoalaBear::ONE
+            } else {
+                KoalaBear::ZERO
+            },
+            disclosed_limbs: u128_to_limbs5(disc_opt.unwrap_or(0)),
+            pub_inputs_digest: bytes32_to_koala_hashed(&decode_hex32(&req.pub_inputs_digest_hex)?),
         };
 
-        let proof_bytes = prove_shielded_stark(&witness, &pub_inputs)?;
-        // Self-verify before returning so a buggy caller fails fast client-side
-        verify_shielded_stark(&proof_bytes, &pub_inputs)?;
+        let zk_seed = decode_hex32(&req.zk_blinding_seed_hex)?;
+        let proof_bytes = prove_koala_shielded_leaf(&witness, &pub_inputs, zk_seed)?;
+        verify_koala_shielded_leaf(&proof_bytes, &pub_inputs)?;
         Ok(hex::encode(proof_bytes))
     })();
     match res {
@@ -254,15 +256,10 @@ pub fn exec_prove_json(req_json: &str) -> String {
     }
 }
 
-/// Ensures `felts_to_bytes32` stays linked in wasm builds.
 #[allow(dead_code)]
-fn _keep_link(f: &Felt4) -> [u8; 32] {
-    felts_to_bytes32(f)
+fn _keep_link(d: &KoalaDigest) -> [u8; 32] {
+    koala_digest_to_bytes32(d)
 }
-
-// ================================================================================================
-// C-ABI WebAssembly Exports (`wasm32-unknown-unknown`) — zero wasm-bindgen CLI dependency!
-// ================================================================================================
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_exports {

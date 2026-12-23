@@ -1,11 +1,15 @@
-//! Fortitude (`FORT`) v0.3.0 Post-Quantum FRI ZK-STARK Shielded Prover & Verifier.
+//! Fortitude (`FORT`) v0.5.0 Post-Quantum FRI ZK-STARK Shielded Prover, Recursive Aggregator & Verifier.
 //!
-//! Built on Winterfell 0.13 (Goldilocks 64-bit prime field `p = 2^64 - 2^32 + 1`,
-//! Quadratic 128-bit extension field, Blake3-256 FRI commitments, Rescue-Prime `Rp64_256`
-//! algebraic hash, zero trusted setup, 100+ bit post-quantum security).
+//! - **v0.5.0 Primary Stack (`koala`):** Native 31-bit KoalaBear (`p = 2^31 - 2^24 + 1`) +
+//!   `Poseidon2-16` unified payment & contract invocation AIR (`FortV05KoalaAir`), ZK-blinded
+//!   wallet leaves (`HidingFriPcs` + `MerkleTreeHidingMmcs`), 4-level Plonky3 recursive aggregation
+//!   into compact `BLAKE3-256` outer batch seals, and `FIP-114` Level 1 host STARK verification.
+//! - **Legacy Modules (`air`, `hash`, `prover`, `storage_seal`):** Retained for `FIP-106` `PoRep`
+//!   `StorageSealAir` and legacy Goldilocks `v0.4.x` address compatibility.
 
 pub mod air;
 pub mod hash;
+pub mod koala;
 pub mod prover;
 pub mod storage_seal;
 pub mod wasm_api;

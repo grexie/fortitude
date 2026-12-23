@@ -28,4 +28,8 @@ interface context {
         value-le: list<u8>,
         memo: list<u8>,
     ) -> result<list<u8>, string>;
+    /// FIP-1967: Deterministic, bounded-depth (`<= 8`), fuel-metered delegate execution of the
+    /// deployed contract at `impl-addr` (32 bytes) inside the calling proxy's storage namespace,
+    /// preserving `caller-tag`, `attached-value-commitment`, and `disclosed-value`.
+    delegate-call: func(impl-addr: list<u8>, payload: list<u8>) -> result<list<u8>, string>;
 }

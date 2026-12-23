@@ -212,6 +212,15 @@ pub struct TxOverlay {
     emitted_notes: Vec<([u8; 32], EncryptedNote)>,
 }
 
+/// Rollback checkpoint for nested `FIP-1967` `delegate-call` frames inside a single transaction.
+#[derive(Clone)]
+pub struct TxOverlayCheckpoint {
+    emitted_value_total: u128,
+    emit_seq: u32,
+    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    emitted_notes_len: usize,
+}
+
 impl TxOverlay {
     pub fn new(contract: Address, snapshot: StateSnapshot) -> Self {
         Self::new_scoped(contract, snapshot, AccessScope::Unrestricted, 0)
@@ -233,6 +242,30 @@ impl TxOverlay {
             writes: BTreeMap::new(),
             emitted_notes: Vec::new(),
         }
+    }
+
+    /// Captures a deterministic savepoint before entering a nested `FIP-1967` `delegate-call`.
+    pub fn checkpoint(&self) -> TxOverlayCheckpoint {
+        TxOverlayCheckpoint {
+            emitted_value_total: self.emitted_value_total,
+            emit_seq: self.emit_seq,
+            writes: self.writes.clone(),
+            emitted_notes_len: self.emitted_notes.len(),
+        }
+    }
+
+    /// Atomically restores all storage writes and emitted shielded notes to a prior savepoint
+    /// if a nested `FIP-1967` `delegate-call` reverts or traps.
+    pub fn rollback(&mut self, cp: TxOverlayCheckpoint) {
+        self.emitted_value_total = cp.emitted_value_total;
+        self.emit_seq = cp.emit_seq;
+        self.writes = cp.writes;
+        self.emitted_notes.truncate(cp.emitted_notes_len);
+    }
+
+    /// Exposes the read-only `StateSnapshot` so host `delegate-call` can resolve `impl_addr` code.
+    pub fn snapshot(&self) -> &StateSnapshot {
+        &self.snapshot
     }
 
     pub fn next_emit_seq(&mut self) -> u32 {

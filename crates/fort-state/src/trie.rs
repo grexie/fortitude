@@ -7,11 +7,10 @@ const SMT_LEAF_DOMAIN: &[u8] = b"fort:smt:leaf:v2:";
 const SMT_NODE_DOMAIN: &[u8] = b"fort:smt:node:v2:";
 const SMT_KEY_DOMAIN: &[u8] = b"fort:smt:key:v2:";
 const SMT_VAL_DOMAIN: &[u8] = b"fort:smt:val:v2:";
-const NOTE_TREE_NODE_DOMAIN: &[u8] = b"fort:note-tree:node:v1:";
 const STATE_ROOT_DOMAIN: &[u8] = b"fort:state-root:v1:";
 
 /// Depth of the global append-only shielded note commitment tree (`2^20 = 1,048,576` notes),
-/// matching `fort-zk`'s Rescue-Prime `Rp64_256` STARK AIR bit-for-bit.
+/// matching `fort-zk`'s v0.5.0 KoalaBear + Poseidon2-16 STARK AIR bit-for-bit.
 pub const NOTE_TREE_DEPTH: usize = fort_zk::SHIELDED_TREE_DEPTH;
 
 /// Account state record stored in the state trie.
@@ -428,7 +427,7 @@ impl NoteCommitmentTree {
     }
 
     fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-        fort_zk::merkle_hash_bytes32(left, right)
+        fort_zk::koala::koala_merkle_hash_bytes32(left, right)
     }
 
     pub fn len(&self) -> usize {

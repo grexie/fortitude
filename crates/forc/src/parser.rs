@@ -175,6 +175,7 @@ impl Parser {
         let mut state_vars = Vec::new();
         let mut events = Vec::new();
         let mut constructor = None;
+        let mut fallback = None;
         let mut functions = Vec::new();
 
         while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
@@ -185,6 +186,12 @@ impl Parser {
                         bail!("duplicate constructor in contract `{name}`");
                     }
                     constructor = Some(self.parse_constructor()?);
+                }
+                TokenKind::Ident(s) if s == "fallback" && *self.peek_n(1) == TokenKind::LParen => {
+                    if fallback.is_some() {
+                        bail!("duplicate fallback in contract `{name}`");
+                    }
+                    fallback = Some(self.parse_fallback()?);
                 }
                 TokenKind::Function => {
                     functions.push(self.parse_function()?);
@@ -201,6 +208,7 @@ impl Parser {
             state_vars,
             events,
             constructor,
+            fallback,
             functions,
         })
     }
@@ -291,6 +299,60 @@ impl Parser {
         }
         let body = self.parse_block()?;
         Ok(ConstructorDecl { params, body })
+    }
+
+    fn parse_fallback(&mut self) -> Result<FunctionDecl> {
+        let _ = self.expect_ident()?; // "fallback"
+        let params = self.parse_params()?;
+        if !params.is_empty() {
+            bail!("fallback() cannot take parameters");
+        }
+        let mut visibility = Visibility::External;
+        let mut mutability = Mutability::Mutable;
+        loop {
+            match self.peek_kind() {
+                TokenKind::External => {
+                    self.bump();
+                    visibility = Visibility::External;
+                }
+                TokenKind::Public => {
+                    self.bump();
+                    visibility = Visibility::Public;
+                }
+                TokenKind::Payable => {
+                    self.bump();
+                    mutability = Mutability::Payable;
+                }
+                TokenKind::Ident(s) if s == "override" || s == "virtual" => {
+                    self.bump();
+                }
+                _ => break,
+            }
+        }
+        let returns = if *self.peek_kind() == TokenKind::Returns {
+            self.bump();
+            self.expect(&TokenKind::LParen)?;
+            let ty = self.parse_type()?;
+            self.skip_data_location();
+            if let TokenKind::Ident(_) = self.peek_kind() {
+                self.bump();
+            }
+            self.expect(&TokenKind::RParen)?;
+            Some(ty)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        Ok(FunctionDecl {
+            sig: FunctionSig {
+                name: "fallback".into(),
+                params: vec![],
+                visibility,
+                mutability,
+                returns,
+            },
+            body,
+        })
     }
 
     fn parse_function_sig(&mut self) -> Result<FunctionSig> {
@@ -775,6 +837,10 @@ impl Parser {
                 TokenKind::LParen => {
                     let callee = match expr {
                         Expr::Ident(s) => s,
+                        Expr::Member { object, field } => match *object {
+                            Expr::Ident(obj) => format!("{obj}.{field}"),
+                            _ => bail!("only direct or module-qualified function calls are supported in Forlica"),
+                        },
                         _ => bail!("only direct function calls are supported in Forlica"),
                     };
                     self.bump();

@@ -357,6 +357,8 @@ fn rebuild_4080_sparse_index_from_release_bundle() {
     )));
     std::fs::create_dir(&dir.0).unwrap();
     let mut cfg = NodeConfig::shared_network_default().unwrap();
+    cfg.chain_id = 4080;
+    cfg.genesis_hash = fort_node::types::default_genesis_hash(4080);
     cfg.trusted_validators = [
         "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
         "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",

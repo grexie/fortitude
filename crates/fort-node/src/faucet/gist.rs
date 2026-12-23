@@ -149,7 +149,7 @@ impl Guard {
         anyhow::ensure!(
             matches!(
                 chain,
-                crate::DEFAULT_CHAIN_ID | crate::FINAL_TESTNET_CHAIN_ID
+                crate::LEGACY_TESTNET_4080_CHAIN_ID | crate::FINAL_TESTNET_CHAIN_ID
             ),
             "faucet is restricted to Fortitude testnets"
         );

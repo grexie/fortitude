@@ -20,14 +20,19 @@ use crate::pq::{
     random_bytes, sha3_256, shake256_xof, ExpandedKemDecapsulator, KemKeypair, PqKeypair, SigAlg,
 };
 use anyhow::{anyhow, bail, Result};
-use fort_zk::{
-    asset_id_to_felts, bytes32_to_felts_hashed, bytes32_to_felts_strict,
-    compute_note_commitment_bytes, compute_nullifier_bytes, compute_value_commitment_bytes,
-    derive_caller_tag_bytes, derive_spend_pk_bytes, derive_stealth_pk_hash_bytes,
-    derive_stealth_tweak_felts, empty_subtree_hashes, felts_to_bytes32, merkle_hash_bytes32,
-    prove_shielded_stark, tag_salt_to_felts, target_contract_to_felts, u128_to_limbs,
-    verify_shielded_stark, Felt4, OutputNoteWitness, ShieldedStarkPublicInputs,
-    ShieldedStarkWitness, SpendInputWitness, SHIELDED_TREE_DEPTH,
+use fort_zk::koala::{
+    bytes32_to_koala_hashed, bytes32_to_koala_strict, koala_asset_id_to_digest,
+    koala_compute_note_commitment_bytes as compute_note_commitment_bytes,
+    koala_compute_nullifier_bytes as compute_nullifier_bytes,
+    koala_compute_value_commitment_bytes as compute_value_commitment_bytes,
+    koala_derive_caller_tag_bytes as derive_caller_tag_bytes,
+    koala_derive_spend_pk_bytes as derive_spend_pk_bytes,
+    koala_derive_stealth_pk_hash_bytes as derive_stealth_pk_hash_bytes,
+    koala_derive_stealth_tweak, koala_digest_to_bytes32, koala_empty_subtree_hashes,
+    koala_merkle_hash_bytes32 as merkle_hash_bytes32, koala_tag_salt_to_digest,
+    koala_target_contract_to_digest, prove_koala_shielded_leaf, u128_to_limbs5,
+    verify_koala_shielded_leaf, KoalaDigest, KoalaOutputNote, KoalaPublic, KoalaSpendInput,
+    KoalaWitness, KOALA_TREE_DEPTH as SHIELDED_TREE_DEPTH,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -41,8 +46,8 @@ pub const CANONICAL_MIN_OUTPUTS: usize = 2;
 pub const CANONICAL_SHIELDED_INPUTS: usize = 2;
 /// Fixed plaintext note payload size: value(16) + asset_id(32) + blinding(32) + memo(64) = 144 bytes.
 pub const FIXED_NOTE_PLAINTEXT_LEN: usize = 16 + 32 + 32 + 64;
-/// Shielded proof wire version for Fortitude v0.3.0 Winterfell PQ FRI ZK-STARK.
-pub const SHIELDED_STARK_PROOF_VERSION: u8 = 2;
+/// Shielded proof wire version for Fortitude v0.5.0 KoalaBear + Poseidon2 Plonky3 FRI ZK-STARK.
+pub const SHIELDED_STARK_PROOF_VERSION: u8 = 3;
 
 const ENC_NOTES_HASH_DOMAIN: &[u8] = b"fort:enc-notes:v1:";
 const ETAG_DOMAIN: &[u8] = b"fort:etag:v1:";
@@ -175,9 +180,9 @@ impl ShieldedWallet {
             shared_secret,
         };
         let nf = note.nullifier(&self.spend_key);
-        let zeros = empty_subtree_hashes();
+        let zeros = koala_empty_subtree_hashes();
         let siblings = (0..SHIELDED_TREE_DEPTH)
-            .map(|lvl| (true, felts_to_bytes32(&zeros[lvl])))
+            .map(|lvl| (true, koala_digest_to_bytes32(&zeros[lvl])))
             .collect();
         Ok((
             SpendWitness {
@@ -662,8 +667,8 @@ impl ShieldedPublicInputs {
         sha3_256(&buf)
     }
 
-    /// Converts these transaction public inputs into strictly canonical `fort-zk` Goldilocks STARK inputs.
-    pub fn to_stark_inputs(&self) -> Result<ShieldedStarkPublicInputs> {
+    /// Converts these transaction public inputs into strictly canonical `fort-zk` v0.5.0 KoalaBear STARK inputs.
+    pub fn to_koala_inputs(&self) -> Result<KoalaPublic> {
         if self.nullifiers.len() != CANONICAL_SHIELDED_INPUTS {
             bail!(
                 "shielded STARK requires exactly {} nullifiers, got {}",
@@ -678,25 +683,25 @@ impl ShieldedPublicInputs {
                 self.output_commitments.len()
             );
         }
-        Ok(ShieldedStarkPublicInputs {
-            anchor_root: bytes32_to_felts_strict(&self.anchor_root).map_err(|e| anyhow!(e))?,
-            nullifiers: [
-                bytes32_to_felts_strict(&self.nullifiers[0]).map_err(|e| anyhow!(e))?,
-                bytes32_to_felts_strict(&self.nullifiers[1]).map_err(|e| anyhow!(e))?,
-            ],
-            output_commitments: [
-                bytes32_to_felts_strict(&self.output_commitments[0]).map_err(|e| anyhow!(e))?,
-                bytes32_to_felts_strict(&self.output_commitments[1]).map_err(|e| anyhow!(e))?,
-            ],
-            attached_value_commitment: bytes32_to_felts_strict(&self.attached_value_commitment)
+        Ok(KoalaPublic {
+            anchor_root: bytes32_to_koala_strict(&self.anchor_root).map_err(|e| anyhow!(e))?,
+            nf0: bytes32_to_koala_strict(&self.nullifiers[0]).map_err(|e| anyhow!(e))?,
+            nf1: bytes32_to_koala_strict(&self.nullifiers[1]).map_err(|e| anyhow!(e))?,
+            out_cm0: bytes32_to_koala_strict(&self.output_commitments[0]).map_err(|e| anyhow!(e))?,
+            out_cm1: bytes32_to_koala_strict(&self.output_commitments[1]).map_err(|e| anyhow!(e))?,
+            val_cm: bytes32_to_koala_strict(&self.attached_value_commitment)
                 .map_err(|e| anyhow!(e))?,
-            fee_limbs: u128_to_limbs(self.fee),
-            asset_id: asset_id_to_felts(&NATIVE_FORT_ASSET_ID),
-            target_contract: target_contract_to_felts(self.target_contract.as_bytes()),
-            caller_tag: bytes32_to_felts_strict(&self.caller_tag).map_err(|e| anyhow!(e))?,
-            has_disclosed_value: self.disclosed_value.is_some(),
-            disclosed_limbs: u128_to_limbs(self.disclosed_value.unwrap_or(0)),
-            pub_inputs_digest: bytes32_to_felts_hashed(&self.digest()),
+            caller_tag: bytes32_to_koala_strict(&self.caller_tag).map_err(|e| anyhow!(e))?,
+            asset_id: koala_asset_id_to_digest(&NATIVE_FORT_ASSET_ID),
+            target_contract: koala_target_contract_to_digest(self.target_contract.as_bytes()),
+            fee_limbs: u128_to_limbs5(self.fee),
+            has_disclosed_value: if self.disclosed_value.is_some() {
+                fort_zk::koala::u128_to_limbs5(1)[0]
+            } else {
+                fort_zk::koala::u128_to_limbs5(0)[0]
+            },
+            disclosed_limbs: u128_to_limbs5(self.disclosed_value.unwrap_or(0)),
+            pub_inputs_digest: bytes32_to_koala_hashed(&self.digest()),
         })
     }
 }
@@ -756,10 +761,10 @@ impl StarkShieldedEngine {
                 CANONICAL_MIN_OUTPUTS
             );
         }
-        let stark_pub = public_inputs.to_stark_inputs()?;
-        let sk_felts = bytes32_to_felts_hashed(&wallet.spend_key);
+        let koala_pub = public_inputs.to_koala_inputs()?;
+        let sk_digest = bytes32_to_koala_hashed(&wallet.spend_key);
 
-        let convert_spend = |sw: &SpendWitness| -> Result<SpendInputWitness> {
+        let convert_spend = |sw: &SpendWitness| -> Result<KoalaSpendInput> {
             if sw.merkle_path.siblings.len() != SHIELDED_TREE_DEPTH {
                 bail!(
                     "expected depth-{} Merkle path, got {}",
@@ -767,47 +772,48 @@ impl StarkShieldedEngine {
                     sw.merkle_path.siblings.len()
                 );
             }
-            let mut merkle_siblings: [(bool, Felt4); SHIELDED_TREE_DEPTH] =
-                [(true, [Default::default(); 4]); SHIELDED_TREE_DEPTH];
-            for (i, (is_right, sib_bytes)) in sw.merkle_path.siblings.iter().enumerate() {
+            let zero_d: KoalaDigest = [u128_to_limbs5(0)[0]; 8];
+            let mut merkle_siblings: [(bool, KoalaDigest); SHIELDED_TREE_DEPTH] =
+                [(false, zero_d); SHIELDED_TREE_DEPTH];
+            for (i, (sibling_is_right, sib_bytes)) in sw.merkle_path.siblings.iter().enumerate() {
+                // `NoteMerklePath` stores `sibling_is_right`; `FortV05KoalaAir` uses `dir = !sibling_is_right`
+                // (`false` => current node on left, `true` => current node on right).
                 merkle_siblings[i] = (
-                    *is_right,
-                    bytes32_to_felts_strict(sib_bytes).map_err(|e| anyhow!(e))?,
+                    !*sibling_is_right,
+                    bytes32_to_koala_strict(sib_bytes).map_err(|e| anyhow!(e))?,
                 );
             }
-            Ok(SpendInputWitness {
+            Ok(KoalaSpendInput {
                 active: sw.active,
-                spend_key: sk_felts,
-                stealth_tweak: derive_stealth_tweak_felts(
-                    &sw.note.shared_secret,
-                    &sw.note.blinding,
-                ),
                 value: if sw.active { sw.note.value } else { 0 },
-                blinding: bytes32_to_felts_hashed(&sw.note.blinding),
+                tweak: koala_derive_stealth_tweak(&sw.note.shared_secret, &sw.note.blinding),
+                blinding: bytes32_to_koala_hashed(&sw.note.blinding),
                 merkle_siblings,
             })
         };
 
-        let convert_out = |note: &ShieldedNote| -> Result<OutputNoteWitness> {
-            Ok(OutputNoteWitness {
-                value: note.value,
-                stealth_pk_hash: bytes32_to_felts_strict(&note.stealth_pk_hash)
+        let convert_out = |note: &ShieldedNote| -> Result<KoalaOutputNote> {
+            Ok(KoalaOutputNote {
+                owner_pk: bytes32_to_koala_strict(&note.stealth_pk_hash)
                     .map_err(|e| anyhow!(e))?,
-                blinding: bytes32_to_felts_hashed(&note.blinding),
+                value: note.value,
+                blinding: bytes32_to_koala_hashed(&note.blinding),
             })
         };
 
-        let witness = ShieldedStarkWitness {
+        let witness = KoalaWitness {
+            spend_key: sk_digest,
             inputs: [convert_spend(&spends[0])?, convert_spend(&spends[1])?],
             outputs: [convert_out(&outputs[0])?, convert_out(&outputs[1])?],
+            fee: public_inputs.fee,
             attached_value,
-            attached_value_blinding: bytes32_to_felts_hashed(attached_value_blinding),
-            tag_salt: tag_salt_to_felts(tag_salt.as_ref()),
-            zk_blinding_seed: random_bytes::<32>()?,
+            attached_blinding: bytes32_to_koala_hashed(attached_value_blinding),
+            tag_salt: koala_tag_salt_to_digest(tag_salt.as_ref()),
         };
 
-        let stark_proof =
-            prove_shielded_stark(&witness, &stark_pub).map_err(|e| anyhow!("STARK prove: {e}"))?;
+        let zk_seed = random_bytes::<32>()?;
+        let stark_proof = prove_koala_shielded_leaf(&witness, &koala_pub, zk_seed)
+            .map_err(|e| anyhow!("KoalaBear STARK prove: {e}"))?;
         Ok(ShieldedProof {
             version: SHIELDED_STARK_PROOF_VERSION,
             stark_proof,
@@ -830,9 +836,9 @@ impl ShieldedProofVerifier for StarkShieldedEngine {
         if unique_nfs.len() != public_inputs.nullifiers.len() {
             return false;
         }
-        let Ok(stark_pub) = public_inputs.to_stark_inputs() else {
+        let Ok(koala_pub) = public_inputs.to_koala_inputs() else {
             return false;
         };
-        verify_shielded_stark(&proof.stark_proof, &stark_pub).is_ok()
+        verify_koala_shielded_leaf(&proof.stark_proof, &koala_pub).is_ok()
     }
 }

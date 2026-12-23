@@ -157,6 +157,14 @@ struct Codegen<'a> {
     state_vars: HashMap<String, StateVarDecl>,
     func_sigs: HashMap<String, FunctionSig>,
     label_counter: usize,
+    // On-demand V8 host import flags (FIP-114 Level 1 & FIP-1967)
+    uses_poseidon2_hash: bool,
+    uses_poseidon2_compress: bool,
+    uses_verify_stark: bool,
+    uses_attached_cm: bool,
+    uses_disclosed_val: bool,
+    uses_emit_shielded: bool,
+    uses_delegate_call: bool,
 }
 
 impl<'a> Codegen<'a> {
@@ -184,6 +192,13 @@ impl<'a> Codegen<'a> {
             state_vars,
             func_sigs,
             label_counter: 0,
+            uses_poseidon2_hash: false,
+            uses_poseidon2_compress: false,
+            uses_verify_stark: false,
+            uses_attached_cm: false,
+            uses_disclosed_val: false,
+            uses_emit_shielded: false,
+            uses_delegate_call: false,
         }
     }
 
@@ -339,6 +354,11 @@ impl<'a> Codegen<'a> {
             self.emit_constructor_fn(&mut user_funcs_wat, ctor, key_init_flag, err_init)?;
         }
 
+        // Emit fallback body as `$fn_fallback` if present (FIP-1967 proxy forwarding!)
+        if let Some(fb) = &self.contract.fallback {
+            self.emit_user_function(&mut user_funcs_wat, fb)?;
+        }
+
         // Emit `execute` dispatcher
         let dispatch_wat = self.emit_execute(err_short, err_unknown, err_trunc)?;
 
@@ -364,17 +384,41 @@ impl<'a> Codegen<'a> {
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"caller-tag\" (func $ctx_caller_tag (param i32)))\n");
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"contract-address\" (func $ctx_contract_address (param i32)))\n");
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"gas-remaining\" (func $ctx_gas_remaining (result i64)))\n");
-        out.push_str("  (import \"solid:crypto-pq/primitives@0.1.0\" \"sha3256\" (func $crypto_sha3256 (param i32 i32 i32)))\n\n");
+        if self.uses_attached_cm {
+            out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"attached-value-commitment\" (func $ctx_attached_cm (param i32)))\n");
+        }
+        if self.uses_disclosed_val {
+            out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"disclosed-value-le\" (func $ctx_disclosed_le (param i32)))\n");
+        }
+        if self.uses_emit_shielded {
+            out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"emit-shielded-output\" (func $ctx_emit_shielded (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))\n");
+        }
+        if self.uses_delegate_call {
+            out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"delegate-call\" (func $ctx_delegate_call (param i32 i32 i32 i32 i32)))\n");
+        }
+        out.push_str("  (import \"solid:crypto-pq/primitives@0.1.0\" \"sha3256\" (func $crypto_sha3256 (param i32 i32 i32)))\n");
+        if self.uses_poseidon2_hash {
+            out.push_str("  (import \"solid:crypto-pq/primitives@0.1.0\" \"poseidon2-hash\" (func $crypto_poseidon2_hash (param i32 i32 i32)))\n");
+        }
+        if self.uses_poseidon2_compress {
+            out.push_str("  (import \"solid:crypto-pq/primitives@0.1.0\" \"poseidon2-compress\" (func $crypto_poseidon2_compress (param i32 i32 i32 i32 i32)))\n");
+        }
+        if self.uses_verify_stark {
+            out.push_str("  (import \"solid:crypto-pq/primitives@0.1.0\" \"verify-stark\" (func $crypto_verify_stark (param i32 i32 i32 i32 i32 i32) (result i32)))\n");
+        }
+        out.push('\n');
 
         // Fixed 1 MiB bounded linear memory (deterministic)
         out.push_str("  (memory (export \"memory\") 16 16)\n");
-        // Globals: heap bump ptr (starts at 0x9000), revert flag + ptr/len, output ptr/len
+        // Globals: heap bump ptr (starts at 0x9000), revert flag + ptr/len, output ptr/len, raw calldata ptr/len
         out.push_str("  (global $heap (mut i32) (i32.const 36864))\n");
         out.push_str("  (global $reverted (mut i32) (i32.const 0))\n");
         out.push_str("  (global $rev_ptr (mut i32) (i32.const 0))\n");
         out.push_str("  (global $rev_len (mut i32) (i32.const 0))\n");
         out.push_str("  (global $out_ptr (mut i32) (i32.const 0))\n");
-        out.push_str("  (global $out_len (mut i32) (i32.const 0))\n\n");
+        out.push_str("  (global $out_len (mut i32) (i32.const 0))\n");
+        out.push_str("  (global $call_ptr (mut i32) (i32.const 0))\n");
+        out.push_str("  (global $call_len (mut i32) (i32.const 0))\n\n");
 
         // Runtime helpers (alloc, cabi_realloc, memcpy, memeq, u256 arithmetic, kv helpers)
         self.emit_runtime_helpers(&mut out, err_ovf, err_udf, err_div0);
@@ -730,6 +774,18 @@ impl<'a> Codegen<'a> {
     (call $hash_sha3 (local.get $buf) (i32.const 64))
   )
 
+  ;; Contract address helper -> 32-byte heap ptr
+  (func $get_contract_address (result i32)
+    (local $out i32) (local $p i32) (local $l i32)
+    (call $ctx_contract_address (i32.const 32800))
+    (local.set $p (i32.load (i32.const 32800)))
+    (local.set $l (i32.load (i32.const 32804)))
+    (local.set $out (call $b32_zero))
+    (if (i32.gt_u (local.get $l) (i32.const 32)) (then (local.set $l (i32.const 32))))
+    (call $memcpy (local.get $out) (local.get $p) (local.get $l))
+    (local.get $out)
+  )
+
 "#,
             storage_helpers = if self.slots {
                 include_str!("slots.wat")
@@ -743,6 +799,152 @@ impl<'a> Codegen<'a> {
             div0_p = err_div0.0,
             div0_l = err_div0.1
         );
+
+        if !self.slots {
+            out.push_str(
+                r#"  ;; Legacy raw 32-byte slot write helper for FIP-1967 sstore
+  (func $kv_store_b32 (param $k i32) (param $v i32)
+    (call $kv_set (local.get $k) (i32.const 32) (local.get $v) (i32.const 32))
+  )
+"#,
+            );
+        }
+        if self.uses_poseidon2_hash {
+            out.push_str(
+                r#"  ;; FIP-114 Level 1: KoalaBear Poseidon2-16 sponge hash over raw (ptr, len) -> 32B heap ptr
+  (func $hash_poseidon2 (param $p i32) (param $l i32) (result i32)
+    (local $out i32)
+    (call $crypto_poseidon2_hash (local.get $p) (local.get $l) (i32.const 32832))
+    (local.set $out (call $b32_zero))
+    (call $memcpy (local.get $out) (i32.load (i32.const 32832)) (i32.const 32))
+    (local.get $out)
+  )
+"#,
+            );
+        }
+        if self.uses_poseidon2_compress {
+            out.push_str(
+                r#"  ;; FIP-114 Level 1: Strict KoalaBear Poseidon2-16 2-to-1 compression (32B, 32B) -> 32B heap ptr
+  (func $hash_poseidon2_compress (param $a i32) (param $b i32) (result i32)
+    (local $out i32)
+    (call $crypto_poseidon2_compress (local.get $a) (i32.const 32) (local.get $b) (i32.const 32) (i32.const 32832))
+    (local.set $out (call $b32_zero))
+    (if (i32.eqz (i32.load8_u (i32.const 32832)))
+      (then
+        (call $memcpy (local.get $out) (i32.load (i32.const 32836)) (i32.const 32))
+      )
+      (else
+        (call $set_revert (i32.load (i32.const 32836)) (i32.load (i32.const 32840)))
+      )
+    )
+    (local.get $out)
+  )
+"#,
+            );
+        }
+        if self.uses_verify_stark {
+            out.push_str(
+                r#"  ;; FIP-114 Level 1: Host Plonky3 STARK verification (vid32, proof_bytes, pub_bytes) -> bool i64
+  (func $host_verify_stark (param $vid i32) (param $proof i32) (param $pub i32) (result i64)
+    (i64.extend_i32_u
+      (call $crypto_verify_stark
+        (local.get $vid) (i32.const 32)
+        (i32.add (local.get $proof) (i32.const 4)) (i32.load (local.get $proof))
+        (i32.add (local.get $pub) (i32.const 4)) (i32.load (local.get $pub))
+      )
+    )
+  )
+"#,
+            );
+        }
+        if self.uses_attached_cm {
+            out.push_str(
+                r#"  ;; FIP-114 Level 1: attached-value-commitment() -> 32B heap ptr
+  (func $get_attached_commitment (result i32)
+    (local $out i32) (local $p i32) (local $l i32)
+    (call $ctx_attached_cm (i32.const 32832))
+    (local.set $p (i32.load (i32.const 32832)))
+    (local.set $l (i32.load (i32.const 32836)))
+    (local.set $out (call $b32_zero))
+    (if (i32.gt_u (local.get $l) (i32.const 32)) (then (local.set $l (i32.const 32))))
+    (call $memcpy (local.get $out) (local.get $p) (local.get $l))
+    (local.get $out)
+  )
+"#,
+            );
+        }
+        if self.uses_disclosed_val {
+            out.push_str(
+                r#"  ;; FIP-114 Level 1: disclosed-value-le() -> 32B LE uint128 heap ptr (0 if None)
+  (func $get_disclosed_value (result i32)
+    (local $out i32) (local $p i32) (local $l i32)
+    (call $ctx_disclosed_le (i32.const 32832))
+    (local.set $out (call $b32_zero))
+    (if (i32.load8_u (i32.const 32832))
+      (then
+        (local.set $p (i32.load (i32.const 32836)))
+        (local.set $l (i32.load (i32.const 32840)))
+        (if (i32.gt_u (local.get $l) (i32.const 16)) (then (local.set $l (i32.const 16))))
+        (call $memcpy (local.get $out) (local.get $p) (local.get $l))
+      )
+    )
+    (local.get $out)
+  )
+  (func $get_has_disclosed_value (result i64)
+    (call $ctx_disclosed_le (i32.const 32832))
+    (i64.extend_i32_u (i32.ne (i32.load8_u (i32.const 32832)) (i32.const 0)))
+  )
+"#,
+            );
+        }
+        if self.uses_emit_shielded {
+            out.push_str(
+                r#"  ;; FIP-114 Level 1: emit-shielded-output(ek_bytes, spk32, val_u128_32, memo_bytes) -> cm32
+  (func $host_emit_shielded (param $ek i32) (param $spk i32) (param $val i32) (param $memo i32) (result i32)
+    (local $out i32)
+    (call $ctx_emit_shielded
+      (i32.add (local.get $ek) (i32.const 4)) (i32.load (local.get $ek))
+      (local.get $spk) (i32.const 32)
+      (local.get $val) (i32.const 16)
+      (i32.add (local.get $memo) (i32.const 4)) (i32.load (local.get $memo))
+      (i32.const 32832)
+    )
+    (local.set $out (call $b32_zero))
+    (if (i32.eqz (i32.load8_u (i32.const 32832)))
+      (then
+        (call $memcpy (local.get $out) (i32.load (i32.const 32836)) (i32.const 32))
+      )
+      (else
+        (call $set_revert (i32.load (i32.const 32836)) (i32.load (i32.const 32840)))
+      )
+    )
+    (local.get $out)
+  )
+"#,
+            );
+        }
+        if self.uses_delegate_call {
+            out.push_str(
+                r#"  ;; FIP-1967: delegate-call(impl32, payload_bytes) -> bytes [u32 len, raw bytes...]
+  (func $host_delegate_call (param $impl i32) (param $pl i32) (result i32)
+    (call $ctx_delegate_call
+      (local.get $impl) (i32.const 32)
+      (i32.add (local.get $pl) (i32.const 4)) (i32.load (local.get $pl))
+      (i32.const 32832)
+    )
+    (if (i32.eqz (i32.load8_u (i32.const 32832)))
+      (then
+        (return (call $str_from_raw (i32.load (i32.const 32836)) (i32.load (i32.const 32840))))
+      )
+      (else
+        (call $set_revert (i32.load (i32.const 32836)) (i32.load (i32.const 32840)))
+      )
+    )
+    (call $str_from_raw (i32.const 0) (i32.const 0))
+  )
+"#,
+            );
+        }
     }
 
     fn emit_constructor_fn(
@@ -1007,9 +1209,18 @@ impl<'a> Codegen<'a> {
             }
             Stmt::ExprStmt(expr) => {
                 let ety = self.emit_expr(out, expr, locals, None)?;
-                // Drop result if expression produces a value (void internal calls don't)
-                if !matches!(expr, Expr::Call { callee, .. } if self.func_sigs.get(callee).map(|s| s.returns.is_none()).unwrap_or(false))
-                {
+                // Drop result if expression produces a value (void calls like `sstore` or void user fns don't)
+                let is_void_call = matches!(
+                    expr,
+                    Expr::Call { callee, .. }
+                        if callee == "sstore"
+                            || self
+                                .func_sigs
+                                .get(callee)
+                                .map(|s| s.returns.is_none())
+                                .unwrap_or(false)
+                );
+                if !is_void_call {
                     let _ = ety;
                     out.push_str("    (drop)\n");
                 }
@@ -1382,6 +1593,30 @@ impl<'a> Codegen<'a> {
                 }
             }
             Expr::Ident(name) => {
+                // Canonical FIP-1967 reserved SHA3-256 proxy storage slot constants
+                match name.as_str() {
+                    "FIP1967_IMPL_SLOT" => {
+                        let (p, _) = self.intern_bytes(&fort_crypto::FIP1967_IMPLEMENTATION_SLOT);
+                        let _ = writeln!(out, "    (i32.const {p})");
+                        return Ok(Type::Bytes32);
+                    }
+                    "FIP1967_ADMIN_SLOT" => {
+                        let (p, _) = self.intern_bytes(&fort_crypto::FIP1967_ADMIN_SLOT);
+                        let _ = writeln!(out, "    (i32.const {p})");
+                        return Ok(Type::Bytes32);
+                    }
+                    "FIP1967_TIMELOCK_SLOT" => {
+                        let (p, _) = self.intern_bytes(&fort_crypto::FIP1967_TIMELOCK_SLOT);
+                        let _ = writeln!(out, "    (i32.const {p})");
+                        return Ok(Type::Bytes32);
+                    }
+                    "FIP1967_FROZEN_SLOT" => {
+                        let (p, _) = self.intern_bytes(&fort_crypto::FIP1967_FROZEN_SLOT);
+                        let _ = writeln!(out, "    (i32.const {p})");
+                        return Ok(Type::Bytes32);
+                    }
+                    _ => {}
+                }
                 if let Some(lty) = locals.get(name) {
                     let _ = writeln!(out, "    (local.get $l_{name})");
                     Ok(lty.clone())
@@ -1395,8 +1630,31 @@ impl<'a> Codegen<'a> {
             Expr::Member { object, field } => {
                 if let Expr::Ident(obj) = object.as_ref() {
                     match (obj.as_str(), field.as_str()) {
-                        ("msg", "sender") => {
+                        ("msg", "sender") | ("msg", "callerTag") => {
                             out.push_str("    (call $get_caller_tag)\n");
+                            return Ok(Type::Tag32);
+                        }
+                        ("msg", "attachedCommitment") => {
+                            self.uses_attached_cm = true;
+                            out.push_str("    (call $get_attached_commitment)\n");
+                            return Ok(Type::Bytes32);
+                        }
+                        ("msg", "disclosedValue") => {
+                            self.uses_disclosed_val = true;
+                            out.push_str("    (call $get_disclosed_value)\n");
+                            return Ok(Type::Uint(128));
+                        }
+                        ("msg", "hasDisclosedValue") => {
+                            self.uses_disclosed_val = true;
+                            out.push_str("    (call $get_has_disclosed_value)\n");
+                            return Ok(Type::Bool);
+                        }
+                        ("msg", "data") => {
+                            out.push_str("    (call $str_from_raw (global.get $call_ptr) (global.get $call_len))\n");
+                            return Ok(Type::Bytes);
+                        }
+                        ("this", "address") | ("msg", "contractAddress") => {
+                            out.push_str("    (call $get_contract_address)\n");
                             return Ok(Type::Tag32);
                         }
                         ("block", "number") => {
@@ -1442,11 +1700,12 @@ impl<'a> Codegen<'a> {
                         out.push_str("    (call $b32_zero)\n");
                         return Ok(Type::Tag32);
                     }
-                    "uint256" | "uint" | "int256" | "int" => {
-                        let target = if callee.starts_with('i') {
-                            Type::Int(256)
-                        } else {
-                            Type::Uint(256)
+                    "uint256" | "uint" | "int256" | "int" | "uint128" | "int128" => {
+                        let target = match callee.as_str() {
+                            "int256" | "int" => Type::Int(256),
+                            "uint128" => Type::Uint(128),
+                            "int128" => Type::Int(128),
+                            _ => Type::Uint(256),
                         };
                         let ety = self.emit_expr(out, &args[0], locals, Some(&target))?;
                         self.emit_coerce(out, &ety, &target)?;
@@ -1488,6 +1747,96 @@ impl<'a> Codegen<'a> {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 32))\n");
                         }
                         return Ok(Type::Bytes32);
+                    }
+                    // FIP-114 Level 1: Native KoalaBear width-16 Poseidon2 algebraic hash
+                    "poseidon2" | "crypto.poseidon2" => {
+                        if args.len() != 1 {
+                            bail!("poseidon2 expects 1 argument");
+                        }
+                        self.uses_poseidon2_hash = true;
+                        let ety = self.emit_expr(out, &args[0], locals, None)?;
+                        if ety.is_dynamic() {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_poseidon2 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
+                        } else if ety.is_scalar_int() {
+                            out.push_str("    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (call $hash_poseidon2 (local.get $tmp_i32) (i32.const 8))\n");
+                        } else {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_poseidon2 (local.get $tmp_i32) (i32.const 32))\n");
+                        }
+                        return Ok(Type::Bytes32);
+                    }
+                    // FIP-114 Level 1: Strict KoalaBear width-16 Poseidon2 2-to-1 Merkle compression
+                    "poseidon2Compress" | "crypto.poseidon2Compress" => {
+                        if args.len() != 2 {
+                            bail!("poseidon2Compress expects 2 32-byte arguments");
+                        }
+                        self.uses_poseidon2_compress = true;
+                        let _t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                        let _t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes32))?;
+                        out.push_str("    (call $hash_poseidon2_compress)\n");
+                        return Ok(Type::Bytes32);
+                    }
+                    // FIP-114 Level 1: Host-metered Plonky3 STARK verification (`zk.verify`)
+                    "zkVerify" | "zk.verify" => {
+                        if args.len() != 3 {
+                            bail!("zk.verify expects 3 arguments: (verifierId, proof, publicInputs)");
+                        }
+                        self.uses_verify_stark = true;
+                        let _t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                        let _t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes))?;
+                        let _t2 = self.emit_expr(out, &args[2], locals, Some(&Type::Bytes))?;
+                        out.push_str("    (call $host_verify_stark)\n");
+                        return Ok(Type::Bool);
+                    }
+                    // FIP-114 Level 1: Deterministic shielded payout note emission
+                    "emitShieldedOutput" | "shielded.emitNote" => {
+                        if args.len() != 4 {
+                            bail!("shielded.emitNote expects 4 arguments: (recipientEk, spendPk, value, memo)");
+                        }
+                        self.uses_emit_shielded = true;
+                        let _t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes))?;
+                        let _t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes32))?;
+                        let vty = self.emit_expr(out, &args[2], locals, Some(&Type::Uint(128)))?;
+                        self.emit_coerce(out, &vty, &Type::Uint(128))?;
+                        let _t3 = self.emit_expr(out, &args[3], locals, Some(&Type::Bytes))?;
+                        out.push_str("    (call $host_emit_shielded)\n");
+                        return Ok(Type::Bytes32);
+                    }
+                    // FIP-1967: Deterministic bounded-depth delegate execution
+                    "delegatecall" | "proxy.delegatecall" => {
+                        if args.len() != 2 {
+                            bail!("delegatecall expects 2 arguments: (implAddr, payload)");
+                        }
+                        self.uses_delegate_call = true;
+                        let _t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                        let _t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes))?;
+                        out.push_str("    (call $host_delegate_call)\n");
+                        return Ok(Type::Bytes);
+                    }
+                    // FIP-1967: Direct 32-byte storage slot load (`sload`) and store (`sstore`)
+                    "sload" => {
+                        if args.len() != 1 {
+                            bail!("sload expects 1 32-byte slot key argument");
+                        }
+                        let _t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                        if self.slots {
+                            out.push_str("    (call $get_word)\n");
+                        } else {
+                            out.push_str("    (i32.const 32)\n    (call $kv_load_b32)\n");
+                        }
+                        return Ok(Type::Bytes32);
+                    }
+                    "sstore" => {
+                        if args.len() != 2 {
+                            bail!("sstore expects 2 32-byte arguments: (slot, value)");
+                        }
+                        let _t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                        let _t1 = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes32))?;
+                        if self.slots {
+                            out.push_str("    (call $put_word)\n");
+                        } else {
+                            out.push_str("    (call $kv_store_b32)\n");
+                        }
+                        return Ok(Type::Bool);
                     }
                     _ => {}
                 }
@@ -1585,17 +1934,34 @@ impl<'a> Codegen<'a> {
             Expr::BoolLit(_) => Some(Type::Bool),
             Expr::StrLit(_) => Some(Type::String),
             Expr::IntLit(_) => None,
-            Expr::Ident(n) => locals
-                .get(n)
-                .cloned()
-                .or_else(|| self.state_vars.get(n).map(|s| s.ty.clone())),
+            Expr::Ident(n) => {
+                if matches!(
+                    n.as_str(),
+                    "FIP1967_IMPL_SLOT"
+                        | "FIP1967_ADMIN_SLOT"
+                        | "FIP1967_TIMELOCK_SLOT"
+                        | "FIP1967_FROZEN_SLOT"
+                ) {
+                    return Some(Type::Bytes32);
+                }
+                locals
+                    .get(n)
+                    .cloned()
+                    .or_else(|| self.state_vars.get(n).map(|s| s.ty.clone()))
+            }
             Expr::Member { object, field } => {
                 if let Expr::Ident(o) = object.as_ref() {
-                    if o == "msg" && field == "sender" {
-                        return Some(Type::Tag32);
-                    }
-                    if o == "block" {
-                        return Some(Type::Uint(64));
+                    match (o.as_str(), field.as_str()) {
+                        ("msg", "sender")
+                        | ("msg", "callerTag")
+                        | ("this", "address")
+                        | ("msg", "contractAddress") => return Some(Type::Tag32),
+                        ("msg", "attachedCommitment") => return Some(Type::Bytes32),
+                        ("msg", "disclosedValue") => return Some(Type::Uint(128)),
+                        ("msg", "hasDisclosedValue") => return Some(Type::Bool),
+                        ("msg", "data") => return Some(Type::Bytes),
+                        ("block", _) => return Some(Type::Uint(64)),
+                        _ => {}
                     }
                 }
                 None
@@ -1614,8 +1980,21 @@ impl<'a> Codegen<'a> {
                 "tag32" | "address" | "bytes32" => Some(Type::Tag32),
                 "uint256" | "uint" => Some(Type::Uint(256)),
                 "int256" | "int" => Some(Type::Int(256)),
+                "uint128" => Some(Type::Uint(128)),
+                "int128" => Some(Type::Int(128)),
                 "bytes4" => Some(Type::Bytes4),
-                "sha3" | "sha3_256" | "sha3_pair" => Some(Type::Bytes32),
+                "sha3"
+                | "sha3_256"
+                | "sha3_pair"
+                | "poseidon2"
+                | "crypto.poseidon2"
+                | "poseidon2Compress"
+                | "crypto.poseidon2Compress"
+                | "emitShieldedOutput"
+                | "shielded.emitNote"
+                | "sload" => Some(Type::Bytes32),
+                "zkVerify" | "zk.verify" => Some(Type::Bool),
+                "delegatecall" | "proxy.delegatecall" => Some(Type::Bytes),
                 "gasleft" => Some(Type::Uint(64)),
                 _ => self.func_sigs.get(callee).and_then(|s| s.returns.clone()),
             },
@@ -1783,12 +2162,38 @@ impl<'a> Codegen<'a> {
     (global.set $reverted (i32.const 0))
     (global.set $out_ptr (i32.const 0))
     (global.set $out_len (i32.const 0))
+    (global.set $call_ptr (local.get $ptr))
+    (global.set $call_len (local.get $len))
 "#,
         );
 
-        let _ = writeln!(
-            w,
-            r#"    (if (i32.lt_u (local.get $len) (i32.const 4))
+        let has_fallback = self.contract.fallback.is_some();
+        if has_fallback {
+            w.push_str(
+                r#"    (local.set $sel (i32.const 0))
+    (if (i32.ge_u (local.get $len) (i32.const 4))
+      (then
+        ;; Big-endian 4-byte FIP-4 selector
+        (local.set $sel
+          (i32.or
+            (i32.or
+              (i32.shl (i32.load8_u (local.get $ptr)) (i32.const 24))
+              (i32.shl (i32.load8_u offset=1 (local.get $ptr)) (i32.const 16)))
+            (i32.or
+              (i32.shl (i32.load8_u offset=2 (local.get $ptr)) (i32.const 8))
+              (i32.load8_u offset=3 (local.get $ptr)))))
+      )
+    )
+    (local.set $cur (i32.add (local.get $ptr) (i32.const 4)))
+    (local.set $end (i32.add (local.get $ptr) (local.get $len)))
+
+    (block $done
+"#,
+            );
+        } else {
+            let _ = writeln!(
+                w,
+                r#"    (if (i32.lt_u (local.get $len) (i32.const 4))
       (then
         (call $set_revert (i32.const {}) (i32.const {}))
         (br_if 0 (i32.const 0))
@@ -1816,8 +2221,9 @@ impl<'a> Codegen<'a> {
 
     (block $done
 "#,
-            err_short.0, err_short.1
-        );
+                err_short.0, err_short.1
+            );
+        }
 
         // 1. Constructor dispatch (`init(...)`)
         if let Some(ctor) = self.contract.constructor.clone() {
@@ -1966,12 +2372,30 @@ impl<'a> Codegen<'a> {
             w.push_str("        (br $done)\n      ))\n");
         }
 
-        // Unknown selector fallback
-        let _ = writeln!(
-            w,
-            r#"      (call $set_revert (i32.const {}) (i32.const {}))
-    ) ;; end $done
+        // Unknown selector fallback (or FIP-1967 proxy `fallback()` raw-bytes forwarding!)
+        if let Some(fb) = self.contract.fallback.clone() {
+            w.push_str("      (call $fn_fallback)\n");
+            if let Some(rt) = &fb.sig.returns {
+                if rt.is_dynamic() {
+                    // Return raw bytes verbatim without extra ABI length prefix so proxy forwarding is 100% transparent!
+                    w.push_str("      (local.set $ret_i32)\n");
+                    w.push_str("      (global.set $out_ptr (i32.add (local.get $ret_i32) (i32.const 4)))\n");
+                    w.push_str("      (global.set $out_len (i32.load (local.get $ret_i32)))\n");
+                } else {
+                    self.emit_encode_return(&mut w, rt)?;
+                }
+            }
+            w.push_str("    ) ;; end $done\n");
+        } else {
+            let _ = writeln!(
+                w,
+                "      (call $set_revert (i32.const {}) (i32.const {}))\n    ) ;; end $done",
+                err_unknown.0, err_unknown.1
+            );
+        }
 
+        w.push_str(
+            r#"
     (if (global.get $reverted)
       (then
         (i32.store8 (i32.const 32896) (i32.const 1))
@@ -1987,7 +2411,6 @@ impl<'a> Codegen<'a> {
     (i32.const 32896)
   )
 "#,
-            err_unknown.0, err_unknown.1
         );
 
         Ok(w)

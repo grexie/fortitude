@@ -4,9 +4,12 @@ use fort_crypto::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_CHAIN_ID: u64 = 4080;
-/// Reserved for the separate final testnet genesis.
+/// Legacy v0.4.x testnet chain ID (retired in v0.5.0 clean break).
+pub const LEGACY_TESTNET_4080_CHAIN_ID: u64 = 4080;
+/// Fortitude v0.5.0 fresh testnet chain ID (`KoalaBear` + `Poseidon2`, clean genesis).
 pub const FINAL_TESTNET_CHAIN_ID: u64 = 4314;
+/// Default testnet chain ID for Fortitude v0.5.0 (`4314`).
+pub const DEFAULT_CHAIN_ID: u64 = FINAL_TESTNET_CHAIN_ID;
 pub const NATIVE_TRANSFER_FLAT_GAS: u64 = 21_000;
 pub const SHIELDED_TRANSFER_FLAT_GAS: u64 = 32_000;
 pub const CONTRACT_DEPLOY_BASE_GAS: u64 = 55_000;
@@ -743,6 +746,10 @@ pub struct Block {
     /// Omitted on all V1–V5 blocks and burn-only V6 blocks for 100% JSON/hash backward compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposer_tip_note: Option<ProposerTipNote>,
+    /// Optional Protocol V8+ (`v0.5.0`) compact `BLAKE3-256` KoalaBear recursive outer batch seal
+    /// produced by a permissionless Proof Network worker (`FIP-100` / `FIP-110`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_seal: Option<fort_crypto::KoalaBatchSeal>,
 }
 
 pub fn compute_list_root(hashes: &[[u8; 32]]) -> [u8; 32] {

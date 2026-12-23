@@ -245,6 +245,36 @@ enum Commands {
         #[arg(long, default_value_t = 24)]
         responses: usize,
     },
+    /// Report CPU SIMD backend (`avx512`, `avx2`, `neon`, `scalar`), logical CPUs, and v0.5.0 Proof Network config.
+    ProverInfo,
+    /// Aggregate real blinded KoalaBear + Poseidon2 wallet proofs into a verifiable BLAKE3-256 outer batch seal
+    /// bound to `--payout` (`FIP-100` / `FIP-110` permissionless Proof Network worker & benchmark).
+    ProveBatch {
+        /// Batch size (`2`, `16`, `256`, or `1024`).
+        #[arg(long, default_value_t = 2)]
+        batch_size: usize,
+        /// Network chain ID bound into the recursive seal statement (default `4314`).
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
+        /// Optional `forts1:...` shielded payout address or 64-char hex commitment bound into outer seal context.
+        #[arg(long)]
+        payout: Option<String>,
+        /// Optional file path to write the canonical `postcard`-encoded `KoalaBatchSeal`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional file path to write the compact `<= 4,096 B` `FTDESC01` verifier descriptor.
+        #[arg(long)]
+        descriptor_out: Option<PathBuf>,
+    },
+    /// Cold-verify a saved `KoalaBatchSeal` offline against its compact `FTDESC01` verifier descriptor.
+    VerifySeal {
+        /// Path to the `postcard`-encoded `KoalaBatchSeal` file.
+        #[arg(long)]
+        seal: PathBuf,
+        /// Path to the compact `FTDESC01` verifier descriptor file.
+        #[arg(long)]
+        descriptor: PathBuf,
+    },
 }
 
 async fn write_secret_file(path: &PathBuf, contents: &str) -> Result<()> {
@@ -799,6 +829,7 @@ async fn main() -> Result<()> {
             };
             cfg.chain_id = chain_id;
             cfg.genesis_hash = default_genesis_hash(chain_id);
+            cfg.protocol_schedule = fort_node::ProtocolSchedule::for_chain(chain_id);
             cfg.slot_interval = Duration::from_millis(slot_ms);
             if enabled { cfg.max_retained_blocks = 16; }
             else if stateless || role_norm == "validator" {
@@ -1783,6 +1814,223 @@ async fn main() -> Result<()> {
                 tracing::info!(peer = %peer, stats = %stats, "A10 REMOTE STATS");
             }
             tracing::info!(pass_pairs, total_pairs = pairs, "A10 REMOTE SUMMARY");
+        }
+        Commands::ProverInfo => {
+            let simd = fort_crypto::detect_cpu_simd();
+            let leaf_vid = hex::encode(fort_crypto::koala_leaf_verifier_id());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "default_chain_id": DEFAULT_CHAIN_ID,
+                    "zk_stack": "plonky3-koalabear-poseidon2-v3",
+                    "arch": simd.arch,
+                    "compiled_simd": simd.compiled_simd,
+                    "runtime_simd": simd.runtime_simd,
+                    "logical_cpus": simd.logical_cpus,
+                    "leaf_verifier_id": leaf_vid,
+                    "proof_network_pillar_bps": fort_node::economics::PILLAR_PROOF_NETWORK_BPS,
+                    "proof_network_useful_work_only": true,
+                    "prover_fee_per_weight": fort_node::economics::PROVER_FEE_PER_WEIGHT.to_string(),
+                }))?
+            );
+        }
+        Commands::ProveBatch {
+            batch_size,
+            chain_id,
+            payout,
+            out,
+            descriptor_out,
+        } => {
+            use fort_zk::koala::{
+                aggregate_koala_batch, bytes32_to_koala_hashed, derive_koala_public,
+                koala_compute_note_commitment, koala_derive_stealth_pk_hash, p2_sponge,
+                prove_koala_shielded_leaf, verify_koala_batch_seal, BatchTreeShape,
+                KoalaOutputNote, KoalaSpendInput, KoalaWitness, DOM_SPEND_PK, KOALA_TREE_DEPTH,
+            };
+            let shape = match batch_size {
+                2 => BatchTreeShape::Compact2,
+                16 => BatchTreeShape::Standard16,
+                256 => BatchTreeShape::Batch256,
+                1024 => BatchTreeShape::Batch1024,
+                other => anyhow::bail!("unsupported --batch-size {other} (use 2, 16, 256, or 1024)"),
+            };
+            let prover_payout: [u8; 32] = match payout {
+                Some(ref s) if s.starts_with("forts1:") => {
+                    let addr = ShieldedPaymentAddress::from_forts1(s)?;
+                    addr.spend_pk
+                }
+                Some(ref s) => {
+                    let raw = hex::decode(s.trim().trim_start_matches("0x"))?;
+                    raw.try_into()
+                        .map_err(|_| anyhow!("--payout hex must be exactly 32 bytes"))?
+                }
+                None => [0x77; 32],
+            };
+
+            let simd = fort_crypto::detect_cpu_simd();
+            let t_leaf = std::time::Instant::now();
+            // Generate 2 real distinct blinded wallet leaf proofs (1 payment + 1 contract invocation)
+            // and populate the batch with alternating real payment & contract proofs.
+            let make_leaf = |seed: u32, is_call: bool| -> Result<(Vec<u8>, fort_zk::koala::KoalaPublic)> {
+                let mut sibs0 = [(false, bytes32_to_koala_hashed(&[0u8; 32])); KOALA_TREE_DEPTH];
+                let mut sibs1 = [(false, bytes32_to_koala_hashed(&[0u8; 32])); KOALA_TREE_DEPTH];
+                for lv in 0..KOALA_TREE_DEPTH {
+                    let b0 = [((seed as u8).wrapping_add(lv as u8)); 32];
+                    let b1 = [((seed as u8).wrapping_add(lv as u8).wrapping_add(31)); 32];
+                    sibs0[lv] = (lv % 2 == 1, bytes32_to_koala_hashed(&b0));
+                    sibs1[lv] = (lv % 2 == 0, bytes32_to_koala_hashed(&b1));
+                }
+                let asset = if is_call {
+                    bytes32_to_koala_hashed(&[0x55; 32])
+                } else {
+                    [fort_zk::koala::u128_to_limbs5(0)[0]; 8]
+                };
+                let tc = if is_call {
+                    bytes32_to_koala_hashed(&[0x66; 32])
+                } else {
+                    [fort_zk::koala::u128_to_limbs5(0)[0]; 8]
+                };
+                let fee = fort_node::economics::TRANSFER;
+                let attached = if is_call { 2_500_000_000_000_000_000u128 } else { 0 };
+                let in0 = 5_000_000_000_000_000_000u128;
+                let in1 = if is_call { 1_000_000_000_000_000_000u128 } else { 0 };
+                let out0 = 1_500_000_000_000_000_000u128;
+                let out1 = in0 + in1 - out0 - fee - attached;
+                let sk = bytes32_to_koala_hashed(&[seed as u8; 32]);
+                let mut w = KoalaWitness {
+                    spend_key: sk,
+                    inputs: [
+                        KoalaSpendInput {
+                            active: true,
+                            value: in0,
+                            tweak: bytes32_to_koala_hashed(&[seed as u8 ^ 1; 32]),
+                            blinding: bytes32_to_koala_hashed(&[seed as u8 ^ 2; 32]),
+                            merkle_siblings: sibs0,
+                        },
+                        KoalaSpendInput {
+                            active: is_call,
+                            value: in1,
+                            tweak: bytes32_to_koala_hashed(&[seed as u8 ^ 3; 32]),
+                            blinding: bytes32_to_koala_hashed(&[seed as u8 ^ 4; 32]),
+                            merkle_siblings: sibs1,
+                        },
+                    ],
+                    outputs: [
+                        KoalaOutputNote {
+                            owner_pk: bytes32_to_koala_hashed(&[seed as u8 ^ 5; 32]),
+                            value: out0,
+                            blinding: bytes32_to_koala_hashed(&[seed as u8 ^ 6; 32]),
+                        },
+                        KoalaOutputNote {
+                            owner_pk: bytes32_to_koala_hashed(&[seed as u8 ^ 7; 32]),
+                            value: out1,
+                            blinding: bytes32_to_koala_hashed(&[seed as u8 ^ 8; 32]),
+                        },
+                    ],
+                    fee,
+                    attached_value: attached,
+                    attached_blinding: bytes32_to_koala_hashed(&[seed as u8 ^ 9; 32]),
+                    tag_salt: bytes32_to_koala_hashed(&[seed as u8 ^ 10; 32]),
+                };
+                if is_call {
+                    let spk = p2_sponge(DOM_SPEND_PK, &[w.spend_key]);
+                    let st0 = koala_derive_stealth_pk_hash(&spk, &w.inputs[0].tweak);
+                    let cm0 = koala_compute_note_commitment(in0, &st0, &asset, &w.inputs[0].blinding);
+                    let st1 = koala_derive_stealth_pk_hash(&spk, &w.inputs[1].tweak);
+                    let cm1 = koala_compute_note_commitment(in1, &st1, &asset, &w.inputs[1].blinding);
+                    w.inputs[0].merkle_siblings[0] = (false, cm1);
+                    w.inputs[1].merkle_siblings[0] = (true, cm0);
+                    for lv in 1..KOALA_TREE_DEPTH {
+                        w.inputs[1].merkle_siblings[lv] = w.inputs[0].merkle_siblings[lv];
+                    }
+                }
+                let pub_in = derive_koala_public(
+                    &w,
+                    asset,
+                    tc,
+                    if is_call { Some(attached) } else { None },
+                    bytes32_to_koala_hashed(&[seed as u8 ^ 0xCC; 32]),
+                );
+                let pf = prove_koala_shielded_leaf(&w, &pub_in, [seed as u8 ^ 0xEE; 32])
+                    .map_err(|e| anyhow!(e))?;
+                Ok((pf, pub_in))
+            };
+
+            let (pay_pf, pay_pub) = make_leaf(1, false)?;
+            let (call_pf, call_pub) = make_leaf(2, true)?;
+            let leaf_pair_ms = t_leaf.elapsed().as_secs_f64() * 1000.0;
+            let leaf_refs: Vec<(&[u8], &fort_zk::koala::KoalaPublic)> = (0..batch_size)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        (pay_pf.as_slice(), &pay_pub)
+                    } else {
+                        (call_pf.as_slice(), &call_pub)
+                    }
+                })
+                .collect();
+
+            let ctx_hash = default_genesis_hash(chain_id);
+            let t_agg = std::time::Instant::now();
+            let (seal, desc) = aggregate_koala_batch(
+                chain_id as u32,
+                shape,
+                &leaf_refs,
+                ctx_hash,
+                prover_payout,
+            )?;
+            let agg_wall_ms = t_agg.elapsed().as_secs_f64() * 1000.0;
+
+            let t_ver = std::time::Instant::now();
+            verify_koala_batch_seal(&desc, &seal)?;
+            let cold_verify_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+
+            if let Some(ref p) = out {
+                std::fs::write(p, postcard::to_allocvec(&seal)?)?;
+            }
+            if let Some(ref p) = descriptor_out {
+                std::fs::write(p, &desc)?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "chain_id": chain_id,
+                    "batch_size": batch_size,
+                    "arch": simd.arch,
+                    "compiled_simd": simd.compiled_simd,
+                    "runtime_simd": simd.runtime_simd,
+                    "logical_cpus": simd.logical_cpus,
+                    "leaf_payment_bytes": pay_pf.len(),
+                    "leaf_contract_bytes": call_pf.len(),
+                    "leaf_pair_wall_ms": (leaf_pair_ms * 10.0).round() / 10.0,
+                    "aggregate_wall_ms": (agg_wall_ms * 10.0).round() / 10.0,
+                    "seal_bytes": seal.seal_bytes.len(),
+                    "descriptor_bytes": desc.len(),
+                    "cold_verify_ms": (cold_verify_ms * 100.0).round() / 100.0,
+                    "verifier_id": hex::encode(seal.verifier_id),
+                    "prover_payout": hex::encode(seal.prover_payout),
+                }))?
+            );
+        }
+        Commands::VerifySeal { seal, descriptor } => {
+            let seal_bytes = std::fs::read(&seal)?;
+            let desc_bytes = std::fs::read(&descriptor)?;
+            let parsed: fort_crypto::KoalaBatchSeal = postcard::from_bytes(&seal_bytes)?;
+            let t0 = std::time::Instant::now();
+            fort_crypto::verify_koala_batch_seal(&desc_bytes, &parsed)?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "chain_id": parsed.chain_id,
+                    "batch_size": parsed.batch_size,
+                    "verifier_id": hex::encode(parsed.verifier_id),
+                    "prover_payout": hex::encode(parsed.prover_payout),
+                    "cold_verify_ms": (ms * 100.0).round() / 100.0,
+                }))?
+            );
         }
     }
 

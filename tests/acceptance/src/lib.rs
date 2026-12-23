@@ -3277,11 +3277,12 @@ mod tests {
         assert_eq!(bal_a2 + bal_b2, 1_000, "exact total spendable supply conserved across V1 (0) + V2 (1,000)");
     }
 
-    /// [v0.4.0 P1/11] Verifies Rust DEFAULT_CHAIN_ID == 4080, exact parity with historical 4077/4078/4079
-    /// digests, AND rejection of ALL historical chains AND public v5 transactions on a 4080 node!
+    /// [v0.5.0 / P1/11] Verifies Rust DEFAULT_CHAIN_ID == 4314, exact parity with historical 4077/4078/4079
+    /// digests, AND rejection of ALL historical chains AND public transactions on a v0.5.0 V8 node!
     #[tokio::test]
     async fn v040_p1_11_chain_4080_golden_fixture_parity() {
-        assert_eq!(DEFAULT_CHAIN_ID, 4080);
+        assert_eq!(DEFAULT_CHAIN_ID, 4314);
+        assert_eq!(fort_node::types::LEGACY_TESTNET_4080_CHAIN_ID, 4080);
         let sender = Address::parse("fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877").unwrap();
         let to = Address::parse("fort1hnqegpcj6gtee2rtmsvrr0eh4krzm7fm88k6fl0nld5tyk2rcfjsf8ezt5").unwrap();
 
@@ -3326,7 +3327,7 @@ mod tests {
             Arc::new(MemoryStateProvider::new()),
             FortVm::with_defaults().unwrap(),
         );
-        for cid in [4077u64, 4078u64, 4079u64, 4080u64] {
+        for cid in [4077u64, 4078u64, 4079u64, 4080u64, 4314u64] {
             let env = TxEnvelope::sign_public(
                 TxBody {
                     chain_id: cid,

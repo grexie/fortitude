@@ -8,8 +8,9 @@ impl ShieldedPaymentAddress {
     /// Recompute the display identifier from both public keys. This is a
     /// format check. Key ownership requires a separate wallet restore test.
     pub fn validate_public_keys(&self) -> Result<()> {
-        fort_zk::bytes32_to_felts_strict(&self.spend_pk)
-            .map_err(|_| anyhow::anyhow!("noncanonical spend key"))?;
+        let valid_koala = fort_zk::koala::bytes32_to_koala_strict(&self.spend_pk).is_ok();
+        let valid_legacy = fort_zk::bytes32_to_felts_strict(&self.spend_pk).is_ok();
+        ensure!(valid_koala || valid_legacy, "noncanonical spend key");
         let ek = ml_kem::Key::<EncapsulationKey<MlKem768>>::try_from(self.viewing_ek.as_slice())
             .map_err(|_| anyhow::anyhow!("wrong viewing key length"))?;
         EncapsulationKey::<MlKem768>::new(&ek)
@@ -19,6 +20,13 @@ impl ShieldedPaymentAddress {
             Address::from_pubkey(&public) == self.display_id,
             "display ID mismatch"
         );
+        Ok(())
+    }
+
+    /// Strictly checks that `spend_pk` is a canonical v0.5.0 KoalaBear 8×31-bit digest.
+    pub fn validate_koala_spend_pk(&self) -> Result<()> {
+        let _ = fort_zk::koala::bytes32_to_koala_strict(&self.spend_pk)
+            .map_err(|_| anyhow::anyhow!("noncanonical v0.5.0 KoalaBear spend key"))?;
         Ok(())
     }
 

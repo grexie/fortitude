@@ -1,6 +1,11 @@
+use crate::proxy::{
+    is_immutable_vesting_contract, MAX_DELEGATE_DEPTH, MAX_DELEGATE_PAYLOAD_BYTES,
+};
+use crate::slots;
 use fort_crypto::{
-    blake3_hash, compute_note_commitment, sha3_256, verify_signature, Address, EncryptedNote,
-    PqFuelSchedule, ShieldedPaymentAddress, SigAlg, NATIVE_FORT_ASSET_ID,
+    blake3_hash, compute_note_commitment, hash_bytes_to_koala_bytes32,
+    koala_merkle_hash_bytes32_strict, sha3_256, verify_host_stark, verify_signature, Address,
+    EncryptedNote, PqFuelSchedule, ShieldedPaymentAddress, SigAlg, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{StateFuelSchedule, TxOverlay};
 use solid_core::{consume_host_fuel, HostExtension, WorkerState};
@@ -9,8 +14,9 @@ use wasmtime::component::Linker;
 pub const MAX_STORAGE_KEY_BYTES: usize = 256;
 pub const MAX_STORAGE_VALUE_BYTES: usize = 65_536;
 pub const MAX_RETURN_DATA_BYTES: usize = 65_536;
-/// Hard per-call caps on host crypto primitives (`[S-01]`).
+/// Hard per-call caps on host crypto primitives (`[S-01]`, `FIP-114` Level 1).
 pub const MAX_CRYPTO_INPUT_BYTES: usize = 65_536;
+pub const MAX_STARK_PROOF_BYTES: usize = 160 * 1024;
 pub const MAX_PUBKEY_BYTES: usize = 4_096;
 pub const MAX_SIG_BYTES: usize = 20_000;
 pub const MAX_MEMO_BYTES: usize = 64;
@@ -36,6 +42,12 @@ pub struct ChainCallContext {
 pub struct ContractCallState {
     pub ctx: ChainCallContext,
     pub overlay: TxOverlay,
+    /// Current `FIP-1967` `delegate-call` nesting depth (`0` for top-level call).
+    pub delegate_depth: u8,
+    /// Whether Protocol V8 (`v0.5.0`: `FIP-114` Level 1 + `FIP-1967`) host primitives are active.
+    pub v8_features: bool,
+    /// Handle to the active `FortVm` used to compile/instantiate nested `FIP-1967` delegate frames.
+    pub vm_handle: Option<crate::FortVm>,
 }
 
 /// Registers `solid:chain-state/kv@0.1.0`, `solid:crypto-pq/primitives@0.1.0`, and
@@ -277,6 +289,97 @@ impl HostExtension for FortHostExtension {
                     Ok((ok,))
                 },
             )?;
+
+            // FIP-114 Level 1: KoalaBear width-16 Poseidon2 algebraic sponge hash.
+            let pf = self.pq_fuel.clone();
+            inst.func_wrap(
+                "poseidon2-hash",
+                move |mut store, (data,): (Vec<u8>,)| -> wasmtime::Result<(Vec<u8>,)> {
+                    let v8 = store
+                        .data()
+                        .get_extension::<ContractCallState>()
+                        .map(|s| s.v8_features)
+                        .unwrap_or(false);
+                    if !v8 {
+                        return Err(wasmtime::Error::msg(
+                            "poseidon2-hash requires protocol version >= 8 (FIP-114 Level 1)",
+                        ));
+                    }
+                    if data.len() > MAX_CRYPTO_INPUT_BYTES {
+                        return Err(wasmtime::Error::msg(format!(
+                            "poseidon2-hash input size {} exceeds limit {}",
+                            data.len(),
+                            MAX_CRYPTO_INPUT_BYTES
+                        )));
+                    }
+                    consume_host_fuel(&mut store, pf.poseidon2_hash_cost(data.len()))?;
+                    Ok((hash_bytes_to_koala_bytes32(&data).to_vec(),))
+                },
+            )?;
+
+            // FIP-114 Level 1: Strict KoalaBear width-16 Poseidon2 2-to-1 Merkle compression.
+            let pf = self.pq_fuel.clone();
+            inst.func_wrap(
+                "poseidon2-compress",
+                move |mut store,
+                      (left, right): (Vec<u8>, Vec<u8>)|
+                      -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
+                    let v8 = store
+                        .data()
+                        .get_extension::<ContractCallState>()
+                        .map(|s| s.v8_features)
+                        .unwrap_or(false);
+                    if !v8 {
+                        return Err(wasmtime::Error::msg(
+                            "poseidon2-compress requires protocol version >= 8 (FIP-114 Level 1)",
+                        ));
+                    }
+                    consume_host_fuel(&mut store, pf.poseidon2_compress_cost())?;
+                    let Ok(l) = <[u8; 32]>::try_from(left) else {
+                        return Ok((Err("left must be 32 bytes".to_string()),));
+                    };
+                    let Ok(r) = <[u8; 32]>::try_from(right) else {
+                        return Ok((Err("right must be 32 bytes".to_string()),));
+                    };
+                    match koala_merkle_hash_bytes32_strict(&l, &r) {
+                        Ok(out) => Ok((Ok(out.to_vec()),)),
+                        Err(e) => Ok((Err(e),)),
+                    }
+                },
+            )?;
+
+            // FIP-114 Level 1: Fuel-metered post-quantum Plonky3 STARK verification (`zk.verify`).
+            let pf = self.pq_fuel.clone();
+            inst.func_wrap(
+                "verify-stark",
+                move |mut store,
+                      (verifier_id, proof, public_inputs): (Vec<u8>, Vec<u8>, Vec<u8>)|
+                      -> wasmtime::Result<(bool,)> {
+                    let v8 = store
+                        .data()
+                        .get_extension::<ContractCallState>()
+                        .map(|s| s.v8_features)
+                        .unwrap_or(false);
+                    if !v8 {
+                        return Err(wasmtime::Error::msg(
+                            "verify-stark requires protocol version >= 8 (FIP-114 Level 1)",
+                        ));
+                    }
+                    if proof.len() > MAX_STARK_PROOF_BYTES
+                        || public_inputs.len() > MAX_CRYPTO_INPUT_BYTES
+                    {
+                        return Err(wasmtime::Error::msg(
+                            "verify-stark input exceeds host size limits",
+                        ));
+                    }
+                    let fuel = pf.verify_stark_cost(proof.len().saturating_add(public_inputs.len()));
+                    consume_host_fuel(&mut store, fuel)?;
+                    let Ok(vid) = <[u8; 32]>::try_from(verifier_id) else {
+                        return Ok((false,));
+                    };
+                    Ok((verify_host_stark(&vid, &proof, &public_inputs),))
+                },
+            )?;
         }
 
         // 3. solid:chain-ctx/context@0.1.0
@@ -449,6 +552,158 @@ impl HostExtension for FortHostExtension {
                         Ok(()) => Ok((Ok(cm.to_vec()),)),
                         Err(e) => Ok((Err(e.to_string()),)),
                     }
+                },
+            )?;
+
+            // FIP-1967: Deterministic, bounded-depth (`<= 8`), fuel-metered `delegate-call`.
+            let pf = self.pq_fuel.clone();
+            inst.func_wrap_async(
+                "delegate-call",
+                move |mut store, (impl_addr_bytes, payload): (Vec<u8>, Vec<u8>)| {
+                    let pf = pf.clone();
+                    Box::new(async move {
+                        let (v8, depth, ctx, vm_handle) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            (
+                                st.v8_features,
+                                st.delegate_depth,
+                                st.ctx.clone(),
+                                st.vm_handle.clone(),
+                            )
+                        };
+                        if !v8 {
+                            return Err(wasmtime::Error::msg(
+                                "delegate-call requires protocol version >= 8 (FIP-1967)",
+                            ));
+                        }
+                        consume_host_fuel(&mut store, pf.delegate_call_base)?;
+                        if payload.len() > MAX_DELEGATE_PAYLOAD_BYTES {
+                            return Ok((Err(format!(
+                                "delegate-call payload {} exceeds limit {}",
+                                payload.len(),
+                                MAX_DELEGATE_PAYLOAD_BYTES
+                            )),));
+                        }
+                        let Ok(impl_raw) = <[u8; 32]>::try_from(impl_addr_bytes) else {
+                            return Ok((Err("impl_addr must be 32 bytes".to_string()),));
+                        };
+                        let impl_addr = Address(impl_raw);
+                        if depth >= MAX_DELEGATE_DEPTH {
+                            return Ok((Err(format!(
+                                "delegate-call depth limit {MAX_DELEGATE_DEPTH} exceeded"
+                            )),));
+                        }
+                        if is_immutable_vesting_contract(&ctx.contract_address)
+                            || is_immutable_vesting_contract(&impl_addr)
+                        {
+                            return Ok((Err(
+                                "FIP-101 vesting contracts are permanently immutable and cannot delegate-call"
+                                    .to_string(),
+                            ),));
+                        }
+                        let Some(vm) = vm_handle else {
+                            return Ok((Err("VM handle unavailable for delegate-call".to_string()),));
+                        };
+
+                        // Resolve deployed implementation code from snapshot.
+                        let (impl_code_hash, impl_component) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            let snap = st.overlay.snapshot();
+                            let acct = match snap.get_account(&impl_addr) {
+                                Ok(a) => a,
+                                Err(e) => return Ok((Err(format!("impl account lookup failed: {e}")),)),
+                            };
+                            let Some(code_hash) = acct.code_hash else {
+                                return Ok((Err("delegate-call target has no deployed code".to_string()),));
+                            };
+                            let Some(code) = snap.get_code(&code_hash).ok().flatten() else {
+                                return Ok((Err("delegate-call target code bytes missing".to_string()),));
+                            };
+                            (code_hash, code)
+                        };
+
+                        // Save atomic savepoints for both TxOverlay and slots::Journal.
+                        let (overlay_cp, child_overlay) = {
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            let cp = st.overlay.checkpoint();
+                            let dummy = TxOverlay::new(
+                                ctx.contract_address,
+                                st.overlay.snapshot().clone(),
+                            );
+                            let owned = std::mem::replace(&mut st.overlay, dummy);
+                            (cp, owned)
+                        };
+                        let journal_cp = store.data().get_extension::<slots::Journal>().cloned();
+                        let child_journal = journal_cp.clone();
+
+                        let remaining_fuel = store.get_fuel().unwrap_or(0);
+                        let (res, mut returned_overlay, returned_journal, child_fuel_used, child_oof) = vm
+                            .execute_delegate_frame(
+                                impl_code_hash,
+                                &impl_component,
+                                ctx,
+                                payload,
+                                remaining_fuel,
+                                child_overlay,
+                                child_journal,
+                                depth + 1,
+                            )
+                            .await;
+
+                        // Restore overlay & journal on revert/trap; commit mutations on success!
+                        let succeeded = matches!(res, Ok(ref out) if out.len() <= MAX_RETURN_DATA_BYTES);
+                        if !succeeded {
+                            returned_overlay.rollback(overlay_cp);
+                        }
+                        {
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            st.overlay = returned_overlay;
+                        }
+                        if succeeded {
+                            if let Some(j) = returned_journal {
+                                if let Some(slot_j) =
+                                    store.data_mut().get_extension_mut::<slots::Journal>()
+                                {
+                                    *slot_j = j;
+                                }
+                            }
+                        } else if let Some(orig_j) = journal_cp {
+                            if let Some(slot_j) =
+                                store.data_mut().get_extension_mut::<slots::Journal>()
+                            {
+                                *slot_j = orig_j;
+                            }
+                        }
+
+                        if child_oof {
+                            let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
+                            store.data_mut().out_of_fuel = true;
+                            return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+                        }
+                        consume_host_fuel(&mut store, child_fuel_used)?;
+
+                        match res {
+                            Ok(out) if out.len() > MAX_RETURN_DATA_BYTES => Ok((Err(format!(
+                                "delegate-call return data {} exceeds limit {}",
+                                out.len(),
+                                MAX_RETURN_DATA_BYTES
+                            )),)),
+                            Ok(out) => Ok((Ok(out),)),
+                            Err(msg) => Ok((Err(msg),)),
+                        }
+                    })
                 },
             )?;
         }

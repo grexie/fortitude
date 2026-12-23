@@ -1,9 +1,14 @@
-//! FIP-100 draft fixed FORT fees. Preview only. No V6 settlement changes.
-use crate::MAX_TX_GAS;
+//! FIP-100 fixed FORT fees, Proof Network fee splits, FIP-110 / FIP-112 five-pillar
+//! useful-work-only emissions schedule, and FIP-104 verifiable aggregate `SupplySnapshot`.
+
+use crate::{FINAL_TESTNET_CHAIN_ID, MAX_TX_GAS};
 use anyhow::{ensure, Context, Result};
-use fort_state::treasury::MAINNET_CHAIN_ID;
+use fort_crypto::sha3_256;
+use fort_state::{treasury::MAINNET_CHAIN_ID, vesting::FORT};
 use fort_vm::MAX_DEPLOY_CODE_BYTES;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 pub const MODEL: &str = "fixed-fort-v1";
 pub const SIMPLE_CALL_FUEL: u64 = 100_000;
@@ -12,6 +17,37 @@ pub const CALL: u128 = 100_000_000_000;
 pub const DEPLOY: u128 = 250_000_000_000;
 pub const PER_BYTE: u128 = 1_000_000;
 const EXAMPLE_BYTES: u64 = 64 * 1024;
+
+/// Hard lifetime supply ceiling: 100,000,000 FORT (`10^26` base units, `FIP-100` / `FIP-101`).
+pub const MAX_SUPPLY_CAP: u128 = 100_000_000 * FORT;
+/// Immutable genesis vesting allocations across the 4 `FIP-101` treasuries (40,000,000 FORT).
+pub const GENESIS_VESTING_CAP: u128 = 40_000_000 * FORT;
+/// Capped Validator & Network Rewards pool across all 5 pillars (60,000,000 FORT).
+pub const REWARDS_POOL_CAP: u128 = 60_000_000 * FORT;
+/// Lifetime upper bound of the 20% Proof Network pillar (12,000,000 FORT, useful verified work only).
+pub const PROOF_NETWORK_LIFETIME_CAP: u128 = 12_000_000 * FORT;
+
+/// `FIP-112` halving schedule constants (1-hour accounting epochs).
+pub const ERA_EPOCHS: u64 = 35_040; // 4 nominal years × 8,760 hourly epochs
+pub const ERA_0_TOTAL: u128 = 30_000_000 * FORT;
+pub const MATURITY_EPOCHS: u64 = 168; // 7 days
+
+/// `FIP-110` five-pillar allocation basis points (exact integer denominators summing to 10,000).
+pub const PILLAR_STORAGE_CAPACITY_BPS: u128 = 3_000; // 30%
+pub const PILLAR_ARCHIVE_PRESERVATION_BPS: u128 = 2_500; // 25%
+pub const PILLAR_PROOF_NETWORK_BPS: u128 = 2_000; // 20% (useful verified seals only)
+pub const PILLAR_BFT_CONSENSUS_BPS: u128 = 1_500; // 15%
+pub const PILLAR_RETRIEVAL_AUDITS_BPS: u128 = 1_000; // 10%
+pub const BPS_DENOMINATOR: u128 = 10_000;
+
+/// Default per-unit-proof-weight escrow fee (base units) charged per transaction (`FIP-100` v0.5+).
+/// Standard 512-row wallet payment/contract call has `proof_weight = 1` (0.00000001 FORT = 10^10 base units).
+pub const PROVER_FEE_PER_WEIGHT: u128 = 10_000_000_000;
+
+/// Maximum bootstrap emission credited per verified unit proof weight in an epoch (`0.01 FORT/weight`).
+/// Prevents low-volume epochs from over-subsidizing single transactions or rewarding idle CPU capacity:
+/// `proof_network_accrued = min(pillar_ceiling, total_verified_weight * max_emission_per_weight)`.
+pub const DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT: u128 = 10_000_000_000_000_000;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Operation {
@@ -35,6 +71,16 @@ pub struct Quote {
     pub total: u128,
 }
 
+/// v0.5.0 Proof Network fee breakdown separating validator/DA burn, escrowed `prover_fee`, and tip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofNetworkQuote {
+    pub validator_base: u128,
+    pub proof_weight: u64,
+    pub prover_fee_escrow: u128,
+    pub tip: u128,
+    pub total: u128,
+}
+
 /// All prices are base units. The operation and explicit tip determine the total.
 /// The user's maximum is a guard, never permission to spend the difference.
 pub fn quote(request: QuoteRequest) -> Result<Quote> {
@@ -42,25 +88,7 @@ pub fn quote(request: QuoteRequest) -> Result<Quote> {
         request.chain_id == MAINNET_CHAIN_ID,
         "draft targets chain 4134"
     );
-    let base = match request.operation {
-        Operation::ShieldedTransfer => TRANSFER,
-        Operation::ContractDeploy { code_bytes } => {
-            ensure!(
-                (1..=MAX_DEPLOY_CODE_BYTES as u64).contains(&code_bytes),
-                "invalid code size"
-            );
-            PER_BYTE
-                .checked_mul(u128::from(code_bytes))
-                .and_then(|bytes| DEPLOY.checked_add(bytes))
-                .context("deployment fee overflow")?
-        }
-        Operation::ContractCall { fuel_limit } => {
-            ensure!((1..=MAX_TX_GAS).contains(&fuel_limit), "invalid fuel limit");
-            CALL.checked_mul(fuel_limit.max(SIMPLE_CALL_FUEL).into())
-                .context("fee overflow")?
-                .div_ceil(u128::from(SIMPLE_CALL_FUEL))
-        }
-    };
+    let base = operation_base(request.operation)?;
     let total = base
         .checked_add(request.tip)
         .context("total fee overflow")?;
@@ -70,6 +98,350 @@ pub fn quote(request: QuoteRequest) -> Result<Quote> {
         tip: request.tip,
         total,
     })
+}
+
+fn operation_base(operation: Operation) -> Result<u128> {
+    match operation {
+        Operation::ShieldedTransfer => Ok(TRANSFER),
+        Operation::ContractDeploy { code_bytes } => {
+            ensure!(
+                (1..=MAX_DEPLOY_CODE_BYTES as u64).contains(&code_bytes),
+                "invalid code size"
+            );
+            PER_BYTE
+                .checked_mul(u128::from(code_bytes))
+                .and_then(|bytes| DEPLOY.checked_add(bytes))
+                .context("deployment fee overflow")
+        }
+        Operation::ContractCall { fuel_limit } => {
+            ensure!((1..=MAX_TX_GAS).contains(&fuel_limit), "invalid fuel limit");
+            Ok(CALL
+                .checked_mul(fuel_limit.max(SIMPLE_CALL_FUEL).into())
+                .context("fee overflow")?
+                .div_ceil(u128::from(SIMPLE_CALL_FUEL)))
+        }
+    }
+}
+
+/// Quotes a v0.5.0+ transaction on Chain `4314` (testnet) or `4134` (mainnet) with explicit
+/// `proof_weight` scaling (`1` for standard shielded payment/call; `> 1` for heavier `FIP-114` L2 circuits).
+pub fn quote_v05(request: QuoteRequest, proof_weight: u64) -> Result<ProofNetworkQuote> {
+    ensure!(
+        request.chain_id == FINAL_TESTNET_CHAIN_ID || request.chain_id == MAINNET_CHAIN_ID,
+        "v0.5.0 proof-network fee quote targets chain 4314 or 4134"
+    );
+    ensure!(proof_weight >= 1, "proof_weight must be >= 1");
+    let validator_base = operation_base(request.operation)?;
+    let prover_fee_escrow = PROVER_FEE_PER_WEIGHT
+        .checked_mul(u128::from(proof_weight))
+        .context("prover fee overflow")?;
+    let total = validator_base
+        .checked_add(prover_fee_escrow)
+        .and_then(|s| s.checked_add(request.tip))
+        .context("total fee overflow")?;
+    ensure!(total <= request.max_total, "fee exceeds user maximum");
+    Ok(ProofNetworkQuote {
+        validator_base,
+        proof_weight,
+        prover_fee_escrow,
+        tip: request.tip,
+        total,
+    })
+}
+
+// ================================================================================================
+// FIP-112 / FIP-110 Five-Pillar Useful-Work-Only Emission Accounting
+// ================================================================================================
+
+/// Exact `FIP-112` hourly `epoch_ceiling(e)` in `u128` base units (floor division, zero catch-up).
+pub fn epoch_ceiling(
+    epoch_index: u64,
+    already_emitted: u128,
+    pending_liabilities: u128,
+) -> u128 {
+    let era = epoch_index / ERA_EPOCHS;
+    if era >= 64 {
+        return 0;
+    }
+    let committed = already_emitted.saturating_add(pending_liabilities);
+    let remaining_headroom = REWARDS_POOL_CAP.saturating_sub(committed);
+    let era_budget = ERA_0_TOTAL >> era;
+    let hourly = era_budget / u128::from(ERA_EPOCHS);
+    hourly.min(remaining_headroom)
+}
+
+/// Verified non-duplicate batch seal credit submitted for an epoch (`FIP-110`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedSealWork {
+    /// Canonical batch identifier (e.g., `SHA3-256(chain_id || batch_range || statements_root)`).
+    /// Duplicate seals for the same `batch_id` earn `0`.
+    pub batch_id: [u8; 32],
+    /// Winning prover's payout commitment bound inside the outer seal's transcript context.
+    pub prover_payout: [u8; 32],
+    /// Total verified transaction proof weight covered by this canonical seal (must be > 0).
+    pub verified_proof_weight: u64,
+}
+
+/// Participation summary for an hourly accounting epoch across all 5 `FIP-110` pillars.
+#[derive(Debug, Clone, Default)]
+pub struct EpochParticipation {
+    pub has_verified_storage_capacity: bool,
+    pub has_useful_archive_bytes: bool,
+    pub has_bft_consensus_attestations: bool,
+    pub has_verified_retrieval_audits: bool,
+    /// Accepted outer batch seals landed during this epoch (deduplicated by `batch_id`).
+    pub accepted_batch_seals: Vec<VerifiedSealWork>,
+    /// Per-unit-proof-weight bootstrap emission ceiling (defaults to `DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT`).
+    pub max_prover_emission_per_weight: u128,
+}
+
+/// Deterministic five-pillar epoch emission breakdown (exact `u128`, empty/capped remainder unminted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochEmissionBreakdown {
+    pub epoch_ceiling: u128,
+    pub storage_capacity_share: u128,
+    pub archive_preservation_share: u128,
+    pub proof_network_share: u128,
+    pub bft_consensus_share: u128,
+    pub retrieval_audits_share: u128,
+    /// Exact per-seal pro-rata payouts `(batch_id, prover_payout, emission_share)` — duplicates excluded!
+    pub proof_network_payouts: Vec<([u8; 32], [u8; 32], u128)>,
+    pub unique_verified_proof_weight: u128,
+    pub total_accrued: u128,
+    /// Permanently unminted budget (empty pillars + useful-work cap headroom + integer floor dust).
+    pub unminted_remainder: u128,
+}
+
+/// Computes exact `FIP-110` / `FIP-112` five-pillar epoch emission accruals.
+///
+/// Guarantees:
+/// 1. Empty pillars accrue `0` and remain permanently unminted.
+/// 2. The `20%` Proof Network pillar rewards **ONLY useful, independently verified non-duplicate
+///    outer batch seals** (zero reward for idle CPU capacity or competing duplicate seals).
+/// 3. Proof Network emission is bounded by BOTH the `20%` hourly ceiling AND
+///    `unique_verified_proof_weight * max_prover_emission_per_weight` so low-volume epochs never
+///    over-subsidize sparse transactions.
+/// 4. `total_accrued + unminted_remainder == epoch_ceiling` ALWAYS holds without overflow.
+pub fn compute_five_pillar_emission(
+    epoch_index: u64,
+    already_emitted: u128,
+    pending_liabilities: u128,
+    input: &EpochParticipation,
+) -> EpochEmissionBreakdown {
+    let ceiling = epoch_ceiling(epoch_index, already_emitted, pending_liabilities);
+
+    let storage_capacity_share = if input.has_verified_storage_capacity {
+        ceiling * PILLAR_STORAGE_CAPACITY_BPS / BPS_DENOMINATOR
+    } else {
+        0
+    };
+    let archive_preservation_share = if input.has_useful_archive_bytes {
+        ceiling * PILLAR_ARCHIVE_PRESERVATION_BPS / BPS_DENOMINATOR
+    } else {
+        0
+    };
+    let bft_consensus_share = if input.has_bft_consensus_attestations {
+        ceiling * PILLAR_BFT_CONSENSUS_BPS / BPS_DENOMINATOR
+    } else {
+        0
+    };
+    let retrieval_audits_share = if input.has_verified_retrieval_audits {
+        ceiling * PILLAR_RETRIEVAL_AUDITS_BPS / BPS_DENOMINATOR
+    } else {
+        0
+    };
+
+    // Deduplicate batch seals by `batch_id` (first canonical winning seal per batch earns credit;
+    // duplicate or zero-weight seals earn 0).
+    let mut seen_batches = BTreeSet::new();
+    let mut canonical_seals = Vec::new();
+    let mut total_weight: u128 = 0;
+    for seal in &input.accepted_batch_seals {
+        if seal.verified_proof_weight == 0 || !seen_batches.insert(seal.batch_id) {
+            continue;
+        }
+        total_weight = total_weight.saturating_add(u128::from(seal.verified_proof_weight));
+        canonical_seals.push(seal);
+    }
+
+    let proof_pillar_cap = ceiling * PILLAR_PROOF_NETWORK_BPS / BPS_DENOMINATOR;
+    let per_weight_cap = if input.max_prover_emission_per_weight == 0 {
+        DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT
+    } else {
+        input.max_prover_emission_per_weight
+    };
+    let useful_work_budget = proof_pillar_cap.min(total_weight.saturating_mul(per_weight_cap));
+
+    let mut proof_network_payouts = Vec::with_capacity(canonical_seals.len());
+    let mut proof_network_share: u128 = 0;
+    if total_weight > 0 && useful_work_budget > 0 {
+        for seal in canonical_seals {
+            // Exact integer floor share per canonical seal (remainder stays unminted!)
+            let share = useful_work_budget
+                .saturating_mul(u128::from(seal.verified_proof_weight))
+                / total_weight;
+            if share > 0 {
+                proof_network_share = proof_network_share.saturating_add(share);
+                proof_network_payouts.push((seal.batch_id, seal.prover_payout, share));
+            }
+        }
+    }
+
+    let total_accrued = storage_capacity_share
+        .saturating_add(archive_preservation_share)
+        .saturating_add(proof_network_share)
+        .saturating_add(bft_consensus_share)
+        .saturating_add(retrieval_audits_share);
+    let unminted_remainder = ceiling.saturating_sub(total_accrued);
+
+    EpochEmissionBreakdown {
+        epoch_ceiling: ceiling,
+        storage_capacity_share,
+        archive_preservation_share,
+        proof_network_share,
+        bft_consensus_share,
+        retrieval_audits_share,
+        proof_network_payouts,
+        unique_verified_proof_weight: total_weight,
+        total_accrued,
+        unminted_remainder,
+    }
+}
+
+// ================================================================================================
+// FIP-104 Publicly Verifiable Aggregate Supply Snapshot (`supply_root`)
+// ================================================================================================
+
+/// Canonical `FIP-104` aggregate supply commitment verified at every block transition.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SupplySnapshot {
+    pub genesis_initial_minted: u128,
+    pub validator_rewards_emitted: u128,
+    pub validator_pending_liabilities: u128,
+    pub ecosystem_grants_emitted: u128,
+    pub community_adoption_emitted: u128,
+    pub grexie_treasury_emitted: u128,
+    pub security_research_emitted: u128,
+    pub total_base_fee_burned: u128,
+    pub total_priority_tips_paid: u128,
+    pub legacy_v5_frozen_public_tips: u128,
+    pub total_emitted: u128,
+    pub issued_net_of_burns: u128,
+}
+
+impl SupplySnapshot {
+    /// Clean genesis baseline for `chain_id` (`40,000,000 FORT` prefunded immutable vesting on `4134`;
+    /// `0` pre-minted mainnet supply on testnets `4314` / `4080`).
+    pub fn genesis_baseline(chain_id: u64) -> Self {
+        let genesis_initial_minted = if chain_id == MAINNET_CHAIN_ID {
+            GENESIS_VESTING_CAP
+        } else {
+            0
+        };
+        Self {
+            genesis_initial_minted,
+            total_emitted: genesis_initial_minted,
+            issued_net_of_burns: genesis_initial_minted,
+            ..Default::default()
+        }
+    }
+
+    /// Canonical `FIP-104` `supply_root = SHA3-256("fort:supply:v1:" || canonical_le_encode)`.
+    pub fn supply_root(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(15 + 12 * 16);
+        buf.extend_from_slice(b"fort:supply:v1:");
+        for v in [
+            self.genesis_initial_minted,
+            self.validator_rewards_emitted,
+            self.validator_pending_liabilities,
+            self.ecosystem_grants_emitted,
+            self.community_adoption_emitted,
+            self.grexie_treasury_emitted,
+            self.security_research_emitted,
+            self.total_base_fee_burned,
+            self.total_priority_tips_paid,
+            self.legacy_v5_frozen_public_tips,
+            self.total_emitted,
+            self.issued_net_of_burns,
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        sha3_256(&buf)
+    }
+
+    /// Verifies every hard `FIP-104` / `FIP-100` / `FIP-101` monetary supply invariant.
+    pub fn verify_invariants(&self) -> Result<()> {
+        ensure!(
+            self.genesis_initial_minted <= GENESIS_VESTING_CAP,
+            "genesis_initial_minted exceeds 40M FORT cap"
+        );
+        ensure!(
+            self.grexie_treasury_emitted <= 10_000_000 * FORT,
+            "grexie_treasury_emitted exceeds 10M FORT cap"
+        );
+        ensure!(
+            self.ecosystem_grants_emitted <= 15_000_000 * FORT,
+            "ecosystem_grants_emitted exceeds 15M FORT cap"
+        );
+        ensure!(
+            self.community_adoption_emitted <= 10_000_000 * FORT,
+            "community_adoption_emitted exceeds 10M FORT cap"
+        );
+        ensure!(
+            self.security_research_emitted <= 5_000_000 * FORT,
+            "security_research_emitted exceeds 5M FORT cap"
+        );
+        let rewards_committed = self
+            .validator_rewards_emitted
+            .checked_add(self.validator_pending_liabilities)
+            .context("rewards commitment overflow")?;
+        ensure!(
+            rewards_committed <= REWARDS_POOL_CAP,
+            "validator rewards + pending liabilities exceed 60M FORT pool cap"
+        );
+        let expected_emitted = self
+            .genesis_initial_minted
+            .checked_add(self.validator_rewards_emitted)
+            .context("total_emitted overflow")?;
+        ensure!(
+            self.total_emitted == expected_emitted,
+            "total_emitted != genesis_initial_minted + validator_rewards_emitted"
+        );
+        let total_committed = self
+            .total_emitted
+            .checked_add(self.validator_pending_liabilities)
+            .context("total supply commitment overflow")?;
+        ensure!(
+            total_committed <= MAX_SUPPLY_CAP,
+            "total_emitted + pending_liabilities exceed 100M FORT lifetime cap"
+        );
+        let expected_net = self
+            .total_emitted
+            .checked_sub(self.total_base_fee_burned)
+            .context("total_base_fee_burned exceeds total_emitted")?;
+        ensure!(
+            self.issued_net_of_burns == expected_net,
+            "issued_net_of_burns != total_emitted - total_base_fee_burned"
+        );
+        Ok(())
+    }
+
+    pub fn to_json_strings(&self) -> Value {
+        json!({
+            "genesis_initial_minted": self.genesis_initial_minted.to_string(),
+            "validator_rewards_emitted": self.validator_rewards_emitted.to_string(),
+            "validator_pending_liabilities": self.validator_pending_liabilities.to_string(),
+            "ecosystem_grants_emitted": self.ecosystem_grants_emitted.to_string(),
+            "community_adoption_emitted": self.community_adoption_emitted.to_string(),
+            "grexie_treasury_emitted": self.grexie_treasury_emitted.to_string(),
+            "security_research_emitted": self.security_research_emitted.to_string(),
+            "total_base_fee_burned": self.total_base_fee_burned.to_string(),
+            "total_priority_tips_paid": self.total_priority_tips_paid.to_string(),
+            "legacy_v5_frozen_public_tips": self.legacy_v5_frozen_public_tips.to_string(),
+            "total_emitted": self.total_emitted.to_string(),
+            "issued_net_of_burns": self.issued_net_of_burns.to_string(),
+        })
+    }
 }
 
 /// Publish strings for monetary amounts so all clients preserve integer precision.
@@ -87,6 +459,17 @@ pub fn preview(serving_chain: u64) -> Value {
             "deploy_base": DEPLOY.to_string(), "per_code_byte": PER_BYTE.to_string(),
             "max_code_bytes": MAX_DEPLOY_CODE_BYTES, "example_code_bytes": EXAMPLE_BYTES,
             "example_deploy": (DEPLOY + PER_BYTE * EXAMPLE_BYTES as u128).to_string(),
+            "prover_fee_per_weight": PROVER_FEE_PER_WEIGHT.to_string(),
+        },
+        "emission_pillars_bps": {
+            "storage_capacity": PILLAR_STORAGE_CAPACITY_BPS,
+            "archive_preservation": PILLAR_ARCHIVE_PRESERVATION_BPS,
+            "proof_network": PILLAR_PROOF_NETWORK_BPS,
+            "bft_consensus": PILLAR_BFT_CONSENSUS_BPS,
+            "retrieval_audits": PILLAR_RETRIEVAL_AUDITS_BPS,
+            "proof_network_lifetime_cap_fort": PROOF_NETWORK_LIFETIME_CAP / FORT,
+            "proof_network_useful_work_only": true,
+            "max_prover_emission_per_weight": DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT.to_string(),
         },
         "grexie_private_sale": {
             "source": "grexie_treasury", "unit": "FORT",
@@ -193,7 +576,6 @@ mod tests {
         let deploy = quote(request(ContractDeploy { code_bytes: 65_536 }))
             .unwrap()
             .total;
-        // USD in ten-billionths. Only the display conversion uses a price.
         for (usd, totals) in [
             (10u128, [5000, 10000, 31554]),
             (80_000, [40_000_000, 80_000_000, 252_428_800]),
@@ -208,5 +590,145 @@ mod tests {
         assert_eq!(p["active"], false);
         assert_eq!(p["fees"]["example_deploy"], "315536000000");
         assert_eq!(p["grexie_private_sale"]["maximum"], 400000);
+        assert_eq!(p["emission_pillars_bps"]["proof_network"], 2000);
+        assert_eq!(p["emission_pillars_bps"]["proof_network_useful_work_only"], true);
+    }
+
+    #[test]
+    fn proof_network_emissions_require_useful_non_duplicate_work_and_respect_caps() {
+        // 1. Era 0 hourly ceiling matches FIP-112 exact floor: 30M * 10^18 / 35040
+        let era0_hourly = epoch_ceiling(0, 0, 0);
+        assert_eq!(era0_hourly, 856_164_383_561_643_835_616);
+
+        // 2. Zero accepted batch seals -> ZERO Proof Network emission (idle CPU earns 0!).
+        let idle = compute_five_pillar_emission(
+            0,
+            0,
+            0,
+            &EpochParticipation {
+                has_verified_storage_capacity: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(idle.proof_network_share, 0);
+        assert_eq!(idle.storage_capacity_share, 256_849_315_068_493_150_684);
+        assert_eq!(idle.total_accrued + idle.unminted_remainder, era0_hourly);
+
+        // 3. Low-volume epoch (10 txs) is bounded by useful-work per-weight cap (NOT full 171.23 FORT!),
+        //    and duplicate competing seals for the SAME batch_id are ignored!
+        let low_vol = compute_five_pillar_emission(
+            0,
+            0,
+            0,
+            &EpochParticipation {
+                accepted_batch_seals: vec![
+                    VerifiedSealWork {
+                        batch_id: [1u8; 32],
+                        prover_payout: [0xAA; 32],
+                        verified_proof_weight: 10,
+                    },
+                    // Competing duplicate seal for the SAME batch_id -> MUST earn 0!
+                    VerifiedSealWork {
+                        batch_id: [1u8; 32],
+                        prover_payout: [0xBB; 32],
+                        verified_proof_weight: 10,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(low_vol.unique_verified_proof_weight, 10);
+        assert_eq!(low_vol.proof_network_payouts.len(), 1);
+        assert_eq!(low_vol.proof_network_payouts[0].1, [0xAA; 32]);
+        assert_eq!(
+            low_vol.proof_network_share,
+            10 * DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT
+        );
+        assert!(low_vol.proof_network_share < era0_hourly * 20 / 100);
+
+        // 4. High-volume epoch (>= 20,000 verified txs across 2 distinct provers) hits exact 20% cap.
+        let high_vol = compute_five_pillar_emission(
+            0,
+            0,
+            0,
+            &EpochParticipation {
+                has_verified_storage_capacity: true,
+                has_useful_archive_bytes: true,
+                has_bft_consensus_attestations: true,
+                has_verified_retrieval_audits: true,
+                accepted_batch_seals: vec![
+                    VerifiedSealWork {
+                        batch_id: [1u8; 32],
+                        prover_payout: [0xAA; 32],
+                        verified_proof_weight: 15_000,
+                    },
+                    VerifiedSealWork {
+                        batch_id: [2u8; 32],
+                        prover_payout: [0xBB; 32],
+                        verified_proof_weight: 5_000,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let max_p20 = era0_hourly * PILLAR_PROOF_NETWORK_BPS / BPS_DENOMINATOR;
+        assert!(high_vol.proof_network_share <= max_p20);
+        assert_eq!(high_vol.proof_network_payouts.len(), 2);
+        // Prover AA did 3x the verified work of BB -> earns 3x up to floor-division rounding (<= 2 base units)!
+        assert!(
+            high_vol.proof_network_payouts[0]
+                .2
+                .abs_diff(high_vol.proof_network_payouts[1].2 * 3)
+                <= 2
+        );
+        assert_eq!(
+            high_vol.proof_network_payouts[0].2 + high_vol.proof_network_payouts[1].2,
+            high_vol.proof_network_share
+        );
+        assert_eq!(high_vol.total_accrued + high_vol.unminted_remainder, era0_hourly);
+
+        // 5. Cumulative across all 64 halving eras NEVER exceeds 60M FORT!
+        let mut total_64_eras: u128 = 0;
+        for era in 0..64u64 {
+            let hourly = epoch_ceiling(era * ERA_EPOCHS, total_64_eras, 0);
+            total_64_eras += hourly * u128::from(ERA_EPOCHS);
+        }
+        assert!(total_64_eras <= REWARDS_POOL_CAP);
+        assert_eq!(REWARDS_POOL_CAP - total_64_eras, 4_235_520);
+    }
+
+    #[test]
+    fn fip104_supply_snapshot_invariants_and_v05_quote() {
+        let mut s = SupplySnapshot::genesis_baseline(MAINNET_CHAIN_ID);
+        assert!(s.verify_invariants().is_ok());
+        assert_eq!(s.genesis_initial_minted, GENESIS_VESTING_CAP);
+
+        // Exceeding 60M validator cap MUST fail!
+        s.validator_pending_liabilities = REWARDS_POOL_CAP + 1;
+        assert!(s.verify_invariants().is_err());
+
+        // v0.5 quote scales prover_fee linearly with proof_weight on 4314 & 4134
+        let q1 = quote_v05(
+            QuoteRequest {
+                chain_id: FINAL_TESTNET_CHAIN_ID,
+                operation: ShieldedTransfer,
+                tip: 5,
+                max_total: u128::MAX,
+            },
+            1,
+        )
+        .unwrap();
+        let q4 = quote_v05(
+            QuoteRequest {
+                chain_id: FINAL_TESTNET_CHAIN_ID,
+                operation: ShieldedTransfer,
+                tip: 5,
+                max_total: u128::MAX,
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(q4.prover_fee_escrow, q1.prover_fee_escrow * 4);
+        assert_eq!(q1.total, TRANSFER + PROVER_FEE_PER_WEIGHT + 5);
     }
 }

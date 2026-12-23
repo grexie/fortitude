@@ -203,6 +203,126 @@ pub const CONST_COLS: [usize; 36] = [
     53, 54, 55, // c_out
 ];
 
+#[inline(never)]
+fn eval_rp_round_legacy<E: FieldElement<BaseField = BaseElement>>(
+    curr: &[E],
+    next: &[E],
+    p: &[E],
+    result: &mut [E],
+) -> usize {
+    let mut s7 = [E::ZERO; 12];
+    let mut shifted_next = [E::ZERO; 12];
+    for i in 0..12 {
+        s7[i] = exp7(curr[COL_HASH + i]);
+        shifted_next[i] = next[COL_HASH + i] - p[P_ARK2_START + i];
+    }
+    let p_round = p[P_HASH_ROUND];
+    let mut idx = 0;
+    for i in 0..12 {
+        let mut fwd = p[P_ARK1_START + i];
+        let mut inv = E::ZERO;
+        for j in 0..12 {
+            fwd += E::from(Rp64_256::MDS[i][j]) * s7[j];
+            inv += E::from(Rp64_256::INV_MDS[i][j]) * shifted_next[j];
+        }
+        result[idx] = p_round * (fwd - exp7(inv));
+        idx += 1;
+    }
+    idx
+}
+
+#[inline(never)]
+fn eval_range_and_conservation_legacy<E: FieldElement<BaseField = BaseElement>>(
+    curr: &[E],
+    next: &[E],
+    p: &[E],
+    fee_limbs: &[BaseElement; 4],
+    out: &mut [E],
+) -> usize {
+    let mut idx = 0;
+    let one = E::ONE;
+    let two = E::from(2u32);
+
+    // 8. 128-bit range proof for 5 private u128 values (20 constraints)
+    let val_base_cols = [COL_IN0_L, COL_IN1_L, COL_OUT0_L, COL_OUT1_L, COL_ATT_L];
+    for v in 0..5 {
+        let b = curr[COL_BITS + v * 2];
+        out[idx] = p[P_BIT_ACTIVE] * b * (b - one);
+        idx += 1;
+    }
+    for v in 0..5 {
+        let b = curr[COL_BITS + v * 2];
+        let acc = curr[COL_BITS + v * 2 + 1];
+        out[idx] = p[P_BIT_START] * (acc - b);
+        idx += 1;
+    }
+    for v in 0..5 {
+        let next_b = next[COL_BITS + v * 2];
+        let curr_acc = curr[COL_BITS + v * 2 + 1];
+        let next_acc = next[COL_BITS + v * 2 + 1];
+        out[idx] = p[P_BIT_STEP] * (next_acc - two * curr_acc - next_b);
+        idx += 1;
+    }
+    for v in 0..5 {
+        let acc = curr[COL_BITS + v * 2 + 1];
+        let vc = val_base_cols[v];
+        out[idx] = p[P_BIT_END0] * (acc - curr[vc])
+            + p[P_BIT_END1] * (acc - curr[vc + 1])
+            + p[P_BIT_END2] * (acc - curr[vc + 2])
+            + p[P_BIT_END3] * (acc - curr[vc + 3]);
+        idx += 1;
+    }
+
+    // 9. Row-0 booleanity, inactive-input zeroing, carry bounds & exact 128-bit conservation (20 constraints)
+    let r0 = p[P_ROW0];
+    let a0 = curr[COL_ACT0];
+    let a1 = curr[COL_ACT1];
+    out[idx] = r0 * a0 * (a0 - one);
+    idx += 1;
+    out[idx] = r0 * a1 * (a1 - one);
+    idx += 1;
+    for k in 0..4 {
+        out[idx] = r0 * (one - a0) * curr[COL_IN0_L + k];
+        idx += 1;
+    }
+    for k in 0..4 {
+        out[idx] = r0 * (one - a1) * curr[COL_IN1_L + k];
+        idx += 1;
+    }
+    for j in 0..3 {
+        let ci = curr[COL_CIN + j];
+        out[idx] = r0 * ci * (ci - one);
+        idx += 1;
+    }
+    let three = E::from(3u32);
+    for j in 0..3 {
+        let co = curr[COL_COUT + j];
+        out[idx] = r0 * co * (co - one) * (co - two) * (co - three);
+        idx += 1;
+    }
+    let two32 = E::from(BaseElement::new(1u64 << 32));
+    for k in 0..4 {
+        let cin_prev = if k == 0 { E::ZERO } else { curr[COL_CIN + k - 1] };
+        let cin_curr = if k < 3 { curr[COL_CIN + k] } else { E::ZERO };
+        let cout_prev = if k == 0 { E::ZERO } else { curr[COL_COUT + k - 1] };
+        let cout_curr = if k < 3 { curr[COL_COUT + k] } else { E::ZERO };
+
+        let lhs = curr[COL_OUT0_L + k]
+            + curr[COL_OUT1_L + k]
+            + E::from(fee_limbs[k])
+            + curr[COL_ATT_L + k]
+            + cout_prev
+            + two32 * cin_curr;
+        let rhs = curr[COL_IN0_L + k]
+            + curr[COL_IN1_L + k]
+            + cin_prev
+            + two32 * cout_curr;
+        out[idx] = r0 * (lhs - rhs);
+        idx += 1;
+    }
+    idx
+}
+
 impl Air for ShieldedTxAir {
     type BaseField = BaseElement;
     type PublicInputs = ShieldedStarkPublicInputs;
@@ -420,6 +540,7 @@ impl Air for ShieldedTxAir {
         cols
     }
 
+    #[inline(never)]
     fn evaluate_transition<E: FieldElement<BaseField = BaseElement>>(
         &self,
         frame: &EvaluationFrame<E>,
@@ -428,29 +549,7 @@ impl Air for ShieldedTxAir {
     ) {
         let curr = frame.current();
         let next = frame.next();
-        let mut idx = 0;
-
-        // 1. Rescue-Prime Rp64_256 round transition (12 constraints)
-        //    Forward half:  mid = MDS(curr[0..12]^7) + ark1
-        //    Backward half: back = (INV_MDS(next[0..12] - ark2))^7
-        //    Constraint:    p_hash_round * (mid[i] - back[i]) == 0
-        let mut s7 = [E::ZERO; 12];
-        let mut shifted_next = [E::ZERO; 12];
-        for i in 0..12 {
-            s7[i] = exp7(curr[COL_HASH + i]);
-            shifted_next[i] = next[COL_HASH + i] - p[P_ARK2_START + i];
-        }
-        let p_round = p[P_HASH_ROUND];
-        for i in 0..12 {
-            let mut fwd = p[P_ARK1_START + i];
-            let mut inv = E::ZERO;
-            for j in 0..12 {
-                fwd += E::from(Rp64_256::MDS[i][j]) * s7[j];
-                inv += E::from(Rp64_256::INV_MDS[i][j]) * shifted_next[j];
-            }
-            result[idx] = p_round * (fwd - exp7(inv));
-            idx += 1;
-        }
+        let mut idx = eval_rp_round_legacy(curr, next, p, result);
 
         // 2. Slot capacity initialization (4 constraints)
         let p_start = p[P_SLOT_START];
@@ -567,88 +666,13 @@ impl Air for ShieldedTxAir {
             idx += 1;
         }
 
-        // 8. 128-bit range proof for 5 private u128 values (20 constraints)
-        let val_base_cols = [COL_IN0_L, COL_IN1_L, COL_OUT0_L, COL_OUT1_L, COL_ATT_L];
-        let two = E::from(2u32);
-        // 8a. bit * (bit - 1) == 0 on rows 0..128 (5 constraints, degree 2)
-        for v in 0..5 {
-            let b = curr[COL_BITS + v * 2];
-            result[idx] = p[P_BIT_ACTIVE] * b * (b - one);
-            idx += 1;
-        }
-        // 8b. acc == bit at limb start rows 0, 32, 64, 96 (5 constraints, degree 1)
-        for v in 0..5 {
-            let b = curr[COL_BITS + v * 2];
-            let acc = curr[COL_BITS + v * 2 + 1];
-            result[idx] = p[P_BIT_START] * (acc - b);
-            idx += 1;
-        }
-        // 8c. next_acc == 2 * curr_acc + next_bit on step rows (5 constraints, degree 1)
-        for v in 0..5 {
-            let next_b = next[COL_BITS + v * 2];
-            let curr_acc = curr[COL_BITS + v * 2 + 1];
-            let next_acc = next[COL_BITS + v * 2 + 1];
-            result[idx] = p[P_BIT_STEP] * (next_acc - two * curr_acc - next_b);
-            idx += 1;
-        }
-        // 8d. acc == val_l[k] at limb end rows 31, 63, 95, 127 (5 constraints, degree 1)
-        for v in 0..5 {
-            let acc = curr[COL_BITS + v * 2 + 1];
-            let vc = val_base_cols[v];
-            result[idx] = p[P_BIT_END0] * (acc - curr[vc])
-                + p[P_BIT_END1] * (acc - curr[vc + 1])
-                + p[P_BIT_END2] * (acc - curr[vc + 2])
-                + p[P_BIT_END3] * (acc - curr[vc + 3]);
-            idx += 1;
-        }
-
-        // 9. Row-0 booleanity, inactive-input zeroing, carry bounds & exact 128-bit conservation (20 constraints)
-        let r0 = p[P_ROW0];
-        let a0 = curr[COL_ACT0];
-        let a1 = curr[COL_ACT1];
-        result[idx] = r0 * a0 * (a0 - one);
-        idx += 1;
-        result[idx] = r0 * a1 * (a1 - one);
-        idx += 1;
-        for k in 0..4 {
-            result[idx] = r0 * (one - a0) * curr[COL_IN0_L + k];
-            idx += 1;
-        }
-        for k in 0..4 {
-            result[idx] = r0 * (one - a1) * curr[COL_IN1_L + k];
-            idx += 1;
-        }
-        for j in 0..3 {
-            let ci = curr[COL_CIN + j];
-            result[idx] = r0 * ci * (ci - one);
-            idx += 1;
-        }
-        let three = E::from(3u32);
-        for j in 0..3 {
-            let co = curr[COL_COUT + j];
-            result[idx] = r0 * co * (co - one) * (co - two) * (co - three);
-            idx += 1;
-        }
-        let two32 = E::from(BaseElement::new(1u64 << 32));
-        for k in 0..4 {
-            let cin_prev = if k == 0 { E::ZERO } else { curr[COL_CIN + k - 1] };
-            let cin_curr = if k < 3 { curr[COL_CIN + k] } else { E::ZERO };
-            let cout_prev = if k == 0 { E::ZERO } else { curr[COL_COUT + k - 1] };
-            let cout_curr = if k < 3 { curr[COL_COUT + k] } else { E::ZERO };
-
-            let lhs = curr[COL_OUT0_L + k]
-                + curr[COL_OUT1_L + k]
-                + E::from(self.pub_inputs.fee_limbs[k])
-                + curr[COL_ATT_L + k]
-                + cout_prev
-                + two32 * cin_curr;
-            let rhs = curr[COL_IN0_L + k]
-                + curr[COL_IN1_L + k]
-                + cin_prev
-                + two32 * cout_curr;
-            result[idx] = r0 * (lhs - rhs);
-            idx += 1;
-        }
+        idx += eval_range_and_conservation_legacy(
+            curr,
+            next,
+            p,
+            &self.pub_inputs.fee_limbs,
+            &mut result[idx..],
+        );
 
         debug_assert_eq!(idx, result.len());
     }

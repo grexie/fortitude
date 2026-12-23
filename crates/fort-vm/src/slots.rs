@@ -25,9 +25,9 @@ pub fn mapping_slot(key: Word, parent: Word) -> Word {
         .into()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Journal {
-    // A Fortitude transaction currently has a single contract call frame.
+    // Shared across nested FIP-1967 delegate-call frames with atomic savepoint rollback on child revert.
     original: BTreeMap<Word, Word>,
     credits: i64,
     pub(crate) events: Vec<Vec<u8>>,
