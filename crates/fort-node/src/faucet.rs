@@ -326,7 +326,7 @@ impl TestnetFaucet {
                     &pay_addr,
                     self.cfg.fort_drip_amount,
                     NATIVE_FORT_ASSET_ID,
-                    b"fortitude-v0.4.0-shielded-faucet",
+                    b"fortitude-v0.5.0-shielded-faucet",
                 )?;
                 let (out_change, enc_change) = if change > 0 {
                     EncryptedNote::seal(
@@ -390,7 +390,7 @@ impl TestnetFaucet {
                     tx_hash: Some(hex::encode(hash)),
                     note_leaf_index: None,
                     fir1_contract: self.cfg.fir1_contract.map(|a| a.to_bech32m()),
-                    message: "Submitted canonical Winterfell PQ FRI STARK shielded FORT drip".into(),
+                    message: "Submitted canonical KoalaBear + Poseidon2 PQ FRI STARK shielded FORT drip".into(),
                 })
             }
             Recipient::Token(owner_tag) => {

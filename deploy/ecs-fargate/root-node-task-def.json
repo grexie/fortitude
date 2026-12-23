@@ -1,9 +1,9 @@
 {
-  "family": "fortitude-testnet-v0-4-1-root",
+  "family": "fortitude-testnet-v0-5-0-root",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
-  "cpu": "256",
-  "memory": "512",
+  "cpu": "512",
+  "memory": "1024",
   "runtimePlatform": {
     "cpuArchitecture": "ARM64",
     "operatingSystemFamily": "LINUX"
@@ -31,12 +31,12 @@
       "command": [
         "node",
         "--role", "validator",
-        "--db", "/data/fort.sqlite",
+        "--db", "/data/fort-4314.sqlite",
         "--require-durable-signer",
         "--stateless",
         "--sync-bind", "0.0.0.0:9090",
         "--slot-ms", "400",
-        "--chain-id", "4080"
+        "--chain-id", "4314"
       ],
       "mountPoints": [
         {
@@ -54,13 +54,13 @@
       "environment": [
         { "name": "FORT_IMAGE_DIGEST", "value": "${FORT_IMAGE_DIGEST}" },
         { "name": "RUST_LOG", "value": "info" },
-        { "name": "FORT_CHAIN_ID", "value": "4080" },
+        { "name": "FORT_CHAIN_ID", "value": "4314" },
         { "name": "FORT_REQUIRE_DURABLE_SIGNER", "value": "true" },
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
         { "name": "FORT_MIN_QUORUM", "value": "2" },
         { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
-        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.4.0" },
-        { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/data/archive-backlog" },
+        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.5.0" },
+        { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/data/archive-backlog-4314" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {
@@ -75,7 +75,7 @@
         "options": {
           "awslogs-group": "/ecs/fortitude-testnet-v0.1.2",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "root-v041"
+          "awslogs-stream-prefix": "root-v050"
         }
       }
     }

@@ -205,6 +205,12 @@ debug = false
 debug-assertions = false
 overflow-checks = false
 
+# Prevent LLVM ScalarEvolution blowup in p3-recursion's one-time circuit DAG builder
+# (all hot proving/verifying crates — p3-batch-stark, p3-circuit-prover, p3-fri,
+# p3-koala-bear, p3-poseidon2, p3-merkle-tree, fort-zk — remain at full opt-level = 3).
+[profile.release.package.p3-recursion]
+opt-level = 0
+
 # High-throughput release profile for permissionless Proof Network aggregation workers
 # (pair with RUSTFLAGS="-C target-cpu=native" for AVX-512 / AVX2 / ARM64 NEON SIMD).
 [profile.prover]
@@ -212,3 +218,6 @@ inherits = "release"
 opt-level = 3
 lto = "thin"
 codegen-units = 16
+
+[profile.prover.package.p3-recursion]
+opt-level = 0

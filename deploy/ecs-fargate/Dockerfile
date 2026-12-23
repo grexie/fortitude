@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Ultra-slim multi-stage build for Fortitude v0.1.2 ECS Fargate nodes (root validator & public RPC/faucet)
+# Ultra-slim multi-stage build for Fortitude v0.5.0 ECS Fargate nodes (root validator & public RPC/faucet)
 
 FROM rust:1-bookworm AS builder
 ARG FORT_GIT_SHA=unknown

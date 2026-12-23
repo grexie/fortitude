@@ -227,7 +227,7 @@ enum Commands {
         /// Comma-separated trusted validator `fort1...` addresses allowed to sign checkpoints & finality certs (`[P0-02]`).
         #[arg(long, env = "FORT_TRUSTED_VALIDATORS", default_value = "")]
         trusted_validators: String,
-        /// Network chain ID (default `4080` for Fortitude v0.4.x Testnet; set via `--chain-id` or `FORT_CHAIN_ID`).
+        /// Network chain ID (default `4314` for Fortitude v0.5.0 Testnet; set via `--chain-id` or `FORT_CHAIN_ID`).
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
     },
@@ -1128,7 +1128,7 @@ async fn main() -> Result<()> {
                     peers.is_empty() && node.latest_height() == 0 && node.list_notes(0, 1)?.is_empty();
                 if is_fresh_genesis {
                     for slot in 0..4u8 {
-                        let memo = format!("fortitude-v0.4.0-shielded-treasury-{slot}");
+                        let memo = format!("fortitude-v0.5.0-shielded-treasury-{slot}");
                         let (_, leaf, _) = node.mint_genesis_shielded_note(
                             &faucet_shielded.payment_address(),
                             250_000_000_000_000_000_000_000,
