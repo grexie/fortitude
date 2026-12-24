@@ -26,4 +26,6 @@ wit-parser = "0.261"
 fort-vm.workspace = true
 fort-state.workspace = true
 fort-node.workspace = true
+fort-zk.workspace = true
+p3-field.workspace = true
 tokio.workspace = true

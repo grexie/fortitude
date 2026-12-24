@@ -156,7 +156,18 @@ impl Parser {
         while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
             match self.peek_kind() {
                 TokenKind::Function => {
-                    let sig = self.parse_function_sig()?;
+                    let sig = self.parse_function_sig(false)?;
+                    self.expect(&TokenKind::Semi)?;
+                    functions.push(sig);
+                }
+                TokenKind::Ident(s)
+                    if s == "shielded"
+                        && matches!(
+                            self.peek_n(1),
+                            TokenKind::External | TokenKind::Public | TokenKind::Function
+                        ) =>
+                {
+                    let sig = self.parse_shielded_function_sig()?;
                     self.expect(&TokenKind::Semi)?;
                     functions.push(sig);
                 }
@@ -214,6 +225,15 @@ impl Parser {
                     }
                     fallback = Some(self.parse_fallback()?);
                 }
+                TokenKind::Ident(s)
+                    if s == "shielded"
+                        && matches!(
+                            self.peek_n(1),
+                            TokenKind::External | TokenKind::Public | TokenKind::Function
+                        ) =>
+                {
+                    functions.push(self.parse_shielded_function()?);
+                }
                 TokenKind::Function => {
                     functions.push(self.parse_function()?);
                 }
@@ -242,6 +262,9 @@ impl Parser {
         if *self.peek_kind() != TokenKind::RParen {
             loop {
                 let ty = self.parse_type()?;
+                if ty.contains_merkle_path() {
+                    bail!("`merkle20` cannot be used in event parameters");
+                }
                 let indexed = if *self.peek_kind() == TokenKind::Indexed {
                     self.bump();
                     true
@@ -270,7 +293,17 @@ impl Parser {
     }
 
     fn parse_state_var(&mut self) -> Result<StateVarDecl> {
+        let is_shielded = match self.peek_kind() {
+            TokenKind::Ident(s) if s == "shielded" => {
+                self.bump();
+                true
+            }
+            _ => false,
+        };
         let ty = self.parse_type()?;
+        if is_shielded && !matches!(ty, Type::Mapping(_, _)) {
+            bail!("`shielded` state variable modifier currently applies strictly to `shielded mapping(K => V)`");
+        }
         let mut visibility = Visibility::Internal;
         let mut is_constant = false;
         loop {
@@ -294,6 +327,12 @@ impl Parser {
                 _ => break,
             }
         }
+        if is_shielded && visibility == Visibility::Public {
+            bail!("`shielded mapping` cannot be declared `public` (plaintext getter would break privacy)");
+        }
+        if ty.contains_merkle_path() {
+            bail!("`merkle20` type is only allowed on `private` parameters of `shielded` functions");
+        }
         let name = self.expect_ident()?;
         let init = if *self.peek_kind() == TokenKind::Eq {
             self.bump();
@@ -301,11 +340,15 @@ impl Parser {
         } else {
             None
         };
+        if is_shielded && init.is_some() {
+            bail!("`shielded mapping` cannot have an inline initializer");
+        }
         self.expect(&TokenKind::Semi)?;
         Ok(StateVarDecl {
             ty,
             visibility,
             is_constant,
+            is_shielded,
             name,
             init,
         })
@@ -314,6 +357,13 @@ impl Parser {
     fn parse_constructor(&mut self) -> Result<ConstructorDecl> {
         self.expect(&TokenKind::Constructor)?;
         let params = self.parse_params()?;
+        // `[AUDIT-M04]`: constructor executes publicly via `init(...)`; forbid `private` or `merkle20` params!
+        if params.iter().any(|p| p.is_private) {
+            bail!("constructor parameters cannot be `private` (constructors execute publicly in init())");
+        }
+        if params.iter().any(|p| p.ty.contains_merkle_path()) {
+            bail!("`merkle20` is only permitted on `private` parameters of `shielded` functions");
+        }
         // Ignore optional visibility modifiers like `public`
         while matches!(self.peek_kind(), TokenKind::Public | TokenKind::Payable) {
             self.bump();
@@ -371,12 +421,37 @@ impl Parser {
                 visibility,
                 mutability,
                 returns,
+                is_shielded: false,
             },
             body,
         })
     }
 
-    fn parse_function_sig(&mut self) -> Result<FunctionSig> {
+    fn parse_shielded_function_sig(&mut self) -> Result<FunctionSig> {
+        let _ = self.expect_ident()?; // "shielded"
+        let mut leading_vis: Option<Visibility> = None;
+        while matches!(self.peek_kind(), TokenKind::External | TokenKind::Public) {
+            leading_vis = Some(match self.bump().kind {
+                TokenKind::External => Visibility::External,
+                TokenKind::Public => Visibility::Public,
+                _ => unreachable!(),
+            });
+        }
+        let mut sig = self.parse_function_sig(true)?;
+        if let Some(vis) = leading_vis {
+            sig.visibility = vis;
+        }
+        sig.is_shielded = true;
+        Ok(sig)
+    }
+
+    fn parse_shielded_function(&mut self) -> Result<FunctionDecl> {
+        let sig = self.parse_shielded_function_sig()?;
+        let body = self.parse_block()?;
+        Ok(FunctionDecl { sig, body })
+    }
+
+    fn parse_function_sig(&mut self, mut is_shielded: bool) -> Result<FunctionSig> {
         self.expect(&TokenKind::Function)?;
         let name = self.expect_ident()?;
         let params = self.parse_params()?;
@@ -412,6 +487,10 @@ impl Parser {
                     self.bump();
                     mutability = Mutability::Payable;
                 }
+                TokenKind::Ident(s) if s == "shielded" => {
+                    self.bump();
+                    is_shielded = true;
+                }
                 TokenKind::Ident(s) if s == "override" || s == "virtual" => {
                     self.bump();
                 }
@@ -432,17 +511,33 @@ impl Parser {
         } else {
             None
         };
+        if !is_shielded && params.iter().any(|p| p.is_private) {
+            bail!("`private` parameters are only permitted on `shielded external` functions");
+        }
+        if params
+            .iter()
+            .any(|p| (!p.is_private && p.ty.contains_merkle_path()) || (p.is_private && p.ty.contains_merkle_path() && !matches!(p.ty, Type::MerklePath(_))))
+        {
+            bail!("`merkle20` is only permitted directly on `private` parameters of `shielded` functions");
+        }
+        if returns.as_ref().is_some_and(Type::contains_merkle_path) {
+            bail!("`merkle20` cannot be used as a function return type");
+        }
+        if is_shielded && !matches!(visibility, Visibility::External | Visibility::Public) {
+            bail!("`shielded` functions must be `external` or `public`");
+        }
         Ok(FunctionSig {
             name,
             params,
             visibility,
             mutability,
             returns,
+            is_shielded,
         })
     }
 
     fn parse_function(&mut self) -> Result<FunctionDecl> {
-        let sig = self.parse_function_sig()?;
+        let sig = self.parse_function_sig(false)?;
         let body = self.parse_block()?;
         Ok(FunctionDecl { sig, body })
     }
@@ -452,13 +547,23 @@ impl Parser {
         let mut params = Vec::new();
         if *self.peek_kind() != TokenKind::RParen {
             loop {
+                let is_private = if *self.peek_kind() == TokenKind::Private {
+                    self.bump();
+                    true
+                } else {
+                    false
+                };
                 let ty = self.parse_type()?;
                 self.skip_data_location();
                 let name = match self.peek_kind() {
                     TokenKind::Ident(_) => self.expect_ident()?,
                     _ => format!("_arg{}", params.len()),
                 };
-                params.push(Param { ty, name });
+                params.push(Param {
+                    ty,
+                    name,
+                    is_private,
+                });
                 if *self.peek_kind() == TokenKind::Comma {
                     self.bump();
                 } else {
@@ -507,6 +612,7 @@ impl Parser {
             "tag32" | "address" => Some(Type::Tag32),
             "string" => Some(Type::String),
             "bytes" => Some(Type::Bytes),
+            "merkle20" | "MerklePath20" => Some(Type::MerklePath(20)),
             _ => None,
         }
     }
@@ -637,6 +743,57 @@ impl Parser {
                 let body = self.parse_block()?;
                 Ok(Stmt::While { cond, body })
             }
+            TokenKind::For => {
+                // Bounded static loop: `for (uint32 i = START; i < END; i += 1) { ... }`
+                self.bump();
+                self.expect(&TokenKind::LParen)?;
+                let loop_ty = self.parse_type()?;
+                if !matches!(loop_ty, Type::Uint(8 | 16 | 32 | 64)) {
+                    bail!("for-loop variable must have an unsigned scalar integer type (uint8/16/32/64), found {:?}", loop_ty);
+                }
+                let var = self.expect_ident()?;
+                self.expect(&TokenKind::Eq)?;
+                let start = match self.bump().kind {
+                    TokenKind::IntLit(s) => s.parse::<u32>()?,
+                    other => bail!("for-loop start must be a constant u32 literal, found {:?}", other),
+                };
+                self.expect(&TokenKind::Semi)?;
+                let cond_var = self.expect_ident()?;
+                if cond_var != var {
+                    bail!("for-loop condition variable `{cond_var}` must match `{var}`");
+                }
+                self.expect(&TokenKind::Lt)?;
+                let end = match self.bump().kind {
+                    TokenKind::IntLit(s) => s.parse::<u32>()?,
+                    other => bail!("for-loop bound must be a constant u32 literal, found {:?}", other),
+                };
+                self.expect(&TokenKind::Semi)?;
+                let step_var = self.expect_ident()?;
+                if step_var != var {
+                    bail!("for-loop step variable `{step_var}` must match `{var}`");
+                }
+                self.expect(&TokenKind::PlusEq)?;
+                match self.bump().kind {
+                    TokenKind::IntLit(ref s) if s == "1" => {}
+                    other => bail!("for-loop step must be `+= 1`, found {:?}", other),
+                }
+                self.expect(&TokenKind::RParen)?;
+                if end < start || (end - start) > 32 {
+                    bail!("bounded for-loop range {start}..{end} exceeds maximum 32 static iterations");
+                }
+                let body = self.parse_block()?;
+                Ok(Stmt::For {
+                    var,
+                    start,
+                    end,
+                    body,
+                })
+            }
+            TokenKind::Ident(s) if s == "circuit" && *self.peek_n(1) == TokenKind::LBrace => {
+                self.bump();
+                let body = self.parse_block()?;
+                Ok(Stmt::CircuitBlock(body))
+            }
             TokenKind::Return => {
                 self.bump();
                 let val = if *self.peek_kind() == TokenKind::Semi {
@@ -653,6 +810,9 @@ impl Parser {
                     && !matches!(self.peek_n(1), TokenKind::LParen)
                 {
                     let ty = self.parse_type()?;
+                    if ty.contains_merkle_path() {
+                        bail!("`merkle20` cannot be declared as a local variable");
+                    }
                     self.skip_data_location();
                     let name = self.expect_ident()?;
                     let init = if *self.peek_kind() == TokenKind::Eq {

@@ -4,6 +4,7 @@
 pub mod agg;
 pub mod air;
 pub mod hash;
+pub mod l2;
 pub mod prover;
 
 pub use air::{
@@ -23,9 +24,24 @@ pub use hash::{
     koala_merkle_hash_bytes32, koala_merkle_hash_bytes32_strict, koala_tag_salt_to_digest,
     koala_target_contract_to_digest, limbs5_pad8, limbs5_to_u128, p2_merkle, p2_sponge,
     poseidon2_16_permute, try_koala_compute_note_commitment_bytes,
-    try_koala_compute_nullifier_bytes, try_koala_derive_stealth_pk_hash_bytes, u128_to_limbs5,
-    KoalaDigest, DOM_BYTES_HASH, DOM_CALLER_TAG, DOM_NOTE_CM, DOM_NULLIFIER, DOM_SPEND_PK,
+    try_koala_compute_nullifier_bytes, try_koala_derive_stealth_pk_hash_bytes, try_limbs5_to_u128,
+    u128_to_limbs5, KoalaDigest, DOM_BYTES_HASH, DOM_CALLER_TAG, DOM_FRC2634_CONSUME_NF,
+    DOM_FRC2634_NF, DOM_FRC2634_PERMIT, DOM_FRC2634_SPEND, DOM_FRC2634_SPENDER, DOM_FRC3455_ENTRY,
+    DOM_FRC3455_MINT_NF, DOM_FRC3455_NF, DOM_FRC34_CTX, DOM_FRC34_ENTRY, DOM_FRC34_KV,
+    DOM_FRC34_KV_INIT, DOM_FRC34_MAP, DOM_FRC34_MINT_NF, DOM_FRC34_NF, DOM_FRC34_OWNER,
+    DOM_FRC4634_CLAIM, DOM_FRC4634_CLAIM_NF, DOM_FRC4634_DEPOSIT_NF, DOM_FRC4634_NF,
+    DOM_FRC4634_SHARE, DOM_FRC4634_YIELD_NF, DOM_FRC734_NF, DOM_FRC734_NFT, DOM_NOTE_CM, DOM_NULLIFIER, DOM_SPEND_PK,
     DOM_STEALTH_PK, DOM_TAG_CTX, DOM_VAL_CM, KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
+};
+pub use l2::{
+    build_l2_main_trace, build_l2_prep_trace, compile_l2_program, decode_l2_descriptor,
+    decode_l2_proof, decode_l2_statement_envelope, encode_l2_descriptor, encode_l2_proof,
+    encode_l2_statement_envelope, l2_descriptor_verifier_id, l2_proof_weight,
+    peek_l2_proof_weight, prove_fip114_l2, verify_fip114_l2_cold, CompiledL2Circuit, DigestSrc,
+    FieldAluOp, Fip114L2Air, Fip114L2Descriptor, Fip114L2Witness, Fip114Op, Fip114Program,
+    L2_CAP_ROOTS, L2_DESCRIPTOR_BYTES, L2_DESC_MAGIC, L2_PROOF_MAGIC, L2_STMT_MAGIC,
+    MAX_L2_LOG_ROWS, MAX_L2_OPS, MAX_L2_PROOF_BYTES, MAX_L2_PUBLIC_BLOCKS, MAX_L2_REGS,
+    MAX_L2_SPONGE_INPUTS, MAX_L2_VALS, MIN_L2_LOG_ROWS,
 };
 pub use prover::{
     decode_koala_leaf_proof, encode_koala_leaf_proof, koala_leaf_preprocessed_vk,
@@ -116,22 +132,32 @@ pub fn detect_cpu_simd() -> CpuSimdInfo {
     }
 }
 
-/// `FIP-114` Level 1 Host STARK Verification entry point (`solid:crypto-pq/primitives::verify-stark`).
+/// `FIP-114` Level 1/2 Host STARK Verification entry point (`solid:crypto-pq/primitives::verify-stark`).
 ///
 /// Supports:
-/// 1. Built-in `koala_leaf_verifier_id()`: verifies a canonical `FTKOAL01` `FortV05KoalaAir` proof
-///    against 364-byte (`91 × u32 LE`) public inputs.
-/// 2. Statement-bound `FTSTMT01` outer batch seals (native targets): `public_inputs` MUST be a
+/// 1. Built-in `koala_leaf_verifier_id()` (Level 1, V8+): verifies a canonical `FTKOAL01` `FortV05KoalaAir`
+///    proof against 364-byte (`91 × u32 LE`) public inputs.
+/// 2. Statement-bound `FTSTMT01` outer batch seals (Level 1, V8+ native): `public_inputs` MUST be a
 ///    canonical `FTSTMT01` envelope binding `(desc, chain_id, batch_size, statements_root,
-///    context_hash, prover_payout)` whose embedded `FTDESC01` descriptor hashes to `verifier_id`,
-///    and `proof` MUST be a canonical `postcard`-encoded `KoalaBatchSeal` (<= `MAX_OUTER_SEAL_BYTES + 256`)
-///    matching every expected statement field. Raw unbound `FTDESC01` payloads are rejected (`ZK-C01`).
-pub fn verify_host_stark(verifier_id: &[u8; 32], proof: &[u8], public_inputs: &[u8]) -> bool {
+///    context_hash, prover_payout)` whose embedded `FTDESC01` descriptor hashes to `verifier_id`.
+/// 3. Programmable `FIP-114` Level 2 circuit proofs (`FTL2ST01` + `FTL2PF01`, Protocol V9+): when
+///    `enable_l2 == true`, verifies a blinded KoalaBear Plonky3 `Fip114L2Air` proof against a
+///    statement-bound `FTL2ST01` envelope whose pinned 556-byte `FTL2DS01` descriptor hashes to
+///    `verifier_id`.
+pub fn verify_host_stark_with_l2(
+    verifier_id: &[u8; 32],
+    proof: &[u8],
+    public_inputs: &[u8],
+    enable_l2: bool,
+) -> bool {
     if *verifier_id == koala_leaf_verifier_id() {
         let Ok(pub_in) = KoalaPublic::from_bytes(public_inputs) else {
             return false;
         };
         return verify_koala_shielded_leaf(proof, &pub_in).is_ok();
+    }
+    if enable_l2 && public_inputs.starts_with(L2_STMT_MAGIC) {
+        return verify_fip114_l2_cold(verifier_id, proof, public_inputs).is_ok();
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -173,6 +199,11 @@ pub fn verify_host_stark(verifier_id: &[u8; 32], proof: &[u8], public_inputs: &[
     {
         false
     }
+}
+
+/// Level 1 convenience wrapper (`enable_l2 = false`, exact Protocol V8 semantics).
+pub fn verify_host_stark(verifier_id: &[u8; 32], proof: &[u8], public_inputs: &[u8]) -> bool {
+    verify_host_stark_with_l2(verifier_id, proof, public_inputs, false)
 }
 
 #[cfg(test)]

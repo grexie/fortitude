@@ -590,7 +590,7 @@ async fn handle_sync_req(
     if method == Method::POST && path == "/sync/tx" {
         let body = match read_sync_body(
             req.into_body(),
-            crate::types::MAX_TX_SERIALIZED_BYTES,
+            crate::types::MAX_TX_JSON_BYTES_V9,
             "tx payload too large",
         )
         .await

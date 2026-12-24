@@ -171,6 +171,11 @@ impl ProtocolParams {
         self.protocol_version >= PROTOCOL_VERSION_V8_050_KOALA
     }
 
+    /// True when `FIP-114` Level 2 programmable `shielded external` circuit verification is active (V9+).
+    pub fn enable_fip114_level2(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V9_PROOF_NETWORK
+    }
+
     /// True when Permissionless Proof Network batch seal accounting (`FIP-100`/`FIP-110`) is active (V9+).
     pub fn enable_proof_network(&self) -> bool {
         self.protocol_version >= PROTOCOL_VERSION_V9_PROOF_NETWORK
@@ -195,6 +200,22 @@ impl ProtocolParams {
     pub fn v8_050_koala() -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION_V8_050_KOALA,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
+            allow_fee_sponsorship: false,
+        }
+    }
+
+    /// Fortitude v0.5.3 Protocol V9 parameters activating `FIP-114` Level 2 programmable
+    /// `shielded external` KoalaBear ZK-STARK verification and proof-weight-metered fees.
+    pub fn v9_053_fip114_l2() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V9_PROOF_NETWORK,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
             max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
@@ -332,17 +353,45 @@ impl Default for ProtocolSchedule {
 }
 
 impl ProtocolSchedule {
-    /// Clean fresh genesis schedule for Fortitude `v0.5.0` (Chain `4314` testnet / `4134` mainnet):
-    /// activates Protocol V8 (`KoalaBear` + `Poseidon2`, V7 slots, `FIP-114` Level 1, `FIP-1967`,
-    /// 64 KiB deploy cap) directly from height 1 with zero Chain `4080` baggage.
-    /// Permissionless Proof Network seals activate separately in Protocol V9.
+    /// Clean genesis schedule for Fortitude `v0.5.x` (Chain `4314` testnet / `4134` mainnet):
+    /// - Activates Protocol V8 (`KoalaBear` + `Poseidon2`, V7 slots, `FIP-114` Level 1, `FIP-1967`,
+    ///   64 KiB deploy cap) directly from height 1 with zero Chain `4080` baggage.
+    /// - Schedules Protocol V9 (`FIP-114` Level 2 programmable `shielded external` circuits &
+    ///   proof-weight verification metering) gated by 2/3 FIP-1 validator signaling (`activation_height = 10`)
+    ///   so existing Chain `4314` blocks `1..=9` replay bit-for-bit under V8 and upgrade cleanly in place!
     pub fn v8_050_genesis() -> Self {
         Self {
             base: ProtocolParams::v8_050_koala(),
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.5.0-koala-genesis".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v8_050_koala(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.5.3-fip114-l2".into(),
+                    activation_height: 10,
+                    params: ProtocolParams::v9_053_fip114_l2(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+            ],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Direct Protocol V9 schedule (`FIP-114` Level 2 active from height 1) for isolated tests/devnets.
+    pub fn v9_fip114_l2_genesis() -> Self {
+        Self {
+            base: ProtocolParams::v9_053_fip114_l2(),
             upgrades: vec![UpgradeActivation {
-                name: "fortitude-v0.5.0-koala-genesis".into(),
+                name: "fortitude-v0.5.3-fip114-l2-genesis".into(),
                 activation_height: 1,
-                params: ProtocolParams::v8_050_koala(),
+                params: ProtocolParams::v9_053_fip114_l2(),
                 quorum_num: 2,
                 quorum_den: 3,
                 require_signaling: false,

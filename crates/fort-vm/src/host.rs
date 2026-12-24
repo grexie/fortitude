@@ -4,8 +4,9 @@ use crate::proxy::{
 use crate::slots;
 use fort_crypto::{
     blake3_hash, compute_note_commitment, hash_bytes_to_koala_bytes32,
-    koala_merkle_hash_bytes32_strict, sha3_256, verify_host_stark, verify_signature, Address,
-    EncryptedNote, PqFuelSchedule, ShieldedPaymentAddress, SigAlg, NATIVE_FORT_ASSET_ID,
+    koala_merkle_hash_bytes32_strict, peek_l2_proof_weight, sha3_256, verify_host_stark_with_l2,
+    verify_signature, Address, EncryptedNote, PqFuelSchedule, ShieldedPaymentAddress, SigAlg,
+    L2_STMT_MAGIC, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{AccessScope, StateFuelSchedule, TxOverlay};
 use solid_core::{consume_host_fuel, HostExtension, WorkerState};
@@ -65,6 +66,8 @@ pub struct ContractCallState {
     pub delegate_depth: u8,
     /// Whether Protocol V8 (`v0.5.0`: `FIP-114` Level 1 + `FIP-1967`) host primitives are active.
     pub v8_features: bool,
+    /// Whether Protocol V9 (`v0.5.3`: `FIP-114` Level 2 programmable circuit verification) is active.
+    pub v9_fip114_l2: bool,
     /// Handle to the active `FortVm` used to compile/instantiate nested `FIP-1967` delegate frames.
     pub vm_handle: Option<crate::FortVm>,
     /// Storage mode (`None`, `Kv`, or `Slots`) of the active call chain (`[VM-C02]`).
@@ -399,18 +402,18 @@ impl HostExtension for FortHostExtension {
                 },
             )?;
 
-            // FIP-114 Level 1: Fuel-metered post-quantum Plonky3 STARK verification (`zk.verify`).
+            // FIP-114 Level 1 & Level 2: Fuel-metered post-quantum Plonky3 STARK verification (`zk.verify`).
             let pf = self.pq_fuel.clone();
             inst.func_wrap(
                 "verify-stark",
                 move |mut store,
                       (verifier_id, proof, public_inputs): (Vec<u8>, Vec<u8>, Vec<u8>)|
                       -> wasmtime::Result<(bool,)> {
-                    let v8 = store
+                    let (v8, v9_l2) = store
                         .data()
                         .get_extension::<ContractCallState>()
-                        .map(|s| s.v8_features)
-                        .unwrap_or(false);
+                        .map(|s| (s.v8_features, s.v9_fip114_l2))
+                        .unwrap_or((false, false));
                     if !v8 {
                         return Err(wasmtime::Error::msg(
                             "verify-stark requires protocol version >= 8 (FIP-114 Level 1)",
@@ -437,10 +440,29 @@ impl HostExtension for FortHostExtension {
                         )?;
                         return Ok((false,));
                     }
-                    let fuel = pf.verify_stark_cost(proof.len().saturating_add(public_inputs.len()));
-                    consume_host_fuel(&mut store, fuel)?;
                     let vid: [u8; 32] = verifier_id.try_into().expect("checked 32 bytes");
-                    Ok((verify_host_stark(&vid, &proof, &public_inputs),))
+                    // Preserve exact v0.5.2 Protocol V8 behavior (`[AUDIT-CRIT-01]`): never trap
+                    // before charging fuel on V8, and guard against 2^-64 magic collision with
+                    // koala_leaf_verifier_id() (`[AUDIT-INFO-05]`).
+                    let is_l2_stmt = v9_l2
+                        && vid != fort_crypto::koala_leaf_verifier_id()
+                        && public_inputs.starts_with(L2_STMT_MAGIC);
+                    let fuel = if is_l2_stmt {
+                        let weight = peek_l2_proof_weight(&public_inputs).unwrap_or(1);
+                        pf.verify_l2_stark_cost(
+                            weight,
+                            proof.len().saturating_add(public_inputs.len()),
+                        )
+                    } else {
+                        pf.verify_stark_cost(proof.len().saturating_add(public_inputs.len()))
+                    };
+                    consume_host_fuel(&mut store, fuel)?;
+                    Ok((verify_host_stark_with_l2(
+                        &vid,
+                        &proof,
+                        &public_inputs,
+                        v9_l2,
+                    ),))
                 },
             )?;
         }

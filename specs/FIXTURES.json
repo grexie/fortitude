@@ -1,10 +1,10 @@
 {
-  "version": "0.5.2",
+  "version": "0.5.3",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
-    "active_protocol_version": 8,
-    "protocol_version": 8,
+    "active_protocol_version": 9,
+    "protocol_version": 9,
     "shielded_only": true,
     "shielded_proposer_tips": true,
     "allow_fee_sponsorship": false,
@@ -12,11 +12,55 @@
     "koala_leaf_verifier_id": "c24a1dc53c90171b53a7dfda5cb673c5db23f89e286c4f493924f17b5beafae9",
     "koala_batch1024_seal_verifier_id": "52064301025ba6624a0bea07b675e15071c5de24756958d8dd92df7d47777b51",
     "koala_compact2_seal_verifier_id": "e0f9382a262f21d8e633bb8761c42b5fa48b69ff3cccb8d13d05d433777d8586",
-    "fort_zk_wasm_sha256": "d4c76ccfaa700fbbdead8b2833b8da8f470eb45b3f1d9e9696b7c15abf8e3ceb",
-    "fort_zk_wasm_bytes": 1443941,
+    "fort_zk_wasm_sha256": "6f0ee89cf20bda1eeee5a9a0f363d67cedede4f4eeb02cf80f32fd39a9c24a51",
+    "fort_zk_wasm_bytes": 1922845,
     "v8_activated_at_height": 1,
+    "v9_activated_at_height": 10,
+    "fip114_level2_active": true,
+    "fip114_l2_descriptor_bytes": 556,
+    "fip114_l2_max_proof_bytes": 196608,
     "archive_prefix": "testnet-v0.5.1",
-    "note": "Live Chain 4314 runs Protocol V8 (v0.5.2 continuing the v0.5.1 clean-genesis testnet on testnet-v0.5.1, retiring legacy Chain 4080): native KoalaBear + Poseidon2-16 FRI ZK-STARKs (120-131-bit classical conjectured, 110-121-bit Grover-adjusted, 120-bit Grover-adjusted + 8-bit commit PoW on outer BLAKE3 seals, 70-75-bit Johnson bound), portable RFC 8439 ChaCha12Rng, shielded-only + shielded proposer tips / burn, FIP-114 Level 1 host ZK primitives (FTSTMT01/FTKOAL01), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. Live V8 consensus blocks verify individual ~54 KB (53,213-53,982 B) KoalaBear leaf proofs; recursive BLAKE3 outer batch seals (162,940 B for N=1024, 143,073 B for N=2; 1.87-2.81 ms cold verify and 537-563 MiB VmHWM per L1-16 shard / 4.48-4.50 GiB monolithic 4-level prover on AWS AVX-512 & Graviton4) are implemented/benchmarked in fort-zk and verifiable via FIP-114 verify-stark, with block-level batch_seal consensus activation scheduled for the Proof Network / V9 phase. Draft FIP-103 fee sponsorship and storage-proof voting remain inactive."
+    "live_private_frc_deployments": {
+      "FRC34": {
+        "address": "fort1rdysmcncms7pgru4uj7xtnl9hy4gs7h82p4va2z3kgldysmdc8zsa7ctfu",
+        "interface_id": "0x8aca7b37",
+        "deploy_tx": "677f1807360594ff3a65bc88188a7bdf360d89c722c5074f194f2dec2f0e921a",
+        "mint_tx": "a651d6c6e7af62a1cba09ff9786e1df74637175bdc0a5f81bb5e1e5297dfbae2",
+        "transfer_tx": "25d3c1b4c521448e9ac3da7b3e3fe781b7768b4a91038cd6d43eccee2921c218",
+        "map_create_tx": "e76d7095faf1b6d0de20f65db31031c1677cb95f7772b8cb033d9b1e43d25f21",
+        "map_update_tx": "93ffcd96a40cc5ea872b8cf8130b6565f12abf6753d2404db51dce4406277324"
+      },
+      "FRC734": {
+        "address": "fort13cnh02mcd66xasda64ukutr2m7r2dmvn2km4v4xzs5dj5ve9cduqnh32x0",
+        "interface_id": "0x08239655",
+        "deploy_tx": "405719331dbb8f882046b97218e949c7fc7f2fd3e15732c9fd74ccbaf7581ae2",
+        "mint_tx": "d12e0348564431bf95c96c44f212d0f793589b49c14f90f9bd92874529782ddf",
+        "transfer_tx": "45b36912e9af015a1a81ab24d3a46a57f99a42444b837792ed807371421b5ed9"
+      },
+      "FRC3455": {
+        "address": "fort1gnds353ac5gc4v52yzjawge37a5dedaez9xg6f6ua0yxp3kc3hrq3pny5n",
+        "interface_id": "0x3460c4e6",
+        "deploy_tx": "62915dbf80d1ef8059da9e678230a4511cefced220f036617c8148640354706d",
+        "batch2_transfer_tx": "e9fced0c313a27130027951a383287fa53e3476b2d6dfd21dd611a3d2b085296"
+      },
+      "FRC2634": {
+        "address": "fort1ytdfzzy4u9m6lftsvlzf2xfmwjcpu8v995q84dz6f6xezsn0tr0qkfsger",
+        "interface_id": "0xccd20671",
+        "deploy_tx": "c6b00355e83f94cd02ceeb153f1ec839e499af186a084ec4eafa832a273d9c0c",
+        "permit_tx": "6dd43d3c6256d1c91e224985e0742e724cd3ac9cf2fae51fa686b18ddaaa7284",
+        "consume_tx": "42a470ea4d7fd0f09cdc1f8017c7706c51eeba37178381793d588997b26d2439"
+      },
+      "FRC4634": {
+        "address": "fort13act576hug2c3fluhc0y55jce2qszeqyuncd20dsyjmznfs6ef2ssdyefw",
+        "interface_id": "0x9d48c77a",
+        "deploy_tx": "00dfcbc5e2e3377a091aecc5e3e01d2a60cf76e3fb0391088f1550a509aafe8b",
+        "deposit_tx": "ec9b3c8fd5d7b5b7e230a8299d69aada6683768bfdd6b801561417e6247b9ca1",
+        "yield_tx": "1c9c47a8e364737fae017c224c60d2a3f5b46d739c2ac58a89b489788ad17820",
+        "redeem_tx": "678510d06b3d59243380ec43dfc020291f921f0fb66771ed2f530d71295572f6",
+        "claim_tx": "f2db68ae44e6bec7bddee735b5b92ea960c2c8a26937ff65099cde7062223071"
+      }
+    },
+    "note": "Live Chain 4314 runs Protocol V9 (v0.5.3, upgraded in-place over Protocol V8 blocks 1..=9 at height 10 via 3-of-3 signed trusted-validator signaling on testnet-v0.5.1, preserving genesis 79c5bed5...51cd): native KoalaBear + Poseidon2-16 FRI ZK-STARKs, FIP-114 Level 1 & Level 2 (Fip114L2Air programmable circuits, Forlica shielded mapping, proof-weight fuel metering, and live zero-address-exposure private FRC-34/734/3455/2634/4634 contracts), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. Draft FIP-103 fee sponsorship and storage-proof voting remain inactive; independent external cryptographic and contract audits remain mandatory before mainnet v1.0.0."
   },
   "v6_chain_4080_vectors": {
     "chain_id": 4080,
@@ -47,7 +91,12 @@
   },
   "frc165_interface_ids": {
     "IFRC165": "0x80ada41b",
-    "IFRC20": "0xb03c3088"
+    "IFRC20": "0xb03c3088",
+    "IFRC34": "0x8aca7b37",
+    "IFRC734": "0x08239655",
+    "IFRC3455": "0x3460c4e6",
+    "IFRC2634": "0xccd20671",
+    "IFRC4634": "0x9d48c77a"
   },
   "fip4337_v1_vectors": {
     "prf_salt": "fortitude:webauthn:prf:v1",

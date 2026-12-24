@@ -124,8 +124,8 @@ struct CachedContract {
     storage_mode: StorageMode,
 }
 
-// A compiled V7/V8 component must never make a new import linkable in older protocol replay.
-type CacheKey = ([u8; 32], bool, bool);
+// A compiled V7/V8/V9 component must never make a new import linkable in older protocol replay.
+type CacheKey = ([u8; 32], bool, bool, bool);
 
 #[derive(Default)]
 struct BoundedContractCache {
@@ -197,6 +197,7 @@ pub struct FortVm {
     host_ext: FortHostExtension,
     slot_storage: bool,
     v8_features: bool,
+    v9_fip114_l2: bool,
     max_bytecode_bytes: usize,
     slot_semaphore: Arc<Semaphore>,
     cache: Arc<RwLock<BoundedContractCache>>,
@@ -240,6 +241,7 @@ impl FortVm {
             host_ext,
             slot_storage: false,
             v8_features: false,
+            v9_fip114_l2: false,
             max_bytecode_bytes,
             slot_semaphore: Arc::new(Semaphore::new(top_level_permits)),
             cache: Arc::new(RwLock::new(BoundedContractCache::default())),
@@ -265,12 +267,18 @@ impl FortVm {
         Ok(Self::with_defaults()?.for_protocol(8))
     }
 
+    /// Convenience constructor with Protocol V9 (`v0.5.3`: FIP-114 Level 2 programmable circuits) enabled.
+    pub fn with_v9_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(9))
+    }
+
     /// Node callers derive the version from the consensus schedule for this block.
     /// A cheap view shares the engine, bounded cache and concurrency semaphore.
     pub fn for_protocol(&self, version: u32) -> Self {
         let mut vm = self.clone();
         vm.slot_storage = version >= 7;
         vm.v8_features = version >= 8;
+        vm.v9_fip114_l2 = version >= 9;
         vm
     }
 
@@ -354,7 +362,7 @@ impl FortVm {
         code_hash: [u8; 32],
         component_bytes: &[u8],
     ) -> Result<Arc<CachedContract>> {
-        let key = (code_hash, self.slot_storage, self.v8_features);
+        let key = (code_hash, self.slot_storage, self.v8_features, self.v9_fip114_l2);
         if let Some(existing) = self.cache.read().unwrap().get(&key) {
             return Ok(existing);
         }
@@ -413,7 +421,12 @@ impl FortVm {
         self.cache
             .read()
             .unwrap()
-            .contains(&(*code_hash, self.slot_storage, self.v8_features))
+            .contains(&(
+                *code_hash,
+                self.slot_storage,
+                self.v8_features,
+                self.v9_fip114_l2,
+            ))
     }
 
     /// Executes a nested `FIP-1967` `delegate-call` frame in a child `Store` sharing the caller's
@@ -500,6 +513,7 @@ impl FortVm {
             overlay,
             delegate_depth,
             v8_features: self.v8_features,
+            v9_fip114_l2: self.v9_fip114_l2,
             vm_handle: Some(vm_clone),
             storage_mode: child_storage_mode,
         });
@@ -637,6 +651,7 @@ impl FortVm {
                     overlay,
                     delegate_depth: 0,
                     v8_features: self.v8_features,
+                    v9_fip114_l2: self.v9_fip114_l2,
                     vm_handle: Some(vm_clone),
                     storage_mode,
                 });

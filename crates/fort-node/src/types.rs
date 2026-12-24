@@ -15,8 +15,11 @@ pub const SHIELDED_TRANSFER_FLAT_GAS: u64 = 32_000;
 pub const CONTRACT_DEPLOY_BASE_GAS: u64 = 55_000;
 /// Hard per-transaction gas cap preventing unbounded single-tx CPU exhaustion.
 pub const MAX_TX_GAS: u64 = 10_000_000;
-/// Hard ingress cap on serialized transaction payload size (512 KiB).
+/// Hard ingress cap on serialized transaction payload size (512 KiB binary; 512 KiB JSON pre-V9).
 pub const MAX_TX_SERIALIZED_BYTES: usize = 512 * 1024;
+/// Hard ingress cap on JSON-encoded `TxEnvelope` size once Protocol V9 (`FIP-114` Level 2) is active
+/// (2 MiB JSON = matching `rpc.rs::max_body_bytes`, while raw binary size remains capped at 512 KiB).
+pub const MAX_TX_JSON_BYTES_V9: usize = 2 * 1024 * 1024;
 
 /// Computes the deterministic default genesis hash for a given `chain_id`.
 pub fn default_genesis_hash(chain_id: u64) -> [u8; 32] {
@@ -521,6 +524,12 @@ impl TxEnvelope {
                         .saturating_add(36)
                         .saturating_add(n.kem_ciphertext.len())
                         .saturating_add(n.ciphertext.len());
+                }
+                if let Some(ref sp) = s.fee_sponsor {
+                    sz = sz
+                        .saturating_add(96)
+                        .saturating_add(sp.sponsor_pubkey.len())
+                        .saturating_add(sp.sponsor_signature.len());
                 }
             }
             TxKind::Public(p) => {

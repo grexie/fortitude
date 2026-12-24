@@ -23,6 +23,26 @@ pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
             "duplicate state variable {}",
             sv.name
         );
+        if sv.is_shielded {
+            // `shielded mapping` reserves 5 full 32-byte slots:
+            //   base + 0: root (bytes32)
+            //   base + 1: nextIndex (uint64)
+            //   base + 2: validRoots (mapping bytes32 => bool)
+            //   base + 3: nullifiers (mapping bytes32 => bool)
+            //   base + 4: frontier (mapping uint64 => bytes32)
+            if offset > 0 {
+                slot += 1;
+                offset = 0;
+            }
+            fields.push(Field {
+                name: sv.name.clone(),
+                slot,
+                offset: 0,
+                ty: format!("shielded {}", sv.ty.canonical_fip4()),
+            });
+            slot += 5;
+            continue;
+        }
         let mut ty = &sv.ty;
         let mut depth = 0;
         while let Type::Mapping(k, v) = ty {

@@ -12,6 +12,9 @@ fn default_verify_stark_base() -> u64 {
 fn default_verify_stark_per_kib() -> u64 {
     500
 }
+fn default_verify_l2_per_weight() -> u64 {
+    15_000
+}
 fn default_delegate_call_base() -> u64 {
     2_600
 }
@@ -43,6 +46,10 @@ pub struct PqFuelSchedule {
     /// FIP-114 Level 1: per-KiB fuel over `(proof.len() + public_inputs.len())`.
     #[serde(default = "default_verify_stark_per_kib")]
     pub verify_stark_per_kib: u64,
+    /// FIP-114 Level 2 (V9+): additional deterministic fuel per circuit `proof_weight` unit
+    /// (`weight = 1 << (log_rows - 8)` so heavier 1,024/2,048-row circuits pay proportionally more gas).
+    #[serde(default = "default_verify_l2_per_weight")]
+    pub verify_l2_per_weight: u64,
     /// FIP-1967: base fuel for deterministic host `delegate-call` invocation.
     #[serde(default = "default_delegate_call_base")]
     pub delegate_call_base: u64,
@@ -64,6 +71,7 @@ impl Default for PqFuelSchedule {
             poseidon2_per_perm: default_poseidon2_per_perm(),
             verify_stark_base: default_verify_stark_base(),
             verify_stark_per_kib: default_verify_stark_per_kib(),
+            verify_l2_per_weight: default_verify_l2_per_weight(),
             delegate_call_base: default_delegate_call_base(),
         }
     }
@@ -100,5 +108,12 @@ impl PqFuelSchedule {
         let kib = total_bytes.div_ceil(1024) as u64;
         self.verify_stark_base
             .saturating_add(kib.saturating_mul(self.verify_stark_per_kib))
+    }
+
+    /// Deterministic fuel cost for `FIP-114` Level 2 `verify-stark` scaling with `proof_weight`.
+    pub fn verify_l2_stark_cost(&self, proof_weight: u16, total_bytes: usize) -> u64 {
+        let weight = u64::from(proof_weight.max(1));
+        self.verify_stark_cost(total_bytes)
+            .saturating_add(weight.saturating_mul(self.verify_l2_per_weight))
     }
 }

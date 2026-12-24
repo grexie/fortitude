@@ -1886,9 +1886,16 @@ impl FortNode {
         let exact_wire_bytes = serde_json::to_vec(tx)
             .map(|v| v.len())
             .unwrap_or_else(|_| tx.estimated_size_bytes());
-        if exact_wire_bytes > MAX_TX_SERIALIZED_BYTES {
+        let max_json_bytes = if active_params.enable_fip114_level2() {
+            crate::types::MAX_TX_JSON_BYTES_V9
+        } else {
+            MAX_TX_SERIALIZED_BYTES
+        };
+        if tx.estimated_size_bytes() > MAX_TX_SERIALIZED_BYTES || exact_wire_bytes > max_json_bytes
+        {
             return Err(anyhow!(
-                "transaction serialized size {exact_wire_bytes} exceeds {MAX_TX_SERIALIZED_BYTES} bytes"
+                "transaction serialized size {exact_wire_bytes} (binary {}) exceeds cap ({max_json_bytes} JSON / {MAX_TX_SERIALIZED_BYTES} binary)",
+                tx.estimated_size_bytes()
             ));
         }
 
@@ -2422,7 +2429,11 @@ impl FortNode {
                     .config
                     .max_txs_per_block
                     .min(active_params.max_txs_per_block);
+                // Hard per-block serialized wire byte cap (`[AUDIT-H02]`): keeps every produced
+                // block strictly below `packed::DELTA_LIMIT` (16 MiB) even with 2 MiB V9 L2 txs.
+                const MAX_BLOCK_WIRE_BYTES: usize = 10 * 1024 * 1024;
                 let mut block_gas_used: u64 = 0;
+                let mut block_wire_bytes: usize = 0;
                 let mut deferred: Vec<(usize, TxEnvelope, usize)> = Vec::new();
                 for (arrival_idx, _prio, tx, wire_sz) in candidates {
                     // A pending deployment admitted before activation may no longer fit.
@@ -2448,8 +2459,11 @@ impl FortNode {
                     let gas = tx.body.gas_limit;
                     let fits_gas = drained.is_empty()
                         || block_gas_used.saturating_add(gas) <= effective_block_gas;
-                    if drained.len() < effective_max_txs && fits_gas {
+                    let fits_wire = drained.is_empty()
+                        || block_wire_bytes.saturating_add(wire_sz) <= MAX_BLOCK_WIRE_BYTES;
+                    if drained.len() < effective_max_txs && fits_gas && fits_wire {
                         block_gas_used = block_gas_used.saturating_add(gas);
+                        block_wire_bytes = block_wire_bytes.saturating_add(wire_sz);
                         mp.seen_hashes.remove(&tx.tx_hash());
                         mp.untrack_tx(&tx);
                         mp.total_bytes = mp.total_bytes.saturating_sub(wire_sz);

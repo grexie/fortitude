@@ -10,6 +10,7 @@
 
 pub mod abi;
 pub mod ast;
+pub mod circuit;
 pub mod codegen;
 pub mod layout;
 pub mod lexer;
@@ -35,6 +36,8 @@ pub struct CompileOutput {
     pub component_wasm: Vec<u8>,
     pub solid_bytes: Vec<u8>,
     pub abi: ContractAbi,
+    /// `FIP-114` Level 2 compiled KoalaBear STARK circuit artifacts (one per `shielded external` fn).
+    pub circuits: Vec<circuit::CompiledForlicaCircuit>,
 }
 
 /// Compile a Forlica (`.for`) source string into a deployable WASI P2 `.wasm` component,
@@ -65,13 +68,19 @@ pub fn compile_for(
     };
 
     abi::verify_interface_conformance(&unit, contract)?;
-    let abi = build_contract_abi(&unit, contract);
+    let circuits = circuit::compile_contract_circuits(contract)?;
+    let mut abi = build_contract_abi(&unit, contract);
+    for c in &circuits {
+        if let Some(f) = contract.functions.iter().find(|f| f.sig.name == c.function_name) {
+            abi.circuits.push(c.to_abi(f));
+        }
+    }
     let layout = if target == StorageTarget::Slots {
         layout::words(contract)?
     } else {
         vec![]
     };
-    let gen = codegen::generate_for(&unit, contract, target, &layout)?;
+    let gen = codegen::generate_for(&unit, contract, target, &layout, &circuits)?;
     let solid_bytes =
         SolidArtifact::build_from_bytes(&gen.component_wasm, &contract.name, None, None)?
             .to_bytes()?;
@@ -88,6 +97,7 @@ pub fn compile_for(
         component_wasm: gen.component_wasm,
         solid_bytes,
         abi,
+        circuits,
     })
 }
 

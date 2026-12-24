@@ -5,14 +5,18 @@
 //! arithmetic, FIP-4 4-byte SHA3-256 dispatch, and FRC-165 interface introspection), embeds the
 //! Fortitude WIT metadata, and wraps it into a validated WASI Preview 2 Component via `wit-component`.
 
-use crate::abi::{canonical_signature, interface_id_of, public_getter_signature};
+use crate::abi::{canonical_signature, interface_id_of, public_abi_params, public_getter_signature};
 use crate::ast::*;
+use crate::circuit::{CompiledForlicaCircuit, PublicBinding};
 use crate::{
     layout::{width, Field},
     StorageTarget,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use fort_crypto::fip4_selector;
+use fort_crypto::{
+    fip4_selector, koala_digest_to_bytes32, koala_empty_note_tree_root_bytes,
+    koala_empty_subtree_hashes, KOALA_TREE_DEPTH, L2_STMT_MAGIC,
+};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -34,7 +38,8 @@ pub struct GeneratedArtifact {
 
 /// Compile a parsed contract from `unit` into a deployable `fort:contract@0.1.0` WASI P2 Component.
 pub fn generate_component(unit: &SourceUnit, contract: &ContractDecl) -> Result<GeneratedArtifact> {
-    generate_for(unit, contract, StorageTarget::Legacy, &[])
+    let circuits = crate::circuit::compile_contract_circuits(contract)?;
+    generate_for(unit, contract, StorageTarget::Legacy, &[], &circuits)
 }
 
 pub(crate) fn generate_for(
@@ -42,8 +47,9 @@ pub(crate) fn generate_for(
     contract: &ContractDecl,
     target: StorageTarget,
     layout: &[Field],
+    circuits: &[CompiledForlicaCircuit],
 ) -> Result<GeneratedArtifact> {
-    let mut cg = Codegen::new(unit, contract, target == StorageTarget::Slots, layout);
+    let mut cg = Codegen::new(unit, contract, target == StorageTarget::Slots, layout, circuits);
     let wat = cg.emit_module()?;
     let mut core_wasm =
         wat::parse_str(&wat).with_context(|| format!("forc internal WAT error:\n{wat}"))?;
@@ -164,12 +170,17 @@ struct Codegen<'a> {
     current_mutability: Mutability,
     /// Whether codegen is currently inside the constructor (`[FORC-H04]`).
     in_constructor: bool,
+    /// Compiled FIP-114 Level 2 circuits keyed by function name.
+    circuits: HashMap<String, CompiledForlicaCircuit>,
     /// Interned revert message `(ptr, len)` for dynamic ABI length > u16::MAX (`[FORC-02]`).
     err_len16: (u32, u32),
-    // On-demand V8 host import flags (FIP-114 Level 1 & FIP-1967)
+    // On-demand host import flags (FIP-114 Level 1/2, FIP-1967, and zero-caller-tag privacy!)
+    uses_caller_tag: bool,
     uses_poseidon2_hash: bool,
     uses_poseidon2_compress: bool,
     uses_verify_stark: bool,
+    uses_l2_limbs: bool,
+    uses_shielded_mapping: bool,
     uses_attached_cm: bool,
     uses_disclosed_val: bool,
     uses_emit_shielded: bool,
@@ -182,7 +193,12 @@ impl<'a> Codegen<'a> {
         contract: &'a ContractDecl,
         slots: bool,
         layout: &'a [Field],
+        circuits_slice: &[CompiledForlicaCircuit],
     ) -> Self {
+        let mut circuits = HashMap::new();
+        for c in circuits_slice {
+            circuits.insert(c.function_name.clone(), c.clone());
+        }
         let mut state_vars = HashMap::new();
         for sv in &contract.state_vars {
             state_vars.insert(sv.name.clone(), sv.clone());
@@ -217,9 +233,13 @@ impl<'a> Codegen<'a> {
             current_mutability: Mutability::Mutable,
             in_constructor: false,
             err_len16: (0, 0),
+            circuits,
+            uses_caller_tag: false,
             uses_poseidon2_hash: false,
             uses_poseidon2_compress: false,
             uses_verify_stark: false,
+            uses_l2_limbs: false,
+            uses_shielded_mapping: false,
             uses_attached_cm: false,
             uses_disclosed_val: false,
             uses_emit_shielded: false,
@@ -448,7 +468,8 @@ impl<'a> Codegen<'a> {
             if f.sig.name == "supportsInterface" {
                 has_explicit_supports_iface = true;
             }
-            let tys: Vec<Type> = f.sig.params.iter().map(|p| p.ty.clone()).collect();
+            let pub_params = public_abi_params(&f.sig);
+            let tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
             let sig = canonical_signature(&f.sig.name, &tys);
             let sel = fip4_selector(&sig);
             if let Some(prev) = seen_selectors.insert(sel, sig.clone()) {
@@ -536,7 +557,9 @@ impl<'a> Codegen<'a> {
         }
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"block-height\" (func $ctx_block_height (result i64)))\n");
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"block-timestamp\" (func $ctx_block_timestamp (result i64)))\n");
-        out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"caller-tag\" (func $ctx_caller_tag (param i32)))\n");
+        if self.uses_caller_tag {
+            out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"caller-tag\" (func $ctx_caller_tag (param i32)))\n");
+        }
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"contract-address\" (func $ctx_contract_address (param i32)))\n");
         out.push_str("  (import \"solid:chain-ctx/context@0.1.0\" \"gas-remaining\" (func $ctx_gas_remaining (result i64)))\n");
         if self.uses_attached_cm {
@@ -563,8 +586,10 @@ impl<'a> Codegen<'a> {
         }
         out.push('\n');
 
-        // Fixed 1 MiB bounded linear memory (deterministic)
-        out.push_str("  (memory (export \"memory\") 16 16)\n");
+        // Fixed bounded linear memory (32 pages = 2 MiB when STARK verification is used so large
+        // L2 proofs + encrypted notes + events never hit the bump cap; 16 pages = 1 MiB otherwise).
+        let mem_pages: u32 = if self.uses_verify_stark { 32 } else { 16 };
+        let _ = writeln!(out, "  (memory (export \"memory\") {mem_pages} {mem_pages})");
         // Globals: heap bump ptr (starts at 0x9000), revert flag + ptr/len, output ptr/len, raw calldata ptr/len
         out.push_str("  (global $heap (mut i32) (i32.const 36864))\n");
         out.push_str("  (global $reverted (mut i32) (i32.const 0))\n");
@@ -601,21 +626,26 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_runtime_helpers(
-        &self,
+        &mut self,
         out: &mut String,
         err_ovf: (u32, u32),
         err_udf: (u32, u32),
         err_div0: (u32, u32),
     ) {
+        let mem_bytes: u32 = if self.uses_verify_stark {
+            32 * 65_536
+        } else {
+            16 * 65_536
+        };
         let _ = write!(
             out,
-            r#"  ;; Bump allocator (bounds-checked to 16 pages = 1 MiB) & Canonical ABI cabi_realloc (`[VM-L01]`)
+            r#"  ;; Bump allocator (bounds-checked to {mem_bytes} B) & Canonical ABI cabi_realloc (`[VM-L01]`)
   (func $alloc (param $size i32) (result i32)
     (local $p i32) (local $next i32)
-    (if (i32.gt_u (local.get $size) (i32.const 1048576)) (then (unreachable)))
+    (if (i32.gt_u (local.get $size) (i32.const {mem_bytes})) (then (unreachable)))
     (local.set $p (i32.and (i32.add (global.get $heap) (i32.const 7)) (i32.const -8)))
     (local.set $next (i32.add (local.get $p) (local.get $size)))
-    (if (i32.or (i32.lt_u (local.get $next) (local.get $p)) (i32.gt_u (local.get $next) (i32.const 1048576)))
+    (if (i32.or (i32.lt_u (local.get $next) (local.get $p)) (i32.gt_u (local.get $next) (i32.const {mem_bytes})))
       (then (unreachable)))
     (global.set $heap (local.get $next))
     (local.get $p)
@@ -623,11 +653,11 @@ impl<'a> Codegen<'a> {
   (func (export "cabi_realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
     (local $p i32) (local $mask i32) (local $next i32) (local $copy i32)
     (if (i32.eqz (local.get $align)) (then (local.set $align (i32.const 1))))
-    (if (i32.gt_u (local.get $new_size) (i32.const 1048576)) (then (unreachable)))
+    (if (i32.gt_u (local.get $new_size) (i32.const {mem_bytes})) (then (unreachable)))
     (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
     (local.set $p (i32.and (i32.add (global.get $heap) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
     (local.set $next (i32.add (local.get $p) (local.get $new_size)))
-    (if (i32.or (i32.lt_u (local.get $next) (local.get $p)) (i32.gt_u (local.get $next) (i32.const 1048576)))
+    (if (i32.or (i32.lt_u (local.get $next) (local.get $p)) (i32.gt_u (local.get $next) (i32.const {mem_bytes})))
       (then (unreachable)))
     (global.set $heap (local.get $next))
     (if (i32.and (i32.ne (local.get $old_ptr) (i32.const 0))
@@ -1240,19 +1270,7 @@ impl<'a> Codegen<'a> {
     (local.get $buf)
   )
 
-{storage_helpers}  ;; Caller tag helper -> 32-byte heap ptr
-  (func $get_caller_tag (result i32)
-    (local $out i32) (local $p i32) (local $l i32)
-    (call $ctx_caller_tag (i32.const 32800))
-    (local.set $p (i32.load (i32.const 32800)))
-    (local.set $l (i32.load (i32.const 32804)))
-    (local.set $out (call $b32_zero))
-    (if (i32.gt_u (local.get $l) (i32.const 32)) (then (local.set $l (i32.const 32))))
-    (call $memcpy (local.get $out) (local.get $p) (local.get $l))
-    (local.get $out)
-  )
-
-  ;; SHA3-256 helper over raw (ptr, len) -> 32-byte heap ptr
+{storage_helpers}  ;; SHA3-256 helper over raw (ptr, len) -> 32-byte heap ptr
   (func $hash_sha3 (param $p i32) (param $l i32) (result i32)
     (local $out i32)
     (call $crypto_sha3256 (local.get $p) (local.get $l) (i32.const 32816))
@@ -1296,6 +1314,22 @@ impl<'a> Codegen<'a> {
             div0_l = err_div0.1
         );
 
+        if self.uses_caller_tag {
+            out.push_str(
+                r#"  ;; Caller tag helper -> 32-byte heap ptr (omitted when contract never reads msg.sender / msg.callerTag!)
+  (func $get_caller_tag (result i32)
+    (local $out i32) (local $p i32) (local $l i32)
+    (call $ctx_caller_tag (i32.const 32800))
+    (local.set $p (i32.load (i32.const 32800)))
+    (local.set $l (i32.load (i32.const 32804)))
+    (local.set $out (call $b32_zero))
+    (if (i32.gt_u (local.get $l) (i32.const 32)) (then (local.set $l (i32.const 32))))
+    (call $memcpy (local.get $out) (local.get $p) (local.get $l))
+    (local.get $out)
+  )
+"#,
+            );
+        }
         if !self.slots {
             out.push_str(
                 r#"  ;; Legacy raw 32-byte slot write helper for FIP-1967 sstore
@@ -1340,7 +1374,7 @@ impl<'a> Codegen<'a> {
         }
         if self.uses_verify_stark {
             out.push_str(
-                r#"  ;; FIP-114 Level 1: Host Plonky3 STARK verification (vid32, proof_bytes, pub_bytes) -> bool i64
+                r#"  ;; FIP-114 Level 1/2: Host Plonky3 STARK verification (vid32, proof_bytes, pub_bytes) -> bool i64
   (func $host_verify_stark (param $vid i32) (param $proof i32) (param $pub i32) (result i64)
     (i64.extend_i32_u
       (call $crypto_verify_stark
@@ -1352,6 +1386,260 @@ impl<'a> Codegen<'a> {
   )
 "#,
             );
+        }
+        if self.uses_l2_limbs {
+            out.push_str(
+                r#"  ;; FIP-114 Level 2: Encode 32B LE uint128 heap ptr into canonical KoalaBear limbs5_pad8 (32B)
+  (func $u128_to_limbs5_b32 (param $src i32) (result i32)
+    (local $lo i64) (local $hi i64) (local $out i32)
+    (local.set $lo (i64.load (local.get $src)))
+    (local.set $hi (i64.load offset=8 (local.get $src)))
+    (local.set $out (call $b32_zero))
+    (i32.store (local.get $out)
+      (i32.wrap_i64 (i64.and (local.get $lo) (i64.const 67108863))))
+    (i32.store offset=4 (local.get $out)
+      (i32.wrap_i64 (i64.and (i64.shr_u (local.get $lo) (i64.const 26)) (i64.const 67108863))))
+    (i32.store offset=8 (local.get $out)
+      (i32.wrap_i64 (i64.and
+        (i64.or (i64.shr_u (local.get $lo) (i64.const 52)) (i64.shl (local.get $hi) (i64.const 12)))
+        (i64.const 67108863))))
+    (i32.store offset=12 (local.get $out)
+      (i32.wrap_i64 (i64.and (i64.shr_u (local.get $hi) (i64.const 14)) (i64.const 67108863))))
+    (i32.store offset=16 (local.get $out)
+      (i32.wrap_i64 (i64.and (i64.shr_u (local.get $hi) (i64.const 40)) (i64.const 16777215))))
+    (local.get $out)
+  )
+  ;; FIP-114 Level 2: Encode scalar i64 into canonical KoalaBear limbs5_pad8 (32B)
+  (func $u64_to_limbs5_b32 (param $v i64) (result i32)
+    (local $out i32)
+    (local.set $out (call $b32_zero))
+    (i32.store (local.get $out)
+      (i32.wrap_i64 (i64.and (local.get $v) (i64.const 67108863))))
+    (i32.store offset=4 (local.get $out)
+      (i32.wrap_i64 (i64.and (i64.shr_u (local.get $v) (i64.const 26)) (i64.const 67108863))))
+    (i32.store offset=8 (local.get $out)
+      (i32.wrap_i64 (i64.shr_u (local.get $v) (i64.const 52))))
+    (local.get $out)
+  )
+"#,
+            );
+        }
+        if self.uses_shielded_mapping {
+            let empty_sub = koala_empty_subtree_hashes();
+            let mut zeros_flat = Vec::with_capacity(KOALA_TREE_DEPTH * 32);
+            for lvl in 0..KOALA_TREE_DEPTH {
+                zeros_flat.extend_from_slice(&koala_digest_to_bytes32(&empty_sub[lvl]));
+            }
+            let (zeros_p, _) = self.intern_bytes(&zeros_flat);
+            let (empty_root_p, _) = self.intern_bytes(&koala_empty_note_tree_root_bytes());
+            let (err_full_p, err_full_l) = self.intern_str("shielded mapping: Merkle tree full");
+            let (err_nf_p, err_nf_l) = self.intern_str("shielded mapping: nullifier already spent");
+            if self.slots {
+                let _ = write!(
+                    out,
+                    r#"  ;; FIP-114 Level 2: Depth-20 KoalaBear Poseidon2-16 shielded mapping helpers (V7/V8 slots)
+  (func $smap_slot_key (param $base i64) (param $off i64) (result i32)
+    (local $k i32) (local $s i64)
+    (local.set $k (call $b32_zero))
+    (local.set $s (i64.add (local.get $base) (local.get $off)))
+    (i32.store8 offset=24 (local.get $k) (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 56))))
+    (i32.store8 offset=25 (local.get $k) (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 48))))
+    (i32.store8 offset=26 (local.get $k) (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 40))))
+    (i32.store8 offset=27 (local.get $k) (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 32))))
+    (i32.store8 offset=28 (local.get $k) (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 24))))
+    (i32.store8 offset=29 (local.get $k) (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 16))))
+    (i32.store8 offset=30 (local.get $k) (i32.wrap_i64 (i64.shr_u (local.get $s) (i64.const 8))))
+    (i32.store8 offset=31 (local.get $k) (i32.wrap_i64 (local.get $s)))
+    (local.get $k)
+  )
+  (func $smap_next_index (param $base i64) (result i64)
+    (i64.load (call $field (call $smap_slot_key (local.get $base) (i64.const 1)) (i32.const 24) (i32.const 8) (i32.const 0)))
+  )
+  (func $smap_root (param $base i64) (result i32)
+    (local $out i32)
+    (if (i64.eqz (call $smap_next_index (local.get $base)))
+      (then
+        (local.set $out (call $b32_zero))
+        (call $memcpy (local.get $out) (i32.const {empty_root_p}) (i32.const 32))
+        (return (local.get $out))
+      )
+    )
+    (call $get_word (call $smap_slot_key (local.get $base) (i64.const 0)))
+  )
+  (func $smap_is_valid_root (param $base i64) (param $r i32) (result i64)
+    (local $slot i32)
+    (if (i32.wrap_i64 (call $b32_eq (local.get $r) (i32.const {empty_root_p})))
+      (then (return (i64.const 1)))
+    )
+    (local.set $slot (call $child (call $smap_slot_key (local.get $base) (i64.const 2)) (local.get $r)))
+    (i64.extend_i32_u (i32.ne (i32.wrap_i64 (i64.load (call $field (local.get $slot) (i32.const 31) (i32.const 1) (i32.const 0)))) (i32.const 0)))
+  )
+  (func $smap_is_nullified (param $base i64) (param $nf i32) (result i64)
+    (local $slot i32)
+    (local.set $slot (call $child (call $smap_slot_key (local.get $base) (i64.const 3)) (local.get $nf)))
+    (i64.extend_i32_u (i32.ne (i32.wrap_i64 (i64.load (call $field (local.get $slot) (i32.const 31) (i32.const 1) (i32.const 0)))) (i32.const 0)))
+  )
+  (func $smap_nullify (param $base i64) (param $nf i32)
+    (local $slot i32)
+    (if (global.get $reverted) (then (return)))
+    (if (i64.ne (call $smap_is_nullified (local.get $base) (local.get $nf)) (i64.const 0))
+      (then
+        (call $set_revert (i32.const {err_nf_p}) (i32.const {err_nf_l}))
+        (return)
+      )
+    )
+    (local.set $slot (call $child (call $smap_slot_key (local.get $base) (i64.const 3)) (local.get $nf)))
+    (call $set_field (local.get $slot) (call $u256_from_u64 (i64.const 1)) (i32.const 31) (i32.const 1))
+  )
+  (func $smap_insert (param $base i64) (param $leaf i32) (result i32)
+    (local $idx i64) (local $pos i64) (local $lv i32) (local $cur i32)
+    (local $fr_base i32) (local $fr_slot i32) (local $left i32) (local $vr_slot i32)
+    (if (global.get $reverted) (then (return (call $b32_zero))))
+    (local.set $idx (call $smap_next_index (local.get $base)))
+    (if (i64.ge_u (local.get $idx) (i64.const 1048576))
+      (then
+        (call $set_revert (i32.const {err_full_p}) (i32.const {err_full_l}))
+        (return (call $b32_zero))
+      )
+    )
+    (local.set $fr_base (call $smap_slot_key (local.get $base) (i64.const 4)))
+    (local.set $cur (local.get $leaf))
+    (local.set $pos (local.get $idx))
+    (local.set $lv (i32.const 0))
+    (block $done
+      (loop $lp
+        (br_if $done (i32.ge_u (local.get $lv) (i32.const 20)))
+        (local.set $fr_slot (call $child (local.get $fr_base)
+          (call $key_word (call $u256_from_u64 (i64.extend_i32_u (local.get $lv))) (i32.const 24) (i32.const 8) (i32.const 0))))
+        (if (i64.eqz (i64.and (local.get $pos) (i64.const 1)))
+          (then
+            (call $put_word (local.get $fr_slot) (local.get $cur))
+            (local.set $cur (call $hash_poseidon2_compress (local.get $cur) (i32.add (i32.const {zeros_p}) (i32.mul (local.get $lv) (i32.const 32)))))
+          )
+          (else
+            (local.set $left (call $get_word (local.get $fr_slot)))
+            (local.set $cur (call $hash_poseidon2_compress (local.get $left) (local.get $cur)))
+          )
+        )
+        (if (global.get $reverted) (then (return (call $b32_zero))))
+        (local.set $pos (i64.shr_u (local.get $pos) (i64.const 1)))
+        (local.set $lv (i32.add (local.get $lv) (i32.const 1)))
+        (br $lp)
+      )
+    )
+    (call $put_word (call $smap_slot_key (local.get $base) (i64.const 0)) (local.get $cur))
+    (call $set_field (call $smap_slot_key (local.get $base) (i64.const 1)) (call $u256_from_u64 (i64.add (local.get $idx) (i64.const 1))) (i32.const 24) (i32.const 8))
+    (local.set $vr_slot (call $child (call $smap_slot_key (local.get $base) (i64.const 2)) (local.get $cur)))
+    (call $set_field (local.get $vr_slot) (call $u256_from_u64 (i64.const 1)) (i32.const 31) (i32.const 1))
+    (local.get $cur)
+  )
+"#
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    r#"  ;; FIP-114 Level 2: Depth-20 KoalaBear Poseidon2-16 shielded mapping helpers (legacy KV)
+  (func $smap_kv_key (param $pfx_p i32) (param $pfx_l i32) (param $tag i32) (param $arg_p i32) (param $arg_l i32) (result i32)
+    (local $buf i32) (local $tot i32)
+    (local.set $tot (i32.add (i32.add (local.get $pfx_l) (i32.const 1)) (local.get $arg_l)))
+    (local.set $buf (call $alloc (i32.add (i32.const 4) (local.get $tot))))
+    (i32.store (local.get $buf) (local.get $tot))
+    (call $memcpy (i32.add (local.get $buf) (i32.const 4)) (local.get $pfx_p) (local.get $pfx_l))
+    (i32.store8 (i32.add (i32.add (local.get $buf) (i32.const 4)) (local.get $pfx_l)) (local.get $tag))
+    (if (local.get $arg_l)
+      (then (call $memcpy (i32.add (i32.add (local.get $buf) (i32.const 5)) (local.get $pfx_l)) (local.get $arg_p) (local.get $arg_l)))
+    )
+    (local.get $buf)
+  )
+  (func $smap_next_index_kv (param $pp i32) (param $pl i32) (result i64)
+    (local $k i32)
+    (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 105) (i32.const 0) (i32.const 0)))
+    (call $kv_load_i64 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k)))
+  )
+  (func $smap_root_kv (param $pp i32) (param $pl i32) (result i32)
+    (local $k i32) (local $out i32)
+    (if (i64.eqz (call $smap_next_index_kv (local.get $pp) (local.get $pl)))
+      (then
+        (local.set $out (call $b32_zero))
+        (call $memcpy (local.get $out) (i32.const {empty_root_p}) (i32.const 32))
+        (return (local.get $out))
+      )
+    )
+    (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 114) (i32.const 0) (i32.const 0)))
+    (call $kv_load_b32 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k)))
+  )
+  (func $smap_is_valid_root_kv (param $pp i32) (param $pl i32) (param $r i32) (result i64)
+    (local $k i32)
+    (if (i32.wrap_i64 (call $b32_eq (local.get $r) (i32.const {empty_root_p})))
+      (then (return (i64.const 1)))
+    )
+    (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 118) (local.get $r) (i32.const 32)))
+    (i64.extend_i32_u (i64.ne (call $kv_load_i64 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k))) (i64.const 0)))
+  )
+  (func $smap_is_nullified_kv (param $pp i32) (param $pl i32) (param $nf i32) (result i64)
+    (local $k i32)
+    (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 110) (local.get $nf) (i32.const 32)))
+    (i64.extend_i32_u (i64.ne (call $kv_load_i64 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k))) (i64.const 0)))
+  )
+  (func $smap_nullify_kv (param $pp i32) (param $pl i32) (param $nf i32)
+    (local $k i32)
+    (if (global.get $reverted) (then (return)))
+    (if (i64.ne (call $smap_is_nullified_kv (local.get $pp) (local.get $pl) (local.get $nf)) (i64.const 0))
+      (then
+        (call $set_revert (i32.const {err_nf_p}) (i32.const {err_nf_l}))
+        (return)
+      )
+    )
+    (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 110) (local.get $nf) (i32.const 32)))
+    (call $kv_store_i64 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k)) (i64.const 1))
+  )
+  (func $smap_insert_kv (param $pp i32) (param $pl i32) (param $leaf i32) (result i32)
+    (local $idx i64) (local $pos i64) (local $lv i32) (local $cur i32)
+    (local $lvbuf i32) (local $fk i32) (local $left i32) (local $rk i32)
+    (if (global.get $reverted) (then (return (call $b32_zero))))
+    (local.set $idx (call $smap_next_index_kv (local.get $pp) (local.get $pl)))
+    (if (i64.ge_u (local.get $idx) (i64.const 1048576))
+      (then
+        (call $set_revert (i32.const {err_full_p}) (i32.const {err_full_l}))
+        (return (call $b32_zero))
+      )
+    )
+    (local.set $lvbuf (call $alloc (i32.const 4)))
+    (local.set $cur (local.get $leaf))
+    (local.set $pos (local.get $idx))
+    (local.set $lv (i32.const 0))
+    (block $done
+      (loop $lp
+        (br_if $done (i32.ge_u (local.get $lv) (i32.const 20)))
+        (i32.store (local.get $lvbuf) (local.get $lv))
+        (local.set $fk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 102) (local.get $lvbuf) (i32.const 4)))
+        (if (i64.eqz (i64.and (local.get $pos) (i64.const 1)))
+          (then
+            (call $kv_set (i32.add (local.get $fk) (i32.const 4)) (i32.load (local.get $fk)) (local.get $cur) (i32.const 32))
+            (local.set $cur (call $hash_poseidon2_compress (local.get $cur) (i32.add (i32.const {zeros_p}) (i32.mul (local.get $lv) (i32.const 32)))))
+          )
+          (else
+            (local.set $left (call $kv_load_b32 (i32.add (local.get $fk) (i32.const 4)) (i32.load (local.get $fk))))
+            (local.set $cur (call $hash_poseidon2_compress (local.get $left) (local.get $cur)))
+          )
+        )
+        (if (global.get $reverted) (then (return (call $b32_zero))))
+        (local.set $pos (i64.shr_u (local.get $pos) (i64.const 1)))
+        (local.set $lv (i32.add (local.get $lv) (i32.const 1)))
+        (br $lp)
+      )
+    )
+    (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 114) (i32.const 0) (i32.const 0)))
+    (call $kv_set (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (local.get $cur) (i32.const 32))
+    (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 105) (i32.const 0) (i32.const 0)))
+    (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.add (local.get $idx) (i64.const 1)))
+    (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 118) (local.get $cur) (i32.const 32)))
+    (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.const 1))
+    (local.get $cur)
+  )
+"#
+                );
+            }
         }
         if self.uses_attached_cm {
             out.push_str(
@@ -1513,7 +1801,8 @@ impl<'a> Codegen<'a> {
         let mut locals: HashMap<String, Type> = HashMap::new();
         let mut local_decls = String::new();
         let mut params_wat = String::new();
-        for p in &f.sig.params {
+        let effective_params = public_abi_params(&f.sig);
+        for p in &effective_params {
             if locals.insert(p.name.clone(), p.ty.clone()).is_some() {
                 bail!("duplicate parameter `{}` in function `{}`", p.name, f.sig.name);
             }
@@ -1530,6 +1819,82 @@ impl<'a> Codegen<'a> {
         self.in_constructor = false;
 
         let mut body_wat = String::new();
+        // FIP-114 Level 2: Automatically verify the pinned KoalaBear STARK circuit proof
+        // against the canonical statement-bound `FTL2ST01` envelope BEFORE any settlement code runs!
+        if f.sig.is_shielded {
+            let circ = self
+                .circuits
+                .get(&f.sig.name)
+                .cloned()
+                .ok_or_else(|| anyhow!("missing compiled FIP-114 L2 circuit for `{}`", f.sig.name))?;
+            self.uses_verify_stark = true;
+            let vid = circ.verifier_id_bytes();
+            let desc = circ.descriptor_bytes();
+            let (vid_p, _) = self.intern_bytes(&vid);
+            let mut prefix = Vec::with_capacity(8 + desc.len());
+            prefix.extend_from_slice(L2_STMT_MAGIC);
+            prefix.extend_from_slice(&desc);
+            let (pfx_p, pfx_l) = self.intern_bytes(&prefix);
+            let total_stmt_len = pfx_l as usize + circ.public_bindings.len() * 32;
+            let stmt_buf = self.alloc_extra_local("l2_stmt", "i32");
+            let (err_pf_p, err_pf_l) = self.intern_str("FIP-114 L2: invalid shielded proof");
+
+            let _ = writeln!(
+                body_wat,
+                "    (local.set {stmt_buf} (call $alloc (i32.const {})))\n    (i32.store (local.get {stmt_buf}) (i32.const {total_stmt_len}))\n    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const 4)) (i32.const {pfx_p}) (i32.const {pfx_l}))",
+                4 + total_stmt_len
+            );
+            for (idx, binding) in circ.public_bindings.iter().enumerate() {
+                let dst_off = 4 + pfx_l as usize + idx * 32;
+                match binding {
+                    PublicBinding::ContractAddress => {
+                        self.uses_poseidon2_hash = true;
+                        let _ = writeln!(
+                            body_wat,
+                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $hash_poseidon2 (call $get_contract_address) (i32.const 32)) (i32.const 32))"
+                        );
+                    }
+                    PublicBinding::CanonicalDigest { param_name } => {
+                        let _ = writeln!(
+                            body_wat,
+                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (local.get $l_{param_name}) (i32.const 32))"
+                        );
+                    }
+                    PublicBinding::HashedBytes32 { param_name } => {
+                        self.uses_poseidon2_hash = true;
+                        let _ = writeln!(
+                            body_wat,
+                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $hash_poseidon2 (local.get $l_{param_name}) (i32.const 32)) (i32.const 32))"
+                        );
+                    }
+                    PublicBinding::Uint128Limbs { param_name } => {
+                        self.uses_l2_limbs = true;
+                        let _ = writeln!(
+                            body_wat,
+                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $u128_to_limbs5_b32 (local.get $l_{param_name})) (i32.const 32))"
+                        );
+                    }
+                    PublicBinding::ScalarU64Limbs { param_name } => {
+                        self.uses_l2_limbs = true;
+                        let _ = writeln!(
+                            body_wat,
+                            "    (call $memcpy (i32.add (local.get {stmt_buf}) (i32.const {dst_off})) (call $u64_to_limbs5_b32 (local.get $l_{param_name})) (i32.const 32))"
+                        );
+                    }
+                }
+            }
+            let _ = writeln!(
+                body_wat,
+                "    (if (i64.eqz (call $host_verify_stark (i32.const {vid_p}) (local.get $l_zkProof) (local.get {stmt_buf})))\n      (then\n        (call $set_revert (i32.const {err_pf_p}) (i32.const {err_pf_l}))"
+            );
+            if let Some(rt) = &f.sig.returns {
+                self.emit_default_val(&mut body_wat, rt);
+                body_wat.push_str("\n        (return)\n");
+            } else {
+                body_wat.push_str("        (return)\n");
+            }
+            body_wat.push_str("      )\n    )\n");
+        }
         for stmt in &f.body {
             self.emit_stmt(&mut body_wat, stmt, &locals, f.sig.returns.as_ref())?;
         }
@@ -1754,6 +2119,38 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(out, "        (br {lp})\n      )\n    )");
                 Ok(())
             }
+            Stmt::For {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                // Shadowing is checked upfront in `collect_stmt_locals` (`[MEDIUM-R1]`).
+                let ivar = self.alloc_extra_local(&format!("for_{var}"), "i64");
+                let brk = self.next_label("fbrk");
+                let lp = self.next_label("flp");
+                let mut inner_locals = locals.clone();
+                inner_locals.insert(var.clone(), Type::Uint(32));
+                // Map loop variable name via a dedicated local alias
+                let _ = writeln!(
+                    out,
+                    "    (local.set {ivar} (i64.const {start}))\n    (block {brk}\n      (loop {lp}\n        (br_if {brk} (i64.ge_u (local.get {ivar}) (i64.const {end})))"
+                );
+                let _ = writeln!(out, "        (local.set $l_{var} (local.get {ivar}))");
+                for s in body {
+                    self.emit_stmt(out, s, &inner_locals, ret_ty)?;
+                }
+                self.emit_revert_guard(out, ret_ty);
+                let _ = writeln!(
+                    out,
+                    "        (local.set {ivar} (i64.add (local.get {ivar}) (i64.const 1)))\n        (br {lp})\n      )\n    )"
+                );
+                Ok(())
+            }
+            Stmt::CircuitBlock(_) => {
+                // Compiled into a pinned FIP-114 Level 2 KoalaBear STARK circuit and verified at function entry.
+                Ok(())
+            }
             Stmt::Return(opt_expr) => {
                 if let Some(expr) = opt_expr {
                     let ety = self.emit_expr(out, expr, locals, ret_ty)?;
@@ -1854,6 +2251,11 @@ impl<'a> Codegen<'a> {
                     .get(&map_name)
                     .cloned()
                     .ok_or_else(|| anyhow!("unknown mapping `{map_name}`"))?;
+                if sv.is_shielded {
+                    bail!(
+                        "`{map_name}` is a `shielded mapping` and cannot be assigned in plaintext; use `.insert()` / `.nullify()`"
+                    );
+                }
                 if sv.is_constant {
                     bail!("cannot assign to constant/immutable mapping `{map_name}`");
                 }
@@ -2379,6 +2781,7 @@ impl<'a> Codegen<'a> {
                     match (obj.as_str(), field.as_str()) {
                         ("msg", "sender") | ("msg", "callerTag") => {
                             self.check_can_read_state("msg.sender/callerTag")?;
+                            self.uses_caller_tag = true;
                             out.push_str("    (call $get_caller_tag)\n");
                             return Ok(Type::Tag32);
                         }
@@ -2433,6 +2836,11 @@ impl<'a> Codegen<'a> {
                     .get(&map_name)
                     .cloned()
                     .ok_or_else(|| anyhow!("unknown mapping `{map_name}`"))?;
+                if sv.is_shielded {
+                    bail!(
+                        "`{map_name}` is a `shielded mapping` and cannot be indexed in plaintext; use `.root()`, `.nextIndex()`, `.isValidRoot()`, `.isNullified()`"
+                    );
+                }
                 let (key_tys, val_ty) = unwrap_mapping(&sv.ty, indices.len())?;
                 self.emit_mapping_key_buf(out, &map_name, &indices, &key_tys, locals)?;
                 self.emit_kv_load_from_keybuf(out, &val_ty)?;
@@ -2675,6 +3083,125 @@ impl<'a> Codegen<'a> {
                     _ => {}
                 }
 
+                // FIP-114 Level 2: `shielded mapping` first-class methods:
+                // `<map>.root()`, `<map>.nextIndex()`, `<map>.isValidRoot(r)`,
+                // `<map>.isNullified(nf)`, `<map>.nullify(nf)`, `<map>.insert(leaf)`
+                if let Some((obj_name, method_name)) = callee.split_once('.') {
+                    if let Some(sv) = self.state_vars.get(obj_name).cloned() {
+                        if sv.is_shielded {
+                            self.uses_shielded_mapping = true;
+                            self.uses_poseidon2_compress = true;
+                            let emit_base = |cg: &mut Self, out: &mut String| -> Result<()> {
+                                if cg.slots {
+                                    let f = cg
+                                        .layout
+                                        .iter()
+                                        .find(|f| f.name == obj_name)
+                                        .context("missing shielded mapping layout slot")?;
+                                    let _ = writeln!(out, "    (i64.const {})", f.slot);
+                                } else {
+                                    let pfx = format!("sm:{obj_name}:");
+                                    let (pp, pl) = cg.intern_str(&pfx);
+                                    let _ = writeln!(out, "    (i32.const {pp}) (i32.const {pl})");
+                                }
+                                Ok(())
+                            };
+                            match method_name {
+                                "root" => {
+                                    self.check_can_read_state("shielded mapping .root()")?;
+                                    if !args.is_empty() {
+                                        bail!("{obj_name}.root() expects 0 arguments");
+                                    }
+                                    emit_base(self, out)?;
+                                    out.push_str(if self.slots {
+                                        "    (call $smap_root)\n"
+                                    } else {
+                                        "    (call $smap_root_kv)\n"
+                                    });
+                                    return Ok(Type::Bytes32);
+                                }
+                                "nextIndex" => {
+                                    self.check_can_read_state("shielded mapping .nextIndex()")?;
+                                    if !args.is_empty() {
+                                        bail!("{obj_name}.nextIndex() expects 0 arguments");
+                                    }
+                                    emit_base(self, out)?;
+                                    out.push_str(if self.slots {
+                                        "    (call $smap_next_index)\n"
+                                    } else {
+                                        "    (call $smap_next_index_kv)\n"
+                                    });
+                                    return Ok(Type::Uint(64));
+                                }
+                                "isValidRoot" => {
+                                    self.check_can_read_state("shielded mapping .isValidRoot()")?;
+                                    if args.len() != 1 {
+                                        bail!("{obj_name}.isValidRoot(bytes32) expects 1 argument");
+                                    }
+                                    emit_base(self, out)?;
+                                    let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                                    self.emit_coerce(out, &t0, &Type::Bytes32)?;
+                                    out.push_str(if self.slots {
+                                        "    (call $smap_is_valid_root)\n"
+                                    } else {
+                                        "    (call $smap_is_valid_root_kv)\n"
+                                    });
+                                    return Ok(Type::Bool);
+                                }
+                                "isNullified" => {
+                                    self.check_can_read_state("shielded mapping .isNullified()")?;
+                                    if args.len() != 1 {
+                                        bail!("{obj_name}.isNullified(bytes32) expects 1 argument");
+                                    }
+                                    emit_base(self, out)?;
+                                    let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                                    self.emit_coerce(out, &t0, &Type::Bytes32)?;
+                                    out.push_str(if self.slots {
+                                        "    (call $smap_is_nullified)\n"
+                                    } else {
+                                        "    (call $smap_is_nullified_kv)\n"
+                                    });
+                                    return Ok(Type::Bool);
+                                }
+                                "nullify" => {
+                                    self.check_can_write_state("shielded mapping .nullify()")?;
+                                    if args.len() != 1 {
+                                        bail!("{obj_name}.nullify(bytes32) expects 1 argument");
+                                    }
+                                    emit_base(self, out)?;
+                                    let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                                    self.emit_coerce(out, &t0, &Type::Bytes32)?;
+                                    out.push_str(if self.slots {
+                                        "    (call $smap_nullify)\n"
+                                    } else {
+                                        "    (call $smap_nullify_kv)\n"
+                                    });
+                                    return Ok(Type::Void);
+                                }
+                                "insert" => {
+                                    self.check_can_write_state("shielded mapping .insert()")?;
+                                    if args.len() != 1 {
+                                        bail!("{obj_name}.insert(bytes32) expects 1 argument");
+                                    }
+                                    emit_base(self, out)?;
+                                    let t0 = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes32))?;
+                                    self.emit_coerce(out, &t0, &Type::Bytes32)?;
+                                    out.push_str(if self.slots {
+                                        "    (call $smap_insert)\n"
+                                    } else {
+                                        "    (call $smap_insert_kv)\n"
+                                    });
+                                    return Ok(Type::Bytes32);
+                                }
+                                other => bail!(
+                                    "unknown shielded mapping method `{obj_name}.{other}()` \
+                                     (supported: root, nextIndex, isValidRoot, isNullified, nullify, insert)"
+                                ),
+                            }
+                        }
+                    }
+                }
+
                 // Internal/user contract function call
                 let sig = self
                     .func_sigs
@@ -2691,6 +3218,10 @@ impl<'a> Codegen<'a> {
                         bail!("View function cannot call state-mutating function `{callee}`");
                     }
                     _ => {}
+                }
+                // `[AUDIT-M05]`: `shielded` functions take stripped public ABI + trailing zkProof and are external-only.
+                if sig.is_shielded {
+                    bail!("shielded function `{callee}` can only be called externally");
                 }
                 if args.len() != sig.params.len() {
                     bail!(
@@ -2915,10 +3446,26 @@ impl<'a> Codegen<'a> {
                 "zkVerify" | "zk.verify" => Some(Type::Bool),
                 "delegatecall" | "proxy.delegatecall" => Some(Type::Bytes),
                 "gasleft" => Some(Type::Uint(64)),
-                _ => self
-                    .func_sigs
-                    .get(callee)
-                    .map(|s| s.returns.clone().unwrap_or(Type::Void)),
+                other => {
+                    // `[AUDIT-M01]`: recognize `shielded mapping` methods in type inference so comparisons
+                    // like `entries.nextIndex() == 0` infer `Uint(64)` instead of coercing to `Bool`!
+                    if let Some((obj, method)) = other.split_once('.') {
+                        if let Some(sv) = self.state_vars.get(obj) {
+                            if sv.is_shielded {
+                                return match method {
+                                    "root" | "insert" => Some(Type::Bytes32),
+                                    "nextIndex" => Some(Type::Uint(64)),
+                                    "isValidRoot" | "isNullified" => Some(Type::Bool),
+                                    "nullify" => Some(Type::Void),
+                                    _ => None,
+                                };
+                            }
+                        }
+                    }
+                    self.func_sigs
+                        .get(callee)
+                        .map(|s| s.returns.clone().unwrap_or(Type::Void))
+                }
             },
             Expr::Unary {
                 op: UnaryOp::Not, ..
@@ -3366,14 +3913,21 @@ impl<'a> Codegen<'a> {
             if f.sig.name == "supportsInterface" {
                 has_supports_iface = true;
             }
-            let tys: Vec<Type> = f.sig.params.iter().map(|p| p.ty.clone()).collect();
+            let pub_params = public_abi_params(&f.sig);
+            let tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
             let sel = u32::from_be_bytes(fip4_selector(&canonical_signature(&f.sig.name, &tys)));
             let _ = writeln!(
                 w,
                 "      (if (i32.and (i32.ge_u (local.get $len) (i32.const 4)) (i32.eq (local.get $sel) (i32.const {sel}))) (then"
             );
-            for (i, ty) in tys.iter().enumerate() {
-                self.emit_decode_param(&mut w, ty, 33024 + i * 8, err_trunc, err_bool)?;
+            for (i, p) in pub_params.iter().enumerate() {
+                if f.sig.is_shielded && i + 1 == pub_params.len() && p.name == "zkProof" && p.ty == Type::Bytes {
+                    // FIP-114 Level 2 trailing `zkProof` uses a 4-byte u32 LE length prefix
+                    // (supports >64 KiB KoalaBear STARK proofs up to MAX_STARK_PROOF_BYTES = 262,400 B).
+                    self.emit_decode_l2_proof_param(&mut w, 33024 + i * 8, err_trunc)?;
+                } else {
+                    self.emit_decode_param(&mut w, &p.ty, 33024 + i * 8, err_trunc, err_bool)?;
+                }
             }
             check_no_trailing(&mut w);
             for (i, ty) in tys.iter().enumerate() {
@@ -3603,6 +4157,25 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    /// Decodes a trailing `FIP-114` Level 2 `zkProof` byte buffer prefixed with a 4-byte `u32 LE`
+    /// length (allowing blinded KoalaBear STARK proofs up to `262,400` bytes without overflowing `u16`).
+    fn emit_decode_l2_proof_param(
+        &mut self,
+        w: &mut String,
+        slot: usize,
+        err_trunc: (u32, u32),
+    ) -> Result<()> {
+        if slot >= 36864 {
+            bail!("too many call arguments");
+        }
+        let _ = writeln!(
+            w,
+            "        (if (i32.gt_u (i32.add (local.get $cur) (i32.const 4)) (local.get $end)) (then (call $set_revert (i32.const {}) (i32.const {})) (br $done)))\n        (local.set $slen (i32.load (local.get $cur)))\n        (local.set $cur (i32.add (local.get $cur) (i32.const 4)))\n        (if (i32.or (i32.gt_u (local.get $slen) (i32.const 262400)) (i32.gt_u (i32.add (local.get $cur) (local.get $slen)) (local.get $end))) (then (call $set_revert (i32.const {}) (i32.const {})) (br $done)))\n        (i32.store (i32.const {slot}) (call $str_from_raw (local.get $cur) (local.get $slen)))\n        (local.set $cur (i32.add (local.get $cur) (local.get $slen)))",
+            err_trunc.0, err_trunc.1, err_trunc.0, err_trunc.1
+        );
+        Ok(())
+    }
+
     fn emit_encode_return(&self, w: &mut String, ty: &Type) -> Result<()> {
         match ty {
             Type::Bool | Type::Uint(8) | Type::Int(8) => {
@@ -3741,6 +4314,16 @@ fn collect_stmt_locals(
                 collect_stmt_locals(else_body, locals, decls)?;
             }
             Stmt::While { body, .. } => collect_stmt_locals(body, locals, decls)?,
+            Stmt::For { var, body, .. } => {
+                // `[MEDIUM-R1]`: reject shadowing outer params/locals BEFORE registering the loop var!
+                if locals.contains_key(var) {
+                    bail!("for-loop variable `{var}` shadows an existing parameter or local variable");
+                }
+                locals.insert(var.clone(), Type::Uint(32));
+                let _ = writeln!(decls, "    (local $l_{var} i64)");
+                collect_stmt_locals(body, locals, decls)?;
+            }
+            Stmt::CircuitBlock(_) => {}
             _ => {}
         }
     }

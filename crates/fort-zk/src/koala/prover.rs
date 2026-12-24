@@ -202,7 +202,7 @@ pub type LeafProof = Proof<LeafCfg>;
 
 /// Builds the canonical `LeafCfg` seeded with fresh caller-supplied ZK blinding entropy.
 pub fn make_leaf_config(
-    zk_seed: [u8; 32],
+    mut zk_seed: [u8; 32],
 ) -> (
     LeafCfg,
     HidingMmcs,
@@ -217,6 +217,7 @@ pub fn make_leaf_config(
     mmcs_seed[0] ^= 0xA5;
     let mut pcs_seed = zk_seed;
     pcs_seed[0] ^= 0x5A;
+    zk_seed.zeroize();
 
     let h_mmcs = HidingMmcs::new(
         hash16.clone(),
@@ -337,15 +338,18 @@ pub fn decode_koala_leaf_proof(bytes: &[u8]) -> Result<LeafProof, String> {
 pub fn prove_koala_shielded_leaf(
     witness: &KoalaWitness,
     pub_in: &KoalaPublic,
-    zk_seed: [u8; 32],
+    mut zk_seed: [u8; 32],
 ) -> Result<Vec<u8>, String> {
     if zk_seed == [0u8; 32] {
         return Err("zk_seed must be non-zero random entropy".into());
     }
+    let seed = zeroize::Zeroizing::new(zk_seed);
+    zk_seed.zeroize();
     validate_koala_witness(witness, pub_in)?;
     let trace = build_main_trace_unchecked(witness, pub_in);
     let pvs = pub_in.to_felts();
-    let (cfg, _, _, _) = make_leaf_config(zk_seed);
+    let (cfg, _, _, _) = make_leaf_config(*seed);
+    drop(seed);
     let prep = leaf_preprocessed();
     let proof = prove_with_preprocessed(
         &cfg,

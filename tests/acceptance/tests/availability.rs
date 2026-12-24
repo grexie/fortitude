@@ -378,6 +378,14 @@ fn rebuild_4080_sparse_index_from_release_bundle() {
             assert_eq!(b.header.parent_hash, n.get_block(height-1).unwrap().header.block_hash());
         }
     }
+    // Reopen node over the populated SQLite block history so `latest_height()` reflects height 38
+    // before importing verified finality certificates (`[NODE-H01]` future-height guard).
+    let mut meta = db.get_chain_meta().unwrap();
+    meta.height = 38;
+    db.commit_chain_meta(meta).unwrap();
+    drop(n);
+    drop(db);
+    let (n, db) = open(&path, &cfg);
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/historical-certs/chain-4080");
     let import = |h| {
         let raw = std::fs::read(base.join(format!("height-{h}.json"))).unwrap();

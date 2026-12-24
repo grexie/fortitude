@@ -22,12 +22,55 @@ pub struct AbiParam {
     pub ty: String,
 }
 
+/// Public on-chain FIP-4 ABI parameters for a function:
+/// - Regular functions return all parameters verbatim.
+/// - `FIP-114` Level 2 `shielded` functions strip all `private` witness parameters (which NEVER
+///   leave the user's device) and ensure a trailing `bytes zkProof` parameter is present.
+pub fn public_abi_params(sig: &FunctionSig) -> Vec<Param> {
+    if !sig.is_shielded {
+        return sig.params.clone();
+    }
+    let mut pub_params: Vec<Param> = sig
+        .params
+        .iter()
+        .filter(|p| !p.is_private)
+        .cloned()
+        .collect();
+    let has_trailing_proof = pub_params
+        .last()
+        .is_some_and(|p| p.ty == Type::Bytes && p.name == "zkProof");
+    if !has_trailing_proof {
+        pub_params.push(Param {
+            ty: Type::Bytes,
+            name: "zkProof".into(),
+            is_private: false,
+        });
+    }
+    pub_params
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShieldedCircuitAbi {
+    pub function_name: String,
+    pub signature: String,
+    pub selector: String,
+    pub verifier_id: String,
+    pub descriptor_hex: String,
+    pub log_rows: u8,
+    pub proof_weight: u16,
+    pub num_public_blocks: u8,
+    pub public_bindings: Vec<String>,
+    pub private_params: Vec<AbiParam>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ContractAbi {
     pub compiler: String,
     pub contract: String,
     pub interface_ids: Vec<(String, String)>,
     pub entries: Vec<AbiEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub circuits: Vec<ShieldedCircuitAbi>,
 }
 
 pub fn canonical_signature(name: &str, param_types: &[Type]) -> String {
@@ -44,7 +87,8 @@ pub fn interface_id_of(iface: &InterfaceDecl) -> [u8; 4] {
         .functions
         .iter()
         .map(|f| {
-            let tys: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+            let pub_params = public_abi_params(f);
+            let tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
             canonical_signature(&f.name, &tys)
         })
         .collect();
@@ -88,7 +132,8 @@ pub fn verify_interface_conformance(unit: &SourceUnit, contract: &ContractDecl) 
     }
     for f in &contract.functions {
         if matches!(f.sig.visibility, Visibility::External | Visibility::Public) {
-            let tys: Vec<Type> = f.sig.params.iter().map(|p| p.ty.clone()).collect();
+            let pub_params = public_abi_params(&f.sig);
+            let tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
             implemented.insert(
                 canonical_signature(&f.sig.name, &tys),
                 (f.sig.returns.clone(), f.sig.mutability.clone()),
@@ -105,7 +150,8 @@ pub fn verify_interface_conformance(unit: &SourceUnit, contract: &ContractDecl) 
             );
         };
         for f in &iface.functions {
-            let tys: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+            let pub_params = public_abi_params(f);
+            let tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
             let sig = canonical_signature(&f.name, &tys);
             let Some((impl_ret, impl_mut)) = implemented.get(&sig) else {
                 anyhow::bail!(
@@ -225,17 +271,21 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
         if f.sig.name == "supportsInterface" {
             has_supports_iface = true;
         }
-        let tys: Vec<Type> = f.sig.params.iter().map(|p| p.ty.clone()).collect();
+        let pub_params = public_abi_params(&f.sig);
+        let tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
         let sig = canonical_signature(&f.sig.name, &tys);
         let sel = fip4_selector(&sig);
         entries.push(AbiEntry {
-            kind: "function".into(),
+            kind: if f.sig.is_shielded {
+                "shielded_function"
+            } else {
+                "function"
+            }
+            .into(),
             name: f.sig.name.clone(),
             signature: sig,
             selector: format!("0x{}", hex::encode(sel)),
-            inputs: f
-                .sig
-                .params
+            inputs: pub_params
                 .iter()
                 .map(|p| AbiParam {
                     name: p.name.clone(),
@@ -296,5 +346,6 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
         contract: contract.name.clone(),
         interface_ids,
         entries,
+        circuits: Vec::new(),
     }
 }

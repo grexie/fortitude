@@ -8,7 +8,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 ## Language & Compiler
 - **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling directly to Fortitude WASI Preview 2 `.wasm`/`.solid` components (supporting legacy `kv` and active V7/V8 `slots` storage).
 
-## Core Protocol Standards (FIPs — Active on `v0.5.2` / Protocol V8)
+## Core Protocol Standards (FIPs — Active on `v0.5.3` / Protocol V9)
 
 | Spec | Title | Ethereum Analog | Status |
 |---|---|---|---|
@@ -16,13 +16,13 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`) & 4-Byte SHA3-256 Method Selectors | Solidity ABI | Final |
 | [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public historical, `fort:tx:body:v2:` shielded) | EIP-155 | Final |
 | [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips | EIP-1559 | Final |
-| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots & Deterministic `delegate-call` Execution (Host Active; UUPS / Transparent Stdlib Planned) | EIP-1967 | Active (`v0.5.0`–`v0.5.2`) |
+| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots & Deterministic `delegate-call` Execution (Host Active; UUPS / Transparent Stdlib Planned) | EIP-1967 | Active (`v0.5.0`–`v0.5.3`) |
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Final |
 | [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets | EIP-4337 | Draft |
 
 ## Economics, Proof-of-Storage & Permissionless Consensus Roadmap (`FIP-100`–`FIP-114`, `v0.5`–`v1.0`)
 
-> **Implementation Posture:** `FIP-100`–`FIP-113` (and `FIP-114` Levels 2–3) are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.5.2` Testnet (`Chain 4314`, Protocol V8 KoalaBear + Poseidon2-16 shielded-only, clean genesis reset launched in `v0.5.1` on `testnet-v0.5.1` retiring historical Chain `4080`) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. `FIP-114` Level 1 host ZK primitives and `FIP-1967` host `delegate-call` proxies are active on Chain `4314` (`v0.5.0`–`v0.5.2`). Historical retired Chain `4080` (`v0.4.6`) archived 38 blocks with 21 sparse checkpoints (`3, 10, 20–38`); live `Chain 4314` counts are exposed dynamically via `/status`. Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only pending open `A09`/`A10` field soak and independent PQ review.
+> **Implementation Posture:** `FIP-100`–`FIP-113` (and `FIP-114` Level 3) are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.5.3` Testnet (`Chain 4314`, Protocol V9 activated in-place over Protocol V8 blocks `1..=9` via 2/3 signed trusted-validator signaling on `testnet-v0.5.1` preserving genesis `79c5bed5...51cd`, KoalaBear + Poseidon2-16 shielded-only) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. **`FIP-114` Level 1 & Level 2** (`Fip114L2Air`, `shielded external` circuits, `shielded mapping` Poseidon2 trees, `FRC-34/734/3455/2634/4634`) and `FIP-1967` host `delegate-call` proxies are active on Chain `4314` (`v0.5.3`). Historical retired Chain `4080` (`v0.4.6`) archived 38 blocks with 21 sparse checkpoints (`3, 10, 20–38`); live `Chain 4314` counts are exposed dynamically via `/status`. Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only pending open `A09`/`A10` field soak and independent PQ review.
 
 | Spec | Title | Target Phase | Status |
 |---|---|---|---|
@@ -40,9 +40,19 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-111](./FIP-111.md) | Storage Faults, Recovery, Equivocation Exclusion & Automatic Reassignment | `v0.6`–`v1.0` | Draft |
 | [FIP-112](./FIP-112.md) | Storage & Proof-Network Monetary Emissions (`60M FORT` 20+ Year Declining Halvings) | `v0.7`–`v1.0` | Draft |
 | [FIP-113](./FIP-113.md) | Decentralised Snapshot, Proof of Retrievability (`PoR`) & Historical Receipt Recovery | `v0.5`–`v1.0` | Draft |
-| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1 Active `v0.5.0`–`v0.5.2`, L2 Proof Network / V9, L3 Post-`v1.0`) | `v0.5.0`–`v1.0+` | L1 Active / L2–L3 Draft |
+| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1 Active `v0.5.0+`, **L2 Active `v0.5.3` / Protocol V9**, L3 Post-`v1.0`) | `v0.5.0`–`v1.0+` | L1–L2 Active / L3 Draft |
 
-## Application & Contract Standards (FRCs)
+## Private Shielded ZK Contract Standards (`FIP-114` Level 2 — Zero Wallet Addresses Exposed)
+
+| Spec | Title | Public Analog | Interface ID (`FRC-165`) | Status |
+|---|---|---|---|---|
+| [FRC-34](./FRC-34.md) | Fully Shielded-Map Fungible Token Standard (hidden addresses/amounts + owner-isolated shielded maps & KV) | FRC-20 / ERC-20 | `0x8aca7b37` | Active on Testnet (`v0.5.3`) |
+| [FRC-734](./FRC-734.md) | Private Non-Fungible Token (NFT) Standard (unlinkable ownership, hidden `tokenIdHash` on transfer) | FRC-721 / ERC-721 | `0x08239655` | Active on Testnet (`v0.5.3`) |
+| [FRC-3455](./FRC-3455.md) | Private Multi-Token Batch Integer Standard (atomic multi-class batch transfers in one STARK) | FRC-1155 / ERC-1155 | `0x3460c4e6` | Active on Testnet (`v0.5.3`) |
+| [FRC-2634](./FRC-2634.md) | Private Gasless Permit Interface (owner-bound permits, deadline-hiding ZK consumption) | FRC-2612 / ERC-2612 | `0xccd20671` | Active on Testnet (`v0.5.3`) |
+| [FRC-4634](./FRC-4634.md) | Private Tokenized Vault Interface (steward-attested deposits, asymmetric virtual offsets, private claims) | FRC-4626 / ERC-4626 | `0x9d48c77a` | Active on Testnet (`v0.5.3`) |
+
+## Public Application & Contract Standards (FRCs)
 
 | Spec | Title | Ethereum Analog | Interface ID (`FRC-165`) | Status |
 |---|---|---|---|---|

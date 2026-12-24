@@ -8,8 +8,22 @@ pub mod privacy;
 mod payment_address;
 
 pub use fort_zk::koala::{
-    detect_cpu_simd, hash_bytes_to_koala_bytes32, koala_leaf_verifier_id,
-    koala_merkle_hash_bytes32_strict, verify_host_stark, CpuSimdInfo,
+    compile_l2_program, decode_l2_descriptor, decode_l2_proof, decode_l2_statement_envelope,
+    detect_cpu_simd, encode_l2_descriptor, encode_l2_proof, encode_l2_statement_envelope,
+    hash_bytes_to_koala_bytes32, koala_digest_to_bytes32, koala_empty_note_tree_root_bytes,
+    koala_empty_subtree_hashes, koala_leaf_verifier_id, koala_merkle_hash_bytes32_strict,
+    l2_descriptor_verifier_id, l2_proof_weight, peek_l2_proof_weight, prove_fip114_l2,
+    verify_fip114_l2_cold, verify_host_stark, verify_host_stark_with_l2, CompiledL2Circuit,
+    CpuSimdInfo, DigestSrc, FieldAluOp, Fip114L2Descriptor, Fip114L2Witness, Fip114Op,
+    Fip114Program, DOM_FRC2634_CONSUME_NF, DOM_FRC2634_NF, DOM_FRC2634_PERMIT, DOM_FRC2634_SPEND,
+    DOM_FRC2634_SPENDER, DOM_FRC3455_ENTRY, DOM_FRC3455_MINT_NF, DOM_FRC3455_NF, DOM_FRC34_CTX,
+    DOM_FRC34_ENTRY, DOM_FRC34_KV, DOM_FRC34_KV_INIT, DOM_FRC34_MAP, DOM_FRC34_MINT_NF,
+    DOM_FRC34_NF, DOM_FRC34_OWNER, DOM_FRC4634_CLAIM, DOM_FRC4634_CLAIM_NF, DOM_FRC4634_DEPOSIT_NF,
+    DOM_FRC4634_NF, DOM_FRC4634_SHARE, DOM_FRC4634_YIELD_NF, DOM_FRC734_NF, DOM_FRC734_NFT,
+    DOM_SPEND_PK,
+    KOALABEAR_MODULUS, KOALA_TREE_DEPTH, L2_DESCRIPTOR_BYTES, L2_DESC_MAGIC,
+    L2_PROOF_MAGIC, L2_STMT_MAGIC, MAX_L2_LOG_ROWS, MAX_L2_PROOF_BYTES, MAX_L2_PUBLIC_BLOCKS,
+    MIN_L2_LOG_ROWS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use fort_zk::koala::{

@@ -26,6 +26,33 @@ pub const DOM_TAG_CTX: u32 = 0x4654_0106;
 pub const DOM_CALLER_TAG: u32 = 0x4654_0107;
 pub const DOM_BYTES_HASH: u32 = 0x4654_0108;
 
+/// Canonical domain separators for `FIP-114` Level 2 Private Contract Standards
+/// (`FRC-34`, `FRC-734`, `FRC-3455`, `FRC-2634`, `FRC-4634`), all strictly `< KOALABEAR_MODULUS`.
+pub const DOM_FRC34_OWNER: u32 = 0x4654_3401;
+pub const DOM_FRC34_MAP: u32 = 0x4654_3402;
+pub const DOM_FRC34_ENTRY: u32 = 0x4654_3403;
+pub const DOM_FRC34_NF: u32 = 0x4654_3404;
+pub const DOM_FRC34_KV: u32 = 0x4654_3405;
+pub const DOM_FRC34_CTX: u32 = 0x4654_3406;
+pub const DOM_FRC34_MINT_NF: u32 = 0x4654_3407;
+pub const DOM_FRC34_KV_INIT: u32 = 0x4654_3408;
+pub const DOM_FRC734_NFT: u32 = 0x4654_3701;
+pub const DOM_FRC734_NF: u32 = 0x4654_3702;
+pub const DOM_FRC3455_ENTRY: u32 = 0x4654_3501;
+pub const DOM_FRC3455_NF: u32 = 0x4654_3502;
+pub const DOM_FRC3455_MINT_NF: u32 = 0x4654_3503;
+pub const DOM_FRC2634_SPENDER: u32 = 0x4654_2601;
+pub const DOM_FRC2634_PERMIT: u32 = 0x4654_2602;
+pub const DOM_FRC2634_NF: u32 = 0x4654_2603;
+pub const DOM_FRC2634_CONSUME_NF: u32 = 0x4654_2604;
+pub const DOM_FRC2634_SPEND: u32 = 0x4654_2605;
+pub const DOM_FRC4634_SHARE: u32 = 0x4654_4601;
+pub const DOM_FRC4634_NF: u32 = 0x4654_4602;
+pub const DOM_FRC4634_DEPOSIT_NF: u32 = 0x4654_4603;
+pub const DOM_FRC4634_YIELD_NF: u32 = 0x4654_4604;
+pub const DOM_FRC4634_CLAIM: u32 = 0x4654_4605;
+pub const DOM_FRC4634_CLAIM_NF: u32 = 0x4654_4606;
+
 /// Converts 8 KoalaBear field elements to 32 canonical little-endian bytes.
 #[inline]
 pub fn koala_digest_to_bytes32(d: &KoalaDigest) -> [u8; 32] {
@@ -66,6 +93,10 @@ pub fn poseidon2_16_permute(state: &mut [KoalaBear; 16]) {
 /// into `state[0..8]` followed by `default_koalabear_poseidon2_16()`.
 #[inline]
 pub fn p2_sponge(dom: u32, blocks: &[KoalaDigest]) -> KoalaDigest {
+    assert!(
+        dom < KOALABEAR_MODULUS,
+        "p2_sponge domain {dom:#x} >= KOALABEAR_MODULUS"
+    );
     let perm = default_koalabear_poseidon2_16();
     let mut st = [KoalaBear::ZERO; 16];
     st[8] = KoalaBear::from_u32(dom);
@@ -147,11 +178,31 @@ pub fn u128_to_limbs5(v: u128) -> [KoalaBear; 5] {
 /// Recombines 5 canonical KoalaBear limbs (4 × 26-bit + 1 × 24-bit) back into a `u128`.
 #[inline]
 pub fn limbs5_to_u128(l: &[KoalaBear; 5]) -> u128 {
+    debug_assert!(l[0].as_canonical_u32() < (1 << 26));
+    debug_assert!(l[1].as_canonical_u32() < (1 << 26));
+    debug_assert!(l[2].as_canonical_u32() < (1 << 26));
+    debug_assert!(l[3].as_canonical_u32() < (1 << 26));
+    debug_assert!(l[4].as_canonical_u32() < (1 << 24));
     (l[0].as_canonical_u32() as u128)
         | ((l[1].as_canonical_u32() as u128) << 26)
         | ((l[2].as_canonical_u32() as u128) << 52)
         | ((l[3].as_canonical_u32() as u128) << 78)
         | ((l[4].as_canonical_u32() as u128) << 104)
+}
+
+/// Checked recombination of 5 canonical KoalaBear limbs (4 × 26-bit + 1 × 24-bit) into `u128`.
+#[inline]
+pub fn try_limbs5_to_u128(l: &[KoalaBear; 5]) -> Result<u128, String> {
+    for (i, limb) in l.iter().enumerate() {
+        let cap = if i < 4 { 1u32 << 26 } else { 1u32 << 24 };
+        if limb.as_canonical_u32() >= cap {
+            return Err(format!(
+                "limbs5[{i}] value {} exceeds cap {cap}",
+                limb.as_canonical_u32()
+            ));
+        }
+    }
+    Ok(limbs5_to_u128(l))
 }
 
 #[inline]
@@ -220,10 +271,10 @@ pub fn koala_derive_spend_pk_bytes(spend_key_raw: &[u8; 32]) -> [u8; 32] {
 /// Derives stealth tweak digest from `(shared_secret, blinding)`.
 #[inline]
 pub fn koala_derive_stealth_tweak(shared_secret: &[u8; 32], blinding: &[u8; 32]) -> KoalaDigest {
-    let mut buf = [0u8; 64];
+    let mut buf = zeroize::Zeroizing::new([0u8; 64]);
     buf[..32].copy_from_slice(shared_secret);
     buf[32..].copy_from_slice(blinding);
-    hash_bytes_to_koala(&buf)
+    hash_bytes_to_koala(&*buf)
 }
 
 #[inline]

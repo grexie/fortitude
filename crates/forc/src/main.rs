@@ -40,6 +40,9 @@ enum Commands {
         /// Optional output path for the generated integer-only WAT disassembly.
         #[arg(long)]
         wat: Option<PathBuf>,
+        /// Optional output path for compiled FIP-114 Level 2 KoalaBear STARK circuit artifacts (`.zkcirc.json`).
+        #[arg(long)]
+        circuits: Option<PathBuf>,
     },
     /// Parse & validate a `.for` file and print its FIP-4 selectors & FRC-165 interface IDs.
     Selectors {
@@ -65,6 +68,7 @@ fn main() -> Result<()> {
             solid,
             abi,
             wat,
+            circuits,
             storage,
             layout,
         } => {
@@ -101,6 +105,14 @@ fn main() -> Result<()> {
             if let Some(p) = wat {
                 std::fs::write(&p, &compiled.wat)?;
                 println!("Wrote integer-only WAT -> {}", p.display());
+            }
+            if let Some(p) = circuits {
+                std::fs::write(&p, serde_json::to_string_pretty(&compiled.circuits)?)?;
+                println!(
+                    "Wrote {} FIP-114 Level 2 circuit(s) -> {}",
+                    compiled.circuits.len(),
+                    p.display()
+                );
             }
         }
         Commands::Selectors { input, contract } => {

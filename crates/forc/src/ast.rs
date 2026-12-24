@@ -38,6 +38,8 @@ pub enum Type {
     Bytes,
     Array(Box<Type>),
     Mapping(Box<Type>, Box<Type>),
+    /// Private circuit-only depth-`N` KoalaBear Poseidon2 Merkle authentication path (`merkle20`).
+    MerklePath(u8),
 }
 
 impl Type {
@@ -67,6 +69,7 @@ impl Type {
             Type::Bytes => "bytes".into(),
             Type::Array(inner) => format!("{}[]", inner.canonical_fip4()),
             Type::Mapping(k, v) => format!("mapping({}=>{})", k.canonical_fip4(), v.canonical_fip4()),
+            Type::MerklePath(d) => format!("merkle{d}"),
         }
     }
 
@@ -95,6 +98,16 @@ impl Type {
     pub fn is_dynamic(&self) -> bool {
         matches!(self, Type::String | Type::Bytes | Type::Array(_))
     }
+
+    /// Returns `true` if `self` is or transitively contains a circuit-only `merkle20` type (`[LOW-R2]`).
+    pub fn contains_merkle_path(&self) -> bool {
+        match self {
+            Type::MerklePath(_) => true,
+            Type::Array(inner) => inner.contains_merkle_path(),
+            Type::Mapping(k, v) => k.contains_merkle_path() || v.contains_merkle_path(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +130,9 @@ pub enum Mutability {
 pub struct Param {
     pub ty: Type,
     pub name: String,
+    /// `FIP-114` Level 2: `private` parameter exists ONLY in the client-side ZK-STARK witness
+    /// and never appears in on-chain calldata or FIP-4 method selectors.
+    pub is_private: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +140,9 @@ pub struct StateVarDecl {
     pub ty: Type,
     pub visibility: Visibility,
     pub is_constant: bool,
+    /// `FIP-114` Level 2: `shielded mapping(K => V)` lowers to a depth-20 KoalaBear Poseidon2
+    /// commitment Merkle tree + historical valid-roots set + nullifier registry (never plaintext!).
+    pub is_shielded: bool,
     pub name: String,
     pub init: Option<Expr>,
 }
@@ -148,6 +167,9 @@ pub struct FunctionSig {
     pub visibility: Visibility,
     pub mutability: Mutability,
     pub returns: Option<Type>,
+    /// `FIP-114` Level 2: `shielded external` function split-compiled into a KoalaBear STARK
+    /// circuit (`Fip114Program`) + WASI P2 public settlement wrapper with pinned `verifier_id`.
+    pub is_shielded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +216,15 @@ pub enum Stmt {
         cond: Expr,
         body: Vec<Stmt>,
     },
+    /// Bounded static loop (`for (uint32 i = start; i < end; i += 1)`) for circuit unrolling (`end - start <= 32`).
+    For {
+        var: String,
+        start: u32,
+        end: u32,
+        body: Vec<Stmt>,
+    },
+    /// `FIP-114` Level 2 private circuit block inside a `shielded external` function.
+    CircuitBlock(Vec<Stmt>),
     Return(Option<Expr>),
     ExprStmt(Expr),
 }

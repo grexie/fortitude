@@ -118,8 +118,11 @@ enum Commands {
         contract: String,
         #[arg(long)]
         leaf_index: u64,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", conflicts_with = "payload_file")]
         payload_hex: String,
+        /// Optional path to raw binary calldata file (useful for large FIP-114 Level 2 ZK-STARK proofs).
+        #[arg(long, conflicts_with = "payload_hex")]
+        payload_file: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
         value: u128,
         /// Use contract-scoped pseudonym instead of fresh one-time unlinkable caller_tag.
@@ -295,6 +298,31 @@ enum Commands {
         /// Path to the compact `FTDESC01` verifier descriptor file.
         #[arg(long)]
         descriptor: PathBuf,
+    },
+    /// Generate a real `FIP-114` Level 2 KoalaBear + Poseidon2-16 ZK-STARK proof from a JSON request
+    /// (compatible with `forc --circuits` output and `fort_zk.wasm::fort_zk_prove_l2`).
+    ProveL2 {
+        /// Path to JSON request file (`{ program, init_regs_hex, digests_hex, values, active_flag, merkle_paths, public_blocks_hex, zk_blinding_seed_hex }`).
+        #[arg(long)]
+        request: PathBuf,
+        /// Optional output path to write raw `FTL2PF01` binary proof bytes.
+        #[arg(long)]
+        out_proof: Option<PathBuf>,
+        /// Optional output path to write raw `FTL2ST01` binary statement envelope bytes.
+        #[arg(long)]
+        out_statement: Option<PathBuf>,
+    },
+    /// Cold-verify a `FIP-114` Level 2 `FTL2PF01` proof offline against its `FTL2ST01` statement envelope and pinned `verifier_id`.
+    VerifyL2 {
+        /// 64-char hex `verifier_id` (`SHA3-256(FTL2DS01)`).
+        #[arg(long)]
+        verifier_id: String,
+        /// Path to raw `FTL2PF01` binary proof file.
+        #[arg(long)]
+        proof: PathBuf,
+        /// Path to raw `FTL2ST01` binary statement envelope file.
+        #[arg(long)]
+        statement: PathBuf,
     },
 }
 
@@ -695,6 +723,7 @@ async fn main() -> Result<()> {
             contract,
             leaf_index,
             payload_hex,
+            payload_file,
             value,
             scoped,
             fee,
@@ -704,7 +733,9 @@ async fn main() -> Result<()> {
         } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
             let contract_addr = Address::parse(&contract)?;
-            let payload = if payload_hex.is_empty() {
+            let payload = if let Some(pf) = payload_file {
+                std::fs::read(&pf).with_context(|| format!("failed to read --payload-file {}", pf.display()))?
+            } else if payload_hex.is_empty() {
                 vec![]
             } else {
                 hex::decode(payload_hex.trim_start_matches("0x"))?
@@ -2167,6 +2198,65 @@ async fn main() -> Result<()> {
                     "batch_size": parsed.batch_size,
                     "verifier_id": hex::encode(parsed.verifier_id),
                     "prover_payout": hex::encode(parsed.prover_payout),
+                    "cold_verify_ms": (ms * 100.0).round() / 100.0,
+                }))?
+            );
+        }
+        Commands::ProveL2 {
+            request,
+            out_proof,
+            out_statement,
+        } => {
+            let req_json = std::fs::read_to_string(&request)
+                .with_context(|| format!("failed to read {}", request.display()))?;
+            let t0 = std::time::Instant::now();
+            let resp_str = fort_zk::wasm_api::exec_l2_prove_json(&req_json);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut val: Value = serde_json::from_str(&resp_str)?;
+            if val["ok"] != Value::Bool(true) {
+                return Err(anyhow!(
+                    "FIP-114 L2 prove failed: {}",
+                    val["error"].as_str().unwrap_or("unknown error")
+                ));
+            }
+            let pf_bytes = hex::decode(val["proof_hex"].as_str().unwrap_or(""))?;
+            let st_bytes = hex::decode(val["statement_envelope_hex"].as_str().unwrap_or(""))?;
+            if let Some(p) = out_proof {
+                std::fs::write(&p, &pf_bytes)?;
+            }
+            if let Some(s) = out_statement {
+                std::fs::write(&s, &st_bytes)?;
+            }
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("proof_bytes".into(), serde_json::json!(pf_bytes.len()));
+                obj.insert("statement_bytes".into(), serde_json::json!(st_bytes.len()));
+                obj.insert("prove_wall_ms".into(), serde_json::json!((ms * 10.0).round() / 10.0));
+            }
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Commands::VerifyL2 {
+            verifier_id,
+            proof,
+            statement,
+        } => {
+            let vid_raw = hex::decode(verifier_id.trim().trim_start_matches("0x"))?;
+            let vid: [u8; 32] = vid_raw
+                .try_into()
+                .map_err(|_| anyhow!("--verifier-id must be 32 bytes (64 hex chars)"))?;
+            let pf_bytes = std::fs::read(&proof)?;
+            let st_bytes = std::fs::read(&statement)?;
+            let t0 = std::time::Instant::now();
+            let weight = fort_crypto::verify_fip114_l2_cold(&vid, &pf_bytes, &st_bytes)
+                .map_err(|e| anyhow!("FIP-114 L2 verification failed: {e}"))?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "verifier_id": hex::encode(vid),
+                    "proof_bytes": pf_bytes.len(),
+                    "statement_bytes": st_bytes.len(),
+                    "proof_weight": weight,
                     "cold_verify_ms": (ms * 100.0).round() / 100.0,
                 }))?
             );

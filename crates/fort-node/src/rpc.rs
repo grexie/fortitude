@@ -1322,6 +1322,16 @@ fn build_protocol_params_value(node: &FortNode) -> Value {
             "timelock": format!("0x{}", hex::encode(PROXY_TIMELOCK_SLOT)),
             "frozen": format!("0x{}", hex::encode(PROXY_FROZEN_SLOT)),
         },
+        "fip114": {
+            "level1": params.enable_fip114_level1(),
+            "level2": params.enable_fip114_level2(),
+            "descriptor_bytes": fort_crypto::L2_DESCRIPTOR_BYTES,
+            "min_log_rows": fort_crypto::MIN_L2_LOG_ROWS,
+            "max_log_rows": fort_crypto::MAX_L2_LOG_ROWS,
+            "max_public_blocks": fort_crypto::MAX_L2_PUBLIC_BLOCKS,
+            "max_proof_bytes": fort_crypto::MAX_L2_PROOF_BYTES,
+            "prover_fee_per_weight": crate::economics::PROVER_FEE_PER_WEIGHT.to_string(),
+        },
         "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
     })
 }
@@ -2922,7 +2932,7 @@ async fn handle_http_route(
     if method == Method::POST && path == "/call" {
         let collected = match collect_body_bounded(
             req.into_body(),
-            256 * 1024,
+            512 * 1024,
             "call payload too large",
         )
         .await

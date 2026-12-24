@@ -25,17 +25,20 @@ All numeric types align 1-for-1 with `solid:crypto-pq/types` and `FIP-4`:
 | `tag32` | `tag32` | 32B raw | Privacy-preserving contract-scoped caller identity (`msg.sender`) |
 | `string` / `bytes` | `string` / `bytes` | `u16` LE len + UTF-8/raw | Dynamic data |
 | `mapping(K => V)` | Persistent state | Target-specific | Single and nested mappings |
+| `shielded mapping(K => V)` | Private state | Depth-20 Poseidon2 tree + nullifiers | `FIP-114` Level 2 commitment tree & rolling root history |
+| `merkle20` | Circuit-only (`private`) | 20 × `(bool, bytes32)` | `FIP-114` Level 2 authentication path witness |
 
 Floating-point literals (`1.5`) and floating-point types (`f32`, `f64`, `float`, `double`, `fixed`) are **rejected at lex time** and again by `FortVm`'s integer-only validation gate. All `uint256` arithmetic (`+`, `-`, `*`, `/`, `%`) uses **checked overflow/underflow/div-by-zero** semantics that revert atomically.
 
 ## 3. Privacy & Built-in Context
-- `msg.sender` (`tag32`): Maps to `solid:chain-ctx/context::caller-tag()`. Never exposes the caller's persistent `fort1...` address.
+- `msg.sender` (`tag32`): Maps to `solid:chain-ctx/context::caller-tag()`. Never exposes the caller's persistent `fort1...` address. **Emitted strictly on demand** in `v0.5.3+` — contracts using `FIP-114` Level 2 (`FRC-34`, `FRC-734`, `FRC-3455`, `FRC-2634`, `FRC-4634`) that never reference `msg.sender` / `msg.callerTag` compile with **zero `caller-tag` Wasm imports**.
 - `block.number` (`uint64`): Maps to `solid:chain-ctx/context::block-height()`.
 - `block.timestamp` (`uint64`): Maps to `solid:chain-ctx/context::block-timestamp()`.
 - `gasleft()` (`uint64`): Maps to `solid:chain-ctx/context::gas-remaining()`.
 - `sha3(x)` (`bytes32`): Maps to `solid:crypto-pq/primitives::sha3256(x)`.
-- `crypto.poseidon2(x)` / `crypto.poseidon2Compress(l, r)` (`bytes32`): Active `FIP-114` Level 1 KoalaBear width-16 Poseidon2 algebraic hash & 2-to-1 compression (`solid:crypto-pq/primitives::poseidon2-hash` / `poseidon2-compress`).
-- `zk.verify(verifier_id, proof, public_inputs)` (`bool`): Active `FIP-114` Level 1 host Plonky3 STARK verification (`solid:crypto-pq/primitives::verify-stark`).
+- `crypto.poseidon2(x)` / `crypto.poseidon2Compress(l, r)` (`bytes32`): Active `FIP-114` Level 1/2 KoalaBear width-16 Poseidon2 algebraic hash & 2-to-1 compression (`solid:crypto-pq/primitives::poseidon2-hash` / `poseidon2-compress`).
+- `zk.verify(verifier_id, proof, public_inputs)` (`bool`): Active `FIP-114` Level 1/2 host Plonky3 STARK verification (`solid:crypto-pq/primitives::verify-stark`), supporting `FTKOAL01` wallet leaves, `FTSTMT01` outer batch seals, and `FTL2ST01` (`v0.5.3` / Protocol V9) `Fip114L2Air` contract circuit statements.
+- `shielded external function ... { circuit { ... } ... }`: Active `FIP-114` Level 2 (`v0.5.3` / Protocol V9) split-compiled zero-knowledge function. `forc --circuits out.circuits.json` emits pinned `FTL2DS01` descriptors & `Fip114Program` manifests proved client-side and verified at function entry via `zk.verify`. `zkProof` arguments use 4-byte `u32` LE framing (up to `196,608` bytes).
 - `msg.attachedCommitment` (`bytes32`), `msg.hasDisclosedValue` (`bool`), `msg.disclosedValue` (`uint128`): Shielded call value context accessors.
 - `require(cond, "reason")` / `revert("reason")`: Atomically rolls back storage writes and pending events and returns `Err("reason")`.
 - **Automatic FRC-165 Introspection:** Declaring `contract MyToken is IFRC20, IFRC165` automatically synthesizes `supportsInterface(bytes4)` (`0x80ada41b`) returning `true` for `0x80ada41b` and every declared interface's exact XOR ID (e.g. `0xb03c3088`).
@@ -48,8 +51,16 @@ forc build examples/forlica/FRC20.for \
   --solid frc20.solid \
   --abi frc20.abi.json
 
+# Compile a Forlica FIP-114 Level 2 shielded contract (.solid + ABI + pinned circuit manifest)
+forc build examples/forlica/FRC34.for \
+  --storage slots \
+  --out frc34.wasm \
+  --solid frc34.solid \
+  --abi frc34.abi.json \
+  --circuits frc34.circuits.json
+
 # Print deterministic FIP-4 SHA3-256 selectors & FRC-165 interface IDs
-forc selectors examples/forlica/FRC20.for
+forc selectors examples/forlica/FRC34.for
 
 # Emit FIP-4 JSON ABI to stdout
 forc abi examples/forlica/FRC20.for
@@ -57,7 +68,7 @@ forc abi examples/forlica/FRC20.for
 
 ## 5. Storage targets
 
-Active Chain `4314` (`v0.5.2`) runs Protocol V8 with both `--storage legacy` (`solid:chain-state/kv@0.1.0`) and `--storage slots` (`solid:chain-state/slots@0.1.0`) enabled (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **Protocol V7/V8 slots contract** as follows:
+Active Chain `4314` (`v0.5.3`) runs Protocol V9 (activated in-place over Protocol V8 blocks `1..=9`) with `--storage legacy` (`solid:chain-state/kv@0.1.0`), `--storage slots` (`solid:chain-state/slots@0.1.0`), and `FIP-114` Level 2 `shielded mapping` / `circuit { ... }` enabled (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **Protocol V7/V8/V9 slots contract** as follows:
 
 ```bash
 forc build examples/forlica/FRC20.for --storage slots --layout frc20.layout.json \
