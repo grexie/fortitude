@@ -13,9 +13,11 @@ use fort_crypto::{
     NATIVE_FORT_ASSET_ID,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const RECENTLY_RELAYED_NULLIFIER_TTL: Duration = Duration::from_secs(10);
 
 /// One verified submission per numeric GitHub user and asset per rolling 24h.
 /// Both assets use 18 decimal places. Only the writer chooses the amounts.
@@ -92,6 +94,7 @@ pub struct TestnetFaucet {
     guard: Option<Arc<gist::Guard>>,
     node: FortNode,
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    recently_relayed_nullifiers: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     nonce_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -134,8 +137,8 @@ impl FaucetRequest {
             "FORT_SHIELDED" | "SHIELDED" | "FORT" => {
                 let address = match (self.shielded_address, self.address, self.owner_tag_hex) {
                     (Some(a), None, None) => a,
-                    (None, Some(a), None) => ShieldedPaymentAddress::from_forts1(&a)
-                        .map_err(|_| Invalid("Expected a valid forts1: shielded payment address"))?,
+                    (None, Some(a), None) => ShieldedPaymentAddress::from_shielded_str(&a)
+                        .map_err(|_| Invalid("Expected a valid forts2: or forts1: shielded payment address"))?,
                     _ => return Err(Invalid("Provide exactly one shielded FORT recipient").into()),
                 };
                 address.validate_public_keys().map_err(|_| Invalid("invalid shielded_address"))?;
@@ -200,6 +203,7 @@ impl TestnetFaucet {
             guard: None,
             node,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            recently_relayed_nullifiers: Arc::new(Mutex::new(HashMap::new())),
             nonce_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -278,16 +282,31 @@ impl TestnetFaucet {
         self.dispense(client_ip, req.recipient()?, None).await
     }
 
+    fn active_relayed_nullifiers(&self) -> HashSet<[u8; 32]> {
+        let now = Instant::now();
+        let mut map = self.recently_relayed_nullifiers.lock().unwrap();
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < RECENTLY_RELAYED_NULLIFIER_TTL);
+        map.keys().copied().collect()
+    }
+
+    fn mark_relayed_nullifier(&self, nf: [u8; 32]) {
+        let now = Instant::now();
+        let mut map = self.recently_relayed_nullifiers.lock().unwrap();
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < RECENTLY_RELAYED_NULLIFIER_TTL);
+        map.insert(nf, now);
+    }
+
     /// Finds the newest unspent shielded treasury note owned by `faucet_wallet` with `value >= min_value`
     /// by binary-searching the latest leaf index and paginating backwards in bounded chunks (`[NODE-M07]`),
-    /// avoiding any 100,000-note ceiling as the chain grows.
+    /// skipping any recently relayed nullifiers (`[FAUCET-01]`) so concurrent drips rotate across treasury notes.
     fn select_unspent_treasury_note(
-        &self,
+        node: &FortNode,
         faucet_wallet: &ShieldedWallet,
         min_value: u128,
+        skip_nullifiers: &HashSet<[u8; 32]>,
     ) -> Result<(u64, fort_crypto::ShieldedNote, [u8; 32])> {
         const PAGE: u64 = 1000;
-        if self.node.list_notes(0, 1)?.is_empty() {
+        if node.list_notes(0, 1)?.is_empty() {
             return Err(anyhow!(
                 "shielded faucet treasury note currently settling; retry in 1 second"
             ));
@@ -295,7 +314,7 @@ impl TestnetFaucet {
         // Exponential + binary search for the highest leaf_index present in O(log N) indexed queries.
         let mut lo = 0u64;
         let mut hi = 1u64;
-        while !self.node.list_notes(hi, 1)?.is_empty() {
+        while !node.list_notes(hi, 1)?.is_empty() {
             lo = hi;
             hi = hi.saturating_mul(2);
             if hi == u64::MAX {
@@ -304,7 +323,7 @@ impl TestnetFaucet {
         }
         while lo + 1 < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.node.list_notes(mid, 1)?.is_empty() {
+            if node.list_notes(mid, 1)?.is_empty() {
                 hi = mid;
             } else {
                 lo = mid;
@@ -314,13 +333,16 @@ impl TestnetFaucet {
         while page_end > 0 {
             let page_start = page_end.saturating_sub(PAGE);
             let limit = (page_end - page_start) as usize;
-            let notes = self.node.list_notes(page_start, limit)?;
+            let notes = node.list_notes(page_start, limit)?;
             for rec in notes.iter().rev() {
                 if let Some(note) =
                     faucet_wallet.try_open_note(&rec.commitment, &rec.encrypted_note)
                 {
                     let nf = faucet_wallet.nullifier_for(&note);
-                    if note.value >= min_value && !self.node.provider().has_nullifier(&nf)? {
+                    if note.value >= min_value
+                        && !skip_nullifiers.contains(&nf)
+                        && !node.provider().has_nullifier(&nf)?
+                    {
                         return Ok((rec.leaf_index, note, nf));
                     }
                 }
@@ -346,7 +368,6 @@ impl TestnetFaucet {
         )?;
         match recipient {
             Recipient::Native(pay_addr) => {
-
                 let seed32: [u8; 32] = self
                     .cfg
                     .faucet_key
@@ -357,81 +378,101 @@ impl TestnetFaucet {
                 let faucet_wallet = ShieldedWallet::from_master_seed(&seed32)?;
 
                 let _guard = self.nonce_lock.lock().await;
-                let fee: u128 = 5_000_000;
+                let gas_limit: u64 = 200_000;
+                let base_fee = self.node.base_fee_for(None);
+                let fee: u128 = base_fee.saturating_mul(gas_limit as u128).max(5_000_000);
+                let gas_price: u128 = base_fee.max(100);
                 let needed = self.cfg.fort_drip_amount.saturating_add(fee);
-                let (leaf_idx, spend_note, nf0) =
-                    self.select_unspent_treasury_note(&faucet_wallet, needed)?;
+                let skip_nfs = self.active_relayed_nullifiers();
+                let node_c = self.node.clone();
+                let wallet_c = faucet_wallet.clone();
+                let (spend_note, nf0, merkle_path) = tokio::task::spawn_blocking(move || {
+                    let (leaf_idx, spend_note, nf0) =
+                        Self::select_unspent_treasury_note(&node_c, &wallet_c, needed, &skip_nfs)?;
+                    let merkle_path = node_c
+                        .note_merkle_path(leaf_idx)?
+                        .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
+                    Ok::<_, anyhow::Error>((spend_note, nf0, merkle_path))
+                })
+                .await
+                .map_err(|e| anyhow!("faucet note selection task failed: {e}"))??;
 
-                let merkle_path = self
-                    .node
-                    .note_merkle_path(leaf_idx)?
-                    .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
-                // Derive anchor_root directly from `(merkle_path, commitment)` to avoid block-commit race (`[NODE-M07]`).
-                let anchor_root = merkle_path.compute_root(&spend_note.commitment());
                 self.check_and_record_cooldown(ip, target)?;
-                let change = spend_note.value - needed;
 
-                let (out_recip, enc_recip) = EncryptedNote::seal(
-                    &pay_addr,
-                    self.cfg.fort_drip_amount,
-                    NATIVE_FORT_ASSET_ID,
-                    b"fortitude-v0.5.0-shielded-faucet",
-                )?;
-                let (out_change, enc_change) = if change > 0 {
-                    EncryptedNote::seal(
-                        &faucet_wallet.payment_address(),
-                        change,
+                let drip_amount = self.cfg.fort_drip_amount;
+                let chain_id = self.node.chain_id();
+                let genesis_hash = self.node.genesis_hash();
+                let env = tokio::task::spawn_blocking(move || {
+                    // Derive anchor_root directly from `(merkle_path, commitment)` to avoid block-commit race (`[NODE-M07]`).
+                    let anchor_root = merkle_path.compute_root(&spend_note.commitment());
+                    let change = spend_note.value - needed;
+
+                    let (out_recip, enc_recip) = EncryptedNote::seal(
+                        &pay_addr,
+                        drip_amount,
                         NATIVE_FORT_ASSET_ID,
-                        b"faucet-treasury-change",
-                    )?
-                } else {
-                    EncryptedNote::seal_decoy()?
-                };
+                        b"fortitude-v0.5.0-shielded-faucet",
+                    )?;
+                    let (out_change, enc_change) = if change > 0 {
+                        EncryptedNote::seal(
+                            &faucet_wallet.payment_address(),
+                            change,
+                            NATIVE_FORT_ASSET_ID,
+                            b"faucet-treasury-change",
+                        )?
+                    } else {
+                        EncryptedNote::seal_decoy()?
+                    };
 
-                let (dummy_sw, nf1) = faucet_wallet.dummy_spend()?;
-                let val_blinding = random_bytes::<32>()?;
-                let val_cm = compute_value_commitment(0, &val_blinding);
-                let tag_salt = random_bytes::<32>()?;
-                let caller_tag = faucet_wallet.derive_caller_tag(&Address::ZERO, Some(tag_salt));
+                    let (dummy_sw, nf1) = faucet_wallet.dummy_spend()?;
+                    let val_blinding = random_bytes::<32>()?;
+                    let val_cm = compute_value_commitment(0, &val_blinding);
+                    let tag_salt = random_bytes::<32>()?;
+                    let caller_tag = faucet_wallet.derive_caller_tag(&Address::ZERO, Some(tag_salt));
 
-                let body = TxBody {
-                    chain_id: self.node.chain_id(),
-                    gas_limit: 200_000,
-                    gas_price: 100,
-                    read_set: vec![],
-                    write_set: vec![],
-                    kind: TxKind::Shielded(ShieldedTxBody {
-                        anchor_root,
-                        nullifiers: vec![nf0, nf1],
-                        output_commitments: vec![out_recip.commitment(), out_change.commitment()],
-                        encrypted_notes: vec![enc_recip, enc_change],
-                        attached_value_commitment: val_cm,
-                        disclosed_value: None,
-                        fee,
-                        caller_tag,
-                        target_contract: None,
-                        deploy_salt: None,
-                        payload: vec![],
-                        fee_sponsor: None,
-                    }),
-                };
-                let pub_inputs = body
-                    .shielded_public_inputs(self.node.genesis_hash())
-                    .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
-                let proof = StarkShieldedEngine::prove(
-                    &faucet_wallet,
-                    &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                    &[out_recip, out_change],
-                    0,
-                    &val_blinding,
-                    Some(tag_salt),
-                    &pub_inputs,
-                )?;
-                let env = TxEnvelope {
-                    body,
-                    witness: TxWitness::Shielded(proof),
-                };
+                    let body = TxBody {
+                        chain_id,
+                        gas_limit,
+                        gas_price,
+                        read_set: vec![],
+                        write_set: vec![],
+                        kind: TxKind::Shielded(ShieldedTxBody {
+                            anchor_root,
+                            nullifiers: vec![nf0, nf1],
+                            output_commitments: vec![out_recip.commitment(), out_change.commitment()],
+                            encrypted_notes: vec![enc_recip, enc_change],
+                            attached_value_commitment: val_cm,
+                            disclosed_value: None,
+                            fee,
+                            caller_tag,
+                            target_contract: None,
+                            deploy_salt: None,
+                            payload: vec![],
+                            fee_sponsor: None,
+                        }),
+                    };
+                    let pub_inputs = body
+                        .shielded_public_inputs(genesis_hash)
+                        .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
+                    let proof = StarkShieldedEngine::prove(
+                        &faucet_wallet,
+                        &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                        &[out_recip, out_change],
+                        0,
+                        &val_blinding,
+                        Some(tag_salt),
+                        &pub_inputs,
+                    )?;
+                    Ok::<_, anyhow::Error>(TxEnvelope {
+                        body,
+                        witness: TxWitness::Shielded(proof),
+                    })
+                })
+                .await
+                .map_err(|e| anyhow!("faucet STARK proving task failed: {e}"))??;
+
                 let hash = self.submit_or_relay(env, permit).await?;
+                self.mark_relayed_nullifier(nf0);
                 Ok(FaucetResponse {
                     ok: true,
                     asset: "FORT_SHIELDED".into(),
@@ -446,7 +487,6 @@ impl TestnetFaucet {
                 let contract = self.cfg.fir1_contract.ok_or_else(|| {
                     anyhow!("FRC-20 testnet token contract is not configured on this node")
                 })?;
-
 
                 let payload = token_transfer(&owner_tag);
 
@@ -465,70 +505,89 @@ impl TestnetFaucet {
                 if caller_tag == owner_tag {
                     return Err(FaucetRejection::Invalid("Choose a different tFRC20 recipient").into());
                 }
-                let fee: u128 = 20_000_000;
-                let (leaf_idx, spend_note, nf0) =
-                    self.select_unspent_treasury_note(&faucet_wallet, fee)?;
+                let gas_limit: u64 = 1_500_000;
+                let base_fee = self.node.base_fee_for(Some(contract));
+                let fee: u128 = base_fee.saturating_mul(gas_limit as u128).max(20_000_000);
+                let gas_price: u128 = base_fee.max(100);
+                let skip_nfs = self.active_relayed_nullifiers();
+                let node_c = self.node.clone();
+                let wallet_c = faucet_wallet.clone();
+                let (spend_note, nf0, merkle_path) = tokio::task::spawn_blocking(move || {
+                    let (leaf_idx, spend_note, nf0) =
+                        Self::select_unspent_treasury_note(&node_c, &wallet_c, fee, &skip_nfs)?;
+                    let merkle_path = node_c
+                        .note_merkle_path(leaf_idx)?
+                        .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
+                    Ok::<_, anyhow::Error>((spend_note, nf0, merkle_path))
+                })
+                .await
+                .map_err(|e| anyhow!("faucet note selection task failed: {e}"))??;
 
-                let merkle_path = self
-                    .node
-                    .note_merkle_path(leaf_idx)?
-                    .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
-                let anchor_root = merkle_path.compute_root(&spend_note.commitment());
                 self.check_and_record_cooldown(ip, target)?;
-                let change = spend_note.value - fee;
-                let (out_change, enc_change) = if change > 0 {
-                    EncryptedNote::seal(
-                        &faucet_wallet.payment_address(),
-                        change,
-                        NATIVE_FORT_ASSET_ID,
-                        b"faucet-frc20-change",
-                    )?
-                } else {
-                    EncryptedNote::seal_decoy()?
-                };
-                let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
-                let (dummy_sw, nf1) = faucet_wallet.dummy_spend()?;
-                let val_blinding = random_bytes::<32>()?;
-                let val_cm = compute_value_commitment(0, &val_blinding);
 
-                let body = TxBody {
-                    chain_id: self.node.chain_id(),
-                    gas_limit: 1_500_000,
-                    gas_price: 100,
-                    read_set: vec![],
-                    write_set: vec![],
-                    kind: TxKind::Shielded(ShieldedTxBody {
-                        anchor_root,
-                        nullifiers: vec![nf0, nf1],
-                        output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
-                        encrypted_notes: vec![enc_change, enc_decoy],
-                        attached_value_commitment: val_cm,
-                        disclosed_value: None,
-                        fee,
-                        caller_tag,
-                        target_contract: Some(contract),
-                        deploy_salt: None,
-                        payload,
-                        fee_sponsor: None,
-                    }),
-                };
-                let pub_inputs = body
-                    .shielded_public_inputs(self.node.genesis_hash())
-                    .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
-                let proof = StarkShieldedEngine::prove(
-                    &faucet_wallet,
-                    &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                    &[out_change, out_decoy],
-                    0,
-                    &val_blinding,
-                    None,
-                    &pub_inputs,
-                )?;
-                let tx = TxEnvelope {
-                    body,
-                    witness: TxWitness::Shielded(proof),
-                };
+                let chain_id = self.node.chain_id();
+                let genesis_hash = self.node.genesis_hash();
+                let tx = tokio::task::spawn_blocking(move || {
+                    let anchor_root = merkle_path.compute_root(&spend_note.commitment());
+                    let change = spend_note.value - fee;
+                    let (out_change, enc_change) = if change > 0 {
+                        EncryptedNote::seal(
+                            &faucet_wallet.payment_address(),
+                            change,
+                            NATIVE_FORT_ASSET_ID,
+                            b"faucet-frc20-change",
+                        )?
+                    } else {
+                        EncryptedNote::seal_decoy()?
+                    };
+                    let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
+                    let (dummy_sw, nf1) = faucet_wallet.dummy_spend()?;
+                    let val_blinding = random_bytes::<32>()?;
+                    let val_cm = compute_value_commitment(0, &val_blinding);
+
+                    let body = TxBody {
+                        chain_id,
+                        gas_limit,
+                        gas_price,
+                        read_set: vec![],
+                        write_set: vec![],
+                        kind: TxKind::Shielded(ShieldedTxBody {
+                            anchor_root,
+                            nullifiers: vec![nf0, nf1],
+                            output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
+                            encrypted_notes: vec![enc_change, enc_decoy],
+                            attached_value_commitment: val_cm,
+                            disclosed_value: None,
+                            fee,
+                            caller_tag,
+                            target_contract: Some(contract),
+                            deploy_salt: None,
+                            payload,
+                            fee_sponsor: None,
+                        }),
+                    };
+                    let pub_inputs = body
+                        .shielded_public_inputs(genesis_hash)
+                        .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
+                    let proof = StarkShieldedEngine::prove(
+                        &faucet_wallet,
+                        &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                        &[out_change, out_decoy],
+                        0,
+                        &val_blinding,
+                        None,
+                        &pub_inputs,
+                    )?;
+                    Ok::<_, anyhow::Error>(TxEnvelope {
+                        body,
+                        witness: TxWitness::Shielded(proof),
+                    })
+                })
+                .await
+                .map_err(|e| anyhow!("faucet STARK proving task failed: {e}"))??;
+
                 let hash = self.submit_or_relay(tx, permit).await?;
+                self.mark_relayed_nullifier(nf0);
                 Ok(FaucetResponse {
                     ok: true,
                     asset: "FRC20".into(),
@@ -595,4 +654,47 @@ fn token_drip_is_an_exact_transfer_with_no_mint() {
     assert_eq!(&call[36..52], &(10 * 10u128.pow(18)).to_le_bytes());
     assert_eq!(&call[52..], &[0; 16]);
     assert_eq!(MAX_FORT_DRIP * 2, 10u128.pow(18));
+}
+
+#[test]
+fn faucet_accepts_checksummed_forts2_and_forts1_addresses() {
+    let wallet = ShieldedWallet::from_master_seed(&[42u8; 32]).unwrap();
+    let pay_addr = wallet.payment_address();
+    let forts2 = pay_addr.to_forts2().unwrap();
+    assert!(forts2.starts_with("forts2:"));
+    let req2 = FaucetRequest {
+        asset: "FORT_SHIELDED".into(),
+        address: Some(forts2.clone()),
+        owner_tag_hex: None,
+        shielded_address: None,
+    };
+    match req2.recipient().unwrap() {
+        Recipient::Native(parsed) => assert_eq!(parsed, pay_addr),
+        _ => panic!("expected native recipient"),
+    }
+
+    // Corrupted forts2 checksum must be rejected
+    let mut bad = forts2.into_bytes();
+    let last = bad.len() - 1;
+    bad[last] = if bad[last] == b'A' { b'B' } else { b'A' };
+    let bad_req = FaucetRequest {
+        asset: "FORT_SHIELDED".into(),
+        address: Some(String::from_utf8(bad).unwrap()),
+        owner_tag_hex: None,
+        shielded_address: None,
+    };
+    assert!(bad_req.recipient().is_err());
+
+    // Legacy forts1 still works for valid KoalaBear payment addresses
+    let forts1 = pay_addr.to_forts1().unwrap();
+    let req1 = FaucetRequest {
+        asset: "FORT_SHIELDED".into(),
+        address: Some(forts1),
+        owner_tag_hex: None,
+        shielded_address: None,
+    };
+    match req1.recipient().unwrap() {
+        Recipient::Native(parsed) => assert_eq!(parsed, pay_addr),
+        _ => panic!("expected native recipient"),
+    }
 }

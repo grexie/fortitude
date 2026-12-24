@@ -251,18 +251,18 @@ fn index_to_felt4(index: u32) -> Felt4 {
 pub fn compute_storage_seal_sample(
     replica_id: &[u8; 32],
     w: &StorageSealSampleWitness,
-) -> (Felt4, Felt4, Felt4, Felt4) {
+) -> Result<(Felt4, Felt4, Felt4, Felt4), String> {
     let rid = hash_bytes_to_felts(replica_id);
     let idx_f = index_to_felt4(w.index);
     let parent_f = bytes32_to_felts_strict(&w.parent_col_digest)
-        .expect("parent_col_digest must be a canonical Goldilocks Felt4 encoding");
+        .map_err(|e| format!("non-canonical parent_col_digest: {e}"))?;
     let data_f = hash_bytes_to_felts(&w.data_node);
 
     let l0 = rp_hash_8(CAP_SEAL_LABEL, concat_felt4(&rid, &idx_f));
     let l1 = rp_hash_8(CAP_SEAL_LABEL, concat_felt4(&l0, &parent_f));
     let col_leaf = rp_hash_8(CAP_SEAL_COLUMN, concat_felt4(&l0, &l1));
     let replica_leaf = rp_hash_8(CAP_SEAL_ENCODE, concat_felt4(&data_f, &l1));
-    (l0, l1, col_leaf, replica_leaf)
+    Ok((l0, l1, col_leaf, replica_leaf))
 }
 
 #[inline]
@@ -509,7 +509,7 @@ impl Air for StorageSealAir {
             let base = s * SEAL_SLOTS_PER_SAMPLE * 8;
             let idx_f = index_to_felt4(self.pub_inputs.indices[s]);
             let parent_f = bytes32_to_felts_strict(&self.pub_inputs.openings[s].parent_col_digest)
-                .unwrap_or([BaseElement::ZERO; 4]);
+                .expect("parent_col_digest must be validated as canonical Goldilocks Felt4 before AIR verification");
             let data_f = hash_bytes_to_felts(&self.pub_inputs.openings[s].data_node);
             for k in 0..4 {
                 a.push(Assertion::single(COL_HASH + 4 + k, base, rid[k]));
@@ -787,13 +787,58 @@ pub fn verify_storage_seal_stark(
     verify_storage_seal_openings(pub_inputs)?;
     let proof = Proof::from_bytes(proof_bytes)
         .map_err(|e| format!("malformed StorageSealAir proof bytes: {e}"))?;
+    let ti = proof.trace_info();
+    if ti.is_multi_segment()
+        || ti.main_trace_width() != SEAL_TRACE_WIDTH
+        || ti.width() != SEAL_TRACE_WIDTH
+        || ti.length() != SEAL_TRACE_LEN
+        || !ti.meta().is_empty()
+    {
+        return Err(format!(
+            "invalid StorageSealAir trace geometry: width={} (main={}), length={}, multi_segment={}, meta_len={}",
+            ti.width(),
+            ti.main_trace_width(),
+            ti.length(),
+            ti.is_multi_segment(),
+            ti.meta().len()
+        ));
+    }
+    if proof.context.field_modulus_bytes()
+        != <BaseElement as winterfell::math::StarkField>::get_modulus_le_bytes()
+    {
+        return Err("invalid StorageSealAir proof field modulus".into());
+    }
+    if proof.num_unique_queries == 0 {
+        return Err("invalid StorageSealAir proof: num_unique_queries == 0".into());
+    }
+    if proof.trace_queries.len() != 1 {
+        return Err(format!(
+            "invalid StorageSealAir proof trace_queries segment count: {}",
+            proof.trace_queries.len()
+        ));
+    }
+    // `Proof::to_bytes` ends with `[fri_proof.num_partitions (u8 log2), pow_nonce (8B)]`.
+    // Guard raw log2 byte BEFORE calling `proof.fri_proof.num_partitions()` (`2usize.pow(n)`).
+    if proof_bytes.len() < 9 || proof_bytes[proof_bytes.len() - 9] >= 6 {
+        return Err("invalid StorageSealAir proof FRI partition count".into());
+    }
+    if proof.fri_proof.num_partitions() >= 64 {
+        return Err(format!(
+            "invalid StorageSealAir proof FRI num_partitions: {}",
+            proof.fri_proof.num_partitions()
+        ));
+    }
     let acceptable = AcceptableOptions::OptionSet(vec![storage_seal_proof_options()]);
-    winterfell::verify::<
-        StorageSealAir,
-        Blake3_256<BaseElement>,
-        DefaultRandomCoin<Blake3_256<BaseElement>>,
-        MerkleTree<Blake3_256<BaseElement>>,
-    >(proof, pub_inputs.clone(), &acceptable)
+    let pub_cloned = pub_inputs.clone();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        winterfell::verify::<
+            StorageSealAir,
+            Blake3_256<BaseElement>,
+            DefaultRandomCoin<Blake3_256<BaseElement>>,
+            MerkleTree<Blake3_256<BaseElement>>,
+        >(proof, pub_cloned, &acceptable)
+    }))
+    .map_err(|_| "StorageSealAir verification rejected malformed proof".to_string())?
     .map_err(|e| format!("StorageSealAir verification failed: {e}"))
 }
 
@@ -858,7 +903,8 @@ mod tests {
                 parent_col_digest: p_dig,
                 data_node: data_nodes[i],
             };
-            let (_, _, col_leaf, replica_leaf) = compute_storage_seal_sample(&replica_id, &w);
+            let (_, _, col_leaf, replica_leaf) =
+                compute_storage_seal_sample(&replica_id, &w).expect("canonical sample");
             col_leaves[i] = col_leaf;
             rep_leaves[i] = replica_leaf;
         }
@@ -882,7 +928,7 @@ mod tests {
             let idx = challenged[s];
             let p_idx = parents[s];
             let (_, _, col_leaf, replica_leaf) =
-                compute_storage_seal_sample(&replica_id, &witnesses[s]);
+                compute_storage_seal_sample(&replica_id, &witnesses[s]).expect("canonical sample");
             StorageSealSampleOpening {
                 index: idx,
                 parent_index: p_idx,
@@ -989,5 +1035,80 @@ mod tests {
             verify_storage_seal_stark(&alt_proof, &pi).is_err(),
             "OptionSet must reject proof with non-pinned ProofOptions"
         );
+    }
+
+    #[test]
+    fn zk01_zk03_trace_info_panic_guard_and_noncanonical_parent_digest() {
+        // [ZK-03] compute_storage_seal_sample returns Err on non-canonical Goldilocks parent_col_digest
+        let bad_w = StorageSealSampleWitness {
+            index: 1,
+            parent_col_digest: [0xFFu8; 32],
+            data_node: [0x11u8; 32],
+        };
+        assert!(compute_storage_seal_sample(&[0x22u8; 32], &bad_w).is_err());
+
+        // [ZK-01] Mutated TraceInfo wire bytes (wrong width, wrong length, multi-segment, non-empty meta)
+        // MUST deserialize cleanly via Proof::from_bytes and return Err without panicking inside StorageSealAir::new!
+        let (w, pi) = mk_fixture(0);
+        let valid_bytes = prove_storage_seal_stark(&w, &pi).unwrap();
+        let valid_proof = Proof::from_bytes(&valid_bytes).unwrap();
+        assert_eq!(valid_proof.trace_info().width(), SEAL_TRACE_WIDTH);
+        assert_eq!(valid_proof.trace_info().length(), SEAL_TRACE_LEN);
+
+        // Proof wire prefix: [main_w (u8), aux_w (u8), aux_rands (u8), log2_len (u8), meta_len (u16 LE), meta...]
+        let mut wrong_width = valid_bytes.clone();
+        wrong_width[0] = (SEAL_TRACE_WIDTH + 1) as u8;
+        assert!(Proof::from_bytes(&wrong_width).is_ok());
+        assert!(verify_storage_seal_stark(&wrong_width, &pi).is_err());
+
+        let mut wrong_len = valid_bytes.clone();
+        wrong_len[3] += 1;
+        assert!(Proof::from_bytes(&wrong_len).is_ok());
+        assert!(verify_storage_seal_stark(&wrong_len, &pi).is_err());
+
+        let mut multi_seg = valid_bytes.clone();
+        multi_seg[1] = 1;
+        multi_seg[2] = 1;
+        assert!(verify_storage_seal_stark(&multi_seg, &pi).is_err());
+
+        let mut with_meta = Vec::with_capacity(valid_bytes.len() + 1);
+        with_meta.extend_from_slice(&valid_bytes[..4]);
+        with_meta.extend_from_slice(&1u16.to_le_bytes());
+        with_meta.push(0xAA);
+        with_meta.extend_from_slice(&valid_bytes[6..]);
+        assert!(Proof::from_bytes(&with_meta).is_ok());
+        assert!(verify_storage_seal_stark(&with_meta, &pi).is_err());
+
+        // [ZK-01] Malformed field_modulus_bytes (len >= 15 would panic Context::to_elements)
+        // TraceInfo is bytes 0..6, then byte 6 is num_modulus_bytes (8 for Goldilocks), bytes 7..15 are modulus.
+        assert_eq!(valid_bytes[6], 8);
+        let mut bad_mod = Vec::with_capacity(valid_bytes.len() + 12);
+        bad_mod.extend_from_slice(&valid_bytes[..6]);
+        bad_mod.push(20);
+        bad_mod.extend_from_slice(&[0x55u8; 20]);
+        bad_mod.extend_from_slice(&valid_bytes[15..]);
+        assert!(Proof::from_bytes(&bad_mod).is_ok());
+        assert!(verify_storage_seal_stark(&bad_mod, &pi).is_err());
+
+        // [ZK-01] num_unique_queries == 0
+        let mut zero_q = valid_proof.clone();
+        zero_q.num_unique_queries = 0;
+        let zero_q_bytes = zero_q.to_bytes();
+        assert!(Proof::from_bytes(&zero_q_bytes).is_ok());
+        assert!(verify_storage_seal_stark(&zero_q_bytes, &pi).is_err());
+
+        // [ZK-01] Overflowing fri_proof.num_partitions (>= 64 would overflow 2usize.pow)
+        let mut bad_parts = valid_bytes.clone();
+        let part_idx = bad_parts.len() - 9;
+        bad_parts[part_idx] = 64;
+        assert!(Proof::from_bytes(&bad_parts).is_ok());
+        assert!(verify_storage_seal_stark(&bad_parts, &pi).is_err());
+
+        // [ZK-01] Malformed ood_frame (default / wrong frame_size != 2 would panic OodFrame::parse)
+        let mut bad_ood = valid_proof.clone();
+        bad_ood.ood_frame = Default::default();
+        let bad_ood_bytes = bad_ood.to_bytes();
+        assert!(Proof::from_bytes(&bad_ood_bytes).is_ok());
+        assert!(verify_storage_seal_stark(&bad_ood_bytes, &pi).is_err());
     }
 }

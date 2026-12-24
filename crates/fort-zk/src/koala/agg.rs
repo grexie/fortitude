@@ -1429,6 +1429,18 @@ fn build_leaf_agg_circuit(
         vis.push(vi);
         ops_all.push(ops);
     }
+    // [ZK-02] Enforce `nf0 != nf1` inside the L1 recursive circuit for every aggregated leaf
+    // using an exact zero-soundness-error private inverse witness: `sum_k (nf0[k] - nf1[k]) * w[k] == 1`.
+    for vi in &vis {
+        let inv_w = cb.alloc_private_input_array::<8>("nf_diff_inv");
+        let d0 = cb.sub(vi.air_public_targets[8], vi.air_public_targets[16]);
+        let mut acc = cb.mul(d0, inv_w[0]);
+        for k in 1..8 {
+            let diff = cb.sub(vi.air_public_targets[8 + k], vi.air_public_targets[16 + k]);
+            acc = cb.mul_add(diff, inv_w[k], acc);
+        }
+        constrain_target_const(&mut cb, acc, F::ONE);
+    }
     let root = hash_node_circuit(&mut cb, &digests, arity);
     let cnt = cb.define_const(Challenge::from(F::from_u32(arity as u32)));
     let mut exp: Vec<_> = root.into_iter().map(StatementExport::Base).collect();
@@ -1538,6 +1550,15 @@ fn run_leaf_traces(
         let (pi, pr) = vi.pack_values(pvs, lp, &Some(prep_vk.commitment.clone()));
         pis.extend(pi);
         privs.extend(pr);
+    }
+    // [ZK-02] Provide exact inverse witnesses proving `nf0 != nf1` for every leaf in the chunk.
+    for (idx, (_, pvs)) in chunk.iter().enumerate() {
+        let mut inv_w = [Challenge::ZERO; 8];
+        let Some(k) = (0..8).find(|&k| pvs[8 + k] != pvs[16 + k]) else {
+            bail!("leaf {idx} has duplicate nullifiers (nf0 == nf1)");
+        };
+        inv_w[k] = Challenge::from((pvs[8 + k] - pvs[16 + k]).inverse());
+        privs.extend(inv_w);
     }
     let mut runner = circ.runner();
     runner.set_public_inputs(&pis).map_err(|e| anyhow::anyhow!("L1 pub: {e:?}"))?;
@@ -1939,6 +1960,10 @@ pub fn aggregate_koala_batch(
     let air = FortV05KoalaAir;
     let prep_vk = koala_leaf_preprocessed_vk();
     for (i, (raw, pub_in)) in leaves.iter().enumerate() {
+        ensure!(
+            pub_in.nf0 != pub_in.nf1,
+            "leaf {i} has duplicate nullifiers (nf0 == nf1)"
+        );
         let lp = decode_koala_leaf_proof(raw)
             .map_err(|e| anyhow::anyhow!("leaf {i} decode failed: {e}"))?;
         let pvs = pub_in.to_felts();
@@ -2462,5 +2487,71 @@ mod descriptor_audit_tests {
             [0u8; 32]
         )
         .is_err());
+    }
+
+    #[test]
+    fn zk02_rejects_duplicate_nullifiers_in_aggregator_and_l1_circuit_and_preserves_l1_deg() {
+        let (pf0, p0) = make_bench_leaf_pair(0x21, false).unwrap();
+        let (pf1, p1) = make_bench_leaf_pair(0x22, true).unwrap();
+
+        // 1. aggregate_koala_batch rejects pub_in.nf0 == pub_in.nf1 immediately.
+        let mut dup_p1 = p1.clone();
+        dup_p1.nf1 = dup_p1.nf0;
+        assert!(aggregate_koala_batch(
+            4314,
+            BatchTreeShape::Compact2,
+            &[(&pf0, &p0), (&pf1, &dup_p1)],
+            [0x11; 32],
+            [0x22; 32]
+        )
+        .is_err());
+
+        // 2. Even bypassing aggregate_koala_batch, the L1 recursive circuit itself enforces nf0 != nf1
+        //    and cannot be satisfied by any private inverse witness when nf0 == nf1.
+        let lp0 = decode_koala_leaf_proof(&pf0).unwrap();
+        let lp1 = decode_koala_leaf_proof(&pf1).unwrap();
+        let (circ, _schema, vis, ops) = build_leaf_agg_circuit(4314, 2, &lp0).unwrap();
+        let chunk = [(lp0, p0.to_felts()), (lp1, dup_p1.to_felts())];
+        assert!(run_leaf_traces(4314, &circ, &vis, &ops, &chunk).is_err());
+
+        // Manually feed arbitrary private inverse witness for the duplicate-nullifier leaf:
+        // circuit runner MUST reject because `sum_k (nf0[k] - nf1[k]) * w[k] == 0 != 1`.
+        let prep_vk = koala_leaf_preprocessed_vk();
+        let mut pis = Vec::new();
+        let mut privs = Vec::new();
+        for (vi, (lp, pvs)) in vis.iter().zip(chunk.iter()) {
+            let (pi, pr) = vi.pack_values(pvs, lp, &Some(prep_vk.commitment.clone()));
+            pis.extend(pi);
+            privs.extend(pr);
+        }
+        // Valid witness for leaf 0, arbitrary witness for leaf 1 (where nf0 == nf1).
+        let pvs0 = p0.to_felts();
+        let mut inv0 = [Challenge::ZERO; 8];
+        let k0 = (0..8).find(|&k| pvs0[8 + k] != pvs0[16 + k]).unwrap();
+        inv0[k0] = Challenge::from((pvs0[8 + k0] - pvs0[16 + k0]).inverse());
+        privs.extend(inv0);
+        privs.extend([Challenge::ONE; 8]);
+        let mut runner = circ.runner();
+        runner.set_public_inputs(&pis).unwrap();
+        runner.set_private_inputs(&privs).unwrap();
+        assert!(
+            runner.run().is_err(),
+            "L1 circuit must fail satisfaction when nf0 == nf1 regardless of private witness"
+        );
+
+        // 3. Verify L1_quat trace degree remains <= 16 (no FRI degree regression!).
+        let st1 = prepare_l1_quat(4314, &chunk[0].0).unwrap();
+        let l1_max_deg = st1
+            .verifier
+            .relation()
+            .trace_degree_bits()
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            l1_max_deg, 16,
+            "L1_quat max trace degree regressed from 16 to {l1_max_deg}"
+        );
     }
 }

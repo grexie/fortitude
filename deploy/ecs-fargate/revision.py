@@ -38,7 +38,9 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
                any(not item.strip() for item in v.split(",")) for v in (peers, roster)):
             raise ValueError("expected three peers and three pinned identities")
         env = {k: v for k, v in env.items() if k in {
-            "AWS_REGION", "FORT_ARCHIVE_S3_BUCKET", "FORT_ARCHIVE_S3_PREFIX", "RUST_LOG"}}
+            "AWS_REGION", "FORT_ARCHIVE_S3_BUCKET", "FORT_ARCHIVE_S3_PREFIX", "RUST_LOG",
+            "FORT_RPC_API_KEY_HASHES", "FORT_RPC_API_KEY_RPS",
+            "FORT_RPC_API_KEY_MAX_INFLIGHT", "FORT_RPC_API_KEY_MAX_WS"}}
         env.update(FORT_TRUSTED_VALIDATORS=roster, FORT_BOOTSTRAP_PEERS=peers)
         out = {k: out[k] for k in ("networkMode", "requiresCompatibilities", "cpu", "memory",
                                     "runtimePlatform", "executionRoleArn")}
@@ -82,6 +84,8 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
             cmd[cmd.index("--rpc-requests-per-second")+1] = "40"
         else:
             cmd.extend(["--rpc-requests-per-second", "40"])
+    # Never propagate plaintext RPC API keys in ECS task definitions (`[DEPLOY-01]`).
+    env.pop("FORT_RPC_API_KEYS", None)
     env["FORT_IMAGE_DIGEST"] = image.split("@")[1]
     c.update(command=cmd, image=image, environment=[dict(name=k, value=v) for k,v in env.items()])
     return out

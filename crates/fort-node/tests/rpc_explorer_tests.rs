@@ -495,3 +495,515 @@ async fn websocket_jsonrpc_subscriptions_and_legacy_compat() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn audit_v052_rpc_security_hardening_end_to_end() {
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.protocol_schedule = ProtocolSchedule {
+        base: ProtocolParams::v1_devnet(),
+        upgrades: vec![],
+        local_upgrade_signal: None,
+    };
+    let node = FortNode::new(
+        cfg,
+        Arc::new(MemoryStateProvider::new()),
+        FortVm::with_defaults().unwrap(),
+    );
+    let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    node.credit_genesis_account(alice.address(), 10_000_000_000_000)
+        .unwrap();
+
+    // Produce 10 unfinalized blocks (finalized_height == 0 when trusted_validators has >1 or none finalized)
+    // Note: devnet_default auto-finalizes when trusted_validators.len() <= 1, so let's also test an explicit
+    // unfinalized node separately below. Here produce 10 blocks for range & witness tests.
+    for nonce in 0..10u64 {
+        let tx_body = TxBody {
+            chain_id: node.chain_id(),
+            gas_limit: 50_000,
+            gas_price: 20,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Public(PublicTxBody {
+                sender: Some(alice.address()),
+                nonce,
+                to: Some(bob.address()),
+                value: 10,
+                data: vec![],
+            }),
+        };
+        let env = TxEnvelope::sign_public(tx_body, &alice).unwrap();
+        node.submit_tx(env).unwrap();
+        node.produce_block_now().await.unwrap();
+    }
+
+    let partner_secret = "fort_rk_v052_audit_partner_secret_1234567890";
+    let partner_hash = format!(
+        "auditor:{}",
+        hex::encode(sha3_256(partner_secret.as_bytes()))
+    );
+    let srv = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig {
+            max_burst_per_client: 6,
+            burst_window_ms: 60_000,
+            allowed_api_key_hashes: vec![partner_hash],
+            api_key_max_burst_per_key: 500,
+            api_key_max_batch_size: 64,
+            public_max_batch_size: 16,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}", srv.local_addr());
+    let partner_hdr = [("x-api-key", partner_secret)];
+
+    // [RPC-10]: `?api_key=` on regular HTTP MUST NOT elevate to partner tier!
+    let (st, hdrs, _) = http_req(
+        Method::GET,
+        &format!("{base}/status?api_key={partner_secret}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs["x-ratelimit-tier"], "public");
+
+    // [RPC-02]: GET /blocks defaults to include_witnesses = false
+    let (st, _, blocks_default) = http_req(
+        Method::GET,
+        &format!("{base}/blocks?from=1&to=2"),
+        &partner_hdr,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(blocks_default["count"], 2);
+    assert!(blocks_default["blocks"][0]["witnesses"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // [RPC-02]: witnesses=true rejected for > 8 blocks on GET /blocks and fort_getBlocks
+    let (st, _, _) = http_req(
+        Method::GET,
+        &format!("{base}/blocks?from=1&to=9&witnesses=true"),
+        &partner_hdr,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, rpc_blocks_err) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &partner_hdr,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "fort_getBlocks",
+            "params": [1, 9, true]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rpc_blocks_err["error"]["code"], -32602);
+
+    // [RPC-02] / [RPC-04]: fort_getLogs with unknown blockHash returns JSON-RPC error -32000 (NOT [])
+    let missing_hash = format!("0x{}", "fe".repeat(32));
+    let (st, _, logs_err) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &partner_hdr,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "fort_getLogs",
+            "params": [{ "blockHash": missing_hash }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(logs_err["error"]["code"], -32000);
+    assert!(logs_err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("block not found"));
+
+    // [RPC-08]: topics[1..] rejected with -32602; empty address: [] matches none
+    let topic_hex = format!("0x{}", "ab".repeat(32));
+    let (st, _, topic_err) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &partner_hdr,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "fort_getLogs",
+            "params": [{ "from_block": 1, "to_block": 2, "topics": [null, topic_hex] }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(topic_err["error"]["code"], -32602);
+
+    let (st, _, empty_addr_logs) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &partner_hdr,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "fort_getLogs",
+            "params": [{ "from_block": 1, "to_block": 2, "address": [] }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(empty_addr_logs["result"], json!([]));
+
+    // [NODE-01]: POST /upgrade-vote rejected with 403 when trusted_validators is empty
+    let (st, _, _) = http_req(
+        Method::POST,
+        &format!("{base}/upgrade-vote"),
+        &partner_hdr,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // [RPC-04]: JSON-RPC batching charges weighted permits (4 per heavy method) and returns -32029 on exhaustion.
+    // Public client already used 1 of 6 permits above -> 5 remaining.
+    // Batch of 2 heavy `fort_getLogs` calls needs 4 + 4 = 8 permits: first succeeds (uses 4, total 5), second gets -32029!
+    let (st, _, batch_rl) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &[],
+        Some(json!([
+            { "jsonrpc": "2.0", "id": 10, "method": "fort_getLogs", "params": [{ "from_block": 1, "to_block": 1 }] },
+            { "jsonrpc": "2.0", "id": 11, "method": "fort_getLogs", "params": [{ "from_block": 1, "to_block": 1 }] }
+        ])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = batch_rl.as_array().unwrap();
+    assert!(arr[0]["result"].is_array());
+    assert_eq!(arr[1]["error"]["code"], -32029);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_v052_ws_rate_limit_witness_cap_and_dedup() {
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.protocol_schedule = ProtocolSchedule {
+        base: ProtocolParams::v1_devnet(),
+        upgrades: vec![],
+        local_upgrade_signal: None,
+    };
+    let node = FortNode::new(
+        cfg,
+        Arc::new(MemoryStateProvider::new()),
+        FortVm::with_defaults().unwrap(),
+    );
+    let srv = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig {
+            // 1 permit for WS upgrade + 4 inline calls = 5 total, 5th inline call must return -32029!
+            max_burst_per_client: 5,
+            burst_window_ms: 60_000,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let ws_url = format!("ws://{}/ws?mode=rpc", srv.local_addr());
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // [RPC-03]: Non-partner `newBlocks` with `include_witnesses: true` must be rejected (-32602)
+    ws.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":1,"method":"fort_subscribe","params":["newBlocks", {"include_witnesses": true}]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let r1: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(r1["error"]["code"], -32602);
+
+    // [RPC-03]: First `newBlocks` (without witnesses) succeeds; second `newBlocks` is capped to 1 (-32000)
+    ws.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":2,"method":"fort_subscribe","params":["newBlocks"]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let r2: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(r2["result"].is_string());
+
+    ws.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":3,"method":"fort_subscribe","params":["newBlocks"]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let r3: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(r3["error"]["code"], -32000);
+
+    // [RPC-03]: Identical `newHeads` subscriptions deduplicate to same sub_id, and identical `logs` deduplicate too!
+    ws.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":4,"method":"fort_subscribe","params":["newHeads"]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let r4: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let head_id = r4["result"].as_str().unwrap().to_string();
+
+    // [RPC-01]: Next inline RPC call exceeds burst budget of 5 -> must return -32029!
+    ws.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":5,"method":"fort_chainId","params":[]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let r5: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(r5["error"]["code"], -32029);
+
+    // [RPC-01]: Invalid JSON and fort_unsubscribe are ALSO metered and return -32029 when budget is exhausted!
+    ws.send(Message::Text("{not valid json".into())).await.unwrap();
+    let r6: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(r6["error"]["code"], -32029);
+
+    ws.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":7,"method":"fort_unsubscribe","params":[head_id.as_str()]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let r7: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(r7["error"]["code"], -32029);
+    assert!(!head_id.is_empty());
+
+    srv.shutdown().await;
+
+    // [RPC-03]: Separate WS connection verifies identical `logs` subscriptions deduplicate to same sub_id
+    let srv2 = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig::default(),
+    )
+    .await
+    .unwrap();
+    let (mut ws2, _) = tokio_tungstenite::connect_async(&format!("ws://{}/ws?mode=rpc", srv2.local_addr()))
+        .await
+        .unwrap();
+    ws2.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":1,"method":"fort_subscribe","params":["logs", {"event": "Transfer"}]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let l1: Value = serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    ws2.send(Message::Text(
+        json!({"jsonrpc":"2.0","id":2,"method":"fort_subscribe","params":["logs", {"event": "Transfer"}]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let l2: Value = serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(l1["result"], l2["result"]);
+    srv2.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_v052_rpc06_finalized_tag_and_sync02_relay_hex() {
+    // Configure 3 trusted validators so block 1 is produced WITHOUT auto-finalization (finalized_height == 0).
+    let v1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let v2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let v3 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.validator_key = v1.clone();
+    cfg.trusted_validators = vec![v1.address(), v2.address(), v3.address()];
+    cfg.protocol_schedule = ProtocolSchedule {
+        base: ProtocolParams::v1_devnet(),
+        upgrades: vec![],
+        local_upgrade_signal: None,
+    };
+    let node = FortNode::new(
+        cfg,
+        Arc::new(MemoryStateProvider::new()),
+        FortVm::with_defaults().unwrap(),
+    );
+    let _blk1 = node.produce_block_now().await.unwrap();
+    assert_eq!(node.latest_height(), 1);
+    assert_eq!(node.finalized_height(), 0);
+
+    // [NODE-01]: record_readiness_vote returns Ok(true) once, then Ok(false) on duplicate
+    let vote = fort_node::SignedReadinessVote::sign(node.chain_id(), 9, 1, &v1).unwrap();
+    assert_eq!(node.record_readiness_vote(vote.clone()).unwrap(), true);
+    assert_eq!(node.record_readiness_vote(vote).unwrap(), false);
+
+    let srv = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig::default(),
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}", srv.local_addr());
+
+    // [RPC-06]: "finalized" and "safe" MUST return null / 404 when finalized_height == 0 (never latest!)
+    let (st, _, fin_rpc) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "fort_getBlockByNumber",
+            "params": ["finalized", false]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(fin_rpc["result"].is_null());
+
+    let (st, _, _) = http_req(Method::GET, &format!("{base}/block/safe"), &[], None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // [RPC-06]: `from=finalized` when finalized_height == 0 MUST return empty `[]` across GET /blocks, fort_getBlocks, GET /logs, fort_getLogs!
+    let (st, _, rest_blks) = http_req(
+        Method::GET,
+        &format!("{base}/blocks?from=finalized&to=latest"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rest_blks["blocks"], json!([]));
+
+    let (st, _, rpc_blks) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "fort_getBlocks",
+            "params": ["finalized", "latest"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rpc_blks["result"], json!([]));
+
+    let (st, _, rest_logs) = http_req(
+        Method::GET,
+        &format!("{base}/logs?from_block=finalized&to_block=latest"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rest_logs["logs"], json!([]));
+
+    let (st, _, rpc_logs) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "fort_getLogs",
+            "params": [{ "from_block": "finalized", "to_block": "latest" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rpc_logs["result"], json!([]));
+
+    srv.shutdown().await;
+
+    // [SYNC-02]: /sync/tx relayed response returns 64-char hex string (NOT byte array)
+    let mut leader_cfg = NodeConfig::devnet_default().unwrap();
+    leader_cfg.protocol_schedule = ProtocolSchedule {
+        base: ProtocolParams::v1_devnet(),
+        upgrades: vec![],
+        local_upgrade_signal: None,
+    };
+    let leader = FortNode::new(
+        leader_cfg.clone(),
+        Arc::new(MemoryStateProvider::new()),
+        FortVm::with_defaults().unwrap(),
+    );
+    let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    leader
+        .credit_genesis_account(alice.address(), 1_000_000_000_000)
+        .unwrap();
+    let leader_sync = fort_node::start_sync_server(leader.clone(), "127.0.0.1:0".parse().unwrap(), 32)
+        .await
+        .unwrap();
+
+    let replica = FortNode::new(
+        leader_cfg,
+        Arc::new(MemoryStateProvider::new()),
+        FortVm::with_defaults().unwrap(),
+    );
+    replica
+        .credit_genesis_account(alice.address(), 1_000_000_000_000)
+        .unwrap();
+    let replica_sync = fort_node::start_sync_server_with_upstream(
+        replica.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        32,
+        vec![format!("http://{}", leader_sync.local_addr())],
+    )
+    .await
+    .unwrap();
+
+    let tx = TxEnvelope::sign_public(
+        TxBody {
+            chain_id: leader.chain_id(),
+            gas_limit: 50_000,
+            gas_price: 20,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Public(PublicTxBody {
+                sender: Some(alice.address()),
+                nonce: 0,
+                to: Some(bob.address()),
+                value: 42,
+                data: vec![],
+            }),
+        },
+        &alice,
+    )
+    .unwrap();
+    let expected_hash = hex::encode(tx.tx_hash());
+    let (st, _, resp) = http_req(
+        Method::POST,
+        &format!("http://{}/sync/tx", replica_sync.local_addr()),
+        &[],
+        Some(serde_json::to_value(&tx).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(resp["relayed"], true);
+    assert_eq!(resp["tx_hash"].as_str(), Some(expected_hash.as_str()));
+
+    replica_sync.shutdown().await;
+    leader_sync.shutdown().await;
+}

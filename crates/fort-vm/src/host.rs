@@ -22,6 +22,13 @@ pub const MAX_PUBKEY_BYTES: usize = 4_096;
 pub const MAX_SIG_BYTES: usize = 20_000;
 pub const MAX_MEMO_BYTES: usize = 64;
 
+/// Deterministic per-byte host copy fuel charged for Component-Model `Vec<u8>` arguments
+/// before any non-trapping early return (`[VM-02]`).
+#[inline]
+fn host_copy_fuel(total_bytes: usize) -> u64 {
+    (total_bytes as u64).div_ceil(32).saturating_mul(16)
+}
+
 /// Storage interface mode imported by a compiled contract component (`[VM-C02]`).
 /// Cross-mode `delegate-call` (`Kv` <-> `Slots`) is deterministically rejected to prevent
 /// storage namespace and EIP-2200 journal corruption.
@@ -287,7 +294,27 @@ impl HostExtension for FortHostExtension {
                     Vec<u8>,
                 )|
                       -> wasmtime::Result<(bool,)> {
-                    consume_host_fuel(&mut store, pf.verify_note_commitment)?;
+                    if cm.len() > 32
+                        || val_le.len() > 16
+                        || stealth.len() > 32
+                        || asset.len() > 32
+                        || blinding.len() > 32
+                    {
+                        return Err(wasmtime::Error::msg(
+                            "verify-note-commitment input exceeds host size limits",
+                        ));
+                    }
+                    let total_bytes = cm
+                        .len()
+                        .saturating_add(val_le.len())
+                        .saturating_add(stealth.len())
+                        .saturating_add(asset.len())
+                        .saturating_add(blinding.len());
+                    consume_host_fuel(
+                        &mut store,
+                        pf.verify_note_commitment
+                            .saturating_add(host_copy_fuel(total_bytes)),
+                    )?;
                     let ok = (|| -> Option<bool> {
                         let cm_arr: [u8; 32] = cm.try_into().ok()?;
                         let val = u128::from_le_bytes(val_le.try_into().ok()?);
@@ -348,7 +375,17 @@ impl HostExtension for FortHostExtension {
                             "poseidon2-compress requires protocol version >= 8 (FIP-114 Level 1)",
                         ));
                     }
-                    consume_host_fuel(&mut store, pf.poseidon2_compress_cost())?;
+                    if left.len() > 32 || right.len() > 32 {
+                        return Err(wasmtime::Error::msg(
+                            "poseidon2-compress input exceeds 32-byte host size limit",
+                        ));
+                    }
+                    let total_bytes = left.len().saturating_add(right.len());
+                    consume_host_fuel(
+                        &mut store,
+                        pf.poseidon2_compress_cost()
+                            .saturating_add(host_copy_fuel(total_bytes)),
+                    )?;
                     let Ok(l) = <[u8; 32]>::try_from(left) else {
                         return Ok((Err("left must be 32 bytes".to_string()),));
                     };
@@ -379,17 +416,26 @@ impl HostExtension for FortHostExtension {
                             "verify-stark requires protocol version >= 8 (FIP-114 Level 1)",
                         ));
                     }
-                    // Validate `verifier_id` length BEFORE charging extra work or verifying (`[VM-L01]`).
-                    if verifier_id.len() != 32 {
-                        consume_host_fuel(&mut store, 50)?;
-                        return Ok((false,));
-                    }
-                    if proof.len() > MAX_STARK_PROOF_BYTES
+                    // Enforce hard input caps BEFORE any non-trapping early return (`[VM-02]`).
+                    if verifier_id.len() > 32
+                        || proof.len() > MAX_STARK_PROOF_BYTES
                         || public_inputs.len() > MAX_CRYPTO_INPUT_BYTES
                     {
                         return Err(wasmtime::Error::msg(
                             "verify-stark input exceeds host size limits",
                         ));
+                    }
+                    let total_bytes = verifier_id
+                        .len()
+                        .saturating_add(proof.len())
+                        .saturating_add(public_inputs.len());
+                    // Charge copy fuel proportional to total lifted byte length before returning (`[VM-02]`).
+                    if verifier_id.len() != 32 {
+                        consume_host_fuel(
+                            &mut store,
+                            50u64.saturating_add(host_copy_fuel(total_bytes)),
+                        )?;
+                        return Ok((false,));
                     }
                     let fuel = pf.verify_stark_cost(proof.len().saturating_add(public_inputs.len()));
                     consume_host_fuel(&mut store, fuel)?;
@@ -496,17 +542,25 @@ impl HostExtension for FortHostExtension {
                     Vec<u8>,
                 )|
                       -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
-                    consume_host_fuel(&mut store, sf.emit_note_cost)?;
-                    if recipient_ek.len() > MAX_PUBKEY_BYTES {
-                        return Ok((Err("recipient_ek exceeds max size".to_string()),));
+                    if recipient_ek.len() > MAX_PUBKEY_BYTES
+                        || spend_pk_bytes.len() > 32
+                        || value_le.len() > 16
+                        || memo.len() > MAX_MEMO_BYTES
+                    {
+                        return Err(wasmtime::Error::msg(
+                            "emit-shielded-output input exceeds host size limits",
+                        ));
                     }
-                    if memo.len() > MAX_MEMO_BYTES {
-                        return Ok((Err(format!(
-                            "memo length {} exceeds max {}",
-                            memo.len(),
-                            MAX_MEMO_BYTES
-                        )),));
-                    }
+                    let total_bytes = recipient_ek
+                        .len()
+                        .saturating_add(spend_pk_bytes.len())
+                        .saturating_add(value_le.len())
+                        .saturating_add(memo.len());
+                    consume_host_fuel(
+                        &mut store,
+                        sf.emit_note_cost
+                            .saturating_add(host_copy_fuel(total_bytes)),
+                    )?;
                     let Ok(spend_pk) = <[u8; 32]>::try_from(spend_pk_bytes) else {
                         return Ok((Err("spend_pk must be 32 bytes".to_string()),));
                     };
@@ -609,20 +663,19 @@ impl HostExtension for FortHostExtension {
                                 "delegate-call requires protocol version >= 8 (FIP-1967)",
                             ));
                         }
-                        let payload_fuel = (payload.len().min(MAX_DELEGATE_PAYLOAD_BYTES) as u64)
-                            .div_ceil(32)
-                            .saturating_mul(16);
+                        if impl_addr_bytes.len() > 32 || payload.len() > MAX_DELEGATE_PAYLOAD_BYTES
+                        {
+                            return Err(wasmtime::Error::msg(
+                                "delegate-call input exceeds host size limits",
+                            ));
+                        }
+                        let total_bytes =
+                            impl_addr_bytes.len().saturating_add(payload.len());
                         consume_host_fuel(
                             &mut store,
-                            pf.delegate_call_base.saturating_add(payload_fuel),
+                            pf.delegate_call_base
+                                .saturating_add(host_copy_fuel(total_bytes)),
                         )?;
-                        if payload.len() > MAX_DELEGATE_PAYLOAD_BYTES {
-                            return Ok((Err(format!(
-                                "delegate-call payload {} exceeds limit {}",
-                                payload.len(),
-                                MAX_DELEGATE_PAYLOAD_BYTES
-                            )),));
-                        }
                         let Ok(impl_raw) = <[u8; 32]>::try_from(impl_addr_bytes) else {
                             return Ok((Err("impl_addr must be 32 bytes".to_string()),));
                         };
@@ -651,12 +704,12 @@ impl HostExtension for FortHostExtension {
                                 .data()
                                 .get_extension::<ContractCallState>()
                                 .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
-                            if let AccessScope::Restricted { reads, writes } =
-                                st.overlay.access_scope()
+                            if let AccessScope::Restricted {
+                                delegate_targets, ..
+                            } = st.overlay.access_scope()
                             {
                                 if impl_addr != ctx.contract_address
-                                    && !reads.contains(impl_addr.as_bytes().as_slice())
-                                    && !writes.contains(impl_addr.as_bytes().as_slice())
+                                    && !delegate_targets.contains(&impl_addr)
                                 {
                                     return Ok((Err(
                                         "delegate-call target impl_addr not declared in restricted AccessScope"

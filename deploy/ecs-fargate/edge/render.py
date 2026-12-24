@@ -14,13 +14,19 @@ def origin(address):
     return host.lower(), int(port)
 
 
-def render(origins, trusted=(), tls=False):
+def render(origins, trusted=(), tls=False, partner_key_hashes_file=None):
     servers = [origin(value) for value in origins]
     if len(set(servers)) != 3 or len(servers) != 3:
         raise ValueError("three unique origins required, faucet writer first")
     proxies = [ipaddress.ip_network(n) for n in trusted]
     if any(not n.prefixlen for n in proxies):
         raise ValueError("unrestricted proxy trust")
+    if partner_key_hashes_file is not None:
+        if not partner_key_hashes_file or any(
+            ch.isspace() or ch in "(),'\"\r\n;"
+            for ch in partner_key_hashes_file
+        ):
+            raise ValueError("invalid partner key hashes map path")
     conf = """global
     maxconn 2048
     hard-stop-after 60s
@@ -59,11 +65,19 @@ frontend rpc
     http-request set-header X-Forwarded-For %[var(txn.client)]
     stick-table type ipv6 size 100k expire 30s store http_req_rate(1s)
     http-request track-sc0 var(txn.client)
-    acl has_api_key req.hdr(X-API-Key) -m found
-    acl has_bearer req.hdr(Authorization) -m beg -i Bearer
-    http-request return status 429 content-type application/json string '{"error":"rate_limited"}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if !has_api_key !has_bearer { sc_http_req_rate(0) gt 120 }
-    http-request return status 429 content-type application/json string '{"error":"rate_limited"}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if { sc_http_req_rate(0) gt 600 }
-    http-request return status 204 hdr Access-Control-Allow-Origin '*' hdr Access-Control-Allow-Methods 'GET, POST, OPTIONS' hdr Access-Control-Allow-Headers 'Content-Type, X-API-Key, Authorization' hdr Cache-Control no-store if { method OPTIONS }
+"""
+    if partner_key_hashes_file:
+        conf += f"""    http-request set-var(txn.api_key) req.hdr(X-API-Key) if {{ req.hdr(X-API-Key) -m found }}
+    http-request set-var(txn.api_key) req.hdr(Authorization),regsub('^Bearer\\s+','',i) if !{{ var(txn.api_key) -m found }} {{ req.hdr(Authorization) -m beg -i 'Bearer ' }}
+    acl valid_partner_key var(txn.api_key),sha2(256),hex,lower,map_str({partner_key_hashes_file}) -m found
+    http-request return status 429 content-type application/json string '{{"error":"rate_limited"}}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if !valid_partner_key {{ sc_http_req_rate(0) gt 120 }}
+    http-request return status 429 content-type application/json string '{{"error":"rate_limited"}}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if valid_partner_key {{ sc_http_req_rate(0) gt 600 }}
+"""
+    else:
+        # Never elevate rate limits based on unauthenticated X-API-Key / Authorization header presence (`[EDGE-01]`).
+        conf += """    http-request return status 429 content-type application/json string '{"error":"rate_limited"}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if { sc_http_req_rate(0) gt 120 }
+"""
+    conf += """    http-request return status 204 hdr Access-Control-Allow-Origin '*' hdr Access-Control-Allow-Methods 'GET, POST, OPTIONS' hdr Access-Control-Allow-Headers 'Content-Type, X-API-Key, Authorization' hdr Cache-Control no-store if { method OPTIONS }
     http-request return status 503 content-type application/json string '{"error":"reader_quorum_unavailable"}' hdr Access-Control-Allow-Origin '*' hdr Cache-Control no-store if { path /readyz } { nbsrv(pool) lt 2 }
     http-request return status 200 content-type application/json string '{"ok":true}' if { path /readyz }
     # Also decorate proxy-generated failures during a connection race.
@@ -102,5 +116,10 @@ if __name__ == "__main__":
     parser.add_argument("origins", nargs=3, help="host:port in writer, reader, reader order")
     parser.add_argument("--trusted-ingress", action="append", default=[])
     parser.add_argument("--tls", action="store_true", help="require verified TLS to a stable origin")
+    parser.add_argument(
+        "--partner-key-hashes-file",
+        default=None,
+        help="optional HAProxy map file of lowercase SHA-256 partner key digests for validated 600 RPS tier",
+    )
     args = parser.parse_args()
-    print(render(args.origins, args.trusted_ingress, args.tls))
+    print(render(args.origins, args.trusted_ingress, args.tls, args.partner_key_hashes_file))

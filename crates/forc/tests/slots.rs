@@ -153,6 +153,7 @@ async fn slot_linking_metering_and_atomicity() {
             AccessScope::Restricted {
                 reads: [key.to_vec()].into_iter().collect(),
                 writes: Default::default(),
+                delegate_targets: Default::default(),
             },
         )
         .await

@@ -261,4 +261,67 @@ mod tests {
         bad_disc_pi.disclosed_limbs[0] = BaseElement::new((u32::MAX as u64) + 1);
         assert!(verify_shielded_stark(&[1u8; 64], &bad_disc_pi).is_err());
     }
+
+    #[test]
+    fn zk01_shielded_stark_trace_info_panic_guard() {
+        let ten_fort = 10_000_000_000_000_000_000u128;
+        let (witness, pub_inputs) =
+            make_valid_fixture(ten_fort, false, 0, ten_fort - 100, 0, 100, 0, None);
+        let valid_bytes = prove_shielded_stark(&witness, &pub_inputs).unwrap();
+
+        let mut wrong_width = valid_bytes.clone();
+        wrong_width[0] = (TRACE_WIDTH + 1) as u8;
+        assert!(winterfell::Proof::from_bytes(&wrong_width).is_ok());
+        assert!(verify_shielded_stark(&wrong_width, &pub_inputs).is_err());
+
+        let mut wrong_len = valid_bytes.clone();
+        wrong_len[3] += 1;
+        assert!(winterfell::Proof::from_bytes(&wrong_len).is_ok());
+        assert!(verify_shielded_stark(&wrong_len, &pub_inputs).is_err());
+
+        let mut multi_seg = valid_bytes.clone();
+        multi_seg[1] = 1;
+        multi_seg[2] = 1;
+        assert!(verify_shielded_stark(&multi_seg, &pub_inputs).is_err());
+
+        let mut with_meta = Vec::with_capacity(valid_bytes.len() + 1);
+        with_meta.extend_from_slice(&valid_bytes[..4]);
+        with_meta.extend_from_slice(&1u16.to_le_bytes());
+        with_meta.push(0xBB);
+        with_meta.extend_from_slice(&valid_bytes[6..]);
+        assert!(winterfell::Proof::from_bytes(&with_meta).is_ok());
+        assert!(verify_shielded_stark(&with_meta, &pub_inputs).is_err());
+
+        // [ZK-01] Malformed field_modulus_bytes (len >= 15 would panic Context::to_elements)
+        assert_eq!(valid_bytes[6], 8);
+        let mut bad_mod = Vec::with_capacity(valid_bytes.len() + 12);
+        bad_mod.extend_from_slice(&valid_bytes[..6]);
+        bad_mod.push(20);
+        bad_mod.extend_from_slice(&[0x55u8; 20]);
+        bad_mod.extend_from_slice(&valid_bytes[15..]);
+        assert!(winterfell::Proof::from_bytes(&bad_mod).is_ok());
+        assert!(verify_shielded_stark(&bad_mod, &pub_inputs).is_err());
+
+        // [ZK-01] num_unique_queries == 0
+        let valid_proof = winterfell::Proof::from_bytes(&valid_bytes).unwrap();
+        let mut zero_q = valid_proof.clone();
+        zero_q.num_unique_queries = 0;
+        let zero_q_bytes = zero_q.to_bytes();
+        assert!(winterfell::Proof::from_bytes(&zero_q_bytes).is_ok());
+        assert!(verify_shielded_stark(&zero_q_bytes, &pub_inputs).is_err());
+
+        // [ZK-01] Overflowing fri_proof.num_partitions (>= 64 would overflow 2usize.pow)
+        let mut bad_parts = valid_bytes.clone();
+        let part_idx = bad_parts.len() - 9;
+        bad_parts[part_idx] = 64;
+        assert!(winterfell::Proof::from_bytes(&bad_parts).is_ok());
+        assert!(verify_shielded_stark(&bad_parts, &pub_inputs).is_err());
+
+        // [ZK-01] Malformed ood_frame (default / wrong frame_size != 2 would panic OodFrame::parse)
+        let mut bad_ood = valid_proof.clone();
+        bad_ood.ood_frame = Default::default();
+        let bad_ood_bytes = bad_ood.to_bytes();
+        assert!(winterfell::Proof::from_bytes(&bad_ood_bytes).is_ok());
+        assert!(verify_shielded_stark(&bad_ood_bytes, &pub_inputs).is_err());
+    }
 }

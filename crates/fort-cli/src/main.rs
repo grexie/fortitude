@@ -1561,6 +1561,27 @@ async fn main() -> Result<()> {
             };
 
             let rpc_srv = if role_norm == "rpc" || role_norm == "full" {
+                if !rpc_api_keys.is_empty() {
+                    if std::env::args()
+                        .any(|a| a == "--rpc-api-keys" || a.starts_with("--rpc-api-keys="))
+                    {
+                        tracing::warn!(
+                            "SECURITY WARNING: --rpc-api-keys was supplied via CLI argv (visible in process listings); use FORT_RPC_API_KEY_HASHES with SHA3-256 digests instead"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "DEPRECATION WARNING: plaintext FORT_RPC_API_KEYS is deprecated; migrate to FORT_RPC_API_KEY_HASHES with SHA3-256 digests"
+                        );
+                    }
+                }
+                let clamped_api_key_rps = rpc_api_key_rps.clamp(1, 5_000);
+                if clamped_api_key_rps != rpc_api_key_rps {
+                    tracing::warn!(
+                        requested = rpc_api_key_rps,
+                        clamped = clamped_api_key_rps,
+                        "clamped FORT_RPC_API_KEY_RPS into safe bounds 1..=5000"
+                    );
+                }
                 let r = start_rpc_server(
                     node.clone(),
                     bind,
@@ -1574,7 +1595,7 @@ async fn main() -> Result<()> {
                         } else { RpcQueueConfig::default().max_burst_per_client },
                         allowed_api_keys: rpc_api_keys,
                         allowed_api_key_hashes: rpc_api_key_hashes,
-                        api_key_max_burst_per_key: rpc_api_key_rps,
+                        api_key_max_burst_per_key: clamped_api_key_rps,
                         api_key_max_inflight_per_key: rpc_api_key_max_inflight,
                         api_key_max_ws_per_key: rpc_api_key_max_ws,
                         faucet: faucet_opt,

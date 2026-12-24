@@ -1,4 +1,4 @@
-"""Render an isolated Fortitude v0.5.1 (Chain 4314 default; 4080 optional) RPC origin stack. Never calls AWS or edits DNS."""
+"""Render an isolated Fortitude v0.5.2 (Chain 4314 default; 4080 optional) RPC origin stack. Never calls AWS or edits DNS."""
 import json
 from itertools import combinations
 
@@ -25,6 +25,10 @@ def template():
         params[name] = {"Type": "AWS::EC2::" + typ + "::Id"}
     params["Image"]["AllowedPattern"] = r"[^\s@]+@sha256:[0-9a-f]{64}"
     params["ChainId"] = {"Type": "String", "Default": "4314", "AllowedPattern": r"^[0-9]+$"}
+    params["RpcApiKeyHashes"] = {"Type": "String", "Default": ""}
+    params["RpcApiKeyRps"] = {"Type": "String", "Default": "500", "AllowedPattern": r"^[0-9]+$"}
+    params["RpcApiKeyMaxInflight"] = {"Type": "String", "Default": "64", "AllowedPattern": r"^[0-9]+$"}
+    params["RpcApiKeyMaxWs"] = {"Type": "String", "Default": "64", "AllowedPattern": r"^[0-9]+$"}
     rules = {}
     for name in ("Subnet", "FileSystem", "AccessPoint"):
         checks = [{"Assert": {"Fn::Not": [{"Fn::Equals": [ref(name + a), ref(name + b)]}]},
@@ -59,6 +63,10 @@ def template():
                "FORT_TRUSTED_PROXY_CIDRS": ref("TrustedProxyCidrs"),
                "FORT_BOOTSTRAP_PEERS": ref("Peers"), "FORT_TRUSTED_VALIDATORS": ref("Roster"),
                "FORT_ARCHIVE_S3_BUCKET": ref("ArchiveBucket"), "FORT_ARCHIVE_S3_PREFIX": ref("ArchivePrefix"),
+               "FORT_RPC_API_KEY_HASHES": ref("RpcApiKeyHashes"),
+               "FORT_RPC_API_KEY_RPS": ref("RpcApiKeyRps"),
+               "FORT_RPC_API_KEY_MAX_INFLIGHT": ref("RpcApiKeyMaxInflight"),
+               "FORT_RPC_API_KEY_MAX_WS": ref("RpcApiKeyMaxWs"),
                "AWS_REGION": ref("AWS::Region")}
         container = dict(Name="reader", Image=ref("Image"), Essential=True, User="65532:65532",
                          ReadonlyRootFilesystem=True,

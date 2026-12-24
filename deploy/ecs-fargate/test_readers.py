@@ -45,6 +45,33 @@ class ReaderTopology(unittest.TestCase):
         self.assertIn("verify required", cfg)
         self.assertIn("http_req_rate(1s)", cfg)
         self.assertIn("status 429", cfg)
+        # [EDGE-01]: No unauthenticated bare-header 600 RPS bypass; CORS retains Authorization.
+        self.assertNotIn("acl has_api_key", cfg)
+        self.assertNotIn("acl has_bearer", cfg)
+        self.assertNotIn("gt 600", cfg)
+        self.assertIn("Authorization", cfg)
+        cfg_partner = render(
+            endpoints,
+            ["192.0.2.4/32"],
+            tls=True,
+            partner_key_hashes_file="/etc/haproxy/partner-keys.map",
+        )
+        self.assertIn("map_str(/etc/haproxy/partner-keys.map)", cfg_partner)
+        self.assertIn("sha2(256),hex,lower", cfg_partner)
+        self.assertIn("valid_partner_key", cfg_partner)
+        for bad_map in [
+            "/bad path/keys.map",
+            "/etc/haproxy/keys.map)",
+            "/etc/haproxy/keys(1).map",
+            "/etc/haproxy/keys,bad.map",
+            "/etc/haproxy/keys'bad.map",
+            '/etc/haproxy/keys"bad.map',
+            "/etc/haproxy/keys;bad.map",
+            "/etc/haproxy/keys\n.map",
+            "/etc/haproxy/keys\r.map",
+        ]:
+            with self.assertRaises(ValueError):
+                render(endpoints, partner_key_hashes_file=bad_map)
         faucet = cfg.split("backend faucet\n")[-1]
         self.assertIn("server r1", faucet)
         self.assertNotIn("server r2", faucet)
@@ -89,10 +116,18 @@ class ReaderTopology(unittest.TestCase):
                           .replace('${FORT_TRUSTED_VALIDATORS}', 'x,y,z'))
         c, = task['containerDefinitions']
         c['secrets'] = [dict(name="FAUCET",valueFrom="private")]
+        c['environment'].append(dict(name="FORT_RPC_API_KEYS", value="leaked:plaintext"))
         image = "example.test/node@sha256:"+"f"*64
         arguments = (task, image, ["192.0.2.15/32"])
         r = revision(*arguments, "reader-2", "readonly")
         reader, = r["containerDefinitions"]
+        reader_env = {item["name"]: item["value"] for item in reader["environment"]}
+        self.assertIn("FORT_RPC_API_KEY_HASHES", reader_env)
+        self.assertEqual(reader_env["FORT_RPC_API_KEY_RPS"], "500")
+        self.assertEqual(reader_env["FORT_RPC_API_KEY_MAX_INFLIGHT"], "64")
+        self.assertEqual(reader_env["FORT_RPC_API_KEY_MAX_WS"], "32")
+        self.assertNotIn("FORT_RPC_API_KEYS", reader_env)
+        self.assertNotIn("plaintext", json.dumps(r))
         self.assertEqual(reader["healthCheck"]["startPeriod"],300)
         self.assertEqual(reader["logConfiguration"]["options"]["awslogs-stream-prefix"],"reader-2")
         self.assertNotEqual(c["logConfiguration"]["options"]["awslogs-stream-prefix"],"reader-2")
@@ -111,6 +146,9 @@ class ReaderTopology(unittest.TestCase):
         writer = revision(*arguments)
         self.assertEqual(writer['volumes'], task['volumes'])
         primary, = writer['containerDefinitions']
+        primary_env = {item["name"]: item["value"] for item in primary["environment"]}
+        self.assertIn("FORT_RPC_API_KEY_HASHES", primary_env)
+        self.assertNotIn("FORT_RPC_API_KEYS", primary_env)
         self.assertIn("--enable-faucet", primary["command"])
         self.assertEqual(primary['secrets'],c['secrets'])
         self.assertEqual(primary["command"].count("--rpc-requests-per-second"),1)

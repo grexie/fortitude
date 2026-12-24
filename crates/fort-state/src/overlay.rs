@@ -188,11 +188,13 @@ impl StateSnapshot {
 pub enum AccessScope {
     /// Transaction locked `ContractWhole(contract)` (serialized safely against other calls on this contract).
     Unrestricted,
-    /// Transaction declared explicit `read_set` / `write_set` for parallel key-level concurrency;
-    /// any read outside `reads ∪ writes` or any write/delete outside `writes` traps & reverts!
+    /// Transaction declared explicit `read_set` / `write_set` / `delegate_targets` for parallel
+    /// key-level concurrency; any read outside `reads ∪ writes`, any write/delete outside `writes`,
+    /// or any cross-contract `delegate-call` outside `delegate_targets` traps & reverts!
     Restricted {
         reads: BTreeSet<Vec<u8>>,
         writes: BTreeSet<Vec<u8>>,
+        delegate_targets: BTreeSet<Address>,
     },
 }
 
@@ -305,7 +307,7 @@ impl TxOverlay {
     }
 
     fn check_read_allowed(&self, key: &[u8]) -> Result<()> {
-        if let AccessScope::Restricted { reads, writes } = &self.access_scope {
+        if let AccessScope::Restricted { reads, writes, .. } = &self.access_scope {
             if !reads.contains(key) && !writes.contains(key) {
                 bail!(
                     "undeclared storage read on key 0x{} outside transaction read_set/write_set",

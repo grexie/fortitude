@@ -1,8 +1,20 @@
 package fort:contract@0.1.0;
 
-/// Fortitude (FORT) deterministic integer-only smart contract world.
+/// Fortitude (FORT) deterministic integer-only smart contract world (legacy `kv` storage).
 world contract {
     import solid:chain-state/kv@0.1.0;
+    import solid:crypto-pq/primitives@0.1.0;
+    import solid:chain-ctx/context@0.1.0;
+
+    /// Deterministic contract entrypoint. Receives arbitrary call payload bytes
+    /// and returns output bytes or a revert reason string.
+    export execute: func(payload: list<u8>) -> result<list<u8>, string>;
+}
+
+/// Fortitude (FORT) Protocol V7/V8 32-byte slot storage smart contract world
+/// (mutually exclusive with `solid:chain-state/kv@0.1.0`).
+world contract-slots {
+    import solid:chain-state/slots@0.1.0;
     import solid:crypto-pq/primitives@0.1.0;
     import solid:chain-ctx/context@0.1.0;
 

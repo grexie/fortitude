@@ -82,6 +82,10 @@
         { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
         { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.5.1" },
         { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/data/archive-backlog-4314" },
+        { "name": "FORT_RPC_API_KEY_HASHES", "value": "${FORT_RPC_API_KEY_HASHES}" },
+        { "name": "FORT_RPC_API_KEY_RPS", "value": "500" },
+        { "name": "FORT_RPC_API_KEY_MAX_INFLIGHT", "value": "64" },
+        { "name": "FORT_RPC_API_KEY_MAX_WS", "value": "32" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {

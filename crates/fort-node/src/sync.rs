@@ -399,7 +399,22 @@ async fn handle_sync_req(
             (Some("packed-v1"), None) => true,
             _ => return json_resp(StatusCode::BAD_REQUEST, json!({"error":"invalid delta format"})),
         };
-        let res = node.delta_page(to_height.unwrap_or(from_height), limit, max_bytes, to_height.is_some(), packed);
+        let node_c = node.clone();
+        let target_height = to_height.unwrap_or(from_height);
+        let reverse = to_height.is_some();
+        let res = match tokio::task::spawn_blocking(move || {
+            node_c.delta_page(target_height, limit, max_bytes, reverse, packed)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("delta export task failed: {e}") }),
+                );
+            }
+        };
         return match res {
             Ok(bundle) if packed => {
                 match crate::packed::encode_delta(bundle) {
@@ -533,14 +548,17 @@ async fn handle_sync_req(
                 );
             }
         };
-        if let Err(e) = node.record_readiness_vote(vote.clone()) {
-            return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
+        let inserted = match node.record_readiness_vote(vote.clone()) {
+            Ok(inserted) => inserted,
+            Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+        };
+        // Forward newly recorded valid roster vote upstream to leader when running as replica (`[NODE-01]`)
+        if inserted {
+            for peer in upstream_leader_peers.iter() {
+                let _ = relay_upgrade_vote_to_peer(peer, &vote).await;
+            }
         }
-        // Forward valid roster vote upstream to leader when running as replica
-        for peer in upstream_leader_peers.iter() {
-            let _ = relay_upgrade_vote_to_peer(peer, &vote).await;
-        }
-        return json_resp(StatusCode::ACCEPTED, json!({ "ok": true }));
+        return json_resp(StatusCode::ACCEPTED, json!({ "ok": true, "inserted": inserted }));
     }
 
     if method == Method::GET && path == "/sync/snapshot" {
@@ -550,7 +568,17 @@ async fn handle_sync_req(
                 json!({ "error": "snapshot export concurrency limit reached; retry shortly" }),
             );
         };
-        return match node.export_sync_bundle() {
+        let node_c = node.clone();
+        let res = match tokio::task::spawn_blocking(move || node_c.export_sync_bundle()).await {
+            Ok(r) => r,
+            Err(e) => {
+                return json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("snapshot export task failed: {e}") }),
+                );
+            }
+        };
+        return match res {
             Ok(bundle) => json_resp(StatusCode::OK, bundle),
             Err(e) => json_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -580,17 +608,23 @@ async fn handle_sync_req(
             }
         };
         if !upstream_leader_peers.is_empty() {
-            // Pre-verify size cap, policy, PQ sig / STARK proof, fee floor, and nullifiers BEFORE forwarding (`[NODE-M04]`)!
-            if let Err(e) = node.validate_tx_for_admission(&env) {
+            // Pre-verify size cap, policy, PQ sig / STARK proof, fee floor, and nullifiers BEFORE forwarding (`[NODE-M04]`, `[SYNC-02]`)!
+            let node_c = node.clone();
+            let env_c = env.clone();
+            let val_res = tokio::task::spawn_blocking(move || node_c.validate_tx_for_admission(&env_c))
+                .await
+                .map_err(|e| anyhow!("tx validation task failed: {e}"))
+                .and_then(|r| r);
+            if let Err(e) = val_res {
                 return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
             }
             let mut last_err = String::from("no upstream leader reachable");
             for peer in upstream_leader_peers.iter() {
                 match relay_tx_to_peer(peer, &env).await {
-                    Ok(hash_hex) => {
+                    Ok(hash) => {
                         return json_resp(
                             StatusCode::ACCEPTED,
-                            json!({ "tx_hash": hash_hex, "relayed": true }),
+                            json!({ "tx_hash": hex::encode(hash), "relayed": true }),
                         );
                     }
                     Err(e) => last_err = e.to_string(),
@@ -598,7 +632,12 @@ async fn handle_sync_req(
             }
             return json_resp(StatusCode::BAD_GATEWAY, json!({ "error": last_err }));
         }
-        return match node.submit_tx(env) {
+        let node_c = node.clone();
+        let submit_res = tokio::task::spawn_blocking(move || node_c.submit_tx(env))
+            .await
+            .map_err(|e| anyhow!("tx submit task failed: {e}"))
+            .and_then(|r| r);
+        return match submit_res {
             Ok(hash) => json_resp(StatusCode::ACCEPTED, json!({ "tx_hash": hex::encode(hash) })),
             Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
         };
@@ -1616,7 +1655,10 @@ pub async fn bootstrap_from_quorum_with_archive(
             }
             if caught_up {
                 if let Ok(local_roots) = node.state_roots() {
-                    if local_roots.state_root == winning_state_root {
+                    if local_roots == cert.roots
+                        && local_roots.state_root == winning_state_root
+                        && node.last_block_hash() == winning_hash
+                    {
                         if !node.is_history_complete() {
                             backfill_history_reverse(
                                 node,

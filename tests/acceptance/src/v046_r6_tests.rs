@@ -810,7 +810,8 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
                 parent_col_digest,
                 data_node: data_nodes[i],
             };
-            let (_, _, col_leaf, replica_leaf) = compute_storage_seal_sample(&replica_id, &w);
+            let (_, _, col_leaf, replica_leaf) =
+                compute_storage_seal_sample(&replica_id, &w).unwrap();
             col_leaves[i] = col_leaf;
             rep_leaves[i] = replica_leaf;
         }
@@ -855,7 +856,7 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
             std::array::from_fn(|i| {
                 let idx = indices[i];
                 let (_, _, col_leaf, replica_leaf) =
-                    compute_storage_seal_sample(&replica_id, &witnesses[i]);
+                    compute_storage_seal_sample(&replica_id, &witnesses[i]).unwrap();
                 StorageSealSampleOpening {
                     index: idx,
                     parent_index: 0,

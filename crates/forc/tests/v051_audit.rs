@@ -152,6 +152,7 @@ async fn vm_c01_c02_l01_delegate_call_concurrency_cross_mode_and_access_scope() 
         AccessScope::Restricted {
             reads: Default::default(),
             writes: Default::default(),
+            delegate_targets: Default::default(),
         },
         0,
     )

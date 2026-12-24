@@ -27,6 +27,7 @@ pub struct ContractDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
+    Void,
     Bool,
     Uint(u16), // 8, 16, 32, 64, 128, 256
     Int(u16),  // 8, 16, 32, 64, 128, 256
@@ -43,6 +44,7 @@ impl Type {
     /// Canonical FIP-4 ABI type name used to compute 4-byte SHA3-256 method selectors.
     pub fn canonical_fip4(&self) -> String {
         match self {
+            Type::Void => "void".into(),
             Type::Bool => "bool".into(),
             Type::Uint(8) => "u8".into(),
             Type::Uint(16) => "u16".into(),

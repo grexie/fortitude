@@ -461,10 +461,24 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp).await?;
-        f.write_all(&payload).await?;
-        f.flush().await?;
+        if let Err(e) = f.write_all(&payload).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
+        if let Err(e) = f.flush().await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
     }
+    let tmp_str = match tmp.to_str() {
+        Some(s) => s.to_string(),
+        None => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            bail!("invalid temp path");
+        }
+    };
     let mut cmd = tokio::process::Command::new("aws");
+    cmd.kill_on_drop(true);
     cmd.args([
         "s3api",
         "put-object",
@@ -475,7 +489,7 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
         "--key",
         &key,
         "--body",
-        tmp.to_str().ok_or_else(|| anyhow!("invalid temp path"))?,
+        &tmp_str,
     ]);
     if packed {
         cmd.args(["--content-type", "application/vnd.fortitude.archive-v1"]);
@@ -486,12 +500,13 @@ async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> 
         "--request-payer",
         "requester",
     ]);
-    let status = cmd.status().await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.status()).await;
     let _ = tokio::fs::remove_file(&tmp).await;
     match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => bail!("aws s3api put-object exited with {s}"),
-        Err(e) => bail!("failed to invoke aws CLI for S3 archival: {e}"),
+        Ok(Ok(s)) if s.success() => Ok(()),
+        Ok(Ok(s)) => bail!("aws s3api put-object exited with {s}"),
+        Ok(Err(e)) => bail!("failed to invoke aws CLI for S3 archival: {e}"),
+        Err(_) => bail!("aws s3api put-object {key} timed out after 60s"),
     }
 }
 
@@ -537,6 +552,7 @@ pub async fn fetch_archived_block_from_s3(
             if packed { "fort" } else { "json.gz" }
         ));
         let mut cmd = tokio::process::Command::new("aws");
+        cmd.kill_on_drop(true);
         cmd.args([
             "s3api",
             "get-object",
@@ -553,9 +569,17 @@ pub async fn fetch_archived_block_from_s3(
         cmd.arg("--range")
             .arg(format!("bytes=0-{}", crate::packed::ARCHIVE_LIMIT));
         cmd.arg(tmp.to_str().ok_or_else(|| anyhow!("invalid temp path"))?);
-        let status = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.status())
-            .await
-            .map_err(|_| anyhow!("aws s3api get-object {key} timed out"))??;
+        let status = match tokio::time::timeout(std::time::Duration::from_secs(60), cmd.status()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e.into());
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                bail!("aws s3api get-object {key} timed out");
+            }
+        };
         if !status.success() {
             let _ = tokio::fs::remove_file(&tmp).await;
             bail!("aws s3api get-object {key} exited with {status}");

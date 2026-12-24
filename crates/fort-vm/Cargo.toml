@@ -15,6 +15,7 @@ sha3.workspace = true
 solid-core.workspace = true
 solid-pkg.workspace = true
 tokio.workspace = true
+wasmparser = "0.225"
 wasmtime.workspace = true
 
 [dev-dependencies]

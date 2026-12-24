@@ -19,8 +19,10 @@ pub const PROTOCOL_VERSION_V6_042: u32 = 6;
 pub const PROTOCOL_VERSION_V7_DRAFT_SPONSORED: u32 = 7;
 /// Fortitude v0.5.0 Protocol Version 8 (fresh Chain `4314` testnet / `4134` mainnet):
 /// native KoalaBear + Poseidon2 STARKs, V7 word slots + 64 KiB deploy cap,
-/// FIP-114 Level 1 host ZK primitives, FIP-1967 proxy `delegate-call`, and Proof Network seals.
+/// FIP-114 Level 1 host ZK primitives, and FIP-1967 proxy `delegate-call`.
 pub const PROTOCOL_VERSION_V8_050_KOALA: u32 = 8;
+/// Protocol Version 9 enabling Permissionless Proof Network batch seal accounting (`FIP-100`/`FIP-110`).
+pub const PROTOCOL_VERSION_V9_PROOF_NETWORK: u32 = 9;
 
 pub const DEFAULT_MAX_TXS_PER_BLOCK: usize = 1024;
 
@@ -169,9 +171,9 @@ impl ProtocolParams {
         self.protocol_version >= PROTOCOL_VERSION_V8_050_KOALA
     }
 
-    /// True when Permissionless Proof Network batch seal accounting (`FIP-100`/`FIP-110`) is active.
+    /// True when Permissionless Proof Network batch seal accounting (`FIP-100`/`FIP-110`) is active (V9+).
     pub fn enable_proof_network(&self) -> bool {
-        self.protocol_version >= PROTOCOL_VERSION_V8_050_KOALA
+        self.protocol_version >= PROTOCOL_VERSION_V9_PROOF_NETWORK
     }
 
     /// Draft V7 parameters enabling canonical FIP-103 fee sponsorship in isolated testing only.
@@ -332,7 +334,8 @@ impl Default for ProtocolSchedule {
 impl ProtocolSchedule {
     /// Clean fresh genesis schedule for Fortitude `v0.5.0` (Chain `4314` testnet / `4134` mainnet):
     /// activates Protocol V8 (`KoalaBear` + `Poseidon2`, V7 slots, `FIP-114` Level 1, `FIP-1967`,
-    /// 64 KiB deploy cap, Proof Network seals) directly from height 1 with zero Chain `4080` baggage.
+    /// 64 KiB deploy cap) directly from height 1 with zero Chain `4080` baggage.
+    /// Permissionless Proof Network seals activate separately in Protocol V9.
     pub fn v8_050_genesis() -> Self {
         Self {
             base: ProtocolParams::v8_050_koala(),
@@ -665,5 +668,18 @@ mod deployment_limits {
             2,
             3
         ));
+    }
+
+    #[test]
+    fn spec_03_proof_network_gated_to_v9() {
+        let v8 = ProtocolParams::v8_050_koala();
+        assert!(v8.is_v05_koala());
+        assert!(v8.enable_fip114_level1());
+        assert!(v8.enable_fip1967_proxy());
+        assert!(!v8.enable_proof_network());
+
+        let mut v9 = v8;
+        v9.protocol_version = super::PROTOCOL_VERSION_V9_PROOF_NETWORK;
+        assert!(v9.enable_proof_network());
     }
 }

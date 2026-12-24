@@ -560,13 +560,56 @@ pub fn verify_shielded_stark(
     }
     let proof = Proof::from_bytes(proof_bytes)
         .map_err(|e| format!("malformed STARK proof bytes: {e}"))?;
+    let ti = proof.trace_info();
+    if ti.is_multi_segment()
+        || ti.main_trace_width() != TRACE_WIDTH
+        || ti.width() != TRACE_WIDTH
+        || ti.length() != TRACE_LEN
+        || !ti.meta().is_empty()
+    {
+        return Err(format!(
+            "invalid ShieldedTxAir trace geometry: width={} (main={}), length={}, multi_segment={}, meta_len={}",
+            ti.width(),
+            ti.main_trace_width(),
+            ti.length(),
+            ti.is_multi_segment(),
+            ti.meta().len()
+        ));
+    }
+    if proof.context.field_modulus_bytes()
+        != <BaseElement as winterfell::math::StarkField>::get_modulus_le_bytes()
+    {
+        return Err("invalid ShieldedTxAir proof field modulus".into());
+    }
+    if proof.num_unique_queries == 0 {
+        return Err("invalid ShieldedTxAir proof: num_unique_queries == 0".into());
+    }
+    if proof.trace_queries.len() != 1 {
+        return Err(format!(
+            "invalid ShieldedTxAir proof trace_queries segment count: {}",
+            proof.trace_queries.len()
+        ));
+    }
+    if proof_bytes.len() < 9 || proof_bytes[proof_bytes.len() - 9] >= 6 {
+        return Err("invalid ShieldedTxAir proof FRI partition count".into());
+    }
+    if proof.fri_proof.num_partitions() >= 64 {
+        return Err(format!(
+            "invalid ShieldedTxAir proof FRI num_partitions: {}",
+            proof.fri_proof.num_partitions()
+        ));
+    }
     let acceptable = AcceptableOptions::OptionSet(vec![default_proof_options()]);
-    winterfell::verify::<
-        ShieldedTxAir,
-        Blake3_256<BaseElement>,
-        DefaultRandomCoin<Blake3_256<BaseElement>>,
-        MerkleTree<Blake3_256<BaseElement>>,
-    >(proof, pub_inputs.clone(), &acceptable)
+    let pub_cloned = pub_inputs.clone();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        winterfell::verify::<
+            ShieldedTxAir,
+            Blake3_256<BaseElement>,
+            DefaultRandomCoin<Blake3_256<BaseElement>>,
+            MerkleTree<Blake3_256<BaseElement>>,
+        >(proof, pub_cloned, &acceptable)
+    }))
+    .map_err(|_| "STARK proof verification rejected malformed proof".to_string())?
     .map_err(|e| format!("STARK proof verification failed: {e}"))
 }
 

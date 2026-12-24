@@ -1,5 +1,5 @@
 {
-  "version": "0.5.1",
+  "version": "0.5.2",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
@@ -10,13 +10,13 @@
     "allow_fee_sponsorship": false,
     "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
     "koala_leaf_verifier_id": "c24a1dc53c90171b53a7dfda5cb673c5db23f89e286c4f493924f17b5beafae9",
-    "koala_batch1024_seal_verifier_id": "75175c08b86eaab43fcf508d719ab9853306ef318bffba603fe68dd6d652bdbe",
-    "koala_compact2_seal_verifier_id": "807cc6fe234eedfbf1d343d091e3e0b592ad54fb769fe5f76a42bbf739af7a8d",
+    "koala_batch1024_seal_verifier_id": "52064301025ba6624a0bea07b675e15071c5de24756958d8dd92df7d47777b51",
+    "koala_compact2_seal_verifier_id": "e0f9382a262f21d8e633bb8761c42b5fa48b69ff3cccb8d13d05d433777d8586",
     "fort_zk_wasm_sha256": "d4c76ccfaa700fbbdead8b2833b8da8f470eb45b3f1d9e9696b7c15abf8e3ceb",
     "fort_zk_wasm_bytes": 1443941,
     "v8_activated_at_height": 1,
     "archive_prefix": "testnet-v0.5.1",
-    "note": "Live Chain 4314 runs Protocol V8 (v0.5.1 fresh genesis reset on testnet-v0.5.1, retiring legacy Chain 4080): native KoalaBear + Poseidon2-16 FRI ZK-STARKs with upgraded v0.5.1 FRI parameters (120-131-bit classical conjectured, 110-121-bit Grover-adjusted, 120-bit Grover-adjusted + 8-bit commit PoW on outer BLAKE3 seals, 70-75-bit Johnson bound), portable RFC 8439 ChaCha12Rng, shielded-only + shielded proposer tips / burn, FIP-114 Level 1 host ZK primitives (FTSTMT01/FTKOAL01), FIP-1967 proxies, and 64 KiB deploy cap. Live V8 consensus blocks verify individual ~54 KB (53,213-53,982 B) KoalaBear leaf proofs; recursive BLAKE3 outer batch seals (163,420 B for N=1024, 135,744 B for N=2; 1.85-2.83 ms cold verify on AWS AVX-512/Graviton4) are implemented/benchmarked in fort-zk and verifiable via FIP-114 verify-stark, with block-level batch_seal consensus activation scheduled for the Proof Network / V9 phase. Draft FIP-103 fee sponsorship and storage-proof voting remain inactive."
+    "note": "Live Chain 4314 runs Protocol V8 (v0.5.2 continuing the v0.5.1 clean-genesis testnet on testnet-v0.5.1, retiring legacy Chain 4080): native KoalaBear + Poseidon2-16 FRI ZK-STARKs (120-131-bit classical conjectured, 110-121-bit Grover-adjusted, 120-bit Grover-adjusted + 8-bit commit PoW on outer BLAKE3 seals, 70-75-bit Johnson bound), portable RFC 8439 ChaCha12Rng, shielded-only + shielded proposer tips / burn, FIP-114 Level 1 host ZK primitives (FTSTMT01/FTKOAL01), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. Live V8 consensus blocks verify individual ~54 KB (53,213-53,982 B) KoalaBear leaf proofs; recursive BLAKE3 outer batch seals (162,940 B for N=1024, 143,073 B for N=2; 1.87-2.81 ms cold verify and 537-563 MiB VmHWM per L1-16 shard / 4.48-4.50 GiB monolithic 4-level prover on AWS AVX-512 & Graviton4) are implemented/benchmarked in fort-zk and verifiable via FIP-114 verify-stark, with block-level batch_seal consensus activation scheduled for the Proof Network / V9 phase. Draft FIP-103 fee sponsorship and storage-proof voting remain inactive."
   },
   "v6_chain_4080_vectors": {
     "chain_id": 4080,

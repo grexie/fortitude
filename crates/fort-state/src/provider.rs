@@ -393,6 +393,82 @@ pub trait StateProvider: Send + Sync {
     fn load_persisted_receipt_json(&self, _tx_hash: &[u8; 32]) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Indexes `block_hash -> height` for O(log N) lookup by hash (`v0.5.2`).
+    fn persist_block_hash_index(&self, height: u64, block_hash: [u8; 32]) -> Result<()> {
+        let _ = (height, block_hash);
+        Ok(())
+    }
+    /// Looks up persisted block height by 32-byte block hash (`v0.5.2`).
+    fn load_block_height_by_hash(&self, block_hash: &[u8; 32]) -> Result<Option<u64>> {
+        let _ = block_hash;
+        Ok(None)
+    }
+    /// Single-lock atomic snapshot reading `(height, roots, account, account_smt_proof, storage_values_and_smt_proofs)` (`v0.5.2`).
+    #[allow(clippy::type_complexity)]
+    fn snapshot_account_proof(
+        &self,
+        addr: &Address,
+        storage_keys: &[Vec<u8>],
+    ) -> Result<(
+        u64,
+        StateRoots,
+        Account,
+        Option<Vec<(bool, [u8; 32])>>,
+        Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<(bool, [u8; 32])>>)>,
+    )> {
+        let height = self.get_chain_meta()?.height;
+        let roots = self.state_roots()?;
+        let account = self.get_account(addr)?.unwrap_or_default();
+        let account_proof = self.prove_account_smt(addr)?;
+        let mut storage_proofs = Vec::with_capacity(storage_keys.len());
+        for key in storage_keys {
+            let val = self.get_storage(addr, key)?;
+            let proof = self.prove_storage_smt(addr, key)?;
+            storage_proofs.push((key.clone(), val, proof));
+        }
+        Ok((height, roots, account, account_proof, storage_proofs))
+    }
+    /// Single-lock atomic snapshot reading `(height, note_root, merkle_path)` (`v0.5.2`).
+    fn snapshot_note_merkle_path(
+        &self,
+        leaf_index: u64,
+    ) -> Result<(u64, [u8; 32], Option<NoteMerklePath>)> {
+        let height = self.get_chain_meta()?.height;
+        let note_root = self.state_roots()?.note_root;
+        let path = self.note_merkle_path(leaf_index)?;
+        Ok((height, note_root, path))
+    }
+    /// Single-lock atomic snapshot reading `(height, roots, storage_value)` without computing SMT proofs (`[RPC-04]`).
+    fn snapshot_storage_slot(
+        &self,
+        addr: &Address,
+        key: &[u8],
+    ) -> Result<(u64, StateRoots, Option<Vec<u8>>)> {
+        let height = self.get_chain_meta()?.height;
+        let roots = self.state_roots()?;
+        let val = self.get_storage(addr, key)?;
+        Ok((height, roots, val))
+    }
+    /// Single-lock atomic snapshot reading `(height, roots, account, code_bytes, storage_slots)` (`[RPC-04]`).
+    #[allow(clippy::type_complexity)]
+    fn snapshot_code_info(
+        &self,
+        addr: &Address,
+        storage_keys: &[&[u8]],
+    ) -> Result<(u64, StateRoots, Account, Option<Vec<u8>>, Vec<Option<Vec<u8>>>)> {
+        let height = self.get_chain_meta()?.height;
+        let roots = self.state_roots()?;
+        let account = self.get_account(addr)?.unwrap_or_default();
+        let code = match account.code_hash {
+            Some(ch) => self.get_code(&ch)?,
+            None => None,
+        };
+        let mut slots = Vec::with_capacity(storage_keys.len());
+        for key in storage_keys {
+            slots.push(self.get_storage(addr, key)?);
+        }
+        Ok((height, roots, account, code, slots))
+    }
     /// Persists a locally verified `FinalityCertificate` by height so restarts retain verifiable proof (`[P0-02]`, `[P0-04]`).
     fn persist_finality_certificate(&self, _height: u64, _cert_json: &str) -> Result<()> {
         Ok(())
@@ -586,6 +662,9 @@ struct MemoryStateInner {
     /// Stored strictly independently of imported ledger snapshots so `import_snapshot_verified` NEVER erases
     /// a validator's local signing history (`[P0-02]`).
     local_signer_watermarks: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+    /// Monotonic compacted signer watermark floor per `(chain_id, validator)` (`[STATE-02]`).
+    /// Signing any height `<= floor_height` is refused unless matching a retained watermark entry.
+    signer_watermark_floors: BTreeMap<(u64, Address), u64>,
     /// Durable first-startup identity sentinels distinguishing fresh genesis from wiped WAL (`[A01]`).
     initialized_signers: BTreeSet<(u64, Address)>,
 }
@@ -614,6 +693,7 @@ impl Default for MemoryStateInner {
             meta: ChainMeta::default(),
             finality_certs: BTreeMap::new(),
             local_signer_watermarks: BTreeMap::new(),
+            signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
         }
     }
@@ -991,11 +1071,52 @@ impl MemoryStateInner {
     }
 }
 
+/// Maximum recent block hashes cached in hot RAM by `SqliteStateProvider` (`[RPC-02]`).
+/// Historical hashes beyond this window are served directly from SQLite `idx_blocks_hash` in O(log N).
+const MAX_RAM_BLOCK_HASH_CACHE: usize = 4_096;
+
+#[derive(Default)]
+struct BlockHashIndexCache {
+    map: BTreeMap<[u8; 32], u64>,
+    order: Option<VecDeque<[u8; 32]>>,
+    cap: usize,
+}
+
+impl BlockHashIndexCache {
+    fn bounded(cap: usize) -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: Some(VecDeque::with_capacity(cap.min(1024))),
+            cap,
+        }
+    }
+
+    fn insert(&mut self, hash: [u8; 32], height: u64) {
+        let existed = self.map.insert(hash, height).is_some();
+        if let Some(ref mut order) = self.order {
+            if !existed {
+                order.push_back(hash);
+                while order.len() > self.cap {
+                    if let Some(evicted) = order.pop_front() {
+                        self.map.remove(&evicted);
+                    }
+                }
+            }
+        }
+    }
+
+    fn get(&self, hash: &[u8; 32]) -> Option<u64> {
+        self.map.get(hash).copied()
+    }
+}
+
 /// Fast in-memory `StateProvider` with `O(K log N)` incremental Sparse Merkle Tries (`[P-01]`).
 #[derive(Clone)]
 pub struct MemoryStateProvider {
     reconciled: Arc<RwLock<u64>>,
     inner: Arc<RwLock<MemoryStateInner>>,
+    /// Dedicated lock for `block_hash -> height` lookups so block staging/commits never clone it (`[RPC-02]`).
+    block_hash_index: Arc<RwLock<BlockHashIndexCache>>,
 }
 
 impl Default for MemoryStateProvider {
@@ -1018,6 +1139,7 @@ impl MemoryStateProvider {
         Self {
             inner: Arc::new(RwLock::new(inner)),
             reconciled: Default::default(),
+            block_hash_index: Arc::new(RwLock::new(BlockHashIndexCache::default())),
         }
     }
 }
@@ -1079,6 +1201,99 @@ impl StateProvider for MemoryStateProvider {
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
         self.inner.write().unwrap().meta = meta;
         Ok(())
+    }
+
+    fn persist_block_hash_index(&self, height: u64, block_hash: [u8; 32]) -> Result<()> {
+        self.block_hash_index
+            .write()
+            .unwrap()
+            .insert(block_hash, height);
+        Ok(())
+    }
+
+    fn load_block_height_by_hash(&self, block_hash: &[u8; 32]) -> Result<Option<u64>> {
+        Ok(self.block_hash_index.read().unwrap().get(block_hash))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn snapshot_account_proof(
+        &self,
+        addr: &Address,
+        storage_keys: &[Vec<u8>],
+    ) -> Result<(
+        u64,
+        StateRoots,
+        Account,
+        Option<Vec<(bool, [u8; 32])>>,
+        Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<(bool, [u8; 32])>>)>,
+    )> {
+        let guard = self.inner.read().unwrap();
+        let height = guard.meta.height;
+        let roots = guard.roots;
+        let account = guard.accounts.get(addr).cloned().unwrap_or_default();
+        let account_proof = if guard.accounts.contains_key(addr) {
+            guard
+                .accounts_trie
+                .prove_hashed(&smt_key_hash(addr.as_bytes()))
+        } else {
+            None
+        };
+        let storage_map = guard.storage.get(addr);
+        let storage_trie = guard.storage_tries.get(addr);
+        let mut storage_proofs = Vec::with_capacity(storage_keys.len());
+        for key in storage_keys {
+            let val = storage_map.and_then(|m| m.get(key)).cloned();
+            let proof = storage_trie.and_then(|t| t.prove_kv(key));
+            storage_proofs.push((key.clone(), val, proof));
+        }
+        Ok((height, roots, account, account_proof, storage_proofs))
+    }
+
+    fn snapshot_note_merkle_path(
+        &self,
+        leaf_index: u64,
+    ) -> Result<(u64, [u8; 32], Option<NoteMerklePath>)> {
+        let guard = self.inner.read().unwrap();
+        Ok((
+            guard.meta.height,
+            guard.roots.note_root,
+            guard.note_tree.merkle_path(leaf_index),
+        ))
+    }
+
+    fn snapshot_storage_slot(
+        &self,
+        addr: &Address,
+        key: &[u8],
+    ) -> Result<(u64, StateRoots, Option<Vec<u8>>)> {
+        let guard = self.inner.read().unwrap();
+        let val = guard
+            .storage
+            .get(addr)
+            .and_then(|m| m.get(key))
+            .cloned();
+        Ok((guard.meta.height, guard.roots, val))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn snapshot_code_info(
+        &self,
+        addr: &Address,
+        storage_keys: &[&[u8]],
+    ) -> Result<(u64, StateRoots, Account, Option<Vec<u8>>, Vec<Option<Vec<u8>>>)> {
+        let guard = self.inner.read().unwrap();
+        let height = guard.meta.height;
+        let roots = guard.roots;
+        let account = guard.accounts.get(addr).cloned().unwrap_or_default();
+        let code = account
+            .code_hash
+            .and_then(|ch| guard.code.get(&ch).cloned());
+        let storage_map = guard.storage.get(addr);
+        let mut slots = Vec::with_capacity(storage_keys.len());
+        for key in storage_keys {
+            slots.push(storage_map.and_then(|m| m.get(*key)).cloned());
+        }
+        Ok((height, roots, account, code, slots))
     }
 
     fn persist_finality_certificate(&self, height: u64, cert_json: &str) -> Result<()> {
@@ -1223,23 +1438,33 @@ impl StateProvider for MemoryStateProvider {
         block_hash: [u8; 32],
     ) -> Result<()> {
         let mut guard = self.inner.write().unwrap();
-        let entry = guard
-            .local_signer_watermarks
-            .entry((chain_id, *validator))
-            .or_default();
-        if let Some(&prev) = entry.get(&height) {
-            if prev != block_hash {
+        if let Some(existing_map) = guard.local_signer_watermarks.get(&(chain_id, *validator)) {
+            if let Some(&prev) = existing_map.get(&height) {
+                if prev != block_hash {
+                    bail!(
+                        "equivocation guard: validator {} already signed block {} at height {}, refusing conflicting block {}",
+                        validator.to_bech32m(),
+                        hex::encode(prev),
+                        height,
+                        hex::encode(block_hash)
+                    );
+                }
+                return Ok(());
+            }
+        }
+        if let Some(&floor) = guard.signer_watermark_floors.get(&(chain_id, *validator)) {
+            if height <= floor {
                 bail!(
-                    "equivocation guard: validator {} already signed block {} at height {}, refusing conflicting block {}",
-                    validator.to_bech32m(),
-                    hex::encode(prev),
-                    height,
-                    hex::encode(block_hash)
+                    "equivocation guard: height {height} is at or below compacted signer watermark floor {floor} for validator {}",
+                    validator.to_bech32m()
                 );
             }
-            return Ok(());
         }
-        entry.insert(height, block_hash);
+        guard
+            .local_signer_watermarks
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(height, block_hash);
         guard.meta.signed_checkpoint_hashes.insert(height, block_hash);
         Ok(())
     }
@@ -1321,6 +1546,7 @@ impl StateProvider for MemoryStateProvider {
             meta: guard.meta.clone(),
             finality_certs: BTreeMap::new(),
             local_signer_watermarks: BTreeMap::new(),
+            signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
         };
         let out = cloned.apply_batch_incremental(batch, false);
@@ -1468,10 +1694,20 @@ impl StateProvider for MemoryStateProvider {
         // independently of imported ledger snapshots (`[P0-02]`, `[A01]`, `[A07]`)!
         let mut guard = self.inner.write().unwrap();
         next.local_signer_watermarks = guard.local_signer_watermarks.clone();
+        next.signer_watermark_floors = guard.signer_watermark_floors.clone();
         next.initialized_signers = guard.initialized_signers.clone();
         next.finality_certs = guard.finality_certs.clone();
-        next.historical_epoch_notes = guard.historical_epoch_notes.clone();
-        next.historical_epoch_trees = guard.historical_epoch_trees.clone();
+        // [STATE-03] Retain only historical epochs whose archived roots are in `retained_epoch_note_roots`.
+        let retained_roots: BTreeSet<[u8; 32]> =
+            next.meta.retained_epoch_note_roots.iter().copied().collect();
+        for (&ep, tree) in &guard.historical_epoch_trees {
+            if retained_roots.contains(&tree.root()) {
+                next.historical_epoch_trees.insert(ep, tree.clone());
+                if let Some(notes) = guard.historical_epoch_notes.get(&ep) {
+                    next.historical_epoch_notes.insert(ep, notes.clone());
+                }
+            }
+        }
         next.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
         next.meta.signed_checkpoint_hashes = guard.meta.signed_checkpoint_hashes.clone();
         next.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
@@ -1514,28 +1750,52 @@ fn default_vote_type() -> String {
     "checkpoint".to_string()
 }
 
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = std::fs::File::open(dir_path).with_context(|| {
+            format!(
+                "failed to open parent directory {} for fsync",
+                dir_path.display()
+            )
+        })?;
+        dir.sync_all().with_context(|| {
+            format!("failed to fsync parent directory {}", dir_path.display())
+        })?;
+    }
+    Ok(())
+}
+
 struct SignerWatermarkSidecar;
 
 impl SignerWatermarkSidecar {
-    /// Loads durable signer watermarks & identity init sentinels from either the v2 append-only
-    /// NDJSON WAL or the legacy JSON map. Returns `(watermarks_map, initialized_signers, line_count)`.
+    /// Loads durable signer watermarks, identity init sentinels, and monotonic compaction floors
+    /// from either the v2 append-only NDJSON WAL or the legacy JSON map.
+    /// Returns `(watermarks_map, initialized_signers, floors_map, line_count)`.
+    #[allow(clippy::type_complexity)]
     fn load(
         path: &Path,
     ) -> Result<(
         BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
         BTreeSet<(u64, Address)>,
+        BTreeMap<(u64, Address), u64>,
         usize,
     )> {
         let mut out: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
         let mut inits: BTreeSet<(u64, Address)> = BTreeSet::new();
+        let mut floors: BTreeMap<(u64, Address), u64> = BTreeMap::new();
         if !path.exists() {
-            return Ok((out, inits, 0));
+            return Ok((out, inits, floors, 0));
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read signer watermark sidecar {}", path.display()))?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Ok((out, inits, 0));
+            return Ok((out, inits, floors, 0));
         }
         // Backward compatibility with legacy pretty-printed JSON map (`{"entries": ...}`).
         if trimmed.contains("\"entries\"") && serde_json::from_str::<LegacySignerWatermarkSidecar>(trimmed).is_ok() {
@@ -1559,7 +1819,7 @@ impl SignerWatermarkSidecar {
                     count += 1;
                 }
             }
-            return Ok((out, inits, count));
+            return Ok((out, inits, floors, count));
         }
 
         // v2 append-only NDJSON WAL
@@ -1582,6 +1842,14 @@ impl SignerWatermarkSidecar {
                 lines += 1;
                 continue;
             }
+            if entry.t == "floor" {
+                floors
+                    .entry((entry.c, addr))
+                    .and_modify(|cur| *cur = (*cur).max(entry.h))
+                    .or_insert(entry.h);
+                lines += 1;
+                continue;
+            }
             let bytes = hex::decode(&entry.b).context("invalid block hash hex in signer WAL")?;
             let arr: [u8; 32] = bytes
                 .try_into()
@@ -1600,7 +1868,7 @@ impl SignerWatermarkSidecar {
             slot.insert(entry.h, arr);
             lines += 1;
         }
-        Ok((out, inits, lines))
+        Ok((out, inits, floors, lines))
     }
 
     /// Writes a durable identity initialization sentinel into `<db>.signer.json` (`[A01]`).
@@ -1618,6 +1886,7 @@ impl SignerWatermarkSidecar {
         };
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
+        let created = !path.exists();
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1627,6 +1896,9 @@ impl SignerWatermarkSidecar {
             .with_context(|| format!("failed to write init sentinel to signer WAL {}", path.display()))?;
         f.sync_data()
             .with_context(|| format!("failed to fsync init sentinel in signer WAL {}", path.display()))?;
+        if created {
+            sync_parent_dir(path)?;
+        }
         Ok(line.len())
     }
 
@@ -1651,6 +1923,7 @@ impl SignerWatermarkSidecar {
         };
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
+        let created = !path.exists();
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1660,19 +1933,37 @@ impl SignerWatermarkSidecar {
             .with_context(|| format!("failed to append signer WAL {}", path.display()))?;
         f.sync_data()
             .with_context(|| format!("failed to fsync signer WAL {}", path.display()))?;
+        if created {
+            sync_parent_dir(path)?;
+        }
         Ok(line.len())
     }
 
     /// Crash-safe atomic compaction retaining the latest `SIGNER_WAL_RETAIN_PER_VALIDATOR` heights
-    /// per `(chain_id, validator)` plus init sentinels so steady-state disk size stays strictly bounded (`[A07]`).
+    /// per `(chain_id, validator)`, monotonic `floor_height` records covering all pruned heights,
+    /// and init sentinels so steady-state disk size stays strictly bounded while pruned heights can
+    /// never be double-signed (`[A07]`, `[STATE-02]`).
     fn compact(
         path: &Path,
         map: &BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
         inits: &BTreeSet<(u64, Address)>,
-    ) -> Result<usize> {
+        existing_floors: &BTreeMap<(u64, Address), u64>,
+    ) -> Result<(usize, BTreeMap<(u64, Address), u64>)> {
         use std::io::Write;
         let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
         let mut count = 0usize;
+        let mut next_floors = existing_floors.clone();
+        for (&(cid, addr), heights) in map {
+            let skip = heights.len().saturating_sub(SIGNER_WAL_RETAIN_PER_VALIDATOR);
+            if skip > 0 {
+                if let Some(&highest_pruned) = heights.keys().nth(skip - 1) {
+                    next_floors
+                        .entry((cid, addr))
+                        .and_modify(|cur| *cur = (*cur).max(highest_pruned))
+                        .or_insert(highest_pruned);
+                }
+            }
+        }
         {
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
@@ -1689,6 +1980,22 @@ impl SignerWatermarkSidecar {
                     h: 0,
                     r: 0,
                     t: "init".to_string(),
+                    b: hex::encode([0u8; 32]),
+                };
+                let mut line = serde_json::to_string(&entry)?;
+                line.push('\n');
+                f.write_all(line.as_bytes())?;
+                count += 1;
+            }
+            for (&(cid, addr), &floor) in &next_floors {
+                let entry = SignerWalEntry {
+                    v: 2,
+                    c: cid,
+                    a: addr.to_bech32m(),
+                    e: 0,
+                    h: floor,
+                    r: 0,
+                    t: "floor".to_string(),
                     b: hex::encode([0u8; 32]),
                 };
                 let mut line = serde_json::to_string(&entry)?;
@@ -1720,7 +2027,8 @@ impl SignerWatermarkSidecar {
         }
         std::fs::rename(&tmp, path)
             .with_context(|| format!("failed to atomically compact signer WAL {}", path.display()))?;
-        Ok(count)
+        sync_parent_dir(path)?;
+        Ok((count, next_floors))
     }
 }
 
@@ -1793,6 +2101,7 @@ fn write_lease_file_atomic(path: &Path, rec: &SignerLeaseRecord) -> Result<()> {
     }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("failed to atomically replace signer lease {}", path.display()))?;
+    sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -1838,7 +2147,12 @@ fn write_chunked_epoch_levels(
             for h in chunk {
                 blob.extend_from_slice(h);
             }
-            stmt.execute(params![epoch as i64, depth as i64, chunk_idx as i64, blob])?;
+            stmt.execute(params![
+                i64::try_from(epoch)?,
+                i64::try_from(depth)?,
+                i64::try_from(chunk_idx)?,
+                blob
+            ])?;
         }
     }
     Ok(())
@@ -1848,6 +2162,10 @@ pub struct SqliteStateProvider {
     history_tier: Option<Arc<dyn HistoryTier>>,
     conn: Mutex<Connection>,
     cache: MemoryStateProvider,
+    /// Bounded hot RAM cache of recent `block_hash -> height` mappings (`[RPC-02]`),
+    /// kept outside `MemoryStateInner` so block commits never clone it. Historical
+    /// heights beyond `MAX_RAM_BLOCK_HASH_CACHE` are served via SQLite `idx_blocks_hash`.
+    block_hash_cache: RwLock<BlockHashIndexCache>,
     signer_sidecar_path: Option<std::path::PathBuf>,
     signer_lease_path: Option<std::path::PathBuf>,
     lease_holder_id: Option<String>,
@@ -1867,10 +2185,10 @@ impl Drop for SqliteStateProvider {
         if let (Some(ref path), Some(ref holder)) = (&self.signer_lease_path, &self.lease_holder_id)
         {
             let token = *self.lease_fencing_token.lock().unwrap();
-            if let Ok(conn) = self.conn.lock() {
+            if let (Ok(conn), Ok(token_i64)) = (self.conn.lock(), i64::try_from(token)) {
                 let _ = conn.execute(
                     "UPDATE validator_signer_lease SET heartbeat_ms = 0 WHERE id = 1 AND holder_id = ?1 AND fencing_token = ?2",
-                    params![holder, token as i64],
+                    params![holder, token_i64],
                 );
             }
             if let Ok(Some(cur)) = read_lease_file(path) {
@@ -1925,7 +2243,9 @@ impl SqliteStateProvider {
         let mut prev_token = 0u64;
         if let Some(existing) = read_lease_file(&lease_path)? {
             prev_token = prev_token.max(existing.fencing_token);
-            let active_until = existing.heartbeat_ms.saturating_add(existing.ttl_ms);
+            let active_until = existing
+                .heartbeat_ms
+                .saturating_add(existing.ttl_ms.max(ttl_ms));
             if existing.heartbeat_ms > 0
                 && existing.holder_id != holder_id
                 && now_ms < active_until
@@ -1966,12 +2286,111 @@ impl SqliteStateProvider {
             db.history_tier.as_ref().context("database requires configured history tier")?;
             db.load_persisted_block_json(last)?.context("missing history boundary")?;
         }
+        db.backfill_block_hashes()?;
         Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
-        Self::init_with_conn_and_lease(conn, None, None, None)
+        let db = Self::init_with_conn_and_lease(conn, None, None, None)?;
+        db.backfill_block_hashes()?;
+        Ok(db)
+    }
+
+    fn decode_block_sql_value(&self, height: u64, raw: SqlValue) -> Result<String> {
+        match raw {
+            SqlValue::Blob(record) => self
+                .history_tier
+                .as_ref()
+                .context("history tier unavailable")?
+                .decode(height, &record),
+            SqlValue::Text(text) => Ok(text),
+            _ => bail!("invalid history record type"),
+        }
+    }
+
+    fn extract_parent_hash_from_block_json(bjson: &str) -> Option<[u8; 32]> {
+        let val = serde_json::from_str::<serde_json::Value>(bjson).ok()?;
+        let ph = val.get("header")?.get("parent_hash")?;
+        if let Some(arr) = ph.as_array() {
+            if arr.len() != 32 {
+                return None;
+            }
+            let mut parent = [0u8; 32];
+            for (i, item) in arr.iter().enumerate() {
+                parent[i] = u8::try_from(item.as_u64()?).ok()?;
+            }
+            return (parent != [0u8; 32]).then_some(parent);
+        }
+        if let Some(hex_s) = ph.as_str() {
+            let trimmed = hex_s.strip_prefix("0x").unwrap_or(hex_s);
+            let bytes = hex::decode(trimmed).ok()?;
+            let parent: [u8; 32] = bytes.try_into().ok()?;
+            return (parent != [0u8; 32]).then_some(parent);
+        }
+        None
+    }
+
+    /// Backfills `blocks.block_hash` for existing rows migrated from pre-v0.5.2 DBs (`[STATE-03]`, `[RPC-02]`):
+    /// - Decodes BOTH hot `'text'` rows and cooled `'blob'` rows via `decode_block_sql_value`
+    ///   (runs after `history_tier` is configured & validated).
+    /// - Wraps all `UPDATE` statements inside a single `BEGIN IMMEDIATE ... COMMIT` transaction
+    ///   to avoid per-row fsync storms on EFS/networked disks.
+    fn backfill_block_hashes(&self) -> Result<()> {
+        let (meta_height, meta_last_hash) = {
+            let inner = self.cache.inner.read().unwrap();
+            (inner.meta.height, inner.meta.last_block_hash)
+        };
+        let mut conn = self.conn.lock().unwrap();
+        let needs_backfill: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocks WHERE block_hash IS NULL)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+        if !needs_backfill {
+            return Ok(());
+        }
+        let mut to_update: Vec<(u64, [u8; 32])> = Vec::new();
+        if meta_height > 0 && meta_last_hash != [0u8; 32] {
+            to_update.push((meta_height, meta_last_hash));
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT b.height, b.block_json \
+                 FROM blocks b \
+                 JOIN blocks prev ON prev.height = b.height - 1 \
+                 WHERE prev.block_hash IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, SqlValue>(1)?))
+            })?;
+            for row in rows {
+                let (h_i64, raw) = row?;
+                if h_i64 <= 1 {
+                    continue;
+                }
+                let h = h_i64 as u64;
+                let bjson = self.decode_block_sql_value(h, raw)?;
+                if let Some(parent) = Self::extract_parent_hash_from_block_json(&bjson) {
+                    to_update.push((h - 1, parent));
+                }
+            }
+        }
+        if !to_update.is_empty() {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut upd = tx.prepare_cached(
+                    "UPDATE blocks SET block_hash = ?1 WHERE height = ?2 AND block_hash IS NULL",
+                )?;
+                for (h, bh) in to_update {
+                    if let Ok(h_i64) = i64::try_from(h) {
+                        upd.execute(params![bh.as_slice(), h_i64])?;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// Move one finalized block at a time, outside the ledger write path.
@@ -1987,7 +2406,7 @@ impl SqliteStateProvider {
             let last: u64 = conn.query_row("SELECT last_height FROM history_tier WHERE id=1", [], |r| r.get::<_, i64>(0))? as u64;
             if last >= through { return Ok(None); }
             let height = last + 1;
-            let json: String = conn.query_row("SELECT block_json FROM blocks WHERE height=?1", [height as i64], |r| r.get(0))?;
+            let json: String = conn.query_row("SELECT block_json FROM blocks WHERE height=?1", [i64::try_from(height)?], |r| r.get(0))?;
             (height, json)
         };
         let reference = tier.encode(height, &json)?;
@@ -2002,8 +2421,8 @@ impl SqliteStateProvider {
         let mut conn = self.conn.lock().unwrap();
         self.verify_and_renew_lease_locked(&conn)?;
         let tx = conn.transaction()?;
-        if tx.execute("UPDATE blocks SET block_json=?1 WHERE height=?2 AND block_json=?3", params![new,h as i64,old])? != 1
-            || tx.execute("UPDATE history_tier SET last_height=?1 WHERE id=1 AND last_height=?2", params![to as i64,from as i64])? != 1 {
+        if tx.execute("UPDATE blocks SET block_json=?1 WHERE height=?2 AND block_json=?3", params![new, i64::try_from(h)?, old])? != 1
+            || tx.execute("UPDATE history_tier SET last_height=?1 WHERE id=1 AND last_height=?2", params![i64::try_from(to)?, i64::try_from(from)?])? != 1 {
             bail!("history moved during conversion");
         }
         tx.commit()?;
@@ -2020,7 +2439,7 @@ impl SqliteStateProvider {
                 "SELECT last_height FROM history_tier WHERE id=1", [], |r| r.get::<_, i64>(0))? as u64;
             if h == 0 { return Ok(restored); }
             let raw: SqlValue = self.conn.lock().unwrap().query_row(
-                "SELECT block_json FROM blocks WHERE height=?1", [h as i64], |r| r.get(0))?;
+                "SELECT block_json FROM blocks WHERE height=?1", [i64::try_from(h)?], |r| r.get(0))?;
             let json = match &raw {
                 SqlValue::Blob(reference) => tier.decode(h, reference)?,
                 SqlValue::Text(text) => text.clone(), // a verified backfill already restored this row
@@ -2071,7 +2490,7 @@ impl SqliteStateProvider {
             let tx = conn.transaction()?;
             tx.execute(
                 "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
-                params![archived_epoch as i64, leaf_count as i64, archived_root.as_slice()],
+                params![i64::try_from(archived_epoch)?, i64::try_from(leaf_count)?, archived_root.as_slice()],
             )?;
             write_chunked_epoch_levels(&tx, archived_epoch, tree.levels())?;
             tx.execute("DELETE FROM shielded_notes", [])?;
@@ -2146,7 +2565,8 @@ impl SqliteStateProvider {
             );
             CREATE TABLE IF NOT EXISTS blocks (
                 height INTEGER PRIMARY KEY,
-                block_json TEXT NOT NULL
+                block_json TEXT NOT NULL,
+                block_hash BLOB
             );
             CREATE TABLE IF NOT EXISTS receipts (
                 tx_hash BLOB PRIMARY KEY,
@@ -2170,6 +2590,12 @@ impl SqliteStateProvider {
             CREATE TABLE IF NOT EXISTS validator_signer_identities (
                 chain_id INTEGER NOT NULL,
                 validator BLOB NOT NULL,
+                PRIMARY KEY (chain_id, validator)
+            );
+            CREATE TABLE IF NOT EXISTS validator_signer_floors (
+                chain_id INTEGER NOT NULL,
+                validator BLOB NOT NULL,
+                floor_height INTEGER NOT NULL,
                 PRIMARY KEY (chain_id, validator)
             );
             CREATE TABLE IF NOT EXISTS historical_epoch_notes (
@@ -2203,7 +2629,8 @@ impl SqliteStateProvider {
                 holder_id TEXT NOT NULL,
                 fencing_token INTEGER NOT NULL,
                 acquired_ms INTEGER NOT NULL,
-                heartbeat_ms INTEGER NOT NULL
+                heartbeat_ms INTEGER NOT NULL,
+                ttl_ms INTEGER NOT NULL DEFAULT 15000
             );
             CREATE TABLE IF NOT EXISTS sponsor_budgets (
                 sponsor_id BLOB PRIMARY KEY,
@@ -2221,6 +2648,30 @@ impl SqliteStateProvider {
             "#,
         )
         .context("failed to initialize SQLite state tables")?;
+
+        // Idempotent schema migrations for pre-v0.5.2 databases (`[STATE-01]`, `blocks.block_hash`).
+        {
+            let has_col = |table: &str, col: &str| -> Result<bool> {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(cols.iter().any(|c| c == col))
+            };
+            if !has_col("blocks", "block_hash")? {
+                conn.execute("ALTER TABLE blocks ADD COLUMN block_hash BLOB", [])?;
+            }
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_blocks_hash ON blocks(block_hash)",
+                [],
+            )?;
+            if !has_col("validator_signer_lease", "ttl_ms")? {
+                conn.execute(
+                    "ALTER TABLE validator_signer_lease ADD COLUMN ttl_ms INTEGER NOT NULL DEFAULT 15000",
+                    [],
+                )?;
+            }
+        }
 
         let cache = MemoryStateProvider::new();
         let mut loaded_wal_lines = 0usize;
@@ -2408,14 +2859,54 @@ impl SqliteStateProvider {
                     inner.meta.signed_checkpoint_hashes.insert(h, hash_arr);
                 }
             }
+            // Load durable signer compaction floors (`[STATE-02]`).
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT chain_id, validator, floor_height FROM validator_signer_floors",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                })?;
+                for row in rows {
+                    let (cid, val_b, floor_h) = row?;
+                    let val_arr: [u8; 32] = val_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt validator address in validator_signer_floors")
+                    })?;
+                    inner
+                        .signer_watermark_floors
+                        .entry((cid, Address(val_arr)))
+                        .and_modify(|cur| *cur = (*cur).max(floor_h))
+                        .or_insert(floor_h);
+                }
+            }
             if let Some(ref sidecar_path) = signer_sidecar_path {
-                let (sidecar_map, sidecar_inits, lines) = SignerWatermarkSidecar::load(sidecar_path)?;
+                let (sidecar_map, sidecar_inits, sidecar_floors, lines) =
+                    SignerWatermarkSidecar::load(sidecar_path)?;
                 loaded_wal_lines = lines;
                 for (cid, addr) in sidecar_inits {
                     inner.initialized_signers.insert((cid, addr));
                     conn.execute(
                         "INSERT OR IGNORE INTO validator_signer_identities (chain_id, validator) VALUES (?1, ?2)",
-                        params![cid as i64, addr.as_bytes().as_slice()],
+                        params![i64::try_from(cid)?, addr.as_bytes().as_slice()],
+                    )?;
+                }
+                for ((cid, addr), floor_h) in sidecar_floors {
+                    let merged_floor = *inner
+                        .signer_watermark_floors
+                        .entry((cid, addr))
+                        .and_modify(|cur| *cur = (*cur).max(floor_h))
+                        .or_insert(floor_h);
+                    conn.execute(
+                        "INSERT INTO validator_signer_floors (chain_id, validator, floor_height) VALUES (?1, ?2, ?3) ON CONFLICT(chain_id, validator) DO UPDATE SET floor_height = MAX(floor_height, excluded.floor_height)",
+                        params![
+                            i64::try_from(cid)?,
+                            addr.as_bytes().as_slice(),
+                            i64::try_from(merged_floor)?
+                        ],
                     )?;
                 }
                 for ((cid, addr), heights) in sidecar_map {
@@ -2432,7 +2923,12 @@ impl SqliteStateProvider {
                                 slot.insert(h, hash);
                                 conn.execute(
                                     "INSERT OR IGNORE INTO validator_signer_watermarks (chain_id, validator, height, block_hash) VALUES (?1, ?2, ?3, ?4)",
-                                    params![cid as i64, addr.as_bytes().as_slice(), h as i64, hash.as_slice()],
+                                    params![
+                                        i64::try_from(cid)?,
+                                        addr.as_bytes().as_slice(),
+                                        i64::try_from(h)?,
+                                        hash.as_slice()
+                                    ],
                                 )?;
                             }
                         }
@@ -2525,20 +3021,27 @@ impl SqliteStateProvider {
             )?;
         }
 
-        // Claim monotonic cross-host fencing lease in BOTH SQLite and atomic lease file (`[A01]`).
+        // Claim monotonic cross-host fencing lease in BOTH SQLite and atomic lease file (`[A01]`, `[STATE-01]`).
         let (signer_lease_path, lease_holder_id, lease_fencing_token, lease_acquired_ms, lease_ttl_ms) =
             if let Some((lease_path, holder_id, file_prev_token, ttl_ms, now_ms)) = lease_init {
-                let db_row: Option<(String, u64, u64)> = conn
+                let db_row: Option<(String, u64, u64, u64)> = conn
                     .query_row(
-                        "SELECT holder_id, fencing_token, heartbeat_ms FROM validator_signer_lease WHERE id = 1",
+                        "SELECT holder_id, fencing_token, heartbeat_ms, ttl_ms FROM validator_signer_lease WHERE id = 1",
                         [],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)),
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)? as u64,
+                                r.get::<_, i64>(2)? as u64,
+                                r.get::<_, i64>(3)? as u64,
+                            ))
+                        },
                     )
                     .optional()?;
                 let mut prev_token = file_prev_token;
-                if let Some((db_holder, db_token, db_hb)) = db_row {
+                if let Some((db_holder, db_token, db_hb, db_ttl_ms)) = db_row {
                     prev_token = prev_token.max(db_token);
-                    let active_until = db_hb.saturating_add(ttl_ms);
+                    let active_until = db_hb.saturating_add(db_ttl_ms.max(ttl_ms));
                     if db_hb > 0 && db_holder != holder_id && now_ms < active_until {
                         bail!(
                             "cross-host SQLite signer lease held by '{}' (token={}, expires in {}ms)",
@@ -2550,8 +3053,14 @@ impl SqliteStateProvider {
                 }
                 let next_token = prev_token.saturating_add(1);
                 conn.execute(
-                    "INSERT OR REPLACE INTO validator_signer_lease (id, holder_id, fencing_token, acquired_ms, heartbeat_ms) VALUES (1, ?1, ?2, ?3, ?4)",
-                    params![holder_id, next_token as i64, now_ms as i64, now_ms as i64],
+                    "INSERT OR REPLACE INTO validator_signer_lease (id, holder_id, fencing_token, acquired_ms, heartbeat_ms, ttl_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        holder_id,
+                        i64::try_from(next_token)?,
+                        i64::try_from(now_ms)?,
+                        i64::try_from(now_ms)?,
+                        i64::try_from(ttl_ms)?
+                    ],
                 )?;
                 let rec = SignerLeaseRecord {
                     holder_id: holder_id.clone(),
@@ -2570,6 +3079,7 @@ impl SqliteStateProvider {
             history_tier: None,
             conn: Mutex::new(conn),
             cache,
+            block_hash_cache: RwLock::new(BlockHashIndexCache::bounded(MAX_RAM_BLOCK_HASH_CACHE)),
             signer_sidecar_path,
             signer_lease_path,
             lease_holder_id,
@@ -2588,16 +3098,21 @@ impl SqliteStateProvider {
             return Ok(0);
         };
         let expected_token = *self.lease_fencing_token.lock().unwrap();
-        if let Some(file_rec) = read_lease_file(lease_path)? {
-            if file_rec.holder_id != *holder_id || file_rec.fencing_token != expected_token {
-                bail!(
-                    "fenced stale writer: lease file owned by '{}' token={}, expected '{}' token={}",
-                    file_rec.holder_id,
-                    file_rec.fencing_token,
-                    holder_id,
-                    expected_token
-                );
-            }
+        // [STATE-01] Fail closed if lease file or SQLite lease row is missing/deleted!
+        let Some(file_rec) = read_lease_file(lease_path)? else {
+            bail!(
+                "fenced stale writer: signer lease file {} missing or empty",
+                lease_path.display()
+            );
+        };
+        if file_rec.holder_id != *holder_id || file_rec.fencing_token != expected_token {
+            bail!(
+                "fenced stale writer: lease file owned by '{}' token={}, expected '{}' token={}",
+                file_rec.holder_id,
+                file_rec.fencing_token,
+                holder_id,
+                expected_token
+            );
         }
         let db_row: Option<(String, u64)> = conn
             .query_row(
@@ -2606,22 +3121,34 @@ impl SqliteStateProvider {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
             )
             .optional()?;
-        if let Some((db_holder, db_token)) = db_row {
-            if db_holder != *holder_id || db_token != expected_token {
-                bail!(
-                    "fenced stale writer: SQLite lease owned by '{}' token={}, expected '{}' token={}",
-                    db_holder,
-                    db_token,
-                    holder_id,
-                    expected_token
-                );
-            }
+        let Some((db_holder, db_token)) = db_row else {
+            bail!("fenced stale writer: SQLite validator_signer_lease row missing");
+        };
+        if db_holder != *holder_id || db_token != expected_token {
+            bail!(
+                "fenced stale writer: SQLite lease owned by '{}' token={}, expected '{}' token={}",
+                db_holder,
+                db_token,
+                holder_id,
+                expected_token
+            );
         }
         let now_ms = unix_now_ms();
-        conn.execute(
-            "UPDATE validator_signer_lease SET heartbeat_ms = ?1 WHERE id = 1 AND holder_id = ?2 AND fencing_token = ?3",
-            params![now_ms as i64, holder_id, expected_token as i64],
+        let updated = conn.execute(
+            "UPDATE validator_signer_lease SET heartbeat_ms = ?1, ttl_ms = ?2 WHERE id = 1 AND holder_id = ?3 AND fencing_token = ?4",
+            params![
+                i64::try_from(now_ms)?,
+                i64::try_from(self.lease_ttl_ms)?,
+                holder_id,
+                i64::try_from(expected_token)?
+            ],
         )?;
+        if updated != 1 {
+            bail!(
+                "fenced stale writer: SQLite lease renewal affected {} rows (expected 1)",
+                updated
+            );
+        }
         let rec = SignerLeaseRecord {
             holder_id: holder_id.clone(),
             fencing_token: expected_token,
@@ -2689,22 +3216,102 @@ impl StateProvider for SqliteStateProvider {
         block_json: &str,
         receipts: &[([u8; 32], String)],
     ) -> Result<()> {
+        let height_i64 = i64::try_from(height)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO blocks (height, block_json) VALUES (?1, ?2)",
-            params![height as i64, block_json],
+            "INSERT INTO blocks (height, block_json) VALUES (?1, ?2) ON CONFLICT(height) DO UPDATE SET block_json = excluded.block_json",
+            params![height_i64, block_json],
         )?;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
             )?;
             for (h, rj) in receipts {
-                stmt.execute(params![h.as_slice(), height as i64, rj])?;
+                stmt.execute(params![h.as_slice(), height_i64, rj])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn persist_block_hash_index(&self, height: u64, block_hash: [u8; 32]) -> Result<()> {
+        let height_i64 = i64::try_from(height)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE blocks SET block_hash = ?1 WHERE height = ?2",
+                params![block_hash.as_slice(), height_i64],
+            )?;
+        }
+        self.block_hash_cache
+            .write()
+            .unwrap()
+            .insert(block_hash, height);
+        Ok(())
+    }
+
+    fn load_block_height_by_hash(&self, block_hash: &[u8; 32]) -> Result<Option<u64>> {
+        if let Some(h) = self.block_hash_cache.read().unwrap().get(block_hash) {
+            return Ok(Some(h));
+        }
+        let db_hit: Option<i64> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT height FROM blocks WHERE block_hash = ?1 LIMIT 1",
+                params![block_hash.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if let Some(h) = db_hit {
+            let height = u64::try_from(h)?;
+            self.block_hash_cache
+                .write()
+                .unwrap()
+                .insert(*block_hash, height);
+            return Ok(Some(height));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn snapshot_account_proof(
+        &self,
+        addr: &Address,
+        storage_keys: &[Vec<u8>],
+    ) -> Result<(
+        u64,
+        StateRoots,
+        Account,
+        Option<Vec<(bool, [u8; 32])>>,
+        Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<(bool, [u8; 32])>>)>,
+    )> {
+        self.cache.snapshot_account_proof(addr, storage_keys)
+    }
+
+    fn snapshot_note_merkle_path(
+        &self,
+        leaf_index: u64,
+    ) -> Result<(u64, [u8; 32], Option<NoteMerklePath>)> {
+        self.cache.snapshot_note_merkle_path(leaf_index)
+    }
+
+    fn snapshot_storage_slot(
+        &self,
+        addr: &Address,
+        key: &[u8],
+    ) -> Result<(u64, StateRoots, Option<Vec<u8>>)> {
+        self.cache.snapshot_storage_slot(addr, key)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn snapshot_code_info(
+        &self,
+        addr: &Address,
+        storage_keys: &[&[u8]],
+    ) -> Result<(u64, StateRoots, Account, Option<Vec<u8>>, Vec<Option<Vec<u8>>>)> {
+        self.cache.snapshot_code_info(addr, storage_keys)
     }
 
     fn load_persisted_block_json(&self, height: u64) -> Result<Option<String>> {
@@ -2716,11 +3323,8 @@ impl StateProvider for SqliteStateProvider {
             params![height as i64], |r| r.get(0),
         ).optional()?;
         match row {
-            Some(SqlValue::Blob(record)) => Ok(Some(self.history_tier.as_ref()
-                .context("history tier unavailable")?.decode(height, &record)?)),
-            Some(SqlValue::Text(text)) => Ok(Some(text)),
+            Some(raw) => Ok(Some(self.decode_block_sql_value(height, raw)?)),
             None => Ok(None),
-            _ => bail!("invalid history record type"),
         }
     }
 
@@ -2736,11 +3340,12 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn persist_finality_certificate(&self, height: u64, cert_json: &str) -> Result<()> {
+        let height_i64 = i64::try_from(height)?;
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
                 "INSERT OR REPLACE INTO finality_certificates (height, cert_json) VALUES (?1, ?2)",
-                params![height as i64, cert_json],
+                params![height_i64, cert_json],
             )?;
         }
         {
@@ -2935,6 +3540,7 @@ impl StateProvider for SqliteStateProvider {
         if guard.initialized_signers.contains(&(chain_id, *validator)) {
             return Ok(());
         }
+        let chain_id_i64 = i64::try_from(chain_id)?;
         if let Some(ref sidecar_path) = self.signer_sidecar_path {
             SignerWatermarkSidecar::append_init(sidecar_path, chain_id, validator)?;
             *self.signer_wal_lines.lock().unwrap() += 1;
@@ -2943,7 +3549,7 @@ impl StateProvider for SqliteStateProvider {
             let conn = self.conn.lock().unwrap();
             conn.execute(
                 "INSERT OR IGNORE INTO validator_signer_identities (chain_id, validator) VALUES (?1, ?2)",
-                params![chain_id as i64, validator.as_bytes().as_slice()],
+                params![chain_id_i64, validator.as_bytes().as_slice()],
             )?;
         }
         guard.initialized_signers.insert((chain_id, *validator));
@@ -2957,6 +3563,8 @@ impl StateProvider for SqliteStateProvider {
         height: u64,
         block_hash: [u8; 32],
     ) -> Result<()> {
+        let chain_id_i64 = i64::try_from(chain_id)?;
+        let height_i64 = i64::try_from(height)?;
         let mut guard = self.cache.inner.write().unwrap();
         // Check existing local watermark BEFORE mutating disk or RAM (`[P0-02]`)!
         if let Some(existing_map) = guard.local_signer_watermarks.get(&(chain_id, *validator)) {
@@ -2973,6 +3581,15 @@ impl StateProvider for SqliteStateProvider {
                 return Ok(());
             }
         }
+        // [STATE-02] Refuse signing any height `<= floor_height` unless matched by a retained entry above!
+        if let Some(&floor) = guard.signer_watermark_floors.get(&(chain_id, *validator)) {
+            if height <= floor {
+                bail!(
+                    "equivocation guard: height {height} is at or below compacted signer watermark floor {floor} for validator {}",
+                    validator.to_bech32m()
+                );
+            }
+        }
         // Enforce cross-host fencing lease BEFORE appending to WAL or SQLite (`[A01]`)!
         {
             let conn = self.conn.lock().unwrap();
@@ -2987,9 +3604,9 @@ impl StateProvider for SqliteStateProvider {
             conn.execute(
                 "INSERT INTO validator_signer_watermarks (chain_id, validator, height, block_hash) VALUES (?1, ?2, ?3, ?4)",
                 params![
-                    chain_id as i64,
+                    chain_id_i64,
                     validator.as_bytes().as_slice(),
-                    height as i64,
+                    height_i64,
                     block_hash.as_slice()
                 ],
             )?;
@@ -3002,16 +3619,31 @@ impl StateProvider for SqliteStateProvider {
             .insert(height, block_hash);
         guard.meta.signed_checkpoint_hashes.insert(height, block_hash);
 
-        // Periodic bounded crash-safe WAL compaction so steady-state disk size stays O(1) (`[A07]`).
+        // Periodic bounded crash-safe WAL compaction so steady-state disk size stays O(1) (`[A07]`, `[STATE-02]`).
         if let Some(ref sidecar_path) = self.signer_sidecar_path {
             let mut wal_lines = self.signer_wal_lines.lock().unwrap();
             *wal_lines += 1;
             if *wal_lines >= SIGNER_WAL_COMPACT_THRESHOLD {
-                let compacted = SignerWatermarkSidecar::compact(
+                let (compacted, next_floors) = SignerWatermarkSidecar::compact(
                     sidecar_path,
                     &guard.local_signer_watermarks,
                     &guard.initialized_signers,
+                    &guard.signer_watermark_floors,
                 )?;
+                {
+                    let conn = self.conn.lock().unwrap();
+                    let mut stmt = conn.prepare_cached(
+                        "INSERT INTO validator_signer_floors (chain_id, validator, floor_height) VALUES (?1, ?2, ?3) ON CONFLICT(chain_id, validator) DO UPDATE SET floor_height = MAX(floor_height, excluded.floor_height)",
+                    )?;
+                    for (&(cid, addr), &floor_h) in &next_floors {
+                        stmt.execute(params![
+                            i64::try_from(cid)?,
+                            addr.as_bytes().as_slice(),
+                            i64::try_from(floor_h)?
+                        ])?;
+                    }
+                }
+                guard.signer_watermark_floors = next_floors;
                 *wal_lines = compacted;
             }
         }
@@ -3248,8 +3880,8 @@ impl StateProvider for SqliteStateProvider {
                 for rec in &archived_notes {
                     let enc_json = serde_json::to_string(&rec.encrypted_note)?;
                     hist_stmt.execute(params![
-                        archived_epoch as i64,
-                        rec.leaf_index as i64,
+                        i64::try_from(archived_epoch)?,
+                        i64::try_from(rec.leaf_index)?,
                         rec.commitment.as_slice(),
                         enc_json
                     ])?;
@@ -3257,7 +3889,11 @@ impl StateProvider for SqliteStateProvider {
             }
             tx.execute(
                 "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
-                params![archived_epoch as i64, archived_leaf_count as i64, archived_root.as_slice()],
+                params![
+                    i64::try_from(archived_epoch)?,
+                    i64::try_from(archived_leaf_count)?,
+                    archived_root.as_slice()
+                ],
             )?;
             write_chunked_epoch_levels(&tx, archived_epoch, &archived_all_levels)?;
             tx.execute("DELETE FROM shielded_notes", [])?;
@@ -3339,6 +3975,7 @@ impl StateProvider for SqliteStateProvider {
             meta: guard.meta.clone(),
             finality_certs: guard.finality_certs.clone(),
             local_signer_watermarks: guard.local_signer_watermarks.clone(),
+            signer_watermark_floors: guard.signer_watermark_floors.clone(),
             initialized_signers: guard.initialized_signers.clone(),
         };
         let applied = staged.apply_batch_incremental(&batch, false);
@@ -3404,15 +4041,15 @@ impl StateProvider for SqliteStateProvider {
                 for rec in &rollover.notes {
                     let enc_json = serde_json::to_string(&rec.encrypted_note)?;
                     hist_stmt.execute(params![
-                        rollover.epoch as i64,
-                        rec.leaf_index as i64,
+                        i64::try_from(rollover.epoch)?,
+                        i64::try_from(rec.leaf_index)?,
                         rec.commitment.as_slice(),
                         enc_json
                     ])?;
                 }
                 epoch_root_stmt.execute(params![
-                    rollover.epoch as i64,
-                    rollover.leaf_count as i64,
+                    i64::try_from(rollover.epoch)?,
+                    i64::try_from(rollover.leaf_count)?,
                     rollover.root.as_slice()
                 ])?;
                 let mut all_levels = Vec::with_capacity(rollover.internal_levels.len() + 1);
@@ -3429,7 +4066,7 @@ impl StateProvider for SqliteStateProvider {
             for rec in &applied.appended_active_notes {
                 let enc_json = serde_json::to_string(&rec.encrypted_note)?;
                 note_stmt.execute(params![
-                    rec.leaf_index as i64,
+                    i64::try_from(rec.leaf_index)?,
                     rec.commitment.as_slice(),
                     enc_json
                 ])?;
@@ -3465,7 +4102,7 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR IGNORE INTO sponsor_used_nonces (sponsor_id, nonce) VALUES (?1, ?2)",
             )?;
             for &(id, nonce) in &batch.sponsor_nonces {
-                stmt.execute(params![id.as_slice(), nonce as i64])?;
+                stmt.execute(params![id.as_slice(), i64::try_from(nonce)?])?;
             }
         }
         if !batch.sponsor_epoch_updates.is_empty() {
@@ -3473,23 +4110,41 @@ impl StateProvider for SqliteStateProvider {
                 "INSERT OR REPLACE INTO sponsor_budget_epochs (sponsor_id, epoch) VALUES (?1, ?2)",
             )?;
             for (id, ep) in &batch.sponsor_epoch_updates {
-                stmt.execute(params![id.as_slice(), *ep as i64])?;
+                stmt.execute(params![id.as_slice(), i64::try_from(*ep)?])?;
             }
         }
+        let mut committed_block_hash: Option<(u64, [u8; 32])> = None;
         if let Some((height, ref block_json, ref receipts)) = batch.block_record {
+            let height_i64 = i64::try_from(height)?;
+            let block_hash_opt: Option<[u8; 32]> =
+                if staged.meta.height == height && staged.meta.last_block_hash != [0u8; 32] {
+                    Some(staged.meta.last_block_hash)
+                } else {
+                    None
+                };
             tx.execute(
-                "INSERT OR REPLACE INTO blocks (height, block_json) VALUES (?1, ?2)",
-                params![height as i64, block_json],
+                "INSERT INTO blocks (height, block_json, block_hash) VALUES (?1, ?2, ?3) ON CONFLICT(height) DO UPDATE SET block_json = excluded.block_json, block_hash = COALESCE(excluded.block_hash, blocks.block_hash)",
+                params![
+                    height_i64,
+                    block_json,
+                    block_hash_opt.as_ref().map(|h| h.as_slice())
+                ],
             )?;
+            if let Some(bh) = block_hash_opt {
+                committed_block_hash = Some((height, bh));
+            }
             let mut rec_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
             )?;
             for (tx_hash, rec_json) in receipts {
-                rec_stmt.execute(params![tx_hash.as_slice(), height as i64, rec_json])?;
+                rec_stmt.execute(params![tx_hash.as_slice(), height_i64, rec_json])?;
             }
         }
 
         tx.commit()?;
+        if let Some((height, bh)) = committed_block_hash {
+            self.block_hash_cache.write().unwrap().insert(bh, height);
+        }
         // The transaction succeeded. Reuse the live value map and apply just
         // this write set while the guard still excludes readers. The candidate
         // has already computed the same updates on its shared trie paths.
@@ -3533,6 +4188,7 @@ impl StateProvider for SqliteStateProvider {
         // Preserve local validator signing history & locally verified finality certificates INDEPENDENTLY
         // of imported ledger snapshots (`[P0-02]`): NEVER erase `validator_signer_watermarks` or sidecar!
         next_inner.local_signer_watermarks = guard.local_signer_watermarks.clone();
+        next_inner.signer_watermark_floors = guard.signer_watermark_floors.clone();
         next_inner.initialized_signers = guard.initialized_signers.clone();
         next_inner.finality_certs = guard.finality_certs.clone();
         next_inner.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
@@ -3599,7 +4255,7 @@ impl StateProvider for SqliteStateProvider {
                 for rec in &next_inner.notes {
                     let json = serde_json::to_string(&rec.encrypted_note)?;
                     stmt.execute(params![
-                        rec.leaf_index as i64,
+                        i64::try_from(rec.leaf_index)?,
                         rec.commitment.as_slice(),
                         json
                     ])?;
@@ -3633,7 +4289,7 @@ impl StateProvider for SqliteStateProvider {
                     "INSERT INTO sponsor_used_nonces (sponsor_id, nonce) VALUES (?1, ?2)",
                 )?;
                 for &(id, nonce) in &next_inner.sponsor_used_nonces {
-                    stmt.execute(params![id.as_slice(), nonce as i64])?;
+                    stmt.execute(params![id.as_slice(), i64::try_from(nonce)?])?;
                 }
             }
             {
@@ -3641,7 +4297,71 @@ impl StateProvider for SqliteStateProvider {
                     "INSERT INTO sponsor_budget_epochs (sponsor_id, epoch) VALUES (?1, ?2)",
                 )?;
                 for (id, ep) in &next_inner.sponsor_budget_epochs {
-                    stmt.execute(params![id.as_slice(), *ep as i64])?;
+                    stmt.execute(params![id.as_slice(), i64::try_from(*ep)?])?;
+                }
+            }
+            // [STATE-03] Purge `historical_epoch_*` rows whose roots are not in `next_inner.meta.retained_epoch_note_roots`.
+            {
+                let retained_roots: BTreeSet<[u8; 32]> = next_inner
+                    .meta
+                    .retained_epoch_note_roots
+                    .iter()
+                    .copied()
+                    .collect();
+                if retained_roots.is_empty() {
+                    tx.execute_batch(
+                        "DELETE FROM historical_epoch_roots; DELETE FROM historical_epoch_notes; DELETE FROM historical_epoch_nodes; DELETE FROM historical_epoch_node_chunks;",
+                    )?;
+                } else {
+                    let mut valid_epochs: BTreeSet<i64> = BTreeSet::new();
+                    {
+                        let mut stmt =
+                            tx.prepare("SELECT epoch, root FROM historical_epoch_roots")?;
+                        let rows = stmt.query_map([], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                        })?;
+                        for row in rows {
+                            let (ep, root_vec) = row?;
+                            if let Ok(arr) = <[u8; 32]>::try_from(root_vec) {
+                                if retained_roots.contains(&arr) {
+                                    valid_epochs.insert(ep);
+                                }
+                            }
+                        }
+                    }
+                    let mut all_epochs: BTreeSet<i64> = BTreeSet::new();
+                    for tbl in [
+                        "historical_epoch_roots",
+                        "historical_epoch_notes",
+                        "historical_epoch_nodes",
+                        "historical_epoch_node_chunks",
+                    ] {
+                        let mut stmt = tx.prepare(&format!("SELECT DISTINCT epoch FROM {tbl}"))?;
+                        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                        for row in rows {
+                            all_epochs.insert(row?);
+                        }
+                    }
+                    for ep in all_epochs {
+                        if !valid_epochs.contains(&ep) {
+                            tx.execute(
+                                "DELETE FROM historical_epoch_roots WHERE epoch = ?1",
+                                params![ep],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM historical_epoch_notes WHERE epoch = ?1",
+                                params![ep],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM historical_epoch_nodes WHERE epoch = ?1",
+                                params![ep],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM historical_epoch_node_chunks WHERE epoch = ?1",
+                                params![ep],
+                            )?;
+                        }
+                    }
                 }
             }
             tx.commit()?;
@@ -3832,6 +4552,349 @@ mod storage_staging_tests {
             SqliteStateProvider::open(&db_path).is_err(),
             "corrupt SponsorBudget JSON in SQLite must fail closed on open"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state01_state02_state03_and_v052_cross_crate_interfaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort-v052-state-{}",
+            hex::encode(fort_crypto::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+
+        // 1. [STATE-01] Fail-closed lease renewal when lease file or SQLite row is missing,
+        //    and persisted `ttl_ms` enforced on takeover + idempotent migration.
+        {
+            let db = SqliteStateProvider::open(&db_path).unwrap();
+            let lease_path = std::path::PathBuf::from(format!("{}.signer.lease.json", db_path.display()));
+            assert!(db.refresh_signer_lease().is_ok());
+
+            // Deleting lease file MUST fail closed!
+            let saved_lease = std::fs::read(&lease_path).unwrap();
+            std::fs::remove_file(&lease_path).unwrap();
+            assert!(
+                db.refresh_signer_lease().is_err(),
+                "STATE-01: missing lease file must fail closed"
+            );
+            std::fs::write(&lease_path, &saved_lease).unwrap();
+            assert!(db.refresh_signer_lease().is_ok());
+
+            // Deleting SQLite lease row MUST fail closed!
+            {
+                let conn = db.conn.lock().unwrap();
+                conn.execute("DELETE FROM validator_signer_lease WHERE id = 1", [])
+                    .unwrap();
+            }
+            assert!(
+                db.refresh_signer_lease().is_err(),
+                "STATE-01: missing SQLite validator_signer_lease row must fail closed"
+            );
+        }
+
+        // Verify persisted `ttl_ms` prevents premature takeover when active holder has longer ttl_ms
+        let db_path2 = dir.join("state_ttl.sqlite");
+        {
+            let db = SqliteStateProvider::open(&db_path2).unwrap();
+            let now = unix_now_ms();
+            {
+                let conn = db.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE validator_signer_lease SET holder_id = 'other-host', fencing_token = 5, heartbeat_ms = ?1, ttl_ms = 60000 WHERE id = 1",
+                    params![now as i64],
+                )
+                .unwrap();
+            }
+            // Drop db (won't release 'other-host' since holder_id != self.lease_holder_id)
+        }
+        // Remove lease file so open_with_history checks SQLite `db_ttl_ms` directly
+        let lease_path2 = std::path::PathBuf::from(format!("{}.signer.lease.json", db_path2.display()));
+        let _ = std::fs::remove_file(&lease_path2);
+        assert!(
+            SqliteStateProvider::open(&db_path2).is_err(),
+            "STATE-01: active SQLite lease with persisted ttl_ms must block takeover"
+        );
+
+        // 2. [STATE-02] Monotonic `floor_height` in SignerWatermarkSidecar::compact refuses
+        //    signing any height <= floor_height unless matching a retained entry!
+        let db_path3 = dir.join("state_wal.sqlite");
+        let val = Address([0x44; 32]);
+        let total_heights = (SIGNER_WAL_RETAIN_PER_VALIDATOR + 10) as u64;
+        let mut h_map = BTreeMap::new();
+        for h in 1..=total_heights {
+            let mut bh = [0u8; 32];
+            bh[..8].copy_from_slice(&h.to_le_bytes());
+            h_map.insert(h, bh);
+        }
+        let sidecar = std::path::PathBuf::from(format!("{}.signer.json", db_path3.display()));
+        let mut all_map = BTreeMap::new();
+        all_map.insert((4314u64, val), h_map);
+        let mut inits = BTreeSet::new();
+        inits.insert((4314u64, val));
+        let (_cnt, floors) = SignerWatermarkSidecar::compact(&sidecar, &all_map, &inits, &BTreeMap::new()).unwrap();
+        assert_eq!(floors.get(&(4314u64, val)), Some(&10u64));
+
+        // Open fresh SQLite DB against that compacted sidecar:
+        // - Height 5 (<= floor 10, pruned) MUST be refused!
+        // - Height 10 (== floor 10, pruned) MUST be refused!
+        // - Height 11 (> floor 10, retained) with same hash MUST succeed; conflicting hash MUST fail!
+        // - Height total_heights + 1 MUST succeed!
+        {
+            let db = SqliteStateProvider::open(&db_path3).unwrap();
+            assert!(
+                db.record_signed_checkpoint(4314, &val, 5, [0xEE; 32]).is_err(),
+                "STATE-02: height below compacted floor must be refused"
+            );
+            assert!(
+                db.record_signed_checkpoint(4314, &val, 10, [0xEE; 32]).is_err(),
+                "STATE-02: height equal to compacted floor must be refused"
+            );
+            let mut h11 = [0u8; 32];
+            h11[..8].copy_from_slice(&11u64.to_le_bytes());
+            assert!(db.record_signed_checkpoint(4314, &val, 11, h11).is_ok());
+            assert!(db.record_signed_checkpoint(4314, &val, 11, [0x99; 32]).is_err());
+            assert!(db
+                .record_signed_checkpoint(4314, &val, total_heights + 1, [0x77; 32])
+                .is_ok());
+        }
+
+        // 3. [STATE-03] Checked i64::try_from rejects u64 > i64::MAX on SQLite writes,
+        //    and import_snapshot_verified purges stale historical_epoch_* rows!
+        let db_path4 = dir.join("state_epoch.sqlite");
+        {
+            let db = SqliteStateProvider::open(&db_path4).unwrap();
+            assert!(db.persist_block_and_receipts(u64::MAX, "{}", &[]).is_err());
+            assert!(db.persist_finality_certificate(u64::MAX, "{}").is_err());
+            assert!(db.persist_block_hash_index(u64::MAX, [1u8; 32]).is_err());
+
+            // Create two rolled-over historical epochs in SQLite
+            db.set_note_tree_epoch_capacity(1);
+            let mut b = StateWriteBatch::default();
+            b.new_notes.push(([0x11; 32], dummy_encrypted_note()));
+            b.new_notes.push(([0x22; 32], dummy_encrypted_note()));
+            db.commit_batch(b).unwrap();
+            assert!(db.historical_note_merkle_path(0, 0).unwrap().is_some());
+
+            // Import a fresh empty snapshot (retained_epoch_note_roots = empty) -> must purge historical_epoch_*!
+            let empty_mem = MemoryStateProvider::new();
+            let empty_roots = empty_mem.state_roots().unwrap();
+            let empty_snap = empty_mem.export_snapshot().unwrap();
+            db.import_snapshot_verified(empty_snap, empty_roots, None).unwrap();
+            assert!(
+                db.historical_note_merkle_path(0, 0).unwrap().is_none(),
+                "STATE-03: stale historical_epoch_* rows must be purged on snapshot import"
+            );
+            let hist_count: i64 = db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM historical_epoch_roots", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(hist_count, 0);
+        }
+
+        // 4. [v0.5.2 Cross-crate interfaces]: blocks.block_hash index + migration backfill +
+        //    atomic snapshot_account_proof & snapshot_note_merkle_path!
+        let db_path5 = dir.join("state_v052_ifaces.sqlite");
+        let bh1 = [0xA1; 32];
+        let bh2 = [0xB2; 32];
+        {
+            // Simulate pre-v0.5.2 SQLite DB without `block_hash` column on `blocks`
+            let conn = Connection::open(&db_path5).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE blocks (height INTEGER PRIMARY KEY, block_json TEXT NOT NULL);
+                 CREATE TABLE chain_meta (id INTEGER PRIMARY KEY CHECK (id = 1), meta_json TEXT NOT NULL);",
+            )
+            .unwrap();
+            let b1_json = serde_json::json!({"header": {"height": 1, "parent_hash": vec![0u8; 32]}}).to_string();
+            let b2_json = serde_json::json!({"header": {"height": 2, "parent_hash": bh1.to_vec()}}).to_string();
+            conn.execute("INSERT INTO blocks (height, block_json) VALUES (1, ?1)", params![b1_json]).unwrap();
+            conn.execute("INSERT INTO blocks (height, block_json) VALUES (2, ?1)", params![b2_json]).unwrap();
+            let mut m = ChainMeta::default();
+            m.height = 2;
+            m.last_block_hash = bh2;
+            conn.execute(
+                "INSERT INTO chain_meta (id, meta_json) VALUES (1, ?1)",
+                params![serde_json::to_string(&m).unwrap()],
+            )
+            .unwrap();
+        }
+        {
+            let db = SqliteStateProvider::open(&db_path5).unwrap();
+            // Migration backfilled both block 1 (from block 2's parent_hash) and block 2 (from chain_meta.last_block_hash)!
+            assert_eq!(db.load_block_height_by_hash(&bh1).unwrap(), Some(1));
+            assert_eq!(db.load_block_height_by_hash(&bh2).unwrap(), Some(2));
+            assert_eq!(db.load_block_height_by_hash(&[0xFF; 32]).unwrap(), None);
+
+            // Explicit persist_block_hash_index updates index cleanly
+            let bh3 = [0xC3; 32];
+            db.persist_block_and_receipts(3, "{}", &[]).unwrap();
+            db.persist_block_hash_index(3, bh3).unwrap();
+            assert_eq!(db.load_block_height_by_hash(&bh3).unwrap(), Some(3));
+
+            // Atomic snapshot_account_proof & snapshot_note_merkle_path
+            let addr = Address([0x55; 32]);
+            let mut batch = StateWriteBatch::default();
+            batch.accounts.insert(addr, Account { balance: 999, nonce: 7, ..Default::default() });
+            batch.storage.insert((addr, b"k1".to_vec()), Some(b"v1".to_vec()));
+            batch.new_notes.push(([0x77; 32], dummy_encrypted_note()));
+            let mut meta = db.get_chain_meta().unwrap();
+            meta.height = 42;
+            batch.meta = Some(meta);
+            let roots = db.commit_batch(batch).unwrap();
+
+            let (h, r, acct, acct_pf, st_pfs) = db
+                .snapshot_account_proof(&addr, &[b"k1".to_vec(), b"missing".to_vec()])
+                .unwrap();
+            assert_eq!(h, 42);
+            assert_eq!(r, roots);
+            assert_eq!(acct.balance, 999);
+            assert!(acct_pf.is_some());
+            assert_eq!(st_pfs.len(), 2);
+            assert_eq!(st_pfs[0].1, Some(b"v1".to_vec()));
+            assert!(st_pfs[0].2.is_some());
+            assert_eq!(st_pfs[1].1, None);
+
+            let (nh, nroot, npath) = db.snapshot_note_merkle_path(0).unwrap();
+            assert_eq!(nh, 42);
+            assert_eq!(nroot, roots.note_root);
+            assert!(npath.is_some());
+
+            // [RPC-04] Atomic snapshot_storage_slot & snapshot_code_info
+            let code_hash = [0x99; 32];
+            let code_bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+            let mut batch2 = StateWriteBatch::default();
+            batch2.code.insert(code_hash, code_bytes.clone());
+            batch2.accounts.insert(
+                addr,
+                Account {
+                    balance: 1_234,
+                    nonce: 8,
+                    code_hash: Some(code_hash),
+                    ..Default::default()
+                },
+            );
+            batch2.storage.insert((addr, b"k2".to_vec()), Some(b"v2".to_vec()));
+            let mut meta2 = db.get_chain_meta().unwrap();
+            meta2.height = 43;
+            batch2.meta = Some(meta2);
+            let roots2 = db.commit_batch(batch2).unwrap();
+
+            let (sh, sroots, sval) = db.snapshot_storage_slot(&addr, b"k2").unwrap();
+            assert_eq!(sh, 43);
+            assert_eq!(sroots, roots2);
+            assert_eq!(sval, Some(b"v2".to_vec()));
+            let (_, _, smissing) = db.snapshot_storage_slot(&addr, b"nope").unwrap();
+            assert_eq!(smissing, None);
+
+            let (ch, croots, cacct, ccode, cslots) = db
+                .snapshot_code_info(&addr, &[b"k1".as_slice(), b"k2".as_slice(), b"missing".as_slice()])
+                .unwrap();
+            assert_eq!(ch, 43);
+            assert_eq!(croots, roots2);
+            assert_eq!(cacct.balance, 1_234);
+            assert_eq!(cacct.code_hash, Some(code_hash));
+            assert_eq!(ccode, Some(code_bytes));
+            assert_eq!(cslots, vec![Some(b"v1".to_vec()), Some(b"v2".to_vec()), None]);
+        }
+
+        // 5. [STATE-02] floor == 0 MUST persist and refuse re-signing height 0 if height 0 was pruned!
+        let db_path6 = dir.join("state_floor0.sqlite");
+        let val0 = Address([0x45; 32]);
+        let mut h0_map = BTreeMap::new();
+        for h in 0..=(SIGNER_WAL_RETAIN_PER_VALIDATOR as u64) {
+            let mut bh = [0u8; 32];
+            bh[..8].copy_from_slice(&h.to_le_bytes());
+            h0_map.insert(h, bh);
+        }
+        let sidecar0 = std::path::PathBuf::from(format!("{}.signer.json", db_path6.display()));
+        let mut all0 = BTreeMap::new();
+        all0.insert((4314u64, val0), h0_map);
+        let mut inits0 = BTreeSet::new();
+        inits0.insert((4314u64, val0));
+        let (_cnt0, floors0) =
+            SignerWatermarkSidecar::compact(&sidecar0, &all0, &inits0, &BTreeMap::new()).unwrap();
+        assert_eq!(floors0.get(&(4314u64, val0)), Some(&0u64));
+        {
+            let db = SqliteStateProvider::open(&db_path6).unwrap();
+            assert!(
+                db.record_signed_checkpoint(4314, &val0, 0, [0xEE; 32]).is_err(),
+                "STATE-02: pruned height 0 (floor == 0) must be refused on reopen"
+            );
+        }
+
+        // 6. [STATE-03 / RPC-02] Startup block_hash migration decodes BOTH 'text' AND cooled 'blob' rows
+        //    in a single transaction, and bounded RAM block_hash_cache falls back to SQLite idx_blocks_hash!
+        struct PrefixHistoryTier;
+        impl HistoryTier for PrefixHistoryTier {
+            fn id(&self) -> String { "test-prefix-v1".to_string() }
+            fn encode(&self, height: u64, json: &str) -> Result<Vec<u8>> {
+                let mut out = height.to_le_bytes().to_vec();
+                out.extend_from_slice(json.as_bytes());
+                Ok(out)
+            }
+            fn decode(&self, height: u64, reference: &[u8]) -> Result<String> {
+                anyhow::ensure!(reference.len() >= 8 && reference[..8] == height.to_le_bytes());
+                Ok(String::from_utf8(reference[8..].to_vec())?)
+            }
+        }
+        let db_path7 = dir.join("state_blob_backfill.sqlite");
+        let tier = Arc::new(PrefixHistoryTier);
+        let bbh1 = [0xD1; 32];
+        let bbh2 = [0xD2; 32];
+        let bbh3 = [0xD3; 32];
+        {
+            let conn = Connection::open(&db_path7).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE blocks (height INTEGER PRIMARY KEY, block_json TEXT NOT NULL);
+                 CREATE TABLE chain_meta (id INTEGER PRIMARY KEY CHECK (id = 1), meta_json TEXT NOT NULL);
+                 CREATE TABLE history_tier (id INTEGER PRIMARY KEY CHECK(id=1), last_height INTEGER NOT NULL, codec TEXT NOT NULL);",
+            )
+            .unwrap();
+            let b1 = serde_json::json!({"header": {"height": 1, "parent_hash": vec![0u8; 32]}}).to_string();
+            let b2 = serde_json::json!({"header": {"height": 2, "parent_hash": bbh1.to_vec()}}).to_string();
+            let b3 = serde_json::json!({"header": {"height": 3, "parent_hash": bbh2.to_vec()}}).to_string();
+            let b1_blob = tier.encode(1, &b1).unwrap();
+            let b2_blob = tier.encode(2, &b2).unwrap();
+            conn.execute("INSERT INTO blocks (height, block_json) VALUES (1, ?1)", params![b1_blob]).unwrap();
+            conn.execute("INSERT INTO blocks (height, block_json) VALUES (2, ?1)", params![b2_blob]).unwrap();
+            conn.execute("INSERT INTO blocks (height, block_json) VALUES (3, ?1)", params![b3]).unwrap();
+            conn.execute("INSERT INTO history_tier VALUES (1, 2, 'test-prefix-v1')", []).unwrap();
+            let mut m = ChainMeta::default();
+            m.height = 3;
+            m.last_block_hash = bbh3;
+            conn.execute(
+                "INSERT INTO chain_meta (id, meta_json) VALUES (1, ?1)",
+                params![serde_json::to_string(&m).unwrap()],
+            )
+            .unwrap();
+        }
+        {
+            let db = SqliteStateProvider::open_with_history(&db_path7, Some(tier)).unwrap();
+            // bbh1 came from cooled BLOB row at height 2, bbh2 from TEXT row at height 3, bbh3 from chain_meta!
+            assert_eq!(db.load_block_height_by_hash(&bbh1).unwrap(), Some(1));
+            assert_eq!(db.load_block_height_by_hash(&bbh2).unwrap(), Some(2));
+            assert_eq!(db.load_block_height_by_hash(&bbh3).unwrap(), Some(3));
+            // Verify RAM cache stays strictly bounded to MAX_RAM_BLOCK_HASH_CACHE and SQLite fallback still serves evicted hashes!
+            {
+                let mut cache = db.block_hash_cache.write().unwrap();
+                for i in 0..(MAX_RAM_BLOCK_HASH_CACHE + 16) {
+                    let mut h = [0u8; 32];
+                    h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    h[31] = 0x77;
+                    cache.insert(h, i as u64 + 100);
+                }
+                assert_eq!(cache.map.len(), MAX_RAM_BLOCK_HASH_CACHE);
+                assert!(cache.get(&bbh1).is_none(), "evicted from bounded RAM cache");
+            }
+            assert_eq!(
+                db.load_block_height_by_hash(&bbh1).unwrap(),
+                Some(1),
+                "SQLite idx_blocks_hash must still resolve evicted historical hash"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

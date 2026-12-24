@@ -6,7 +6,7 @@
 - **Status:** Final
 
 ## Abstract
-Specifies the canonical binary calling convention for all Fortitude Wasm (`wasm32-wasip2` `fort:contract/contract@0.1.0`) smart contracts so that method selectors are **1-for-1 reproducible** across every FRC specification, SDK, and validator implementation, using canonical **`uint256`** for token quantities and IDs.
+Specifies the canonical binary calling convention for all Fortitude Wasm (`wasm32-wasip2` `fort:contract/contract@0.1.0` and `fort:contract/contract-slots@0.1.0`) smart contracts so that method selectors are **1-for-1 reproducible** across every FRC specification, SDK, and validator implementation, using canonical **`uint256`** for token quantities and IDs.
 
 ## Method Selector Formula
 Every contract method is uniquely identified by the first **4 bytes** of the NIST FIPS 202 **SHA3-256** digest of its canonical UTF-8 signature string (no whitespace, canonical type names):
@@ -44,7 +44,7 @@ calldata = selector (4 bytes) || encoded_arg_0 || encoded_arg_1 || ...
 ```
 
 ## Return Data Framing
-Contracts return either `Ok(encoded_return_value)` or `Err(utf8_revert_reason)`. On `Err(...)` or Wasm trap, `fort-vm` atomically reverts all `solid:chain-state/kv` writes while retaining gas fees paid.
+Contracts return either `Ok(encoded_return_value)` or `Err(utf8_revert_reason)`. On `Err(...)` or Wasm trap, `fort-vm` atomically reverts all `solid:chain-state/kv` and `solid:chain-state/slots` writes (along with any pending events and emitted shielded outputs) while retaining gas fees paid.
 
 ## Reference Examples (Reproducible Across Rust, TypeScript, Go, Python)
 - `SHA3-256("supportsInterface(bytes4)")[0..4]` = **`0x80ada41b`**

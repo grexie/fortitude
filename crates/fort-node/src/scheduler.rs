@@ -39,6 +39,8 @@ enum ResourceKey {
     Nullifier([u8; 32]),
     /// Serializes concurrent FIP-103 transactions sharing the same sponsor across waves (`[NODE-C02]`).
     Sponsor([u8; 32]),
+    /// Serializes contract deployments against contract calls and `delegate-call` account reads (`[VM-01]`).
+    DeploymentBarrier,
 }
 
 struct TxFootprint {
@@ -65,7 +67,17 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             if let Some(ref sp) = s.fee_sponsor {
                 writes.insert(ResourceKey::Sponsor(sp.sponsor_id));
             }
+            if s.deploy_salt.is_some() {
+                // Contract deployment serializes cleanly against any delegate-call / contract call (`[VM-01]`).
+                writes.insert(ResourceKey::DeploymentBarrier);
+            }
             if let Some(target) = s.target_contract {
+                reads.insert(ResourceKey::DeploymentBarrier);
+                for rk in &tx.body.read_set {
+                    if rk.contract != target {
+                        reads.insert(ResourceKey::Account(rk.contract));
+                    }
+                }
                 // If caller attached disclosed value, serialize account balance updates on `target`.
                 if s.disclosed_value.unwrap_or(0) > 0 {
                     writes.insert(ResourceKey::Account(target));
@@ -88,6 +100,14 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 writes.insert(ResourceKey::Account(Address::from_pubkey(pubkey)));
             }
             if let Some(to) = p.to {
+                // `execute_public_tx` executes contract code whenever `to_acct.code_hash.is_some()`
+                // even with empty calldata, so all `to: Some(_)` public txs wait behind `DeploymentBarrier` (`[VM-01]`).
+                reads.insert(ResourceKey::DeploymentBarrier);
+                for rk in &tx.body.read_set {
+                    if rk.contract != to {
+                        reads.insert(ResourceKey::Account(rk.contract));
+                    }
+                }
                 if p.data.is_empty() || p.value > 0 {
                     // Native value transfer or value-bearing call mutates target balance.
                     writes.insert(ResourceKey::Account(to));
@@ -99,6 +119,9 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                     // Zero-value key-scoped contract call only reads target contract metadata.
                     reads.insert(ResourceKey::Account(to));
                 }
+            } else {
+                // Public contract deployment serializes cleanly against any delegate-call / contract call (`[VM-01]`).
+                writes.insert(ResourceKey::DeploymentBarrier);
             }
         }
     }
@@ -217,7 +240,18 @@ fn build_access_scope(env: &TxEnvelope, contract_addr: Address) -> AccessScope {
         .filter(|sk| sk.contract == contract_addr)
         .map(|sk| sk.key.clone())
         .collect();
-    AccessScope::Restricted { reads, writes }
+    let delegate_targets: BTreeSet<Address> = env
+        .body
+        .read_set
+        .iter()
+        .filter(|sk| sk.contract != contract_addr)
+        .map(|sk| sk.contract)
+        .collect();
+    AccessScope::Restricted {
+        reads,
+        writes,
+        delegate_targets,
+    }
 }
 
 /// Protocol-versioned proposer priority tip settlement policy (`[A16]`).
@@ -1965,5 +1999,152 @@ async fn execute_public_tx(
                 hotspot_target: Some(to),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod vm01_scheduler_tests {
+    use super::*;
+    use crate::types::{PublicTxBody, StateKey, TxBody};
+
+    #[test]
+    fn deployment_serializes_against_delegate_call_and_populates_delegate_targets() {
+        let proxy_addr = Address([0x11; 32]);
+        let impl_addr = Address([0x22; 32]);
+        let sender_a = Address([0xaa; 32]);
+        let sender_b = Address([0xbb; 32]);
+
+        let deploy_tx = TxEnvelope {
+            body: TxBody {
+                chain_id: 4314,
+                gas_limit: 500_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(sender_a),
+                    nonce: 0,
+                    to: None,
+                    value: 0,
+                    data: vec![0x00, 0x61, 0x73, 0x6d],
+                }),
+            },
+            witness: TxWitness::PqSig {
+                sig_alg: SigAlg::MlDsa65,
+                pubkey: vec![],
+                signature: vec![],
+            },
+        };
+
+        let delegate_tx = TxEnvelope {
+            body: TxBody {
+                chain_id: 4314,
+                gas_limit: 500_000,
+                gas_price: 100,
+                read_set: vec![
+                    StateKey {
+                        contract: proxy_addr,
+                        key: vec![1],
+                    },
+                    StateKey {
+                        contract: impl_addr,
+                        key: vec![],
+                    },
+                ],
+                write_set: vec![StateKey {
+                    contract: proxy_addr,
+                    key: vec![2],
+                }],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(sender_b),
+                    nonce: 0,
+                    to: Some(proxy_addr),
+                    value: 0,
+                    data: vec![1, 2, 3, 4],
+                }),
+            },
+            witness: TxWitness::PqSig {
+                sig_alg: SigAlg::MlDsa65,
+                pubkey: vec![],
+                signature: vec![],
+            },
+        };
+
+        // Deployment and delegate-call must be partitioned into separate waves (`[VM-01]`).
+        let waves = partition_parallel_waves(&[deploy_tx, delegate_tx.clone()]);
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], vec![0]);
+        assert_eq!(waves[1], vec![1]);
+
+        // AccessScope must include `impl_addr` in `delegate_targets` (`[VM-01]`).
+        match build_access_scope(&delegate_tx, proxy_addr) {
+            AccessScope::Restricted {
+                reads,
+                writes,
+                delegate_targets,
+            } => {
+                assert!(reads.contains(&vec![1]));
+                assert!(writes.contains(&vec![2]));
+                assert!(delegate_targets.contains(&impl_addr));
+                assert!(!delegate_targets.contains(&proxy_addr));
+            }
+            AccessScope::Unrestricted => panic!("expected Restricted access scope"),
+        }
+    }
+
+    #[test]
+    fn empty_calldata_public_call_waits_behind_deployment_barrier() {
+        let sender_a = Address([0x11; 32]);
+        let sender_b = Address([0x22; 32]);
+        let target_contract = Address([0x33; 32]);
+
+        let deploy_tx = TxEnvelope {
+            body: TxBody {
+                chain_id: 4314,
+                gas_limit: 500_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(sender_a),
+                    nonce: 0,
+                    to: None,
+                    value: 0,
+                    data: vec![0x00, 0x61, 0x73, 0x6d],
+                }),
+            },
+            witness: TxWitness::PqSig {
+                sig_alg: SigAlg::MlDsa65,
+                pubkey: vec![],
+                signature: vec![],
+            },
+        };
+
+        let empty_calldata_tx = TxEnvelope {
+            body: TxBody {
+                chain_id: 4314,
+                gas_limit: 100_000,
+                gas_price: 100,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Public(PublicTxBody {
+                    sender: Some(sender_b),
+                    nonce: 0,
+                    to: Some(target_contract),
+                    value: 1,
+                    data: vec![],
+                }),
+            },
+            witness: TxWitness::PqSig {
+                sig_alg: SigAlg::MlDsa65,
+                pubkey: vec![],
+                signature: vec![],
+            },
+        };
+
+        let waves = partition_parallel_waves(&[deploy_tx, empty_calldata_tx]);
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], vec![0]);
+        assert_eq!(waves[1], vec![1]);
     }
 }

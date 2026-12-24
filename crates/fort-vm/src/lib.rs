@@ -42,6 +42,56 @@ const WASM_BINARY_MAGIC: &[u8; 4] = b"\0asm";
 /// Contract state, call data and pre-existing code are outside this check.
 pub const MAX_DEPLOY_CODE_BYTES: usize = 64 * 1024;
 
+/// Inspects a WebAssembly Component's top-level imports via `wasmparser` to detect its
+/// storage interface mode (`"slots"` or `"kv"`), matching `FortVm`'s exact linking rules
+/// without compiling or executing the component.
+pub fn detect_component_storage_mode(component_bytes: &[u8]) -> Option<&'static str> {
+    use wasmparser::{Encoding, Parser, Payload};
+
+    let mut depth = 0usize;
+    let mut saw_component = false;
+    let mut uses_slots = false;
+    let mut uses_kv = false;
+
+    for payload in Parser::new(0).parse_all(component_bytes) {
+        let payload = payload.ok()?;
+        match payload {
+            Payload::Version { encoding, .. } if depth == 0 => {
+                if encoding != Encoding::Component {
+                    return None;
+                }
+                saw_component = true;
+            }
+            Payload::ComponentSection { .. } | Payload::ModuleSection { .. } => {
+                depth += 1;
+            }
+            Payload::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            Payload::ComponentImportSection(reader) if depth == 0 => {
+                for import in reader {
+                    let import = import.ok()?;
+                    let name = import.name.0;
+                    if name == slots::INTERFACE {
+                        uses_slots = true;
+                    } else if name.split('@').next() == Some("solid:chain-state/kv") {
+                        uses_kv = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_component {
+        return None;
+    }
+    match (uses_slots, uses_kv) {
+        (true, false) => Some("slots"),
+        (false, true) => Some("kv"),
+        _ => None,
+    }
+}
+
 pub fn check_deploy_code_size(input: &[u8]) -> Result<()> {
     if input.len() > MAX_DEPLOY_CODE_BYTES {
         bail!("contract payload exceeds 65536 bytes");
@@ -197,8 +247,14 @@ impl FortVm {
     }
 
     pub fn with_defaults() -> Result<Self> {
+        // Live Chain 4314 Rust `wasm32-wasip2` contracts (`tFRC20`, `treasury-vesting`,
+        // `fir1-token`, `counter-contract`) emit standard `memory.copy` / `memory.fill`
+        // for `memcpy`/`memset`. Keep `allow_bulk_memory(true)` while enforcing `SOLID-15`
+        // static caps (`max_memory_bytes = 16 MiB`, `max_table_elements = 10_000`,
+        // `InstanceSection`/`ComponentInstanceSection` multipliers, and `TableFill`/`TableCopy`
+        // rejection).
         Self::new(
-            ChainConfig::default(),
+            ChainConfig::default().with_allow_bulk_memory(true),
             StateFuelSchedule::default(),
             PqFuelSchedule::default(),
         )

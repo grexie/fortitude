@@ -321,7 +321,8 @@ impl FortNode {
 
     /// Records and durably persists a cryptographically verified validator readiness vote
     /// from the pinned roster (`[P1-10]`), committing durably BEFORE mutating live RAM (`[P0-03]`)!
-    pub fn record_readiness_vote(&self, vote: SignedReadinessVote) -> Result<()> {
+    /// Returns `Ok(true)` iff the vote was newly inserted (`[NODE-01]`).
+    pub fn record_readiness_vote(&self, vote: SignedReadinessVote) -> Result<bool> {
         if !vote.verify(self.config.chain_id) {
             bail!("invalid signed readiness vote signature");
         }
@@ -346,8 +347,9 @@ impl FortNode {
             meta.pending_upgrade_votes_json = votes_json;
             self.provider.commit_chain_meta(meta)?;
             hist.readiness_votes = candidate_votes;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn pending_readiness_votes(&self) -> Vec<SignedReadinessVote> {
@@ -2195,12 +2197,9 @@ impl FortNode {
                 }
             }
         }
-        // Bounded reverse scan over persisted blocks (max 4,096 blocks from tip so lookup stays bounded).
-        let floor = latest_h.saturating_sub(4_096).max(1);
-        for h in (floor..=latest_h).rev() {
+        if let Ok(Some(h)) = self.provider.load_block_height_by_hash(block_hash) {
             if let Some(b) = self.get_block(h) {
-                let bh = b.header.block_hash();
-                if &bh == block_hash {
+                if &b.header.block_hash() == block_hash {
                     return Some(b);
                 }
             }
@@ -2291,6 +2290,7 @@ impl FortNode {
 
     fn record_block_and_receipts_in_history(&self, block: Block, also_persist_disk: bool) {
         let height = block.header.height;
+        let bh = block.header.block_hash();
         if also_persist_disk && self.config.max_retained_blocks > 0 {
             if let Ok(blk_json) = serde_json::to_string(&block) {
                 let rcpt_pairs: Vec<([u8; 32], String)> = block
@@ -2303,9 +2303,10 @@ impl FortNode {
                     .persist_block_and_receipts(height, &blk_json, &rcpt_pairs);
             }
         }
+        // Persist block_hash index AFTER persisting the block row so SQLite UPDATE always hits an existing row (`[RPC-02]`).
+        let _ = self.provider.persist_block_hash_index(height, bh);
         let mut hist = self.history.write().unwrap();
         if self.config.max_retained_blocks > 0 {
-            let bh = block.header.block_hash();
             if hist.blocks.insert(height, block.clone()).is_none() {
                 hist.block_order.push_back(height);
             }

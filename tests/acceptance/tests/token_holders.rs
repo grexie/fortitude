@@ -84,6 +84,7 @@ async fn frc20_adds_a_holder_beyond_the_code_and_value_size_limits() {
             AccessScope::Restricted {
                 reads: Default::default(),
                 writes: [balance_key(from), balance_key(to)].into_iter().collect(),
+                delegate_targets: Default::default(),
             },
             0,
         )

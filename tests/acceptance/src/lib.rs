@@ -819,6 +819,7 @@ mod tests {
                 burst_window_ms: 1_000,
                 max_body_bytes: 2 * 1024 * 1024,
                 allowed_api_keys: vec!["burst-client-1".into()],
+                api_key_max_burst_per_key: 5,
                 ..Default::default()
             },
         )
