@@ -189,6 +189,7 @@ struct BlockHistory {
     readiness_votes: Vec<SignedReadinessVote>,
     recent_headers: VecDeque<BlockHeader>,
     blocks: HashMap<u64, Block>,
+    block_hashes: HashMap<[u8; 32], u64>,
     block_order: VecDeque<u64>,
     receipts: HashMap<[u8; 32], TxReceipt>,
     receipt_order: VecDeque<[u8; 32]>,
@@ -225,6 +226,8 @@ pub struct FortNode {
     history: Arc<RwLock<BlockHistory>>,
     last_wave_stats: Arc<RwLock<(usize, usize)>>,
     events_tx: tokio::sync::broadcast::Sender<BlockEvent>,
+    finality_tx: tokio::sync::broadcast::Sender<FinalityCertificate>,
+    pending_tx_tx: tokio::sync::broadcast::Sender<[u8; 32]>,
 }
 
 impl FortNode {
@@ -293,6 +296,7 @@ impl FortNode {
                 readiness_votes: persisted_votes,
                 recent_headers: VecDeque::new(),
                 blocks: HashMap::new(),
+                block_hashes: HashMap::new(),
                 block_order: VecDeque::new(),
                 receipts: HashMap::new(),
                 receipt_order: VecDeque::new(),
@@ -302,6 +306,8 @@ impl FortNode {
             })),
             last_wave_stats: Arc::new(RwLock::new((0, 0))),
             events_tx: tokio::sync::broadcast::channel(128).0,
+            finality_tx: tokio::sync::broadcast::channel(128).0,
+            pending_tx_tx: tokio::sync::broadcast::channel(512).0,
         }
     }
 
@@ -447,8 +453,10 @@ impl FortNode {
         if h >= hist.finalized_height {
             hist.finalized_height = h;
             hist.finalized_block_hash = bh;
-            hist.latest_finality_cert = Some(cert);
+            hist.latest_finality_cert = Some(cert.clone());
         }
+        drop(hist);
+        let _ = self.finality_tx.send(cert);
         Ok(())
     }
 
@@ -509,6 +517,21 @@ impl FortNode {
     /// Subscribes to real-time `BlockEvent` notifications for WebSocket clients.
     pub fn subscribe_blocks(&self) -> tokio::sync::broadcast::Receiver<BlockEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Subscribes to real-time verified `FinalityCertificate` notifications for WebSocket clients.
+    pub fn subscribe_finality(&self) -> tokio::sync::broadcast::Receiver<FinalityCertificate> {
+        self.finality_tx.subscribe()
+    }
+
+    /// Subscribes to real-time pending transaction hash notifications for WebSocket clients.
+    pub fn subscribe_pending_txs(&self) -> tokio::sync::broadcast::Receiver<[u8; 32]> {
+        self.pending_tx_tx.subscribe()
+    }
+
+    /// Emits a pending transaction notification (used by `--role rpc` replicas after relaying a validated tx upstream).
+    pub fn notify_relayed_pending_tx(&self, tx_hash: [u8; 32]) {
+        let _ = self.pending_tx_tx.send(tx_hash);
     }
 
     /// Returns a snapshot `BlockEvent` describing the current chain tip.
@@ -2068,6 +2091,8 @@ impl FortNode {
         mp.track_tx(&tx);
         mp.total_bytes = mp.total_bytes.saturating_add(exact_wire_bytes);
         mp.queue.push_back((tx, exact_wire_bytes));
+        drop(mp);
+        let _ = self.pending_tx_tx.send(hash);
         Ok(hash)
     }
 
@@ -2098,6 +2123,16 @@ impl FortNode {
         self.mempool.lock().unwrap().seen_hashes.contains(tx_hash)
     }
 
+    /// Returns up to `limit` pending transaction hashes currently queued in the local mempool.
+    pub fn pending_tx_hashes(&self, limit: usize) -> Vec<[u8; 32]> {
+        let mp = self.mempool.lock().unwrap();
+        mp.queue
+            .iter()
+            .take(limit)
+            .map(|(tx, _)| tx.tx_hash())
+            .collect()
+    }
+
     pub fn latest_height(&self) -> u64 {
         self.history.read().unwrap().latest_height
     }
@@ -2124,6 +2159,97 @@ impl FortNode {
             }
         }
         None
+    }
+
+    /// Resolves a block by its 32-byte canonical `BlockHeader::block_hash()`.
+    /// Uses O(1) hot cache + finalized/tip checks + bounded reverse lookup on durable storage.
+    pub fn get_block_by_hash(&self, block_hash: &[u8; 32]) -> Option<Block> {
+        let (cached_height, latest_h, last_hash, fin_h, fin_hash) = {
+            let hist = self.history.read().unwrap();
+            (
+                hist.block_hashes.get(block_hash).copied(),
+                hist.latest_height,
+                hist.last_block_hash,
+                hist.finalized_height,
+                hist.finalized_block_hash,
+            )
+        };
+        if let Some(h) = cached_height {
+            if let Some(b) = self.get_block(h) {
+                if &b.header.block_hash() == block_hash {
+                    return Some(b);
+                }
+            }
+        }
+        if latest_h > 0 && &last_hash == block_hash {
+            if let Some(b) = self.get_block(latest_h) {
+                if &b.header.block_hash() == block_hash {
+                    return Some(b);
+                }
+            }
+        }
+        if fin_h > 0 && &fin_hash == block_hash {
+            if let Some(b) = self.get_block(fin_h) {
+                if &b.header.block_hash() == block_hash {
+                    return Some(b);
+                }
+            }
+        }
+        // Bounded reverse scan over persisted blocks (max 4,096 blocks from tip so lookup stays bounded).
+        let floor = latest_h.saturating_sub(4_096).max(1);
+        for h in (floor..=latest_h).rev() {
+            if let Some(b) = self.get_block(h) {
+                let bh = b.header.block_hash();
+                if &bh == block_hash {
+                    return Some(b);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves a finalized/included transaction, its enclosing block, index, and receipt in O(1).
+    pub fn get_tx_by_hash(&self, tx_hash: &[u8; 32]) -> Option<(Block, usize, TxReceipt)> {
+        let receipt = self.get_receipt(tx_hash)?;
+        let block = self.get_block(receipt.block_height)?;
+        let idx = receipt.tx_index as usize;
+        if idx < block.txs.len() {
+            Some((block, idx, receipt))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(code_hash, wasm_or_solid_bytecode)` for a deployed contract account, if present.
+    pub fn get_code(&self, addr: &Address) -> Result<Option<([u8; 32], Vec<u8>)>> {
+        let acct = self.get_account(addr)?;
+        let Some(code_hash) = acct.code_hash else {
+            return Ok(None);
+        };
+        if code_hash == [0u8; 32] {
+            return Ok(None);
+        }
+        let code = self.provider.get_code(&code_hash)?;
+        Ok(code.map(|bytes| (code_hash, bytes)))
+    }
+
+    /// Returns raw contract bytecode by its 32-byte `code_hash`.
+    pub fn get_code_by_hash(&self, code_hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        self.provider.get_code(code_hash)
+    }
+
+    /// Returns the sparse Merkle proof for an account leaf against `accounts_root`.
+    pub fn prove_account_smt(&self, addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        self.provider.prove_account_smt(addr)
+    }
+
+    /// Returns the sparse Merkle proof for a contract storage slot against `account.storage_root`.
+    pub fn prove_storage_smt(
+        &self,
+        addr: &Address,
+        key: &[u8],
+    ) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        self.provider.prove_storage_smt(addr, key)
     }
 
     pub fn get_receipt(&self, tx_hash: &[u8; 32]) -> Option<TxReceipt> {
@@ -2179,12 +2305,16 @@ impl FortNode {
         }
         let mut hist = self.history.write().unwrap();
         if self.config.max_retained_blocks > 0 {
+            let bh = block.header.block_hash();
             if hist.blocks.insert(height, block.clone()).is_none() {
                 hist.block_order.push_back(height);
             }
+            hist.block_hashes.insert(bh, height);
             while hist.block_order.len() > self.config.max_retained_blocks {
                 if let Some(evicted_h) = hist.block_order.pop_front() {
-                    hist.blocks.remove(&evicted_h);
+                    if let Some(evicted_blk) = hist.blocks.remove(&evicted_h) {
+                        hist.block_hashes.remove(&evicted_blk.header.block_hash());
+                    }
                 }
             }
         }

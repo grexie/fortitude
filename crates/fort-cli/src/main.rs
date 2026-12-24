@@ -167,6 +167,21 @@ enum Commands {
         #[arg(long, env = "FORT_RPC_REQUESTS_PER_SECOND", default_value_t = 40,
               value_parser = clap::value_parser!(u32).range(1..=120))]
         rpc_requests_per_second: u32,
+        /// Optional comma-separated plaintext partner API keys (`label:secret` or `secret`), hashed at startup.
+        #[arg(long, env = "FORT_RPC_API_KEYS", value_delimiter = ',', hide = true)]
+        rpc_api_keys: Vec<String>,
+        /// Optional comma-separated SHA3-256 partner API key hashes (`label:<64-hex>` or `<64-hex>`).
+        #[arg(long, env = "FORT_RPC_API_KEY_HASHES", value_delimiter = ',')]
+        rpc_api_key_hashes: Vec<String>,
+        /// Rolling one-second request budget per authenticated partner API key (default 500 RPS).
+        #[arg(long, env = "FORT_RPC_API_KEY_RPS", default_value_t = 500)]
+        rpc_api_key_rps: usize,
+        /// Maximum concurrent HTTP requests per authenticated partner API key (default 64).
+        #[arg(long, env = "FORT_RPC_API_KEY_MAX_INFLIGHT", default_value_t = 64)]
+        rpc_api_key_max_inflight: usize,
+        /// Maximum concurrent WebSocket connections per authenticated partner API key (default 64).
+        #[arg(long, env = "FORT_RPC_API_KEY_MAX_WS", default_value_t = 64)]
+        rpc_api_key_max_ws: usize,
         /// Comma-separated root peer sync URLs to bootstrap state via 2/3+ quorum (no historical block replay!).
         #[arg(long, env = "FORT_BOOTSTRAP_PEERS", default_value = "")]
         bootstrap_peers: String,
@@ -795,6 +810,11 @@ async fn main() -> Result<()> {
             max_inflight,
             max_per_client,
             rpc_requests_per_second,
+            rpc_api_keys,
+            rpc_api_key_hashes,
+            rpc_api_key_rps,
+            rpc_api_key_max_inflight,
+            rpc_api_key_max_ws,
             bootstrap_peers,
             min_quorum,
             stateless,
@@ -1552,6 +1572,11 @@ async fn main() -> Result<()> {
                         max_burst_per_client: if role_norm == "rpc" {
                             rpc_requests_per_second as usize
                         } else { RpcQueueConfig::default().max_burst_per_client },
+                        allowed_api_keys: rpc_api_keys,
+                        allowed_api_key_hashes: rpc_api_key_hashes,
+                        api_key_max_burst_per_key: rpc_api_key_rps,
+                        api_key_max_inflight_per_key: rpc_api_key_max_inflight,
+                        api_key_max_ws_per_key: rpc_api_key_max_ws,
                         faucet: faucet_opt,
                         upstream_sync_peers: if role_norm == "rpc" { peers } else { Vec::new() },
                         ..Default::default()

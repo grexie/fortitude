@@ -59,8 +59,11 @@ frontend rpc
     http-request set-header X-Forwarded-For %[var(txn.client)]
     stick-table type ipv6 size 100k expire 30s store http_req_rate(1s)
     http-request track-sc0 var(txn.client)
-    http-request return status 429 content-type application/json string '{"error":"rate_limited"}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if { sc_http_req_rate(0) gt 120 }
-    http-request return status 204 hdr Access-Control-Allow-Origin '*' hdr Access-Control-Allow-Methods 'GET, POST, OPTIONS' hdr Access-Control-Allow-Headers 'Content-Type, X-API-Key' hdr Cache-Control no-store if { method OPTIONS }
+    acl has_api_key req.hdr(X-API-Key) -m found
+    acl has_bearer req.hdr(Authorization) -m beg -i Bearer
+    http-request return status 429 content-type application/json string '{"error":"rate_limited"}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if !has_api_key !has_bearer { sc_http_req_rate(0) gt 120 }
+    http-request return status 429 content-type application/json string '{"error":"rate_limited"}' hdr Retry-After 1 hdr Cache-Control no-store hdr Access-Control-Allow-Origin '*' hdr Access-Control-Expose-Headers Retry-After if { sc_http_req_rate(0) gt 600 }
+    http-request return status 204 hdr Access-Control-Allow-Origin '*' hdr Access-Control-Allow-Methods 'GET, POST, OPTIONS' hdr Access-Control-Allow-Headers 'Content-Type, X-API-Key, Authorization' hdr Cache-Control no-store if { method OPTIONS }
     http-request return status 503 content-type application/json string '{"error":"reader_quorum_unavailable"}' hdr Access-Control-Allow-Origin '*' hdr Cache-Control no-store if { path /readyz } { nbsrv(pool) lt 2 }
     http-request return status 200 content-type application/json string '{"ok":true}' if { path /readyz }
     # Also decorate proxy-generated failures during a connection race.
