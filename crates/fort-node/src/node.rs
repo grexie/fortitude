@@ -1331,7 +1331,16 @@ impl FortNode {
         }
 
         if let Some((&highest_h, &highest_hash)) = recorded.iter().next_back() {
-            if local_h < highest_h {
+            // In V10+ BFT consensus, `record_bft_vote_durably` writes the Commit watermark for
+            // `local_h + 1` BEFORE receiving the Commit QC and committing `local_h + 1` to disk.
+            // A SIGTERM/crash in that window leaves `highest_h == local_h + 1` with a matching
+            // BFT `"commit"` vote; allow catching up that single in-flight height while still
+            // failing closed on any gap >= 2 or any non-BFT / conflicting-hash regression!
+            let in_flight_bft_commit = highest_h == local_h.saturating_add(1)
+                && bft_votes.iter().any(|((h, _, vt), bh)| {
+                    *h == highest_h && vt == "commit" && *bh == highest_hash
+                });
+            if local_h < highest_h && !in_flight_bft_commit {
                 bail!(
                     "signer continuity violation: validator {} previously signed height {highest_h} (block {}), but local ledger is at stale height {local_h}",
                     validator.to_bech32m(),
@@ -4762,6 +4771,36 @@ mod v051_audit_tests {
         assert!(
             err10.to_string().contains("cannot carry FIP-104 supply_root"),
             "unexpected error: {err10}"
+        );
+    }
+
+    #[test]
+    fn bft_in_flight_commit_restart_continuity_allows_h_plus_1_and_rejects_gap_2() {
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.validator_key = kp.clone();
+        cfg.trusted_validators = vec![kp.address()];
+        cfg.protocol_schedule = ProtocolSchedule::v10_bft_genesis();
+        let provider: Arc<dyn StateProvider> = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(cfg, provider.clone(), FortVm::with_defaults().unwrap());
+        assert_eq!(node.latest_height(), 0);
+
+        // Simulate SIGTERM right after durably recording a BFT Commit vote for height 1 (= local_h + 1)
+        // before committing block 1 to the local ledger: continuity MUST allow catching up height 1!
+        let h1_hash = [0xAA; 32];
+        node.record_bft_vote_durably(1, 0, BftVoteType::Commit, h1_hash)
+            .unwrap();
+        node.verify_signer_continuity()
+            .expect("in-flight BFT commit at local_h + 1 must be allowed on restart");
+
+        // A gap >= 2 (recorded height 2 while local_h == 0) MUST still fail closed!
+        let h2_hash = [0xBB; 32];
+        node.record_bft_vote_durably(2, 0, BftVoteType::Commit, h2_hash)
+            .unwrap();
+        let err = node.verify_signer_continuity().unwrap_err();
+        assert!(
+            err.to_string().contains("signer continuity violation"),
+            "gap >= 2 must fail closed, got: {err}"
         );
     }
 }
