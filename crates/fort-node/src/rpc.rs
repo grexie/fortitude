@@ -3225,7 +3225,11 @@ async fn handle_http_route(
                 json!({ "error": "invalid `to` contract address" }),
             );
         };
-        let data_hex = v.get("data_hex").and_then(|x| x.as_str()).unwrap_or("");
+        let data_hex = v
+            .get("data_hex")
+            .or_else(|| v.get("data"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
         let Ok(payload) = hex::decode(data_hex.trim_start_matches("0x")) else {
             return json_response(
                 StatusCode::BAD_REQUEST,
@@ -3238,7 +3242,12 @@ async fn handle_http_route(
                 json!({ "error": format!("call payload exceeds maximum {MAX_READONLY_CALL_PAYLOAD_BYTES} bytes") }),
             );
         }
-        let caller_tag: [u8; 32] = match v.get("caller_tag_hex").and_then(|x| x.as_str()) {
+        let caller_tag: [u8; 32] = match v
+            .get("caller_tag_hex")
+            .or_else(|| v.get("caller_tag"))
+            .or_else(|| v.get("callerTag"))
+            .and_then(|x| x.as_str())
+        {
             Some(h) if !h.is_empty() => match parse_hash32(h) {
                 Ok(arr) => arr,
                 Err(_) => {
@@ -3271,6 +3280,7 @@ async fn handle_http_route(
                 StatusCode::OK,
                 json!({
                     "output_hex": hex::encode(out),
+                    "caller_tag_hex": hex::encode(caller_tag),
                     "height": height,
                     "state_root": state_root,
                 }),
@@ -4260,7 +4270,12 @@ async fn dispatch_json_rpc(
                     format!("call payload exceeds maximum {MAX_READONLY_CALL_PAYLOAD_BYTES} bytes"),
                 ));
             }
-            let caller_tag: [u8; 32] = match obj.get("caller_tag_hex").and_then(|v| v.as_str()) {
+            let caller_tag: [u8; 32] = match obj
+                .get("caller_tag_hex")
+                .or_else(|| obj.get("caller_tag"))
+                .or_else(|| obj.get("callerTag"))
+                .and_then(|v| v.as_str())
+            {
                 Some(h) if !h.is_empty() => parse_hash32(h).map_err(|e| (-32602, e))?,
                 _ => [0u8; 32],
             };
@@ -4277,7 +4292,11 @@ async fn dispatch_json_rpc(
             .map_err(|_| (-32000, "contract read-only call timed out".to_string()))?
             .map_err(|e| (-32000, e.to_string()))?;
             ensure_rpc_ready(node, policy)?;
-            Ok(json!({ "output_hex": hex::encode(out), "height": node.latest_height() }))
+            Ok(json!({
+                "output_hex": hex::encode(out),
+                "caller_tag_hex": hex::encode(caller_tag),
+                "height": node.latest_height(),
+            }))
         }
 
         "fort_getAccount" => {

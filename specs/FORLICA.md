@@ -68,7 +68,7 @@ forc abi examples/forlica/FRC20.for
 
 ## 5. Storage targets
 
-Active Chain `4314` (`v0.7.4`, Protocol V12) supports `--storage legacy` (`solid:chain-state/kv@0.1.0`), `--storage slots` (`solid:chain-state/slots@0.1.0`), `FIP-114` Level 2 `shielded mapping` / `circuit { ... }`, `FIP-115` shielded custody, and Protocol V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` cloning (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **slots contract** as follows:
+Active Chain `4314` (`v0.7.5`, Protocol V12) supports `--storage legacy` (`solid:chain-state/kv@0.1.0`), `--storage slots` (`solid:chain-state/slots@0.1.0`), `FIP-114` Level 2 `shielded mapping` / `circuit { ... }`, `FIP-115` shielded custody, and Protocol V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` cloning (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **slots contract** as follows:
 
 ```bash
 forc build examples/forlica/FRC20.for --storage slots --layout frc20.layout.json \

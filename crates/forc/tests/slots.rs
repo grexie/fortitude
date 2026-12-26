@@ -185,3 +185,215 @@ async fn slot_linking_metering_and_atomicity() {
     db.commit_batch(changes).unwrap();
     assert_eq!(db.get_storage(&addr, &key).unwrap(), None);
 }
+
+/// Regression test for `[NEW-M1]` & `[NEW-L1]` (`v0.7.5`):
+/// - Storing `delegatecall` return `bytes` in a **non-colliding** storage slot succeeds cleanly
+///   under non-zero `caller_tag` and persists the exact returned bytes.
+/// - Storing `delegatecall` return `bytes` in a slot that **collides** with the callee's
+///   `tag32` write succeeds with `caller_tag == [0; 32]` (all-zero is a valid empty FIP-4 bytes
+///   header) and traps deterministically with `invalid FIP-4 bytes header` when `caller_tag != 0`.
+#[tokio::test]
+async fn forlica_delegatecall_store_bytes_non_colliding_and_collision_parity() {
+    use fort_crypto::fip4_selector;
+    use fort_state::{Account, StateWriteBatch};
+
+    let src_b = r#"
+pragma forlica ^0.1.0;
+contract CalleeB {
+    tag32 public lastCaller;
+    uint64 public lastVal;
+    function doubleAndRecord(uint64 x) external returns (uint64) {
+        lastCaller = msg.sender;
+        lastVal = x;
+        return x * 2;
+    }
+}
+"#;
+    // Contract A_ok aligns its storage prefix with CalleeB (slots 0..=1) so `lastResult` lives in slot 2 (no collision).
+    let src_a_ok = r#"
+pragma forlica ^0.1.0;
+contract CallerAOk {
+    tag32 public sharedCaller;
+    uint64 public sharedVal;
+    bytes public lastResult;
+    function callB(tag32 impl, bytes payload) external returns (bytes) {
+        bytes res = delegatecall(impl, payload);
+        lastResult = res;
+        return res;
+    }
+}
+"#;
+    // Contract A_collide puts `bytes lastResult` at slot 0, colliding directly with CalleeB's `tag32 lastCaller`!
+    let src_a_collide = r#"
+pragma forlica ^0.1.0;
+contract CallerACollide {
+    bytes public lastResult;
+    function callB(tag32 impl, bytes payload) external returns (bytes) {
+        bytes res = delegatecall(impl, payload);
+        lastResult = res;
+        return res;
+    }
+}
+"#;
+
+    let comp_b = forc::compile_for(src_b, Some("CalleeB"), forc::StorageTarget::Slots).unwrap();
+    let comp_a_ok =
+        forc::compile_for(src_a_ok, Some("CallerAOk"), forc::StorageTarget::Slots).unwrap();
+    let comp_a_col = forc::compile_for(
+        src_a_collide,
+        Some("CallerACollide"),
+        forc::StorageTarget::Slots,
+    )
+    .unwrap();
+
+    let vm = FortVm::with_defaults().unwrap().for_protocol(12);
+    let prep_b = vm.prepare_contract_onchain(&comp_b.component_wasm).unwrap();
+    let prep_a_ok = vm
+        .prepare_contract_onchain(&comp_a_ok.component_wasm)
+        .unwrap();
+    let prep_a_col = vm
+        .prepare_contract_onchain(&comp_a_col.component_wasm)
+        .unwrap();
+
+    let addr_b = Address([0xB0; 32]);
+    let addr_a_ok = Address([0xA1; 32]);
+    let addr_a_col = Address([0xA2; 32]);
+
+    let db = Arc::new(SqliteStateProvider::open_in_memory().unwrap());
+    let mut deploy = StateWriteBatch::default();
+    for (addr, prep) in [
+        (addr_b, &prep_b),
+        (addr_a_ok, &prep_a_ok),
+        (addr_a_col, &prep_a_col),
+    ] {
+        deploy.code.insert(prep.code_hash, prep.component_bytes.clone());
+        deploy.accounts.insert(
+            addr,
+            Account {
+                balance: 0,
+                nonce: 0,
+                code_hash: Some(prep.code_hash),
+                storage_root: [0u8; 32],
+            },
+        );
+    }
+    db.commit_batch(deploy).unwrap();
+
+    // Inner payload for CalleeB::doubleAndRecord(42) (FIP-4 canonical type for uint64 is u64)
+    let mut inner = Vec::new();
+    inner.extend_from_slice(&fip4_selector("doubleAndRecord(u64)"));
+    inner.extend_from_slice(&42u64.to_le_bytes());
+
+    // Outer payload for callB(addr_b, inner)
+    let mut outer = Vec::new();
+    outer.extend_from_slice(&fip4_selector("callB(tag32,bytes)"));
+    outer.extend_from_slice(addr_b.as_bytes());
+    outer.extend_from_slice(&(inner.len() as u16).to_le_bytes());
+    outer.extend_from_slice(&inner);
+
+    // 1. Non-colliding CallerAOk with non-zero caller_tag SUCCEEDS and stores the returned bytes cleanly!
+    let ok_res = vm
+        .execute_contract(
+            prep_a_ok.code_hash,
+            &prep_a_ok.component_bytes,
+            ChainCallContext {
+                block_height: 1,
+                block_timestamp: 1000,
+                tx_hash: [0x11; 32],
+                caller_tag: [0x22; 32],
+                contract_address: addr_a_ok,
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+            },
+            outer.clone(),
+            1_000_000,
+            StateSnapshot::from_provider(db.clone()),
+            AccessScope::Unrestricted,
+            0,
+        )
+        .await
+        .unwrap();
+    let mut expected_ret = Vec::new();
+    expected_ret.extend_from_slice(&8u16.to_le_bytes());
+    expected_ret.extend_from_slice(&84u64.to_le_bytes());
+    assert_eq!(ok_res.status, VmStatus::Success(expected_ret.clone()));
+    db.commit_batch(ok_res.write_batch.unwrap()).unwrap();
+
+    // Read back stored `lastResult()` from CallerAOk -> matches returned 84u64 bytes!
+    let read_res = vm
+        .execute_contract(
+            prep_a_ok.code_hash,
+            &prep_a_ok.component_bytes,
+            ChainCallContext {
+                block_height: 2,
+                block_timestamp: 2000,
+                tx_hash: [0; 32],
+                caller_tag: [0x22; 32],
+                contract_address: addr_a_ok,
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+            },
+            fip4_selector("lastResult()").to_vec(),
+            500_000,
+            StateSnapshot::from_provider(db.clone()),
+            AccessScope::Unrestricted,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_res.status, VmStatus::Success(expected_ret));
+
+    // 2. Colliding CallerACollide with zero caller_tag succeeds (all-zero = valid empty FIP-4 bytes header),
+    //    whereas with non-zero caller_tag it deterministically traps with `invalid FIP-4 bytes header`.
+    let col_zero = vm
+        .execute_contract(
+            prep_a_col.code_hash,
+            &prep_a_col.component_bytes,
+            ChainCallContext {
+                block_height: 2,
+                block_timestamp: 2000,
+                tx_hash: [0; 32],
+                caller_tag: [0u8; 32],
+                contract_address: addr_a_col,
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+            },
+            outer.clone(),
+            1_000_000,
+            StateSnapshot::from_provider(db.clone()),
+            AccessScope::Unrestricted,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(col_zero.status.is_success());
+
+    let col_nonzero = vm
+        .execute_contract(
+            prep_a_col.code_hash,
+            &prep_a_col.component_bytes,
+            ChainCallContext {
+                block_height: 2,
+                block_timestamp: 2000,
+                tx_hash: [0x33; 32],
+                caller_tag: [0x11; 32],
+                contract_address: addr_a_col,
+                attached_value_commitment: [0u8; 32],
+                disclosed_value: None,
+            },
+            outer,
+            1_000_000,
+            StateSnapshot::from_provider(db.clone()),
+            AccessScope::Unrestricted,
+            0,
+        )
+        .await
+        .unwrap();
+    match col_nonzero.status {
+        VmStatus::Trapped(msg) => assert!(
+            msg.contains("invalid FIP-4 bytes header"),
+            "unexpected trap: {msg}"
+        ),
+        other => panic!("expected invalid FIP-4 bytes header trap, got {other:?}"),
+    }
+}

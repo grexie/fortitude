@@ -91,6 +91,19 @@ fn main() -> Result<()> {
                 "--layout requires --storage slots"
             );
             let compiled = forc::compile_for(&src, contract.as_deref(), storage)?;
+            if storage == forc::StorageTarget::Slots
+                && compiled.wat.contains("\"delegate-call\"")
+                && !compiled.layout.is_empty()
+            {
+                eprintln!(
+                    "warning: `{}` uses `delegatecall` while declaring {} slot-based state variable(s) starting at slot 0. \
+                     Because `delegatecall` executes target code in the caller's storage, any colliding slot written by the target \
+                     (e.g. a non-zero `tag32` overwriting a `bytes` slot) will trap with `invalid FIP-4 bytes header`. \
+                     Match storage layouts explicitly or store proxy metadata in FIP-1967 hash-derived slots.",
+                    compiled.contract_name,
+                    compiled.layout.len()
+                );
+            }
             if let Some(p) = layout {
                 let manifest = serde_json::json!({"format":"forlica-slots-v1","protocol":7,"contract":compiled.contract_name,"storage":compiled.layout});
                 std::fs::write(p, serde_json::to_string_pretty(&manifest)?)?;
