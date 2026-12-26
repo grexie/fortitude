@@ -314,7 +314,7 @@ enum Commands {
     },
     /// Cold-verify a `FIP-114` Level 2 `FTL2PF01` proof offline against its `FTL2ST01` statement envelope and pinned `verifier_id`.
     VerifyL2 {
-        /// 64-char hex `verifier_id` (`SHA3-256(FTL2DS01)`).
+        /// 64-char hex `verifier_id` (`SHA3-256("fort:fip114:l2:verifier:v1:" || FTL2DS01)`).
         #[arg(long)]
         verifier_id: String,
         /// Path to raw `FTL2PF01` binary proof file.
@@ -2026,8 +2026,8 @@ async fn main() -> Result<()> {
                 other => anyhow::bail!("unsupported --batch-size {other} (use 2, 16, 256, or 1024)"),
             };
             let prover_payout: [u8; 32] = match payout {
-                Some(ref s) if s.starts_with("forts1:") => {
-                    let addr = ShieldedPaymentAddress::from_forts1(s)?;
+                Some(ref s) if s.starts_with("forts1:") || s.starts_with("forts2:") => {
+                    let addr = ShieldedPaymentAddress::from_shielded_str(s)?;
                     addr.spend_pk
                 }
                 Some(ref s) => {

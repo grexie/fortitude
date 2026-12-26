@@ -289,8 +289,8 @@ pub struct PreVerifyOutcome {
     pub public_sender: Option<Address>,
 }
 
-/// Batch-verifies all PQ signatures & real Winterfell FRI ZK-STARK shielded proofs concurrently
-/// across host CPU cores, enforcing v3 sender binding (`[P1-05]`), Winterfell `min_conjectured_security = 96`
+/// Batch-verifies all PQ signatures & Plonky3 KoalaBear FRI ZK-STARK shielded proofs concurrently
+/// across host CPU cores, enforcing v3 sender binding (`[P1-05]`), strict STARK verification
 /// (`[P0-01]`, `[A05]`), and Protocol V5+ network-level shielded-only privacy (`[P0-14]`).
 pub fn parallel_pre_verify(
     txs: &[TxEnvelope],
@@ -524,7 +524,7 @@ pub fn parallel_pre_verify_with_policy(
                         reason: if ok {
                             None
                         } else {
-                            Some("invalid Winterfell PQ FRI ZK-STARK shielded proof".into())
+                            Some("invalid PQ FRI ZK-STARK shielded proof".into())
                         },
                         pq_fuel: pq_fuel.shielded_proof_verify,
                         public_sender: None,
@@ -780,7 +780,7 @@ pub async fn execute_block_staged_with_sponsorship_epoch(
         }
     }
 
-    // Stage 1: Parallel PQ signature & Winterfell STARK proof pre-verification on host threads.
+    // Stage 1: Parallel PQ signature & KoalaBear FRI STARK proof pre-verification on host threads.
     let pre_verified = parallel_pre_verify_with_policy(
         txs,
         chain_id,

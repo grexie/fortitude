@@ -354,14 +354,14 @@ pub struct ShieldedNoteRecord {
     pub encrypted_note: EncryptedNote,
 }
 
-/// Depth-32 append-only SHA3-256 Merkle tree for shielded note commitments with
-/// incremental cached internal levels:
-/// - `append`: `O(depth)` = 32 hashes (no full-tree rehashing!)
+/// Depth-20 (`NOTE_TREE_DEPTH`) append-only KoalaBear Poseidon2-16 Merkle tree for shielded note
+/// commitments with incremental cached internal levels:
+/// - `append`: `O(depth)` = 20 hashes (no full-tree rehashing!)
 /// - `root`: `O(1)`
-/// - `merkle_path`: `O(depth)` = 32 lookups (zero cloning!)
+/// - `merkle_path`: `O(depth)` = 20 lookups (zero cloning!)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteCommitmentTree {
-    /// Cached node hashes per depth (`levels[0]` = leaves, `levels[32][0]` = root).
+    /// Cached node hashes per depth (`levels[0]` = leaves, `levels[NOTE_TREE_DEPTH][0]` = root).
     levels: Vec<Vec<[u8; 32]>>,
     zero_hashes: Vec<[u8; 32]>,
 }
@@ -386,7 +386,7 @@ impl NoteCommitmentTree {
         Self::from_leaves_fast(leaves)
     }
 
-    /// Bottom-up `O(2N)` Merkle tree construction (16× faster than repeated depth-32 appends for
+    /// Bottom-up `O(2N)` Merkle tree construction (much faster than repeated depth-20 appends for
     /// large epochs such as `2^20 = 1,048,576` leaves — `[A07]`).
     pub fn from_leaves_fast(leaves: Vec<[u8; 32]>) -> Self {
         assert!(

@@ -21,8 +21,12 @@ pub const PROTOCOL_VERSION_V7_DRAFT_SPONSORED: u32 = 7;
 /// native KoalaBear + Poseidon2 STARKs, V7 word slots + 64 KiB deploy cap,
 /// FIP-114 Level 1 host ZK primitives, and FIP-1967 proxy `delegate-call`.
 pub const PROTOCOL_VERSION_V8_050_KOALA: u32 = 8;
-/// Protocol Version 9 enabling Permissionless Proof Network batch seal accounting (`FIP-100`/`FIP-110`).
-pub const PROTOCOL_VERSION_V9_PROOF_NETWORK: u32 = 9;
+/// Protocol Version 9 activating `FIP-114` Level 2 programmable `shielded external`
+/// KoalaBear ZK-STARK circuits and proof-weight-metered verification (`v0.5.3`+, Chain `4314`).
+pub const PROTOCOL_VERSION_V9_FIP114_L2: u32 = 9;
+/// Protocol Version 10 enabling Permissionless Proof Network block-level batch seal accounting
+/// (`FIP-100`/`FIP-110`, deferred from V9 after V9 activated `FIP-114` Level 2).
+pub const PROTOCOL_VERSION_V10_PROOF_NETWORK: u32 = 10;
 
 pub const DEFAULT_MAX_TXS_PER_BLOCK: usize = 1024;
 
@@ -173,12 +177,12 @@ impl ProtocolParams {
 
     /// True when `FIP-114` Level 2 programmable `shielded external` circuit verification is active (V9+).
     pub fn enable_fip114_level2(&self) -> bool {
-        self.protocol_version >= PROTOCOL_VERSION_V9_PROOF_NETWORK
+        self.protocol_version >= PROTOCOL_VERSION_V9_FIP114_L2
     }
 
-    /// True when Permissionless Proof Network batch seal accounting (`FIP-100`/`FIP-110`) is active (V9+).
+    /// True when Permissionless Proof Network block-level batch seal accounting (`FIP-100`/`FIP-110`) is active (V10+).
     pub fn enable_proof_network(&self) -> bool {
-        self.protocol_version >= PROTOCOL_VERSION_V9_PROOF_NETWORK
+        self.protocol_version >= PROTOCOL_VERSION_V10_PROOF_NETWORK
     }
 
     /// Draft V7 parameters enabling canonical FIP-103 fee sponsorship in isolated testing only.
@@ -211,11 +215,11 @@ impl ProtocolParams {
         }
     }
 
-    /// Fortitude v0.5.3 Protocol V9 parameters activating `FIP-114` Level 2 programmable
+    /// Fortitude v0.5.3+ Protocol V9 parameters activating `FIP-114` Level 2 programmable
     /// `shielded external` KoalaBear ZK-STARK verification and proof-weight-metered fees.
     pub fn v9_053_fip114_l2() -> Self {
         Self {
-            protocol_version: PROTOCOL_VERSION_V9_PROOF_NETWORK,
+            protocol_version: PROTOCOL_VERSION_V9_FIP114_L2,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
             max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
@@ -720,15 +724,21 @@ mod deployment_limits {
     }
 
     #[test]
-    fn spec_03_proof_network_gated_to_v9() {
+    fn spec_03_fip114_l2_v9_and_proof_network_v10() {
         let v8 = ProtocolParams::v8_050_koala();
         assert!(v8.is_v05_koala());
         assert!(v8.enable_fip114_level1());
         assert!(v8.enable_fip1967_proxy());
+        assert!(!v8.enable_fip114_level2());
         assert!(!v8.enable_proof_network());
 
-        let mut v9 = v8;
-        v9.protocol_version = super::PROTOCOL_VERSION_V9_PROOF_NETWORK;
-        assert!(v9.enable_proof_network());
+        let v9 = ProtocolParams::v9_053_fip114_l2();
+        assert!(v9.enable_fip114_level2());
+        assert!(!v9.enable_proof_network());
+
+        let mut v10 = v9;
+        v10.protocol_version = super::PROTOCOL_VERSION_V10_PROOF_NETWORK;
+        assert!(v10.enable_fip114_level2());
+        assert!(v10.enable_proof_network());
     }
 }

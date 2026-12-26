@@ -1,4 +1,4 @@
-//! Transactional Merkleized state (`solid:chain-state`), depth-32 shielded note commitment tree,
+//! Transactional Merkleized state (`solid:chain-state`), depth-20 KoalaBear Poseidon2-16 shielded note commitment tree,
 //! nullifier set, and pluggable `StateProvider` backends (`MemoryStateProvider`, `SqliteStateProvider`).
 
 pub mod overlay;

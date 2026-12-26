@@ -6,3 +6,4 @@
 *.sqlite-shm
 .DS_Store
 *.sqlite.faucet*
+FORTITUDE-*.pdf

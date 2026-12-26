@@ -17,7 +17,7 @@ Defines the structure, numbering, lifecycle, and consensus upgrade gates for **F
    - Active protocol rules are resolved BEFORE executing every block and persisted in durable `ChainMeta`.
 2. **Economics & Consensus Roadmap FIPs (`FIP-100`–`FIP-113`)** — Monetary policy, genesis vesting, permissionless Proof-of-Storage admission, erasure-coded distributed archival, shielded coinbase rewards, and application fee sponsorship.
 3. **Interface / Networking FIPs** — JSON-RPC / WebSocket transport, ABI encoding (`FIP-4`), and state-sync checkpoint specifications.
-4. **FRCs (Application Standards)** — Smart contract interfaces such as `FRC-20`, `FRC-165`, `FRC-721`, `FRC-1155`, `FRC-2612`, and `FRC-4626`.
+4. **FRCs (Application Standards)** — Smart contract interfaces including public standards (`FRC-20`, `FRC-165`, `FRC-721`, `FRC-1155`, `FRC-2612`, `FRC-4626`) and active `FIP-114` Level 2 zero-address-exposure private standards (`FRC-34`, `FRC-734`, `FRC-3455`, `FRC-2634`, `FRC-4634`).
 
 ## Lifecycle
 `Idea` -> `Draft` -> `Review` -> `Last Call` -> `Final` (or `Superseded` / `Withdrawn`).
@@ -30,7 +30,7 @@ Every Core FIP and FRC MUST preserve:
 4. **1-for-1 Reproducible Method Selectors:** All FRC contract methods MUST derive their 4-byte selector via `FIP-4` (`SHA3-256(signature)[0..4]`).
 
 ## Contract Upgrade & Migration Policy
-Contract addresses incorporate `SHA3-256(bytecode)` (`code_hash`), making deployed contracts **immutable by default**. In-place bytecode replacement is intentionally unsupported at L1 (upgradeable applications may opt into deterministic `FIP-1967` proxy delegation active on Protocol V8). Under Protocol V5+ (including active Protocol V8 shielded-only on Chain `4314`), applications migrating to a new standalone contract version MUST execute all migration steps via shielded transactions and:
+Contract addresses incorporate `SHA3-256(bytecode)` (`code_hash`), making deployed contracts **immutable by default**. In-place bytecode replacement is intentionally unsupported at L1 (upgradeable applications may opt into deterministic `FIP-1967` proxy delegation active on Protocol V8–V9). Under Protocol V5+ (including active Protocol V9 shielded-only on Chain `4314`), applications migrating to a new standalone contract version MUST execute all migration steps via shielded transactions and:
 1. Deploy a versioned successor contract with distinct `code_hash` and `schema_id`.
 2. Publish a signed migration manifest committing `(old_addr, old_code_hash, new_addr, new_code_hash, schema_id, snapshot_height, total_supply, allocations_root)` where the successor reconstructs and verifies `allocations_root` **on-chain** over the actual credited `(old_tag, new_tag, amount)` entries (never trusting an unchecked caller-supplied digest).
 3. Remap contract-scoped holder tags (`tag_v1 -> tag_v2`, since `caller_tag` is bound to `contract_address`), enforce an explicit allowance policy (default: reset allowances to `0` on successor until holders re-approve), prevent replay (`migrated == 0`), and verify exact spendable supply conservation across V1 + V2.

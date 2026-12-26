@@ -1,7 +1,7 @@
 {
-  "version": "0.5.3",
+  "version": "0.5.4",
   "chain_id": 4314,
   "protocol_version": 9,
-  "handoff_ref": "FORT-4314-v0.5.3-R1",
+  "handoff_ref": "FORT-4314-v0.5.4-R1",
   "s3_archive_prefix": "testnet-v0.5.1"
 }

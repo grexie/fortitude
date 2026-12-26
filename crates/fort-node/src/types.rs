@@ -705,7 +705,7 @@ impl BlockHeader {
 
 /// Protocol V6+ verifiable shielded proposer reward note (`[A16]`):
 /// Replaces transparent public proposer `Account.balance` tip credits with a single shielded note
-/// whose Rescue-Prime commitment is independently verifiable by every validator against the exact
+/// whose KoalaBear Poseidon2-16 commitment is independently verifiable by every validator against the exact
 /// `total_priority_tips` of the block (zero inflation, zero public account credit, fully spendable
 /// inside the V5+ shielded-only pool!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

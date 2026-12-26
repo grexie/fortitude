@@ -8,21 +8,21 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 ## Language & Compiler
 - **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling directly to Fortitude WASI Preview 2 `.wasm`/`.solid` components (supporting legacy `kv` and active V7/V8 `slots` storage).
 
-## Core Protocol Standards (FIPs — Active on `v0.5.3` / Protocol V9)
+## Core Protocol Standards (FIPs — Active on `v0.5.4` / Protocol V9)
 
 | Spec | Title | Ethereum Analog | Status |
 |---|---|---|---|
 | [FIP-1](./FIP-1.md) | FIP & FRC Process, Lifecycle, and Storage-Weighted Governance | EIP-1 | Active |
-| [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`) & 4-Byte SHA3-256 Method Selectors | Solidity ABI | Final |
-| [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public historical, `fort:tx:body:v2:` shielded) | EIP-155 | Final |
+| [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`, `FIP-114` L2 `u32` LE `zkProof`) & 4-Byte SHA3-256 Method Selectors | Solidity ABI | Final |
+| [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public historical, `fort:tx:body:v2:` shielded, draft `v4:sponsored`) | EIP-155 | Final |
 | [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips | EIP-1559 | Final |
-| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots & Deterministic `delegate-call` Execution (Host Active; UUPS / Transparent Stdlib Planned) | EIP-1967 | Active (`v0.5.0`–`v0.5.3`) |
+| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots & Deterministic `delegate-call` Execution (Host Active; UUPS / Transparent Stdlib Planned) | EIP-1967 | Active (`v0.5.0`–`v0.5.4`) |
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Final |
 | [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets | EIP-4337 | Draft |
 
 ## Economics, Proof-of-Storage & Permissionless Consensus Roadmap (`FIP-100`–`FIP-114`, `v0.5`–`v1.0`)
 
-> **Implementation Posture:** `FIP-100`–`FIP-113` (and `FIP-114` Level 3) are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.5.3` Testnet (`Chain 4314`, Protocol V9 activated in-place over Protocol V8 blocks `1..=9` via 2/3 signed trusted-validator signaling on `testnet-v0.5.1` preserving genesis `79c5bed5...51cd`, KoalaBear + Poseidon2-16 shielded-only) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. **`FIP-114` Level 1 & Level 2** (`Fip114L2Air`, `shielded external` circuits, `shielded mapping` Poseidon2 trees, `FRC-34/734/3455/2634/4634`) and `FIP-1967` host `delegate-call` proxies are active on Chain `4314` (`v0.5.3`). Historical retired Chain `4080` (`v0.4.6`) archived 38 blocks with 21 sparse checkpoints (`3, 10, 20–38`); live `Chain 4314` counts are exposed dynamically via `/status`. Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only pending open `A09`/`A10` field soak and independent PQ review.
+> **Implementation Posture:** `FIP-100`–`FIP-113` (and `FIP-114` Level 3) are **Draft** protocol specifications & research programme targets for the `v0.5` → `v1.0` roadmap. Live `v0.5.4` Testnet (`Chain 4314`, Protocol V9 activated in-place over Protocol V8 blocks `1..=9` via 2/3 signed trusted-validator signaling on `testnet-v0.5.1` preserving genesis `79c5bed5...51cd`, KoalaBear + Poseidon2-16 shielded-only) operates with three pinned trusted validators on EFS-backed single-writer fenced storage and disposable testnet balances that do not convert to mainnet `FORT`. **`FIP-114` Level 1 & Level 2** (`Fip114L2Air`, `shielded external` circuits, `shielded mapping` Poseidon2 trees, `FRC-34/734/3455/2634/4634`) and `FIP-1967` host `delegate-call` proxies are active on Chain `4314` (`v0.5.3`–`v0.5.4`). Block-level Proof Network `batch_seal` activation is decoupled to Protocol **V10**. Historical retired Chain `4080` (`v0.4.6`) archived 38 blocks with 21 sparse checkpoints (`3, 10, 20–38`); live `Chain 4314` counts are exposed dynamically via `/status`. Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only pending open `A09`/`A10` field soak and independent PQ review.
 
 | Spec | Title | Target Phase | Status |
 |---|---|---|---|
@@ -60,5 +60,5 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FRC-165](./FRC-165.md) | Standard Interface Detection (`supportsInterface(bytes4)`) | ERC-165 | `0x80ada41b` | Final |
 | [FRC-721](./FRC-721.md) | Non-Fungible Token (NFT) Interface (`uint256` over `tag32`) | ERC-721 | `0x7e275a3a` | Draft |
 | [FRC-1155](./FRC-1155.md) | Multi-Token Batch Interface (`uint256`, Integer-Only) | ERC-1155 | `0x08726523` | Draft |
-| [FRC-2612](./FRC-2612.md) | ML-DSA-65 Gasless `permit()` Token Approvals (`uint256`) | ERC-2612 | `0x5e0c8e99` | Draft |
+| [FRC-2612](./FRC-2612.md) | ML-DSA-65 Gasless `permit()` Token Approvals (`uint256`, superseded by `FRC-2634` on shielded-only chains) | ERC-2612 | `0x5e0c8e99` | Draft (Superseded by FRC-2634) |
 | [FRC-4626](./FRC-4626.md) | Tokenized Vault Interface (`uint256`, nested asset calls await cross-contract host support) | ERC-4626 | `0x8f78cd9b` | Draft |

@@ -35,13 +35,17 @@ selector(sig) = SHA3-256(UTF8(sig))[0..4]
 | `bytes32` | Raw 32-byte digest or commitment | 32 bytes |
 | `tag32` | 32-byte contract-scoped caller tag or Fortitude address payload | 32 bytes |
 | `string` | `u16` LE byte length (0..65535) followed by UTF-8 bytes | `2 + len` bytes |
-| `bytes` | `u16` LE byte length (0..65535) followed by raw bytes | `2 + len` bytes |
+| `bytes` | `u16` LE byte length (0..65535) followed by raw bytes (or `u32` LE up to `196,608` bytes for trailing `FIP-114` Level 2 `zkProof` parameters; see below) | `2 + len` (or `4 + len` for `zkProof`) |
 | `T[]` | `u16` LE element count followed by concatenated fixed-width elements (`uint256[]`, `int256[]`, `uint128[]`, `int128[]`, `u64[]`, `i64[]`, `u32[]`, `i32[]`, `u16[]`, `i16[]`, `u8[]`, `i8[]`, `bool[]`, `bytes4[]`, `bytes32[]`, `tag32[]`, `address[]`) | `2 + count * sizeof(T)` |
 
 ## Calldata Framing
 ```text
 calldata = selector (4 bytes) || encoded_arg_0 || encoded_arg_1 || ...
 ```
+
+### `FIP-114` Level 2 `shielded external` Extensions (Protocol V9+)
+1. **`private` Parameter Stripping:** Parameters marked `private` in a Forlica `shielded external` function are client-side STARK witnesses only; they are **excluded** from both the canonical selector signature string and on-chain calldata.
+2. **Trailing `zkProof: bytes` Framing (`u32` LE):** Every `shielded external` function appends a trailing `bytes` parameter (`zkProof`) in its canonical selector signature and encodes `zkProof` on the wire with a **4-byte `u32` LE** byte length prefix (`<= 196,608` bytes = `MAX_L2_PROOF_BYTES`) followed by the raw `FTL2PF01` proof bytes. All other `bytes` arguments retain standard 2-byte `u16` LE framing.
 
 ## Return Data Framing
 Contracts return either `Ok(encoded_return_value)` or `Err(utf8_revert_reason)`. On `Err(...)` or Wasm trap, `fort-vm` atomically reverts all `solid:chain-state/kv` and `solid:chain-state/slots` writes (along with any pending events and emitted shielded outputs) while retaining gas fees paid.

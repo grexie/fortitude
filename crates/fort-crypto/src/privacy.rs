@@ -162,7 +162,7 @@ impl ShieldedWallet {
         )
     }
 
-    /// Computes the unlinkable Rescue-Prime nullifier for a note owned by this wallet.
+    /// Computes the unlinkable Poseidon2-16 nullifier for a note owned by this wallet.
     pub fn nullifier_for(&self, note: &ShieldedNote) -> [u8; 32] {
         note.nullifier(&self.spend_key)
     }
@@ -641,13 +641,13 @@ pub struct ShieldedPublicInputs {
     pub genesis_hash: [u8; 32],
     /// Historical `note_root` against which all spent inputs are proven.
     pub anchor_root: [u8; 32],
-    /// Exactly 2 unlinkable Rescue-Prime nullifiers preventing double spends & arity fingerprinting.
+    /// Exactly 2 unlinkable Poseidon2-16 nullifiers preventing double spends & arity fingerprinting.
     pub nullifiers: Vec<[u8; 32]>,
     /// Exactly 2 newly created shielded note commitments.
     pub output_commitments: Vec<[u8; 32]>,
     /// Canonical SHA3-256 commitment to all `EncryptedNote` envelopes (prevents note corruption malleability).
     pub encrypted_notes_hash: [u8; 32],
-    /// Hiding Rescue-Prime commitment to any shielded FORT value attached to a contract invocation.
+    /// Hiding Poseidon2-16 commitment to any shielded FORT value attached to a contract invocation.
     pub attached_value_commitment: [u8; 32],
     /// Optional value explicitly disclosed to a contract (otherwise `None`).
     pub disclosed_value: Option<u128>,

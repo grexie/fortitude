@@ -66,8 +66,8 @@ pub struct NodeConfig {
     pub max_retained_receipts: usize,
     /// Height & signaling-gated consensus protocol upgrade schedule (`[U-01]`–`[U-04]`, `[P1-10]`).
     pub protocol_schedule: ProtocolSchedule,
-    /// Enables Winterfell PQ FRI ZK-STARK shielded transactions (`v0.3.0`: `true` by default;
-    /// zero mock verifier exists anywhere in `v0.3.0` — every shielded tx MUST pass full STARK verification!).
+    /// Enables Plonky3 KoalaBear PQ FRI ZK-STARK shielded transactions (`true` by default;
+    /// zero mock verifier exists — every shielded tx MUST pass full STARK verification!).
     pub allow_shielded: bool,
     /// Explicit authenticated validator set (`[P0-02]`). Empty = single-authority local devnet mode.
     pub trusted_validators: Vec<Address>,
