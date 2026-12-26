@@ -37,8 +37,8 @@ Floating-point literals (`1.5`) and floating-point types (`f32`, `f64`, `float`,
 - `gasleft()` (`uint64`): Maps to `solid:chain-ctx/context::gas-remaining()`.
 - `sha3(x)` (`bytes32`): Maps to `solid:crypto-pq/primitives::sha3256(x)`.
 - `crypto.poseidon2(x)` / `crypto.poseidon2Compress(l, r)` (`bytes32`): Active `FIP-114` Level 1/2 KoalaBear width-16 Poseidon2 algebraic hash & 2-to-1 compression (`solid:crypto-pq/primitives::poseidon2-hash` / `poseidon2-compress`).
-- `zk.verify(verifier_id, proof, public_inputs)` (`bool`): Active `FIP-114` Level 1/2 host Plonky3 STARK verification (`solid:crypto-pq/primitives::verify-stark`), supporting `FTKOAL01` wallet leaves, `FTSTMT01` outer batch seals, and `FTL2ST01` (`v0.5.3` / Protocol V9) `Fip114L2Air` contract circuit statements.
-- `shielded external function ... { circuit { ... } ... }`: Active `FIP-114` Level 2 (`v0.5.3` / Protocol V9) split-compiled zero-knowledge function. `forc --circuits out.circuits.json` emits pinned `FTL2DS01` descriptors & `Fip114Program` manifests proved client-side and verified at function entry via `zk.verify`. `zkProof` arguments use 4-byte `u32` LE framing (up to `196,608` bytes).
+- `zk.verify(verifier_id, proof, public_inputs)` (`bool`): Active `FIP-114` Level 1/2 host Plonky3 STARK verification (`solid:crypto-pq/primitives::verify-stark`), supporting `FTKOAL01` wallet leaves, `FTSTMT01` outer batch seals, and `FTL2ST01` (`v0.5.3+` / Protocol V9) `Fip114L2Air` contract circuit statements.
+- `shielded external function ... { circuit { ... } ... }`: Active `FIP-114` Level 2 (`v0.5.3+` / Protocol V9) split-compiled zero-knowledge function. `forc --circuits out.circuits.json` emits pinned `FTL2DS01` descriptors & `Fip114Program` manifests proved client-side and verified at function entry via `zk.verify`. `zkProof` arguments use 4-byte `u32` LE framing (up to `196,608` bytes).
 - `msg.attachedCommitment` (`bytes32`), `msg.hasDisclosedValue` (`bool`), `msg.disclosedValue` (`uint128`): Shielded call value context accessors.
 - `require(cond, "reason")` / `revert("reason")`: Atomically rolls back storage writes and pending events and returns `Err("reason")`.
 - **Automatic FRC-165 Introspection:** Declaring `contract MyToken is IFRC20, IFRC165` automatically synthesizes `supportsInterface(bytes4)` (`0x80ada41b`) returning `true` for `0x80ada41b` and every declared interface's exact XOR ID (e.g. `0xb03c3088`).
@@ -68,7 +68,7 @@ forc abi examples/forlica/FRC20.for
 
 ## 5. Storage targets
 
-Active Chain `4314` (`v0.5.3`) runs Protocol V9 (activated in-place over Protocol V8 blocks `1..=9`) with `--storage legacy` (`solid:chain-state/kv@0.1.0`), `--storage slots` (`solid:chain-state/slots@0.1.0`), and `FIP-114` Level 2 `shielded mapping` / `circuit { ... }` enabled (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **Protocol V7/V8/V9 slots contract** as follows:
+Active Chain `4314` (`v0.5.4`) runs Protocol V9 (activated in-place over Protocol V8 blocks `1..=9`) with `--storage legacy` (`solid:chain-state/kv@0.1.0`), `--storage slots` (`solid:chain-state/slots@0.1.0`), and `FIP-114` Level 2 `shielded mapping` / `circuit { ... }` enabled (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **Protocol V7/V8/V9 slots contract** as follows:
 
 ```bash
 forc build examples/forlica/FRC20.for --storage slots --layout frc20.layout.json \

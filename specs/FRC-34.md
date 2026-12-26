@@ -5,7 +5,7 @@
 - **Public Analog:** `FRC-20` / `ERC-20` (upgraded to full zero-knowledge privacy with shielded sub-maps)
 - **FRC-165 Interface ID:** `0x8aca7b37`
 - **Requires:** `FIP-114` Level 2 (Protocol V9, `v0.5.3`+)
-- **Status:** Active on Testnet (`v0.5.3`, Chain `4314`)
+- **Status:** Active on Testnet (`v0.5.3+`, live on `v0.5.4` Chain `4314`)
 
 ## Abstract
 **FRC-34** is Fortitude's canonical fully shielded fungible token standard built on **`FIP-114` Level 2**. Unlike `FRC-20`, an `FRC-34` contract **never imports `solid:chain-ctx/context::caller-tag`**, never stores or inspects any wallet address, and hides sender addresses, recipient addresses, transfer amounts, and balances from both the contract and the validation network.

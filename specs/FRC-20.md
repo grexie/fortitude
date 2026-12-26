@@ -76,9 +76,9 @@ Direct RPC storage proofs (`GET /storage/{contract}/{key_hex}`) allow wallets to
 | `b:` \|\| `owner_tag (32B)` | 32-byte `uint256` LE balance |
 | `a:` \|\| `owner_tag (32B)` \|\| `spender_tag (32B)` | 32-byte `uint256` LE allowance |
 
-## Protocol V7/V8 slots reference layout
+## Protocol V7/V8/V9 slots reference layout
 
-For a new deployment of the reference example built with [Forlica slots](FORLICA.md) (active on Chain `4314` Protocol V8), slots 0 to 6 hold name, symbol, decimals, icon URL, total supply, owner and frozen status in that order. Balances use `keccak256(ownerTag || word(7))`. Allowances use `keccak256(spenderTag || keccak256(ownerTag || word(8)))`. A word is 32 bytes, with integers in big-endian order. Zero clears an entry. The all-ones word identifies the constructor flag. Events are emitted in `fort:rcpt:v3:` receipts. An existing KV token keeps its original storage and wallet proof keys. A token's own layout manifest controls direct storage lookups. The public getter ABI works across both targets.
+For a new deployment of the reference example built with [Forlica slots](FORLICA.md) (active on Chain `4314` Protocol V8–V9), slots 0 to 6 hold name, symbol, decimals, icon URL, total supply, owner and frozen status in that order. Balances use `keccak256(ownerTag || word(7))`. Allowances use `keccak256(spenderTag || keccak256(ownerTag || word(8)))`. A word is 32 bytes, with integers in big-endian order. Zero clears an entry. The all-ones word identifies the constructor flag. Events are emitted in `fort:rcpt:v3:` receipts. An existing KV token keeps its original storage and wallet proof keys. A token's own layout manifest controls direct storage lookups. The public getter ABI works across both targets.
 
 ## Security & Conservation Invariants
 1. All `uint256` additions/subtractions MUST use checked 256-bit arithmetic; overflow or underflow MUST revert atomically.
