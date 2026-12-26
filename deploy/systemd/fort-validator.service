@@ -1,0 +1,33 @@
+[Unit]
+Description=Fortitude v0.6.0 Multi-Operator BFT Validator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fort
+Group=fort
+EnvironmentFile=/etc/fortitude/validator.env
+ExecStart=/usr/local/bin/fort node \
+  --role validator \
+  --consensus bft \
+  --db /var/lib/fortitude/state.sqlite \
+  --require-durable-signer \
+  --sync-bind 127.0.0.1:9090 \
+  --p2p-bind 0.0.0.0:9665 \
+  --metrics-bind 127.0.0.1:9100 \
+  --serve-history true
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+UMask=0077
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/fortitude
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-# Ultra-slim multi-stage build for Fortitude v0.5.1 ECS Fargate nodes (root validator & public RPC/faucet)
+# Ultra-slim multi-stage build for Fortitude v0.6.0 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
+# Pure-Rust HTTPS SigV4 replaces `awscli` completely (zero Python/CLI subprocess bloat).
 # Release CI MUST pass pinned immutable digests via --build-arg RUST_BUILDER_IMAGE=... and RUNTIME_BASE_IMAGE=... (`[NODE-M08]`).
 
 ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm
@@ -23,7 +24,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM ${RUNTIME_BASE_IMAGE}
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl awscli && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
     useradd --uid 65532 --no-create-home --shell /usr/sbin/nologin fort
 
@@ -33,5 +34,6 @@ COPY --from=builder /src/fort/deploy/historical-certs/chain-4080 /etc/fortitude/
 RUN chmod 755 /etc/fortitude/historical-certs && chmod 644 /etc/fortitude/historical-certs/*.json
 
 USER 65532:65532
-EXPOSE 8545 9090
+EXPOSE 8545 9090 9665 9100
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/fort"]

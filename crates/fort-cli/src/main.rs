@@ -243,14 +243,63 @@ enum Commands {
         disable_legacy_mint_4080: bool,
         /// Optional genesis faucet ML-DSA-65 seed hex (64 hex chars) funded at testnet genesis.
         /// Pass via `FORT_FAUCET_SEED_HEX` env/secret rather than CLI argv (`[NODE-M09]`).
+        /// Under `--consensus bft --role validator`, prefer `--genesis-treasury-address` so validators never hold faucet private keys (`[D-CRIT-02]`).
         #[arg(long, env = "FORT_FAUCET_SEED_HEX", hide = true)]
         faucet_seed_hex: Option<String>,
+        /// Optional public shielded payment address (`forts2:...` or `forts1:...`) funded deterministically at
+        /// height-0 BFT testnet genesis so validators never require the private faucet seed (`[D-CRIT-02]`).
+        #[arg(long, env = "FORT_GENESIS_TREASURY_ADDRESS")]
+        genesis_treasury_address: Option<String>,
         /// Optional path to compiled FRC-20 / FIR1 `.wasm`/`.solid` contract to deploy & initialize at testnet genesis.
         #[arg(long, env = "FORT_FIR1_WASM")]
         fir1_wasm: Option<PathBuf>,
         /// Comma-separated trusted validator `fort1...` addresses allowed to sign checkpoints & finality certs (`[P0-02]`).
         #[arg(long, env = "FORT_TRUSTED_VALIDATORS", default_value = "")]
         trusted_validators: String,
+        /// Consensus engine mode: `poa` (legacy Chain 4080/4314 V8/V9) or `bft` (v0.6.0 Protocol V10 multi-operator BFT).
+        #[arg(long, env = "FORT_CONSENSUS", default_value = "poa")]
+        consensus: String,
+        /// Optional post-quantum `ML-KEM-768` + `ML-DSA-65` TCP P2P bind address (e.g. `0.0.0.0:9665`).
+        #[arg(long, env = "FORT_P2P_BIND")]
+        p2p_bind: Option<SocketAddr>,
+        /// Optional externally reachable P2P host:port advertised via PEX (e.g. `1.2.3.4:9665`).
+        #[arg(long, env = "FORT_P2P_ADVERTISE")]
+        p2p_advertise: Option<String>,
+        /// Comma-separated static P2P peer `host:port` endpoints for the `ML-KEM-768` mesh.
+        #[arg(long, env = "FORT_P2P_PEERS", default_value = "")]
+        p2p_peers: String,
+        /// Comma-separated DNS seed `hostname:port` endpoints resolved periodically for P2P discovery.
+        #[arg(long, env = "FORT_P2P_SEEDS", default_value = "")]
+        p2p_seeds: String,
+        /// Optional internal-only Prometheus `/metrics` HTTP bind address (e.g. `127.0.0.1:9100`; NEVER public `:8545`).
+        #[arg(long, env = "FORT_METRICS_BIND")]
+        metrics_bind: Option<SocketAddr>,
+        /// Serve verified `FORTAR01` historical blocks & `FORTSS01` snapshots over P2P/sync (zero S3 required).
+        /// Defaults to `true` on validators/full nodes and `false` on `--role rpc` unless explicitly enabled (`[D-CRIT-03]`, `[D-MED-04]`).
+        #[arg(
+            long,
+            env = "FORT_SERVE_HISTORY",
+            num_args = 0..=1,
+            default_missing_value = "true",
+            action = clap::ArgAction::Set
+        )]
+        serve_history: Option<bool>,
+        /// Base BFT round timeout in milliseconds before triggering view-change (default `1800`).
+        #[arg(long, env = "FORT_BFT_BASE_TIMEOUT_MS", default_value_t = 1_800)]
+        bft_base_timeout_ms: u64,
+        /// Maximum exponential BFT round timeout in milliseconds (default `12000`).
+        #[arg(long, env = "FORT_BFT_MAX_TIMEOUT_MS", default_value_t = 12_000)]
+        bft_max_timeout_ms: u64,
+        /// Whether BFT validators produce empty heartbeat blocks when mempool is empty (default `true`).
+        #[arg(
+            long,
+            env = "FORT_BFT_PRODUCE_EMPTY",
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            action = clap::ArgAction::Set
+        )]
+        bft_produce_empty: bool,
         /// Network chain ID (default `4314` for Fortitude v0.5.0 Testnet; set via `--chain-id` or `FORT_CHAIN_ID`).
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
@@ -864,8 +913,19 @@ async fn main() -> Result<()> {
             enable_faucet,
             disable_legacy_mint_4080,
             faucet_seed_hex,
+            genesis_treasury_address,
             fir1_wasm,
             trusted_validators,
+            consensus,
+            p2p_bind,
+            p2p_advertise,
+            p2p_peers,
+            p2p_seeds,
+            metrics_bind,
+            serve_history,
+            bft_base_timeout_ms,
+            bft_max_timeout_ms,
+            bft_produce_empty,
             chain_id,
         } => {
             if std::env::args().any(|a| {
@@ -878,8 +938,24 @@ async fn main() -> Result<()> {
                 );
             }
             let role_norm = role.to_ascii_lowercase();
-            if chain_id == fort_node::MAINNET_CHAIN_ID &&
-                (enable_faucet || faucet_seed_hex.is_some()) {
+            anyhow::ensure!(
+                matches!(role_norm.as_str(), "validator" | "rpc" | "full"),
+                "--role must be 'validator', 'rpc', or 'full' (got '{role}')"
+            );
+            anyhow::ensure!(
+                (50..=60_000).contains(&slot_ms),
+                "--slot-ms must be between 50 and 60000 ms (got {slot_ms})"
+            );
+            anyhow::ensure!(
+                bft_base_timeout_ms >= 100
+                    && bft_base_timeout_ms <= bft_max_timeout_ms
+                    && bft_max_timeout_ms <= 120_000,
+                "BFT timeouts must satisfy 100 <= base ({bft_base_timeout_ms}) <= max ({bft_max_timeout_ms}) <= 120000 ms"
+            );
+            let serve_history = serve_history.unwrap_or(role_norm != "rpc");
+            if chain_id == fort_node::MAINNET_CHAIN_ID
+                && (enable_faucet || faucet_seed_hex.is_some() || genesis_treasury_address.is_some())
+            {
                 anyhow::bail!("Production chain 4134 prohibits testnet faucet keys and funding");
             }
             let public_4080 = require_quorum_readiness && chain_id == 4080;
@@ -966,6 +1042,26 @@ async fn main() -> Result<()> {
             if require_durable_signer && !provider.is_durable_signer() {
                 anyhow::bail!("state provider does not guarantee durable fenced signer persistence");
             }
+            let consensus_norm = consensus.to_ascii_lowercase();
+            anyhow::ensure!(
+                consensus_norm == "poa" || consensus_norm == "bft",
+                "--consensus must be 'poa' or 'bft' (got '{consensus}')"
+            );
+            let is_bft = consensus_norm == "bft";
+            if role_norm == "validator" && require_durable_signer {
+                anyhow::ensure!(
+                    validator_seed_hex
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "--role validator with --require-durable-signer requires explicit FORT_VALIDATOR_SEED_HEX (refusing ephemeral keypair)"
+                );
+                if is_bft {
+                    anyhow::ensure!(
+                        faucet_seed_hex.as_ref().is_none_or(|s| s.trim().is_empty()),
+                        "durable BFT validators must NOT carry private FORT_FAUCET_SEED_HEX; pass public --genesis-treasury-address / FORT_GENESIS_TREASURY_ADDRESS instead"
+                    );
+                }
+            }
             let mut cfg = if role_norm == "full" {
                 NodeConfig::devnet_default()?
             } else {
@@ -973,10 +1069,14 @@ async fn main() -> Result<()> {
             };
             cfg.chain_id = chain_id;
             cfg.genesis_hash = default_genesis_hash(chain_id);
-            cfg.protocol_schedule = fort_node::ProtocolSchedule::for_chain(chain_id);
+            cfg.protocol_schedule = if is_bft {
+                fort_node::ProtocolSchedule::v10_bft_genesis()
+            } else {
+                fort_node::ProtocolSchedule::for_chain(chain_id)
+            };
             cfg.slot_interval = Duration::from_millis(slot_ms);
             if enabled { cfg.max_retained_blocks = 16; }
-            else if stateless || role_norm == "validator" {
+            else if stateless || (role_norm == "validator" && !serve_history) {
                 // Keep a tiny 128-block ring (~2 MiB) for incremental `/sync/delta` followers (`[P1-13]`, `[P1-06]`),
                 // while S3 Requester-Pays archives full history off-node.
                 cfg.max_retained_blocks = 128;
@@ -992,6 +1092,17 @@ async fn main() -> Result<()> {
             if let Some(seed_hex) = validator_seed_hex {
                 let seed = hex::decode(seed_hex.trim())?;
                 cfg.validator_key = PqKeypair::from_seed(SigAlg::MlDsa65, &seed)?;
+            }
+            if is_bft && role_norm == "validator" && require_durable_signer {
+                anyhow::ensure!(
+                    !cfg.trusted_validators.is_empty(),
+                    "durable BFT validator requires explicit --trusted-validators / FORT_TRUSTED_VALIDATORS roster"
+                );
+                anyhow::ensure!(
+                    cfg.trusted_validators.contains(&cfg.validator_key.address()),
+                    "durable BFT validator identity {} is not in FORT_TRUSTED_VALIDATORS",
+                    cfg.validator_key.address().to_bech32m()
+                );
             }
             if let Some(shielded_seed_hex) = proposer_shielded_seed_hex {
                 if !shielded_seed_hex.trim().is_empty() {
@@ -1041,13 +1152,49 @@ async fn main() -> Result<()> {
                 Some(node.trusted_validators().to_vec())
             };
 
-            if require_quorum_readiness && (role_norm != "rpc" || min_quorum != 2
-                || peers.iter().collect::<std::collections::HashSet<_>>().len() != 3
-                || node.trusted_validators().iter().collect::<std::collections::HashSet<_>>().len() != 3
-                || peers.len() != 3 || node.trusted_validators().len() != 3
-                || !node.is_durable_signer())
+            let p2p_static_list: Vec<String> = p2p_peers
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let p2p_seed_list: Vec<String> = p2p_seeds
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let has_p2p_sources = !p2p_static_list.is_empty() || !p2p_seed_list.is_empty();
+
+            let unique_trusted = node
+                .trusted_validators()
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            let unique_peers = peers
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            let expected_min_q = if is_bft {
+                fort_node::strict_bft_quorum(unique_trusted)
+            } else {
+                2
+            };
+            let peer_topology_ok = if is_bft {
+                (peers.is_empty() && has_p2p_sources) || peers.len() >= expected_min_q
+            } else {
+                unique_trusted == 3 && peers.len() == 3 && min_quorum == 2
+            };
+            if require_quorum_readiness
+                && (role_norm != "rpc"
+                    || !node.is_durable_signer()
+                    || unique_trusted < 3
+                    || unique_trusted != node.trusted_validators().len()
+                    || unique_peers != peers.len()
+                    || min_quorum < expected_min_q
+                    || !peer_topology_ok)
             {
-                anyhow::bail!("quorum readiness requires a durable RPC, three pinned roots and three peers with quorum two");
+                anyhow::bail!(
+                    "quorum readiness requires a durable RPC, pinned validator roster (N={unique_trusted}), min_quorum >= {expected_min_q}, and either HTTP bootstrap peers or (in BFT mode) P2P peers/seeds"
+                );
             }
 
             // Optional peerless cold restore from verified archive (`[A03]`).
@@ -1238,6 +1385,59 @@ async fn main() -> Result<()> {
                 }
             }
 
+            // Start optional live `ML-KEM-768` + `ML-DSA-65` TCP P2P mesh (`v0.6.0`) BEFORE
+            // faucet/RPC wiring so P2P-only BFT RPCs and faucets can gossip txs directly over P2P!
+            let effective_p2p_bind = p2p_bind.or_else(|| {
+                if is_bft {
+                    Some("0.0.0.0:9665".parse().unwrap())
+                } else {
+                    None
+                }
+            });
+            let p2p_handle = if let Some(p_bind) = effective_p2p_bind {
+                let mut p_cfg = fort_node::P2pConfig::default_for_bind(p_bind);
+                p_cfg.advertise_addr = p2p_advertise.clone();
+                p_cfg.static_peers = p2p_static_list.clone();
+                p_cfg.dns_seeds = p2p_seed_list.clone();
+                p_cfg.validator_allowlist = trusted_opt.clone();
+                p_cfg.allow_public_followers = true;
+                p_cfg.serve_history = serve_history;
+                let h = fort_node::P2pHandle::start(node.clone(), p_cfg).await?;
+                // [D-CRIT-03] Only trusted validators/full nodes sign and serve `FORTSS01` manifests.
+                if role_norm != "rpc" {
+                    let snap_store = fort_node::PinnedSnapshotStore::new(
+                        node.clone(),
+                        archive_cache_dir.clone(),
+                        fort_node::DEFAULT_SNAPSHOT_CHUNK_BYTES,
+                        10,
+                    );
+                    h.attach_snapshot_responder(snap_store);
+                }
+                tracing::info!(
+                    "Fortitude v{} ML-KEM-768 P2P mesh listening on {} (static_peers={}, dns_seeds={}, serve_history={})",
+                    env!("CARGO_PKG_VERSION"),
+                    h.local_addr(),
+                    p2p_static_list.len(),
+                    p2p_seed_list.len(),
+                    serve_history
+                );
+                Some(h)
+            } else {
+                None
+            };
+
+            // Optional deterministic height-0 BFT shielded treasury funding from PUBLIC payment address
+            // (`--genesis-treasury-address` / `FORT_GENESIS_TREASURY_ADDRESS`) so validators never hold
+            // the faucet private key (`[D-CRIT-02]`)!
+            let parsed_genesis_treasury: Option<ShieldedPaymentAddress> = match genesis_treasury_address {
+                Some(ref s) if !s.trim().is_empty() => Some(
+                    ShieldedPaymentAddress::from_shielded_str(s.trim()).with_context(|| {
+                        "invalid --genesis-treasury-address (expected canonical forts2:... or forts1:...)"
+                    })?,
+                ),
+                _ => None,
+            };
+
             // Optional testnet genesis faucet funding + FIR1 token deployment!
             // Genesis root validators (`peers.is_empty()`) can fund the genesis faucet account &
             // deploy/initialize FIR1 without mounting the public RPC or faucet HTTP endpoints.
@@ -1252,6 +1452,62 @@ async fn main() -> Result<()> {
                 _ => None,
             };
 
+            let is_bft_fresh_genesis = is_bft
+                && (role_norm == "validator" || role_norm == "full")
+                && node.latest_height() == 0
+                && node.list_notes(0, 1)?.is_empty();
+
+            let mut bft_treasury_seeded = false;
+            if is_bft_fresh_genesis {
+                let target_pay_addr: Option<ShieldedPaymentAddress> =
+                    if let Some(addr) = parsed_genesis_treasury {
+                        Some(addr)
+                    } else if let Some(ref fkp) = faucet_kp_opt {
+                        let seed32: [u8; 32] = fkp
+                            .seed
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| anyhow!("faucet key must have a 32-byte seed"))?;
+                        Some(ShieldedWallet::from_master_seed(&seed32)?.payment_address())
+                    } else {
+                        None
+                    };
+                if let Some(pay_addr) = target_pay_addr {
+                    for slot in 0..4u8 {
+                        let memo = format!("fortitude-v0.6.0-bft-treasury-{slot}");
+                        // Derive deterministic sealing randomness strictly from public treasury
+                        // key material so validators never need the faucet secret seed (`[D-CRIT-02]`)!
+                        let mut k_in = Vec::with_capacity(64 + pay_addr.viewing_ek.len());
+                        k_in.extend_from_slice(b"fort:genesis:v060:treasury:kem:");
+                        k_in.extend_from_slice(&chain_id.to_le_bytes());
+                        k_in.push(slot);
+                        k_in.extend_from_slice(&pay_addr.spend_pk);
+                        k_in.extend_from_slice(&pay_addr.viewing_ek);
+                        let kem_seed = sha3_256(&k_in);
+
+                        let mut b_in = Vec::with_capacity(64 + pay_addr.viewing_ek.len());
+                        b_in.extend_from_slice(b"fort:genesis:v060:treasury:blind:");
+                        b_in.extend_from_slice(&chain_id.to_le_bytes());
+                        b_in.push(slot);
+                        b_in.extend_from_slice(&pay_addr.spend_pk);
+                        b_in.extend_from_slice(&pay_addr.viewing_ek);
+                        let blinding = sha3_256(&b_in);
+
+                        let (_, leaf, _) = node.mint_genesis_shielded_note_deterministic(
+                            &pay_addr,
+                            250_000_000_000_000_000_000_000,
+                            memo.as_bytes(),
+                            &kem_seed,
+                            blinding,
+                        )?;
+                        tracing::info!(
+                            "Seeded deterministic BFT genesis shielded treasury note #{slot} at leaf #{leaf} (250,000 FORT)"
+                        );
+                    }
+                    bft_treasury_seeded = true;
+                }
+            }
+
             let mut fir1_addr: Option<Address> = None;
             if let Some(faucet_kp) = faucet_kp_opt {
                 let faucet_seed32: [u8; 32] = faucet_kp
@@ -1265,12 +1521,10 @@ async fn main() -> Result<()> {
                 let deploy_caller_tag =
                     faucet_shielded.derive_caller_tag(&Address::ZERO, Some(genesis_caller_salt));
 
-                // Strictly ONE-TIME genesis shielded treasury funding (`[P0-03]`, `[P0-14]`):
-                // Under Protocol V5 shielded-only mode, ZERO transparent public accounts are funded!
-                // Seed 4 parallel 250,000 FORT shielded treasury notes (1,000,000 FORT total).
+                // Strictly ONE-TIME genesis shielded treasury funding for non-BFT PoA (`[P0-03]`, `[P0-14]`):
                 let is_fresh_genesis =
                     peers.is_empty() && node.latest_height() == 0 && node.list_notes(0, 1)?.is_empty();
-                if is_fresh_genesis {
+                if is_fresh_genesis && !bft_treasury_seeded && !is_bft {
                     for slot in 0..4u8 {
                         let memo = format!("fortitude-v0.5.0-shielded-treasury-{slot}");
                         let (_, leaf, _) = node.mint_genesis_shielded_note(
@@ -1381,7 +1635,7 @@ async fn main() -> Result<()> {
                             legacy_mint::submit_once(&tx, journal, &peers[0]).await?;
                         }
                     }
-                    if is_fresh_genesis {
+                    if is_fresh_genesis && !is_bft {
                         // 1. Deploy FRC-20 contract anonymously via Winterfell PQ FRI STARK tx!
                         let deploy_tx = build_shielded_tx(
                             None,
@@ -1485,7 +1739,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 if enable_faucet && role_norm != "validator" {
-                    let faucet = TestnetFaucet::new(
+                    let mut faucet = TestnetFaucet::new(
                         node.clone(),
                         FaucetConfig {
                             faucet_key: faucet_kp,
@@ -1499,6 +1753,11 @@ async fn main() -> Result<()> {
                             },
                         },
                     );
+                    if role_norm == "rpc" && peers.is_empty() {
+                        if let Some(ref p2p_h) = p2p_handle {
+                            faucet = faucet.with_p2p_handle(p2p_h.clone());
+                        }
+                    }
                     let path = claim_db.as_deref().context("durable claim journal required")?;
                     faucet_opt = Some(if require_quorum_readiness && !allow_fresh_faucet_journal {
                         faucet.resume_gist_verification(path)?
@@ -1508,21 +1767,162 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Start role-appropriate servers (`[P0-02]`):
-            // - Primary leader (`validator` with NO `bootstrap_peers`, or `full`): produces canonical blocks!
-            // - Attesting replica validator (`validator` WITH `bootstrap_peers`): does NOT run a conflicting
-            //   independent producer — streams verified delta blocks from the leader and co-signs checkpoints!
-            // - `rpc`: Public rate-limited RPC + optional faucet + incremental delta sync + upstream tx relay!
-            let is_primary_producer =
-                role_norm == "full" || (role_norm == "validator" && peers.is_empty());
+            // Zero-S3 P2P cold-join, continuous backfill & quorum-readiness liveness for BFT RPCs (`[D-HIGH-01]`):
+            let mut p2p_follower_handle: Option<tokio::task::JoinHandle<()>> = None;
+            if is_bft && role_norm == "rpc" && peers.is_empty() {
+                if let Some(ref p2p_h) = p2p_handle {
+                    let n_c = node.clone();
+                    let p_c = p2p_h.clone();
+                    let tv_c = trusted_opt.clone();
+                    let q_min = if let Some(ref tv) = tv_c {
+                        fort_node::strict_bft_quorum(tv.len()).max(min_quorum)
+                    } else {
+                        min_quorum.max(1)
+                    };
+                    let staging = archive_cache_dir.clone();
+                    p2p_follower_handle = Some(tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                        let mut tick_count = 0u64;
+                        loop {
+                            ticker.tick().await;
+                            tick_count = tick_count.wrapping_add(1);
+                            if p_c.peer_count() == 0 {
+                                continue;
+                            }
+                            if n_c.latest_height() == 0 {
+                                let started = std::time::Instant::now();
+                                if let Ok(m) = fort_node::sync_chunked_snapshot_from_p2p(
+                                    &n_c,
+                                    &p_c,
+                                    tv_c.as_deref(),
+                                    q_min,
+                                    staging.as_deref(),
+                                )
+                                .await
+                                {
+                                    n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
+                                    let _ = fort_node::backfill_history_and_certs_from_p2p(
+                                        &n_c,
+                                        &p_c,
+                                        m.height,
+                                        m.block_hash,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                            }
+                            let mut pulled_any = false;
+                            while let Some(blk) = p_c.request_block(n_c.latest_height() + 1).await {
+                                if n_c.apply_verified_block(blk).await.is_err() {
+                                    break;
+                                }
+                                pulled_any = true;
+                            }
+                            let tip_h = n_c.latest_height();
+                            if tip_h > 0 && !n_c.is_history_complete() && (tick_count % 5 == 0) {
+                                if let Some(blk) = n_c.get_block(tip_h) {
+                                    let _ = fort_node::backfill_history_and_certs_from_p2p(
+                                        &n_c,
+                                        &p_c,
+                                        tip_h,
+                                        blk.header.block_hash(),
+                                    )
+                                    .await;
+                                }
+                            }
+                            // Refresh BFT quorum readiness observation periodically even during idle slots!
+                            if !pulled_any && tip_h > 0 && (tick_count % 10 == 0) {
+                                let started = std::time::Instant::now();
+                                let tv_ref = tv_c.as_deref();
+                                let cid = n_c.chain_id();
+                                let gh = n_c.genesis_hash();
+                                if let Some(raw_cert) = p_c
+                                    .request_finality_cert_checked(tip_h, |raw| {
+                                        serde_json::from_slice::<FinalityCertificate>(raw)
+                                            .ok()
+                                            .is_some_and(|c| {
+                                                c.height == tip_h
+                                                    && c.verify(cid, gh, tv_ref, q_min)
+                                            })
+                                    })
+                                    .await
+                                {
+                                    if let Ok(cert) =
+                                        serde_json::from_slice::<FinalityCertificate>(&raw_cert)
+                                    {
+                                        let _ = n_c.import_verified_finality_certificate(cert.clone());
+                                        n_c.observe_bft_quorum(
+                                            cert.height,
+                                            cert.block_hash,
+                                            cert.roots,
+                                            started,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }));
+                }
+            }
+
+            // Start role-appropriate consensus engine:
+            // - Under `--consensus bft`: run multi-operator 3-phase `BftEngine` over the live `ML-KEM-768` P2P mesh!
+            // - Under `--consensus poa` (legacy Chain 4080/4314): retain existing single-leader producer + delta sync!
+            let is_primary_producer = !is_bft
+                && (role_norm == "full" || (role_norm == "validator" && peers.is_empty()));
+            let bft_runner = if is_bft && (role_norm == "validator" || role_norm == "full") {
+                let p2p_h = p2p_handle
+                    .clone()
+                    .ok_or_else(|| anyhow!("--consensus bft requires P2P transport"))?;
+                let r = fort_node::spawn_bft_p2p_runner(
+                    node.clone(),
+                    p2p_h,
+                    fort_node::BftEngineConfig {
+                        slot_interval: Duration::from_millis(slot_ms),
+                        base_round_timeout: Duration::from_millis(bft_base_timeout_ms),
+                        max_round_timeout: Duration::from_millis(bft_max_timeout_ms),
+                        max_clock_drift_ms: 15_000,
+                        produce_empty_blocks: bft_produce_empty,
+                    },
+                )?;
+                tracing::info!(
+                    "Fortitude v{} BFT consensus engine ACTIVE (committee={}, quorum={}, base_timeout={}ms)",
+                    env!("CARGO_PKG_VERSION"),
+                    node.active_committee().len(),
+                    node.quorum_threshold_for_height(node.latest_height() + 1),
+                    bft_base_timeout_ms
+                );
+                Some(r)
+            } else {
+                None
+            };
             let producer = if is_primary_producer {
                 Some(node.start_block_producer(false))
             } else {
                 None
             };
 
+            let metrics_srv = if let Some(m_bind) = metrics_bind {
+                let bft_stats = bft_runner.as_ref().map(|r| r.stats.clone());
+                let p2p_stats = p2p_handle.as_ref().map(|p| p.stats());
+                let m = fort_node::start_metrics_server(
+                    m_bind,
+                    node.clone(),
+                    bft_stats,
+                    p2p_stats,
+                )
+                .await?;
+                tracing::info!(
+                    "Fortitude internal Prometheus metrics listening on http://{}/metrics",
+                    m.local_addr()
+                );
+                Some(m)
+            } else {
+                None
+            };
+
             let sync_srv = if role_norm == "validator" || role_norm == "full" {
-                let upstream = if is_primary_producer {
+                let upstream = if is_primary_producer || is_bft {
                     Vec::new()
                 } else {
                     peers.clone()
@@ -1530,11 +1930,24 @@ async fn main() -> Result<()> {
                 let s =
                     start_sync_server_with_upstream(node.clone(), sync_bind, 512, upstream).await?;
                 tracing::info!(
-                    "Fortitude v{} consensus sync listening on http://{} (leader={}, public_rpc={}, chain_id={})",
+                    "Fortitude v{} consensus sync listening on http://{} (consensus={}, leader={}, public_rpc={}, chain_id={})",
                     env!("CARGO_PKG_VERSION"),
                     s.local_addr(),
+                    consensus_norm,
                     is_primary_producer,
                     role_norm != "validator",
+                    node.chain_id()
+                );
+                Some(s)
+            } else if role_norm == "rpc" && serve_history {
+                // [D-CRIT-03] Public RPC nodes opting into history serving expose ONLY read-only
+                // `/sync/healthz` and `/sync/archive/*` — never validator signing or tx relay endpoints!
+                let s = fort_node::start_readonly_history_sync_server(node.clone(), sync_bind, 512)
+                    .await?;
+                tracing::info!(
+                    "Fortitude v{} read-only history sync listening on http://{} (chain_id={})",
+                    env!("CARGO_PKG_VERSION"),
+                    s.local_addr(),
                     node.chain_id()
                 );
                 Some(s)
@@ -1543,7 +1956,8 @@ async fn main() -> Result<()> {
             };
 
             // Incremental delta sync loop with automatic verified archive fallback (`[A03]`, `[P1-13]`):
-            let follower_handle = if !peers.is_empty() {
+            // Disabled on active BFT validators so HTTP polling cannot race with BFT consensus (`[D-MED-05]`).
+            let follower_handle = if !peers.is_empty() && bft_runner.is_none() {
                 let n = node.clone();
                 let p = peers.clone();
                 let tv = trusted_opt.clone();
@@ -1630,7 +2044,9 @@ async fn main() -> Result<()> {
                         api_key_max_inflight_per_key: rpc_api_key_max_inflight,
                         api_key_max_ws_per_key: rpc_api_key_max_ws,
                         faucet: faucet_opt,
-                        upstream_sync_peers: if role_norm == "rpc" { peers } else { Vec::new() },
+                        upstream_sync_peers: if role_norm == "rpc" { peers.clone() } else { Vec::new() },
+                        p2p_handle: p2p_handle.clone(),
+                        p2p_tx_relay_only: role_norm == "rpc" && peers.is_empty() && p2p_handle.is_some(),
                         ..Default::default()
                     },
                 )
@@ -1655,7 +2071,7 @@ async fn main() -> Result<()> {
                 None
             };
 
-            if let Some(reader) = history_worker {
+            let history_worker_handle = history_worker.map(|reader| {
                 // One bounded job at a time. Never wait for shard IO on an
                 // executor thread or while holding the SQLite connection.
                 tokio::spawn(async move {
@@ -1676,8 +2092,8 @@ async fn main() -> Result<()> {
                         };
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
-                });
-            }
+                })
+            });
 
             // Cross-host signer fencing lease heartbeat (`[A01]`): renews lease inside SQLite &
             // atomic lease file; exits immediately if another writer superseded this fencing token!
@@ -1717,11 +2133,14 @@ async fn main() -> Result<()> {
             {
                 tokio::signal::ctrl_c().await?;
             }
-            if let Some(h) = lease_handle {
-                h.abort();
+            // [D-HIGH-02] Graceful shutdown ordering: stop all writers/signers & listeners FIRST
+            // while the fencing lease heartbeat remains active, then release the lease LAST so
+            // no late signature can ever happen without a valid lease AND restarts don't stall on TTL!
+            if let Some(r) = bft_runner {
+                r.shutdown().await;
             }
-            if let Some(h) = follower_handle {
-                h.abort();
+            if let Some(p) = producer {
+                p.shutdown().await;
             }
             if let Some(r) = rpc_srv {
                 r.shutdown().await;
@@ -1729,8 +2148,32 @@ async fn main() -> Result<()> {
             if let Some(s) = sync_srv {
                 s.shutdown().await;
             }
-            if let Some(p) = producer {
-                p.shutdown().await;
+            if let Some(h) = p2p_follower_handle {
+                h.abort();
+                let _ = h.await;
+            }
+            if let Some(h) = follower_handle {
+                h.abort();
+                let _ = h.await;
+            }
+            if let Some(p) = p2p_handle {
+                p.shutdown();
+            }
+            if let Some(m) = metrics_srv {
+                m.shutdown().await;
+            }
+            if let Some(h) = history_worker_handle {
+                h.abort();
+                let _ = h.await;
+            }
+            if let Some(h) = lease_handle {
+                h.abort();
+                let _ = h.await;
+            }
+            if node.is_durable_signer() {
+                if let Err(e) = node.provider().release_signer_lease() {
+                    tracing::warn!("failed to release durable signer lease on shutdown: {e}");
+                }
             }
         }
         Commands::BenchA10Remote {

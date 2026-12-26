@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.6.0 Operator Image
+# Zero AWS/S3 dependency required (pure-Rust SigV4 built in for optional S3 archival; no awscli).
+
+ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm
+ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_BUILDER_IMAGE} AS builder
+ARG FORT_GIT_SHA=unknown
+ARG CARGO_BUILD_JOBS=2
+ENV FORT_GIT_SHA=${FORT_GIT_SHA}
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+WORKDIR /src
+
+COPY fort ./fort
+COPY solid-wasm ./solid-wasm
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --manifest-path /src/fort/Cargo.toml --release -p fort-cli -j "${CARGO_BUILD_JOBS}"
+
+FROM ${RUNTIME_BASE_IMAGE}
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --uid 65532 --no-create-home --shell /usr/sbin/nologin fort && \
+    mkdir -p /data && chown 65532:65532 /data
+
+COPY --from=builder /src/fort/target/release/fort /usr/local/bin/fort
+
+USER 65532:65532
+VOLUME ["/data"]
+EXPOSE 8545 9090 9665 9100
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8545/healthz || curl -fsS http://127.0.0.1:9090/sync/healthz || exit 1
+ENTRYPOINT ["/usr/local/bin/fort"]

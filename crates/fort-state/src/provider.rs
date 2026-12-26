@@ -108,6 +108,129 @@ pub struct ChainMeta {
     /// Intentionally excluded from `ChainMeta::commitment()` so archives of any size are periodically rechecked.
     #[serde(default)]
     pub cert_reconcile_peer_cursors: BTreeMap<String, u64>,
+    /// Deterministically excluded equivocating validators (`v0.6.0` BFT / `FIP-111`).
+    /// Committed in `ChainMeta::commitment()` ONLY when non-empty so V1–V9 manifests remain identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_validators: Vec<Address>,
+    /// Local-only durable `QuorumCertificate::statement_hash()` of the most recently committed V10+ BFT
+    /// block (`[A-H05]`). Intentionally excluded from `ChainMeta::commitment()` (just like
+    /// `finalized_height` / `finalized_block_hash`) so `manifest_hash` has zero circularity while
+    /// zero-retention (`max_retained_blocks == 0`) nodes recover `parent_qc_hash` across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bft_qc_statement_hash: Option<[u8; 32]>,
+}
+
+/// Durable BFT validator lock state persisted & fsynced before transmitting consensus votes (`v0.6.0`, `FIP-109`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BftLockState {
+    pub height: u64,
+    pub highest_round: u32,
+    pub locked_round: Option<u32>,
+    pub locked_block_hash: Option<[u8; 32]>,
+    pub valid_round: Option<u32>,
+    pub valid_block_hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_qc_json: Option<String>,
+    /// Serialized candidate `Block` matching `valid_block_hash` / `locked_block_hash` so a validator
+    /// can re-propose or finalize its locked value cleanly after a crash/restart (`[A-C07]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_block_json: Option<String>,
+    /// Serialized latest `TimeoutCertificate` for `height` so view-change recovery survives restart (`[A-H02]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tc_json: Option<String>,
+}
+
+/// Validates monotonic BFT lock-state transitions at the storage layer (`[A-C02]`).
+fn validate_bft_lock_transition(prev: Option<&BftLockState>, next: &BftLockState) -> Result<()> {
+    let Some(p) = prev else {
+        return Ok(());
+    };
+    if next.height < p.height {
+        bail!(
+            "bft lock monotonicity guard: cannot regress height from {} to {}",
+            p.height,
+            next.height
+        );
+    }
+    if next.height == p.height {
+        if next.highest_round < p.highest_round {
+            bail!(
+                "bft lock monotonicity guard: cannot regress highest_round at height {} from {} to {}",
+                next.height,
+                p.highest_round,
+                next.highest_round
+            );
+        }
+        if let Some(prev_lr) = p.locked_round {
+            match next.locked_round {
+                None => bail!(
+                    "bft lock monotonicity guard: cannot clear locked_round={} at height {}",
+                    prev_lr,
+                    next.height
+                ),
+                Some(next_lr) if next_lr < prev_lr => bail!(
+                    "bft lock monotonicity guard: cannot regress locked_round at height {} from {} to {}",
+                    next.height,
+                    prev_lr,
+                    next_lr
+                ),
+                Some(next_lr) if next_lr == prev_lr && next.locked_block_hash != p.locked_block_hash => {
+                    bail!(
+                        "bft lock monotonicity guard: conflicting locked_block_hash at height {} locked_round {}",
+                        next.height,
+                        next_lr
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(prev_vr) = p.valid_round {
+            match next.valid_round {
+                None => bail!(
+                    "bft lock monotonicity guard: cannot clear valid_round={} at height {}",
+                    prev_vr,
+                    next.height
+                ),
+                Some(next_vr) if next_vr < prev_vr => bail!(
+                    "bft lock monotonicity guard: cannot regress valid_round at height {} from {} to {}",
+                    next.height,
+                    prev_vr,
+                    next_vr
+                ),
+                Some(next_vr) if next_vr == prev_vr && next.valid_block_hash != p.valid_block_hash => {
+                    bail!(
+                        "bft lock monotonicity guard: conflicting valid_block_hash at height {} valid_round {}",
+                        next.height,
+                        next_vr
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Progress ordering key for reconciling WAL vs SQLite `BftLockState` on startup (`[A-C03]`).
+/// Compares `Option<u32>` directly so `Some(0) > None` and round-0 locks are never silently dropped!
+fn bft_lock_progress_key(l: &BftLockState) -> (u64, u32, Option<u32>, Option<u32>, bool, bool, bool) {
+    (
+        l.height,
+        l.highest_round,
+        l.locked_round,
+        l.valid_round,
+        l.high_qc_json.is_some(),
+        l.locked_block_json.is_some(),
+        l.last_tc_json.is_some(),
+    )
+}
+
+/// Archived historical shielded note-tree epoch carried in portable snapshots (`v0.6.0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedEpochSnapshot {
+    pub epoch: u64,
+    pub root: [u8; 32],
+    pub notes: Vec<ShieldedNoteRecord>,
 }
 
 impl Default for ChainMeta {
@@ -130,6 +253,8 @@ impl Default for ChainMeta {
             cert_sync_cursor: 0,
             cert_sync_peer_cursors: BTreeMap::new(),
             cert_reconcile_peer_cursors: BTreeMap::new(),
+            excluded_validators: Vec::new(),
+            last_bft_qc_statement_hash: None,
         }
     }
 }
@@ -172,6 +297,16 @@ impl ChainMeta {
                 buf.extend_from_slice(r);
             }
         }
+        if !self.excluded_validators.is_empty() {
+            buf.extend_from_slice(b"fort:bft:excluded:v1:");
+            let mut sorted = self.excluded_validators.clone();
+            sorted.sort();
+            sorted.dedup();
+            buf.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+            for addr in &sorted {
+                buf.extend_from_slice(addr.as_bytes());
+            }
+        }
         sha3_256(&buf)
     }
 }
@@ -198,6 +333,10 @@ pub struct FullStateSnapshot {
     /// Authenticated FIP-103 sponsor epoch watermarks carried in portable V7 snapshots (`[A15]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sponsor_budget_epochs: Vec<([u8; 32], u64)>,
+    /// Rolled-over historical note-tree epochs preserved across portable snapshots (`v0.6.0`).
+    /// Empty & omitted for epoch-0 chains so existing V1–V9 manifest hashes stay bit-for-bit identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub historical_epochs: Vec<ArchivedEpochSnapshot>,
 }
 
 impl FullStateSnapshot {
@@ -281,8 +420,51 @@ impl FullStateSnapshot {
                 buf.extend_from_slice(&ep.to_le_bytes());
             }
         }
+        if !self.historical_epochs.is_empty() {
+            buf.extend_from_slice(b"fort:snap:hist-epochs:v1:");
+            let mut epochs = self.historical_epochs.clone();
+            epochs.sort_by_key(|e| e.epoch);
+            buf.extend_from_slice(&(epochs.len() as u32).to_le_bytes());
+            for ep in &epochs {
+                let item_digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+                buf.extend_from_slice(&ep.epoch.to_le_bytes());
+                buf.extend_from_slice(&ep.root);
+                buf.extend_from_slice(&item_digest);
+            }
+        }
         sha3_256(&buf)
     }
+}
+
+/// Computes the immutable per-epoch cryptographic commitment over `(epoch, root, notes)` so
+/// manifest hashing stays `O(num_epochs)` instead of `O(total_historical_notes)` (`[C-H10]`).
+fn compute_archived_epoch_digest(
+    epoch: u64,
+    root: &[u8; 32],
+    notes: &[ShieldedNoteRecord],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(64 + notes.len() * 72);
+    buf.extend_from_slice(b"fort:snap:hist-epoch-item:v1:");
+    buf.extend_from_slice(&epoch.to_le_bytes());
+    buf.extend_from_slice(root);
+    buf.extend_from_slice(&(notes.len() as u32).to_le_bytes());
+    for rec in notes {
+        buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
+        buf.extend_from_slice(&rec.commitment);
+        buf.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+    }
+    sha3_256(&buf)
+}
+
+fn hash_encrypted_note(enc: &EncryptedNote) -> [u8; 32] {
+    let mut enc_buf = Vec::with_capacity(36 + enc.kem_ciphertext.len() + enc.ciphertext.len());
+    enc_buf.extend_from_slice(&enc.ephemeral_tag);
+    enc_buf.extend_from_slice(&(enc.kem_ciphertext.len() as u32).to_le_bytes());
+    enc_buf.extend_from_slice(&enc.kem_ciphertext);
+    enc_buf.extend_from_slice(&enc.mac);
+    enc_buf.extend_from_slice(&(enc.ciphertext.len() as u32).to_le_bytes());
+    enc_buf.extend_from_slice(&enc.ciphertext);
+    sha3_256(&enc_buf)
 }
 
 /// Registered FIP-103 fee-sponsor budget stored durably in ledger state (`[A15]`).
@@ -322,6 +504,10 @@ pub struct StateWriteBatch {
     /// EXACT SAME atomic SQLite transaction as ledger state & `chain_meta` (`[P0-03]`).
     #[serde(default)]
     pub block_record: Option<(u64, String, Vec<([u8; 32], String)>)>,
+    /// Optional serialized `(height, cert_json)` finality certificate committed in the EXACT SAME
+    /// atomic SQLite transaction as the finalized BFT block (`v0.6.0`, guarantees `certificates_complete: true` from Block 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finality_cert_record: Option<(u64, String)>,
 }
 
 impl StateWriteBatch {
@@ -349,6 +535,9 @@ impl StateWriteBatch {
         }
         if let Some(br) = other.block_record {
             self.block_record = Some(br);
+        }
+        if let Some(fc) = other.finality_cert_record {
+            self.finality_cert_record = Some(fc);
         }
     }
 }
@@ -544,6 +733,69 @@ pub trait StateProvider: Send + Sync {
     ) -> Result<BTreeMap<u64, [u8; 32]>> {
         Ok(BTreeMap::new())
     }
+    /// Durably records a BFT consensus vote `(height, round, vote_type) -> block_hash` under the
+    /// cross-host signer lease & WAL BEFORE transmitting over P2P (`v0.6.0`, `FIP-109`).
+    /// Fails closed if a conflicting `block_hash` was already signed for the same `(height, round, vote_type)`.
+    fn record_bft_vote(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+        _height: u64,
+        _round: u32,
+        _vote_type: &str,
+        _block_hash: [u8; 32],
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Returns locally recorded BFT votes `(height, round, vote_type) -> block_hash` for `(chain_id, validator)`.
+    #[allow(clippy::type_complexity)]
+    fn get_bft_votes(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+    ) -> Result<BTreeMap<(u64, u32, String), [u8; 32]>> {
+        Ok(BTreeMap::new())
+    }
+    /// Loads the durable BFT lock state (`locked_round`, `locked_block_hash`, `high_qc`) for `(chain_id, validator)`.
+    fn load_bft_lock_state(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+    ) -> Result<Option<BftLockState>> {
+        Ok(None)
+    }
+    /// Durably persists & fsyncs updated BFT lock state under the cross-host signer lease.
+    fn save_bft_lock_state(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+        _lock: &BftLockState,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Computes the canonical `FullStateSnapshot` manifest hash directly in-place without cloning full state (`v0.6.0`).
+    fn compute_manifest_hash(&self) -> Result<[u8; 32]> {
+        let roots = self.state_roots()?;
+        let snap = self.export_snapshot()?;
+        Ok(snap.compute_manifest_hash(&roots))
+    }
+    /// Atomically returns `(height, last_block_hash, roots, manifest_hash)` under a single lock without cloning full state (`v0.6.0`).
+    fn compute_manifest_snapshot_header(&self) -> Result<(u64, [u8; 32], StateRoots, [u8; 32])> {
+        let roots = self.state_roots()?;
+        let snap = self.export_snapshot()?;
+        let manifest = snap.compute_manifest_hash(&roots);
+        Ok((snap.meta.height, snap.meta.last_block_hash, roots, manifest))
+    }
+    /// Computes the exact post-commit `manifest_hash` that `commit_batch(batch)` will produce
+    /// WITHOUT mutating live state or cloning accounts/storage (`v0.6.0` BFT pre-commit signing).
+    fn preview_batch_manifest_hash(
+        &self,
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> Result<[u8; 32]> {
+        let _ = (batch, preview_roots);
+        self.compute_manifest_hash()
+    }
     /// Returns `true` when this provider is backed by a durable on-disk fenced signer watermark store (`[A01]`).
     fn is_durable_signer(&self) -> bool {
         false
@@ -556,6 +808,11 @@ pub trait StateProvider: Send + Sync {
     /// failing closed if another writer superseded this lease (`[A01]`).
     fn refresh_signer_lease(&self) -> Result<u64> {
         Ok(0)
+    }
+    /// Explicitly and idempotently releases the cross-host signer fencing lease on graceful
+    /// shutdown AFTER all signing loops have stopped (`[D-HIGH-02]`).
+    fn release_signer_lease(&self) -> Result<()> {
+        Ok(())
     }
     /// Returns the registered FIP-103 fee-sponsor budget, if any (`[A15]`).
     fn get_sponsor_budget(&self, _sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
@@ -645,6 +902,9 @@ struct MemoryStateInner {
     historical_epoch_notes: BTreeMap<u64, Vec<ShieldedNoteRecord>>,
     /// Cached Merkle trees for archived RAM epochs for `O(depth)` witness recovery (`[A07]`).
     historical_epoch_trees: BTreeMap<u64, NoteCommitmentTree>,
+    /// Precomputed immutable `(root, epoch_digest)` per archived epoch so `compute_manifest_hash`
+    /// and `preview_batch_manifest_hash` run in `O(num_epochs)` without scanning SQLite (`[C-H10]`).
+    cached_historical_epoch_digests: BTreeMap<u64, ([u8; 32], [u8; 32])>,
     /// Registered FIP-103 fee-sponsor budgets (`[A15]`).
     sponsor_budgets: BTreeMap<[u8; 32], SponsorBudget>,
     /// Consumed FIP-103 sponsor nonces `(sponsor_id, nonce)` (`[A15]`).
@@ -667,6 +927,11 @@ struct MemoryStateInner {
     signer_watermark_floors: BTreeMap<(u64, Address), u64>,
     /// Durable first-startup identity sentinels distinguishing fresh genesis from wiped WAL (`[A01]`).
     initialized_signers: BTreeSet<(u64, Address)>,
+    /// Durable BFT vote watermarks keyed by `(chain_id, validator)` -> `(height, round, vote_type) -> block_hash` (`v0.6.0`).
+    #[allow(clippy::type_complexity)]
+    local_bft_votes: BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>>,
+    /// Durable BFT validator lock states keyed by `(chain_id, validator)` (`v0.6.0`).
+    local_bft_locks: BTreeMap<(u64, Address), BftLockState>,
 }
 
 impl Default for MemoryStateInner {
@@ -683,6 +948,7 @@ impl Default for MemoryStateInner {
             notes: Vec::new(),
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
+            cached_historical_epoch_digests: BTreeMap::new(),
             sponsor_budgets: BTreeMap::new(),
             sponsor_used_nonces: BTreeSet::new(),
             sponsor_budget_epochs: BTreeMap::new(),
@@ -695,6 +961,8 @@ impl Default for MemoryStateInner {
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
+            local_bft_votes: BTreeMap::new(),
+            local_bft_locks: BTreeMap::new(),
         }
     }
 }
@@ -718,6 +986,317 @@ struct AppliedBatchOutput {
 }
 
 impl MemoryStateInner {
+    fn to_full_snapshot(&self) -> FullStateSnapshot {
+        let accounts = self
+            .accounts
+            .iter()
+            .map(|(a, acct)| (*a, acct.clone()))
+            .collect();
+        let mut storage = Vec::new();
+        for (addr, kv) in &self.storage {
+            for (k, v) in kv {
+                storage.push((*addr, k.clone(), v.clone()));
+            }
+        }
+        let code = self.code.iter().map(|(h, b)| (*h, b.clone())).collect();
+        let nullifiers = self.nullifiers.iter().copied().collect();
+        let notes = self.notes.clone();
+        let known_note_roots = self.note_root_history.iter().copied().collect();
+        let sponsor_budgets: Vec<SponsorBudget> = self.sponsor_budgets.values().cloned().collect();
+        let sponsor_used_nonces: Vec<([u8; 32], u64)> =
+            self.sponsor_used_nonces.iter().copied().collect();
+        let sponsor_budget_epochs: Vec<([u8; 32], u64)> = self
+            .sponsor_budget_epochs
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        let mut historical_epochs = Vec::with_capacity(self.historical_epoch_notes.len());
+        for (&epoch, ep_notes) in &self.historical_epoch_notes {
+            let root = self
+                .historical_epoch_trees
+                .get(&epoch)
+                .map(|t| t.root())
+                .unwrap_or_else(|| {
+                    NoteCommitmentTree::from_leaves_fast(
+                        ep_notes.iter().map(|n| n.commitment).collect(),
+                    )
+                    .root()
+                });
+            historical_epochs.push(ArchivedEpochSnapshot {
+                epoch,
+                root,
+                notes: ep_notes.clone(),
+            });
+        }
+        FullStateSnapshot {
+            accounts,
+            storage,
+            code,
+            nullifiers,
+            notes,
+            known_note_roots,
+            meta: self.meta.clone(),
+            sponsor_budgets,
+            sponsor_used_nonces,
+            sponsor_budget_epochs,
+            historical_epochs,
+        }
+    }
+
+    /// Computes the exact same `b"fort:snap:manifest:v2:"` digest as `FullStateSnapshot::compute_manifest_hash`
+    /// directly in-place in `O(num_epochs)` without cloning accounts, storage, bytecode, nullifiers, or notes (`v0.6.0`, `[C-H10]`).
+    fn compute_manifest_hash_in_place(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(b"fort:snap:manifest:v2:");
+        buf.extend_from_slice(&self.roots.state_root);
+        buf.extend_from_slice(&self.roots.accounts_root);
+        buf.extend_from_slice(&self.roots.note_root);
+        buf.extend_from_slice(&self.roots.nullifier_root);
+
+        // `self.code` is already a BTreeMap sorted by `code_hash`!
+        buf.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
+        for (h, bytes) in &self.code {
+            buf.extend_from_slice(h);
+            buf.extend_from_slice(&sha3_256(bytes));
+        }
+
+        buf.extend_from_slice(&(self.notes.len() as u32).to_le_bytes());
+        for rec in &self.notes {
+            buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
+            buf.extend_from_slice(&rec.commitment);
+            buf.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+        }
+
+        buf.extend_from_slice(&(self.note_root_history.len() as u32).to_le_bytes());
+        for r in &self.note_root_history {
+            buf.extend_from_slice(r);
+        }
+
+        buf.extend_from_slice(&self.meta.commitment());
+
+        if !self.sponsor_budgets.is_empty()
+            || !self.sponsor_used_nonces.is_empty()
+            || !self.sponsor_budget_epochs.is_empty()
+        {
+            buf.extend_from_slice(b"fort:snap:sponsors:v1:");
+            buf.extend_from_slice(&(self.sponsor_budgets.len() as u32).to_le_bytes());
+            for b in self.sponsor_budgets.values() {
+                buf.extend_from_slice(&b.sponsor_id);
+                buf.extend_from_slice(&b.remaining_budget.to_le_bytes());
+                buf.extend_from_slice(&b.max_fee_per_tx.to_le_bytes());
+                buf.extend_from_slice(&b.max_spend_per_epoch.to_le_bytes());
+                buf.extend_from_slice(&b.epoch_spent.to_le_bytes());
+            }
+            buf.extend_from_slice(&(self.sponsor_used_nonces.len() as u32).to_le_bytes());
+            for (id, nonce) in &self.sponsor_used_nonces {
+                buf.extend_from_slice(id);
+                buf.extend_from_slice(&nonce.to_le_bytes());
+            }
+            buf.extend_from_slice(&(self.sponsor_budget_epochs.len() as u32).to_le_bytes());
+            for (id, ep) in &self.sponsor_budget_epochs {
+                buf.extend_from_slice(id);
+                buf.extend_from_slice(&ep.to_le_bytes());
+            }
+        }
+        if !self.cached_historical_epoch_digests.is_empty() {
+            buf.extend_from_slice(b"fort:snap:hist-epochs:v1:");
+            buf.extend_from_slice(&(self.cached_historical_epoch_digests.len() as u32).to_le_bytes());
+            for (&epoch, &(root, item_digest)) in &self.cached_historical_epoch_digests {
+                buf.extend_from_slice(&epoch.to_le_bytes());
+                buf.extend_from_slice(&root);
+                buf.extend_from_slice(&item_digest);
+            }
+        }
+        sha3_256(&buf)
+    }
+
+    /// Computes the exact post-commit `manifest_hash` for `batch` WITHOUT mutating `self`
+    /// or cloning accounts/storage/tries (`v0.6.0` BFT Commit-vote `StateCheckpoint` binding, `[C-H10]`).
+    fn preview_batch_manifest_hash_in_place(
+        &self,
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(b"fort:snap:manifest:v2:");
+        buf.extend_from_slice(&preview_roots.state_root);
+        buf.extend_from_slice(&preview_roots.accounts_root);
+        buf.extend_from_slice(&preview_roots.note_root);
+        buf.extend_from_slice(&preview_roots.nullifier_root);
+
+        // Merged code map (usually tiny: only deployed contracts)
+        if batch.code.is_empty() {
+            buf.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
+            for (h, bytes) in &self.code {
+                buf.extend_from_slice(h);
+                buf.extend_from_slice(&sha3_256(bytes));
+            }
+        } else {
+            let mut merged_code: BTreeMap<[u8; 32], &[u8]> = self
+                .code
+                .iter()
+                .map(|(h, b)| (*h, b.as_slice()))
+                .collect();
+            for (h, b) in &batch.code {
+                merged_code.insert(*h, b.as_slice());
+            }
+            buf.extend_from_slice(&(merged_code.len() as u32).to_le_bytes());
+            for (h, bytes) in &merged_code {
+                buf.extend_from_slice(h);
+                buf.extend_from_slice(&sha3_256(bytes));
+            }
+        }
+
+        // Simulate note additions + automatic epoch rollover (zero clone of notes in the common non-rollover path!)
+        let cap = self
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let will_rollover = !batch.new_notes.is_empty()
+            && ((self.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
+                || (self.note_tree.len() as u64) >= cap);
+
+        let mut sim_meta = batch.meta.clone().unwrap_or_else(|| self.meta.clone());
+        if self.meta.note_tree_epoch > sim_meta.note_tree_epoch {
+            sim_meta.note_tree_epoch = self.meta.note_tree_epoch;
+        }
+        for r in &self.meta.retained_epoch_note_roots {
+            if !sim_meta.retained_epoch_note_roots.contains(r) {
+                sim_meta.retained_epoch_note_roots.push(*r);
+            }
+        }
+
+        let mut sim_root_history = self.note_root_history.clone();
+        let mut sim_known_roots = self.known_note_roots.clone();
+        let mut record_root = |r: [u8; 32]| {
+            if sim_known_roots.insert(r) {
+                sim_root_history.push_back(r);
+                while sim_root_history.len() > MAX_RETAINED_NOTE_ROOTS {
+                    if let Some(ev) = sim_root_history.pop_front() {
+                        sim_known_roots.remove(&ev);
+                    }
+                }
+            }
+        };
+
+        let mut new_rollover_epochs: Vec<ArchivedEpochSnapshot> = Vec::new();
+        if !will_rollover {
+            let total_notes = self.notes.len() + batch.new_notes.len();
+            buf.extend_from_slice(&(total_notes as u32).to_le_bytes());
+            for rec in &self.notes {
+                buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
+                buf.extend_from_slice(&rec.commitment);
+                buf.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+            }
+            let base_idx = self.note_tree.len() as u64;
+            for (off, (cm, enc)) in batch.new_notes.iter().enumerate() {
+                buf.extend_from_slice(&(base_idx + off as u64).to_le_bytes());
+                buf.extend_from_slice(cm);
+                buf.extend_from_slice(&hash_encrypted_note(enc));
+            }
+        } else {
+            let mut sim_tree = self.note_tree.clone();
+            let mut sim_notes = self.notes.clone();
+            let mut sim_epoch = self.meta.note_tree_epoch;
+            for (cm, enc) in &batch.new_notes {
+                if (sim_tree.len() as u64) >= cap {
+                    let archived_root = sim_tree.root();
+                    if !sim_meta.retained_epoch_note_roots.contains(&archived_root) {
+                        sim_meta.retained_epoch_note_roots.push(archived_root);
+                    }
+                    record_root(archived_root);
+                    let archived_notes = std::mem::take(&mut sim_notes);
+                    sim_tree = NoteCommitmentTree::default();
+                    new_rollover_epochs.push(ArchivedEpochSnapshot {
+                        epoch: sim_epoch,
+                        root: archived_root,
+                        notes: archived_notes,
+                    });
+                    sim_epoch = sim_epoch.saturating_add(1);
+                    record_root(sim_tree.root());
+                }
+                let leaf_index = sim_tree.append(*cm);
+                sim_notes.push(ShieldedNoteRecord {
+                    leaf_index,
+                    commitment: *cm,
+                    encrypted_note: enc.clone(),
+                });
+            }
+            if sim_epoch > sim_meta.note_tree_epoch {
+                sim_meta.note_tree_epoch = sim_epoch;
+            }
+            buf.extend_from_slice(&(sim_notes.len() as u32).to_le_bytes());
+            for rec in &sim_notes {
+                buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
+                buf.extend_from_slice(&rec.commitment);
+                buf.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+            }
+        }
+
+        record_root(preview_roots.note_root);
+        buf.extend_from_slice(&(sim_root_history.len() as u32).to_le_bytes());
+        for r in &sim_root_history {
+            buf.extend_from_slice(r);
+        }
+
+        buf.extend_from_slice(&sim_meta.commitment());
+
+        let has_sponsors = !self.sponsor_budgets.is_empty()
+            || !self.sponsor_used_nonces.is_empty()
+            || !self.sponsor_budget_epochs.is_empty()
+            || !batch.sponsor_updates.is_empty()
+            || !batch.sponsor_nonces.is_empty()
+            || !batch.sponsor_epoch_updates.is_empty();
+        if has_sponsors {
+            let mut sb = self.sponsor_budgets.clone();
+            for (id, b) in &batch.sponsor_updates {
+                sb.insert(*id, b.clone());
+            }
+            let mut sn = self.sponsor_used_nonces.clone();
+            for &(id, nonce) in &batch.sponsor_nonces {
+                sn.insert((id, nonce));
+            }
+            let mut se = self.sponsor_budget_epochs.clone();
+            for (id, ep) in &batch.sponsor_epoch_updates {
+                se.insert(*id, *ep);
+            }
+            buf.extend_from_slice(b"fort:snap:sponsors:v1:");
+            buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+            for b in sb.values() {
+                buf.extend_from_slice(&b.sponsor_id);
+                buf.extend_from_slice(&b.remaining_budget.to_le_bytes());
+                buf.extend_from_slice(&b.max_fee_per_tx.to_le_bytes());
+                buf.extend_from_slice(&b.max_spend_per_epoch.to_le_bytes());
+                buf.extend_from_slice(&b.epoch_spent.to_le_bytes());
+            }
+            buf.extend_from_slice(&(sn.len() as u32).to_le_bytes());
+            for (id, nonce) in &sn {
+                buf.extend_from_slice(id);
+                buf.extend_from_slice(&nonce.to_le_bytes());
+            }
+            buf.extend_from_slice(&(se.len() as u32).to_le_bytes());
+            for (id, ep) in &se {
+                buf.extend_from_slice(id);
+                buf.extend_from_slice(&ep.to_le_bytes());
+            }
+        }
+
+        if !self.cached_historical_epoch_digests.is_empty() || !new_rollover_epochs.is_empty() {
+            let mut merged_digests = self.cached_historical_epoch_digests.clone();
+            for ep in &new_rollover_epochs {
+                let item_digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+                merged_digests.insert(ep.epoch, (ep.root, item_digest));
+            }
+            buf.extend_from_slice(b"fort:snap:hist-epochs:v1:");
+            buf.extend_from_slice(&(merged_digests.len() as u32).to_le_bytes());
+            for (&epoch, &(root, item_digest)) in &merged_digests {
+                buf.extend_from_slice(&epoch.to_le_bytes());
+                buf.extend_from_slice(&root);
+                buf.extend_from_slice(&item_digest);
+            }
+        }
+        sha3_256(&buf)
+    }
+
     fn record_note_root(&mut self, root: [u8; 32]) {
         if self.known_note_roots.insert(root) {
             self.note_root_history.push_back(root);
@@ -802,6 +1381,10 @@ impl MemoryStateInner {
                 self.record_note_root(archived_root);
                 let archived_notes = std::mem::take(&mut self.notes);
                 let archived_tree = std::mem::replace(&mut self.note_tree, NoteCommitmentTree::default());
+                let epoch_digest =
+                    compute_archived_epoch_digest(archived_epoch, &archived_root, &archived_notes);
+                self.cached_historical_epoch_digests
+                    .insert(archived_epoch, (archived_root, epoch_digest));
                 if retain_historical_in_ram {
                     self.historical_epoch_notes
                         .insert(archived_epoch, archived_notes.clone());
@@ -1035,6 +1618,22 @@ impl MemoryStateInner {
                     hex::encode(expected_manifest)
                 );
             }
+        } else {
+            // [C-M6] Legacy pre-manifest snapshots (without `expected_manifest_hash`) MUST NOT carry
+            // unauthenticated V7+/V10+ extension state (sponsors, rolled-over epochs, BFT exclusions, or QC hashes).
+            if snapshot.meta.note_tree_epoch > 0
+                || !snapshot.meta.retained_epoch_note_roots.is_empty()
+                || !snapshot.historical_epochs.is_empty()
+                || !snapshot.meta.excluded_validators.is_empty()
+                || snapshot.meta.last_bft_qc_statement_hash.is_some()
+                || !snapshot.sponsor_budgets.is_empty()
+                || !snapshot.sponsor_used_nonces.is_empty()
+                || !snapshot.sponsor_budget_epochs.is_empty()
+            {
+                bail!(
+                    "snapshot containing V7+/V10+ extension state requires verified expected_manifest_hash"
+                );
+            }
         }
 
         next.roots = computed;
@@ -1052,6 +1651,80 @@ impl MemoryStateInner {
         for &(id, ep) in &snapshot.sponsor_budget_epochs {
             if next.sponsor_budget_epochs.insert(id, ep).is_some() {
                 bail!("duplicate sponsor_budget_epoch {} in snapshot", hex::encode(id));
+            }
+        }
+        // Verify and restore any archived historical note-tree epochs carried in `FORTSS01` snapshots (`v0.6.0`, `[C-H9]`).
+        if !snapshot.historical_epochs.is_empty() {
+            if snapshot.historical_epochs.len() as u64 != snapshot.meta.note_tree_epoch {
+                bail!(
+                    "snapshot historical_epochs count {} != meta.note_tree_epoch {}",
+                    snapshot.historical_epochs.len(),
+                    snapshot.meta.note_tree_epoch
+                );
+            }
+        }
+        for ep in &snapshot.historical_epochs {
+            if ep.epoch >= snapshot.meta.note_tree_epoch {
+                bail!(
+                    "snapshot historical epoch {} is out of range for note_tree_epoch {}",
+                    ep.epoch,
+                    snapshot.meta.note_tree_epoch
+                );
+            }
+            let _ = i64::try_from(ep.epoch)
+                .map_err(|_| anyhow::anyhow!("snapshot historical epoch {} overflows i64", ep.epoch))?;
+            if ep.notes.len() > (1usize << NOTE_TREE_DEPTH) {
+                bail!(
+                    "snapshot historical epoch {} notes length {} exceeds depth-{} capacity",
+                    ep.epoch,
+                    ep.notes.len(),
+                    NOTE_TREE_DEPTH
+                );
+            }
+            let mut ep_leaves = Vec::with_capacity(ep.notes.len());
+            for (expected_idx, rec) in ep.notes.iter().enumerate() {
+                if rec.leaf_index != expected_idx as u64 {
+                    bail!(
+                        "snapshot historical epoch {} note order invalid at {expected_idx}: got {}",
+                        ep.epoch,
+                        rec.leaf_index
+                    );
+                }
+                ep_leaves.push(rec.commitment);
+            }
+            let ep_tree = NoteCommitmentTree::from_leaves_fast(ep_leaves);
+            if ep_tree.root() != ep.root {
+                bail!(
+                    "snapshot historical epoch {} root mismatch: computed {} != declared {}",
+                    ep.epoch,
+                    hex::encode(ep_tree.root()),
+                    hex::encode(ep.root)
+                );
+            }
+            if !snapshot.meta.retained_epoch_note_roots.contains(&ep.root) {
+                bail!(
+                    "snapshot historical epoch {} root {} not present in meta.retained_epoch_note_roots",
+                    ep.epoch,
+                    hex::encode(ep.root)
+                );
+            }
+            if next.historical_epoch_trees.insert(ep.epoch, ep_tree).is_some() {
+                bail!("duplicate historical epoch {} in snapshot", ep.epoch);
+            }
+            let item_digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+            next.cached_historical_epoch_digests
+                .insert(ep.epoch, (ep.root, item_digest));
+            next.historical_epoch_notes.insert(ep.epoch, ep.notes.clone());
+        }
+        if !snapshot.historical_epochs.is_empty() {
+            for expected_ep in 0..snapshot.meta.note_tree_epoch {
+                if !next.historical_epoch_trees.contains_key(&expected_ep) {
+                    bail!(
+                        "snapshot historical_epochs missing required epoch {} (0..{})",
+                        expected_ep,
+                        snapshot.meta.note_tree_epoch
+                    );
+                }
             }
         }
         // Separate verified state from finality (`[P0-04]`): NEVER import untrusted `finalized_height`
@@ -1484,6 +2157,112 @@ impl StateProvider for MemoryStateProvider {
             .unwrap_or_default())
     }
 
+    fn record_bft_vote(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+        round: u32,
+        vote_type: &str,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        let key = (height, round, vote_type.to_string());
+        // [A-L02] Check idempotent match BEFORE floor check (parity with SqliteStateProvider).
+        if let Some(existing_map) = guard.local_bft_votes.get(&(chain_id, *validator)) {
+            if let Some(&prev) = existing_map.get(&key) {
+                if prev != block_hash {
+                    bail!(
+                        "bft equivocation guard: validator {} already signed {vote_type} for {} at ({height}, r={round}), refusing {}",
+                        validator.to_bech32m(),
+                        hex::encode(prev),
+                        hex::encode(block_hash)
+                    );
+                }
+                return Ok(());
+            }
+        }
+        if let Some(&floor) = guard.signer_watermark_floors.get(&(chain_id, *validator)) {
+            if height <= floor {
+                bail!(
+                    "bft equivocation guard: height {height} is at or below compacted signer floor {floor} for validator {}",
+                    validator.to_bech32m()
+                );
+            }
+        }
+        guard
+            .local_bft_votes
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(key, block_hash);
+        guard.initialized_signers.insert((chain_id, *validator));
+        Ok(())
+    }
+
+    fn get_bft_votes(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+    ) -> Result<BTreeMap<(u64, u32, String), [u8; 32]>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .local_bft_votes
+            .get(&(chain_id, *validator))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn load_bft_lock_state(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+    ) -> Result<Option<BftLockState>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .local_bft_locks
+            .get(&(chain_id, *validator))
+            .cloned())
+    }
+
+    fn save_bft_lock_state(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        lock: &BftLockState,
+    ) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        validate_bft_lock_transition(guard.local_bft_locks.get(&(chain_id, *validator)), lock)?;
+        guard
+            .local_bft_locks
+            .insert((chain_id, *validator), lock.clone());
+        guard.initialized_signers.insert((chain_id, *validator));
+        Ok(())
+    }
+
+    fn compute_manifest_hash(&self) -> Result<[u8; 32]> {
+        Ok(self.inner.read().unwrap().compute_manifest_hash_in_place())
+    }
+
+    fn compute_manifest_snapshot_header(&self) -> Result<(u64, [u8; 32], StateRoots, [u8; 32])> {
+        let guard = self.inner.read().unwrap();
+        let roots = guard.roots;
+        let manifest = guard.compute_manifest_hash_in_place();
+        Ok((guard.meta.height, guard.meta.last_block_hash, roots, manifest))
+    }
+
+    fn preview_batch_manifest_hash(
+        &self,
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> Result<[u8; 32]> {
+        let guard = self.inner.read().unwrap();
+        Ok(guard.preview_batch_manifest_hash_in_place(batch, preview_roots))
+    }
+
     fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
         Ok(self.inner.read().unwrap().sponsor_budgets.get(sponsor_id).cloned())
     }
@@ -1536,6 +2315,7 @@ impl StateProvider for MemoryStateProvider {
             notes: Vec::new(),
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
+            cached_historical_epoch_digests: BTreeMap::new(),
             sponsor_budgets: guard.sponsor_budgets.clone(),
             sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
             sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
@@ -1548,6 +2328,8 @@ impl StateProvider for MemoryStateProvider {
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
+            local_bft_votes: BTreeMap::new(),
+            local_bft_locks: BTreeMap::new(),
         };
         let out = cloned.apply_batch_incremental(batch, false);
         Ok(out.roots)
@@ -1556,6 +2338,9 @@ impl StateProvider for MemoryStateProvider {
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
         let mut guard = self.inner.write().unwrap();
         let out = guard.apply_batch_incremental(&batch, true);
+        if let Some((h, cert_json)) = batch.finality_cert_record {
+            guard.finality_certs.insert(h, cert_json);
+        }
         Ok(out.roots)
     }
 
@@ -1626,6 +2411,11 @@ impl StateProvider for MemoryStateProvider {
         }
         let archived_notes = std::mem::take(&mut guard.notes);
         let archived_tree = std::mem::replace(&mut guard.note_tree, NoteCommitmentTree::default());
+        let epoch_digest =
+            compute_archived_epoch_digest(archived_epoch, &archived_root, &archived_notes);
+        guard
+            .cached_historical_epoch_digests
+            .insert(archived_epoch, (archived_root, epoch_digest));
         guard
             .historical_epoch_notes
             .insert(archived_epoch, archived_notes);
@@ -1646,37 +2436,7 @@ impl StateProvider for MemoryStateProvider {
     }
 
     fn export_snapshot(&self) -> Result<FullStateSnapshot> {
-        let guard = self.inner.read().unwrap();
-        let accounts = guard
-            .accounts
-            .iter()
-            .map(|(a, acct)| (*a, acct.clone()))
-            .collect();
-        let mut storage = Vec::new();
-        for (addr, kv) in &guard.storage {
-            for (k, v) in kv {
-                storage.push((*addr, k.clone(), v.clone()));
-            }
-        }
-        let code = guard.code.iter().map(|(h, b)| (*h, b.clone())).collect();
-        let nullifiers = guard.nullifiers.iter().copied().collect();
-        let notes = guard.notes.clone();
-        let known_note_roots = guard.note_root_history.iter().copied().collect();
-        let sponsor_budgets: Vec<SponsorBudget> = guard.sponsor_budgets.values().cloned().collect();
-        let sponsor_used_nonces: Vec<([u8; 32], u64)> = guard.sponsor_used_nonces.iter().copied().collect();
-        let sponsor_budget_epochs: Vec<([u8; 32], u64)> = guard.sponsor_budget_epochs.iter().map(|(k, v)| (*k, *v)).collect();
-        Ok(FullStateSnapshot {
-            accounts,
-            storage,
-            code,
-            nullifiers,
-            notes,
-            known_note_roots,
-            meta: guard.meta.clone(),
-            sponsor_budgets,
-            sponsor_used_nonces,
-            sponsor_budget_epochs,
-        })
+        Ok(self.inner.read().unwrap().to_full_snapshot())
     }
 
     fn import_snapshot_verified(
@@ -1696,15 +2456,28 @@ impl StateProvider for MemoryStateProvider {
         next.local_signer_watermarks = guard.local_signer_watermarks.clone();
         next.signer_watermark_floors = guard.signer_watermark_floors.clone();
         next.initialized_signers = guard.initialized_signers.clone();
+        next.local_bft_votes = guard.local_bft_votes.clone();
+        next.local_bft_locks = guard.local_bft_locks.clone();
         next.finality_certs = guard.finality_certs.clone();
-        // [STATE-03] Retain only historical epochs whose archived roots are in `retained_epoch_note_roots`.
-        let retained_roots: BTreeSet<[u8; 32]> =
-            next.meta.retained_epoch_note_roots.iter().copied().collect();
-        for (&ep, tree) in &guard.historical_epoch_trees {
-            if retained_roots.contains(&tree.root()) {
-                next.historical_epoch_trees.insert(ep, tree.clone());
-                if let Some(notes) = guard.historical_epoch_notes.get(&ep) {
-                    next.historical_epoch_notes.insert(ep, notes.clone());
+        // [C-H9] When the verified snapshot carries `historical_epochs`, `next` already holds them;
+        // never overwrite them with stale local epochs! Otherwise retain only local epochs with
+        // `ep < next.meta.note_tree_epoch` whose root is in `retained_epoch_note_roots`.
+        if snapshot.historical_epochs.is_empty() {
+            let retained_roots: BTreeSet<[u8; 32]> =
+                next.meta.retained_epoch_note_roots.iter().copied().collect();
+            for (&ep, tree) in &guard.historical_epoch_trees {
+                if ep < next.meta.note_tree_epoch && retained_roots.contains(&tree.root()) {
+                    next.historical_epoch_trees.insert(ep, tree.clone());
+                    if let Some(notes) = guard.historical_epoch_notes.get(&ep) {
+                        next.historical_epoch_notes.insert(ep, notes.clone());
+                        if let Some(&cached) = guard.cached_historical_epoch_digests.get(&ep) {
+                            next.cached_historical_epoch_digests.insert(ep, cached);
+                        } else {
+                            let d = compute_archived_epoch_digest(ep, &tree.root(), notes);
+                            next.cached_historical_epoch_digests
+                                .insert(ep, (tree.root(), d));
+                        }
+                    }
                 }
             }
         }
@@ -1722,6 +2495,8 @@ impl StateProvider for MemoryStateProvider {
 const SIGNER_WAL_COMPACT_THRESHOLD: usize = 4_096;
 /// Number of latest heights per `(chain_id, validator)` retained during signer WAL compaction (`[A07]`).
 const SIGNER_WAL_RETAIN_PER_VALIDATOR: usize = 1_024;
+/// Number of latest distinct BFT heights per `(chain_id, validator)` retained during compaction (`[A-H03]`).
+const SIGNER_WAL_RETAIN_BFT_HEIGHTS: usize = 256;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LegacySignerWatermarkSidecar {
@@ -1730,7 +2505,8 @@ struct LegacySignerWatermarkSidecar {
 }
 
 /// Compact O(1) append-only NDJSON record for durable validator signing decisions (`[A01]`, `[A07]`, `[A13]`).
-/// Supports height-level checkpoints (`e=0, r=0, t="checkpoint"`) as well as rotating committee votes.
+/// Supports height-level checkpoints (`e=0, r=0, t="checkpoint"`), multi-round BFT votes (`v0.6.0`),
+/// and durable BFT lock states (`t="bft_lock"`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SignerWalEntry {
     v: u8,
@@ -1744,6 +2520,18 @@ struct SignerWalEntry {
     #[serde(default = "default_vote_type")]
     t: String,
     b: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lock: Option<BftLockState>,
+}
+
+struct LoadedSignerWal {
+    checkpoints: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+    #[allow(clippy::type_complexity)]
+    bft_votes: BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>>,
+    bft_locks: BTreeMap<(u64, Address), BftLockState>,
+    inits: BTreeSet<(u64, Address)>,
+    floors: BTreeMap<(u64, Address), u64>,
+    line_count: usize,
 }
 
 fn default_vote_type() -> String {
@@ -1773,29 +2561,37 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
 struct SignerWatermarkSidecar;
 
 impl SignerWatermarkSidecar {
-    /// Loads durable signer watermarks, identity init sentinels, and monotonic compaction floors
-    /// from either the v2 append-only NDJSON WAL or the legacy JSON map.
-    /// Returns `(watermarks_map, initialized_signers, floors_map, line_count)`.
-    #[allow(clippy::type_complexity)]
-    fn load(
-        path: &Path,
-    ) -> Result<(
-        BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
-        BTreeSet<(u64, Address)>,
-        BTreeMap<(u64, Address), u64>,
-        usize,
-    )> {
+    /// Loads durable signer watermarks, BFT votes, BFT lock states, identity init sentinels, and
+    /// monotonic compaction floors from either the v2 append-only NDJSON WAL or the legacy JSON map.
+    fn load(path: &Path) -> Result<LoadedSignerWal> {
         let mut out: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+        let mut bft_votes: BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>> =
+            BTreeMap::new();
+        let mut bft_locks: BTreeMap<(u64, Address), BftLockState> = BTreeMap::new();
         let mut inits: BTreeSet<(u64, Address)> = BTreeSet::new();
         let mut floors: BTreeMap<(u64, Address), u64> = BTreeMap::new();
         if !path.exists() {
-            return Ok((out, inits, floors, 0));
+            return Ok(LoadedSignerWal {
+                checkpoints: out,
+                bft_votes,
+                bft_locks,
+                inits,
+                floors,
+                line_count: 0,
+            });
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read signer watermark sidecar {}", path.display()))?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Ok((out, inits, floors, 0));
+            return Ok(LoadedSignerWal {
+                checkpoints: out,
+                bft_votes,
+                bft_locks,
+                inits,
+                floors,
+                line_count: 0,
+            });
         }
         // Backward compatibility with legacy pretty-printed JSON map (`{"entries": ...}`).
         if trimmed.contains("\"entries\"") && serde_json::from_str::<LegacySignerWatermarkSidecar>(trimmed).is_ok() {
@@ -1819,7 +2615,14 @@ impl SignerWatermarkSidecar {
                     count += 1;
                 }
             }
-            return Ok((out, inits, floors, count));
+            return Ok(LoadedSignerWal {
+                checkpoints: out,
+                bft_votes,
+                bft_locks,
+                inits,
+                floors,
+                line_count: count,
+            });
         }
 
         // v2 append-only NDJSON WAL
@@ -1850,78 +2653,70 @@ impl SignerWatermarkSidecar {
                 lines += 1;
                 continue;
             }
+            if entry.t == "bft_lock" {
+                if let Some(lock_state) = entry.lock {
+                    validate_bft_lock_transition(bft_locks.get(&(entry.c, addr)), &lock_state)
+                        .with_context(|| {
+                            format!(
+                                "invalid BFT lock regression at line {} in {}",
+                                idx + 1,
+                                path.display()
+                            )
+                        })?;
+                    bft_locks.insert((entry.c, addr), lock_state);
+                }
+                lines += 1;
+                continue;
+            }
             let bytes = hex::decode(&entry.b).context("invalid block hash hex in signer WAL")?;
             let arr: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid 32-byte hash in signer WAL"))?;
-            let slot = out.entry((entry.c, addr)).or_default();
-            if let Some(&prev) = slot.get(&entry.h) {
-                if prev != arr {
-                    bail!(
-                        "conflicting signer WAL entries for validator {} at chain {} height {}",
-                        entry.a,
-                        entry.c,
-                        entry.h
-                    );
+            if entry.t == "checkpoint" {
+                let slot = out.entry((entry.c, addr)).or_default();
+                if let Some(&prev) = slot.get(&entry.h) {
+                    if prev != arr {
+                        bail!(
+                            "conflicting signer WAL entries for validator {} at chain {} height {}",
+                            entry.a,
+                            entry.c,
+                            entry.h
+                        );
+                    }
                 }
+                slot.insert(entry.h, arr);
+            } else {
+                let key = (entry.h, entry.r, entry.t.clone());
+                let slot = bft_votes.entry((entry.c, addr)).or_default();
+                if let Some(&prev) = slot.get(&key) {
+                    if prev != arr {
+                        bail!(
+                            "conflicting BFT WAL entries for validator {} at chain {} height {} round {} type {}",
+                            entry.a,
+                            entry.c,
+                            entry.h,
+                            entry.r,
+                            entry.t
+                        );
+                    }
+                }
+                slot.insert(key, arr);
             }
-            slot.insert(entry.h, arr);
             lines += 1;
         }
-        Ok((out, inits, floors, lines))
+        Ok(LoadedSignerWal {
+            checkpoints: out,
+            bft_votes,
+            bft_locks,
+            inits,
+            floors,
+            line_count: lines,
+        })
     }
 
-    /// Writes a durable identity initialization sentinel into `<db>.signer.json` (`[A01]`).
-    fn append_init(path: &Path, chain_id: u64, validator: &Address) -> Result<usize> {
+    fn append_entry(path: &Path, entry: &SignerWalEntry) -> Result<usize> {
         use std::io::Write;
-        let entry = SignerWalEntry {
-            v: 2,
-            c: chain_id,
-            a: validator.to_bech32m(),
-            e: 0,
-            h: 0,
-            r: 0,
-            t: "init".to_string(),
-            b: hex::encode([0u8; 32]),
-        };
-        let mut line = serde_json::to_string(&entry)?;
-        line.push('\n');
-        let created = !path.exists();
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .with_context(|| format!("failed to open signer WAL {}", path.display()))?;
-        f.write_all(line.as_bytes())
-            .with_context(|| format!("failed to write init sentinel to signer WAL {}", path.display()))?;
-        f.sync_data()
-            .with_context(|| format!("failed to fsync init sentinel in signer WAL {}", path.display()))?;
-        if created {
-            sync_parent_dir(path)?;
-        }
-        Ok(line.len())
-    }
-
-    /// O(1) durable append of a single signed decision to `<db>.signer.json` (`[A01]`, `[A07]`).
-    fn append(
-        path: &Path,
-        chain_id: u64,
-        validator: &Address,
-        height: u64,
-        block_hash: [u8; 32],
-    ) -> Result<usize> {
-        use std::io::Write;
-        let entry = SignerWalEntry {
-            v: 2,
-            c: chain_id,
-            a: validator.to_bech32m(),
-            e: 0,
-            h: height,
-            r: 0,
-            t: "checkpoint".to_string(),
-            b: hex::encode(block_hash),
-        };
-        let mut line = serde_json::to_string(&entry)?;
+        let mut line = serde_json::to_string(entry)?;
         line.push('\n');
         let created = !path.exists();
         let mut f = std::fs::OpenOptions::new()
@@ -1939,13 +2734,107 @@ impl SignerWatermarkSidecar {
         Ok(line.len())
     }
 
-    /// Crash-safe atomic compaction retaining the latest `SIGNER_WAL_RETAIN_PER_VALIDATOR` heights
-    /// per `(chain_id, validator)`, monotonic `floor_height` records covering all pruned heights,
-    /// and init sentinels so steady-state disk size stays strictly bounded while pruned heights can
-    /// never be double-signed (`[A07]`, `[STATE-02]`).
+    /// Writes a durable identity initialization sentinel into `<db>.signer.json` (`[A01]`).
+    fn append_init(path: &Path, chain_id: u64, validator: &Address) -> Result<usize> {
+        Self::append_entry(
+            path,
+            &SignerWalEntry {
+                v: 2,
+                c: chain_id,
+                a: validator.to_bech32m(),
+                e: 0,
+                h: 0,
+                r: 0,
+                t: "init".to_string(),
+                b: hex::encode([0u8; 32]),
+                lock: None,
+            },
+        )
+    }
+
+    /// O(1) durable append of a single signed checkpoint to `<db>.signer.json` (`[A01]`, `[A07]`).
+    fn append(
+        path: &Path,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<usize> {
+        Self::append_entry(
+            path,
+            &SignerWalEntry {
+                v: 2,
+                c: chain_id,
+                a: validator.to_bech32m(),
+                e: 0,
+                h: height,
+                r: 0,
+                t: "checkpoint".to_string(),
+                b: hex::encode(block_hash),
+                lock: None,
+            },
+        )
+    }
+
+    /// O(1) durable append of a BFT consensus vote `(height, round, vote_type) -> block_hash` (`v0.6.0`).
+    fn append_bft_vote(
+        path: &Path,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+        round: u32,
+        vote_type: &str,
+        block_hash: [u8; 32],
+    ) -> Result<usize> {
+        Self::append_entry(
+            path,
+            &SignerWalEntry {
+                v: 2,
+                c: chain_id,
+                a: validator.to_bech32m(),
+                e: 0,
+                h: height,
+                r: round,
+                t: vote_type.to_string(),
+                b: hex::encode(block_hash),
+                lock: None,
+            },
+        )
+    }
+
+    /// O(1) durable append of the validator's BFT lock state (`v0.6.0`).
+    fn append_bft_lock(
+        path: &Path,
+        chain_id: u64,
+        validator: &Address,
+        lock: &BftLockState,
+    ) -> Result<usize> {
+        Self::append_entry(
+            path,
+            &SignerWalEntry {
+                v: 2,
+                c: chain_id,
+                a: validator.to_bech32m(),
+                e: 0,
+                h: lock.height,
+                r: lock.highest_round,
+                t: "bft_lock".to_string(),
+                b: hex::encode(lock.locked_block_hash.unwrap_or([0u8; 32])),
+                lock: Some(lock.clone()),
+            },
+        )
+    }
+
+    /// Crash-safe atomic compaction retaining the latest `SIGNER_WAL_RETAIN_PER_VALIDATOR` checkpoint
+    /// heights and `SIGNER_WAL_RETAIN_BFT_HEIGHTS` BFT vote heights per `(chain_id, validator)`, latest
+    /// BFT lock states, monotonic `floor_height` records strictly below any active lock height, and
+    /// init sentinels (`[A07]`, `[STATE-02]`, `[A-H03]`, `v0.6.0`).
+    #[allow(clippy::type_complexity)]
     fn compact(
         path: &Path,
         map: &BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+        bft_votes: &BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>>,
+        bft_locks: &BTreeMap<(u64, Address), BftLockState>,
         inits: &BTreeSet<(u64, Address)>,
         existing_floors: &BTreeMap<(u64, Address), u64>,
     ) -> Result<(usize, BTreeMap<(u64, Address), u64>)> {
@@ -1953,14 +2842,41 @@ impl SignerWatermarkSidecar {
         let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
         let mut count = 0usize;
         let mut next_floors = existing_floors.clone();
+        // Helper: never advance floor to >= active lock height (`[A-H03]`).
+        let clamp_for_active_lock = |cid: u64, addr: Address, candidate: u64| -> Option<u64> {
+            match bft_locks.get(&(cid, addr)) {
+                Some(lock) if lock.height == 0 => None,
+                Some(lock) => Some(candidate.min(lock.height.saturating_sub(1))),
+                None => Some(candidate),
+            }
+        };
         for (&(cid, addr), heights) in map {
             let skip = heights.len().saturating_sub(SIGNER_WAL_RETAIN_PER_VALIDATOR);
             if skip > 0 {
                 if let Some(&highest_pruned) = heights.keys().nth(skip - 1) {
-                    next_floors
-                        .entry((cid, addr))
-                        .and_modify(|cur| *cur = (*cur).max(highest_pruned))
-                        .or_insert(highest_pruned);
+                    if let Some(clamped) = clamp_for_active_lock(cid, addr, highest_pruned) {
+                        next_floors
+                            .entry((cid, addr))
+                            .and_modify(|cur| *cur = (*cur).max(clamped))
+                            .or_insert(clamped);
+                    }
+                }
+            }
+        }
+        // [A-H03] Advance monotonic floor from BFT vote heights too so BFT WAL never triggers a compaction storm!
+        for (&(cid, addr), votes) in bft_votes {
+            let distinct_heights: BTreeSet<u64> = votes.keys().map(|(h, _, _)| *h).collect();
+            let skip = distinct_heights
+                .len()
+                .saturating_sub(SIGNER_WAL_RETAIN_BFT_HEIGHTS);
+            if skip > 0 {
+                if let Some(&highest_pruned) = distinct_heights.iter().nth(skip - 1) {
+                    if let Some(clamped) = clamp_for_active_lock(cid, addr, highest_pruned) {
+                        next_floors
+                            .entry((cid, addr))
+                            .and_modify(|cur| *cur = (*cur).max(clamped))
+                            .or_insert(clamped);
+                    }
                 }
             }
         }
@@ -1981,6 +2897,7 @@ impl SignerWatermarkSidecar {
                     r: 0,
                     t: "init".to_string(),
                     b: hex::encode([0u8; 32]),
+                    lock: None,
                 };
                 let mut line = serde_json::to_string(&entry)?;
                 line.push('\n');
@@ -1997,6 +2914,7 @@ impl SignerWatermarkSidecar {
                     r: 0,
                     t: "floor".to_string(),
                     b: hex::encode([0u8; 32]),
+                    lock: None,
                 };
                 let mut line = serde_json::to_string(&entry)?;
                 line.push('\n');
@@ -2004,9 +2922,14 @@ impl SignerWatermarkSidecar {
                 count += 1;
             }
             for ((cid, addr), heights) in map {
-                let skip = heights.len().saturating_sub(SIGNER_WAL_RETAIN_PER_VALIDATOR);
+                let floor_opt = next_floors.get(&(*cid, *addr)).copied();
                 let addr_str = addr.to_bech32m();
-                for (&h, &hash) in heights.iter().skip(skip) {
+                for (&h, &hash) in heights {
+                    if let Some(floor) = floor_opt {
+                        if h <= floor {
+                            continue;
+                        }
+                    }
                     let entry = SignerWalEntry {
                         v: 2,
                         c: *cid,
@@ -2016,12 +2939,56 @@ impl SignerWatermarkSidecar {
                         r: 0,
                         t: "checkpoint".to_string(),
                         b: hex::encode(hash),
+                        lock: None,
                     };
                     let mut line = serde_json::to_string(&entry)?;
                     line.push('\n');
                     f.write_all(line.as_bytes())?;
                     count += 1;
                 }
+            }
+            for ((cid, addr), votes) in bft_votes {
+                let floor_opt = next_floors.get(&(*cid, *addr)).copied();
+                let addr_str = addr.to_bech32m();
+                for ((h, r, t), hash) in votes {
+                    if let Some(floor) = floor_opt {
+                        if *h <= floor {
+                            continue;
+                        }
+                    }
+                    let entry = SignerWalEntry {
+                        v: 2,
+                        c: *cid,
+                        a: addr_str.clone(),
+                        e: 0,
+                        h: *h,
+                        r: *r,
+                        t: t.clone(),
+                        b: hex::encode(hash),
+                        lock: None,
+                    };
+                    let mut line = serde_json::to_string(&entry)?;
+                    line.push('\n');
+                    f.write_all(line.as_bytes())?;
+                    count += 1;
+                }
+            }
+            for ((cid, addr), lock) in bft_locks {
+                let entry = SignerWalEntry {
+                    v: 2,
+                    c: *cid,
+                    a: addr.to_bech32m(),
+                    e: 0,
+                    h: lock.height,
+                    r: lock.highest_round,
+                    t: "bft_lock".to_string(),
+                    b: hex::encode(lock.locked_block_hash.unwrap_or([0u8; 32])),
+                    lock: Some(lock.clone()),
+                };
+                let mut line = serde_json::to_string(&entry)?;
+                line.push('\n');
+                f.write_all(line.as_bytes())?;
+                count += 1;
             }
             f.sync_all()?;
         }
@@ -2172,19 +3139,28 @@ pub struct SqliteStateProvider {
     lease_fencing_token: Mutex<u64>,
     lease_acquired_ms: u64,
     lease_ttl_ms: u64,
-    signer_wal_lines: Mutex<usize>,
+    /// Number of WAL appends since last compaction (reset to 0 after compaction to prevent storms `[A-H03]`).
+    signer_wal_appends_since_compact: Mutex<usize>,
     /// Exclusive OS file lock fencing a single active writer per validator DB (`[A01]`).
     _signer_lock: Option<std::fs::File>,
 }
 
 impl Drop for SqliteStateProvider {
     fn drop(&mut self) {
-        // Release cross-host lease heartbeat cleanly on graceful shutdown (in BOTH lease file and
-        // SQLite table) so replacement restarts immediately while keeping monotonic `fencing_token`
-        // intact inside SQLite (`[A01]`). SIGKILL skips Drop, leaving the lease fenced until TTL.
+        let _ = self.release_signer_lease_inner();
+    }
+}
+
+impl SqliteStateProvider {
+    /// Idempotently releases cross-host lease heartbeat in BOTH SQLite and atomic lease file
+    /// while preserving monotonic `fencing_token` (`[A01]`, `[D-HIGH-02]`).
+    fn release_signer_lease_inner(&self) -> Result<()> {
         if let (Some(ref path), Some(ref holder)) = (&self.signer_lease_path, &self.lease_holder_id)
         {
             let token = *self.lease_fencing_token.lock().unwrap();
+            if token == 0 {
+                return Ok(());
+            }
             if let (Ok(conn), Ok(token_i64)) = (self.conn.lock(), i64::try_from(token)) {
                 let _ = conn.execute(
                     "UPDATE validator_signer_lease SET heartbeat_ms = 0 WHERE id = 1 AND holder_id = ?1 AND fencing_token = ?2",
@@ -2192,7 +3168,7 @@ impl Drop for SqliteStateProvider {
                 );
             }
             if let Ok(Some(cur)) = read_lease_file(path) {
-                if cur.holder_id == *holder && cur.fencing_token == token {
+                if cur.holder_id == *holder && cur.fencing_token == token && cur.heartbeat_ms != 0 {
                     let released = SignerLeaseRecord {
                         holder_id: holder.clone(),
                         fencing_token: token,
@@ -2204,10 +3180,54 @@ impl Drop for SqliteStateProvider {
                 }
             }
         }
+        Ok(())
     }
-}
 
-impl SqliteStateProvider {
+    /// Periodic bounded crash-safe WAL compaction resetting append counter to `0` so steady-state
+    /// disk & RAM usage stay O(1) without compaction storms (`[A07]`, `[STATE-02]`, `[A-H03]`).
+    fn maybe_compact_signer_wal_locked(&self, guard: &mut MemoryStateInner) -> Result<()> {
+        let Some(ref sidecar_path) = self.signer_sidecar_path else {
+            return Ok(());
+        };
+        let mut appends = self.signer_wal_appends_since_compact.lock().unwrap();
+        *appends += 1;
+        if *appends < SIGNER_WAL_COMPACT_THRESHOLD {
+            return Ok(());
+        }
+        let (_compacted, next_floors) = SignerWatermarkSidecar::compact(
+            sidecar_path,
+            &guard.local_signer_watermarks,
+            &guard.local_bft_votes,
+            &guard.local_bft_locks,
+            &guard.initialized_signers,
+            &guard.signer_watermark_floors,
+        )?;
+        {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO validator_signer_floors (chain_id, validator, floor_height) VALUES (?1, ?2, ?3) ON CONFLICT(chain_id, validator) DO UPDATE SET floor_height = MAX(floor_height, excluded.floor_height)",
+            )?;
+            for (&(cid, addr), &floor_h) in &next_floors {
+                stmt.execute(params![
+                    i64::try_from(cid)?,
+                    addr.as_bytes().as_slice(),
+                    i64::try_from(floor_h)?
+                ])?;
+            }
+        }
+        // Also prune RAM vote & watermark maps below the persisted floor so RAM stays bounded (`[A-H03]`).
+        for (&key, &floor_h) in &next_floors {
+            if let Some(votes) = guard.local_bft_votes.get_mut(&key) {
+                votes.retain(|(h, _, _), _| *h > floor_h);
+            }
+            if let Some(ckpts) = guard.local_signer_watermarks.get_mut(&key) {
+                ckpts.retain(|h, _| *h > floor_h);
+            }
+        }
+        guard.signer_watermark_floors = next_floors;
+        *appends = 0;
+        Ok(())
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_history(path, None)
     }
@@ -2507,6 +3527,11 @@ impl SqliteStateProvider {
             )?;
             tx.commit()?;
         }
+        let epoch_digest =
+            compute_archived_epoch_digest(archived_epoch, &archived_root, &guard.notes);
+        guard
+            .cached_historical_epoch_digests
+            .insert(archived_epoch, (archived_root, epoch_digest));
         guard.meta = next_meta;
         guard.notes.clear();
         guard.note_tree = new_tree;
@@ -2596,6 +3621,21 @@ impl SqliteStateProvider {
                 chain_id INTEGER NOT NULL,
                 validator BLOB NOT NULL,
                 floor_height INTEGER NOT NULL,
+                PRIMARY KEY (chain_id, validator)
+            );
+            CREATE TABLE IF NOT EXISTS validator_bft_votes (
+                chain_id INTEGER NOT NULL,
+                validator BLOB NOT NULL,
+                height INTEGER NOT NULL,
+                round INTEGER NOT NULL,
+                vote_type TEXT NOT NULL,
+                block_hash BLOB NOT NULL,
+                PRIMARY KEY (chain_id, validator, height, round, vote_type)
+            );
+            CREATE TABLE IF NOT EXISTS validator_bft_locks (
+                chain_id INTEGER NOT NULL,
+                validator BLOB NOT NULL,
+                lock_json TEXT NOT NULL,
                 PRIMARY KEY (chain_id, validator)
             );
             CREATE TABLE IF NOT EXISTS historical_epoch_notes (
@@ -2883,18 +3923,70 @@ impl SqliteStateProvider {
                         .or_insert(floor_h);
                 }
             }
+            // Load durable BFT consensus votes & lock states (`v0.6.0`).
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT chain_id, validator, height, round, vote_type, block_hash FROM validator_bft_votes",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)? as u32,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Vec<u8>>(5)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (cid, val_b, h, r, vt, hash_b) = row?;
+                    let val_arr: [u8; 32] = val_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt validator address in validator_bft_votes")
+                    })?;
+                    let hash_arr: [u8; 32] = hash_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt block_hash in validator_bft_votes")
+                    })?;
+                    inner.initialized_signers.insert((cid, Address(val_arr)));
+                    inner
+                        .local_bft_votes
+                        .entry((cid, Address(val_arr)))
+                        .or_default()
+                        .insert((h, r, vt), hash_arr);
+                }
+            }
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT chain_id, validator, lock_json FROM validator_bft_locks",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (cid, val_b, ljson) = row?;
+                    let val_arr: [u8; 32] = val_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt validator address in validator_bft_locks")
+                    })?;
+                    let lock: BftLockState = serde_json::from_str(&ljson)
+                        .context("corrupt BftLockState JSON in validator_bft_locks")?;
+                    inner.initialized_signers.insert((cid, Address(val_arr)));
+                    inner.local_bft_locks.insert((cid, Address(val_arr)), lock);
+                }
+            }
             if let Some(ref sidecar_path) = signer_sidecar_path {
-                let (sidecar_map, sidecar_inits, sidecar_floors, lines) =
-                    SignerWatermarkSidecar::load(sidecar_path)?;
-                loaded_wal_lines = lines;
-                for (cid, addr) in sidecar_inits {
+                let loaded_wal = SignerWatermarkSidecar::load(sidecar_path)?;
+                loaded_wal_lines = loaded_wal.line_count;
+                for (cid, addr) in loaded_wal.inits {
                     inner.initialized_signers.insert((cid, addr));
                     conn.execute(
                         "INSERT OR IGNORE INTO validator_signer_identities (chain_id, validator) VALUES (?1, ?2)",
                         params![i64::try_from(cid)?, addr.as_bytes().as_slice()],
                     )?;
                 }
-                for ((cid, addr), floor_h) in sidecar_floors {
+                for ((cid, addr), floor_h) in loaded_wal.floors {
                     let merged_floor = *inner
                         .signer_watermark_floors
                         .entry((cid, addr))
@@ -2909,7 +4001,7 @@ impl SqliteStateProvider {
                         ],
                     )?;
                 }
-                for ((cid, addr), heights) in sidecar_map {
+                for ((cid, addr), heights) in loaded_wal.checkpoints {
                     {
                         let slot = inner.local_signer_watermarks.entry((cid, addr)).or_default();
                         for (&h, &hash) in &heights {
@@ -2936,6 +4028,83 @@ impl SqliteStateProvider {
                     for (h, hash) in heights {
                         inner.meta.signed_checkpoint_hashes.insert(h, hash);
                     }
+                }
+                for ((cid, addr), votes) in loaded_wal.bft_votes {
+                    let slot = inner.local_bft_votes.entry((cid, addr)).or_default();
+                    for ((h, r, vt), hash) in votes {
+                        let key = (h, r, vt.clone());
+                        if let Some(&existing) = slot.get(&key) {
+                            if existing != hash {
+                                bail!(
+                                    "BFT vote conflict between SQLite and sidecar at chain {cid} height {h} round {r} type {vt}"
+                                );
+                            }
+                        } else {
+                            slot.insert(key, hash);
+                            conn.execute(
+                                "INSERT OR IGNORE INTO validator_bft_votes (chain_id, validator, height, round, vote_type, block_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![
+                                    i64::try_from(cid)?,
+                                    addr.as_bytes().as_slice(),
+                                    i64::try_from(h)?,
+                                    i64::from(r),
+                                    vt,
+                                    hash.as_slice()
+                                ],
+                            )?;
+                        }
+                    }
+                }
+                for ((cid, addr), wal_lock) in loaded_wal.bft_locks {
+                    let use_wal = match inner.local_bft_locks.get(&(cid, addr)) {
+                        None => true,
+                        Some(db_lock) => {
+                            // [A-C03] Fail closed on conflicting lock hashes or regressed locks at the same height!
+                            if wal_lock.height == db_lock.height {
+                                if let (Some(wlr), Some(dlr)) =
+                                    (wal_lock.locked_round, db_lock.locked_round)
+                                {
+                                    if wlr == dlr
+                                        && wal_lock.locked_block_hash != db_lock.locked_block_hash
+                                    {
+                                        bail!(
+                                            "BFT lock conflict between SQLite and sidecar at chain {cid} height {} locked_round {wlr}",
+                                            wal_lock.height
+                                        );
+                                    }
+                                }
+                                if (wal_lock.highest_round > db_lock.highest_round
+                                    && wal_lock.locked_round < db_lock.locked_round)
+                                    || (db_lock.highest_round > wal_lock.highest_round
+                                        && db_lock.locked_round < wal_lock.locked_round)
+                                {
+                                    bail!(
+                                        "divergent BFT lock state between SQLite and sidecar at chain {cid} height {}",
+                                        wal_lock.height
+                                    );
+                                }
+                            }
+                            bft_lock_progress_key(&wal_lock) > bft_lock_progress_key(db_lock)
+                        }
+                    };
+                    if use_wal {
+                        let ljson = serde_json::to_string(&wal_lock)?;
+                        conn.execute(
+                            "INSERT OR REPLACE INTO validator_bft_locks (chain_id, validator, lock_json) VALUES (?1, ?2, ?3)",
+                            params![i64::try_from(cid)?, addr.as_bytes().as_slice(), ljson],
+                        )?;
+                        inner.local_bft_locks.insert((cid, addr), wal_lock);
+                    }
+                }
+            }
+
+            // Precompute immutable per-epoch manifest digests ONCE at startup (`[C-H10]`).
+            if !inner.meta.retained_epoch_note_roots.is_empty() {
+                for ep in load_sqlite_historical_epochs(&conn)? {
+                    let digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+                    inner
+                        .cached_historical_epoch_digests
+                        .insert(ep.epoch, (ep.root, digest));
                 }
             }
 
@@ -3086,7 +4255,7 @@ impl SqliteStateProvider {
             lease_fencing_token: Mutex::new(lease_fencing_token),
             lease_acquired_ms,
             lease_ttl_ms,
-            signer_wal_lines: Mutex::new(loaded_wal_lines),
+            signer_wal_appends_since_compact: Mutex::new(loaded_wal_lines),
             _signer_lock: signer_lock,
         })
     }
@@ -3543,7 +4712,8 @@ impl StateProvider for SqliteStateProvider {
         let chain_id_i64 = i64::try_from(chain_id)?;
         if let Some(ref sidecar_path) = self.signer_sidecar_path {
             SignerWatermarkSidecar::append_init(sidecar_path, chain_id, validator)?;
-            *self.signer_wal_lines.lock().unwrap() += 1;
+            guard.initialized_signers.insert((chain_id, *validator));
+            *self.signer_wal_appends_since_compact.lock().unwrap() += 1;
         }
         {
             let conn = self.conn.lock().unwrap();
@@ -3595,9 +4765,17 @@ impl StateProvider for SqliteStateProvider {
             let conn = self.conn.lock().unwrap();
             self.verify_and_renew_lease_locked(&conn)?;
         }
-        // O(1) durable append to WAL FIRST so any storage failure aborts BEFORE mutating RAM (`[A01]`, `[A07]`)!
+        // O(1) durable append to WAL FIRST, then immediately reflect durable WAL entry in RAM (`[A-L02]`)
+        // so even a subsequent SQLite error leaves RAM refusing any conflicting height!
         if let Some(ref sidecar_path) = self.signer_sidecar_path {
             SignerWatermarkSidecar::append(sidecar_path, chain_id, validator, height, block_hash)?;
+            guard.initialized_signers.insert((chain_id, *validator));
+            guard
+                .local_signer_watermarks
+                .entry((chain_id, *validator))
+                .or_default()
+                .insert(height, block_hash);
+            guard.meta.signed_checkpoint_hashes.insert(height, block_hash);
         }
         {
             let conn = self.conn.lock().unwrap();
@@ -3619,34 +4797,7 @@ impl StateProvider for SqliteStateProvider {
             .insert(height, block_hash);
         guard.meta.signed_checkpoint_hashes.insert(height, block_hash);
 
-        // Periodic bounded crash-safe WAL compaction so steady-state disk size stays O(1) (`[A07]`, `[STATE-02]`).
-        if let Some(ref sidecar_path) = self.signer_sidecar_path {
-            let mut wal_lines = self.signer_wal_lines.lock().unwrap();
-            *wal_lines += 1;
-            if *wal_lines >= SIGNER_WAL_COMPACT_THRESHOLD {
-                let (compacted, next_floors) = SignerWatermarkSidecar::compact(
-                    sidecar_path,
-                    &guard.local_signer_watermarks,
-                    &guard.initialized_signers,
-                    &guard.signer_watermark_floors,
-                )?;
-                {
-                    let conn = self.conn.lock().unwrap();
-                    let mut stmt = conn.prepare_cached(
-                        "INSERT INTO validator_signer_floors (chain_id, validator, floor_height) VALUES (?1, ?2, ?3) ON CONFLICT(chain_id, validator) DO UPDATE SET floor_height = MAX(floor_height, excluded.floor_height)",
-                    )?;
-                    for (&(cid, addr), &floor_h) in &next_floors {
-                        stmt.execute(params![
-                            i64::try_from(cid)?,
-                            addr.as_bytes().as_slice(),
-                            i64::try_from(floor_h)?
-                        ])?;
-                    }
-                }
-                guard.signer_watermark_floors = next_floors;
-                *wal_lines = compacted;
-            }
-        }
+        self.maybe_compact_signer_wal_locked(&mut guard)?;
         Ok(())
     }
 
@@ -3667,6 +4818,10 @@ impl StateProvider for SqliteStateProvider {
     fn refresh_signer_lease(&self) -> Result<u64> {
         let conn = self.conn.lock().unwrap();
         self.verify_and_renew_lease_locked(&conn)
+    }
+
+    fn release_signer_lease(&self) -> Result<()> {
+        self.release_signer_lease_inner()
     }
 
     fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
@@ -3910,6 +5065,11 @@ impl StateProvider for SqliteStateProvider {
             )?;
             tx.commit()?;
         }
+        let epoch_digest =
+            compute_archived_epoch_digest(archived_epoch, &archived_root, &archived_notes);
+        guard
+            .cached_historical_epoch_digests
+            .insert(archived_epoch, (archived_root, epoch_digest));
         guard.meta = next_meta;
         guard.notes.clear();
         guard.note_tree = new_tree;
@@ -3930,6 +5090,158 @@ impl StateProvider for SqliteStateProvider {
         validator: &Address,
     ) -> Result<BTreeMap<u64, [u8; 32]>> {
         self.cache.get_signed_checkpoint_hashes(chain_id, validator)
+    }
+
+    fn record_bft_vote(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+        round: u32,
+        vote_type: &str,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        let chain_id_i64 = i64::try_from(chain_id)?;
+        let height_i64 = i64::try_from(height)?;
+        let round_i64 = i64::from(round);
+        let mut guard = self.cache.inner.write().unwrap();
+        let key = (height, round, vote_type.to_string());
+        if let Some(existing_map) = guard.local_bft_votes.get(&(chain_id, *validator)) {
+            if let Some(&prev) = existing_map.get(&key) {
+                if prev != block_hash {
+                    bail!(
+                        "bft equivocation guard: validator {} already signed {vote_type} for {} at ({height}, r={round}), refusing {}",
+                        validator.to_bech32m(),
+                        hex::encode(prev),
+                        hex::encode(block_hash)
+                    );
+                }
+                return Ok(());
+            }
+        }
+        if let Some(&floor) = guard.signer_watermark_floors.get(&(chain_id, *validator)) {
+            if height <= floor {
+                bail!(
+                    "bft equivocation guard: height {height} is at or below compacted signer floor {floor} for validator {}",
+                    validator.to_bech32m()
+                );
+            }
+        }
+        {
+            let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+        }
+        if let Some(ref sidecar_path) = self.signer_sidecar_path {
+            SignerWatermarkSidecar::append_bft_vote(
+                sidecar_path,
+                chain_id,
+                validator,
+                height,
+                round,
+                vote_type,
+                block_hash,
+            )?;
+            // [A-L02] Reflect durable WAL append in RAM immediately so any subsequent SQLite error
+            // still leaves RAM refusing conflicting votes at `(height, round, vote_type)`.
+            guard.initialized_signers.insert((chain_id, *validator));
+            guard
+                .local_bft_votes
+                .entry((chain_id, *validator))
+                .or_default()
+                .insert(key.clone(), block_hash);
+        }
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO validator_bft_votes (chain_id, validator, height, round, vote_type, block_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    chain_id_i64,
+                    validator.as_bytes().as_slice(),
+                    height_i64,
+                    round_i64,
+                    vote_type,
+                    block_hash.as_slice()
+                ],
+            )?;
+        }
+        guard.initialized_signers.insert((chain_id, *validator));
+        guard
+            .local_bft_votes
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(key, block_hash);
+
+        self.maybe_compact_signer_wal_locked(&mut guard)?;
+        Ok(())
+    }
+
+    fn get_bft_votes(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+    ) -> Result<BTreeMap<(u64, u32, String), [u8; 32]>> {
+        self.cache.get_bft_votes(chain_id, validator)
+    }
+
+    fn load_bft_lock_state(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+    ) -> Result<Option<BftLockState>> {
+        self.cache.load_bft_lock_state(chain_id, validator)
+    }
+
+    fn save_bft_lock_state(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        lock: &BftLockState,
+    ) -> Result<()> {
+        let chain_id_i64 = i64::try_from(chain_id)?;
+        let mut guard = self.cache.inner.write().unwrap();
+        // [A-C02] Enforce monotonic lock transition at the storage layer BEFORE touching WAL or SQLite!
+        validate_bft_lock_transition(guard.local_bft_locks.get(&(chain_id, *validator)), lock)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+        }
+        if let Some(ref sidecar_path) = self.signer_sidecar_path {
+            SignerWatermarkSidecar::append_bft_lock(sidecar_path, chain_id, validator, lock)?;
+            guard.initialized_signers.insert((chain_id, *validator));
+            guard
+                .local_bft_locks
+                .insert((chain_id, *validator), lock.clone());
+        }
+        let ljson = serde_json::to_string(lock)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO validator_bft_locks (chain_id, validator, lock_json) VALUES (?1, ?2, ?3)",
+                params![chain_id_i64, validator.as_bytes().as_slice(), ljson],
+            )?;
+        }
+        guard.initialized_signers.insert((chain_id, *validator));
+        guard
+            .local_bft_locks
+            .insert((chain_id, *validator), lock.clone());
+        self.maybe_compact_signer_wal_locked(&mut guard)?;
+        Ok(())
+    }
+
+    fn compute_manifest_hash(&self) -> Result<[u8; 32]> {
+        self.cache.compute_manifest_hash()
+    }
+
+    fn compute_manifest_snapshot_header(&self) -> Result<(u64, [u8; 32], StateRoots, [u8; 32])> {
+        self.cache.compute_manifest_snapshot_header()
+    }
+
+    fn preview_batch_manifest_hash(
+        &self,
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> Result<[u8; 32]> {
+        self.cache.preview_batch_manifest_hash(batch, preview_roots)
     }
 
     fn prove_account_smt(&self, addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
@@ -3965,6 +5277,7 @@ impl StateProvider for SqliteStateProvider {
             notes: guard.notes.clone(),
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
+            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
             sponsor_budgets: guard.sponsor_budgets.clone(),
             sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
             sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
@@ -3977,6 +5290,8 @@ impl StateProvider for SqliteStateProvider {
             local_signer_watermarks: guard.local_signer_watermarks.clone(),
             signer_watermark_floors: guard.signer_watermark_floors.clone(),
             initialized_signers: guard.initialized_signers.clone(),
+            local_bft_votes: guard.local_bft_votes.clone(),
+            local_bft_locks: guard.local_bft_locks.clone(),
         };
         let applied = staged.apply_batch_incremental(&batch, false);
         let roots = applied.roots;
@@ -4140,6 +5455,20 @@ impl StateProvider for SqliteStateProvider {
                 rec_stmt.execute(params![tx_hash.as_slice(), height_i64, rec_json])?;
             }
         }
+        if let Some((cert_h, ref cert_json)) = batch.finality_cert_record {
+            tx.execute(
+                "INSERT OR REPLACE INTO finality_certificates (height, cert_json) VALUES (?1, ?2)",
+                params![i64::try_from(cert_h)?, cert_json],
+            )?;
+            staged.finality_certs.insert(cert_h, cert_json.clone());
+            while staged.finality_certs.len() > MAX_RAM_FINALITY_CERTS {
+                if let Some((&oldest, _)) = staged.finality_certs.iter().next() {
+                    staged.finality_certs.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
 
         tx.commit()?;
         if let Some((height, bh)) = committed_block_hash {
@@ -4163,7 +5492,15 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn export_snapshot(&self) -> Result<FullStateSnapshot> {
-        self.cache.export_snapshot()
+        // [C-M4] Hold `self.cache.inner.read()` continuously across both RAM snapshot extraction
+        // AND SQLite historical epoch load so no concurrent commit/rollover can tear the export.
+        let guard = self.cache.inner.read().unwrap();
+        let mut snap = guard.to_full_snapshot();
+        if snap.historical_epochs.is_empty() && !snap.meta.retained_epoch_note_roots.is_empty() {
+            let conn = self.conn.lock().unwrap();
+            snap.historical_epochs = load_sqlite_historical_epochs(&conn)?;
+        }
+        Ok(snap)
     }
 
     fn import_snapshot_verified(
@@ -4190,6 +5527,8 @@ impl StateProvider for SqliteStateProvider {
         next_inner.local_signer_watermarks = guard.local_signer_watermarks.clone();
         next_inner.signer_watermark_floors = guard.signer_watermark_floors.clone();
         next_inner.initialized_signers = guard.initialized_signers.clone();
+        next_inner.local_bft_votes = guard.local_bft_votes.clone();
+        next_inner.local_bft_locks = guard.local_bft_locks.clone();
         next_inner.finality_certs = guard.finality_certs.clone();
         next_inner.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
         next_inner.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
@@ -4300,18 +5639,56 @@ impl StateProvider for SqliteStateProvider {
                     stmt.execute(params![id.as_slice(), i64::try_from(*ep)?])?;
                 }
             }
-            // [STATE-03] Purge `historical_epoch_*` rows whose roots are not in `next_inner.meta.retained_epoch_note_roots`.
-            {
+            // [C-H9] Replace historical epoch tables atomically when the snapshot carries verified
+            // historical epochs; otherwise prune stale local epochs outside `0..note_tree_epoch` or
+            // whose root is not in `retained_epoch_note_roots`.
+            if !snapshot.historical_epochs.is_empty() {
+                tx.execute_batch(
+                    "DELETE FROM historical_epoch_roots; DELETE FROM historical_epoch_notes; DELETE FROM historical_epoch_nodes; DELETE FROM historical_epoch_node_chunks;",
+                )?;
+                let mut hist_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut epoch_root_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
+                )?;
+                for ep in &snapshot.historical_epochs {
+                    for rec in &ep.notes {
+                        let enc_json = serde_json::to_string(&rec.encrypted_note)?;
+                        hist_stmt.execute(params![
+                            i64::try_from(ep.epoch)?,
+                            i64::try_from(rec.leaf_index)?,
+                            rec.commitment.as_slice(),
+                            enc_json
+                        ])?;
+                    }
+                    epoch_root_stmt.execute(params![
+                        i64::try_from(ep.epoch)?,
+                        i64::try_from(ep.notes.len() as u64)?,
+                        ep.root.as_slice()
+                    ])?;
+                    if let Some(tree) = next_inner.historical_epoch_trees.get(&ep.epoch) {
+                        let mut all_levels = Vec::with_capacity(tree.levels().len());
+                        all_levels.extend(tree.levels().iter().cloned());
+                        write_chunked_epoch_levels(&tx, ep.epoch, &all_levels)?;
+                    }
+                }
+                // SQLite stores historical epochs on disk; keep hot RAM bounded while preserving
+                // `next_inner.cached_historical_epoch_digests` for O(num_epochs) manifest hashing!
+                next_inner.historical_epoch_notes.clear();
+                next_inner.historical_epoch_trees.clear();
+            } else {
                 let retained_roots: BTreeSet<[u8; 32]> = next_inner
                     .meta
                     .retained_epoch_note_roots
                     .iter()
                     .copied()
                     .collect();
-                if retained_roots.is_empty() {
+                if retained_roots.is_empty() || next_inner.meta.note_tree_epoch == 0 {
                     tx.execute_batch(
                         "DELETE FROM historical_epoch_roots; DELETE FROM historical_epoch_notes; DELETE FROM historical_epoch_nodes; DELETE FROM historical_epoch_node_chunks;",
                     )?;
+                    next_inner.cached_historical_epoch_digests.clear();
                 } else {
                     let mut valid_epochs: BTreeSet<i64> = BTreeSet::new();
                     {
@@ -4322,8 +5699,12 @@ impl StateProvider for SqliteStateProvider {
                         })?;
                         for row in rows {
                             let (ep, root_vec) = row?;
-                            if let Ok(arr) = <[u8; 32]>::try_from(root_vec) {
-                                if retained_roots.contains(&arr) {
+                            if let (Ok(ep_u64), Ok(arr)) =
+                                (u64::try_from(ep), <[u8; 32]>::try_from(root_vec))
+                            {
+                                if ep_u64 < next_inner.meta.note_tree_epoch
+                                    && retained_roots.contains(&arr)
+                                {
                                     valid_epochs.insert(ep);
                                 }
                             }
@@ -4362,6 +5743,14 @@ impl StateProvider for SqliteStateProvider {
                             )?;
                         }
                     }
+                    // Retain cached digests only for surviving valid epochs.
+                    next_inner.cached_historical_epoch_digests.clear();
+                    for ep in load_sqlite_historical_epochs(&tx)? {
+                        let d = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+                        next_inner
+                            .cached_historical_epoch_digests
+                            .insert(ep.epoch, (ep.root, d));
+                    }
                 }
             }
             tx.commit()?;
@@ -4371,6 +5760,54 @@ impl StateProvider for SqliteStateProvider {
         *guard = next_inner;
         Ok(roots)
     }
+}
+
+fn load_sqlite_historical_epochs(conn: &Connection) -> Result<Vec<ArchivedEpochSnapshot>> {
+    let mut epochs = Vec::new();
+    let mut root_stmt =
+        conn.prepare("SELECT epoch, root FROM historical_epoch_roots ORDER BY epoch ASC")?;
+    let root_rows = root_stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut roots_vec = Vec::new();
+    for row in root_rows {
+        let (ep_raw, rb) = row?;
+        let ep = u64::try_from(ep_raw)
+            .map_err(|_| anyhow::anyhow!("negative historical_epoch_roots epoch {ep_raw}"))?;
+        let arr: [u8; 32] = rb
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("corrupt historical_epoch_roots root"))?;
+        roots_vec.push((ep, arr));
+    }
+    let mut note_stmt = conn.prepare(
+        "SELECT local_index, commitment, encrypted_json FROM historical_epoch_notes WHERE epoch = ?1 ORDER BY local_index ASC",
+    )?;
+    for (ep, root) in roots_vec {
+        let rows = note_stmt.query_map(params![i64::try_from(ep)?], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut notes = Vec::new();
+        for row in rows {
+            let (idx_raw, cm_vec, enc_json) = row?;
+            let leaf_index = u64::try_from(idx_raw)
+                .map_err(|_| anyhow::anyhow!("negative historical note local_index {idx_raw}"))?;
+            let commitment: [u8; 32] = cm_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("corrupt historical note commitment"))?;
+            let encrypted_note: EncryptedNote = serde_json::from_str(&enc_json)?;
+            notes.push(ShieldedNoteRecord {
+                leaf_index,
+                commitment,
+                encrypted_note,
+            });
+        }
+        epochs.push(ArchivedEpochSnapshot { epoch: ep, root, notes });
+    }
+    Ok(epochs)
 }
 
 #[cfg(test)]
@@ -4632,7 +6069,15 @@ mod storage_staging_tests {
         all_map.insert((4314u64, val), h_map);
         let mut inits = BTreeSet::new();
         inits.insert((4314u64, val));
-        let (_cnt, floors) = SignerWatermarkSidecar::compact(&sidecar, &all_map, &inits, &BTreeMap::new()).unwrap();
+        let (_cnt, floors) = SignerWatermarkSidecar::compact(
+            &sidecar,
+            &all_map,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &inits,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(floors.get(&(4314u64, val)), Some(&10u64));
 
         // Open fresh SQLite DB against that compacted sidecar:
@@ -4813,8 +6258,15 @@ mod storage_staging_tests {
         all0.insert((4314u64, val0), h0_map);
         let mut inits0 = BTreeSet::new();
         inits0.insert((4314u64, val0));
-        let (_cnt0, floors0) =
-            SignerWatermarkSidecar::compact(&sidecar0, &all0, &inits0, &BTreeMap::new()).unwrap();
+        let (_cnt0, floors0) = SignerWatermarkSidecar::compact(
+            &sidecar0,
+            &all0,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &inits0,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(floors0.get(&(4314u64, val0)), Some(&0u64));
         {
             let db = SqliteStateProvider::open(&db_path6).unwrap();
@@ -4894,6 +6346,280 @@ mod storage_staging_tests {
                 "SQLite idx_blocks_hash must still resolve evicted historical hash"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v060_bft_wal_locks_manifest_hash_atomic_cert_and_historical_epochs() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort_state_v060_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("bft_state.sqlite");
+        let val = Address([0xA5; 32]);
+        let h1_r0 = [0x10; 32];
+        let h1_r1 = [0x11; 32];
+
+        // 1. Multi-round BFT WAL + BftLockState persistence across restart
+        {
+            let db = SqliteStateProvider::open(&db_path).unwrap();
+            db.record_bft_vote(4314, &val, 1, 0, "prepare", h1_r0).unwrap();
+            db.record_bft_vote(4314, &val, 1, 0, "timeout", [0u8; 32]).unwrap();
+            // Different round at the same height MUST succeed (fixing Landmine #3!)
+            db.record_bft_vote(4314, &val, 1, 1, "prepare", h1_r1).unwrap();
+            db.record_bft_vote(4314, &val, 1, 1, "precommit", h1_r1).unwrap();
+            db.record_bft_vote(4314, &val, 1, 1, "commit", h1_r1).unwrap();
+            // Idempotent re-record of exact same (h, r, vote_type, hash) succeeds
+            db.record_bft_vote(4314, &val, 1, 1, "prepare", h1_r1).unwrap();
+            // Conflicting hash for same (h, r, vote_type) MUST fail closed!
+            assert!(db.record_bft_vote(4314, &val, 1, 1, "prepare", [0xFF; 32]).is_err());
+
+            let lock = BftLockState {
+                height: 1,
+                highest_round: 1,
+                locked_round: Some(1),
+                locked_block_hash: Some(h1_r1),
+                valid_round: Some(1),
+                valid_block_hash: Some(h1_r1),
+                high_qc_json: Some("{\"height\":1,\"round\":1}".into()),
+                locked_block_json: Some("{\"height\":1}".into()),
+                last_tc_json: None,
+            };
+            db.save_bft_lock_state(4314, &val, &lock).unwrap();
+            assert_eq!(db.load_bft_lock_state(4314, &val).unwrap(), Some(lock));
+        }
+        // Reopen DB and verify BFT votes & lock state survived cleanly
+        {
+            let db = SqliteStateProvider::open(&db_path).unwrap();
+            let votes = db.get_bft_votes(4314, &val).unwrap();
+            assert_eq!(votes.get(&(1, 0, "prepare".into())), Some(&h1_r0));
+            assert_eq!(votes.get(&(1, 1, "prepare".into())), Some(&h1_r1));
+            assert_eq!(votes.get(&(1, 1, "commit".into())), Some(&h1_r1));
+            // Conflicting vote MUST still fail after reopen
+            assert!(db.record_bft_vote(4314, &val, 1, 1, "commit", [0xEE; 32]).is_err());
+            let lock = db.load_bft_lock_state(4314, &val).unwrap().unwrap();
+            assert_eq!(lock.height, 1);
+            assert_eq!(lock.locked_round, Some(1));
+            assert_eq!(lock.locked_block_hash, Some(h1_r1));
+        }
+
+        // 2. Zero-clone compute_manifest_hash parity, atomic finality_cert_record,
+        //    excluded_validators, and historical_epochs snapshot round-trip!
+        let db2_path = dir.join("bft_snap.sqlite");
+        let db3_path = dir.join("bft_restore.sqlite");
+        {
+            let db = SqliteStateProvider::open(&db2_path).unwrap();
+            db.set_note_tree_epoch_capacity(1);
+            let addr = Address([0x51; 32]);
+            let mut batch = StateWriteBatch::default();
+            batch.accounts.insert(addr, Account { balance: 42, nonce: 1, ..Default::default() });
+            batch.storage.insert((addr, b"k".to_vec()), Some(b"v".to_vec()));
+            batch.new_notes.push(([0x21; 32], dummy_encrypted_note()));
+            batch.new_notes.push(([0x22; 32], dummy_encrypted_note()));
+            batch.finality_cert_record = Some((1, "{\"height\":1,\"ok\":true}".into()));
+            let mut meta = db.get_chain_meta().unwrap();
+            meta.height = 1;
+            meta.finalized_height = 1;
+            meta.excluded_validators = vec![Address([0xDE; 32])];
+            batch.meta = Some(meta);
+            let preview_roots = db.preview_batch_roots(&batch).unwrap();
+            let preview_manifest = db.preview_batch_manifest_hash(&batch, &preview_roots).unwrap();
+            let roots = db.commit_batch(batch).unwrap();
+            assert_eq!(preview_roots, roots);
+
+            assert_eq!(
+                db.load_finality_certificate_json(1).unwrap().as_deref(),
+                Some("{\"height\":1,\"ok\":true}")
+            );
+
+            // Verify zero-clone compute_manifest_hash AND preview_batch_manifest_hash match export_snapshot()!
+            let (mh, _mbh, mroots, fast_manifest) = db.compute_manifest_snapshot_header().unwrap();
+            assert_eq!(preview_manifest, fast_manifest);
+            assert_eq!(db.compute_manifest_hash().unwrap(), fast_manifest);
+            let snap = db.export_snapshot().unwrap();
+            assert_eq!(mh, 1);
+            assert_eq!(mroots, roots);
+            assert_eq!(fast_manifest, snap.compute_manifest_hash(&roots));
+            assert_eq!(snap.historical_epochs.len(), 1);
+            assert_eq!(snap.meta.excluded_validators, vec![Address([0xDE; 32])]);
+
+            // Import snapshot into fresh SQLite DB and verify historical epoch proof + excluded_validators!
+            let db3 = SqliteStateProvider::open(&db3_path).unwrap();
+            db3.import_snapshot_verified(snap.clone(), roots, Some(fast_manifest)).unwrap();
+            let restored_manifest = db3.compute_manifest_hash().unwrap();
+            assert_eq!(restored_manifest, fast_manifest);
+            assert!(
+                db3.historical_note_merkle_path(0, 0).unwrap().is_some(),
+                "historical epoch note path must survive snapshot export/import round-trip"
+            );
+            assert_eq!(
+                db3.get_chain_meta().unwrap().excluded_validators,
+                vec![Address([0xDE; 32])]
+            );
+
+            // Also verify MemoryStateProvider zero-clone compute_manifest_hash & historical_epochs parity
+            let mem = MemoryStateProvider::new();
+            mem.import_snapshot_verified(snap, roots, Some(fast_manifest)).unwrap();
+            let (mem_h, _mem_bh, mem_roots, mem_manifest) = mem.compute_manifest_snapshot_header().unwrap();
+            assert_eq!(mem_h, 1);
+            assert_eq!(mem_roots, roots);
+            assert_eq!(mem_manifest, fast_manifest);
+            assert_eq!(mem.compute_manifest_hash().unwrap(), fast_manifest);
+            assert!(mem.historical_note_merkle_path(0, 0).unwrap().is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v060_pass1_audit_regressions_lock_wal_compaction_lease_and_epochs() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort_state_pass1_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let val = Address([0xB7; 32]);
+
+        // 1. [A-C02] Storage-layer monotonic BftLockState guard
+        let db1_path = dir.join("mono_lock.sqlite");
+        {
+            let db = SqliteStateProvider::open(&db1_path).unwrap();
+            let l0 = BftLockState {
+                height: 5,
+                highest_round: 0,
+                locked_round: Some(0),
+                locked_block_hash: Some([0x11; 32]),
+                valid_round: Some(0),
+                valid_block_hash: Some([0x11; 32]),
+                ..Default::default()
+            };
+            db.save_bft_lock_state(4314, &val, &l0).unwrap();
+            // Clearing locked_round at same height MUST fail!
+            let mut bad_clear = l0.clone();
+            bad_clear.locked_round = None;
+            assert!(db.save_bft_lock_state(4314, &val, &bad_clear).is_err());
+            // Conflicting locked_block_hash at same locked_round MUST fail!
+            let mut bad_hash = l0.clone();
+            bad_hash.locked_block_hash = Some([0x22; 32]);
+            assert!(db.save_bft_lock_state(4314, &val, &bad_hash).is_err());
+            // Regressing height MUST fail!
+            let mut bad_h = l0.clone();
+            bad_h.height = 4;
+            assert!(db.save_bft_lock_state(4314, &val, &bad_h).is_err());
+            // Advancing height resets lock cleanly
+            let l_next = BftLockState {
+                height: 6,
+                highest_round: 0,
+                ..Default::default()
+            };
+            db.save_bft_lock_state(4314, &val, &l_next).unwrap();
+        }
+
+        // 2. [A-C03] Startup WAL vs SQLite reconciliation: WAL round-0 lock (`Some(0)`) MUST beat SQLite `None`!
+        let db2_path = dir.join("round0_wal.sqlite");
+        {
+            let db = SqliteStateProvider::open(&db2_path).unwrap();
+            let unlocked = BftLockState {
+                height: 10,
+                highest_round: 0,
+                locked_round: None,
+                locked_block_hash: None,
+                ..Default::default()
+            };
+            db.save_bft_lock_state(4314, &val, &unlocked).unwrap();
+        }
+        // Simulate crash AFTER WAL append of round-0 lock but BEFORE SQLite update
+        let sidecar2 = std::path::PathBuf::from(format!("{}.signer.json", db2_path.display()));
+        let locked_r0 = BftLockState {
+            height: 10,
+            highest_round: 0,
+            locked_round: Some(0),
+            locked_block_hash: Some([0xAA; 32]),
+            valid_round: Some(0),
+            valid_block_hash: Some([0xAA; 32]),
+            locked_block_json: Some("{\"block\":10}".into()),
+            ..Default::default()
+        };
+        SignerWatermarkSidecar::append_bft_lock(&sidecar2, 4314, &val, &locked_r0).unwrap();
+        {
+            let db = SqliteStateProvider::open(&db2_path).unwrap();
+            let restored = db.load_bft_lock_state(4314, &val).unwrap().unwrap();
+            assert_eq!(restored.locked_round, Some(0), "WAL Some(0) lock must not be dropped");
+            assert_eq!(restored.locked_block_hash, Some([0xAA; 32]));
+            assert_eq!(restored.locked_block_json.as_deref(), Some("{\"block\":10}"));
+        }
+
+        // 3. [A-H03] BFT WAL compaction advances floor below active lock and resets append counter (no compaction storm!)
+        let db3_path = dir.join("bft_compact.sqlite");
+        {
+            let _db = SqliteStateProvider::open(&db3_path).unwrap();
+            let mut votes = BTreeMap::new();
+            for h in 1..=300u64 {
+                votes.insert((h, 0u32, "prepare".to_string()), [h as u8; 32]);
+                votes.insert((h, 0u32, "precommit".to_string()), [h as u8; 32]);
+                votes.insert((h, 0u32, "commit".to_string()), [h as u8; 32]);
+            }
+            let mut all_votes = BTreeMap::new();
+            all_votes.insert((4314u64, val), votes);
+            let mut locks = BTreeMap::new();
+            locks.insert(
+                (4314u64, val),
+                BftLockState {
+                    height: 301,
+                    highest_round: 0,
+                    ..Default::default()
+                },
+            );
+            let mut inits = BTreeSet::new();
+            inits.insert((4314u64, val));
+            let sidecar3 = std::path::PathBuf::from(format!("{}.signer.json", db3_path.display()));
+            let (compacted_lines, next_floors) = SignerWatermarkSidecar::compact(
+                &sidecar3,
+                &BTreeMap::new(),
+                &all_votes,
+                &locks,
+                &inits,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            // 300 - 256 = 44 pruned -> floor == 44 (< active lock 301)
+            assert_eq!(next_floors.get(&(4314u64, val)), Some(&44u64));
+            assert!(
+                compacted_lines < 1_000,
+                "compacted BFT WAL should stay compact, got {compacted_lines}"
+            );
+        }
+
+        // 4. [D-HIGH-02] Explicit `release_signer_lease()` zeroes heartbeat cleanly while held
+        let db4_path = dir.join("lease_release.sqlite");
+        {
+            let db = SqliteStateProvider::open(&db4_path).unwrap();
+            assert!(db.signer_fencing_info().is_some());
+            db.release_signer_lease().unwrap();
+            let lease_path = std::path::PathBuf::from(format!("{}.signer.lease.json", db4_path.display()));
+            let rec = read_lease_file(&lease_path).unwrap().unwrap();
+            assert_eq!(rec.heartbeat_ms, 0, "explicit release must zero lease file heartbeat");
+        }
+
+        // 5. [C-H9 / C-M6] Reject V7+/V10+ extension state without expected_manifest_hash & reject out-of-range epochs
+        let mem = MemoryStateProvider::new();
+        let mut snap = mem.export_snapshot().unwrap();
+        let roots = mem.state_roots().unwrap();
+        snap.meta.excluded_validators = vec![Address([0x99; 32])];
+        assert!(
+            mem.import_snapshot_verified(snap.clone(), roots, None).is_err(),
+            "C-M6: excluded_validators without expected_manifest_hash must fail"
+        );
+        let manifest = snap.compute_manifest_hash(&roots);
+        mem.import_snapshot_verified(snap, roots, Some(manifest)).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,6 +5,7 @@ pub mod address;
 pub mod fuel;
 pub mod pq;
 pub mod privacy;
+pub mod signer;
 mod payment_address;
 
 pub use fort_zk::koala::{
@@ -41,6 +42,7 @@ pub use fort_zk::{
 };
 
 pub use address::{Address, FORT_ADDRESS_HRP};
+pub use signer::{LocalKeypairSigner, ValidatorSigner};
 pub use fuel::PqFuelSchedule;
 pub use pq::{
     batch_verify, blake3_hash, random_bytes, sha3_256, shake256_xof, verify_signature,

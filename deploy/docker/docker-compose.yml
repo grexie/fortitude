@@ -1,0 +1,66 @@
+services:
+  fort-validator:
+    image: ghcr.io/grexie/fortitude:v0.6.0
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - ./validator.env
+    command:
+      - node
+      - --role
+      - validator
+      - --consensus
+      - bft
+      - --db
+      - /data/state.sqlite
+      - --require-durable-signer
+      - --sync-bind
+      - 0.0.0.0:9090
+      - --p2p-bind
+      - 0.0.0.0:9665
+      - --metrics-bind
+      - 0.0.0.0:9100
+      - --serve-history
+      - "true"
+    ports:
+      - "9665:9665/tcp"
+      - "127.0.0.1:9090:9090/tcp"
+      - "127.0.0.1:9100:9100/tcp"
+    volumes:
+      - fort-validator-data:/data
+
+  fort-rpc:
+    image: ghcr.io/grexie/fortitude:v0.6.0
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on:
+      - fort-validator
+    environment:
+      FORT_CHAIN_ID: "${FORT_CHAIN_ID:-4314}"
+      FORT_TRUSTED_VALIDATORS: "${FORT_TRUSTED_VALIDATORS:?set FORT_TRUSTED_VALIDATORS to the pinned genesis validator roster}"
+      FORT_P2P_PEERS: "fort-validator:9665"
+    command:
+      - node
+      - --role
+      - rpc
+      - --consensus
+      - bft
+      - --db
+      - /data/rpc.sqlite
+      - --bind
+      - 0.0.0.0:8545
+      - --p2p-bind
+      - 0.0.0.0:9666
+      - --metrics-bind
+      - 0.0.0.0:9101
+      - --serve-history
+      - "false"
+    ports:
+      - "8545:8545/tcp"
+      - "127.0.0.1:9101:9101/tcp"
+    volumes:
+      - fort-rpc-data:/data
+
+volumes:
+  fort-validator-data:
+  fort-rpc-data:

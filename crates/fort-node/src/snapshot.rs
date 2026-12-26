@@ -1,0 +1,1107 @@
+//! `FIP-113` Chunked Merkle-Verified Snapshots (`FORTSS01`) & Zero-S3 Peer History Sync (`v0.6.0`).
+//!
+//! Replaces the monolithic 256 MiB JSON `/sync/snapshot` download (which suffered from `PEER_REQUEST_TIMEOUT = 5s`
+//! over WAN links) with pinned deterministic binary `FORTSS01` streams split into `512 KiB` chunks committed via
+//! `fip113_merkle_root_chunks` and verified leaf-by-leaf via `verify_fip113_chunk_proof` over both P2P (`ML-KEM-768`)
+//! and HTTP (`/sync/snapshot/manifest`, `/sync/snapshot/chunk/{manifest}/{idx}`), with disk staging and
+//! peer-served `FORTAR01` historical block + finality certificate backfill requiring zero AWS/S3 config.
+
+use crate::archive::{
+    compress_fip108_deterministic_v1, decompress_fip108_deterministic_v1,
+    fip113_merkle_root_chunks, verify_fip113_chunk_proof,
+};
+use crate::node::FortNode;
+use crate::p2p_net::{P2pHandle, SnapshotP2pResponder};
+use crate::sync::{record_sync_certificate, FinalityCertificate, StateCheckpoint};
+use anyhow::{anyhow, bail, ensure, Result};
+use fort_crypto::{random_bytes, sha3_256, verify_signature, Address};
+use fort_state::{FullStateSnapshot, StateRoots};
+use futures::future::join_all;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+pub const SNAPSHOT_MAGIC: &str = "FORTSS01";
+/// Default chunk size (`512 KiB`) — fits easily in a single encrypted P2P frame and short per-chunk timeout.
+pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 512 * 1024;
+/// Hard ceiling on uncompressed `FullStateSnapshot` payload preventing decompression-bomb OOM.
+pub const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+/// Hard ceiling on compressed `FORTSS01` payload (`128 MiB`).
+pub const MAX_SNAPSHOT_COMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+const PER_CHUNK_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Signed manifest committing to an immutable, pinned `FORTSS01` chunked snapshot stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkedSnapshotManifest {
+    pub magic: String,
+    pub chain_id: u64,
+    pub genesis_hash: [u8; 32],
+    pub height: u64,
+    pub block_hash: [u8; 32],
+    pub roots: StateRoots,
+    pub manifest_hash: [u8; 32],
+    pub total_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub chunk_size: u32,
+    pub chunk_count: u32,
+    pub merkle_depth: u8,
+    pub chunks_merkle_root: [u8; 32],
+    /// Signed validator checkpoint binding `(height, block_hash, roots, manifest_hash)`.
+    pub checkpoint: StateCheckpoint,
+    /// Optional multi-validator `FinalityCertificate` proving strict `> 2N/3` quorum on this snapshot height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finality_cert: Option<FinalityCertificate>,
+    /// Validator PQ signature authenticating the chunk metadata (`chunks_merkle_root`, sizes,
+    /// `chunk_size`, `chunk_count`, `merkle_depth`) so an adversary cannot splice a valid checkpoint
+    /// onto forged chunk parameters (`[C-C1]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifest_sig: Vec<u8>,
+}
+
+impl ChunkedSnapshotManifest {
+    pub fn manifest_sig_preimage(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(200);
+        buf.extend_from_slice(b"fort:snap:fortss01:sig:v1:");
+        buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.genesis_hash);
+        buf.extend_from_slice(&self.height.to_le_bytes());
+        buf.extend_from_slice(&self.block_hash);
+        buf.extend_from_slice(&self.manifest_hash);
+        buf.extend_from_slice(&self.total_bytes.to_le_bytes());
+        buf.extend_from_slice(&self.uncompressed_bytes.to_le_bytes());
+        buf.extend_from_slice(&self.chunk_size.to_le_bytes());
+        buf.extend_from_slice(&self.chunk_count.to_le_bytes());
+        buf.push(self.merkle_depth);
+        buf.extend_from_slice(&self.chunks_merkle_root);
+        buf
+    }
+
+    pub fn verify(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis: [u8; 32],
+        trusted_validators: Option<&[Address]>,
+        min_quorum: usize,
+    ) -> Result<()> {
+        ensure!(min_quorum >= 1, "snapshot verify requires min_quorum >= 1");
+        ensure!(self.magic == SNAPSHOT_MAGIC, "invalid snapshot magic");
+        ensure!(
+            self.chain_id == expected_chain_id && self.genesis_hash == expected_genesis,
+            "snapshot manifest network domain mismatch"
+        );
+        // [C-C1 / C-H2] Compare sizes in `u64`, require chunk_size >= 4096, and verify exact `merkle_depth`!
+        ensure!(
+            self.chunk_size >= 4096
+                && (self.chunk_size as usize) <= 2 * 1024 * 1024
+                && self.chunk_count > 0
+                && self.total_bytes > 0
+                && self.total_bytes <= MAX_SNAPSHOT_COMPRESSED_BYTES as u64
+                && self.uncompressed_bytes > 0
+                && self.uncompressed_bytes <= MAX_SNAPSHOT_UNCOMPRESSED_BYTES as u64,
+            "snapshot manifest bounds invalid"
+        );
+        let expected_chunks = self.total_bytes.div_ceil(self.chunk_size as u64);
+        ensure!(
+            expected_chunks == self.chunk_count as u64,
+            "snapshot chunk_count {} != ceil({}/{})",
+            self.chunk_count,
+            self.total_bytes,
+            self.chunk_size
+        );
+        let expected_depth = merkle_depth_for_leaves(self.chunk_count as usize);
+        ensure!(
+            self.merkle_depth == expected_depth,
+            "snapshot merkle_depth {} != expected {expected_depth}",
+            self.merkle_depth
+        );
+        ensure!(
+            self.checkpoint.height == self.height
+                && self.checkpoint.block_hash == self.block_hash
+                && self.checkpoint.roots == self.roots
+                && self.checkpoint.manifest_hash == self.manifest_hash
+                && self.checkpoint.verify(expected_chain_id, expected_genesis),
+            "snapshot manifest checkpoint invalid"
+        );
+        if let Some(vs) = trusted_validators.filter(|v| !v.is_empty()) {
+            ensure!(
+                vs.contains(&self.checkpoint.validator),
+                "snapshot checkpoint signer not in trusted_validators"
+            );
+        }
+        // [C-C1] Authenticate chunk metadata under the checkpoint signer's PQ key!
+        ensure!(
+            !self.manifest_sig.is_empty(),
+            "snapshot manifest missing validator manifest_sig over chunk metadata"
+        );
+        let sig_digest = sha3_256(&self.manifest_sig_preimage());
+        ensure!(
+            verify_signature(
+                self.checkpoint.sig_alg,
+                &self.checkpoint.pubkey,
+                &sig_digest,
+                &self.manifest_sig
+            ),
+            "snapshot manifest_sig PQ signature invalid"
+        );
+        // [C-C1] Unconditionally verify `finality_cert` whenever present (even for `min_quorum == 1`)!
+        if let Some(ref cert) = self.finality_cert {
+            ensure!(
+                cert.height == self.height
+                    && cert.block_hash == self.block_hash
+                    && cert.roots == self.roots
+                    && cert.manifest_hash == self.manifest_hash,
+                "snapshot manifest FinalityCertificate statement mismatch"
+            );
+            cert.check_quorum(
+                expected_chain_id,
+                expected_genesis,
+                trusted_validators,
+                min_quorum,
+            )
+            .map_err(|r| anyhow!("snapshot FinalityCertificate quorum failed: {r}"))?;
+        } else if min_quorum >= 2 {
+            bail!(
+                "snapshot manifest missing required multi-validator FinalityCertificate (min_quorum={min_quorum})"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Wire JSON payload returned by `GET /sync/snapshot/chunk/{manifest_hex}/{idx}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotChunkPayload {
+    pub manifest_hash: [u8; 32],
+    pub chunk_index: u32,
+    pub chunk_hex: String,
+    pub proof_hashes: Vec<[u8; 32]>,
+}
+
+/// Reconstructs index-bound `(is_right_sibling, sibling_hash)` proof steps from raw sibling hashes.
+pub fn proof_steps_from_hashes(chunk_index: u32, hashes: &[[u8; 32]]) -> Vec<(bool, [u8; 32])> {
+    hashes
+        .iter()
+        .enumerate()
+        .map(|(level, &h)| (((chunk_index >> level) & 1) == 0, h))
+        .collect()
+}
+
+fn merkle_depth_for_leaves(leaf_count: usize) -> u8 {
+    if leaf_count <= 1 {
+        return 0;
+    }
+    let mut n = leaf_count;
+    let mut d = 0u8;
+    while n > 1 {
+        n = n.div_ceil(2);
+        d += 1;
+    }
+    d
+}
+
+fn build_merkle_levels(leaves: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
+    if leaves.is_empty() {
+        return Vec::new();
+    }
+    let mut levels = vec![leaves];
+    while levels.last().unwrap().len() > 1 {
+        let prev = levels.last().unwrap();
+        let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+        let mut i = 0;
+        while i < prev.len() {
+            let l = prev[i];
+            let r = if i + 1 < prev.len() { prev[i + 1] } else { l };
+            let mut b = Vec::with_capacity(80);
+            b.extend_from_slice(b"fort:fip113:nd1:");
+            b.extend_from_slice(&l);
+            b.extend_from_slice(&r);
+            next.push(sha3_256(&b));
+            i += 2;
+        }
+        levels.push(next);
+    }
+    levels
+}
+
+/// RAII temporary file guard that unlinks on drop unless explicitly committed/kept (`[C-H3]`).
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn create_unique_file(dir: &Path, prefix: &str, ext: &str) -> Result<(PathBuf, File)> {
+    let nonce = hex::encode(random_bytes::<8>().unwrap_or([0u8; 8]));
+    let p = dir.join(format!("{prefix}-{nonce}.{ext}"));
+    let f = OpenOptions::new().create_new(true).write(true).read(true).open(&p)?;
+    Ok((p, f))
+}
+
+enum PinnedBacking {
+    /// Holds an open handle so eviction unlinks only on `Drop` after all in-flight readers finish (`[C-H3]`).
+    Disk {
+        path: PathBuf,
+        file: Mutex<File>,
+    },
+    Memory(Vec<u8>),
+}
+
+struct PinnedSnapshotEntry {
+    manifest: ChunkedSnapshotManifest,
+    /// Precomputed Merkle tree levels enabling O(depth) proof lookup per chunk (`[C-H4]`).
+    levels: Vec<Vec<[u8; 32]>>,
+    backing: PinnedBacking,
+}
+
+impl Drop for PinnedSnapshotEntry {
+    fn drop(&mut self) {
+        if let PinnedBacking::Disk { ref path, .. } = self.backing {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl PinnedSnapshotEntry {
+    fn read_chunk(&self, idx: u32) -> Option<(Vec<u8>, Vec<[u8; 32]>)> {
+        if idx >= self.manifest.chunk_count {
+            return None;
+        }
+        let chunk_sz = self.manifest.chunk_size as u64;
+        let offset = (idx as u64).checked_mul(chunk_sz)?;
+        if offset >= self.manifest.total_bytes {
+            return None;
+        }
+        let len = (self.manifest.total_bytes - offset).min(chunk_sz) as usize;
+        let bytes = match &self.backing {
+            PinnedBacking::Memory(buf) => buf.get(offset as usize..offset as usize + len)?.to_vec(),
+            PinnedBacking::Disk { file, .. } => {
+                let mut f = file.lock().ok()?;
+                f.seek(SeekFrom::Start(offset)).ok()?;
+                let mut buf = vec![0u8; len];
+                f.read_exact(&mut buf).ok()?;
+                buf
+            }
+        };
+        // O(depth) proof extraction from precomputed levels (`[C-H4]`)
+        let mut proof_hashes = Vec::with_capacity(self.levels.len().saturating_sub(1));
+        let mut cur = idx as usize;
+        for level in &self.levels {
+            if level.len() <= 1 {
+                break;
+            }
+            let sib = if (cur & 1) == 0 {
+                if cur + 1 < level.len() {
+                    level[cur + 1]
+                } else {
+                    level[cur]
+                }
+            } else {
+                level[cur - 1]
+            };
+            proof_hashes.push(sib);
+            cur /= 2;
+        }
+        Some((bytes, proof_hashes))
+    }
+}
+
+/// Immutable pinned snapshot cache serving `FORTSS01` chunks over P2P and HTTP without mid-download drift.
+/// Keeps the 2 most recent pinned manifests alive so peers finishing a download across a refresh boundary succeed.
+pub struct PinnedSnapshotStore {
+    node: FortNode,
+    cache_dir: Option<PathBuf>,
+    chunk_size: usize,
+    refresh_every_blocks: u64,
+    /// Single-flight mutex preventing concurrent `pin_now()` stampedes (`[C-H3]`).
+    pin_lock: Mutex<()>,
+    state: RwLock<PinnedStoreState>,
+}
+
+#[derive(Default)]
+struct PinnedStoreState {
+    latest_manifest_hash: Option<[u8; 32]>,
+    latest_height: u64,
+    entries: HashMap<[u8; 32], Arc<PinnedSnapshotEntry>>,
+    order: Vec<[u8; 32]>,
+}
+
+impl PinnedSnapshotStore {
+    pub fn new(
+        node: FortNode,
+        cache_dir: Option<PathBuf>,
+        chunk_size: usize,
+        refresh_every_blocks: u64,
+    ) -> Arc<Self> {
+        if let Some(ref dir) = cache_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        Arc::new(Self {
+            node,
+            cache_dir,
+            chunk_size: chunk_size.clamp(4096, 2 * 1024 * 1024),
+            refresh_every_blocks: refresh_every_blocks.max(1),
+            pin_lock: Mutex::new(()),
+            state: RwLock::new(PinnedStoreState::default()),
+        })
+    }
+
+    /// Returns the currently pinned manifest, refreshing from `FortNode` if stale or empty (single-flight).
+    pub fn get_or_pin_latest(&self) -> Result<ChunkedSnapshotManifest> {
+        let cur_h = self.node.latest_height();
+        {
+            let guard = self.state.read().unwrap();
+            if let Some(mh) = guard.latest_manifest_hash {
+                if cur_h < guard.latest_height.saturating_add(self.refresh_every_blocks) {
+                    if let Some(entry) = guard.entries.get(&mh) {
+                        return Ok(entry.manifest.clone());
+                    }
+                }
+            }
+        }
+        let _sf = self.pin_lock.lock().unwrap();
+        // Double-check after acquiring single-flight lock
+        let cur_h2 = self.node.latest_height();
+        {
+            let guard = self.state.read().unwrap();
+            if let Some(mh) = guard.latest_manifest_hash {
+                if cur_h2 < guard.latest_height.saturating_add(self.refresh_every_blocks) {
+                    if let Some(entry) = guard.entries.get(&mh) {
+                        return Ok(entry.manifest.clone());
+                    }
+                }
+            }
+        }
+        self.pin_now_locked()
+    }
+
+    /// Exports, deterministically compresses, pins to disk (if configured), and indexes a fresh `FORTSS01` snapshot.
+    pub fn pin_now(&self) -> Result<ChunkedSnapshotManifest> {
+        let _sf = self.pin_lock.lock().unwrap();
+        self.pin_now_locked()
+    }
+
+    fn pin_now_locked(&self) -> Result<ChunkedSnapshotManifest> {
+        let bundle = self.node.export_sync_bundle()?;
+        let ckpt = bundle.checkpoint;
+        let raw_json = serde_json::to_vec(&bundle.snapshot)?;
+        let uncompressed_bytes = raw_json.len() as u64;
+        ensure!(
+            raw_json.len() <= MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
+            "snapshot exceeds MAX_SNAPSHOT_UNCOMPRESSED_BYTES"
+        );
+        let compressed = compress_fip108_deterministic_v1(&raw_json)?;
+        ensure!(
+            compressed.len() <= MAX_SNAPSHOT_COMPRESSED_BYTES,
+            "compressed snapshot exceeds MAX_SNAPSHOT_COMPRESSED_BYTES"
+        );
+        let (chunks_merkle_root, leaves) = fip113_merkle_root_chunks(&compressed, self.chunk_size);
+        let chunk_count = leaves.len() as u32;
+        let merkle_depth = merkle_depth_for_leaves(leaves.len());
+        let levels = build_merkle_levels(leaves);
+        let finality_cert = self.node.get_finality_certificate(ckpt.height);
+
+        let mut manifest = ChunkedSnapshotManifest {
+            magic: SNAPSHOT_MAGIC.to_string(),
+            chain_id: ckpt.chain_id,
+            genesis_hash: ckpt.genesis_hash,
+            height: ckpt.height,
+            block_hash: ckpt.block_hash,
+            roots: ckpt.roots,
+            manifest_hash: ckpt.manifest_hash,
+            total_bytes: compressed.len() as u64,
+            uncompressed_bytes,
+            chunk_size: self.chunk_size as u32,
+            chunk_count,
+            merkle_depth,
+            chunks_merkle_root,
+            checkpoint: ckpt,
+            finality_cert,
+            manifest_sig: Vec::new(),
+        };
+        let sig_digest = sha3_256(&manifest.manifest_sig_preimage());
+        manifest.manifest_sig = self.node.validator_key().sign(&sig_digest)?;
+
+        let backing = if let Some(ref dir) = self.cache_dir {
+            std::fs::create_dir_all(dir)?;
+            let prefix = format!(
+                "fortss01-{}-{}",
+                manifest.height,
+                hex::encode(&manifest.manifest_hash[..8])
+            );
+            let (tmp_path, mut tmp_file) = create_unique_file(dir, &prefix, "tmp")?;
+            let mut guard = TempFileGuard::new(tmp_path.clone());
+            tmp_file.write_all(&compressed)?;
+            tmp_file.sync_all()?;
+            drop(tmp_file);
+            let final_nonce = hex::encode(random_bytes::<4>().unwrap_or([0u8; 4]));
+            let final_path = dir.join(format!("{prefix}-{final_nonce}.bin"));
+            std::fs::rename(&tmp_path, &final_path)?;
+            guard.disarm();
+            let read_file = File::open(&final_path)?;
+            PinnedBacking::Disk {
+                path: final_path,
+                file: Mutex::new(read_file),
+            }
+        } else {
+            PinnedBacking::Memory(compressed)
+        };
+
+        let entry = Arc::new(PinnedSnapshotEntry {
+            manifest: manifest.clone(),
+            levels,
+            backing,
+        });
+
+        let mut guard = self.state.write().unwrap();
+        let mh = manifest.manifest_hash;
+        guard.latest_manifest_hash = Some(mh);
+        guard.latest_height = manifest.height;
+        if !guard.entries.contains_key(&mh) {
+            guard.order.push(mh);
+        }
+        guard.entries.insert(mh, entry);
+        // Keep up to 2 pinned snapshots; evicted Arc unlinks its backing file only when last reader drops!
+        while guard.order.len() > 2 {
+            let oldest = guard.order.remove(0);
+            if Some(oldest) != guard.latest_manifest_hash {
+                guard.entries.remove(&oldest);
+            }
+        }
+        Ok(manifest)
+    }
+
+    pub fn get_chunk_bytes_and_proof(
+        &self,
+        manifest_hash: &[u8; 32],
+        chunk_index: u32,
+    ) -> Option<(Vec<u8>, Vec<[u8; 32]>)> {
+        let entry = self.state.read().unwrap().entries.get(manifest_hash).cloned()?;
+        entry.read_chunk(chunk_index)
+    }
+}
+
+impl SnapshotP2pResponder for PinnedSnapshotStore {
+    fn get_manifest_json(&self) -> Option<Vec<u8>> {
+        let m = self.get_or_pin_latest().ok()?;
+        serde_json::to_vec(&m).ok()
+    }
+
+    fn get_chunk(
+        &self,
+        manifest_hash: &[u8; 32],
+        chunk_index: u32,
+    ) -> Option<(Vec<u8>, Vec<[u8; 32]>)> {
+        self.get_chunk_bytes_and_proof(manifest_hash, chunk_index)
+    }
+}
+
+/// Verifies a single `FORTSS01` chunk against `manifest.chunks_merkle_root` using index-bound `FIP-113` Merkle proof.
+pub fn verify_snapshot_chunk(
+    manifest: &ChunkedSnapshotManifest,
+    chunk_index: u32,
+    chunk_bytes: &[u8],
+    proof_hashes: &[[u8; 32]],
+) -> Result<()> {
+    ensure!(
+        chunk_index < manifest.chunk_count,
+        "chunk_index {chunk_index} >= chunk_count {}",
+        manifest.chunk_count
+    );
+    let expected_len = if chunk_index + 1 == manifest.chunk_count {
+        let rem = manifest.total_bytes % (manifest.chunk_size as u64);
+        if rem == 0 {
+            manifest.chunk_size as usize
+        } else {
+            rem as usize
+        }
+    } else {
+        manifest.chunk_size as usize
+    };
+    ensure!(
+        chunk_bytes.len() == expected_len,
+        "chunk {chunk_index} byte length {} != expected {expected_len}",
+        chunk_bytes.len()
+    );
+    let steps = proof_steps_from_hashes(chunk_index, proof_hashes);
+    ensure!(
+        verify_fip113_chunk_proof(
+            chunk_index,
+            chunk_bytes,
+            &steps,
+            Some(manifest.merkle_depth as usize),
+            &manifest.chunks_merkle_root,
+        ),
+        "FIP-113 Merkle chunk proof failed for snapshot chunk {chunk_index}"
+    );
+    Ok(())
+}
+
+/// Cold-syncs a node directly over the encrypted `ML-KEM-768` P2P mesh using `FORTSS01` chunked snapshots
+/// and disk staging (ZERO AWS/S3 required!). Queries all connected peers, selects the highest verified
+/// manifest above local height, and falls back across healthy peers on chunk failure (`[C-C2]`, `[C-H2]`).
+pub async fn sync_chunked_snapshot_from_p2p(
+    node: &FortNode,
+    p2p: &P2pHandle,
+    trusted_validators: Option<&[Address]>,
+    min_quorum: usize,
+    staging_dir: Option<&Path>,
+) -> Result<ChunkedSnapshotManifest> {
+    let raw_manifests = p2p.request_all_snapshot_manifests().await;
+    let mut best: Option<(Address, ChunkedSnapshotManifest)> = None;
+    for (peer_id, manifest_bytes) in raw_manifests {
+        let Ok(m) = serde_json::from_slice::<ChunkedSnapshotManifest>(&manifest_bytes) else {
+            continue;
+        };
+        if m.verify(
+            node.chain_id(),
+            node.genesis_hash(),
+            trusted_validators,
+            min_quorum,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if best.as_ref().map(|(_, cur)| m.height > cur.height).unwrap_or(true) {
+            best = Some((peer_id, m));
+        }
+    }
+    let (primary_peer, manifest) = best
+        .ok_or_else(|| anyhow!("no connected P2P peer served a verified FORTSS01 snapshot manifest"))?;
+    ensure!(
+        manifest.height > node.latest_height(),
+        "remote snapshot height {} does not advance beyond local height {}",
+        manifest.height,
+        node.latest_height()
+    );
+
+    // Fetch & Merkle-verify chunks in parallel waves of 4 with automatic multi-peer fallback + RAII cleanup!
+    let mut staged_guard: Option<TempFileGuard> = None;
+    let mut staged_path: Option<PathBuf> = None;
+    let mut mem_buf: Vec<u8> = Vec::new();
+    let mut disk_file: Option<File> = if let Some(dir) = staging_dir {
+        std::fs::create_dir_all(dir)?;
+        let prefix = format!(
+            "staging-{}-{}",
+            manifest.height,
+            hex::encode(&manifest.manifest_hash[..8])
+        );
+        let (p, f) = create_unique_file(dir, &prefix, "fortss01")?;
+        staged_guard = Some(TempFileGuard::new(p.clone()));
+        staged_path = Some(p);
+        Some(f)
+    } else {
+        mem_buf.reserve(manifest.total_bytes as usize);
+        None
+    };
+
+    let chunk_count = manifest.chunk_count;
+    let mut idx = 0u32;
+    while idx < chunk_count {
+        let wave_end = (idx + 4).min(chunk_count);
+        let futs = (idx..wave_end).map(|ci| {
+            let p2p_c = p2p.clone();
+            let manifest_c = manifest.clone();
+            async move {
+                let res = p2p_c
+                    .request_verified_snapshot_chunk(
+                        Some(primary_peer),
+                        manifest_c.manifest_hash,
+                        ci,
+                        |bytes, proof| verify_snapshot_chunk(&manifest_c, ci, bytes, proof).is_ok(),
+                    )
+                    .await;
+                (ci, res)
+            }
+        });
+        let wave_res = join_all(futs).await;
+        for (ci, maybe_chunk) in wave_res {
+            let (chunk_bytes, proof_hashes) = maybe_chunk
+                .ok_or_else(|| anyhow!("failed to fetch verified snapshot chunk {ci} over P2P"))?;
+            verify_snapshot_chunk(&manifest, ci, &chunk_bytes, &proof_hashes)?;
+            if let Some(ref mut f) = disk_file {
+                f.write_all(&chunk_bytes)?;
+            } else {
+                mem_buf.extend_from_slice(&chunk_bytes);
+            }
+        }
+        idx = wave_end;
+    }
+
+    let compressed = if let Some(ref p) = staged_path {
+        drop(disk_file);
+        std::fs::read(p)?
+    } else {
+        mem_buf
+    };
+    drop(staged_guard);
+    ensure!(
+        compressed.len() as u64 == manifest.total_bytes,
+        "reassembled snapshot length {} != manifest {}",
+        compressed.len(),
+        manifest.total_bytes
+    );
+
+    let raw_json =
+        decompress_fip108_deterministic_v1(&compressed, MAX_SNAPSHOT_UNCOMPRESSED_BYTES)?;
+    ensure!(
+        raw_json.len() as u64 == manifest.uncompressed_bytes,
+        "decompressed snapshot length {} != manifest {}",
+        raw_json.len(),
+        manifest.uncompressed_bytes
+    );
+    let snapshot: FullStateSnapshot = serde_json::from_slice(&raw_json)?;
+    node.hydrate_from_verified_snapshot(snapshot, manifest.checkpoint.clone())?;
+    if let Some(ref cert) = manifest.finality_cert {
+        let _ = record_sync_certificate(node, cert.clone());
+    }
+    Ok(manifest)
+}
+
+/// Cold-syncs a node over HTTP using `GET /sync/snapshot/manifest` and per-chunk
+/// `GET /sync/snapshot/chunk/{manifest_hex}/{idx}` with multi-peer selection & fallback (`[C-C2]`, `[C-H2]`, `[C-M3]`).
+pub async fn sync_chunked_snapshot_from_http(
+    node: &FortNode,
+    peer_urls: &[String],
+    trusted_validators: Option<&[Address]>,
+    min_quorum: usize,
+    staging_dir: Option<&Path>,
+) -> Result<ChunkedSnapshotManifest> {
+    ensure!(!peer_urls.is_empty(), "no HTTP sync peers configured");
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Full<bytes::Bytes>>();
+
+    // Query all peers and pick the highest verified ChunkedSnapshotManifest (`[C-H2]`)
+    let mut chosen: Option<(String, ChunkedSnapshotManifest)> = None;
+    for base in peer_urls {
+        let url = format!("{}/sync/snapshot/manifest", base.trim_end_matches('/'));
+        let req = match http::Request::builder()
+            .method(http::Method::GET)
+            .uri(&url)
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if let Ok(Ok(resp)) = tokio::time::timeout(PER_CHUNK_HTTP_TIMEOUT, client.request(req)).await
+        {
+            if !resp.status().is_success() {
+                continue;
+            }
+            use http_body_util::BodyExt;
+            if let Ok(Ok(col)) = tokio::time::timeout(
+                PER_CHUNK_HTTP_TIMEOUT,
+                http_body_util::Limited::new(resp.into_body(), 1024 * 1024).collect(),
+            )
+            .await
+            {
+                if let Ok(m) = serde_json::from_slice::<ChunkedSnapshotManifest>(&col.to_bytes()) {
+                    if m.verify(
+                        node.chain_id(),
+                        node.genesis_hash(),
+                        trusted_validators,
+                        min_quorum,
+                    )
+                    .is_ok()
+                        && chosen.as_ref().map(|(_, cur)| m.height > cur.height).unwrap_or(true)
+                    {
+                        chosen = Some((base.clone(), m));
+                    }
+                }
+            }
+        }
+    }
+    let (primary_base, manifest) =
+        chosen.ok_or_else(|| anyhow!("no HTTP peer served a verified FORTSS01 snapshot manifest"))?;
+    ensure!(
+        manifest.height > node.latest_height(),
+        "remote HTTP snapshot height {} does not advance beyond local height {}",
+        manifest.height,
+        node.latest_height()
+    );
+    let mh_hex = hex::encode(manifest.manifest_hash);
+    // [C-M3] Chunk JSON hex-encodes `chunk_bytes` (2x), so size limit scales with `2 * chunk_size + 64 KiB`!
+    let chunk_body_limit = (manifest.chunk_size as usize)
+        .saturating_mul(2)
+        .saturating_add(64 * 1024);
+
+    let mut ordered_peers: Vec<&String> = vec![&primary_base];
+    for p in peer_urls {
+        if p != &primary_base {
+            ordered_peers.push(p);
+        }
+    }
+
+    let mut staged_guard: Option<TempFileGuard> = None;
+    let mut staged_path: Option<PathBuf> = None;
+    let mut mem_buf: Vec<u8> = Vec::new();
+    let mut disk_file: Option<File> = if let Some(dir) = staging_dir {
+        std::fs::create_dir_all(dir)?;
+        let prefix = format!("staging-{}-{}", manifest.height, &mh_hex[..16]);
+        let (p, f) = create_unique_file(dir, &prefix, "fortss01")?;
+        staged_guard = Some(TempFileGuard::new(p.clone()));
+        staged_path = Some(p);
+        Some(f)
+    } else {
+        mem_buf.reserve(manifest.total_bytes as usize);
+        None
+    };
+
+    for ci in 0..manifest.chunk_count {
+        let mut fetched_chunk: Option<Vec<u8>> = None;
+        for base in &ordered_peers {
+            let url = format!("{}/sync/snapshot/chunk/{mh_hex}/{ci}", base.trim_end_matches('/'));
+            let Ok(req) = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(&url)
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
+            else {
+                continue;
+            };
+            let Ok(Ok(resp)) = tokio::time::timeout(PER_CHUNK_HTTP_TIMEOUT, client.request(req)).await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            use http_body_util::BodyExt;
+            let Ok(Ok(col)) = tokio::time::timeout(
+                PER_CHUNK_HTTP_TIMEOUT,
+                http_body_util::Limited::new(resp.into_body(), chunk_body_limit).collect(),
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok(payload) = serde_json::from_slice::<SnapshotChunkPayload>(&col.to_bytes()) else {
+                continue;
+            };
+            let Ok(chunk_bytes) = hex::decode(&payload.chunk_hex) else {
+                continue;
+            };
+            if verify_snapshot_chunk(&manifest, ci, &chunk_bytes, &payload.proof_hashes).is_ok() {
+                fetched_chunk = Some(chunk_bytes);
+                break;
+            }
+        }
+        let chunk_bytes = fetched_chunk
+            .ok_or_else(|| anyhow!("no HTTP peer served valid FORTSS01 snapshot chunk {ci}"))?;
+        if let Some(ref mut f) = disk_file {
+            f.write_all(&chunk_bytes)?;
+        } else {
+            mem_buf.extend_from_slice(&chunk_bytes);
+        }
+    }
+
+    let compressed = if let Some(ref p) = staged_path {
+        drop(disk_file);
+        std::fs::read(p)?
+    } else {
+        mem_buf
+    };
+    drop(staged_guard);
+    ensure!(
+        compressed.len() as u64 == manifest.total_bytes,
+        "reassembled HTTP snapshot length {} != manifest {}",
+        compressed.len(),
+        manifest.total_bytes
+    );
+    let raw_json =
+        decompress_fip108_deterministic_v1(&compressed, MAX_SNAPSHOT_UNCOMPRESSED_BYTES)?;
+    ensure!(
+        raw_json.len() as u64 == manifest.uncompressed_bytes,
+        "decompressed HTTP snapshot length {} != manifest {}",
+        raw_json.len(),
+        manifest.uncompressed_bytes
+    );
+    let snapshot: FullStateSnapshot = serde_json::from_slice(&raw_json)?;
+    node.hydrate_from_verified_snapshot(snapshot, manifest.checkpoint.clone())?;
+    if let Some(ref cert) = manifest.finality_cert {
+        let _ = record_sync_certificate(node, cert.clone());
+    }
+    Ok(manifest)
+}
+
+/// Backfills verified historical blocks (`FORTAR01`) AND `FinalityCertificate`s for `1..=tip_height`
+/// directly from connected `ML-KEM-768` P2P peers with ZERO S3 configuration!
+/// Walks backwards from `tip_height` down to `1` in bounded 32-block waves verifying exact
+/// `block_hash == expected_hash` with multi-peer fallback (`[C-H1]`).
+pub async fn backfill_history_and_certs_from_p2p(
+    node: &FortNode,
+    p2p: &P2pHandle,
+    tip_height: u64,
+    tip_block_hash: [u8; 32],
+) -> Result<(usize, usize)> {
+    if tip_height == 0 {
+        return Ok((0, 0));
+    }
+    const BACKFILL_WAVE_SIZE: usize = 32;
+    let mut cursor_h = tip_height;
+    let mut expected_hash = tip_block_hash;
+
+    while cursor_h >= 1 {
+        let wave_tip_hash = expected_hash;
+        let mut wave: Vec<crate::types::Block> = Vec::with_capacity(BACKFILL_WAVE_SIZE);
+        for _ in 0..BACKFILL_WAVE_SIZE {
+            if cursor_h == 0 {
+                break;
+            }
+            let blk = p2p
+                .request_block_matching(cursor_h, Some(expected_hash))
+                .await
+                .ok_or_else(|| {
+                    anyhow!(
+                        "no P2P peer served verified FORTAR01 block at height {cursor_h} matching {}",
+                        hex::encode(expected_hash)
+                    )
+                })?;
+            expected_hash = blk.header.parent_hash;
+            wave.push(blk);
+            cursor_h -= 1;
+        }
+        if wave.is_empty() {
+            break;
+        }
+        wave.reverse();
+        let expected_lowest = wave.first().unwrap().header.height;
+        let (lowest, lowest_parent) = node
+            .import_verified_history_blocks(wave, wave_tip_hash)
+            .ok_or_else(|| {
+                anyhow!("P2P backfilled wave ending at {} failed hash-chain verification", expected_lowest)
+            })?;
+        ensure!(
+            lowest == expected_lowest,
+            "P2P backfilled wave truncated: imported down to {lowest}, expected {expected_lowest}"
+        );
+        if lowest == 1 {
+            ensure!(
+                lowest_parent == [0u8; 32] || lowest_parent == node.genesis_hash(),
+                "height-1 backfilled block parent_hash does not link to genesis"
+            );
+        }
+    }
+    let imported_blocks = tip_height as usize;
+
+    let mut imported_certs = 0usize;
+    for h in 1..=tip_height {
+        if node.get_finality_certificate(h).is_some() {
+            continue;
+        }
+        if let Some(cert_bytes) = p2p
+            .request_finality_cert_checked(h, |raw| {
+                serde_json::from_slice::<FinalityCertificate>(raw)
+                    .ok()
+                    .is_some_and(|c| c.height == h && node.validate_historical_statement(&c).is_ok())
+            })
+            .await
+        {
+            let cert: FinalityCertificate = serde_json::from_slice(&cert_bytes)?;
+            if node.import_verified_finality_certificate(cert)? {
+                imported_certs += 1;
+            }
+        }
+    }
+    Ok((imported_blocks, imported_certs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bft_engine::BftEngineConfig;
+    use crate::node::NodeConfig;
+    use crate::p2p_net::{spawn_bft_p2p_runner, P2pConfig};
+    use crate::upgrade::ProtocolSchedule;
+    use fort_crypto::{PqKeypair, SigAlg};
+    use fort_state::{MemoryStateProvider, SqliteStateProvider};
+    use fort_vm::FortVm;
+
+    fn make_bft_node(kp: PqKeypair, roster: Vec<Address>, db_path: Option<&Path>) -> FortNode {
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.validator_key = kp;
+        cfg.trusted_validators = roster;
+        cfg.protocol_schedule = ProtocolSchedule::v10_bft_genesis();
+        cfg.slot_interval = Duration::from_millis(50);
+        let provider: Arc<dyn fort_state::StateProvider> = match db_path {
+            Some(p) => Arc::new(SqliteStateProvider::open(p).unwrap()),
+            None => Arc::new(MemoryStateProvider::new()),
+        };
+        FortNode::new(cfg, provider, FortVm::with_v9_defaults().unwrap())
+    }
+
+    #[tokio::test]
+    async fn zero_s3_cold_join_over_live_mlkem768_p2p_with_fortss01_and_fortar01() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort_fortss01_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let mut roster: Vec<Address> = kps.iter().map(|k| k.address()).collect();
+        roster.sort();
+
+        // Boot 4 BFT validators over live encrypted ML-KEM-768 TCP
+        let mut nodes = Vec::new();
+        let mut p2ps = Vec::new();
+        let mut addrs = Vec::new();
+        for (i, kp) in kps.iter().enumerate() {
+            let n = make_bft_node(kp.clone(), roster.clone(), None);
+            let mut cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+            cfg.validator_allowlist = Some(roster.clone());
+            cfg.allow_public_followers = true;
+            cfg.max_per_ip = 64;
+            let p = P2pHandle::start(n.clone(), cfg).await.unwrap();
+            // Attach pinned FORTSS01 snapshot responder with tiny 4 KiB chunks to exercise multi-chunk Merkle proofs!
+            let store = PinnedSnapshotStore::new(n.clone(), Some(dir.join(format!("snap-{i}"))), 4096, 1);
+            p.attach_snapshot_responder(store);
+            addrs.push(p.local_addr().to_string());
+            nodes.push(n);
+            p2ps.push(p);
+        }
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                let pi = p2ps[i].clone();
+                let target = addrs[j].clone();
+                tokio::spawn(async move {
+                    let _ = pi.connect_peer(target).await;
+                });
+            }
+        }
+        for _ in 0..60 {
+            if p2ps.iter().all(|p| p.validator_peer_count() == 3) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut runners = Vec::new();
+        for i in 0..4 {
+            runners.push(
+                spawn_bft_p2p_runner(
+                    nodes[i].clone(),
+                    p2ps[i].clone(),
+                    BftEngineConfig {
+                        slot_interval: Duration::from_millis(80),
+                        base_round_timeout: Duration::from_secs(6),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        for _ in 0..200 {
+            if nodes.iter().all(|n| n.latest_height() >= 3) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(nodes[0].latest_height() >= 3);
+
+        // Verify tamper detection on a FORTSS01 chunk proof AND manifest_sig directly!
+        let store0 = PinnedSnapshotStore::new(nodes[0].clone(), None, 4096, 1);
+        let m0 = store0.pin_now().unwrap();
+        m0.verify(nodes[0].chain_id(), nodes[0].genesis_hash(), Some(&roster), 3)
+            .unwrap();
+        // [C-C1] Zero min_quorum and tampered chunk metadata / manifest_sig MUST fail closed!
+        assert!(m0
+            .verify(nodes[0].chain_id(), nodes[0].genesis_hash(), Some(&roster), 0)
+            .is_err());
+        let mut tampered_m = m0.clone();
+        tampered_m.chunks_merkle_root[0] ^= 0xFF;
+        assert!(
+            tampered_m
+                .verify(nodes[0].chain_id(), nodes[0].genesis_hash(), Some(&roster), 3)
+                .is_err(),
+            "C-C1: mutating chunks_merkle_root must invalidate manifest_sig"
+        );
+        let (mut c0, pf0) = store0.get_chunk_bytes_and_proof(&m0.manifest_hash, 0).unwrap();
+        verify_snapshot_chunk(&m0, 0, &c0, &pf0).unwrap();
+        c0[0] ^= 0xFF;
+        assert!(
+            verify_snapshot_chunk(&m0, 0, &c0, &pf0).is_err(),
+            "tampered FORTSS01 snapshot chunk must fail FIP-113 Merkle verification"
+        );
+
+        // Now cold-join a 5th fresh SQLite-backed node with ZERO S3 config over public-follower P2P plane!
+        let cold_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let cold_node = make_bft_node(cold_kp, roster.clone(), Some(&dir.join("cold.sqlite")));
+        let mut cold_cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+        cold_cfg.validator_allowlist = Some(roster.clone());
+        cold_cfg.max_per_ip = 64;
+        let cold_p2p = P2pHandle::start(cold_node.clone(), cold_cfg).await.unwrap();
+        let cold_p2p_c = cold_p2p.clone();
+        let seed_addr = addrs[0].clone();
+        tokio::spawn(async move {
+            let _ = cold_p2p_c.connect_peer(seed_addr).await;
+        });
+        for _ in 0..60 {
+            if cold_p2p.peer_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Sync chunked FORTSS01 snapshot with strict 3-of-4 FinalityCertificate verification!
+        let synced_m = sync_chunked_snapshot_from_p2p(
+            &cold_node,
+            &cold_p2p,
+            Some(&roster),
+            3,
+            Some(&dir.join("staging")),
+        )
+        .await
+        .unwrap();
+        assert!(synced_m.height >= 3);
+        assert_eq!(cold_node.latest_height(), synced_m.height);
+        assert_eq!(cold_node.state_roots().unwrap(), synced_m.roots);
+
+        // Backfill raw FORTAR01 blocks + FinalityCertificates 1..=synced_m.height with ZERO S3!
+        let (blks, _certs) = backfill_history_and_certs_from_p2p(
+            &cold_node,
+            &cold_p2p,
+            synced_m.height,
+            synced_m.block_hash,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blks as u64, synced_m.height);
+        assert!(cold_node.is_history_complete());
+        let cidx = cold_node.provider().certificate_index().unwrap();
+        assert_eq!(cidx.first, Some(1));
+        assert_eq!(cidx.last, Some(synced_m.height));
+        assert_eq!(cidx.count, synced_m.height);
+
+        cold_p2p.shutdown();
+        for r in runners {
+            r.shutdown().await;
+        }
+        for p in p2ps {
+            p.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

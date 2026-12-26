@@ -139,9 +139,12 @@ impl FinalityCertificate {
         if self.chain_id != expected_chain_id { return Err("chain"); }
         if self.genesis_hash != expected_genesis { return Err("genesis"); }
         if min_quorum == 0 { return Err("zero_threshold"); }
+        // [C-M2] Cap attestation list size & reject duplicate signers before running expensive PQ verifies!
+        if self.attestations.len() > 256 { return Err("too_many_attestations"); }
         let trusted = trusted_validators.filter(|vs| !vs.is_empty());
         let mut distinct = HashSet::new();
         for att in &self.attestations {
+            if !distinct.insert(att.validator) { return Err("duplicate_signer"); }
             if att.height != self.height || att.block_hash != self.block_hash
                 || att.roots != self.roots || att.manifest_hash != self.manifest_hash
             {
@@ -155,7 +158,6 @@ impl FinalityCertificate {
             }
             if Address::from_pubkey(&att.pubkey) != att.validator { return Err("identity"); }
             if !att.verify(expected_chain_id, expected_genesis) { return Err("signature"); }
-            distinct.insert(att.validator);
         }
         if distinct.len() < min_quorum { return Err("insufficient_distinct_votes"); }
         Ok(())
@@ -230,15 +232,48 @@ pub async fn start_sync_server_with_upstream(
     max_connections: usize,
     upstream_leader_peers: Vec<String>,
 ) -> Result<SyncServerHandle> {
+    start_sync_server_internal(node, bind_addr, max_connections, upstream_leader_peers, false).await
+}
+
+/// Starts a strictly read-only history sync server for RPC nodes (`--role rpc --serve-history true`)
+/// exposing ONLY `/sync/healthz`, `/sync/archive/block/{h}`, `/sync/certificates`, and `/sync/certificates/index`
+/// with ZERO local signing (`PinnedSnapshotStore` / `/sync/checkpoint` / `/sync/tx` disabled, `[D-CRIT-03]`).
+pub async fn start_readonly_history_sync_server(
+    node: FortNode,
+    bind_addr: SocketAddr,
+    max_connections: usize,
+) -> Result<SyncServerHandle> {
+    start_sync_server_internal(node, bind_addr, max_connections, Vec::new(), true).await
+}
+
+async fn start_sync_server_internal(
+    node: FortNode,
+    bind_addr: SocketAddr,
+    max_connections: usize,
+    upstream_leader_peers: Vec<String>,
+    readonly_history_only: bool,
+) -> Result<SyncServerHandle> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let conn_sem = Arc::new(Semaphore::new(max_connections.max(16)));
     let snapshot_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SNAPSHOT_EXPORTS));
+    let pinned_snapshots = if readonly_history_only {
+        None
+    } else {
+        Some(crate::snapshot::PinnedSnapshotStore::new(
+            node.clone(),
+            None,
+            crate::snapshot::DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            10,
+        ))
+    };
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let upstream = Arc::new(upstream_leader_peers);
     // Opt-in isolated drill observation pipeline (`[A10]`): STRICTLY DISABLED by default on Chain 4080!
     let post_pipe: Option<Arc<crate::post_pipeline::PostAuditPipeline>> =
-        if std::env::var("FORT_ENABLE_POST_OBSERVATION").ok().as_deref() == Some("1") {
+        if !readonly_history_only
+            && std::env::var("FORT_ENABLE_POST_OBSERVATION").ok().as_deref() == Some("1")
+        {
             Some(Arc::new(crate::post_pipeline::PostAuditPipeline::start(
                 crate::post_pipeline::DEFAULT_MAX_QUEUE_ITEMS,
                 crate::post_pipeline::DEFAULT_MAX_QUEUE_BYTES,
@@ -268,6 +303,7 @@ pub async fn start_sync_server_with_upstream(
                     let up_c = upstream.clone();
                     let pipe_c = post_pipe.clone();
                     let snap_c = snapshot_sem.clone();
+                    let pin_c = pinned_snapshots.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let svc = service_fn(move |req: Request<Incoming>| {
@@ -275,7 +311,8 @@ pub async fn start_sync_server_with_upstream(
                             let up = up_c.clone();
                             let pipe = pipe_c.clone();
                             let snap = snap_c.clone();
-                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, peer, node, up, pipe, snap).await) }
+                            let pin = pin_c.clone();
+                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, peer, node, up, pipe, snap, pin, readonly_history_only).await) }
                         });
                         let mut builder = http1::Builder::new();
                         builder.timer(hyper_util::rt::TokioTimer::new());
@@ -328,10 +365,26 @@ async fn handle_sync_req(
     upstream_leader_peers: Arc<Vec<String>>,
     post_pipe: Option<Arc<crate::post_pipeline::PostAuditPipeline>>,
     snapshot_sem: Arc<Semaphore>,
+    pinned_snapshots: Option<Arc<crate::snapshot::PinnedSnapshotStore>>,
+    readonly_history_only: bool,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+
+    if readonly_history_only {
+        let allowed = method == Method::GET
+            && (path == "/sync/healthz"
+                || path.starts_with("/sync/archive/block/")
+                || path == "/sync/certificates"
+                || path == "/sync/certificates/index");
+        if !allowed {
+            return json_resp(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "endpoint disabled on read-only history server" }),
+            );
+        }
+    }
 
     if method == Method::GET && path == "/sync/healthz" {
         let signer = node.signer_status_summary().ok();
@@ -370,6 +423,114 @@ async fn handle_sync_req(
                 json!({ "error": e.to_string() }),
             ),
         };
+    }
+
+    // Peer-served raw FORTAR01 archived block (`v0.6.0`, zero S3 required, up to 64 MiB `ARCHIVE_LIMIT`).
+    // [C-H4 / C-H5 / C-L2] Strip exact prefix, gate on finalized height, and offload to `spawn_blocking` under semaphore!
+    if method == Method::GET {
+        if let Some(h_str) = path.strip_prefix("/sync/archive/block/") {
+            let Ok(height) = h_str.parse::<u64>() else {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid block height" }));
+            };
+            if height == 0 || height > node.finalized_height() {
+                return json_resp(StatusCode::NOT_FOUND, json!({ "error": "finalized block not found" }));
+            }
+            let Ok(_permit) = snapshot_sem.clone().try_acquire_owned() else {
+                return json_resp(StatusCode::TOO_MANY_REQUESTS, json!({ "error": "archive serve busy" }));
+            };
+            let node_c = node.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let block = node_c.get_block(height)?;
+                Some(crate::packed::encode_archive(block))
+            })
+            .await;
+            return match res {
+                Ok(Some(Ok(wire))) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/vnd.fortitude.archive-v1")
+                    .header("x-content-type-options", "nosniff")
+                    .body(Full::new(Bytes::from(wire)))
+                    .unwrap(),
+                Ok(None) => json_resp(StatusCode::NOT_FOUND, json!({ "error": "block not found" })),
+                Ok(Some(Err(e))) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e.to_string() }),
+                ),
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("archive task failed: {e}") }),
+                ),
+            };
+        }
+    }
+
+    // FIP-113 chunked Merkle-verified snapshot manifest (`FORTSS01`, `v0.6.0`).
+    if method == Method::GET && path == "/sync/snapshot/manifest" {
+        let Some(pin) = pinned_snapshots.clone() else {
+            return json_resp(StatusCode::FORBIDDEN, json!({ "error": "snapshots disabled" }));
+        };
+        let Ok(_permit) = snapshot_sem.clone().try_acquire_owned() else {
+            return json_resp(StatusCode::TOO_MANY_REQUESTS, json!({ "error": "snapshot export busy" }));
+        };
+        let res = tokio::task::spawn_blocking(move || pin.get_or_pin_latest()).await;
+        return match res {
+            Ok(Ok(manifest)) => json_resp(StatusCode::OK, manifest),
+            Ok(Err(e)) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": e.to_string() }),
+            ),
+            Err(e) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": format!("snapshot pin task failed: {e}") }),
+            ),
+        };
+    }
+
+    // FIP-113 individual snapshot chunk + Merkle inclusion proof (`GET /sync/snapshot/chunk/{manifest_hex}/{idx}`).
+    if method == Method::GET {
+        if let Some(rest) = path.strip_prefix("/sync/snapshot/chunk/") {
+            let Some(pin) = pinned_snapshots.clone() else {
+                return json_resp(StatusCode::FORBIDDEN, json!({ "error": "snapshots disabled" }));
+            };
+            let Some((mh_hex, idx_str)) = rest.split_once('/') else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "expected /sync/snapshot/chunk/<manifest_hex>/<idx>" }),
+                );
+            };
+            let Ok(mh_raw) = hex::decode(mh_hex) else {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid manifest hex" }));
+            };
+            let Ok(mh): std::result::Result<[u8; 32], _> = mh_raw.try_into() else {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "manifest hash must be 32 bytes" }));
+            };
+            let Ok(idx) = idx_str.parse::<u32>() else {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid chunk index" }));
+            };
+            let Ok(_permit) = snapshot_sem.clone().try_acquire_owned() else {
+                return json_resp(StatusCode::TOO_MANY_REQUESTS, json!({ "error": "snapshot chunk serve busy" }));
+            };
+            let res = tokio::task::spawn_blocking(move || pin.get_chunk_bytes_and_proof(&mh, idx)).await;
+            return match res {
+                Ok(Some((chunk_bytes, proof_hashes))) => json_resp(
+                    StatusCode::OK,
+                    crate::snapshot::SnapshotChunkPayload {
+                        manifest_hash: mh,
+                        chunk_index: idx,
+                        chunk_hex: hex::encode(chunk_bytes),
+                        proof_hashes,
+                    },
+                ),
+                Ok(None) => json_resp(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": "snapshot manifest or chunk not found" }),
+                ),
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("snapshot chunk task failed: {e}") }),
+                ),
+            };
+        }
     }
 
     if method == Method::GET && path == "/sync/delta" {
@@ -1347,10 +1508,21 @@ async fn sync_historical_certificates_from_peers(node: &FortNode, peer_urls: &[S
 /// A follower may follow one configured producer for state transfer. That
 /// permission does not turn the producer's vote into a finality certificate.
 pub fn record_sync_certificate(node: &FortNode, cert: FinalityCertificate) -> Result<()> {
-    if node.trusted_validators().len() >= 3 {
-        match cert.check_quorum(node.chain_id(), node.genesis_hash(), Some(node.trusted_validators()), 2) {
+    // [C-C1 / A-H04] Always verify quorum when a pinned roster exists (including N=1 where min_q == 1),
+    // using active non-excluded committee for V10+ BFT heights!
+    if !node.trusted_validators().is_empty() {
+        let min_q = node.quorum_threshold_for_height(cert.height).max(1);
+        let roster: Vec<Address> = if node
+            .active_protocol_params(cert.height)
+            .enable_bft_consensus()
+        {
+            node.active_committee()
+        } else {
+            node.trusted_validators().to_vec()
+        };
+        match cert.check_quorum(node.chain_id(), node.genesis_hash(), Some(&roster), min_q) {
             Ok(()) => (),
-            Err("insufficient_distinct_votes") => return Ok(()),
+            Err("insufficient_distinct_votes") if min_q >= 2 => return Ok(()),
             Err(reason) => bail!("invalid sync certificate: {reason}"),
         }
     }
@@ -1457,7 +1629,9 @@ pub async fn bootstrap_from_quorum_with_archive(
 ) -> Result<StateCheckpoint> {
     let poll_started = std::time::Instant::now();
     let observe = |checkpoint: &StateCheckpoint| {
-        if min_quorum >= 2 && node.trusted_validators().len() == 3
+        let req_q = node.quorum_threshold_for_height(checkpoint.height);
+        if min_quorum >= req_q
+            && !node.trusted_validators().is_empty()
             && trusted_validators == Some(node.trusted_validators())
         {
             node.observe_rpc_quorum(checkpoint, poll_started);

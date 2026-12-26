@@ -1,10 +1,19 @@
 {
-  "version": "0.5.4",
+  "version": "0.6.0",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
-    "active_protocol_version": 9,
-    "protocol_version": 9,
+    "active_protocol_version": 10,
+    "protocol_version": 10,
+    "consensus_mode": "bft",
+    "validator_count": 4,
+    "quorum_threshold": 3,
+    "trusted_validators": [
+      "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+      "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
+      "fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk",
+      "fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd"
+    ],
     "shielded_only": true,
     "shielded_proposer_tips": true,
     "allow_fee_sponsorship": false,
@@ -14,62 +23,61 @@
     "koala_compact2_seal_verifier_id": "e0f9382a262f21d8e633bb8761c42b5fa48b69ff3cccb8d13d05d433777d8586",
     "fort_zk_wasm_sha256": "6f0ee89cf20bda1eeee5a9a0f363d67cedede4f4eeb02cf80f32fd39a9c24a51",
     "fort_zk_wasm_bytes": 1922845,
-    "v8_activated_at_height": 1,
-    "v9_activated_at_height": 10,
+    "v10_bft_activated_at_height": 1,
     "fip114_level2_active": true,
     "fip114_l2_descriptor_bytes": 556,
     "fip114_l2_max_proof_bytes": 196608,
     "fip114_l2_verify_per_weight_fuel": 15000,
     "fip114_l2_vk_cache_cap": 64,
-    "proof_network_target_protocol_version": 10,
-    "archive_prefix": "testnet-v0.5.1",
+    "proof_network_target_protocol_version": 12,
+    "archive_prefix": "testnet-v0.6.0",
     "live_tfrc20": {
       "address": "fort1fa6hrevkgns0cdpfhy9jq8saw66wve3mhyncqlwcfler39r38rjsmv87q0",
       "interface_id": "0xb03c3088",
       "size_bytes": 18960,
-      "code_hash": "35c710215f6f55bf8573c1dec336fe3f24d333c2c765267edbc23c4c33132f66"
+      "code_hash": "35c710215f6f55bf8573c1dec336fe3f24d333c2c765267edbc23c4c33132f66",
+      "deploy_tx": "3f53b3b9846f451c4d35f199008088cb4e5404b105376fa2c82f1f5975d3e2ba",
+      "init_tx": "a1b740d0513971a2412c46a1a4326137a45216dbd80bd49542e0c43e4ae3fbbe",
+      "configure_faucet_tx": "547b753b1d985028992a0bd79469461c7a58739a4b26af2004686352c006f1ac"
     },
     "live_private_frc_deployments": {
       "FRC34": {
-        "address": "fort1rdysmcncms7pgru4uj7xtnl9hy4gs7h82p4va2z3kgldysmdc8zsa7ctfu",
+        "address": "fort1fu3yqgffr2puun0emvrups8jmdj4fan9ratqg4vz6js3fgc0q65skg89ds",
         "interface_id": "0x8aca7b37",
-        "deploy_tx": "677f1807360594ff3a65bc88188a7bdf360d89c722c5074f194f2dec2f0e921a",
-        "mint_tx": "a651d6c6e7af62a1cba09ff9786e1df74637175bdc0a5f81bb5e1e5297dfbae2",
-        "transfer_tx": "25d3c1b4c521448e9ac3da7b3e3fe781b7768b4a91038cd6d43eccee2921c218",
-        "map_create_tx": "e76d7095faf1b6d0de20f65db31031c1677cb95f7772b8cb033d9b1e43d25f21",
-        "map_update_tx": "93ffcd96a40cc5ea872b8cf8130b6565f12abf6753d2404db51dce4406277324"
+        "size_bytes": 28473,
+        "deploy_tx": "741b7653de0e8a62d74c9ca2183e4ee473c7ae8a5c0cd52cb0cc7571f467aba0",
+        "block_height": 292
       },
       "FRC734": {
-        "address": "fort13cnh02mcd66xasda64ukutr2m7r2dmvn2km4v4xzs5dj5ve9cduqnh32x0",
+        "address": "fort16pdd4mgk9499httx9urzch7dujtf0l9n5w9h87e5td47efx4hzksytgmsm",
         "interface_id": "0x08239655",
-        "deploy_tx": "405719331dbb8f882046b97218e949c7fc7f2fd3e15732c9fd74ccbaf7581ae2",
-        "mint_tx": "d12e0348564431bf95c96c44f212d0f793589b49c14f90f9bd92874529782ddf",
-        "transfer_tx": "45b36912e9af015a1a81ab24d3a46a57f99a42444b837792ed807371421b5ed9"
+        "size_bytes": 22970,
+        "deploy_tx": "93c0b8b049ed58c710a5f3ed5b7c2fbf6296a3b872f4fcb069c265d4f08f09d5",
+        "block_height": 325
       },
       "FRC3455": {
-        "address": "fort1gnds353ac5gc4v52yzjawge37a5dedaez9xg6f6ua0yxp3kc3hrq3pny5n",
+        "address": "fort15mz32jwh5kuserh3d5ulp7kna2c432au4y8wz7hwr933p7gg0xzstk9y34",
         "interface_id": "0x3460c4e6",
-        "deploy_tx": "62915dbf80d1ef8059da9e678230a4511cefced220f036617c8148640354706d",
-        "batch2_transfer_tx": "e9fced0c313a27130027951a383287fa53e3476b2d6dfd21dd611a3d2b085296"
+        "size_bytes": 27170,
+        "deploy_tx": "d4be7722c71a9b6f0da4dcd112c7fca4750f400bc6cfba3c38e94860f7831690",
+        "block_height": 357
       },
       "FRC2634": {
-        "address": "fort1ytdfzzy4u9m6lftsvlzf2xfmwjcpu8v995q84dz6f6xezsn0tr0qkfsger",
+        "address": "fort1de8j420pyy29hww5p4aexf4mamlqlmq79jps9rf6rm953w5en9gsl9tl68",
         "interface_id": "0xccd20671",
-        "deploy_tx": "c6b00355e83f94cd02ceeb153f1ec839e499af186a084ec4eafa832a273d9c0c",
-        "permit_tx": "6dd43d3c6256d1c91e224985e0742e724cd3ac9cf2fae51fa686b18ddaaa7284",
-        "consume_tx": "42a470ea4d7fd0f09cdc1f8017c7706c51eeba37178381793d588997b26d2439"
+        "size_bytes": 20082,
+        "deploy_tx": "b00dc111f9484de69ebf2d848dac5bf8bda1d26f5940f6d2cb6f5165803a9ad4",
+        "block_height": 389
       },
       "FRC4634": {
-        "address": "fort13act576hug2c3fluhc0y55jce2qszeqyuncd20dsyjmznfs6ef2ssdyefw",
+        "address": "fort1qztyvey4z00jn60wkqedx6503ghxfly2et06nunegr6ml474dknq59py7x",
         "interface_id": "0x9d48c77a",
-        "deploy_tx": "00dfcbc5e2e3377a091aecc5e3e01d2a60cf76e3fb0391088f1550a509aafe8b",
-        "deposit_tx": "ec9b3c8fd5d7b5b7e230a8299d69aada6683768bfdd6b801561417e6247b9ca1",
-        "yield_tx": "1c9c47a8e364737fae017c224c60d2a3f5b46d739c2ac58a89b489788ad17820",
-        "redeem_tx": "678510d06b3d59243380ec43dfc020291f921f0fb66771ed2f530d71295572f6",
-        "claim_tx": "f2db68ae44e6bec7bddee735b5b92ea960c2c8a26937ff65099cde7062223071"
+        "size_bytes": 30472,
+        "deploy_tx": "f9fad52199bed35bccef0e3519186b7ab8ed6e428fc950985180e3163d7d9043",
+        "block_height": 423
       }
     },
-    "note": "Live Chain 4314 runs Protocol V9 (v0.5.3–v0.5.4, upgraded in-place over Protocol V8 blocks 1..=9 at height 10 via >= 2/3 supermajority signaling [3-of-3 trusted validators signalled on Chain 4314] on testnet-v0.5.1, preserving genesis 79c5bed5...51cd): native KoalaBear + Poseidon2-16 FRI ZK-STARKs, FIP-114 Level 1 & Level 2 (Fip114L2Air programmable circuits, verifier_id = SHA3-256('fort:fip114:l2:verifier:v1:' || FTL2DS01), 15,000 fuel/proof_weight, 64-entry VK cache, Forlica shielded mapping, and live zero-address-exposure private FRC-34/734/3455/2634/4634 contracts), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. Block-level Proof Network batch_seal activation is decoupled to Protocol V10 (v1.1); draft FIP-103 fee sponsorship and v2.0 (V11) storage-proof voting remain inactive; independent external cryptographic and contract audits remain mandatory before mainnet v1.0.0."
+    "note": "Live Chain 4314 runs Protocol V10 Multi-Operator BFT (v0.6.0, clean 4-validator multi-AZ committee across eu-west-2a/b/c, strict 3-of-4 quorum, certificates_complete: true from Block 1, live ML-KEM-768 + ML-DSA-65 encrypted TCP P2P mesh, FIP-113 FORTSS01 chunked Merkle snapshots & peer-served FORTAR01 history, pure-Rust SigV4 optional S3, Prometheus /metrics): native KoalaBear + Poseidon2-16 FRI ZK-STARKs, FIP-114 Level 1 & Level 2 (Fip114L2Air programmable circuits, verifier_id = SHA3-256('fort:fip114:l2:verifier:v1:' || FTL2DS01), 15,000 fuel/proof_weight, 64-entry VK cache, Forlica shielded mapping, and live zero-address-exposure private FRC-34/734/3455/2634/4634 contracts), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. v0.7.0 (Protocol V11) targets FIP-101/104/100/1559 genesis economics, FIP-114 L2 ring-buffer rollover, Honeypot FRC-34, FIP-115 shielded contract custody & FIP-134 decentralised service settlement. Block-level Proof Network batch_seal activation is decoupled to Protocol V12 (v1.1); draft FIP-103 fee sponsorship and v2.0 (V13) storage-proof voting remain inactive; independent external cryptographic, BFT, and contract audits remain mandatory before mainnet v1.0.0."
   },
   "v6_chain_4080_vectors": {
     "chain_id": 4080,

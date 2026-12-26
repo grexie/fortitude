@@ -10,14 +10,18 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use hmac::{Hmac, Mac};
-use http::{Method, Request};
+use http::{Method, Request, Response};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -35,7 +39,7 @@ impl BlockArchiver for NoopArchiver {
 }
 
 /// Configuration for archiving historical Fortitude blocks to a public Requester-Pays S3 bucket.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3ArchiveConfig {
     pub bucket: String,
     pub region: String,
@@ -47,6 +51,96 @@ pub struct S3ArchiveConfig {
     pub session_token: Option<String>,
     /// Sends `x-amz-request-payer: requester` on bucket requests.
     pub requester_pays: bool,
+}
+
+impl std::fmt::Debug for S3ArchiveConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3ArchiveConfig")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("endpoint_override", &self.endpoint_override)
+            .field("prefix", &self.prefix)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("requester_pays", &self.requester_pays)
+            .finish()
+    }
+}
+
+/// RFC 3986 URI path-segment encoder for AWS SigV4 canonical URIs (`[C-H6]`).
+fn uri_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Strips sensitive headers/CanonicalRequest echoed inside S3 XML errors, returning only `<Code>` and `<Message>` (`[C-H8]`).
+fn sanitize_s3_error_xml(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let extract = |tag: &str| -> Option<String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let s = text.find(&open)? + open.len();
+        let e = text[s..].find(&close)? + s;
+        let val = text[s..e].trim();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val.chars().take(128).collect())
+        }
+    };
+    match (extract("Code"), extract("Message")) {
+        (Some(c), Some(m)) => format!("{c}: {m}"),
+        (Some(c), None) => c,
+        (None, Some(m)) => m,
+        (None, None) => "S3 error (body redacted)".to_string(),
+    }
+}
+
+/// Parses an AWS ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into an `Instant` (`[C-H7]`).
+fn parse_iso8601_expiration(s: &str) -> Option<Instant> {
+    let clean = s.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = clean.split_once('T')?;
+    let mut d_it = date_part.split('-');
+    let year: i64 = d_it.next()?.parse().ok()?;
+    let month: i64 = d_it.next()?.parse().ok()?;
+    let day: i64 = d_it.next()?.parse().ok()?;
+    let mut t_it = time_part.split(':');
+    let hour: u64 = t_it.next()?.parse().ok()?;
+    let min: u64 = t_it.next()?.parse().ok()?;
+    let sec_str = t_it.next()?.split('.').next()?;
+    let sec: u64 = sec_str.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant inverse UTC calendar -> Unix seconds
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (if month > 2 { month - 3 } else { month + 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let exp_secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let remaining = exp_secs.saturating_sub(now_secs);
+    Some(Instant::now() + Duration::from_secs(remaining))
 }
 
 impl S3ArchiveConfig {
@@ -82,32 +176,63 @@ impl S3ArchiveConfig {
     /// prefix so conflicting producers never overwrite each other's archived blocks (`[P1-13]`).
     pub fn block_object_key(&self, chain_id: u64, height: u64, block_hash: &[u8; 32]) -> String {
         let hash8 = hex::encode(&block_hash[..4]);
-        format!(
-            "{}/blocks/{chain_id}/{height:012}-{hash8}.block.json.gz",
-            self.prefix.trim_matches('/')
-        )
+        let p = self.prefix.trim_matches('/');
+        if p.is_empty() {
+            format!("blocks/{chain_id}/{height:012}-{hash8}.block.json.gz")
+        } else {
+            format!("{p}/blocks/{chain_id}/{height:012}-{hash8}.block.json.gz")
+        }
     }
 
     pub fn header_object_key(&self, chain_id: u64, height: u64, block_hash: &[u8; 32]) -> String {
         let hash8 = hex::encode(&block_hash[..4]);
-        format!(
-            "{}/headers/{chain_id}/{height:012}-{hash8}.header.json",
-            self.prefix.trim_matches('/')
-        )
+        let p = self.prefix.trim_matches('/');
+        if p.is_empty() {
+            format!("headers/{chain_id}/{height:012}-{hash8}.header.json")
+        } else {
+            format!("{p}/headers/{chain_id}/{height:012}-{hash8}.header.json")
+        }
     }
 
-    fn host_and_url(&self, key: &str) -> (String, String) {
+    /// Resolves `(connect_host_port, signed_host_header, canonical_uri, use_tls)` cleanly via
+    /// `http::Uri` supporting IPv6, custom base paths, RFC 3986 path encoding, and default port stripping (`[C-H6]`).
+    fn resolve_endpoint(&self, key: &str) -> Result<(String, u16, String, String, bool)> {
+        let clean_key = key.trim_start_matches('/');
         if let Some(ref ep) = self.endpoint_override {
-            let trimmed = ep.trim_end_matches('/');
-            let host = trimmed
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .to_string();
-            return (host, format!("{trimmed}/{}/{key}", self.bucket));
+            let uri: http::Uri = ep
+                .trim_end_matches('/')
+                .parse()
+                .map_err(|e| anyhow!("invalid S3 endpoint_override '{ep}': {e}"))?;
+            let scheme = uri.scheme_str().unwrap_or("https");
+            let use_tls = match scheme {
+                "https" => true,
+                "http" => false,
+                other => bail!("unsupported S3 endpoint scheme '{other}'"),
+            };
+            let auth = uri
+                .authority()
+                .ok_or_else(|| anyhow!("S3 endpoint_override missing host authority"))?;
+            let host_only = auth.host().to_string();
+            let default_port = if use_tls { 443u16 } else { 80u16 };
+            let port = auth.port_u16().unwrap_or(default_port);
+            let signed_host = if port == default_port {
+                host_only.clone()
+            } else {
+                format!("{host_only}:{port}")
+            };
+            let base_path = uri.path().trim_matches('/');
+            let raw_path = if base_path.is_empty() {
+                format!("/{}/{}", self.bucket, clean_key)
+            } else {
+                format!("/{}/{}/{}", base_path, self.bucket, clean_key)
+            };
+            let canonical_uri = uri_encode_path(&raw_path);
+            let connect_host = host_only.trim_start_matches('[').trim_end_matches(']').to_string();
+            return Ok((connect_host, port, signed_host, canonical_uri, use_tls));
         }
         let host = format!("{}.s3.{}.amazonaws.com", self.bucket, self.region);
-        let url = format!("https://{host}/{key}");
-        (host, url)
+        let canonical_uri = uri_encode_path(&format!("/{clean_key}"));
+        Ok((host.clone(), 443, host, canonical_uri, true))
     }
 }
 
@@ -293,6 +418,326 @@ fn utc_amz_timestamps() -> (String, String) {
     (amz_date, date_stamp)
 }
 
+/// Resolved temporary or static AWS SigV4 credentials (`v0.6.0` pure-Rust S3 transport).
+#[derive(Clone)]
+struct ResolvedAwsCreds {
+    access_key_id: String,
+    secret_access_key: String,
+    session_token: Option<String>,
+    expires_at: Option<Instant>,
+}
+
+impl std::fmt::Debug for ResolvedAwsCreds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAwsCreds")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+enum IamCredCacheEntry {
+    Valid(ResolvedAwsCreds),
+    UnavailableUntil(Instant),
+}
+
+static CACHED_IAM_CREDS: OnceLock<Mutex<Option<IamCredCacheEntry>>> = OnceLock::new();
+static S3_TLS_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+
+fn invalidate_cached_iam_creds() {
+    if let Some(m) = CACHED_IAM_CREDS.get() {
+        *m.lock().unwrap() = None;
+    }
+}
+
+fn s3_tls_connector() -> Result<TlsConnector> {
+    if let Some(c) = S3_TLS_CONNECTOR.get() {
+        return Ok(c.clone());
+    }
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let conn = TlsConnector::from(Arc::new(cfg));
+    let _ = S3_TLS_CONNECTOR.set(conn.clone());
+    Ok(conn)
+}
+
+async fn send_http1_plain(host: &str, port: u16, req: Request<Full<Bytes>>) -> Result<Response<Incoming>> {
+    let stream = TcpStream::connect((host, port)).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender.send_request(req).await?)
+}
+
+async fn send_s3_request_direct(
+    connect_host: &str,
+    port: u16,
+    use_tls: bool,
+    req: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>> {
+    let stream = TcpStream::connect((connect_host, port)).await?;
+    if use_tls {
+        let connector = s3_tls_connector()?;
+        let server_name = ServerName::try_from(connect_host.to_string())
+            .map_err(|_| anyhow!("invalid S3 TLS server name '{connect_host}'"))?;
+        let tls_stream = connector.connect(server_name, stream).await?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender.send_request(req).await?)
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender.send_request(req).await?)
+    }
+}
+
+/// Validates that an ECS/IMDS metadata credential URI is strictly `http` to loopback or `169.254.170.2` (`[C-M1]`).
+fn parse_safe_metadata_uri(full_uri: &str) -> Option<(String, u16, String, String)> {
+    let uri: http::Uri = full_uri.parse().ok()?;
+    if uri.scheme_str()? != "http" {
+        return None;
+    }
+    let auth = uri.authority()?;
+    let host_raw = auth.host();
+    let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let allowed = if host_unbracketed.eq_ignore_ascii_case("localhost") {
+        true
+    } else if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        ip.is_loopback() || ip == std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 170, 2))
+    } else {
+        false
+    };
+    if !allowed {
+        return None;
+    }
+    let port = auth.port_u16().unwrap_or(80);
+    let host_hdr = if port == 80 {
+        host_raw.to_string()
+    } else {
+        format!("{host_raw}:{port}")
+    };
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    Some((host_unbracketed.to_string(), port, host_hdr, path_and_query))
+}
+
+fn is_valid_imds_token_or_role(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'\\'))
+}
+
+/// Resolves AWS credentials in strict priority order:
+/// 1. Explicit `S3ArchiveConfig` keys (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`)
+/// 2. ECS Task IAM Role (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` / `FULL_URI`, SSRF-checked)
+/// 3. EC2 IMDSv2 (`169.254.169.254` session token + role credentials, negatively cached on absence)
+/// 4. `None` (unsigned anonymous GET for public buckets)
+async fn resolve_aws_credentials(cfg: &S3ArchiveConfig) -> Result<Option<ResolvedAwsCreds>> {
+    if !cfg.access_key_id.is_empty() && !cfg.secret_access_key.is_empty() {
+        return Ok(Some(ResolvedAwsCreds {
+            access_key_id: cfg.access_key_id.clone(),
+            secret_access_key: cfg.secret_access_key.clone(),
+            session_token: cfg.session_token.clone(),
+            expires_at: None,
+        }));
+    }
+    let cache = CACHED_IAM_CREDS.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap();
+        match guard.as_ref() {
+            Some(IamCredCacheEntry::Valid(cached)) => {
+                if cached
+                    .expires_at
+                    .map(|exp| Instant::now() + Duration::from_secs(60) < exp)
+                    .unwrap_or(true)
+                {
+                    return Ok(Some(cached.clone()));
+                }
+            }
+            Some(IamCredCacheEntry::UnavailableUntil(until)) if Instant::now() < *until => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+
+    let parse_creds_json = |bytes: &[u8]| -> Option<ResolvedAwsCreds> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let ak = v.get("AccessKeyId")?.as_str()?.to_string();
+        let sk = v.get("SecretAccessKey")?.as_str()?.to_string();
+        let tok = v.get("Token").and_then(|x| x.as_str()).map(String::from);
+        let expires_at = v
+            .get("Expiration")
+            .and_then(|x| x.as_str())
+            .and_then(parse_iso8601_expiration)
+            .or_else(|| Some(Instant::now() + Duration::from_secs(300)));
+        Some(ResolvedAwsCreds {
+            access_key_id: ak,
+            secret_access_key: sk,
+            session_token: tok,
+            expires_at,
+        })
+    };
+
+    // 1. ECS Task IAM Role (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `FULL_URI`)
+    if let Ok(rel) = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+        if rel.starts_with('/') && !rel.contains('\r') && !rel.contains('\n') {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(&rel)
+                .header("host", "169.254.170.2")
+                .header("connection", "close")
+                .body(Full::new(Bytes::new()))?;
+            let fetched = tokio::time::timeout(Duration::from_secs(3), async {
+                let resp = send_http1_plain("169.254.170.2", 80, req).await?;
+                if !resp.status().is_success() {
+                    bail!("ECS metadata status {}", resp.status());
+                }
+                let col = Limited::new(resp.into_body(), 64 * 1024)
+                    .collect()
+                    .await
+                    .map_err(|_| anyhow!("ECS metadata body error"))?;
+                Ok::<_, anyhow::Error>(col.to_bytes())
+            })
+            .await;
+            if let Ok(Ok(bytes)) = fetched {
+                if let Some(creds) = parse_creds_json(&bytes) {
+                    *cache.lock().unwrap() = Some(IamCredCacheEntry::Valid(creds.clone()));
+                    return Ok(Some(creds));
+                }
+            }
+        }
+    } else if let Ok(full_uri) = std::env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
+        if let Some((host, port, host_hdr, path_q)) = parse_safe_metadata_uri(&full_uri) {
+            let mut builder = Request::builder()
+                .method(Method::GET)
+                .uri(&path_q)
+                .header("host", &host_hdr)
+                .header("connection", "close");
+            if let Ok(auth) = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN") {
+                builder = builder.header("authorization", auth);
+            }
+            if let Ok(req) = builder.body(Full::new(Bytes::new())) {
+                let fetched = tokio::time::timeout(Duration::from_secs(3), async {
+                    let resp = send_http1_plain(&host, port, req).await?;
+                    if !resp.status().is_success() {
+                        bail!("ECS full URI status {}", resp.status());
+                    }
+                    let col = Limited::new(resp.into_body(), 64 * 1024)
+                        .collect()
+                        .await
+                        .map_err(|_| anyhow!("ECS full URI body error"))?;
+                    Ok::<_, anyhow::Error>(col.to_bytes())
+                })
+                .await;
+                if let Ok(Ok(bytes)) = fetched {
+                    if let Some(creds) = parse_creds_json(&bytes) {
+                        *cache.lock().unwrap() = Some(IamCredCacheEntry::Valid(creds.clone()));
+                        return Ok(Some(creds));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. EC2 IMDSv2 (`169.254.169.254` token + security-credentials — all reads bounded by timeouts!)
+    let imds_result = tokio::time::timeout(Duration::from_secs(3), async {
+        let tok_req = Request::builder()
+            .method(Method::PUT)
+            .uri("/latest/api/token")
+            .header("host", "169.254.169.254")
+            .header("x-aws-ec2-metadata-token-ttl-seconds", "21600")
+            .header("connection", "close")
+            .body(Full::new(Bytes::new()))?;
+        let tok_resp = send_http1_plain("169.254.169.254", 80, tok_req).await?;
+        if !tok_resp.status().is_success() {
+            bail!("IMDSv2 token HTTP {}", tok_resp.status());
+        }
+        let tok_col = Limited::new(tok_resp.into_body(), 4096)
+            .collect()
+            .await
+            .map_err(|_| anyhow!("IMDSv2 token read failed"))?;
+        let imds_tok = String::from_utf8_lossy(&tok_col.to_bytes()).trim().to_string();
+        if !is_valid_imds_token_or_role(&imds_tok) {
+            bail!("invalid IMDSv2 token characters");
+        }
+        let role_req = Request::builder()
+            .method(Method::GET)
+            .uri("/latest/meta-data/iam/security-credentials/")
+            .header("host", "169.254.169.254")
+            .header("x-aws-ec2-metadata-token", &imds_tok)
+            .header("connection", "close")
+            .body(Full::new(Bytes::new()))?;
+        let role_resp = send_http1_plain("169.254.169.254", 80, role_req).await?;
+        if !role_resp.status().is_success() {
+            bail!("IMDSv2 role list HTTP {}", role_resp.status());
+        }
+        let role_col = Limited::new(role_resp.into_body(), 4096)
+            .collect()
+            .await
+            .map_err(|_| anyhow!("IMDSv2 role read failed"))?;
+        let role_name = String::from_utf8_lossy(&role_col.to_bytes())
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !is_valid_imds_token_or_role(&role_name) {
+            bail!("invalid IMDSv2 role name");
+        }
+        let cred_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/latest/meta-data/iam/security-credentials/{role_name}"))
+            .header("host", "169.254.169.254")
+            .header("x-aws-ec2-metadata-token", &imds_tok)
+            .header("connection", "close")
+            .body(Full::new(Bytes::new()))?;
+        let cred_resp = send_http1_plain("169.254.169.254", 80, cred_req).await?;
+        if !cred_resp.status().is_success() {
+            bail!("IMDSv2 creds HTTP {}", cred_resp.status());
+        }
+        let cred_col = Limited::new(cred_resp.into_body(), 64 * 1024)
+            .collect()
+            .await
+            .map_err(|_| anyhow!("IMDSv2 creds read failed"))?;
+        Ok::<_, anyhow::Error>(cred_col.to_bytes())
+    })
+    .await;
+
+    if let Ok(Ok(bytes)) = imds_result {
+        if let Some(creds) = parse_creds_json(&bytes) {
+            *cache.lock().unwrap() = Some(IamCredCacheEntry::Valid(creds.clone()));
+            return Ok(Some(creds));
+        }
+    }
+
+    // [C-H7] Negatively cache absent IMDS for 60s so non-AWS environments don't burn 3s per call!
+    *cache.lock().unwrap() = Some(IamCredCacheEntry::UnavailableUntil(
+        Instant::now() + Duration::from_secs(60),
+    ));
+    Ok(None)
+}
+
 /// Builds an AWS SigV4 signed HTTP request (`PUT` or `GET`) for S3 with optional Requester-Pays header.
 pub fn build_sigv4_s3_request(
     cfg: &S3ArchiveConfig,
@@ -301,12 +746,20 @@ pub fn build_sigv4_s3_request(
     content_type: Option<&str>,
     body: Vec<u8>,
 ) -> Result<Request<Full<Bytes>>> {
-    let (host, url) = cfg.host_and_url(key);
-    let canonical_uri = if cfg.endpoint_override.is_some() {
-        format!("/{}/{key}", cfg.bucket)
-    } else {
-        format!("/{key}")
-    };
+    build_sigv4_s3_request_ex(cfg, method, key, content_type, None, None, body)
+}
+
+/// Extended AWS SigV4 request builder supporting optional `Range` and `Content-Encoding` headers (`v0.6.0`).
+pub fn build_sigv4_s3_request_ex(
+    cfg: &S3ArchiveConfig,
+    method: Method,
+    key: &str,
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+    range: Option<&str>,
+    body: Vec<u8>,
+) -> Result<Request<Full<Bytes>>> {
+    let (_connect_host, _port, host, canonical_uri, _use_tls) = cfg.resolve_endpoint(key)?;
     let payload_hash = sha256_hex(&body);
     let (amz_date, date_stamp) = utc_amz_timestamps();
 
@@ -315,6 +768,15 @@ pub fn build_sigv4_s3_request(
         ("x-amz-content-sha256", payload_hash.clone()),
         ("x-amz-date", amz_date.clone()),
     ];
+    if let Some(ct) = content_type {
+        headers.push(("content-type", ct.trim().to_string()));
+    }
+    if let Some(ce) = content_encoding {
+        headers.push(("content-encoding", ce.trim().to_string()));
+    }
+    if let Some(r) = range {
+        headers.push(("range", r.trim().to_string()));
+    }
     if cfg.requester_pays {
         headers.push(("x-amz-request-payer", "requester".to_string()));
     }
@@ -363,11 +825,15 @@ pub fn build_sigv4_s3_request(
 
     let mut req = Request::builder()
         .method(method)
-        .uri(&url)
+        .uri(&canonical_uri)
         .header("host", &host)
+        .header("connection", "close")
         .header("x-amz-content-sha256", &payload_hash)
         .header("x-amz-date", &amz_date)
         .header("authorization", &authorization);
+    if let Some(r) = range {
+        req = req.header("range", r);
+    }
     if cfg.requester_pays {
         req = req.header("x-amz-request-payer", "requester");
     }
@@ -377,7 +843,23 @@ pub fn build_sigv4_s3_request(
     if let Some(ct) = content_type {
         req = req.header("content-type", ct);
     }
+    if let Some(ce) = content_encoding {
+        req = req.header("content-encoding", ce);
+    }
     Ok(req.body(Full::new(Bytes::from(body)))?)
+}
+
+fn build_unsigned_s3_get(cfg: &S3ArchiveConfig, key: &str, range: Option<&str>) -> Result<Request<Full<Bytes>>> {
+    let (_connect_host, _port, host, canonical_uri, _use_tls) = cfg.resolve_endpoint(key)?;
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(&canonical_uri)
+        .header("host", &host)
+        .header("connection", "close");
+    if let Some(r) = range {
+        req = req.header("range", r);
+    }
+    Ok(req.body(Full::new(Bytes::new()))?)
 }
 
 // A height boundary permits gradual rollout without rewriting any old object.
@@ -395,122 +877,83 @@ fn packed_at(height: u64) -> Result<bool> {
 
 fn storage_key(cfg: &S3ArchiveConfig, chain: u64, h: u64, hash: &[u8; 32], packed: bool) -> String {
     if packed {
-        format!("{}/packed-v1/{chain}/{h:012}-{}.fort", cfg.prefix.trim_matches('/'), hex::encode(hash))
+        let p = cfg.prefix.trim_matches('/');
+        if p.is_empty() {
+            format!("packed-v1/{chain}/{h:012}-{}.fort", hex::encode(hash))
+        } else {
+            format!("{p}/packed-v1/{chain}/{h:012}-{}.fort", hex::encode(hash))
+        }
     } else {
         cfg.block_object_key(chain, h, hash)
     }
 }
 
+/// Pure-Rust HTTPS/HTTP SigV4 S3 upload (`v0.6.0` — zero `aws` CLI subprocesses!).
 async fn upload_block_to_s3(cfg: &S3ArchiveConfig, block: &Block) -> Result<()> {
     let packed = packed_at(block.header.height)?;
-    let payload = if packed { crate::packed::encode_archive(block.clone())? }
-        else { encode_archived_block_gz(block)? };
+    let payload = if packed {
+        crate::packed::encode_archive(block.clone())?
+    } else {
+        encode_archived_block_gz(block)?
+    };
     let block_hash = block.header.block_hash();
     let key = storage_key(cfg, block.header.chain_id, block.header.height, &block_hash, packed);
-    // Note: HTTP/1 client works directly for local/HTTP S3-compatible endpoints;
-    // for AWS HTTPS endpoints in Fargate, invoke `aws s3 cp` or TLS-enabled client.
-    if cfg
-        .endpoint_override
-        .as_deref()
-        .map(|s| s.starts_with("http://"))
-        .unwrap_or(false)
-    {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-        let mime = if packed { "application/vnd.fortitude.archive-v1" } else { "application/gzip" };
-        let req = build_sigv4_s3_request(cfg, Method::PUT, &key, Some(mime), payload)?;
+    let (connect_host, port, _host, _uri, use_tls) = cfg.resolve_endpoint(&key)?;
+    // Legacy `.block.json.gz` objects use `application/gzip` (matching `mixed_format_archive` contract!).
+    let mime = if packed {
+        "application/vnd.fortitude.archive-v1"
+    } else {
+        "application/gzip"
+    };
+
+    for attempt in 0..2u8 {
+        let creds = resolve_aws_credentials(cfg)
+            .await?
+            .ok_or_else(|| anyhow!("S3 PUT {key} requires AWS credentials (env, ECS Task IAM, or EC2 IMDSv2)"))?;
+        let mut eff_cfg = cfg.clone();
+        eff_cfg.access_key_id = creds.access_key_id;
+        eff_cfg.secret_access_key = creds.secret_access_key;
+        eff_cfg.session_token = creds.session_token;
+
+        let req = build_sigv4_s3_request_ex(
+            &eff_cfg,
+            Method::PUT,
+            &key,
+            Some(mime),
+            None,
+            None,
+            payload.clone(),
+        )?;
         let resp = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            client.request(req),
+            Duration::from_secs(30),
+            send_s3_request_direct(&connect_host, port, use_tls, req),
         )
         .await
         .map_err(|_| anyhow!("S3 PUT {key} timed out"))??;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_body = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                Limited::new(resp.into_body(), 4096).collect(),
-            )
-            .await
-            .map_err(|_| anyhow!("S3 PUT error body timed out"))?
-            .map_err(|_| anyhow!("invalid S3 error body"))?
-            .to_bytes();
-            bail!(
-                "S3 PUT {key} failed with HTTP {status}: {}",
-                String::from_utf8_lossy(&err_body)
-            );
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
         }
-        return Ok(());
+        // [C-H7] On HTTP 403 with rotated IAM credentials, invalidate cache and retry once!
+        if status == http::StatusCode::FORBIDDEN && attempt == 0 && cfg.access_key_id.is_empty() {
+            invalidate_cached_iam_creds();
+            continue;
+        }
+        let err_body = tokio::time::timeout(
+            Duration::from_secs(5),
+            Limited::new(resp.into_body(), 4096).collect(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|c| sanitize_s3_error_xml(&c.to_bytes()))
+        .unwrap_or_else(|| "error body unavailable".to_string());
+        bail!("S3 PUT {key} failed with HTTP {status}: {err_body}");
     }
-
-    // For HTTPS AWS S3 endpoints, stream via `aws s3api put-object` if available (uses Fargate
-    // ECS Task IAM Role seamlessly without bundling OpenSSL/rustls into the binary!).
-    // Randomize temp filename + create_new(true) to prevent symlink/collision races (`[NODE-L01]`).
-    let tmp = std::env::temp_dir().join(format!(
-        "fort-blk-{}-{}-{}.{}",
-        block.header.chain_id,
-        block.header.height,
-        hex::encode(fort_crypto::random_bytes::<16>()?),
-        if packed { "fort" } else { "json.gz" }
-    ));
-    {
-        use tokio::io::AsyncWriteExt;
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp).await?;
-        if let Err(e) = f.write_all(&payload).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e.into());
-        }
-        if let Err(e) = f.flush().await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e.into());
-        }
-    }
-    let tmp_str = match tmp.to_str() {
-        Some(s) => s.to_string(),
-        None => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("invalid temp path");
-        }
-    };
-    let mut cmd = tokio::process::Command::new("aws");
-    cmd.kill_on_drop(true);
-    cmd.args([
-        "s3api",
-        "put-object",
-        "--region",
-        &cfg.region,
-        "--bucket",
-        &cfg.bucket,
-        "--key",
-        &key,
-        "--body",
-        &tmp_str,
-    ]);
-    if packed {
-        cmd.args(["--content-type", "application/vnd.fortitude.archive-v1"]);
-    } else {
-        cmd.args(["--content-type", "application/json", "--content-encoding", "gzip"]);
-    }
-    cmd.args([
-        "--request-payer",
-        "requester",
-    ]);
-    let status = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.status()).await;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    match status {
-        Ok(Ok(s)) if s.success() => Ok(()),
-        Ok(Ok(s)) => bail!("aws s3api put-object exited with {s}"),
-        Ok(Err(e)) => bail!("failed to invoke aws CLI for S3 archival: {e}"),
-        Err(_) => bail!("aws s3api put-object {key} timed out after 60s"),
-    }
+    bail!("S3 PUT {key} failed after credential refresh retry")
 }
 
-/// Downloads and verifies a content-addressed archived `Block` from S3 / HTTP object storage (`[P1-13]`).
+/// Downloads and verifies a content-addressed archived `Block` from S3 / HTTP object storage (`[P1-13]`, `v0.6.0` pure-Rust HTTPS SigV4!).
 /// Verifies `block.header.chain_id == chain_id`, `block.header.height == height`, and exact
 /// `block.header.block_hash() == *expected_block_hash` before returning!
 pub async fn fetch_archived_block_from_s3(
@@ -521,18 +964,30 @@ pub async fn fetch_archived_block_from_s3(
 ) -> Result<Block> {
     let packed = packed_at(height)?;
     let key = storage_key(cfg, chain_id, height, expected_block_hash, packed);
-    let payload = if cfg
-        .endpoint_override
-        .as_deref()
-        .map(|s| s.starts_with("http://"))
-        .unwrap_or(false)
-    {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-        let req = build_sigv4_s3_request(cfg, Method::GET, &key, None, Vec::new())?;
-        let fetch_fut = async {
-            let resp = client.request(req).await?;
-            if !resp.status().is_success() {
-                bail!("S3 GET {key} failed with HTTP {}", resp.status());
+    let (connect_host, port, _host, _uri, use_tls) = cfg.resolve_endpoint(&key)?;
+    // Inclusive range requesting at most 1 extra byte so oversize objects fail closed (`[NODE-H04]`).
+    let range_hdr = format!("bytes=0-{}", crate::packed::ARCHIVE_LIMIT);
+
+    let mut payload_opt: Option<Vec<u8>> = None;
+    for attempt in 0..2u8 {
+        let req = if let Some(creds) = resolve_aws_credentials(cfg).await? {
+            let mut eff_cfg = cfg.clone();
+            eff_cfg.access_key_id = creds.access_key_id;
+            eff_cfg.secret_access_key = creds.secret_access_key;
+            eff_cfg.session_token = creds.session_token;
+            build_sigv4_s3_request_ex(&eff_cfg, Method::GET, &key, None, None, Some(&range_hdr), Vec::new())?
+        } else {
+            build_unsigned_s3_get(cfg, &key, Some(&range_hdr))?
+        };
+
+        let fetch_res = tokio::time::timeout(Duration::from_secs(30), async {
+            let resp = send_s3_request_direct(&connect_host, port, use_tls, req).await?;
+            let status = resp.status();
+            if status == http::StatusCode::FORBIDDEN && attempt == 0 && cfg.access_key_id.is_empty() {
+                return Ok::<std::result::Result<Vec<u8>, http::StatusCode>, anyhow::Error>(Err(status));
+            }
+            if !matches!(status, http::StatusCode::OK | http::StatusCode::PARTIAL_CONTENT) {
+                bail!("S3 GET {key} failed with HTTP {status}");
             }
             let bytes = Limited::new(resp.into_body(), crate::packed::ARCHIVE_LIMIT)
                 .collect()
@@ -540,61 +995,29 @@ pub async fn fetch_archived_block_from_s3(
                 .map_err(|_| anyhow!("archive response exceeded ARCHIVE_LIMIT or failed"))?
                 .to_bytes()
                 .to_vec();
-            Ok::<Vec<u8>, anyhow::Error>(bytes)
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(30), fetch_fut)
-            .await
-            .map_err(|_| anyhow!("S3 GET {key} timed out"))??
-    } else {
-        let tmp = std::env::temp_dir().join(format!(
-            "fort-fetch-{chain_id}-{height}-{}.{}",
-            hex::encode(fort_crypto::random_bytes::<16>()?),
-            if packed { "fort" } else { "json.gz" }
-        ));
-        let mut cmd = tokio::process::Command::new("aws");
-        cmd.kill_on_drop(true);
-        cmd.args([
-            "s3api",
-            "get-object",
-            "--region",
-            &cfg.region,
-            "--bucket",
-            &cfg.bucket,
-            "--key",
-            &key,
-            "--request-payer",
-            "requester",
-        ]);
-        // Range is inclusive. Fetch at most one extra byte so oversize objects fail closed (`[NODE-H04]`).
-        cmd.arg("--range")
-            .arg(format!("bytes=0-{}", crate::packed::ARCHIVE_LIMIT));
-        cmd.arg(tmp.to_str().ok_or_else(|| anyhow!("invalid temp path"))?);
-        let status = match tokio::time::timeout(std::time::Duration::from_secs(60), cmd.status()).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(e.into());
+            Ok(Ok(bytes))
+        })
+        .await
+        .map_err(|_| anyhow!("S3 GET {key} timed out"))??;
+
+        match fetch_res {
+            Ok(bytes) => {
+                payload_opt = Some(bytes);
+                break;
             }
             Err(_) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                bail!("aws s3api get-object {key} timed out");
+                invalidate_cached_iam_creds();
+                continue;
             }
-        };
-        if !status.success() {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("aws s3api get-object {key} exited with {status}");
         }
-        if tokio::fs::metadata(&tmp).await?.len() > crate::packed::ARCHIVE_LIMIT as u64 {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("oversize archive object exceeds ARCHIVE_LIMIT");
-        }
-        let bytes = tokio::fs::read(&tmp).await?;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        bytes
-    };
+    }
+    let payload = payload_opt.ok_or_else(|| anyhow!("S3 GET {key} failed after credential refresh"))?;
 
-    let block = if packed { crate::packed::decode_archive(&payload)? }
-        else { decode_archived_block_gz(&payload)? };
+    let block = if packed {
+        crate::packed::decode_archive(&payload)?
+    } else {
+        decode_archived_block_gz(&payload)?
+    };
     if block.header.chain_id != chain_id || block.header.height != height {
         bail!(
             "archived block metadata mismatch: expected chain {chain_id} height {height}, got {} {}",
@@ -1147,8 +1570,9 @@ pub fn cauchy_decode_6_10(surviving: &[(usize, Vec<u8>)]) -> Result<[Vec<u8>; 6]
 
 /// Computes the FIP-113 chunk Merkle root (`fort:fip113:lf:` / `fort:fip113:nd1:`) and leaf hashes.
 pub fn fip113_merkle_root_chunks(data: &[u8], chunk_size: usize) -> ([u8; 32], Vec<[u8; 32]>) {
+    let safe_chunk = chunk_size.max(1);
     let leaves: Vec<[u8; 32]> = data
-        .chunks(chunk_size)
+        .chunks(safe_chunk)
         .map(|c| {
             let mut b = Vec::with_capacity(16 + c.len());
             b.extend_from_slice(b"fort:fip113:lf:");
@@ -1722,4 +2146,51 @@ fn node_h04_decode_archived_block_gz_rejects_gzip_bomb() {
     assert!(bomb.len() < 512 * 1024);
     let err = decode_archived_block_gz(&bomb).unwrap_err();
     assert!(err.to_string().contains("ARCHIVE_LIMIT"));
+}
+
+#[test]
+fn v060_pass3_audit_regressions_sigv4_uri_ssrf_and_xml_redaction() {
+    // [C-H6] RFC 3986 URI encoding + empty prefix produces clean single-slash keys
+    assert_eq!(uri_encode_path("/bucket/a b+c/d%20e"), "/bucket/a%20b%2Bc/d%2520e");
+    let cfg = S3ArchiveConfig {
+        bucket: "my-bucket".into(),
+        region: "eu-west-2".into(),
+        endpoint_override: Some("http://[::1]:9000/s3base".into()),
+        prefix: "".into(),
+        access_key_id: "AKIA_TEST".into(),
+        secret_access_key: "SUPER_SECRET_VALUE".into(),
+        session_token: Some("TOKEN_SECRET_VALUE".into()),
+        requester_pays: true,
+    };
+    let key = cfg.block_object_key(4314, 1, &[0xAB; 32]);
+    assert!(key.starts_with("blocks/4314/"), "empty prefix must not prepend slash: {key}");
+    let (host, port, signed_host, uri, use_tls) = cfg.resolve_endpoint(&key).unwrap();
+    assert_eq!(host, "::1");
+    assert_eq!(port, 9000);
+    assert_eq!(signed_host, "[::1]:9000");
+    assert!(!use_tls);
+    assert!(uri.starts_with("/s3base/my-bucket/blocks/4314/"));
+
+    // [C-H8] Debug redacts secrets & XML error sanitizer strips CanonicalRequest/tokens
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("SUPER_SECRET_VALUE"));
+    assert!(!dbg.contains("TOKEN_SECRET_VALUE"));
+    let xml = b"<Error><Code>AccessDenied</Code><Message>Denied</Message><CanonicalRequest>x-amz-security-token:LEAK</CanonicalRequest></Error>";
+    let sanitized = sanitize_s3_error_xml(xml);
+    assert_eq!(sanitized, "AccessDenied: Denied");
+    assert!(!sanitized.contains("LEAK"));
+
+    // [C-M1] SSRF host parsing strictly allows loopback / 169.254.170.2 over HTTP only
+    assert!(parse_safe_metadata_uri("http://169.254.170.2/v2/credentials/abc").is_some());
+    assert!(parse_safe_metadata_uri("http://127.0.0.1:8080/creds").is_some());
+    assert!(parse_safe_metadata_uri("http://[::1]:8080/creds").is_some());
+    assert!(parse_safe_metadata_uri("http://169.254.169.254/latest").is_none());
+    assert!(parse_safe_metadata_uri("http://169.254.170.2.evil.com/creds").is_none());
+    assert!(parse_safe_metadata_uri("https://127.0.0.1/creds").is_none());
+    assert!(is_valid_imds_token_or_role("my-role_1"));
+    assert!(!is_valid_imds_token_or_role("../admin"));
+    assert!(!is_valid_imds_token_or_role("bad\r\nheader"));
+
+    // [C-L3] chunk_size == 0 must not panic
+    let _ = fip113_merkle_root_chunks(b"hello", 0);
 }

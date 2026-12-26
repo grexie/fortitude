@@ -647,6 +647,22 @@ pub struct BlockHeader {
     pub proposer_sig_alg: SigAlg,
     pub proposer_pubkey: Vec<u8>,
     pub proposer_sig: Vec<u8>,
+    /// BFT consensus round (`0` for first-attempt slot proposals; omitted on V1–V9 wire).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub round: u32,
+    /// SHA3-256 hash of the parent height's `QuorumCertificate` (V10+ BFT; `None` on V1–V9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_qc_hash: Option<[u8; 32]>,
+    /// Canonical list root over `Block.equivocation_evidence` IDs (V10+ BFT; `None` on V1–V9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_root: Option<[u8; 32]>,
+    /// SHA3-256 commitment over the sorted active validator committee at this height (V10+ BFT; `None` on V1–V9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committee_root: Option<[u8; 32]>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 fn default_protocol_version() -> u32 {
@@ -655,9 +671,19 @@ fn default_protocol_version() -> u32 {
 
 impl BlockHeader {
     /// Computes canonical binary SHA3-256 signing digest over all header fields excluding `proposer_sig` (`[L-03]`, `[U-01]`).
+    ///
+    /// - Protocol `V1..=V9`: strictly uses `b"fort:blk:hdr:v3:"` byte-for-byte unchanged so historical
+    ///   Chain `4080` and `4314` replay hashes remain identical!
+    /// - Protocol `V10+` (`PROTOCOL_VERSION_V10_BFT`): uses `b"fort:blk:hdr:v4:"` committing to
+    ///   `round`, `parent_qc_hash`, `evidence_root`, and `committee_root`.
     pub fn signing_digest(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(400 + self.proposer_pubkey.len());
-        buf.extend_from_slice(b"fort:blk:hdr:v3:");
+        let is_v4 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V10_BFT;
+        let mut buf = Vec::with_capacity(512 + self.proposer_pubkey.len());
+        if is_v4 {
+            buf.extend_from_slice(b"fort:blk:hdr:v4:");
+        } else {
+            buf.extend_from_slice(b"fort:blk:hdr:v3:");
+        }
         buf.extend_from_slice(&self.chain_id.to_le_bytes());
         buf.extend_from_slice(&self.protocol_version.to_le_bytes());
         match self.upgrade_signal {
@@ -682,6 +708,30 @@ impl BlockHeader {
         buf.extend_from_slice(self.proposer.as_bytes());
         push_sig_alg(&mut buf, self.proposer_sig_alg);
         push_bytes(&mut buf, &self.proposer_pubkey);
+        if is_v4 {
+            buf.extend_from_slice(&self.round.to_le_bytes());
+            match self.parent_qc_hash {
+                Some(h) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&h);
+                }
+                None => buf.push(0),
+            }
+            match self.evidence_root {
+                Some(h) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&h);
+                }
+                None => buf.push(0),
+            }
+            match self.committee_root {
+                Some(h) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&h);
+                }
+                None => buf.push(0),
+            }
+        }
         sha3_256(&buf)
     }
 
@@ -764,6 +814,13 @@ pub struct Block {
     /// produced by a permissionless Proof Network worker (`FIP-100` / `FIP-110`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_seal: Option<fort_crypto::KoalaBatchSeal>,
+    /// Optional Protocol V10+ (`v0.6.0`) BFT Commit Quorum Certificate finalizing this block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bft_qc: Option<crate::bft::QuorumCertificate>,
+    /// Optional Protocol V10+ (`v0.6.0`) cryptographic double-sign / equivocation proofs committed
+    /// by `header.evidence_root`, triggering deterministic validator exclusion at `height + 1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equivocation_evidence: Vec<crate::bft::EquivocationEvidence>,
 }
 
 pub fn compute_list_root(hashes: &[[u8; 32]]) -> [u8; 32] {

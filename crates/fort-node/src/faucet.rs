@@ -93,6 +93,7 @@ pub struct TestnetFaucet {
     cfg: Arc<FaucetConfig>,
     guard: Option<Arc<gist::Guard>>,
     node: FortNode,
+    p2p_handle: Option<crate::p2p_net::P2pHandle>,
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     recently_relayed_nullifiers: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     nonce_lock: Arc<tokio::sync::Mutex<()>>,
@@ -202,10 +203,16 @@ impl TestnetFaucet {
             cfg: Arc::new(cfg),
             guard: None,
             node,
+            p2p_handle: None,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             recently_relayed_nullifiers: Arc::new(Mutex::new(HashMap::new())),
             nonce_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn with_p2p_handle(mut self, p2p: crate::p2p_net::P2pHandle) -> Self {
+        self.p2p_handle = Some(p2p);
+        self
     }
 
     pub fn with_gist_verification(mut self, path: &std::path::Path) -> Result<Self> {
@@ -616,6 +623,16 @@ impl TestnetFaucet {
                 }
             }
             return Err(last_err);
+        }
+        if let Some(ref p2p) = self.p2p_handle {
+            self.node.validate_tx_for_admission(&tx)?;
+            let h = tx.tx_hash();
+            anyhow::ensure!(
+                p2p.broadcast_tx(&tx) > 0,
+                "no connected P2P consensus peers to relay faucet tx"
+            );
+            self.node.notify_relayed_pending_tx(h);
+            return Ok(h);
         }
         self.node.submit_tx(tx)
     }

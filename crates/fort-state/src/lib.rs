@@ -9,9 +9,9 @@ pub mod trie;
 
 pub use overlay::{AccessScope, BlockOverlay, StateSnapshot, TxOverlay};
 pub use provider::{
-    ChainMeta, FullStateSnapshot, MemoryStateProvider, SponsorBudget, SqliteStateProvider,
-    StateFuelSchedule, StateProvider, StateRoots, StateWriteBatch, DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
-    MAX_RETAINED_NOTE_ROOTS,
+    ArchivedEpochSnapshot, BftLockState, ChainMeta, FullStateSnapshot, MemoryStateProvider,
+    SponsorBudget, SqliteStateProvider, StateFuelSchedule, StateProvider, StateRoots,
+    StateWriteBatch, DEFAULT_NOTE_TREE_EPOCH_CAPACITY, MAX_RETAINED_NOTE_ROOTS,
 };
 pub use trie::{
     compute_accounts_root, compute_hash_set_root, compute_kv_merkle_root,

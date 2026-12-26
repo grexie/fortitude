@@ -1,0 +1,33 @@
+[Unit]
+Description=Fortitude v0.6.0 Public JSON-RPC & Peer History Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fort
+Group=fort
+EnvironmentFile=/etc/fortitude/rpc.env
+ExecStart=/usr/local/bin/fort node \
+  --role rpc \
+  --consensus bft \
+  --db /var/lib/fortitude/rpc.sqlite \
+  --bind 0.0.0.0:8545 \
+  --sync-bind 127.0.0.1:9091 \
+  --p2p-bind 0.0.0.0:9666 \
+  --metrics-bind 127.0.0.1:9101 \
+  --serve-history false
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+UMask=0077
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/fortitude
+
+[Install]
+WantedBy=multi-user.target

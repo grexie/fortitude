@@ -2614,7 +2614,9 @@ mod tests {
 
         let k1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let k2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
-        let roster = vec![k1.address(), k2.address()];
+        // Single-producer roster (`1-of-1`) so height 52 has a valid finality certificate (`[D-MED-03]`
+        // rightly requires `2-of-2` for a 2-validator roster and refuses to promote 1-of-2 to finality).
+        let roster = vec![k1.address()];
         let mut c1 = legacy_v4_shared_config();
         c1.validator_key = k1.clone();
         c1.trusted_validators = roster.clone();

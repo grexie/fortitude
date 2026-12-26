@@ -1,4 +1,8 @@
 use crate::archive::{BlockArchiver, NoopArchiver};
+use crate::bft::{
+    active_bft_committee, compute_committee_root, compute_evidence_root, deterministic_proposer,
+    BftVoteType, EquivocationEvidence, QuorumCertificate,
+};
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
     execute_block_staged_with_sponsorship_epoch, parallel_pre_verify_with_policy,
@@ -10,15 +14,18 @@ use crate::types::{
     CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
     SHIELDED_TRANSFER_FLAT_GAS,
 };
-use crate::upgrade::{ProtocolParams, ProtocolSchedule, SignedReadinessVote};
-use anyhow::{anyhow, bail, Result};
+use crate::upgrade::{
+    effective_quorum_threshold, ProtocolParams, ProtocolSchedule, SignedReadinessVote,
+    PROTOCOL_VERSION_V10_BFT,
+};
+use anyhow::{anyhow, bail, ensure, Result};
 use fort_crypto::{
     Address, EncryptedNote, NoteMerklePath, PqKeypair, ShieldedNote, ShieldedPaymentAddress,
     SigAlg, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{
-    AccessScope, Account, BlockOverlay, ChainMeta, FullStateSnapshot, ShieldedNoteRecord,
-    StateProvider, StateRoots, StateWriteBatch,
+    AccessScope, Account, BftLockState, BlockOverlay, ChainMeta, FullStateSnapshot,
+    ShieldedNoteRecord, StateProvider, StateRoots, StateWriteBatch,
 };
 use fort_vm::{ChainCallContext, FortVm, VmStatus};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -175,6 +182,26 @@ impl MempoolState {
 /// Maximum number of `FinalityCertificate` records retained in the hot in-memory `BTreeMap` cache (`[A07]`).
 /// Older persisted certificates remain indexed in SQLite and are queried directly via `load_nearest_finality_certificate_json`.
 const MAX_CACHED_FINALITY_CERTS: usize = 256;
+/// Maximum number of `EquivocationEvidence` items included in a single BFT block (`v0.6.0`).
+pub const MAX_EVIDENCE_PER_BLOCK: usize = 16;
+/// Maximum age in blocks for on-chain `EquivocationEvidence` inclusion (`[A-M02]`).
+pub const MAX_EVIDENCE_AGE_BLOCKS: u64 = 256;
+
+/// Read-only staged BFT block proposal produced by `build_block_proposal` or `validate_block_proposal`
+/// and committed atomically ONLY upon receiving a verified strict `> 2N/3` Commit QC (`v0.6.0`).
+#[derive(Debug, Clone)]
+pub struct StagedBlockProposal {
+    pub block: Block,
+    pub batch: StateWriteBatch,
+    pub fee_market_after: LocalFeeMarket,
+    pub next_activated: BTreeMap<u32, u64>,
+    pub active_protocol_version: u32,
+    pub roots: StateRoots,
+    pub manifest_hash: [u8; 32],
+    pub parallel_waves: usize,
+    pub max_wave_width: usize,
+    pub newly_excluded: Vec<Address>,
+}
 
 struct BlockHistory {
     // Volatile. A durable tip alone is not evidence of a recent quorum poll.
@@ -186,6 +213,7 @@ struct BlockHistory {
     finalized_block_hash: [u8; 32],
     history_synced_floor: u64,
     activated_upgrades: BTreeMap<u32, u64>,
+    excluded_validators: Vec<Address>,
     readiness_votes: Vec<SignedReadinessVote>,
     recent_headers: VecDeque<BlockHeader>,
     blocks: HashMap<u64, Block>,
@@ -195,6 +223,8 @@ struct BlockHistory {
     receipt_order: VecDeque<[u8; 32]>,
     finality_certs: BTreeMap<u64, FinalityCertificate>,
     latest_finality_cert: Option<FinalityCertificate>,
+    latest_bft_qc: Option<QuorumCertificate>,
+    last_bft_qc_statement_hash: Option<[u8; 32]>,
     cached_checkpoint: Option<(u64, [u8; 32], StateCheckpoint)>,
 }
 
@@ -270,6 +300,19 @@ impl FortNode {
         if let Some(ref c) = latest_finality_cert {
             finality_certs.insert(c.height, c.clone());
         }
+        let latest_bft_qc = if persisted_meta.height > 0 {
+            provider
+                .load_persisted_block_json(persisted_meta.height)
+                .ok()
+                .flatten()
+                .and_then(|j| serde_json::from_str::<Block>(&j).ok())
+                .and_then(|b| b.bft_qc)
+        } else {
+            None
+        };
+        let last_bft_qc_statement_hash = persisted_meta
+            .last_bft_qc_statement_hash
+            .or_else(|| latest_bft_qc.as_ref().map(|q| q.statement_hash()));
         Self {
             config: Arc::new(config),
             provider,
@@ -293,6 +336,7 @@ impl FortNode {
                 finalized_block_hash: persisted_meta.finalized_block_hash,
                 history_synced_floor: persisted_meta.history_synced_floor,
                 activated_upgrades: persisted_meta.activated_upgrades,
+                excluded_validators: persisted_meta.excluded_validators,
                 readiness_votes: persisted_votes,
                 recent_headers: VecDeque::new(),
                 blocks: HashMap::new(),
@@ -302,6 +346,8 @@ impl FortNode {
                 receipt_order: VecDeque::new(),
                 finality_certs,
                 latest_finality_cert,
+                latest_bft_qc,
+                last_bft_qc_statement_hash,
                 cached_checkpoint: None,
             })),
             last_wave_stats: Arc::new(RwLock::new((0, 0))),
@@ -317,6 +363,123 @@ impl FortNode {
 
     pub fn trusted_validators(&self) -> &[Address] {
         &self.config.trusted_validators
+    }
+
+    /// Returns the sorted, deduplicated active BFT validator committee (`trusted_validators \ excluded_validators`),
+    /// falling back to `[local_validator]` in solo `N = 1` mode when `trusted_validators` is empty.
+    pub fn active_committee(&self) -> Vec<Address> {
+        let excluded = self.history.read().unwrap().excluded_validators.clone();
+        if self.config.trusted_validators.is_empty() {
+            vec![self.validator_address()]
+        } else {
+            active_bft_committee(&self.config.trusted_validators, &excluded)
+        }
+    }
+
+    pub fn excluded_validators(&self) -> Vec<Address> {
+        self.history.read().unwrap().excluded_validators.clone()
+    }
+
+    pub fn latest_bft_qc(&self) -> Option<QuorumCertificate> {
+        self.history.read().unwrap().latest_bft_qc.clone()
+    }
+
+    /// Returns the deterministic expected `BlockHeader.parent_qc_hash` for `target_height` (`[A-H05]`).
+    /// Returns `None` for height 1 or immediately after a pre-V10 block, and otherwise returns the
+    /// verified Commit QC `statement_hash` of `target_height - 1` (surviving both snapshot hydration
+    /// and `max_retained_blocks == 0` restarts!).
+    pub fn expected_parent_qc_hash(&self, target_height: u64) -> Option<[u8; 32]> {
+        if target_height <= 1 {
+            return None;
+        }
+        if !self
+            .active_protocol_params(target_height - 1)
+            .enable_bft_consensus()
+        {
+            return None;
+        }
+        let hist = self.history.read().unwrap();
+        if let Some(ref qc) = hist.latest_bft_qc {
+            if qc.height + 1 == target_height {
+                return Some(qc.statement_hash());
+            }
+        }
+        if hist.latest_height + 1 == target_height {
+            hist.last_bft_qc_statement_hash
+        } else {
+            None
+        }
+    }
+
+    /// Returns the canonical quorum threshold for `height`, applying strict `> 2/3` (`floor(2N/3) + 1`)
+    /// for V10+ BFT networks and preserving legacy `2`-of-`3` for Chain `4080` and pre-BFT Chain `4314`.
+    pub fn quorum_threshold_for_height(&self, height: u64) -> usize {
+        let proto = self.active_protocol_params(height).protocol_version;
+        let roster_len = if self.config.trusted_validators.is_empty() {
+            0
+        } else if proto >= PROTOCOL_VERSION_V10_BFT {
+            self.active_committee().len()
+        } else {
+            self.config.trusted_validators.len()
+        };
+        effective_quorum_threshold(self.config.chain_id, proto, roster_len)
+    }
+
+    /// Durably records and fsyncs a BFT vote `(height, round, vote_type, block_hash)` under the
+    /// cross-host signer lease BEFORE emitting the vote onto the network (`v0.6.0`).
+    /// For `BftVoteType::Commit`, also records the paired checkpoint watermark so startup signer
+    /// continuity (`[A-H01]`) remains unified across PoA and BFT.
+    pub fn record_bft_vote_durably(
+        &self,
+        height: u64,
+        round: u32,
+        vote_type: BftVoteType,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        let val = self.validator_address();
+        self.provider.record_bft_vote(
+            self.config.chain_id,
+            &val,
+            height,
+            round,
+            vote_type.wal_tag(),
+            block_hash,
+        )?;
+        if vote_type == BftVoteType::Commit {
+            self.provider
+                .record_signed_checkpoint(self.config.chain_id, &val, height, block_hash)?;
+        }
+        Ok(())
+    }
+
+    /// Durably records and fsyncs a BFT block proposal `(height, round, "proposal", block_hash)`
+    /// BEFORE emitting the proposal envelope onto the P2P network (`[A-C06]`).
+    pub fn record_bft_proposal_durably(
+        &self,
+        height: u64,
+        round: u32,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        let val = self.validator_address();
+        self.provider.record_bft_vote(
+            self.config.chain_id,
+            &val,
+            height,
+            round,
+            "proposal",
+            block_hash,
+        )
+    }
+
+    pub fn load_bft_lock_state(&self) -> Result<Option<BftLockState>> {
+        let val = self.validator_address();
+        self.provider.load_bft_lock_state(self.config.chain_id, &val)
+    }
+
+    pub fn save_bft_lock_state(&self, lock: &BftLockState) -> Result<()> {
+        let val = self.validator_address();
+        self.provider
+            .save_bft_lock_state(self.config.chain_id, &val, lock)
     }
 
     /// Records and durably persists a cryptographically verified validator readiness vote
@@ -397,6 +560,28 @@ impl FortNode {
             && h.finalized_height == ckpt.height && h.finalized_block_hash == ckpt.block_hash
         {
             h.quorum_observation = Some((started, ckpt.height, ckpt.block_hash, ckpt.roots.clone()));
+        }
+    }
+
+    /// Records a freshly verified `> 2N/3` BFT quorum observation so P2P-only BFT validators
+    /// and BFT RPC followers report `/readyz = 200 OK` without HTTP polling (`[D-HIGH-01]`).
+    pub fn observe_bft_quorum(
+        &self,
+        height: u64,
+        block_hash: [u8; 32],
+        roots: StateRoots,
+        started: std::time::Instant,
+    ) {
+        if height == 0 || self.state_roots().ok() != Some(roots) {
+            return;
+        }
+        let mut h = self.history.write().unwrap();
+        if h.latest_height == height
+            && h.last_block_hash == block_hash
+            && h.finalized_height == height
+            && h.finalized_block_hash == block_hash
+        {
+            h.quorum_observation = Some((started, height, block_hash, roots));
         }
     }
 
@@ -845,23 +1030,71 @@ impl FortNode {
     }
 
     pub(crate) fn validate_historical_statement(&self, cert: &FinalityCertificate) -> Result<()> {
-        let trusted = if self.config.trusted_validators.is_empty() {
-            None
-        } else {
-            Some(self.config.trusted_validators.as_slice())
-        };
-        let min_quorum = if self.config.trusted_validators.len() >= 3 {
-            2
-        } else {
-            1
-        };
-        cert.check_quorum(self.config.chain_id, self.config.genesis_hash, trusted, min_quorum)
-            .map_err(|reason| anyhow!("historical finality certificate height={} reason={} attestations={} threshold={}",
-                cert.height, reason, cert.attestations.len(), min_quorum))?;
         let blk = self.get_block(cert.height).ok_or_else(|| {
             anyhow!(
                 "cannot import finality certificate at height {}: canonical local block missing",
                 cert.height
+            )
+        })?;
+        // [A-H04] Under V10+ BFT, validate certificates against the active committee matching
+        // `blk.header.committee_root` (excluding equivocators), never un-excluded `trusted_validators`!
+        let v10_bft = self
+            .active_protocol_params(cert.height)
+            .enable_bft_consensus();
+        let active_comm_owned: Option<Vec<Address>> = if self.config.trusted_validators.is_empty() {
+            None
+        } else if v10_bft {
+            let cur_active = self.active_committee();
+            if blk.header.committee_root == Some(compute_committee_root(&cur_active)) {
+                Some(cur_active)
+            } else {
+                let mut prior_excluded: Vec<Address> = Vec::new();
+                let mut complete_walk = true;
+                for h in 1..cert.height {
+                    if let Some(prev_blk) = self.get_block(h) {
+                        for ev in &prev_blk.equivocation_evidence {
+                            let off = ev.offender();
+                            if !prior_excluded.contains(&off) {
+                                prior_excluded.push(off);
+                            }
+                        }
+                    } else {
+                        complete_walk = false;
+                        break;
+                    }
+                }
+                let hist_comm = active_bft_committee(&self.config.trusted_validators, &prior_excluded);
+                if complete_walk
+                    && blk.header.committee_root == Some(compute_committee_root(&hist_comm))
+                {
+                    Some(hist_comm)
+                } else {
+                    bail!(
+                        "historical V10+ finality certificate at height {}: cannot verify committee_root against active committee",
+                        cert.height
+                    );
+                }
+            }
+        } else {
+            Some(self.config.trusted_validators.clone())
+        };
+        let min_quorum = match (&active_comm_owned, v10_bft) {
+            (Some(comm), true) => crate::upgrade::strict_bft_quorum(comm.len()),
+            _ => self.quorum_threshold_for_height(cert.height),
+        };
+        cert.check_quorum(
+            self.config.chain_id,
+            self.config.genesis_hash,
+            active_comm_owned.as_deref(),
+            min_quorum,
+        )
+        .map_err(|reason| {
+            anyhow!(
+                "historical finality certificate height={} reason={} attestations={} threshold={}",
+                cert.height,
+                reason,
+                cert.attestations.len(),
+                min_quorum
             )
         })?;
         if blk.header.chain_id != cert.chain_id || blk.header.height != cert.height {
@@ -948,12 +1181,20 @@ impl FortNode {
         let recorded = self
             .provider
             .get_signed_checkpoint_hashes(self.config.chain_id, &validator)?;
+        // [A-H01] Inspect BOTH checkpoint watermarks AND BFT vote/lock records so BFT validators
+        // pass continuity cleanly across restarts and fail closed on stale/conflicting commits!
+        let bft_votes = self
+            .provider
+            .get_bft_votes(self.config.chain_id, &validator)?;
+        let bft_lock = self
+            .provider
+            .load_bft_lock_state(self.config.chain_id, &validator)?;
         let local_h = self.latest_height();
         let initialized = self
             .provider
             .is_signer_initialized(self.config.chain_id, &validator)?;
 
-        if recorded.is_empty() {
+        if recorded.is_empty() && bft_votes.is_empty() && bft_lock.is_none() {
             if local_h == 0 {
                 // True first startup on a clean genesis volume: persist durable identity sentinel.
                 if self.is_durable_signer() && !initialized {
@@ -962,9 +1203,6 @@ impl FortNode {
                 }
                 return Ok(());
             }
-            // Local ledger is at height > 0, yet this validator identity has ZERO signed watermarks!
-            // Unless explicitly performing a one-time initial hydration of a brand-new identity,
-            // treat missing signing records on a non-empty DB as lost/wiped WAL and fail closed!
             if !allow_initial_hydration {
                 bail!(
                     "signer continuity violation [A01]: local ledger is at height {local_h} > 0, but validator {} has no durable signing records on disk (refusing to sign with lost/wiped history)",
@@ -978,23 +1216,47 @@ impl FortNode {
             return Ok(());
         }
 
-        let (&highest_h, &highest_hash) = recorded.iter().next_back().unwrap();
-        if local_h < highest_h {
-            bail!(
-                "signer continuity violation: validator {} previously signed height {highest_h} (block {}), but local ledger is at stale height {local_h}",
-                validator.to_bech32m(),
-                hex::encode(highest_hash),
-            );
-        }
-        if let Some(blk) = self.get_block(highest_h) {
-            let actual = blk.header.block_hash();
-            if actual != highest_hash {
+        if let Some((&highest_h, &highest_hash)) = recorded.iter().next_back() {
+            if local_h < highest_h {
                 bail!(
-                    "signer continuity violation: validator {} previously signed block {} at height {highest_h}, but local ledger contains conflicting block {}",
+                    "signer continuity violation: validator {} previously signed height {highest_h} (block {}), but local ledger is at stale height {local_h}",
                     validator.to_bech32m(),
                     hex::encode(highest_hash),
-                    hex::encode(actual),
                 );
+            }
+            if let Some(blk) = self.get_block(highest_h) {
+                let actual = blk.header.block_hash();
+                if actual != highest_hash {
+                    bail!(
+                        "signer continuity violation: validator {} previously signed block {} at height {highest_h}, but local ledger contains conflicting block {}",
+                        validator.to_bech32m(),
+                        hex::encode(highest_hash),
+                        hex::encode(actual),
+                    );
+                }
+            }
+        }
+        if let Some(((highest_commit_h, _, _), &commit_hash)) = bft_votes
+            .iter()
+            .filter(|((_, _, vt), _)| vt == "commit")
+            .max_by_key(|((h, r, _), _)| (*h, *r))
+        {
+            if local_h + 1 < *highest_commit_h {
+                bail!(
+                    "signer continuity violation: validator {} previously emitted BFT Commit for height {highest_commit_h}, but local ledger is at stale height {local_h}",
+                    validator.to_bech32m(),
+                );
+            }
+            if let Some(blk) = self.get_block(*highest_commit_h) {
+                let actual = blk.header.block_hash();
+                if actual != commit_hash {
+                    bail!(
+                        "signer continuity violation: validator {} previously emitted BFT Commit for {} at height {highest_commit_h}, but local ledger contains conflicting block {}",
+                        validator.to_bech32m(),
+                        hex::encode(commit_hash),
+                        hex::encode(actual),
+                    );
+                }
             }
         }
         Ok(())
@@ -1045,9 +1307,9 @@ impl FortNode {
             if let Some(ck) = cached {
                 return Ok(ck);
             }
-            let roots = self.provider.state_roots()?;
-            let snapshot = self.provider.export_snapshot()?;
-            if snapshot.meta.height != height || snapshot.meta.last_block_hash != block_hash {
+            let (snap_height, snap_hash, roots, manifest_hash) =
+                self.provider.compute_manifest_snapshot_header()?;
+            if snap_height != height || snap_hash != block_hash {
                 // Concurrent block commit in progress; retry so header, roots, and manifest stay consistent.
                 continue;
             }
@@ -1134,7 +1396,6 @@ impl FortNode {
                     )?;
                 }
             }
-            let manifest_hash = snapshot.compute_manifest_hash(&roots);
             let protocol_version = self
                 .config
                 .protocol_schedule
@@ -1262,9 +1523,32 @@ impl FortNode {
         } else {
             Some(checkpoint.manifest_hash)
         };
+        // [C-C2] Reject snapshot rollback to an older or equal height (`snapshot.meta.height <= latest_height`).
+        let cur_h = self.latest_height();
+        if checkpoint.height <= cur_h && cur_h > 0 {
+            bail!(
+                "snapshot height {} does not advance beyond local height {}",
+                checkpoint.height,
+                cur_h
+            );
+        }
         let meta = snapshot.meta.clone();
         self.provider
             .import_snapshot_verified(snapshot, checkpoint.roots, expected_manifest)?;
+
+        // [A-H05] Derive exact Commit QC `statement_hash` for V10+ snapshot checkpoints so the next
+        // block's `parent_qc_hash` is verified/built deterministically even without the prior QC struct!
+        let hydrated_qc_stmt_hash = if checkpoint.protocol_version >= PROTOCOL_VERSION_V10_BFT
+            && checkpoint.height > 0
+        {
+            Some(QuorumCertificate::statement_hash_from_checkpoint(&checkpoint))
+        } else {
+            None
+        };
+        if let Ok(mut persisted_meta) = self.provider.get_chain_meta() {
+            persisted_meta.last_bft_qc_statement_hash = hydrated_qc_stmt_hash;
+            let _ = self.provider.commit_chain_meta(persisted_meta);
+        }
 
         // Atomically restore LocalFeeMarket & BlockHistory from verified durable ChainMeta (`[P0-03]`),
         // keeping local finality SEPARATE from untrusted snapshot metadata (`[P0-04]`)!
@@ -1278,6 +1562,9 @@ impl FortNode {
             hist.last_block_hash = checkpoint.block_hash;
             hist.last_timestamp_ms = meta.last_timestamp_ms.or(Some(checkpoint.timestamp_ms));
             hist.activated_upgrades = meta.activated_upgrades.clone();
+            hist.excluded_validators = meta.excluded_validators.clone();
+            hist.latest_bft_qc = None;
+            hist.last_bft_qc_statement_hash = hydrated_qc_stmt_hash;
             hist.history_synced_floor = if checkpoint.height > 0 {
                 checkpoint.height + 1
             } else {
@@ -1501,6 +1788,98 @@ impl FortNode {
             .params_for_height_with_activations(expected_height, &next_activated)
             .clone();
 
+        // Validate V10+ BFT header commitments, committee membership, equivocation proofs & MANDATORY Commit QC (`[A-C01]`, `[D-CRIT-01]`).
+        let mut newly_excluded: Vec<Address> = Vec::new();
+        let mut verified_bft_cert: Option<(QuorumCertificate, FinalityCertificate)> = None;
+        if active_params.enable_bft_consensus() {
+            let active_comm = self.active_committee();
+            let expected_comm_root = compute_committee_root(&active_comm);
+            ensure!(
+                block.header.committee_root == Some(expected_comm_root),
+                "delta BFT block {expected_height} committee_root mismatch"
+            );
+            let expected_pqc = self.expected_parent_qc_hash(expected_height);
+            ensure!(
+                block.header.parent_qc_hash == expected_pqc,
+                "delta BFT block {expected_height} parent_qc_hash mismatch"
+            );
+            if let Some(expected_proposer) =
+                deterministic_proposer(&active_comm, expected_height, block.header.round)
+            {
+                ensure!(
+                    block.header.proposer == expected_proposer,
+                    "delta BFT block {expected_height} round {} proposer {} != expected {}",
+                    block.header.round,
+                    block.header.proposer.to_bech32m(),
+                    expected_proposer.to_bech32m()
+                );
+            }
+            ensure!(
+                block.equivocation_evidence.len() <= MAX_EVIDENCE_PER_BLOCK,
+                "delta BFT block {expected_height} exceeds MAX_EVIDENCE_PER_BLOCK"
+            );
+            let expected_ev_root = compute_evidence_root(&block.equivocation_evidence);
+            ensure!(
+                block.header.evidence_root == Some(expected_ev_root),
+                "delta BFT block {expected_height} evidence_root mismatch"
+            );
+            let already_excluded: HashSet<Address> =
+                self.excluded_validators().into_iter().collect();
+            let mut seen_ev_ids = HashSet::new();
+            let mut seen_offenders = HashSet::new();
+            for ev in &block.equivocation_evidence {
+                ensure!(
+                    seen_ev_ids.insert(ev.evidence_id()),
+                    "delta BFT block {expected_height} contains duplicate EquivocationEvidence"
+                );
+                ensure!(
+                    ev.height() <= expected_height
+                        && expected_height.saturating_sub(ev.height()) <= MAX_EVIDENCE_AGE_BLOCKS,
+                    "delta BFT block {expected_height} EquivocationEvidence height {} outside valid window",
+                    ev.height()
+                );
+                ev.verify(self.config.chain_id, self.config.genesis_hash, &active_comm)?;
+                let offender = ev.offender();
+                ensure!(
+                    !already_excluded.contains(&offender),
+                    "delta BFT block {expected_height} replays evidence for already-excluded validator"
+                );
+                ensure!(
+                    seen_offenders.insert(offender),
+                    "delta BFT block {expected_height} contains duplicate EquivocationEvidence for same offender"
+                );
+                newly_excluded.push(offender);
+            }
+            // [A-C01 / D-CRIT-01] V10+ BFT blocks MUST unconditionally carry a verified Commit QC!
+            let qc = block.bft_qc.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "delta BFT block {expected_height} missing mandatory Commit bft_qc [A-C01]"
+                )
+            })?;
+            qc.verify(self.config.chain_id, self.config.genesis_hash, &active_comm)?;
+            ensure!(
+                qc.vote_type == BftVoteType::Commit
+                    && qc.height == expected_height
+                    && qc.protocol_version == block.header.protocol_version
+                    && qc.timestamp_ms == block.header.timestamp_ms
+                    && qc.block_hash == block.header.block_hash(),
+                "delta BFT block {expected_height} attached QC statement mismatch"
+            );
+            let cert = qc.to_finality_certificate()?;
+            verified_bft_cert = Some((qc.clone(), cert));
+        } else {
+            // [A-L01] Pre-V10 blocks MUST NOT populate V10+ BFT header or body fields.
+            ensure!(
+                block.header.round == 0
+                    && block.header.parent_qc_hash.is_none()
+                    && block.header.evidence_root.is_none()
+                    && block.header.committee_root.is_none()
+                    && block.equivocation_evidence.is_empty()
+                    && block.bft_qc.is_none(),
+                "pre-V10 block {expected_height} cannot carry BFT header fields, QC, or equivocation_evidence"
+            );
+        }
+
         // Complete structural, count, gas, and root validation (`[NODE-H01]`)
         if block.txs.len() != block.witnesses.len() || block.txs.len() != block.receipts.len() {
             bail!(
@@ -1611,7 +1990,7 @@ impl FortNode {
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
         let block_hash = block.header.block_hash();
-        let (finalized_height, finalized_block_hash, pending_votes_json, history_synced_floor) = {
+        let (mut finalized_height, mut finalized_block_hash, pending_votes_json, history_synced_floor) = {
             let hist = self.history.read().unwrap();
             let votes_j = hist
                 .readiness_votes
@@ -1627,6 +2006,54 @@ impl FortNode {
             )
         };
         let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
+        let mut next_excluded = prev_meta.excluded_validators.clone();
+        for addr in &newly_excluded {
+            if !next_excluded.contains(addr) {
+                next_excluded.push(*addr);
+            }
+        }
+        next_excluded.sort();
+        next_excluded.dedup();
+        if let Some((ref qc, _)) = verified_bft_cert {
+            if expected_height > finalized_height {
+                finalized_height = expected_height;
+                finalized_block_hash = block_hash;
+            }
+            // Verify QC's manifest_hash matches deterministic post-commit manifest!
+            let mut check_batch = batch.clone();
+            check_batch.meta = Some(ChainMeta {
+                height: block.header.height,
+                last_block_hash: block_hash,
+                last_timestamp_ms: Some(block.header.timestamp_ms),
+                active_protocol_version: active_params.protocol_version,
+                min_base_fee: fm_snapshot.min_base_fee,
+                hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
+                activated_upgrades: next_activated.clone(),
+                finalized_height,
+                finalized_block_hash,
+                pending_upgrade_votes_json: pending_votes_json.clone(),
+                history_synced_floor,
+                signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes.clone(),
+                note_tree_epoch: prev_meta.note_tree_epoch,
+                retained_epoch_note_roots: prev_meta.retained_epoch_note_roots.clone(),
+                cert_sync_cursor: prev_meta.cert_sync_cursor,
+                cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors.clone(),
+                cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors.clone(),
+                excluded_validators: next_excluded.clone(),
+                last_bft_qc_statement_hash: Some(qc.statement_hash()),
+            });
+            let expected_manifest = self
+                .provider
+                .preview_batch_manifest_hash(&check_batch, &exec_out.roots)?;
+            ensure!(
+                qc.manifest_hash == expected_manifest && qc.roots == exec_out.roots,
+                "delta BFT block {expected_height} Commit QC manifest/roots mismatch"
+            );
+        }
+        let next_qc_stmt_hash = verified_bft_cert
+            .as_ref()
+            .map(|(qc, _)| qc.statement_hash())
+            .or(prev_meta.last_bft_qc_statement_hash);
         let new_meta = ChainMeta {
             height: block.header.height,
             last_block_hash: block_hash,
@@ -1645,8 +2072,15 @@ impl FortNode {
             cert_sync_cursor: prev_meta.cert_sync_cursor,
             cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
             cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
+            excluded_validators: next_excluded.clone(),
+            last_bft_qc_statement_hash: next_qc_stmt_hash,
         };
         batch.meta = Some(new_meta);
+        if let Some((_, ref cert)) = verified_bft_cert {
+            if let Ok(cert_json) = serde_json::to_string(cert) {
+                batch.finality_cert_record = Some((expected_height, cert_json));
+            }
+        }
         if self.config.max_retained_blocks > 0 {
             if let Ok(blk_json) = serde_json::to_string(&block) {
                 let rcpt_pairs: Vec<([u8; 32], String)> = block
@@ -1710,13 +2144,33 @@ impl FortNode {
             hist.last_block_hash = block_hash;
             hist.last_timestamp_ms = Some(block.header.timestamp_ms);
             hist.activated_upgrades = next_activated;
+            hist.excluded_validators = next_excluded;
             hist.cached_checkpoint = None;
+            if let Some((qc, cert)) = verified_bft_cert.clone() {
+                if expected_height >= hist.finalized_height {
+                    hist.finalized_height = expected_height;
+                    hist.finalized_block_hash = block_hash;
+                    hist.latest_finality_cert = Some(cert.clone());
+                    hist.last_bft_qc_statement_hash = Some(qc.statement_hash());
+                    hist.latest_bft_qc = Some(qc);
+                }
+                hist.finality_certs.insert(expected_height, cert);
+                while hist.finality_certs.len() > MAX_CACHED_FINALITY_CERTS {
+                    if let Some(oldest) = hist.finality_certs.keys().next().copied() {
+                        hist.finality_certs.remove(&oldest);
+                    }
+                }
+            }
             hist.recent_headers.push_back(block.header.clone());
             while hist.recent_headers.len() > 256 {
                 hist.recent_headers.pop_front();
             }
         }
         self.record_block_and_receipts_in_history(block, false);
+        if let Some((_, cert)) = verified_bft_cert {
+            self.observe_bft_quorum(expected_height, block_hash, roots, std::time::Instant::now());
+            let _ = self.finality_tx.send(cert);
+        }
         let _ = self.events_tx.send(BlockEvent {
             event: "block",
             chain_id: self.config.chain_id,
@@ -1824,6 +2278,33 @@ impl FortNode {
         memo: &[u8],
     ) -> Result<(ShieldedNote, u64, StateRoots)> {
         let (note, enc) = EncryptedNote::seal(recipient, value, NATIVE_FORT_ASSET_ID, memo)?;
+        let cm = note.commitment();
+        let before_len = self.provider.list_notes(0, usize::MAX)?.len() as u64;
+        let mut batch = StateWriteBatch::default();
+        batch.new_notes.push((cm, enc));
+        let roots = self.provider.commit_batch(batch)?;
+        self.history.write().unwrap().cached_checkpoint = None;
+        Ok((note, before_len, roots))
+    }
+
+    /// Deterministically mints a genesis shielded note across all multi-validator BFT genesis nodes
+    /// so every validator computes the exact same height-0 `state_root` and `note_root` (`v0.6.0`).
+    pub fn mint_genesis_shielded_note_deterministic(
+        &self,
+        recipient: &ShieldedPaymentAddress,
+        value: u128,
+        memo: &[u8],
+        kem_seed: &[u8; 32],
+        blinding: [u8; 32],
+    ) -> Result<(ShieldedNote, u64, StateRoots)> {
+        let (note, enc) = EncryptedNote::seal_deterministic(
+            recipient,
+            value,
+            NATIVE_FORT_ASSET_ID,
+            memo,
+            kem_seed,
+            blinding,
+        )?;
         let cm = note.commitment();
         let before_len = self.provider.list_notes(0, usize::MAX)?.len() as u64;
         let mut batch = StateWriteBatch::default();
@@ -2142,6 +2623,35 @@ impl FortNode {
             .collect()
     }
 
+    /// Looks up a pending transaction in the local mempool by exact 32-byte `tx_hash` (for P2P `GetTx`).
+    pub fn get_mempool_tx_by_hash(&self, tx_hash: &[u8; 32]) -> Option<TxEnvelope> {
+        let mp = self.mempool.lock().unwrap();
+        if !mp.seen_hashes.contains(tx_hash) {
+            return None;
+        }
+        mp.queue
+            .iter()
+            .find(|(tx, _)| &tx.tx_hash() == tx_hash)
+            .map(|(tx, _)| tx.clone())
+    }
+
+    /// Resolves all mempool txs matching a BIP-152 compact-block 8-byte short ID (returning multiple on collision).
+    pub fn get_mempool_txs_by_short_id(
+        &self,
+        header_hash: &[u8; 32],
+        short_id: [u8; 8],
+    ) -> Vec<TxEnvelope> {
+        let mp = self.mempool.lock().unwrap();
+        mp.queue
+            .iter()
+            .filter(|(tx, _)| {
+                crate::p2p::CompactBlockAnnouncement::short_id(header_hash, &tx.tx_hash())
+                    == short_id
+            })
+            .map(|(tx, _)| tx.clone())
+            .collect()
+    }
+
     pub fn latest_height(&self) -> u64 {
         self.history.read().unwrap().latest_height
     }
@@ -2391,6 +2901,13 @@ impl FortNode {
             .protocol_schedule
             .params_for_height_with_activations(height, &next_activated)
             .clone();
+        // [A-M05] Refuse legacy PoA single-node block production once Protocol V10+ BFT activates!
+        if active_params.enable_bft_consensus() {
+            bail!(
+                "legacy PoA produce_block_with_timestamp is disabled under Protocol V{} BFT consensus [A-M05]",
+                active_params.protocol_version
+            );
+        }
         let effective_block_gas = self.config.max_block_gas.min(active_params.max_block_gas);
         let allow_shielded = self.config.allow_shielded;
 
@@ -2545,6 +3062,10 @@ impl FortNode {
             proposer_sig_alg: self.config.validator_key.alg,
             proposer_pubkey: self.config.validator_key.pubkey.clone(),
             proposer_sig: Vec::new(),
+            round: 0,
+            parent_qc_hash: None,
+            evidence_root: None,
+            committee_root: None,
         };
         let digest = header.signing_digest();
         header.proposer_sig = self.config.validator_key.sign(&digest)?;
@@ -2589,6 +3110,8 @@ impl FortNode {
             cert_sync_cursor: prev_meta.cert_sync_cursor,
             cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
             cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
+            excluded_validators: prev_meta.excluded_validators,
+            last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
         };
 
         let block = Block {
@@ -2598,6 +3121,8 @@ impl FortNode {
             receipts: exec_out.receipts,
             proposer_tip_note: exec_out.proposer_tip_note,
             batch_seal: None,
+            bft_qc: None,
+            equivocation_evidence: Vec::new(),
         };
 
         // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts (`[P0-03]`)!
@@ -2653,6 +3178,797 @@ impl FortNode {
             .unwrap_or_default()
             .as_millis() as u64;
         self.produce_block_with_timestamp(now_ms).await
+    }
+
+    /// BFT Stage 1 (`v0.6.0`): Builds a candidate block proposal WITHOUT mutating SQLite,
+    /// RAM history, or the mempool (transactions are only drained upon `commit_finalized_block`!).
+    pub async fn build_block_proposal(
+        &self,
+        round: u32,
+        timestamp_ms: u64,
+        parent_qc_hash: Option<[u8; 32]>,
+        candidate_evidence: Vec<EquivocationEvidence>,
+    ) -> Result<StagedBlockProposal> {
+        let (height, parent_hash, prev_ts, mut next_activated, recent_headers, votes, excluded_now) = {
+            let guard = self.history.read().unwrap();
+            (
+                guard.latest_height + 1,
+                guard.last_block_hash,
+                guard.last_timestamp_ms,
+                guard.activated_upgrades.clone(),
+                guard.recent_headers.iter().cloned().collect::<Vec<_>>(),
+                guard.readiness_votes.clone(),
+                guard.excluded_validators.clone(),
+            )
+        };
+        let tv = if self.config.trusted_validators.is_empty() {
+            None
+        } else {
+            Some(self.config.trusted_validators.as_slice())
+        };
+        self.config.protocol_schedule.evaluate_signaling_activations(
+            &recent_headers,
+            tv,
+            height,
+            &mut next_activated,
+        );
+        if let Some(roster) = tv {
+            for u in &self.config.protocol_schedule.upgrades {
+                if u.require_signaling
+                    && height >= u.activation_height
+                    && !next_activated.contains_key(&u.params.protocol_version)
+                    && ProtocolSchedule::signed_roster_quorum_reached(
+                        &votes,
+                        self.config.chain_id,
+                        u.params.protocol_version,
+                        roster,
+                        u.quorum_num,
+                        u.quorum_den,
+                    )
+                {
+                    next_activated.insert(u.params.protocol_version, height);
+                }
+            }
+        }
+        let active_params = self
+            .config
+            .protocol_schedule
+            .params_for_height_with_activations(height, &next_activated)
+            .clone();
+        let active_comm = self.active_committee();
+        let proposer = self.validator_address();
+        if active_params.enable_bft_consensus() {
+            if let Some(expected) = deterministic_proposer(&active_comm, height, round) {
+                ensure!(
+                    proposer == expected,
+                    "local validator {} is not deterministic proposer {} for (h={height}, r={round})",
+                    proposer.to_bech32m(),
+                    expected.to_bech32m()
+                );
+            }
+        }
+
+        // Filter & deduplicate valid new equivocation evidence (effective at height + 1!)
+        let already_excluded: HashSet<Address> = excluded_now.iter().copied().collect();
+        let mut valid_evidence: Vec<EquivocationEvidence> = Vec::new();
+        let mut seen_ev_ids: HashSet<[u8; 32]> = HashSet::new();
+        let mut seen_offenders: HashSet<Address> = HashSet::new();
+        let mut newly_excluded: Vec<Address> = Vec::new();
+        if active_params.enable_bft_consensus() {
+            for ev in candidate_evidence {
+                if valid_evidence.len() >= MAX_EVIDENCE_PER_BLOCK {
+                    break;
+                }
+                let offender = ev.offender();
+                if already_excluded.contains(&offender)
+                    || ev.height() > height
+                    || height.saturating_sub(ev.height()) > MAX_EVIDENCE_AGE_BLOCKS
+                    || !seen_ev_ids.insert(ev.evidence_id())
+                    || !seen_offenders.insert(offender)
+                {
+                    continue;
+                }
+                if ev
+                    .verify(self.config.chain_id, self.config.genesis_hash, &active_comm)
+                    .is_ok()
+                {
+                    newly_excluded.push(offender);
+                    valid_evidence.push(ev);
+                }
+            }
+        }
+
+        let effective_ts = match prev_ts {
+            Some(prev) if timestamp_ms <= prev => prev.saturating_add(1),
+            _ => timestamp_ms,
+        };
+        let effective_block_gas = self.config.max_block_gas.min(active_params.max_block_gas);
+        let effective_max_txs = self
+            .config
+            .max_txs_per_block
+            .min(active_params.max_txs_per_block);
+        let mut fm_snapshot = self.fee_market.read().unwrap().clone();
+        fm_snapshot.set_min_base_fee(active_params.min_base_fee);
+
+        // Non-destructive mempool selection (keeps txs queued until Commit QC finalizes!)
+        let selected: Vec<TxEnvelope> = {
+            let mp = self.mempool.lock().unwrap();
+            if mp.queue.is_empty() {
+                Vec::new()
+            } else {
+                let mut candidates: Vec<(usize, u128, TxEnvelope, usize)> = mp
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .map(|(arrival_idx, (tx, wire_sz))| {
+                        let priority = match &tx.body.kind {
+                            TxKind::Shielded(s) => s.fee / (tx.body.gas_limit.max(1) as u128),
+                            TxKind::Public(_) => tx.body.gas_price,
+                        };
+                        (arrival_idx, priority, tx.clone(), *wire_sz)
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+                const MAX_BLOCK_WIRE_BYTES: usize = 10 * 1024 * 1024;
+                let mut block_gas_used: u64 = 0;
+                let mut block_wire_bytes: usize = 0;
+                let mut picked = Vec::new();
+                for (_idx, _prio, tx, wire_sz) in candidates {
+                    if active_params.check_deployment(&tx.body.kind).is_err() {
+                        continue;
+                    }
+                    if active_params.shielded_only {
+                        let prohibited = match &tx.body.kind {
+                            TxKind::Public(_) => true,
+                            TxKind::Shielded(s) => s.disclosed_value.unwrap_or(0) > 0,
+                        };
+                        if prohibited {
+                            continue;
+                        }
+                    }
+                    let gas = tx.body.gas_limit;
+                    let fits_gas = picked.is_empty()
+                        || block_gas_used.saturating_add(gas) <= effective_block_gas;
+                    let fits_wire = picked.is_empty()
+                        || block_wire_bytes.saturating_add(wire_sz) <= MAX_BLOCK_WIRE_BYTES;
+                    if picked.len() < effective_max_txs && fits_gas && fits_wire {
+                        block_gas_used = block_gas_used.saturating_add(gas);
+                        block_wire_bytes = block_wire_bytes.saturating_add(wire_sz);
+                        picked.push(tx);
+                    }
+                }
+                picked
+            }
+        };
+
+        let tip_policy = if active_params.shielded_proposer_tips {
+            ProposerTipPolicy::V6Produce(self.config.proposer_shielded_address.as_ref())
+        } else {
+            ProposerTipPolicy::LegacyPublicAccount
+        };
+
+        let (exec_out, mut batch) = execute_block_staged_with_sponsorship_epoch(
+            self.config.chain_id,
+            self.config.genesis_hash,
+            height,
+            effective_ts,
+            proposer,
+            &selected,
+            self.provider.clone(),
+            &self.vm.for_protocol(active_params.protocol_version),
+            &fm_snapshot,
+            active_params.max_tx_gas,
+            self.config.allow_shielded,
+            active_params.shielded_only,
+            active_params.allow_fee_sponsorship,
+            self.config.sponsor_epoch_blocks,
+            tip_policy,
+        )
+        .await?;
+
+        fm_snapshot.update_after_block(&exec_out.gas_by_target);
+
+        let mut tx_bodies = Vec::with_capacity(selected.len());
+        let mut witnesses = Vec::with_capacity(selected.len());
+        let mut tx_hashes = Vec::with_capacity(selected.len());
+        let mut wit_hashes = Vec::with_capacity(selected.len());
+        for env in selected {
+            tx_hashes.push(env.tx_hash());
+            wit_hashes.push(env.witness.digest());
+            tx_bodies.push(env.body);
+            witnesses.push(env.witness);
+        }
+        let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
+
+        let (hdr_parent_qc, hdr_ev_root, hdr_comm_root) = if active_params.enable_bft_consensus() {
+            (
+                parent_qc_hash,
+                Some(compute_evidence_root(&valid_evidence)),
+                Some(compute_committee_root(&active_comm)),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let mut header = BlockHeader {
+            chain_id: self.config.chain_id,
+            protocol_version: active_params.protocol_version,
+            upgrade_signal: self.config.protocol_schedule.local_upgrade_signal,
+            height,
+            timestamp_ms: effective_ts,
+            parent_hash,
+            state_root: exec_out.roots.state_root,
+            accounts_root: exec_out.roots.accounts_root,
+            note_root: exec_out.roots.note_root,
+            nullifier_root: exec_out.roots.nullifier_root,
+            txs_root: compute_list_root(&tx_hashes),
+            witness_root: compute_list_root(&wit_hashes),
+            receipts_root: compute_list_root(&receipt_hashes),
+            base_fee_burned: exec_out.total_base_fee_burned,
+            priority_tips: exec_out.total_priority_tips,
+            proposer,
+            proposer_sig_alg: self.config.validator_key.alg,
+            proposer_pubkey: self.config.validator_key.pubkey.clone(),
+            proposer_sig: Vec::new(),
+            round: if active_params.enable_bft_consensus() {
+                round
+            } else {
+                0
+            },
+            parent_qc_hash: hdr_parent_qc,
+            evidence_root: hdr_ev_root,
+            committee_root: hdr_comm_root,
+        };
+        let digest = header.signing_digest();
+        header.proposer_sig = self.config.validator_key.sign(&digest)?;
+        let block_hash = header.block_hash();
+
+        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
+        let pending_votes_json = {
+            let hist = self.history.read().unwrap();
+            hist.readiness_votes
+                .iter()
+                .filter(|v| !next_activated.contains_key(&v.target_version))
+                .filter_map(|v| serde_json::to_string(v).ok())
+                .collect::<Vec<_>>()
+        };
+        let mut next_excluded = excluded_now;
+        for addr in &newly_excluded {
+            if !next_excluded.contains(addr) {
+                next_excluded.push(*addr);
+            }
+        }
+        next_excluded.sort();
+        next_excluded.dedup();
+        let next_meta = ChainMeta {
+            height,
+            last_block_hash: block_hash,
+            last_timestamp_ms: Some(effective_ts),
+            active_protocol_version: active_params.protocol_version,
+            min_base_fee: fm_snapshot.min_base_fee,
+            hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
+            activated_upgrades: next_activated.clone(),
+            finalized_height: height,
+            finalized_block_hash: block_hash,
+            pending_upgrade_votes_json: pending_votes_json,
+            history_synced_floor: self.history_synced_floor(),
+            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
+            note_tree_epoch: prev_meta.note_tree_epoch,
+            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
+            cert_sync_cursor: prev_meta.cert_sync_cursor,
+            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
+            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
+            excluded_validators: next_excluded,
+            last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
+        };
+        batch.meta = Some(next_meta);
+        let manifest_hash = self
+            .provider
+            .preview_batch_manifest_hash(&batch, &exec_out.roots)?;
+
+        let block = Block {
+            header,
+            txs: tx_bodies,
+            witnesses,
+            receipts: exec_out.receipts,
+            proposer_tip_note: exec_out.proposer_tip_note,
+            batch_seal: None,
+            bft_qc: None,
+            equivocation_evidence: valid_evidence,
+        };
+
+        Ok(StagedBlockProposal {
+            block,
+            batch,
+            fee_market_after: fm_snapshot,
+            next_activated,
+            active_protocol_version: active_params.protocol_version,
+            roots: exec_out.roots,
+            manifest_hash,
+            parallel_waves: exec_out.parallel_waves,
+            max_wave_width: exec_out.max_wave_width,
+            newly_excluded,
+        })
+    }
+
+    /// BFT Stage 2 (`v0.6.0`): Validates a peer's block proposal WITHOUT mutating SQLite or RAM,
+    /// returning a `StagedBlockProposal` ready for voting and later atomic commit.
+    pub async fn validate_block_proposal(
+        &self,
+        block: &Block,
+        max_clock_drift_ms: u64,
+    ) -> Result<StagedBlockProposal> {
+        let (
+            expected_height,
+            expected_parent,
+            prev_ts,
+            mut next_activated,
+            recent_headers,
+            votes,
+            excluded_now,
+            latest_qc,
+        ) = {
+            let hist = self.history.read().unwrap();
+            (
+                hist.latest_height + 1,
+                hist.last_block_hash,
+                hist.last_timestamp_ms,
+                hist.activated_upgrades.clone(),
+                hist.recent_headers.iter().cloned().collect::<Vec<_>>(),
+                hist.readiness_votes.clone(),
+                hist.excluded_validators.clone(),
+                hist.latest_bft_qc.clone(),
+            )
+        };
+        ensure!(
+            block.header.chain_id == self.config.chain_id,
+            "proposal chain_id mismatch"
+        );
+        ensure!(
+            block.header.height == expected_height,
+            "proposal height {} != expected {expected_height}",
+            block.header.height
+        );
+        ensure!(
+            block.header.parent_hash == expected_parent,
+            "proposal parent_hash mismatch at height {expected_height}"
+        );
+        if let Some(prev) = prev_ts {
+            ensure!(
+                block.header.timestamp_ms > prev,
+                "proposal timestamp {} <= parent timestamp {prev}",
+                block.header.timestamp_ms
+            );
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        // [A-M04] Allow `prev_ts + 1` even if the parent block itself had positive clock drift so
+        // monotonic timestamps never wedge liveness across slightly skewed validators!
+        let max_allowed_ts = now_ms
+            .saturating_add(max_clock_drift_ms)
+            .max(prev_ts.unwrap_or(0).saturating_add(1));
+        ensure!(
+            block.header.timestamp_ms <= max_allowed_ts,
+            "proposal timestamp {} exceeds clock drift ceiling {max_allowed_ts}",
+            block.header.timestamp_ms
+        );
+        ensure!(
+            block.header.verify_proposer_sig(),
+            "proposal proposer PQ signature invalid at height {expected_height}"
+        );
+
+        let tv = if self.config.trusted_validators.is_empty() {
+            None
+        } else {
+            Some(self.config.trusted_validators.as_slice())
+        };
+        self.config.protocol_schedule.evaluate_signaling_activations(
+            &recent_headers,
+            tv,
+            expected_height,
+            &mut next_activated,
+        );
+        if let Some(roster) = tv {
+            for u in &self.config.protocol_schedule.upgrades {
+                if u.require_signaling
+                    && expected_height >= u.activation_height
+                    && !next_activated.contains_key(&u.params.protocol_version)
+                    && ProtocolSchedule::signed_roster_quorum_reached(
+                        &votes,
+                        self.config.chain_id,
+                        u.params.protocol_version,
+                        roster,
+                        u.quorum_num,
+                        u.quorum_den,
+                    )
+                {
+                    next_activated.insert(u.params.protocol_version, expected_height);
+                }
+            }
+        }
+        self.config
+            .protocol_schedule
+            .validate_header_version(&block.header, &next_activated)?;
+        let active_params = self
+            .config
+            .protocol_schedule
+            .params_for_height_with_activations(expected_height, &next_activated)
+            .clone();
+
+        let active_comm = self.active_committee();
+        let mut newly_excluded: Vec<Address> = Vec::new();
+        if active_params.enable_bft_consensus() {
+            let expected_comm_root = compute_committee_root(&active_comm);
+            ensure!(
+                block.header.committee_root == Some(expected_comm_root),
+                "proposal committee_root mismatch at height {expected_height}"
+            );
+            if let Some(expected_proposer) =
+                deterministic_proposer(&active_comm, expected_height, block.header.round)
+            {
+                ensure!(
+                    block.header.proposer == expected_proposer,
+                    "proposal proposer {} != deterministic proposer {} at (h={expected_height}, r={})",
+                    block.header.proposer.to_bech32m(),
+                    expected_proposer.to_bech32m(),
+                    block.header.round
+                );
+            }
+            let expected_pqc = self.expected_parent_qc_hash(expected_height);
+            ensure!(
+                block.header.parent_qc_hash == expected_pqc,
+                "proposal parent_qc_hash mismatch at height {expected_height}"
+            );
+            let _ = latest_qc;
+            ensure!(
+                block.equivocation_evidence.len() <= MAX_EVIDENCE_PER_BLOCK,
+                "proposal exceeds MAX_EVIDENCE_PER_BLOCK"
+            );
+            ensure!(
+                block.header.evidence_root == Some(compute_evidence_root(&block.equivocation_evidence)),
+                "proposal evidence_root mismatch"
+            );
+            let already_excluded: HashSet<Address> = excluded_now.iter().copied().collect();
+            let mut seen_ev_ids = HashSet::new();
+            let mut seen_offenders = HashSet::new();
+            for ev in &block.equivocation_evidence {
+                ensure!(
+                    seen_ev_ids.insert(ev.evidence_id()),
+                    "proposal contains duplicate EquivocationEvidence"
+                );
+                ensure!(
+                    ev.height() <= expected_height
+                        && expected_height.saturating_sub(ev.height()) <= MAX_EVIDENCE_AGE_BLOCKS,
+                    "proposal EquivocationEvidence height {} outside valid window",
+                    ev.height()
+                );
+                ev.verify(self.config.chain_id, self.config.genesis_hash, &active_comm)?;
+                let offender = ev.offender();
+                ensure!(
+                    !already_excluded.contains(&offender),
+                    "proposal replays EquivocationEvidence for already-excluded validator"
+                );
+                ensure!(
+                    seen_offenders.insert(offender),
+                    "proposal contains duplicate EquivocationEvidence for same offender"
+                );
+                newly_excluded.push(offender);
+            }
+        } else {
+            ensure!(
+                block.header.round == 0
+                    && block.header.parent_qc_hash.is_none()
+                    && block.header.evidence_root.is_none()
+                    && block.header.committee_root.is_none()
+                    && block.equivocation_evidence.is_empty()
+                    && block.bft_qc.is_none(),
+                "pre-V10 proposal cannot carry BFT header fields, QC, or equivocation_evidence"
+            );
+            ensure!(
+                self.config.trusted_validators.is_empty()
+                    || self.config.trusted_validators.contains(&block.header.proposer),
+                "proposal from untrusted proposer"
+            );
+        }
+
+        ensure!(
+            block.txs.len() == block.witnesses.len() && block.txs.len() == block.receipts.len(),
+            "proposal txs/witnesses/receipts length mismatch"
+        );
+        ensure!(
+            block.txs.len() <= active_params.max_txs_per_block,
+            "proposal exceeds max_txs_per_block"
+        );
+        let mut total_declared_gas: u64 = 0;
+        for body in &block.txs {
+            active_params.check_deployment(&body.kind)?;
+            total_declared_gas = total_declared_gas
+                .checked_add(body.gas_limit)
+                .ok_or_else(|| anyhow!("proposal gas_limit overflow"))?;
+        }
+        ensure!(
+            total_declared_gas <= active_params.max_block_gas,
+            "proposal declared gas exceeds max_block_gas"
+        );
+        ensure!(
+            block.batch_seal.is_none(),
+            "proposal carries unverified batch_seal before V12 activation"
+        );
+
+        let envs: Vec<TxEnvelope> = block
+            .txs
+            .iter()
+            .cloned()
+            .zip(block.witnesses.iter().cloned())
+            .map(|(body, witness)| TxEnvelope { body, witness })
+            .collect();
+        let tx_hashes: Vec<[u8; 32]> = envs.iter().map(|e| e.tx_hash()).collect();
+        let wit_hashes: Vec<[u8; 32]> = block.witnesses.iter().map(|w| w.digest()).collect();
+        ensure!(
+            compute_list_root(&tx_hashes) == block.header.txs_root
+                && compute_list_root(&wit_hashes) == block.header.witness_root,
+            "proposal tx/witness root mismatch at height {expected_height}"
+        );
+
+        let mut fm_snapshot = self.fee_market.read().unwrap().clone();
+        fm_snapshot.set_min_base_fee(active_params.min_base_fee);
+        let tip_policy = if active_params.shielded_proposer_tips {
+            ProposerTipPolicy::V6Verify(block.proposer_tip_note.as_ref())
+        } else {
+            ensure!(
+                block.proposer_tip_note.is_none(),
+                "proposal attached proposer_tip_note before V6"
+            );
+            ProposerTipPolicy::LegacyPublicAccount
+        };
+
+        let (exec_out, mut batch) = execute_block_staged_with_sponsorship_epoch(
+            self.config.chain_id,
+            self.config.genesis_hash,
+            block.header.height,
+            block.header.timestamp_ms,
+            block.header.proposer,
+            &envs,
+            self.provider.clone(),
+            &self.vm.for_protocol(active_params.protocol_version),
+            &fm_snapshot,
+            active_params.max_tx_gas,
+            self.config.allow_shielded,
+            active_params.shielded_only,
+            active_params.allow_fee_sponsorship,
+            self.config.sponsor_epoch_blocks,
+            tip_policy,
+        )
+        .await?;
+
+        let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
+        ensure!(
+            exec_out.roots.state_root == block.header.state_root
+                && exec_out.roots.accounts_root == block.header.accounts_root
+                && exec_out.roots.note_root == block.header.note_root
+                && exec_out.roots.nullifier_root == block.header.nullifier_root
+                && compute_list_root(&receipt_hashes) == block.header.receipts_root
+                && exec_out.total_base_fee_burned == block.header.base_fee_burned
+                && exec_out.total_priority_tips == block.header.priority_tips
+                && block.receipts == exec_out.receipts,
+            "proposal execution roots/receipts/fees diverged from signed header at height {expected_height}"
+        );
+
+        fm_snapshot.update_after_block(&exec_out.gas_by_target);
+        let block_hash = block.header.block_hash();
+        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
+        let pending_votes_json = {
+            let hist = self.history.read().unwrap();
+            hist.readiness_votes
+                .iter()
+                .filter(|v| !next_activated.contains_key(&v.target_version))
+                .filter_map(|v| serde_json::to_string(v).ok())
+                .collect::<Vec<_>>()
+        };
+        let mut next_excluded = excluded_now;
+        for addr in &newly_excluded {
+            if !next_excluded.contains(addr) {
+                next_excluded.push(*addr);
+            }
+        }
+        next_excluded.sort();
+        next_excluded.dedup();
+        let next_meta = ChainMeta {
+            height: expected_height,
+            last_block_hash: block_hash,
+            last_timestamp_ms: Some(block.header.timestamp_ms),
+            active_protocol_version: active_params.protocol_version,
+            min_base_fee: fm_snapshot.min_base_fee,
+            hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
+            activated_upgrades: next_activated.clone(),
+            finalized_height: expected_height,
+            finalized_block_hash: block_hash,
+            pending_upgrade_votes_json: pending_votes_json,
+            history_synced_floor: self.history_synced_floor(),
+            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
+            note_tree_epoch: prev_meta.note_tree_epoch,
+            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
+            cert_sync_cursor: prev_meta.cert_sync_cursor,
+            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
+            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
+            excluded_validators: next_excluded,
+            last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
+        };
+        batch.meta = Some(next_meta);
+        let manifest_hash = self
+            .provider
+            .preview_batch_manifest_hash(&batch, &exec_out.roots)?;
+
+        Ok(StagedBlockProposal {
+            block: block.clone(),
+            batch,
+            fee_market_after: fm_snapshot,
+            next_activated,
+            active_protocol_version: active_params.protocol_version,
+            roots: exec_out.roots,
+            manifest_hash,
+            parallel_waves: exec_out.parallel_waves,
+            max_wave_width: exec_out.max_wave_width,
+            newly_excluded,
+        })
+    }
+
+    /// BFT Stage 3 (`v0.6.0`): Atomically commits a validated `StagedBlockProposal` together with
+    /// its strict `> 2N/3` Commit `QuorumCertificate` and paired `FinalityCertificate` in ONE
+    /// SQLite transaction — guaranteeing `certificates_complete: true` from Block 1!
+    pub async fn commit_finalized_block(
+        &self,
+        mut staged: StagedBlockProposal,
+        commit_qc: QuorumCertificate,
+    ) -> Result<FinalityCertificate> {
+        let height = staged.block.header.height;
+        let block_hash = staged.block.header.block_hash();
+        ensure!(
+            height == self.latest_height() + 1,
+            "commit_finalized_block height {height} != latest_height + 1 ({})",
+            self.latest_height() + 1
+        );
+        // Verify QC against the pre-commit active committee (denominator frozen during round!)
+        let active_comm = self.active_committee();
+        commit_qc.verify(self.config.chain_id, self.config.genesis_hash, &active_comm)?;
+        ensure!(
+            commit_qc.vote_type == BftVoteType::Commit
+                && commit_qc.height == height
+                && commit_qc.block_hash == block_hash
+                && commit_qc.roots == staged.roots
+                && commit_qc.manifest_hash == staged.manifest_hash,
+            "commit_qc statement does not match staged block at height {height}"
+        );
+        let cert = commit_qc.to_finality_certificate()?;
+        let cert_json = serde_json::to_string(&cert)?;
+        let qc_stmt_hash = commit_qc.statement_hash();
+
+        // [A-M06 / A-H05] Refresh local-only `ChainMeta` fields right before committing so
+        // concurrent cert sync / history backfill / checkpoint watermarks are never overwritten,
+        // and persist `last_bft_qc_statement_hash` durably for zero-retention restarts!
+        if let Some(ref mut meta) = staged.batch.meta {
+            if let Ok(fresh_meta) = self.provider.get_chain_meta() {
+                meta.signed_checkpoint_hashes = fresh_meta.signed_checkpoint_hashes;
+                meta.history_synced_floor = self.history_synced_floor();
+                meta.cert_sync_cursor = fresh_meta.cert_sync_cursor;
+                meta.cert_sync_peer_cursors = fresh_meta.cert_sync_peer_cursors;
+                meta.cert_reconcile_peer_cursors = fresh_meta.cert_reconcile_peer_cursors;
+            }
+            meta.last_bft_qc_statement_hash = Some(qc_stmt_hash);
+        }
+
+        staged.block.bft_qc = Some(commit_qc.clone());
+        let next_excluded = staged
+            .batch
+            .meta
+            .as_ref()
+            .map(|m| m.excluded_validators.clone())
+            .unwrap_or_default();
+        if self.config.max_retained_blocks > 0 {
+            if let Ok(blk_json) = serde_json::to_string(&staged.block) {
+                let rcpt_pairs: Vec<([u8; 32], String)> = staged
+                    .block
+                    .receipts
+                    .iter()
+                    .filter_map(|r| serde_json::to_string(r).ok().map(|j| (r.tx_hash, j)))
+                    .collect();
+                staged.batch.block_record = Some((height, blk_json, rcpt_pairs));
+            }
+        }
+        staged.batch.finality_cert_record = Some((height, cert_json));
+
+        // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts + finality_certificate!
+        self.provider.commit_batch(staged.batch)?;
+        *self.fee_market.write().unwrap() = staged.fee_market_after;
+        *self.last_wave_stats.write().unwrap() = (staged.parallel_waves, staged.max_wave_width);
+        self.archiver.enqueue_block(staged.block.clone());
+
+        // Remove committed txs and conflicting nullifiers/sponsor nonces from local mempool
+        {
+            let mut mp = self.mempool.lock().unwrap();
+            let mut spent_nfs: HashSet<[u8; 32]> = HashSet::new();
+            let mut spent_sponsor_nonces: HashSet<([u8; 32], u64)> = HashSet::new();
+            for (body, wit) in staged.block.txs.iter().zip(staged.block.witnesses.iter()) {
+                let h = TxEnvelope::tx_hash_parts(body, wit);
+                mp.seen_hashes.remove(&h);
+                if let TxKind::Shielded(ref s) = body.kind {
+                    spent_nfs.extend(s.nullifiers.iter().copied());
+                    if let Some(ref sp) = s.fee_sponsor {
+                        spent_sponsor_nonces.insert((sp.sponsor_id, sp.sponsor_nonce));
+                    }
+                }
+            }
+            {
+                let MempoolState {
+                    queue, seen_hashes, ..
+                } = &mut *mp;
+                queue.retain(|(q, _)| {
+                    let h = q.tx_hash();
+                    if !seen_hashes.contains(&h) {
+                        return false;
+                    }
+                    if let TxKind::Shielded(ref s) = q.body.kind {
+                        if s.nullifiers.iter().any(|nf| spent_nfs.contains(nf)) {
+                            seen_hashes.remove(&h);
+                            return false;
+                        }
+                        if let Some(ref sp) = s.fee_sponsor {
+                            if spent_sponsor_nonces.contains(&(sp.sponsor_id, sp.sponsor_nonce)) {
+                                seen_hashes.remove(&h);
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+            }
+            mp.rebuild_indexes();
+        }
+
+        let tx_count = staged.block.txs.len();
+        {
+            let mut hist = self.history.write().unwrap();
+            hist.latest_height = height;
+            hist.last_block_hash = block_hash;
+            hist.last_timestamp_ms = Some(staged.block.header.timestamp_ms);
+            hist.finalized_height = height;
+            hist.finalized_block_hash = block_hash;
+            hist.activated_upgrades = staged.next_activated;
+            hist.excluded_validators = next_excluded;
+            hist.cached_checkpoint = None;
+            hist.last_bft_qc_statement_hash = Some(qc_stmt_hash);
+            hist.latest_bft_qc = Some(commit_qc);
+            hist.latest_finality_cert = Some(cert.clone());
+            hist.finality_certs.insert(height, cert.clone());
+            while hist.finality_certs.len() > MAX_CACHED_FINALITY_CERTS {
+                if let Some(oldest) = hist.finality_certs.keys().next().copied() {
+                    hist.finality_certs.remove(&oldest);
+                }
+            }
+            hist.recent_headers.push_back(staged.block.header.clone());
+            while hist.recent_headers.len() > 256 {
+                hist.recent_headers.pop_front();
+            }
+        }
+        self.record_block_and_receipts_in_history(staged.block, false);
+        self.observe_bft_quorum(height, block_hash, staged.roots, std::time::Instant::now());
+
+        let _ = self.events_tx.send(BlockEvent {
+            event: "block",
+            chain_id: self.config.chain_id,
+            height,
+            finalized_height: height,
+            state_root: hex::encode(staged.roots.state_root),
+            accounts_root: hex::encode(staged.roots.accounts_root),
+            note_root: hex::encode(staged.roots.note_root),
+            nullifier_root: hex::encode(staged.roots.nullifier_root),
+            tx_count,
+        });
+        let _ = self.finality_tx.send(cert.clone());
+        Ok(cert)
     }
 
     /// Starts the background leader block producer ticking every `slot_interval` (250ms–500ms).

@@ -24,9 +24,50 @@ pub const PROTOCOL_VERSION_V8_050_KOALA: u32 = 8;
 /// Protocol Version 9 activating `FIP-114` Level 2 programmable `shielded external`
 /// KoalaBear ZK-STARK circuits and proof-weight-metered verification (`v0.5.3`+, Chain `4314`).
 pub const PROTOCOL_VERSION_V9_FIP114_L2: u32 = 9;
-/// Protocol Version 10 enabling Permissionless Proof Network block-level batch seal accounting
-/// (`FIP-100`/`FIP-110`, deferred from V9 after V9 activated `FIP-114` Level 2).
-pub const PROTOCOL_VERSION_V10_PROOF_NETWORK: u32 = 10;
+/// Protocol Version 10 (`v0.6.0`, Phase 1 of Option A Mainnet Path):
+/// Deterministic leader-rotating multi-operator BFT consensus (`Propose`/`Prepare`/`PreCommit`/`Commit`/`Timeout`),
+/// strict `> 2/3` quorum (`floor(2N/3) + 1`), per-height QCs from Block 1 (`certificates_complete: true`),
+/// `b"fort:blk:hdr:v4:"` header binding (`round`, `parent_qc_hash`, `evidence_root`, `committee_root`),
+/// and on-chain `EquivocationEvidence` validator exclusion.
+pub const PROTOCOL_VERSION_V10_BFT: u32 = 10;
+/// Protocol Version 11 (`v0.7.0` target): FIP-101 KoalaBear genesis economics, FIP-104 `supply_root`,
+/// FIP-100/1559 fee reconciliation, and FIP-114 L2 `shielded mapping` ring-buffer rollover.
+pub const PROTOCOL_VERSION_V11_GENESIS_ECON: u32 = 11;
+/// Protocol Version 12 (`v1.1` target): Permissionless Proof Network block-level batch seal accounting
+/// (`FIP-100`/`FIP-110`, separated cleanly from V10 BFT under the Option A phased rollout).
+pub const PROTOCOL_VERSION_V12_PROOF_NETWORK: u32 = 12;
+/// Backwards-compatible alias pointing to `PROTOCOL_VERSION_V12_PROOF_NETWORK`.
+pub const PROTOCOL_VERSION_V10_PROOF_NETWORK: u32 = PROTOCOL_VERSION_V12_PROOF_NETWORK;
+
+/// Strict Byzantine Fault Tolerant supermajority quorum (`> 2N/3`):
+/// `floor(2N/3) + 1` (`N=1 -> 1`, `N=2 -> 2`, `N=3 -> 3`, `N=4 -> 3`, `N=7 -> 5`, `N=10 -> 7`, `N=21 -> 15`).
+pub fn strict_bft_quorum(n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    (2 * n) / 3 + 1
+}
+
+/// Resolves the canonical quorum threshold for a given `(chain_id, protocol_version, roster_len)`:
+/// - Under Protocol V10+ BFT: strict `> 2/3` (`floor(2N/3) + 1`), scaling cleanly across `N = 1..=21+`.
+/// - Under legacy Chain `4080` and pre-BFT `V1..=V9` 3-node PoA (`Chain 4314` v0.5.x): preserves historical `2`-of-`3`.
+pub fn effective_quorum_threshold(chain_id: u64, protocol_version: u32, roster_len: usize) -> usize {
+    if roster_len == 0 {
+        return 1;
+    }
+    if protocol_version >= PROTOCOL_VERSION_V10_BFT {
+        strict_bft_quorum(roster_len)
+    } else if chain_id == crate::LEGACY_TESTNET_4080_CHAIN_ID || roster_len <= 3 {
+        // [D-MED-03] Preserve legacy 2-of-3 on 3-node PoA while never weakening N=2 to 1-of-2!
+        if roster_len == 3 {
+            2
+        } else {
+            strict_bft_quorum(roster_len)
+        }
+    } else {
+        strict_bft_quorum(roster_len)
+    }
+}
 
 pub const DEFAULT_MAX_TXS_PER_BLOCK: usize = 1024;
 
@@ -180,9 +221,14 @@ impl ProtocolParams {
         self.protocol_version >= PROTOCOL_VERSION_V9_FIP114_L2
     }
 
-    /// True when Permissionless Proof Network block-level batch seal accounting (`FIP-100`/`FIP-110`) is active (V10+).
+    /// True when Multi-Operator BFT Consensus (`v0.6.0`, `FIP-109` / `b"fort:blk:hdr:v4:"`) is active (V10+).
+    pub fn enable_bft_consensus(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V10_BFT
+    }
+
+    /// True when Permissionless Proof Network block-level batch seal accounting (`FIP-100`/`FIP-110`) is active (V12+).
     pub fn enable_proof_network(&self) -> bool {
-        self.protocol_version >= PROTOCOL_VERSION_V10_PROOF_NETWORK
+        self.protocol_version >= PROTOCOL_VERSION_V12_PROOF_NETWORK
     }
 
     /// Draft V7 parameters enabling canonical FIP-103 fee sponsorship in isolated testing only.
@@ -220,6 +266,22 @@ impl ProtocolParams {
     pub fn v9_053_fip114_l2() -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION_V9_FIP114_L2,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
+            allow_fee_sponsorship: false,
+        }
+    }
+
+    /// Fortitude v0.6.0 Protocol V10 parameters activating Multi-Operator BFT Consensus
+    /// (`strict_bft_quorum`, `b"fort:blk:hdr:v4:"`, per-height QCs, and `EquivocationEvidence` exclusion).
+    pub fn v10_060_bft() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V10_BFT,
             max_tx_gas: MAX_TX_GAS,
             max_block_gas: 50_000_000,
             max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
@@ -383,7 +445,32 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.6.0-bft".into(),
+                    activation_height: 100,
+                    params: ProtocolParams::v10_060_bft(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Direct Protocol V10 (`v0.6.0` BFT) schedule active from Block 1 for clean multi-operator BFT testnets
+    /// (`N = 1`, `N = 4`, `N = 10..21`), ensuring `certificates_complete: true` from Block 1.
+    pub fn v10_bft_genesis() -> Self {
+        Self {
+            base: ProtocolParams::v10_060_bft(),
+            upgrades: vec![UpgradeActivation {
+                name: "fortitude-v0.6.0-bft-genesis".into(),
+                activation_height: 1,
+                params: ProtocolParams::v10_060_bft(),
+                quorum_num: 2,
+                quorum_den: 3,
+                require_signaling: false,
+            }],
             local_upgrade_signal: None,
         }
     }
@@ -710,6 +797,10 @@ mod deployment_limits {
             proposer_sig_alg: SigAlg::MlDsa65,
             proposer_pubkey: vec![],
             proposer_sig: vec![],
+            round: 0,
+            parent_qc_hash: None,
+            evidence_root: None,
+            committee_root: None,
         };
         // Duplicate `a` in trusted_validators slice must still treat unique roster size as 3 (so 2/3 = 2 votes!).
         let dup_roster = [a, a, b, c];
@@ -730,15 +821,39 @@ mod deployment_limits {
         assert!(v8.enable_fip114_level1());
         assert!(v8.enable_fip1967_proxy());
         assert!(!v8.enable_fip114_level2());
+        assert!(!v8.enable_bft_consensus());
         assert!(!v8.enable_proof_network());
 
         let v9 = ProtocolParams::v9_053_fip114_l2();
         assert!(v9.enable_fip114_level2());
+        assert!(!v9.enable_bft_consensus());
         assert!(!v9.enable_proof_network());
 
-        let mut v10 = v9;
-        v10.protocol_version = super::PROTOCOL_VERSION_V10_PROOF_NETWORK;
+        let v10 = ProtocolParams::v10_060_bft();
         assert!(v10.enable_fip114_level2());
-        assert!(v10.enable_proof_network());
+        assert!(v10.enable_bft_consensus());
+        assert!(!v10.enable_proof_network());
+
+        let mut v12 = v10;
+        v12.protocol_version = super::PROTOCOL_VERSION_V12_PROOF_NETWORK;
+        assert!(v12.enable_fip114_level2());
+        assert!(v12.enable_bft_consensus());
+        assert!(v12.enable_proof_network());
+
+        // Strict > 2/3 BFT quorum verification across N = 1..21
+        assert_eq!(super::strict_bft_quorum(0), 0);
+        assert_eq!(super::strict_bft_quorum(1), 1);
+        assert_eq!(super::strict_bft_quorum(2), 2);
+        assert_eq!(super::strict_bft_quorum(3), 3);
+        assert_eq!(super::strict_bft_quorum(4), 3);
+        assert_eq!(super::strict_bft_quorum(7), 5);
+        assert_eq!(super::strict_bft_quorum(10), 7);
+        assert_eq!(super::strict_bft_quorum(21), 15);
+        // Legacy 4080 & pre-BFT 4314 retain 2-of-3; V10 BFT enforces strict > 2/3
+        assert_eq!(super::effective_quorum_threshold(4080, 6, 3), 2);
+        assert_eq!(super::effective_quorum_threshold(4314, 9, 3), 2);
+        assert_eq!(super::effective_quorum_threshold(4314, 10, 3), 3);
+        assert_eq!(super::effective_quorum_threshold(4314, 10, 4), 3);
+        assert_eq!(super::effective_quorum_threshold(4314, 10, 10), 7);
     }
 }

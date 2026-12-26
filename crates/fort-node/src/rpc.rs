@@ -141,6 +141,11 @@ pub struct RpcQueueConfig {
     pub faucet: Option<TestnetFaucet>,
     /// Optional upstream consensus sync peers to relay submitted transactions to (when `--role rpc`).
     pub upstream_sync_peers: Vec<String>,
+    /// Optional live encrypted P2P mesh handle for gossiping admitted transactions in BFT mode.
+    pub p2p_handle: Option<crate::p2p_net::P2pHandle>,
+    /// When `true` (P2P-only `--role rpc`), transactions are validated locally and gossiped to P2P
+    /// peers without being retained in a local block-producer mempool.
+    pub p2p_tx_relay_only: bool,
 }
 
 impl Default for RpcQueueConfig {
@@ -170,6 +175,8 @@ impl Default for RpcQueueConfig {
             public_max_batch_size: 16,
             faucet: None,
             upstream_sync_peers: Vec::new(),
+            p2p_handle: None,
+            p2p_tx_relay_only: false,
         }
     }
 }
@@ -567,6 +574,8 @@ struct RpcRuntimePolicy {
     api_key_max_ws_per_key: usize,
     faucet: Option<TestnetFaucet>,
     upstream_sync_peers: Vec<String>,
+    p2p_handle: Option<crate::p2p_net::P2pHandle>,
+    p2p_tx_relay_only: bool,
     ws_sem: Arc<Semaphore>,
     partner_ws_sem: Arc<Semaphore>,
     blocking_sem: Arc<Semaphore>,
@@ -704,6 +713,11 @@ struct StatusResponse {
     chain_id: u64,
     genesis_hash: String,
     protocol_version: u32,
+    consensus_mode: &'static str,
+    quorum_threshold: usize,
+    active_validators: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_validators: Vec<String>,
     shielded_only: bool,
     shielded_proposer_tips: bool,
     height: u64,
@@ -1076,6 +1090,18 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
         chain_id: node.chain_id(),
         genesis_hash: hex::encode(node.genesis_hash()),
         protocol_version: next_params.protocol_version,
+        consensus_mode: if next_params.enable_bft_consensus() {
+            "bft"
+        } else {
+            "poa"
+        },
+        quorum_threshold: node.quorum_threshold_for_height(height.saturating_add(1)),
+        active_validators: node.active_committee().len(),
+        excluded_validators: node
+            .excluded_validators()
+            .iter()
+            .map(|a| a.to_bech32m())
+            .collect(),
         shielded_only: next_params.shielded_only,
         shielded_proposer_tips: next_params.shielded_proposer_tips,
         height,
@@ -1274,7 +1300,15 @@ fn build_validators_value(node: &FortNode) -> Value {
         })
         .collect();
     let n = trusted.len();
-    let quorum = if n == 0 { 1 } else { (n * 2).div_ceil(3) };
+    let active_comm = node.active_committee();
+    let excluded = node.excluded_validators();
+    let active_params = node.active_protocol_params(node.latest_height().saturating_add(1));
+    let consensus_mode = if active_params.enable_bft_consensus() {
+        "bft"
+    } else {
+        "poa"
+    };
+    let quorum = node.quorum_threshold_for_height(node.latest_height().saturating_add(1));
     let latest_cert = node.latest_finality_certificate();
     let latest_signers: Vec<Value> = latest_cert
         .as_ref()
@@ -1294,10 +1328,14 @@ fn build_validators_value(node: &FortNode) -> Value {
         "chain_id": node.chain_id(),
         "height": node.latest_height(),
         "finalized_height": node.finalized_height(),
+        "consensus_mode": consensus_mode,
         "local_validator": node.validator_address().to_bech32m(),
         "validator_count": n,
+        "active_validator_count": active_comm.len(),
         "quorum_threshold": quorum,
         "trusted_validators": trusted,
+        "active_validators": active_comm.iter().map(|a| a.to_bech32m()).collect::<Vec<_>>(),
+        "excluded_validators": excluded.iter().map(|a| a.to_bech32m()).collect::<Vec<_>>(),
         "latest_finality_height": latest_cert.as_ref().map(|c| c.height),
         "latest_finality_block_hash": latest_cert.as_ref().map(|c| hex::encode(c.block_hash)),
         "latest_finality_signers": latest_signers,
@@ -1632,6 +1670,8 @@ pub async fn start_rpc_server(
         api_key_max_ws_per_key: queue_cfg.api_key_max_ws_per_key.max(8),
         faucet: queue_cfg.faucet,
         upstream_sync_peers: queue_cfg.upstream_sync_peers,
+        p2p_handle: queue_cfg.p2p_handle,
+        p2p_tx_relay_only: queue_cfg.p2p_tx_relay_only,
         ws_sem: Arc::new(Semaphore::new(512)),
         partner_ws_sem: Arc::new(Semaphore::new(256)),
         blocking_sem: Arc::new(Semaphore::new(64)),
@@ -3220,6 +3260,9 @@ async fn submit_or_relay_tx(
         })
         .await
         .map_err(|(_, msg)| (StatusCode::BAD_REQUEST, msg))?;
+        if let Some(ref p2p) = policy.p2p_handle {
+            let _ = p2p.broadcast_tx(&env);
+        }
         let mut last_err = "failed to relay transaction to upstream consensus peers".to_string();
         for peer in &policy.upstream_sync_peers {
             match crate::sync::relay_tx_to_peer(peer, &env).await {
@@ -3232,15 +3275,46 @@ async fn submit_or_relay_tx(
         }
         return Err((StatusCode::BAD_GATEWAY, last_err));
     }
+    if policy.p2p_tx_relay_only {
+        let Some(ref p2p) = policy.p2p_handle else {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "P2P relay handle unavailable".to_string(),
+            ));
+        };
+        let node_c = node.clone();
+        let env_c = env.clone();
+        run_blocking_rpc(policy, move || {
+            node_c
+                .validate_tx_for_admission(&env_c)
+                .map_err(|e| (-32000, e.to_string()))
+        })
+        .await
+        .map_err(|(_, msg)| (StatusCode::BAD_REQUEST, msg))?;
+        let hash = env.tx_hash();
+        if p2p.broadcast_tx(&env) == 0 {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "no connected P2P consensus peers to relay transaction".to_string(),
+            ));
+        }
+        node.notify_relayed_pending_tx(hash);
+        return Ok((hash, true));
+    }
+    let env_for_p2p = policy.p2p_handle.as_ref().map(|_| env.clone());
     let node_c = node.clone();
-    run_blocking_rpc(policy, move || {
+    let res = run_blocking_rpc(policy, move || {
         node_c
             .submit_tx(env)
             .map(|h| (h, false))
             .map_err(|e| (-32000, e.to_string()))
     })
     .await
-    .map_err(|(_, msg)| (StatusCode::BAD_REQUEST, msg))
+    .map_err(|(_, msg)| (StatusCode::BAD_REQUEST, msg))?;
+    if let (Some(ref p2p), Some(ref tx_copy)) = (&policy.p2p_handle, &env_for_p2p) {
+        let _ = p2p.broadcast_tx(tx_copy);
+    }
+    Ok(res)
 }
 
 fn param_at<'a>(params: &'a Value, key: &str, index: usize) -> Option<&'a Value> {
@@ -4951,6 +5025,8 @@ fn partner_api_key_hash_authentication_is_strict() {
         api_key_max_ws_per_key: 64,
         faucet: None,
         upstream_sync_peers: Vec::new(),
+        p2p_handle: None,
+        p2p_tx_relay_only: false,
         ws_sem: Arc::new(Semaphore::new(8)),
         partner_ws_sem: Arc::new(Semaphore::new(8)),
         blocking_sem: Arc::new(Semaphore::new(8)),
