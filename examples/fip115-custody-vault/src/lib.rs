@@ -1,0 +1,271 @@
+//! Reference FIP-115 General Shielded Custody & Exclusive Reservation Bucket test contract
+//! exercising every `solid:chain-ctx/custody@0.1.0` host primitive for `v0.7.0` adversarial testing.
+#![no_std]
+extern crate alloc;
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
+
+#[repr(align(16))]
+struct BumpAlloc {
+    buf: UnsafeCell<[u8; 256 * 1024]>,
+    pos: UnsafeCell<usize>,
+}
+unsafe impl Sync for BumpAlloc {}
+
+#[global_allocator]
+static ALLOC: BumpAlloc = BumpAlloc {
+    buf: UnsafeCell::new([0u8; 256 * 1024]),
+    pos: UnsafeCell::new(0),
+};
+
+unsafe impl GlobalAlloc for BumpAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = self.pos.get();
+        let align = layout.align().max(8);
+        let start = (*p).saturating_add(align - 1) & !(align - 1);
+        let end = start.saturating_add(layout.size());
+        if end > 256 * 1024 {
+            return core::ptr::null_mut();
+        }
+        *p = end;
+        (self.buf.get() as *mut u8).add(start)
+    }
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cabi_realloc(
+    old_ptr: *mut u8,
+    old_len: usize,
+    align: usize,
+    new_len: usize,
+) -> *mut u8 {
+    let layout = Layout::from_size_align_unchecked(new_len.max(1), align.max(1));
+    let new_ptr = ALLOC.alloc(layout);
+    if !old_ptr.is_null() && old_len > 0 && !new_ptr.is_null() {
+        core::ptr::copy_nonoverlapping(old_ptr, new_ptr, old_len.min(new_len));
+    }
+    new_ptr
+}
+
+wit_bindgen::generate!({
+    path: "../../wit",
+    world: "fort:contract/contract-custody@0.1.0",
+    generate_all,
+});
+
+use solid::chain_ctx::context;
+use solid::chain_ctx::custody::{self, RebalanceOp, SealedNoteEnvelope};
+
+fn read_slice<'a>(inp: &'a [u8], off: &mut usize, n: usize) -> Result<&'a [u8], String> {
+    let end = off.checked_add(n).ok_or("input overflow")?;
+    if end > inp.len() {
+        return Err("truncated input".into());
+    }
+    let s = &inp[*off..end];
+    *off = end;
+    Ok(s)
+}
+
+fn read_u64(inp: &[u8], off: &mut usize) -> Result<u64, String> {
+    let b = read_slice(inp, off, 8)?;
+    Ok(u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn read_sealed_envelope(inp: &[u8], off: &mut usize) -> Result<SealedNoteEnvelope, String> {
+    let spend_pk = read_slice(inp, off, 32)?.to_vec();
+    let blinding = read_slice(inp, off, 32)?.to_vec();
+    let kem_len = u16::from_le_bytes(read_slice(inp, off, 2)?.try_into().unwrap()) as usize;
+    let kem_ciphertext = read_slice(inp, off, kem_len)?.to_vec();
+    let aead_len = u16::from_le_bytes(read_slice(inp, off, 2)?.try_into().unwrap()) as usize;
+    let aead_ciphertext = read_slice(inp, off, aead_len)?.to_vec();
+    Ok(SealedNoteEnvelope {
+        spend_pk,
+        blinding,
+        kem_ciphertext,
+        aead_ciphertext,
+    })
+}
+
+struct CustodyVault;
+
+impl Guest for CustodyVault {
+    fn execute(input: Vec<u8>) -> Result<Vec<u8>, String> {
+        if input.is_empty() {
+            return Err("empty opcode".into());
+        }
+        let op = input[0];
+        let mut off = 1usize;
+        match op {
+            // 0x01: accept-custody() -> returns accepted u128 LE
+            0x01 => custody::accept_custody(),
+            // 0x02: ignore attached value (returns Ok WITHOUT calling accept-custody — host MUST revert!)
+            0x02 => Ok(Vec::new()),
+            // 0x03: double accept-custody() -> second call MUST fail!
+            0x03 => {
+                let _ = custody::accept_custody()?;
+                custody::accept_custody()
+            }
+            // 0x04: delegate-call child that accepts & reverts, then parent accepts cleanly!
+            0x04 => {
+                let impl_addr = read_slice(&input, &mut off, 32)?;
+                let child_res = context::delegate_call(impl_addr, &[0x05]);
+                if child_res.is_ok() {
+                    return Err("expected child delegate to revert".into());
+                }
+                custody::accept_custody()
+            }
+            // 0x05: helper for 0x04 — calls accept-custody() then explicitly reverts!
+            0x05 => {
+                let _ = custody::accept_custody()?;
+                Err("intentional child revert after accept".into())
+            }
+            // 0x06: custody-balances() -> 48 bytes (total || reserved || free)
+            0x06 => {
+                let (t, r, f) = custody::custody_balances();
+                let mut out = Vec::with_capacity(48);
+                out.extend_from_slice(&t);
+                out.extend_from_slice(&r);
+                out.extend_from_slice(&f);
+                Ok(out)
+            }
+            // 0x07: accept-custody() + reserve-bucket(bucket_id, owner_id, beneficiary_id, amount_le, expiry)
+            0x07 => {
+                let _ = custody::accept_custody()?;
+                let bid = read_slice(&input, &mut off, 32)?;
+                let oid = read_slice(&input, &mut off, 32)?;
+                let ben = read_slice(&input, &mut off, 32)?;
+                let amt = read_slice(&input, &mut off, 16)?;
+                let exp = read_u64(&input, &mut off)?;
+                let ep = custody::reserve_bucket(bid, oid, ben, amt, exp)?;
+                Ok(ep.to_le_bytes().to_vec())
+            }
+            // 0x08: reserve-bucket only (no accept)
+            0x08 => {
+                let bid = read_slice(&input, &mut off, 32)?;
+                let oid = read_slice(&input, &mut off, 32)?;
+                let ben = read_slice(&input, &mut off, 32)?;
+                let amt = read_slice(&input, &mut off, 16)?;
+                let exp = read_u64(&input, &mut off)?;
+                let ep = custody::reserve_bucket(bid, oid, ben, amt, exp)?;
+                Ok(ep.to_le_bytes().to_vec())
+            }
+            // 0x09: encumber-bucket(bucket_id, add_le, new_final_reclaim)
+            0x09 => {
+                let bid = read_slice(&input, &mut off, 32)?;
+                let add = read_slice(&input, &mut off, 16)?;
+                let final_h = read_u64(&input, &mut off)?;
+                custody::encumber_bucket(bid, add, final_h)?;
+                Ok(Vec::new())
+            }
+            // 0x0A: release-bucket-to-free(bucket_id, val_le)
+            0x0A => {
+                let bid = read_slice(&input, &mut off, 32)?;
+                let val = read_slice(&input, &mut off, 16)?;
+                custody::release_bucket_to_free(bid, val)?;
+                Ok(Vec::new())
+            }
+            // 0x0B: expire-encumbrance(bucket_id) -> returns cleared u128 LE
+            0x0B => {
+                let bid = read_slice(&input, &mut off, 32)?;
+                custody::expire_encumbrance(bid)
+            }
+            // 0x0C: close-bucket(bucket_id)
+            0x0C => {
+                let bid = read_slice(&input, &mut off, 32)?;
+                custody::close_bucket(bid)?;
+                Ok(Vec::new())
+            }
+            // 0x0D: recycle-bucket(bucket_id, owner_id, beneficiary_id, amount_le, expiry) -> epoch u64 LE
+            0x0D => {
+                let bid = read_slice(&input, &mut off, 32)?;
+                let oid = read_slice(&input, &mut off, 32)?;
+                let ben = read_slice(&input, &mut off, 32)?;
+                let amt = read_slice(&input, &mut off, 16)?;
+                let exp = read_u64(&input, &mut off)?;
+                let ep = custody::recycle_bucket(bid, oid, ben, amt, exp)?;
+                Ok(ep.to_le_bytes().to_vec())
+            }
+            // 0x0E: payout-from-bucket-sealed(bucket_id, val_le, from_enc_le, envelope) -> cm
+            0x0E => {
+                let bid = read_slice(&input, &mut off, 32)?;
+                let val = read_slice(&input, &mut off, 16)?;
+                let from_enc = read_slice(&input, &mut off, 16)?;
+                let env = read_sealed_envelope(&input, &mut off)?;
+                custody::payout_from_bucket_sealed(bid, val, from_enc, &env)
+            }
+            // 0x0F: burn-from-bucket(bucket_id, val_le, from_enc_le)
+            0x0F => {
+                let bid = read_slice(&input, &mut off, 32)?;
+                let val = read_slice(&input, &mut off, 16)?;
+                let from_enc = read_slice(&input, &mut off, 16)?;
+                custody::burn_from_bucket(bid, val, from_enc)?;
+                Ok(Vec::new())
+            }
+            // 0x10: burn-custody(val_le)
+            0x10 => {
+                let val = read_slice(&input, &mut off, 16)?;
+                custody::burn_custody(val)?;
+                Ok(Vec::new())
+            }
+            // 0x11: emit-sealed-output(val_le, envelope)
+            0x11 => {
+                let val = read_slice(&input, &mut off, 16)?;
+                let env = read_sealed_envelope(&input, &mut off)?;
+                custody::emit_sealed_output(val, &env)
+            }
+            // 0x12: legacy emit-shielded-output(ek, spk, val_le) — must NEVER spend reserved_total!
+            0x12 => {
+                let ek = read_slice(&input, &mut off, 1184)?;
+                let spk = read_slice(&input, &mut off, 32)?;
+                let val = read_slice(&input, &mut off, 16)?;
+                context::emit_shielded_output(ek, spk, val, b"legacy")
+            }
+            // 0x13: rebalance-buckets-batch(count: u8, [bid(32), is_expand(1), delta(16)]...)
+            0x13 => {
+                let count = read_slice(&input, &mut off, 1)?[0] as usize;
+                let mut ops = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let bid = read_slice(&input, &mut off, 32)?.to_vec();
+                    let is_expand = read_slice(&input, &mut off, 1)?[0] != 0;
+                    let delta = read_slice(&input, &mut off, 16)?.to_vec();
+                    ops.push(RebalanceOp {
+                        bucket_id: bid,
+                        is_expand,
+                        delta_le: delta,
+                        new_acceptance_expiry: None,
+                    });
+                }
+                custody::rebalance_buckets_batch(&ops)?;
+                Ok(Vec::new())
+            }
+            // 0x14: full V11 flow in one tx: accept -> reserve -> payout-from-bucket-sealed -> burn-from-bucket
+            0x14 => {
+                let _ = custody::accept_custody()?;
+                let bid = read_slice(&input, &mut off, 32)?;
+                let oid = read_slice(&input, &mut off, 32)?;
+                let ben = read_slice(&input, &mut off, 32)?;
+                let reserve_amt = read_slice(&input, &mut off, 16)?;
+                let exp = read_u64(&input, &mut off)?;
+                let payout_amt = read_slice(&input, &mut off, 16)?;
+                let burn_amt = read_slice(&input, &mut off, 16)?;
+                let env = read_sealed_envelope(&input, &mut off)?;
+                let _ = custody::reserve_bucket(bid, oid, ben, reserve_amt, exp)?;
+                let cm = custody::payout_from_bucket_sealed(bid, payout_amt, &[0u8; 16], &env)?;
+                custody::burn_from_bucket(bid, burn_amt, &[0u8; 16])?;
+                Ok(cm)
+            }
+            _ => Err("unknown opcode".to_string()),
+        }
+    }
+}
+
+export!(CustodyVault);

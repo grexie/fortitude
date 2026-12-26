@@ -104,6 +104,10 @@ pub struct ProtocolParams {
     /// `fixed-fort-v1` resource pricing instead of `FIP-1559` dynamic local fee markets.
     #[serde(default)]
     pub fixed_resource_fees: bool,
+    /// When `true` (Protocol V11+, `FIP-115`), shielded transactions targeting deployed non-`FIP-101`
+    /// smart contracts may attach positive `disclosed_value` accepted explicitly via `accept-custody()`.
+    #[serde(default)]
+    pub allow_fip115_custody: bool,
 }
 
 impl ProtocolParams {
@@ -133,6 +137,7 @@ impl ProtocolParams {
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -148,6 +153,7 @@ impl ProtocolParams {
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -163,6 +169,7 @@ impl ProtocolParams {
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -178,6 +185,7 @@ impl ProtocolParams {
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -193,6 +201,7 @@ impl ProtocolParams {
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -208,6 +217,7 @@ impl ProtocolParams {
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -259,6 +269,7 @@ impl ProtocolParams {
             shielded_proposer_tips: true,
             allow_fee_sponsorship: true,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -275,6 +286,7 @@ impl ProtocolParams {
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -292,6 +304,7 @@ impl ProtocolParams {
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -309,6 +322,7 @@ impl ProtocolParams {
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
+            allow_fip115_custody: false,
         }
     }
 
@@ -327,6 +341,7 @@ impl ProtocolParams {
             shielded_proposer_tips: true,
             allow_fee_sponsorship: true,
             fixed_resource_fees: true,
+            allow_fip115_custody: true,
         }
     }
 }

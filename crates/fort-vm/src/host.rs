@@ -68,6 +68,8 @@ pub struct ContractCallState {
     pub v8_features: bool,
     /// Whether Protocol V9 (`v0.5.3`: `FIP-114` Level 2 programmable circuit verification) is active.
     pub v9_fip114_l2: bool,
+    /// Whether Protocol V11 (`v0.7.0`: `FIP-115` general shielded custody & exclusive buckets) is active.
+    pub v11_fip115: bool,
     /// Handle to the active `FortVm` used to compile/instantiate nested `FIP-1967` delegate frames.
     pub vm_handle: Option<crate::FortVm>,
     /// Storage mode (`None`, `Kv`, or `Slots`) of the active call chain (`[VM-C02]`).

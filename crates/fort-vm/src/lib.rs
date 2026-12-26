@@ -9,6 +9,7 @@
 //! - Strict `AccessScope` enforcement (`[C-03]`) & balance-checked shielded payouts (`[C-02]`)
 //! - Atomic revert-on-trap & revert-on-OutOfFuel semantics while preserving exact `fuel_consumed`
 
+pub mod custody;
 pub mod host;
 pub mod proxy;
 pub mod slots;
@@ -124,8 +125,8 @@ struct CachedContract {
     storage_mode: StorageMode,
 }
 
-// A compiled V7/V8/V9 component must never make a new import linkable in older protocol replay.
-type CacheKey = ([u8; 32], bool, bool, bool);
+// A compiled V7/V8/V9/V11 component must never make a new import linkable in older protocol replay.
+type CacheKey = ([u8; 32], bool, bool, bool, bool);
 
 #[derive(Default)]
 struct BoundedContractCache {
@@ -187,6 +188,12 @@ pub struct VmExecutionResult {
     pub write_batch: Option<StateWriteBatch>,
     /// Total shielded payout value emitted by the contract on success (deducted from contract balance).
     pub emitted_value_total: u128,
+    /// Total shielded `attached_value` accepted into `FIP-115` custody during this call (`v0.7.0`).
+    pub custody_accepted_amount: u128,
+    /// Total native FORT permanently burned via `FIP-115` `burn-custody`/`burn-from-bucket` (`v0.7.0`).
+    pub custody_burned: u128,
+    /// Updated `ContractCustodyState.custody_balance` when `FIP-115` custody state was mutated (`v0.7.0`).
+    pub custody_final_balance: Option<u128>,
 }
 
 /// Deterministic integer-only smart-contract VM wrapping `solid-core`'s Chain Mode.
@@ -198,6 +205,7 @@ pub struct FortVm {
     slot_storage: bool,
     v8_features: bool,
     v9_fip114_l2: bool,
+    v11_fip115: bool,
     max_bytecode_bytes: usize,
     slot_semaphore: Arc<Semaphore>,
     cache: Arc<RwLock<BoundedContractCache>>,
@@ -242,6 +250,7 @@ impl FortVm {
             slot_storage: false,
             v8_features: false,
             v9_fip114_l2: false,
+            v11_fip115: false,
             max_bytecode_bytes,
             slot_semaphore: Arc::new(Semaphore::new(top_level_permits)),
             cache: Arc::new(RwLock::new(BoundedContractCache::default())),
@@ -272,6 +281,11 @@ impl FortVm {
         Ok(Self::with_defaults()?.for_protocol(9))
     }
 
+    /// Convenience constructor with Protocol V11 (`v0.7.0`: FIP-115 general shielded custody) enabled.
+    pub fn with_v11_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(11))
+    }
+
     /// Node callers derive the version from the consensus schedule for this block.
     /// A cheap view shares the engine, bounded cache and concurrency semaphore.
     pub fn for_protocol(&self, version: u32) -> Self {
@@ -279,6 +293,7 @@ impl FortVm {
         vm.slot_storage = version >= 7;
         vm.v8_features = version >= 8;
         vm.v9_fip114_l2 = version >= 9;
+        vm.v11_fip115 = version >= 11;
         vm
     }
 
@@ -362,7 +377,13 @@ impl FortVm {
         code_hash: [u8; 32],
         component_bytes: &[u8],
     ) -> Result<Arc<CachedContract>> {
-        let key = (code_hash, self.slot_storage, self.v8_features, self.v9_fip114_l2);
+        let key = (
+            code_hash,
+            self.slot_storage,
+            self.v8_features,
+            self.v9_fip114_l2,
+            self.v11_fip115,
+        );
         if let Some(existing) = self.cache.read().unwrap().get(&key) {
             return Ok(existing);
         }
@@ -391,11 +412,15 @@ impl FortVm {
         let imports = || ty.imports(self.engine.engine()).map(|(name, _)| name);
         let uses_slots = imports().any(|name| name == slots::INTERFACE);
         let uses_kv = imports().any(|name| name.split('@').next() == Some("solid:chain-state/kv"));
+        let uses_custody = imports().any(|name| name == custody::INTERFACE);
         if self.slot_storage && uses_slots {
             if uses_kv {
                 bail!("a slot contract cannot also import legacy key-value storage");
             }
             slots::link(&mut linker)?;
+        }
+        if self.v11_fip115 && uses_custody {
+            custody::link(&mut linker)?;
         }
         let storage_mode = if uses_slots {
             StorageMode::Slots
@@ -418,15 +443,13 @@ impl FortVm {
     }
 
     pub fn is_cached(&self, code_hash: &[u8; 32]) -> bool {
-        self.cache
-            .read()
-            .unwrap()
-            .contains(&(
-                *code_hash,
-                self.slot_storage,
-                self.v8_features,
-                self.v9_fip114_l2,
-            ))
+        self.cache.read().unwrap().contains(&(
+            *code_hash,
+            self.slot_storage,
+            self.v8_features,
+            self.v9_fip114_l2,
+            self.v11_fip115,
+        ))
     }
 
     /// Executes a nested `FIP-1967` `delegate-call` frame in a child `Store` sharing the caller's
@@ -514,6 +537,7 @@ impl FortVm {
             delegate_depth,
             v8_features: self.v8_features,
             v9_fip114_l2: self.v9_fip114_l2,
+            v11_fip115: self.v11_fip115,
             vm_handle: Some(vm_clone),
             storage_mode: child_storage_mode,
         });
@@ -639,7 +663,14 @@ impl FortVm {
             .map_err(|_| anyhow::anyhow!("VM slot semaphore closed"))?;
 
         let contract_addr = ctx.contract_address;
-        let overlay = TxOverlay::new_scoped(contract_addr, snapshot, access_scope, payout_budget);
+        let attached_value = ctx.disclosed_value.unwrap_or(0);
+        let custody_key = fort_state::custody_state_key(&contract_addr);
+        let target_exclusive = match &access_scope {
+            AccessScope::Unrestricted => true,
+            AccessScope::Restricted { writes, .. } => writes.contains(custody_key.as_slice()),
+        };
+        let overlay = TxOverlay::new_scoped(contract_addr, snapshot, access_scope, payout_budget)
+            .with_fip115_context(attached_value, target_exclusive);
 
         let vm_clone = self.clone();
         let storage_mode = cached.storage_mode;
@@ -652,6 +683,7 @@ impl FortVm {
                     delegate_depth: 0,
                     v8_features: self.v8_features,
                     v9_fip114_l2: self.v9_fip114_l2,
+                    v11_fip115: self.v11_fip115,
                     vm_handle: Some(vm_clone),
                     storage_mode,
                 });
@@ -699,6 +731,9 @@ impl FortVm {
                         events: vec![],
                         write_batch: None,
                         emitted_value_total: 0,
+                        custody_accepted_amount: 0,
+                        custody_burned: 0,
+                        custody_final_balance: None,
                     });
                 }
 
@@ -715,7 +750,25 @@ impl FortVm {
                         )),
                     ),
                 );
-                let (batch, emitted_value_total) = overlay.into_write_batch();
+                // FIP-115 §2.1 Mandatory Explicit Acceptance (No Trapped Funds):
+                // If Protocol V11 is active and attached_value > 0 was NOT accepted via `accept-custody()`,
+                // the entire top-level call MUST revert atomically!
+                if self.v11_fip115 && attached_value > 0 && !overlay.custody_accepted() {
+                    return Ok(VmExecutionResult {
+                        status: VmStatus::Reverted(
+                            "FIP-115: positive attached shielded value was not accepted via accept-custody()"
+                                .to_string(),
+                        ),
+                        fuel_consumed,
+                        events: vec![],
+                        write_batch: None,
+                        emitted_value_total: 0,
+                        custody_accepted_amount: 0,
+                        custody_burned: 0,
+                        custody_final_balance: None,
+                    });
+                }
+                let commit = overlay.into_write_batch_with_custody();
                 // Refund only successful calls. It never increases executable fuel.
                 let refund = store.data().get_extension::<slots::Journal>()
                     .map_or(0, |journal| journal.refund(fuel_consumed));
@@ -724,8 +777,11 @@ impl FortVm {
                         .map(|j| std::mem::take(&mut j.events)).unwrap_or_default(),
                     status: VmStatus::Success(output),
                     fuel_consumed: fuel_consumed - refund,
-                    write_batch: Some(batch),
-                    emitted_value_total,
+                    write_batch: Some(commit.batch),
+                    emitted_value_total: commit.emitted_value_total,
+                    custody_accepted_amount: commit.custody_accepted_amount,
+                    custody_burned: commit.custody_burned,
+                    custody_final_balance: commit.custody_final_balance,
                 })
             }
             Ok(Err(reason)) => Ok(VmExecutionResult {
@@ -734,6 +790,9 @@ impl FortVm {
                 events: vec![],
                 write_batch: None,
                 emitted_value_total: 0,
+                custody_accepted_amount: 0,
+                custody_burned: 0,
+                custody_final_balance: None,
             }),
             Err(err) => {
                 let status = if store.data().out_of_fuel {
@@ -757,6 +816,9 @@ impl FortVm {
                     events: vec![],
                     write_batch: None,
                     emitted_value_total: 0,
+                    custody_accepted_amount: 0,
+                    custody_burned: 0,
+                    custody_final_balance: None,
                 })
             }
         }

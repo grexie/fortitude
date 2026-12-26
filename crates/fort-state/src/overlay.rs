@@ -1,6 +1,10 @@
+use crate::custody::{
+    is_fip101_vesting_contract, BucketState, ContractCustodyState, RebalanceOp, ReservedBucket,
+    MAX_BUCKETS_PER_CONTRACT, MAX_EXTENSION_WINDOW, MAX_REBALANCE_OPS, MIN_BUCKET_AMOUNT,
+};
 use crate::provider::{StateProvider, StateWriteBatch};
 use crate::trie::Account;
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use fort_crypto::{Address, EncryptedNote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -86,6 +90,24 @@ impl BlockOverlay {
         self.base.has_sponsor_nonce(sponsor_id, nonce)
     }
 
+    pub fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
+        if let Some(cs) = self.pending.custody_updates.get(contract) {
+            return Ok(Some(cs.clone()));
+        }
+        self.base.get_custody_state(contract)
+    }
+
+    pub fn get_custody_bucket(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+    ) -> Result<Option<ReservedBucket>> {
+        if let Some(b) = self.pending.bucket_updates.get(&(*contract, *bucket_id)) {
+            return Ok(Some(b.clone()));
+        }
+        self.base.get_custody_bucket(contract, bucket_id)
+    }
+
     /// Creates an immutable zero-copy `Arc`-backed snapshot for concurrent parallel wave execution (`[P-03]`).
     pub fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
@@ -96,6 +118,8 @@ impl BlockOverlay {
                 code: self.pending.code.clone(),
                 sponsors: self.pending.sponsor_updates.clone(),
                 sponsor_epochs: self.pending.sponsor_epoch_updates.clone(),
+                custody_states: self.pending.custody_updates.clone(),
+                custody_buckets: self.pending.bucket_updates.clone(),
             }),
         }
     }
@@ -126,6 +150,8 @@ struct SnapshotOverlay {
     code: BTreeMap<[u8; 32], Vec<u8>>,
     sponsors: BTreeMap<[u8; 32], crate::provider::SponsorBudget>,
     sponsor_epochs: BTreeMap<[u8; 32], u64>,
+    custody_states: BTreeMap<Address, ContractCustodyState>,
+    custody_buckets: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
 }
 
 /// Immutable read snapshot shared safely (`Send + Sync`) via `Arc` across concurrent pooled
@@ -181,6 +207,24 @@ impl StateSnapshot {
         }
         self.base.get_sponsor_epoch(sponsor_id)
     }
+
+    pub fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
+        if let Some(cs) = self.overlay.custody_states.get(contract) {
+            return Ok(Some(cs.clone()));
+        }
+        self.base.get_custody_state(contract)
+    }
+
+    pub fn get_custody_bucket(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+    ) -> Result<Option<ReservedBucket>> {
+        if let Some(b) = self.overlay.custody_buckets.get(&(*contract, *bucket_id)) {
+            return Ok(Some(b.clone()));
+        }
+        self.base.get_custody_bucket(contract, bucket_id)
+    }
 }
 
 /// Storage access policy enforced by `TxOverlay` during parallel wave execution (`[C-03]`).
@@ -198,11 +242,9 @@ pub enum AccessScope {
     },
 }
 
-/// Per-transaction transactional KV & shielded-output overlay with atomic revert-on-trap semantics,
-/// strict `AccessScope` enforcement (`[C-03]`), and contract payout value conservation (`[C-02]`).
-///
-/// If a contract call traps or hits `OutOfFuel`, the host simply drops this `TxOverlay` —
-/// zero storage writes and zero emitted shielded notes touch the block state!
+/// Per-transaction transactional KV, `FIP-115` custody/bucket, and shielded-output overlay with
+/// atomic revert-on-trap semantics, strict `AccessScope` enforcement (`[C-03]`), and contract
+/// payout value conservation (`[C-02]`).
 pub struct TxOverlay {
     contract: Address,
     snapshot: StateSnapshot,
@@ -212,6 +254,15 @@ pub struct TxOverlay {
     emit_seq: u32,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     emitted_notes: Vec<([u8; 32], EncryptedNote)>,
+    // FIP-115 host-enforced custody & bucket overlay (`v0.7.0`, Protocol V11)
+    attached_value: u128,
+    target_exclusive: bool,
+    custody_accepted: bool,
+    custody_accepted_amount: u128,
+    custody_burned: u128,
+    custody_state: Option<ContractCustodyState>,
+    custody_dirty: bool,
+    bucket_writes: BTreeMap<[u8; 32], ReservedBucket>,
 }
 
 /// Rollback checkpoint for nested `FIP-1967` `delegate-call` frames inside a single transaction.
@@ -221,6 +272,21 @@ pub struct TxOverlayCheckpoint {
     emit_seq: u32,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     emitted_notes_len: usize,
+    custody_accepted: bool,
+    custody_accepted_amount: u128,
+    custody_burned: u128,
+    custody_state: Option<ContractCustodyState>,
+    custody_dirty: bool,
+    bucket_writes: BTreeMap<[u8; 32], ReservedBucket>,
+}
+
+/// Summary returned by `TxOverlay::into_write_batch_with_custody`.
+pub struct TxOverlayCommit {
+    pub batch: StateWriteBatch,
+    pub emitted_value_total: u128,
+    pub custody_accepted_amount: u128,
+    pub custody_burned: u128,
+    pub custody_final_balance: Option<u128>,
 }
 
 impl TxOverlay {
@@ -234,6 +300,7 @@ impl TxOverlay {
         access_scope: AccessScope,
         payout_budget: u128,
     ) -> Self {
+        let target_exclusive = matches!(access_scope, AccessScope::Unrestricted);
         Self {
             contract,
             snapshot,
@@ -243,7 +310,22 @@ impl TxOverlay {
             emit_seq: 0,
             writes: BTreeMap::new(),
             emitted_notes: Vec::new(),
+            attached_value: 0,
+            target_exclusive,
+            custody_accepted: false,
+            custody_accepted_amount: 0,
+            custody_burned: 0,
+            custody_state: None,
+            custody_dirty: false,
+            bucket_writes: BTreeMap::new(),
         }
+    }
+
+    /// Configures `FIP-115` attached shielded value and exclusive-wave flag for this invocation.
+    pub fn with_fip115_context(mut self, attached_value: u128, target_exclusive: bool) -> Self {
+        self.attached_value = attached_value;
+        self.target_exclusive = target_exclusive;
+        self
     }
 
     /// Captures a deterministic savepoint before entering a nested `FIP-1967` `delegate-call`.
@@ -253,19 +335,30 @@ impl TxOverlay {
             emit_seq: self.emit_seq,
             writes: self.writes.clone(),
             emitted_notes_len: self.emitted_notes.len(),
+            custody_accepted: self.custody_accepted,
+            custody_accepted_amount: self.custody_accepted_amount,
+            custody_burned: self.custody_burned,
+            custody_state: self.custody_state.clone(),
+            custody_dirty: self.custody_dirty,
+            bucket_writes: self.bucket_writes.clone(),
         }
     }
 
-    /// Atomically restores all storage writes and emitted shielded notes to a prior savepoint
-    /// if a nested `FIP-1967` `delegate-call` reverts or traps.
+    /// Atomically restores all storage writes, `FIP-115` custody/bucket state, and emitted shielded
+    /// notes to a prior savepoint if a nested `FIP-1967` `delegate-call` reverts or traps.
     pub fn rollback(&mut self, cp: TxOverlayCheckpoint) {
         self.emitted_value_total = cp.emitted_value_total;
         self.emit_seq = cp.emit_seq;
         self.writes = cp.writes;
         self.emitted_notes.truncate(cp.emitted_notes_len);
+        self.custody_accepted = cp.custody_accepted;
+        self.custody_accepted_amount = cp.custody_accepted_amount;
+        self.custody_burned = cp.custody_burned;
+        self.custody_state = cp.custody_state;
+        self.custody_dirty = cp.custody_dirty;
+        self.bucket_writes = cp.bucket_writes;
     }
 
-    /// Exposes the read-only `StateSnapshot` so host `delegate-call` can resolve `impl_addr` code.
     pub fn snapshot(&self) -> &StateSnapshot {
         &self.snapshot
     }
@@ -288,11 +381,33 @@ impl TxOverlay {
         &self.access_scope
     }
 
+    pub fn attached_value(&self) -> u128 {
+        self.attached_value
+    }
+
+    pub fn custody_accepted(&self) -> bool {
+        self.custody_accepted
+    }
+
+    pub fn custody_accepted_amount(&self) -> u128 {
+        self.custody_accepted_amount
+    }
+
+    pub fn custody_burned(&self) -> u128 {
+        self.custody_burned
+    }
+
     pub fn payout_budget_remaining(&self) -> u128 {
+        if let Ok(Some(cs)) = self.peek_existing_custody_state() {
+            return cs.free_balance().unwrap_or(0);
+        }
         self.payout_budget.saturating_sub(self.emitted_value_total)
     }
 
     pub fn can_emit_value(&self, value: u128) -> bool {
+        if let Ok(Some(cs)) = self.peek_existing_custody_state() {
+            return cs.free_balance().is_ok_and(|free| value <= free);
+        }
         self.emitted_value_total
             .checked_add(value)
             .is_some_and(|total| total <= self.payout_budget)
@@ -358,13 +473,670 @@ impl TxOverlay {
         Ok(())
     }
 
-    /// Emits a balance-checked shielded output note backed by `payout_budget` (`[C-02]`).
+    // -------------------------------------------------------------------------
+    // FIP-115 Host-Enforced Shielded Custody & Exclusive Reservation Buckets
+    // -------------------------------------------------------------------------
+
+    fn ensure_custody_allowed(&self, mutating: bool) -> Result<()> {
+        ensure!(
+            !is_fip101_vesting_contract(&self.contract),
+            "FIP-101 vesting contracts are strictly forbidden as FIP-115 custody targets"
+        );
+        if mutating {
+            ensure!(
+                self.target_exclusive,
+                "FIP-115 custody mutation requires an exclusive execution wave (target_exclusive)"
+            );
+        }
+        Ok(())
+    }
+
+    fn peek_existing_custody_state(&self) -> Result<Option<ContractCustodyState>> {
+        if let Some(ref cs) = self.custody_state {
+            return Ok(Some(cs.clone()));
+        }
+        self.snapshot.get_custody_state(&self.contract)
+    }
+
+    fn load_custody_state_mut(&mut self) -> Result<&mut ContractCustodyState> {
+        if self.custody_state.is_none() {
+            let cs = match self.snapshot.get_custody_state(&self.contract)? {
+                Some(existing) => existing,
+                None => {
+                    let acct = self.snapshot.get_account(&self.contract)?;
+                    ContractCustodyState {
+                        custody_balance: acct.balance,
+                        reserved_total: 0,
+                        active_bucket_count: 0,
+                    }
+                }
+            };
+            cs.validate()?;
+            self.custody_state = Some(cs);
+        }
+        Ok(self.custody_state.as_mut().expect("loaded above"))
+    }
+
+    pub fn custody_balances(&self) -> Result<(u128, u128, u128)> {
+        self.ensure_custody_allowed(false)?;
+        let cs = match self.peek_existing_custody_state()? {
+            Some(c) => c,
+            None => {
+                let acct = self.snapshot.get_account(&self.contract)?;
+                ContractCustodyState {
+                    custody_balance: acct.balance,
+                    reserved_total: 0,
+                    active_bucket_count: 0,
+                }
+            }
+        };
+        let free = cs.free_balance()?;
+        Ok((cs.custody_balance, cs.reserved_total, free))
+    }
+
+    /// `FIP-115` `accept-custody()`: credits `attached_value` into `custody_balance` at most once
+    /// per top-level call tree (`FIP-115` §2.1).
+    pub fn accept_custody(&mut self) -> Result<u128> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(!self.custody_accepted, "custody already accepted in this call");
+        let amt = self.attached_value;
+        let cs = self.load_custody_state_mut()?;
+        cs.custody_balance = cs
+            .custody_balance
+            .checked_add(amt)
+            .ok_or_else(|| anyhow::anyhow!("custody_balance overflow"))?;
+        self.custody_accepted = true;
+        self.custody_accepted_amount = amt;
+        self.custody_dirty = true;
+        Ok(amt)
+    }
+
+    /// `FIP-115` `burn-custody(value)`: burns `value` from `free_balance` into `FIP-104` `total_contract_burned`.
+    pub fn burn_custody(&mut self, value: u128) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(value > 0, "burn-custody value must be > 0");
+        let cs = self.load_custody_state_mut()?;
+        let free = cs.free_balance()?;
+        ensure!(
+            value <= free,
+            "insufficient free_balance for burn-custody: requested {value}, free {free}"
+        );
+        cs.custody_balance = cs
+            .custody_balance
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_balance underflow"))?;
+        self.custody_burned = self
+            .custody_burned
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_burned overflow"))?;
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    /// `FIP-115` `emit-sealed-output`: debits `value` from `free_balance` and buffers a verified note.
+    pub fn emit_from_free_custody(
+        &mut self,
+        value: u128,
+        commitment: [u8; 32],
+        encrypted_note: EncryptedNote,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(value > 0, "payout value must be > 0");
+        let cs = self.load_custody_state_mut()?;
+        let free = cs.free_balance()?;
+        ensure!(
+            value <= free,
+            "insufficient free_balance for shielded payout: requested {value}, free {free}"
+        );
+        cs.custody_balance = cs
+            .custody_balance
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_balance underflow"))?;
+        self.emitted_value_total = self
+            .emitted_value_total
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("emitted_value_total overflow"))?;
+        self.emitted_notes.push((commitment, encrypted_note));
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    pub fn get_bucket(&self, bucket_id: &[u8; 32]) -> Result<Option<ReservedBucket>> {
+        self.ensure_custody_allowed(false)?;
+        if let Some(b) = self.bucket_writes.get(bucket_id) {
+            return Ok(Some(b.clone()));
+        }
+        self.snapshot.get_custody_bucket(&self.contract, bucket_id)
+    }
+
+    pub fn reserve_bucket(
+        &mut self,
+        bucket_id: [u8; 32],
+        owner_id: [u8; 32],
+        beneficiary_id: [u8; 32],
+        amount: u128,
+        acceptance_expiry: u64,
+        block_height: u64,
+    ) -> Result<u64> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(
+            amount >= MIN_BUCKET_AMOUNT,
+            "bucket amount {amount} below MIN_BUCKET_AMOUNT {MIN_BUCKET_AMOUNT}"
+        );
+        ensure!(
+            acceptance_expiry > block_height,
+            "acceptance_expiry ({acceptance_expiry}) must be strictly greater than current block_height ({block_height})"
+        );
+        ensure!(
+            self.get_bucket(&bucket_id)?.is_none(),
+            "bucket already exists; use recycle-bucket after close-bucket"
+        );
+        let cs = self.load_custody_state_mut()?;
+        ensure!(
+            cs.active_bucket_count < MAX_BUCKETS_PER_CONTRACT,
+            "contract active_bucket_count reached MAX_BUCKETS_PER_CONTRACT ({MAX_BUCKETS_PER_CONTRACT})"
+        );
+        let free = cs.free_balance()?;
+        ensure!(
+            amount <= free,
+            "insufficient free_balance for reserve-bucket: requested {amount}, free {free}"
+        );
+        cs.reserved_total = cs
+            .reserved_total
+            .checked_add(amount)
+            .ok_or_else(|| anyhow::anyhow!("reserved_total overflow"))?;
+        cs.active_bucket_count = cs
+            .active_bucket_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("active_bucket_count overflow"))?;
+        let bucket = ReservedBucket {
+            bucket_id,
+            epoch: 1,
+            owner_id,
+            beneficiary_id,
+            balance: amount,
+            encumbered_balance: 0,
+            acceptance_expiry,
+            final_reclaim_height: acceptance_expiry,
+            state: BucketState::Active,
+        };
+        bucket.validate()?;
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(1)
+    }
+
+    pub fn resize_bucket(
+        &mut self,
+        bucket_id: [u8; 32],
+        new_amount: u128,
+        new_acceptance_expiry: Option<u64>,
+        block_height: u64,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        let mut bucket = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
+        ensure!(bucket.state != BucketState::Closed, "cannot resize Closed bucket");
+
+        if let Some(next_exp) = new_acceptance_expiry {
+            ensure!(
+                next_exp >= bucket.acceptance_expiry,
+                "new_acceptance_expiry ({next_exp}) cannot decrease below {}",
+                bucket.acceptance_expiry
+            );
+            bucket.acceptance_expiry = next_exp;
+            if bucket.final_reclaim_height < next_exp {
+                bucket.final_reclaim_height = next_exp;
+            }
+            if next_exp > block_height && bucket.state == BucketState::Draining {
+                bucket.state = BucketState::Active;
+            }
+        }
+
+        let cs = self.load_custody_state_mut()?;
+        if new_amount > bucket.balance {
+            let delta = new_amount - bucket.balance;
+            let free = cs.free_balance()?;
+            ensure!(
+                delta <= free,
+                "insufficient free_balance for bucket expansion: requested {delta}, free {free}"
+            );
+            cs.reserved_total = cs
+                .reserved_total
+                .checked_add(delta)
+                .ok_or_else(|| anyhow::anyhow!("reserved_total overflow"))?;
+            bucket.balance = new_amount;
+        } else if new_amount < bucket.balance {
+            let delta = bucket.balance - new_amount;
+            let unencumbered = bucket.unencumbered_balance()?;
+            ensure!(
+                delta <= unencumbered,
+                "contraction {delta} exceeds unencumbered balance {unencumbered}"
+            );
+            cs.reserved_total = cs
+                .reserved_total
+                .checked_sub(delta)
+                .ok_or_else(|| anyhow::anyhow!("reserved_total underflow"))?;
+            bucket.balance = new_amount;
+        }
+        bucket.validate()?;
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    pub fn encumber_bucket(
+        &mut self,
+        bucket_id: [u8; 32],
+        add_encumbered: u128,
+        new_final_reclaim: u64,
+        block_height: u64,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        let mut bucket = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
+        ensure!(bucket.state != BucketState::Closed, "cannot encumber Closed bucket");
+        ensure!(
+            add_encumbered > 0 || new_final_reclaim > bucket.final_reclaim_height,
+            "encumber-bucket must add encumbrance or advance final_reclaim_height"
+        );
+        ensure!(
+            new_final_reclaim >= bucket.final_reclaim_height,
+            "new_final_reclaim ({new_final_reclaim}) must be >= current ({})",
+            bucket.final_reclaim_height
+        );
+        ensure!(
+            new_final_reclaim > block_height,
+            "new_final_reclaim ({new_final_reclaim}) must exceed current block_height ({block_height})"
+        );
+        let max_reclaim = bucket
+            .acceptance_expiry
+            .saturating_add(MAX_EXTENSION_WINDOW);
+        ensure!(
+            new_final_reclaim <= max_reclaim,
+            "new_final_reclaim ({new_final_reclaim}) exceeds MAX_EXTENSION_WINDOW ceiling ({max_reclaim})"
+        );
+        let next_enc = bucket
+            .encumbered_balance
+            .checked_add(add_encumbered)
+            .ok_or_else(|| anyhow::anyhow!("encumbered_balance overflow"))?;
+        ensure!(
+            next_enc <= bucket.balance,
+            "encumbered_balance ({next_enc}) cannot exceed bucket balance ({})",
+            bucket.balance
+        );
+        bucket.encumbered_balance = next_enc;
+        bucket.final_reclaim_height = new_final_reclaim;
+        bucket.validate()?;
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    pub fn unencumber_bucket(
+        &mut self,
+        bucket_id: [u8; 32],
+        sub_encumbered: u128,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        let mut bucket = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
+        ensure!(
+            bucket.state != BucketState::Closed,
+            "cannot unencumber Closed bucket"
+        );
+        bucket.encumbered_balance = bucket
+            .encumbered_balance
+            .checked_sub(sub_encumbered)
+            .ok_or_else(|| anyhow::anyhow!("sub_encumbered exceeds encumbered_balance"))?;
+        bucket.validate()?;
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    /// `FIP-115` `expire-encumbrance`: clears unclaimed `encumbered_balance` strictly once
+    /// `block_height >= final_reclaim_height` (resolving Invariant 4 vs Invariant 5 cleanly).
+    pub fn expire_encumbrance(
+        &mut self,
+        bucket_id: [u8; 32],
+        block_height: u64,
+    ) -> Result<u128> {
+        self.ensure_custody_allowed(true)?;
+        let mut bucket = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
+        ensure!(
+            bucket.state != BucketState::Closed,
+            "cannot expire encumbrance on Closed bucket"
+        );
+        ensure!(
+            block_height >= bucket.final_reclaim_height,
+            "final_reclaim_height not reached: current {block_height} < {}",
+            bucket.final_reclaim_height
+        );
+        let cleared = bucket.encumbered_balance;
+        bucket.encumbered_balance = 0;
+        bucket.state = BucketState::Draining;
+        bucket.validate()?;
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(cleared)
+    }
+
+    /// Debits `value` from `bucket_id` (consuming `from_encumbered <= value` from `encumbered_balance`)
+    /// and appends the verified shielded note `(commitment, encrypted_note)`.
+    pub fn payout_from_bucket(
+        &mut self,
+        bucket_id: [u8; 32],
+        value: u128,
+        from_encumbered: u128,
+        commitment: [u8; 32],
+        encrypted_note: EncryptedNote,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(value > 0, "bucket payout value must be > 0");
+        ensure!(
+            from_encumbered <= value,
+            "from_encumbered ({from_encumbered}) cannot exceed payout value ({value})"
+        );
+        let mut bucket = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
+        ensure!(bucket.state != BucketState::Closed, "cannot pay out from Closed bucket");
+        ensure!(
+            from_encumbered <= bucket.encumbered_balance,
+            "from_encumbered ({from_encumbered}) exceeds bucket encumbered_balance ({})",
+            bucket.encumbered_balance
+        );
+        let from_unencumbered = value - from_encumbered;
+        let unencumbered = bucket.unencumbered_balance()?;
+        ensure!(
+            from_unencumbered <= unencumbered,
+            "unencumbered debit ({from_unencumbered}) exceeds bucket unencumbered balance ({unencumbered})"
+        );
+        let cs = self.load_custody_state_mut()?;
+        bucket.balance = bucket
+            .balance
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("bucket balance underflow"))?;
+        bucket.encumbered_balance = bucket
+            .encumbered_balance
+            .checked_sub(from_encumbered)
+            .ok_or_else(|| anyhow::anyhow!("bucket encumbered_balance underflow"))?;
+        cs.reserved_total = cs
+            .reserved_total
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("reserved_total underflow"))?;
+        cs.custody_balance = cs
+            .custody_balance
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_balance underflow"))?;
+        self.emitted_value_total = self
+            .emitted_value_total
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("emitted_value_total overflow"))?;
+        bucket.validate()?;
+        self.emitted_notes.push((commitment, encrypted_note));
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    pub fn burn_from_bucket(
+        &mut self,
+        bucket_id: [u8; 32],
+        value: u128,
+        from_encumbered: u128,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(value > 0, "bucket burn value must be > 0");
+        ensure!(
+            from_encumbered <= value,
+            "from_encumbered ({from_encumbered}) cannot exceed burn value ({value})"
+        );
+        let mut bucket = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
+        ensure!(bucket.state != BucketState::Closed, "cannot burn from Closed bucket");
+        ensure!(
+            from_encumbered <= bucket.encumbered_balance,
+            "from_encumbered ({from_encumbered}) exceeds bucket encumbered_balance ({})",
+            bucket.encumbered_balance
+        );
+        let from_unencumbered = value - from_encumbered;
+        let unencumbered = bucket.unencumbered_balance()?;
+        ensure!(
+            from_unencumbered <= unencumbered,
+            "unencumbered burn ({from_unencumbered}) exceeds bucket unencumbered balance ({unencumbered})"
+        );
+        let cs = self.load_custody_state_mut()?;
+        bucket.balance = bucket
+            .balance
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("bucket balance underflow"))?;
+        bucket.encumbered_balance = bucket
+            .encumbered_balance
+            .checked_sub(from_encumbered)
+            .ok_or_else(|| anyhow::anyhow!("bucket encumbered_balance underflow"))?;
+        cs.reserved_total = cs
+            .reserved_total
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("reserved_total underflow"))?;
+        cs.custody_balance = cs
+            .custody_balance
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_balance underflow"))?;
+        self.custody_burned = self
+            .custody_burned
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_burned overflow"))?;
+        bucket.validate()?;
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    pub fn release_bucket_to_free(
+        &mut self,
+        bucket_id: [u8; 32],
+        value: u128,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(value > 0, "release value must be > 0");
+        let mut bucket = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
+        ensure!(bucket.state != BucketState::Closed, "cannot release Closed bucket");
+        let unencumbered = bucket.unencumbered_balance()?;
+        ensure!(
+            value <= unencumbered,
+            "release amount ({value}) exceeds unencumbered balance ({unencumbered})"
+        );
+        let cs = self.load_custody_state_mut()?;
+        bucket.balance = bucket
+            .balance
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("bucket balance underflow"))?;
+        cs.reserved_total = cs
+            .reserved_total
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("reserved_total underflow"))?;
+        bucket.validate()?;
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    /// Atomically executes `1..=MAX_REBALANCE_OPS` contractions/expansions; contractions execute
+    /// before expansions so released liquidity funds expansions in the same batch, duplicate
+    /// `bucket_id` entries are rejected, and any error rolls back the entire batch (`FIP-115` §2.4).
+    pub fn rebalance_buckets_batch(
+        &mut self,
+        ops: &[RebalanceOp],
+        block_height: u64,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(!ops.is_empty(), "rebalance-buckets-batch requires >= 1 op");
+        ensure!(
+            ops.len() <= MAX_REBALANCE_OPS,
+            "rebalance-buckets-batch op count {} exceeds MAX_REBALANCE_OPS ({MAX_REBALANCE_OPS})",
+            ops.len()
+        );
+        let mut seen = BTreeSet::new();
+        for op in ops {
+            ensure!(op.delta > 0, "rebalance op delta must be > 0");
+            ensure!(
+                seen.insert(op.bucket_id),
+                "duplicate bucket_id in rebalance-buckets-batch"
+            );
+        }
+        let cp = self.checkpoint();
+        let res = (|| -> Result<()> {
+            // Phase 1: contractions (bucket -> free_balance) so released funds cover expansions.
+            for op in ops.iter().filter(|o| !o.is_expand) {
+                let bucket = self
+                    .get_bucket(&op.bucket_id)?
+                    .ok_or_else(|| anyhow::anyhow!("rebalance bucket not found"))?;
+                let new_amount = bucket
+                    .balance
+                    .checked_sub(op.delta)
+                    .ok_or_else(|| anyhow::anyhow!("rebalance contraction underflow"))?;
+                self.resize_bucket(
+                    op.bucket_id,
+                    new_amount,
+                    op.new_acceptance_expiry,
+                    block_height,
+                )?;
+            }
+            // Phase 2: expansions (free_balance -> bucket).
+            for op in ops.iter().filter(|o| o.is_expand) {
+                let bucket = self
+                    .get_bucket(&op.bucket_id)?
+                    .ok_or_else(|| anyhow::anyhow!("rebalance bucket not found"))?;
+                let new_amount = bucket
+                    .balance
+                    .checked_add(op.delta)
+                    .ok_or_else(|| anyhow::anyhow!("rebalance expansion overflow"))?;
+                self.resize_bucket(
+                    op.bucket_id,
+                    new_amount,
+                    op.new_acceptance_expiry,
+                    block_height,
+                )?;
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            self.rollback(cp);
+        }
+        res
+    }
+
+    pub fn close_bucket(&mut self, bucket_id: [u8; 32]) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        let mut bucket = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
+        ensure!(bucket.state != BucketState::Closed, "bucket is already Closed");
+        ensure!(
+            bucket.balance == 0 && bucket.encumbered_balance == 0,
+            "cannot close bucket with non-zero balance ({}) or encumbered_balance ({})",
+            bucket.balance,
+            bucket.encumbered_balance
+        );
+        let cs = self.load_custody_state_mut()?;
+        cs.active_bucket_count = cs
+            .active_bucket_count
+            .checked_sub(1)
+            .ok_or_else(|| anyhow::anyhow!("active_bucket_count underflow"))?;
+        bucket.state = BucketState::Closed;
+        bucket.validate()?;
+        self.bucket_writes.insert(bucket_id, bucket);
+        self.custody_dirty = true;
+        Ok(())
+    }
+
+    pub fn recycle_bucket(
+        &mut self,
+        bucket_id: [u8; 32],
+        owner_id: [u8; 32],
+        beneficiary_id: [u8; 32],
+        amount: u128,
+        acceptance_expiry: u64,
+        block_height: u64,
+    ) -> Result<u64> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(
+            amount >= MIN_BUCKET_AMOUNT,
+            "recycled bucket amount {amount} below MIN_BUCKET_AMOUNT {MIN_BUCKET_AMOUNT}"
+        );
+        ensure!(
+            acceptance_expiry > block_height,
+            "acceptance_expiry ({acceptance_expiry}) must be strictly greater than block_height ({block_height})"
+        );
+        let prev = self
+            .get_bucket(&bucket_id)?
+            .ok_or_else(|| anyhow::anyhow!("cannot recycle non-existent bucket"))?;
+        ensure!(
+            prev.state == BucketState::Closed && prev.balance == 0 && prev.encumbered_balance == 0,
+            "bucket must be Closed with zero balance before recycle-bucket"
+        );
+        let next_epoch = prev
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("bucket epoch overflow at u64::MAX"))?;
+        let cs = self.load_custody_state_mut()?;
+        ensure!(
+            cs.active_bucket_count < MAX_BUCKETS_PER_CONTRACT,
+            "contract active_bucket_count reached MAX_BUCKETS_PER_CONTRACT ({MAX_BUCKETS_PER_CONTRACT})"
+        );
+        let free = cs.free_balance()?;
+        ensure!(
+            amount <= free,
+            "insufficient free_balance for recycle-bucket: requested {amount}, free {free}"
+        );
+        cs.reserved_total = cs
+            .reserved_total
+            .checked_add(amount)
+            .ok_or_else(|| anyhow::anyhow!("reserved_total overflow"))?;
+        cs.active_bucket_count = cs
+            .active_bucket_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("active_bucket_count overflow"))?;
+        let recycled = ReservedBucket {
+            bucket_id,
+            epoch: next_epoch,
+            owner_id,
+            beneficiary_id,
+            balance: amount,
+            encumbered_balance: 0,
+            acceptance_expiry,
+            final_reclaim_height: acceptance_expiry,
+            state: BucketState::Active,
+        };
+        recycled.validate()?;
+        self.bucket_writes.insert(bucket_id, recycled);
+        self.custody_dirty = true;
+        Ok(next_epoch)
+    }
+
+    /// Emits a balance-checked shielded output note backed by `free_balance` (when `FIP-115` custody
+    /// state is present) or legacy `payout_budget` (`[C-02]`).
     pub fn emit_shielded_output(
         &mut self,
         value: u128,
         commitment: [u8; 32],
         encrypted_note: EncryptedNote,
     ) -> Result<()> {
+        // When the contract has active FIP-115 custody state, strictly debit from `free_balance`
+        // so legacy `emit-shielded-output` can NEVER spend `reserved_total`!
+        if self.peek_existing_custody_state()?.is_some() {
+            return self.emit_from_free_custody(value, commitment, encrypted_note);
+        }
         let next_total = self
             .emitted_value_total
             .checked_add(value)
@@ -380,14 +1152,41 @@ impl TxOverlay {
         Ok(())
     }
 
-    /// Converts all buffered writes & emitted shielded notes into a `StateWriteBatch` on success,
-    /// returning `(batch, total_shielded_value_emitted)`.
-    pub fn into_write_batch(self) -> (StateWriteBatch, u128) {
+    /// Converts all buffered writes, `FIP-115` custody/bucket updates, and emitted shielded notes
+    /// into a `StateWriteBatch` on success.
+    pub fn into_write_batch_with_custody(self) -> TxOverlayCommit {
         let mut batch = StateWriteBatch::default();
         for (k, v) in self.writes {
             batch.storage.insert((self.contract, k), v);
         }
         batch.new_notes = self.emitted_notes;
-        (batch, self.emitted_value_total)
+        let custody_final_balance = if self.custody_dirty {
+            if let Some(cs) = self.custody_state {
+                let bal = cs.custody_balance;
+                batch.custody_updates.insert(self.contract, cs);
+                Some(bal)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        for (bid, bucket) in self.bucket_writes {
+            batch.bucket_updates.insert((self.contract, bid), bucket);
+        }
+        TxOverlayCommit {
+            batch,
+            emitted_value_total: self.emitted_value_total,
+            custody_accepted_amount: self.custody_accepted_amount,
+            custody_burned: self.custody_burned,
+            custody_final_balance,
+        }
+    }
+
+    /// Converts all buffered writes & emitted shielded notes into a `StateWriteBatch` on success,
+    /// returning `(batch, total_shielded_value_emitted)`.
+    pub fn into_write_batch(self) -> (StateWriteBatch, u128) {
+        let c = self.into_write_batch_with_custody();
+        (c.batch, c.emitted_value_total)
     }
 }

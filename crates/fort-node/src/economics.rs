@@ -356,6 +356,10 @@ pub struct SupplySnapshot {
     pub grexie_treasury_emitted: u128,
     pub security_research_emitted: u128,
     pub total_base_fee_burned: u128,
+    #[serde(default)]
+    pub total_contract_burned: u128,
+    #[serde(default)]
+    pub total_contract_custody: u128,
     pub total_priority_tips_paid: u128,
     pub legacy_v5_frozen_public_tips: u128,
     pub total_emitted: u128,
@@ -381,7 +385,7 @@ impl SupplySnapshot {
 
     /// Canonical `FIP-104` `supply_root = SHA3-256("fort:supply:v1:" || canonical_le_encode)`.
     pub fn supply_root(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(15 + 12 * 16);
+        let mut buf = Vec::with_capacity(15 + 14 * 16);
         buf.extend_from_slice(b"fort:supply:v1:");
         for v in [
             self.genesis_initial_minted,
@@ -392,6 +396,8 @@ impl SupplySnapshot {
             self.grexie_treasury_emitted,
             self.security_research_emitted,
             self.total_base_fee_burned,
+            self.total_contract_burned,
+            self.total_contract_custody,
             self.total_priority_tips_paid,
             self.legacy_v5_frozen_public_tips,
             self.total_emitted,
@@ -448,13 +454,21 @@ impl SupplySnapshot {
             total_committed <= MAX_SUPPLY_CAP,
             "total_emitted + pending_liabilities exceed 100M FORT lifetime cap"
         );
+        let total_burns = self
+            .total_base_fee_burned
+            .checked_add(self.total_contract_burned)
+            .context("total_burns overflow")?;
         let expected_net = self
             .total_emitted
-            .checked_sub(self.total_base_fee_burned)
-            .context("total_base_fee_burned exceeds total_emitted")?;
+            .checked_sub(total_burns)
+            .context("total burns exceed total_emitted")?;
         ensure!(
             self.issued_net_of_burns == expected_net,
-            "issued_net_of_burns != total_emitted - total_base_fee_burned"
+            "issued_net_of_burns != total_emitted - total_base_fee_burned - total_contract_burned"
+        );
+        ensure!(
+            self.total_contract_custody <= self.issued_net_of_burns,
+            "total_contract_custody exceeds issued_net_of_burns"
         );
         Ok(())
     }
@@ -511,7 +525,11 @@ impl SupplySnapshot {
             total_committed <= MAX_SUPPLY_CAP,
             "total_emitted + pending_liabilities exceed 100M FORT lifetime cap"
         );
-        let expected_net = self.total_emitted.saturating_sub(self.total_base_fee_burned);
+        let total_burns = self
+            .total_base_fee_burned
+            .checked_add(self.total_contract_burned)
+            .context("total_burns overflow")?;
+        let expected_net = self.total_emitted.saturating_sub(total_burns);
         ensure!(
             self.issued_net_of_burns == expected_net,
             "issued_net_of_burns mismatch on testnet"
@@ -545,6 +563,30 @@ impl SupplySnapshot {
         priority_tips_paid: u128,
         vesting_releases: [u128; 4],
     ) -> Result<Self> {
+        self.apply_block_transition_full(
+            chain_id,
+            base_fee_burned,
+            priority_tips_paid,
+            vesting_releases,
+            0,
+            0,
+            0,
+        )
+    }
+
+    /// Computes the deterministic next `FIP-104` `SupplySnapshot` including `FIP-101` vesting
+    /// releases and `FIP-115` contract custody credits/debits and permanent contract burns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_block_transition_full(
+        &self,
+        chain_id: u64,
+        base_fee_burned: u128,
+        priority_tips_paid: u128,
+        vesting_releases: [u128; 4],
+        contract_burned: u128,
+        custody_credit: u128,
+        custody_debit: u128,
+    ) -> Result<Self> {
         let mut next = self.clone();
         next.grexie_treasury_emitted = next
             .grexie_treasury_emitted
@@ -566,6 +608,16 @@ impl SupplySnapshot {
             .total_base_fee_burned
             .checked_add(base_fee_burned)
             .context("total_base_fee_burned overflow")?;
+        next.total_contract_burned = next
+            .total_contract_burned
+            .checked_add(contract_burned)
+            .context("total_contract_burned overflow")?;
+        next.total_contract_custody = next
+            .total_contract_custody
+            .checked_add(custody_credit)
+            .context("total_contract_custody credit overflow")?
+            .checked_sub(custody_debit)
+            .context("total_contract_custody debit underflow")?;
         next.total_priority_tips_paid = next
             .total_priority_tips_paid
             .checked_add(priority_tips_paid)
@@ -574,12 +626,16 @@ impl SupplySnapshot {
             .genesis_initial_minted
             .checked_add(next.validator_rewards_emitted)
             .context("total_emitted overflow")?;
+        let total_burns = next
+            .total_base_fee_burned
+            .checked_add(next.total_contract_burned)
+            .context("total_burns overflow")?;
         next.issued_net_of_burns = if chain_id == MAINNET_CHAIN_ID {
             next.total_emitted
-                .checked_sub(next.total_base_fee_burned)
-                .context("total_base_fee_burned exceeds total_emitted on mainnet")?
+                .checked_sub(total_burns)
+                .context("total burns exceed total_emitted on mainnet")?
         } else {
-            next.total_emitted.saturating_sub(next.total_base_fee_burned)
+            next.total_emitted.saturating_sub(total_burns)
         };
         next.verify_invariants_for_chain(chain_id)?;
         Ok(next)
@@ -595,6 +651,8 @@ impl SupplySnapshot {
             "grexie_treasury_emitted": self.grexie_treasury_emitted.to_string(),
             "security_research_emitted": self.security_research_emitted.to_string(),
             "total_base_fee_burned": self.total_base_fee_burned.to_string(),
+            "total_contract_burned": self.total_contract_burned.to_string(),
+            "total_contract_custody": self.total_contract_custody.to_string(),
             "total_priority_tips_paid": self.total_priority_tips_paid.to_string(),
             "legacy_v5_frozen_public_tips": self.legacy_v5_frozen_public_tips.to_string(),
             "total_emitted": self.total_emitted.to_string(),
@@ -614,6 +672,8 @@ impl From<fort_state::SupplyState> for SupplySnapshot {
             grexie_treasury_emitted: s.grexie_treasury_emitted,
             security_research_emitted: s.security_research_emitted,
             total_base_fee_burned: s.total_base_fee_burned,
+            total_contract_burned: s.total_contract_burned,
+            total_contract_custody: s.total_contract_custody,
             total_priority_tips_paid: s.total_priority_tips_paid,
             legacy_v5_frozen_public_tips: s.legacy_v5_frozen_public_tips,
             total_emitted: s.total_emitted,
@@ -633,6 +693,8 @@ impl From<SupplySnapshot> for fort_state::SupplyState {
             grexie_treasury_emitted: s.grexie_treasury_emitted,
             security_research_emitted: s.security_research_emitted,
             total_base_fee_burned: s.total_base_fee_burned,
+            total_contract_burned: s.total_contract_burned,
+            total_contract_custody: s.total_contract_custody,
             total_priority_tips_paid: s.total_priority_tips_paid,
             legacy_v5_frozen_public_tips: s.legacy_v5_frozen_public_tips,
             total_emitted: s.total_emitted,

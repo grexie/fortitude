@@ -1,3 +1,7 @@
+use crate::custody::{
+    compute_custody_commitment, fold_custody_into_state_root, validate_custody_snapshot_invariants,
+    ContractCustodyState, ReservedBucket,
+};
 use crate::trie::{
     compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
     ShieldedNoteRecord, SparseMerkleTrie, NOTE_TREE_DEPTH,
@@ -135,6 +139,10 @@ pub struct SupplyState {
     pub grexie_treasury_emitted: u128,
     pub security_research_emitted: u128,
     pub total_base_fee_burned: u128,
+    #[serde(default)]
+    pub total_contract_burned: u128,
+    #[serde(default)]
+    pub total_contract_custody: u128,
     pub total_priority_tips_paid: u128,
     pub legacy_v5_frozen_public_tips: u128,
     pub total_emitted: u128,
@@ -144,7 +152,7 @@ pub struct SupplyState {
 impl SupplyState {
     /// Canonical `FIP-104` `supply_root = SHA3-256("fort:supply:v1:" || canonical_le_encode)`.
     pub fn supply_root(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(15 + 12 * 16);
+        let mut buf = Vec::with_capacity(15 + 14 * 16);
         buf.extend_from_slice(b"fort:supply:v1:");
         for v in [
             self.genesis_initial_minted,
@@ -155,6 +163,8 @@ impl SupplyState {
             self.grexie_treasury_emitted,
             self.security_research_emitted,
             self.total_base_fee_burned,
+            self.total_contract_burned,
+            self.total_contract_custody,
             self.total_priority_tips_paid,
             self.legacy_v5_frozen_public_tips,
             self.total_emitted,
@@ -388,6 +398,13 @@ pub struct FullStateSnapshot {
     /// Empty & omitted for epoch-0 chains so existing V1–V9 manifest hashes stay bit-for-bit identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub historical_epochs: Vec<ArchivedEpochSnapshot>,
+    /// Authenticated `FIP-115` per-contract custody records (`v0.7.0`, Protocol V11+).
+    /// Empty & omitted for V1–V10 so historical manifest hashes stay bit-for-bit identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custody_states: Vec<(Address, ContractCustodyState)>,
+    /// Authenticated `FIP-115` exclusive reservation buckets (`v0.7.0`, Protocol V11+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custody_buckets: Vec<(Address, ReservedBucket)>,
 }
 
 impl FullStateSnapshot {
@@ -483,6 +500,19 @@ impl FullStateSnapshot {
                 buf.extend_from_slice(&item_digest);
             }
         }
+        if !self.custody_states.is_empty() || !self.custody_buckets.is_empty() {
+            let cs_map: BTreeMap<Address, ContractCustodyState> =
+                self.custody_states.iter().cloned().collect();
+            let cb_map: BTreeMap<(Address, [u8; 32]), ReservedBucket> = self
+                .custody_buckets
+                .iter()
+                .map(|(a, b)| ((*a, b.bucket_id), b.clone()))
+                .collect();
+            if let Some(cr) = compute_custody_commitment(&cs_map, &cb_map) {
+                buf.extend_from_slice(b"fort:snap:custody:v1:");
+                buf.extend_from_slice(&cr);
+            }
+        }
         sha3_256(&buf)
     }
 }
@@ -549,6 +579,12 @@ pub struct StateWriteBatch {
     /// Optional FIP-103 sponsor epoch watermark updates committed atomically (`[A15]`).
     #[serde(default)]
     pub sponsor_epoch_updates: BTreeMap<[u8; 32], u64>,
+    /// Optional `FIP-115` per-contract host custody state updates committed atomically (`v0.7.0`).
+    #[serde(default)]
+    pub custody_updates: BTreeMap<Address, ContractCustodyState>,
+    /// Optional `FIP-115` exclusive `ReservedBucket` updates committed atomically (`v0.7.0`).
+    #[serde(default)]
+    pub bucket_updates: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
     /// Optional updated durable chain metadata committed in the SAME atomic transaction (`[P0-03]`).
     pub meta: Option<ChainMeta>,
     /// Optional serialized `(height, block_json, Vec<(tx_hash, receipt_json)>)` committed in the
@@ -580,6 +616,12 @@ impl StateWriteBatch {
         self.sponsor_nonces.extend(other.sponsor_nonces);
         for (id, ep) in other.sponsor_epoch_updates {
             self.sponsor_epoch_updates.insert(id, ep);
+        }
+        for (addr, cs) in other.custody_updates {
+            self.custody_updates.insert(addr, cs);
+        }
+        for (k, b) in other.bucket_updates {
+            self.bucket_updates.insert(k, b);
         }
         if let Some(m) = other.meta {
             self.meta = Some(m);
@@ -881,6 +923,18 @@ pub trait StateProvider: Send + Sync {
     fn register_sponsor_budget(&self, _budget: SponsorBudget) -> Result<()> {
         bail!("sponsor budgets unsupported by this provider")
     }
+    /// Returns the host-owned `FIP-115` custody state for `contract`, if present (`v0.7.0`).
+    fn get_custody_state(&self, _contract: &Address) -> Result<Option<ContractCustodyState>> {
+        Ok(None)
+    }
+    /// Returns the host-owned `FIP-115` `ReservedBucket` for `(contract, bucket_id)`, if present (`v0.7.0`).
+    fn get_custody_bucket(
+        &self,
+        _contract: &Address,
+        _bucket_id: &[u8; 32],
+    ) -> Result<Option<ReservedBucket>> {
+        Ok(None)
+    }
     /// Returns a live bottom-up SMT inclusion proof for `addr` inside `accounts_root` (`[A11]`).
     fn prove_account_smt(&self, _addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
         Ok(None)
@@ -962,6 +1016,10 @@ struct MemoryStateInner {
     sponsor_used_nonces: BTreeSet<([u8; 32], u64)>,
     /// Last persisted FIP-103 spending epoch watermark per `sponsor_id` (`[A15]`).
     sponsor_budget_epochs: BTreeMap<[u8; 32], u64>,
+    /// Host-owned `FIP-115` per-contract custody records (`v0.7.0`).
+    custody_states: BTreeMap<Address, ContractCustodyState>,
+    /// Host-owned `FIP-115` exclusive reservation buckets (`v0.7.0`).
+    custody_buckets: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
     /// Deterministic note-tree capacity per epoch (`DEFAULT_NOTE_TREE_EPOCH_CAPACITY = 2^20`, `[A07]`).
     note_tree_epoch_capacity: u64,
     known_note_roots: BTreeSet<[u8; 32]>,
@@ -1003,6 +1061,8 @@ impl Default for MemoryStateInner {
             sponsor_budgets: BTreeMap::new(),
             sponsor_used_nonces: BTreeSet::new(),
             sponsor_budget_epochs: BTreeMap::new(),
+            custody_states: BTreeMap::new(),
+            custody_buckets: BTreeMap::new(),
             note_tree_epoch_capacity: DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -1079,6 +1139,16 @@ impl MemoryStateInner {
                 notes: ep_notes.clone(),
             });
         }
+        let custody_states: Vec<(Address, ContractCustodyState)> = self
+            .custody_states
+            .iter()
+            .map(|(a, cs)| (*a, cs.clone()))
+            .collect();
+        let custody_buckets: Vec<(Address, ReservedBucket)> = self
+            .custody_buckets
+            .iter()
+            .map(|((a, _), b)| (*a, b.clone()))
+            .collect();
         FullStateSnapshot {
             accounts,
             storage,
@@ -1091,6 +1161,8 @@ impl MemoryStateInner {
             sponsor_used_nonces,
             sponsor_budget_epochs,
             historical_epochs,
+            custody_states,
+            custody_buckets,
         }
     }
 
@@ -1157,6 +1229,10 @@ impl MemoryStateInner {
                 buf.extend_from_slice(&root);
                 buf.extend_from_slice(&item_digest);
             }
+        }
+        if let Some(cr) = compute_custody_commitment(&self.custody_states, &self.custody_buckets) {
+            buf.extend_from_slice(b"fort:snap:custody:v1:");
+            buf.extend_from_slice(&cr);
         }
         sha3_256(&buf)
     }
@@ -1345,6 +1421,24 @@ impl MemoryStateInner {
                 buf.extend_from_slice(&item_digest);
             }
         }
+        let has_custody = !self.custody_states.is_empty()
+            || !self.custody_buckets.is_empty()
+            || !batch.custody_updates.is_empty()
+            || !batch.bucket_updates.is_empty();
+        if has_custody {
+            let mut cs = self.custody_states.clone();
+            for (addr, st) in &batch.custody_updates {
+                cs.insert(*addr, st.clone());
+            }
+            let mut cb = self.custody_buckets.clone();
+            for (k, b) in &batch.bucket_updates {
+                cb.insert(*k, b.clone());
+            }
+            if let Some(cr) = compute_custody_commitment(&cs, &cb) {
+                buf.extend_from_slice(b"fort:snap:custody:v1:");
+                buf.extend_from_slice(&cr);
+            }
+        }
         sha3_256(&buf)
     }
 
@@ -1417,6 +1511,12 @@ impl MemoryStateInner {
         for (id, ep) in &batch.sponsor_epoch_updates {
             self.sponsor_budget_epochs.insert(*id, *ep);
         }
+        for (addr, cs) in &batch.custody_updates {
+            self.custody_states.insert(*addr, cs.clone());
+        }
+        for (k, b) in &batch.bucket_updates {
+            self.custody_buckets.insert(*k, b.clone());
+        }
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
         for (cm, enc) in &batch.new_notes {
@@ -1483,7 +1583,11 @@ impl MemoryStateInner {
         let note_root = self.note_tree.root();
         self.record_note_root(note_root);
         let nullifier_root = self.nullifier_trie.root();
-        let state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
+        let base_state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
+        let state_root = fold_custody_into_state_root(
+            base_state_root,
+            compute_custody_commitment(&self.custody_states, &self.custody_buckets),
+        );
 
         self.roots = StateRoots {
             state_root,
@@ -1643,7 +1747,41 @@ impl MemoryStateInner {
 
         let accounts_root = next.accounts_trie.root();
         let nullifier_root = next.nullifier_trie.root();
-        let state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
+        // Restore & validate authenticated FIP-115 custody records BEFORE computing state_root (`v0.7.0`).
+        for (addr, cs) in &snapshot.custody_states {
+            if next.custody_states.insert(*addr, cs.clone()).is_some() {
+                bail!("duplicate custody_state {} in snapshot", addr.to_bech32m());
+            }
+        }
+        for (addr, b) in &snapshot.custody_buckets {
+            if next
+                .custody_buckets
+                .insert((*addr, b.bucket_id), b.clone())
+                .is_some()
+            {
+                bail!(
+                    "duplicate custody_bucket ({}, {}) in snapshot",
+                    addr.to_bech32m(),
+                    hex::encode(b.bucket_id)
+                );
+            }
+        }
+        validate_custody_snapshot_invariants(&next.custody_states, &next.custody_buckets)?;
+        for (addr, cs) in &next.custody_states {
+            let acct_bal = next.accounts.get(addr).map(|a| a.balance).unwrap_or(0);
+            if acct_bal != cs.custody_balance {
+                bail!(
+                    "snapshot custody_balance ({}) != Account.balance ({acct_bal}) for {}",
+                    cs.custody_balance,
+                    addr.to_bech32m()
+                );
+            }
+        }
+        let base_state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
+        let state_root = fold_custody_into_state_root(
+            base_state_root,
+            compute_custody_commitment(&next.custody_states, &next.custody_buckets),
+        );
         let computed = StateRoots {
             state_root,
             accounts_root,
@@ -1681,6 +1819,8 @@ impl MemoryStateInner {
                 || !snapshot.sponsor_budgets.is_empty()
                 || !snapshot.sponsor_used_nonces.is_empty()
                 || !snapshot.sponsor_budget_epochs.is_empty()
+                || !snapshot.custody_states.is_empty()
+                || !snapshot.custody_buckets.is_empty()
             {
                 bail!(
                     "snapshot containing V7+/V10+ extension state requires verified expected_manifest_hash"
@@ -2332,6 +2472,24 @@ impl StateProvider for MemoryStateProvider {
         Ok(())
     }
 
+    fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
+        Ok(self.inner.read().unwrap().custody_states.get(contract).cloned())
+    }
+
+    fn get_custody_bucket(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+    ) -> Result<Option<ReservedBucket>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .custody_buckets
+            .get(&(*contract, *bucket_id))
+            .cloned())
+    }
+
     fn prove_account_smt(&self, addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
         let guard = self.inner.read().unwrap();
         if !guard.accounts.contains_key(addr) {
@@ -2371,6 +2529,8 @@ impl StateProvider for MemoryStateProvider {
             sponsor_budgets: guard.sponsor_budgets.clone(),
             sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
             sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
+            custody_states: guard.custody_states.clone(),
+            custody_buckets: guard.custody_buckets.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -2479,10 +2639,13 @@ impl StateProvider for MemoryStateProvider {
         guard.record_note_root(archived_root);
         guard.record_note_root(new_root);
         guard.roots.note_root = new_root;
-        guard.roots.state_root = compute_unified_state_root(
-            &guard.roots.accounts_root,
-            &guard.roots.note_root,
-            &guard.roots.nullifier_root,
+        guard.roots.state_root = fold_custody_into_state_root(
+            compute_unified_state_root(
+                &guard.roots.accounts_root,
+                &guard.roots.note_root,
+                &guard.roots.nullifier_root,
+            ),
+            compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
         );
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
@@ -3590,10 +3753,13 @@ impl SqliteStateProvider {
         guard.known_note_roots = next_known;
         guard.note_root_history = next_history;
         guard.roots.note_root = new_root;
-        guard.roots.state_root = compute_unified_state_root(
-            &guard.roots.accounts_root,
-            &guard.roots.note_root,
-            &guard.roots.nullifier_root,
+        guard.roots.state_root = fold_custody_into_state_root(
+            compute_unified_state_root(
+                &guard.roots.accounts_root,
+                &guard.roots.note_root,
+                &guard.roots.nullifier_root,
+            ),
+            compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
         );
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
@@ -3736,6 +3902,16 @@ impl SqliteStateProvider {
             CREATE TABLE IF NOT EXISTS sponsor_budget_epochs (
                 sponsor_id BLOB PRIMARY KEY,
                 epoch INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS custody_states (
+                contract BLOB PRIMARY KEY,
+                custody_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS custody_buckets (
+                contract BLOB NOT NULL,
+                bucket_id BLOB NOT NULL,
+                bucket_json TEXT NOT NULL,
+                PRIMARY KEY (contract, bucket_id)
             );
             "#,
         )
@@ -4202,6 +4378,55 @@ impl SqliteStateProvider {
                     inner.sponsor_budget_epochs.insert(id, ep);
                 }
             }
+            // Load durable FIP-115 host custody states and exclusive buckets (`v0.7.0`).
+            {
+                let mut stmt =
+                    conn.prepare("SELECT contract, custody_json FROM custody_states")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (addr_b, cjson) = row?;
+                    let addr_arr: [u8; 32] = addr_b
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt contract length in custody_states"))?;
+                    let cs: ContractCustodyState = serde_json::from_str(&cjson).with_context(
+                        || format!("corrupt ContractCustodyState JSON in SQLite for {}", hex::encode(addr_arr)),
+                    )?;
+                    inner.custody_states.insert(Address(addr_arr), cs);
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare("SELECT contract, bucket_id, bucket_json FROM custody_buckets")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (addr_b, bid_b, bjson) = row?;
+                    let addr_arr: [u8; 32] = addr_b
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt contract length in custody_buckets"))?;
+                    let bid_arr: [u8; 32] = bid_b
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt bucket_id length in custody_buckets"))?;
+                    let bucket: ReservedBucket = serde_json::from_str(&bjson).with_context(|| {
+                        format!(
+                            "corrupt ReservedBucket JSON in SQLite for ({}, {})",
+                            hex::encode(addr_arr),
+                            hex::encode(bid_arr)
+                        )
+                    })?;
+                    inner
+                        .custody_buckets
+                        .insert((Address(addr_arr), bid_arr), bucket);
+                }
+            }
+            validate_custody_snapshot_invariants(&inner.custody_states, &inner.custody_buckets)?;
 
             let mut all_addrs: BTreeSet<Address> = inner.accounts.keys().copied().collect();
             for addr in inner.storage_tries.keys() {
@@ -4225,8 +4450,10 @@ impl SqliteStateProvider {
             let note_root = inner.note_tree.root();
             inner.record_note_root(note_root);
             let nullifier_root = inner.nullifier_trie.root();
-            let state_root =
-                compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
+            let state_root = fold_custody_into_state_root(
+                compute_unified_state_root(&accounts_root, &note_root, &nullifier_root),
+                compute_custody_commitment(&inner.custody_states, &inner.custody_buckets),
+            );
             inner.roots = StateRoots {
                 state_root,
                 accounts_root,
@@ -4900,6 +5127,18 @@ impl StateProvider for SqliteStateProvider {
         self.cache.register_sponsor_budget(budget)
     }
 
+    fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
+        self.cache.get_custody_state(contract)
+    }
+
+    fn get_custody_bucket(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+    ) -> Result<Option<ReservedBucket>> {
+        self.cache.get_custody_bucket(contract, bucket_id)
+    }
+
     fn set_note_tree_epoch_capacity(&self, capacity: u64) {
         self.cache.set_note_tree_epoch_capacity(capacity);
     }
@@ -5128,10 +5367,13 @@ impl StateProvider for SqliteStateProvider {
         guard.known_note_roots = next_known;
         guard.note_root_history = next_history;
         guard.roots.note_root = new_root;
-        guard.roots.state_root = compute_unified_state_root(
-            &guard.roots.accounts_root,
-            &guard.roots.note_root,
-            &guard.roots.nullifier_root,
+        guard.roots.state_root = fold_custody_into_state_root(
+            compute_unified_state_root(
+                &guard.roots.accounts_root,
+                &guard.roots.note_root,
+                &guard.roots.nullifier_root,
+            ),
+            compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
         );
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
@@ -5333,6 +5575,8 @@ impl StateProvider for SqliteStateProvider {
             sponsor_budgets: guard.sponsor_budgets.clone(),
             sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
             sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
+            custody_states: guard.custody_states.clone(),
+            custody_buckets: guard.custody_buckets.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: guard.known_note_roots.clone(),
             note_root_history: guard.note_root_history.clone(),
@@ -5480,6 +5724,24 @@ impl StateProvider for SqliteStateProvider {
                 stmt.execute(params![id.as_slice(), i64::try_from(*ep)?])?;
             }
         }
+        if !batch.custody_updates.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO custody_states (contract, custody_json) VALUES (?1, ?2)",
+            )?;
+            for (addr, cs) in &batch.custody_updates {
+                let cjson = serde_json::to_string(cs)?;
+                stmt.execute(params![addr.as_bytes().as_slice(), cjson])?;
+            }
+        }
+        if !batch.bucket_updates.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO custody_buckets (contract, bucket_id, bucket_json) VALUES (?1, ?2, ?3)",
+            )?;
+            for ((addr, bid), bucket) in &batch.bucket_updates {
+                let bjson = serde_json::to_string(bucket)?;
+                stmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), bjson])?;
+            }
+        }
         let mut committed_block_hash: Option<(u64, [u8; 32])> = None;
         if let Some((height, ref block_json, ref receipts)) = batch.block_record {
             let height_i64 = i64::try_from(height)?;
@@ -5600,7 +5862,7 @@ impl StateProvider for SqliteStateProvider {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs;",
+                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets;",
             )?;
             {
                 let mut stmt = tx.prepare_cached(
@@ -5689,6 +5951,24 @@ impl StateProvider for SqliteStateProvider {
                 )?;
                 for (id, ep) in &next_inner.sponsor_budget_epochs {
                     stmt.execute(params![id.as_slice(), i64::try_from(*ep)?])?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO custody_states (contract, custody_json) VALUES (?1, ?2)",
+                )?;
+                for (addr, cs) in &next_inner.custody_states {
+                    let cjson = serde_json::to_string(cs)?;
+                    stmt.execute(params![addr.as_bytes().as_slice(), cjson])?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO custody_buckets (contract, bucket_id, bucket_json) VALUES (?1, ?2, ?3)",
+                )?;
+                for ((addr, bid), bucket) in &next_inner.custody_buckets {
+                    let bjson = serde_json::to_string(bucket)?;
+                    stmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), bjson])?;
                 }
             }
             // [C-H9] Replace historical epoch tables atomically when the snapshot carries verified

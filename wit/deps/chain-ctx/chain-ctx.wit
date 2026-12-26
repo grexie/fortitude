@@ -33,3 +33,98 @@ interface context {
     /// preserving `caller-tag`, `attached-value-commitment`, and `disclosed-value`.
     delegate-call: func(impl-addr: list<u8>, payload: list<u8>) -> result<list<u8>, string>;
 }
+
+/// FIP-115: General shielded contract custody & exclusive reservation buckets (`v0.7.0`, Protocol V11).
+interface custody {
+    enum bucket-state {
+        active,
+        draining,
+        closed,
+    }
+
+    record bucket-info {
+        bucket-id: list<u8>,
+        epoch: u64,
+        owner-id: list<u8>,
+        beneficiary-id: list<u8>,
+        balance-le: list<u8>,
+        encumbered-balance-le: list<u8>,
+        acceptance-expiry: u64,
+        final-reclaim-height: u64,
+        state: bucket-state,
+    }
+
+    record rebalance-op {
+        bucket-id: list<u8>,
+        is-expand: bool,
+        delta-le: list<u8>,
+        new-acceptance-expiry: option<u64>,
+    }
+
+    record sealed-note-envelope {
+        spend-pk: list<u8>,
+        blinding: list<u8>,
+        kem-ciphertext: list<u8>,
+        aead-ciphertext: list<u8>,
+    }
+
+    accept-custody: func() -> result<list<u8>, string>;
+    custody-balances: func() -> tuple<list<u8>, list<u8>, list<u8>>;
+    emit-sealed-output: func(value-le: list<u8>, envelope: sealed-note-envelope) -> result<list<u8>, string>;
+    burn-custody: func(value-le: list<u8>) -> result<_, string>;
+    reserve-bucket: func(
+        bucket-id: list<u8>,
+        owner-id: list<u8>,
+        beneficiary-id: list<u8>,
+        amount-le: list<u8>,
+        acceptance-expiry: u64,
+    ) -> result<u64, string>;
+    get-bucket: func(bucket-id: list<u8>) -> option<bucket-info>;
+    resize-bucket: func(
+        bucket-id: list<u8>,
+        new-amount-le: list<u8>,
+        new-acceptance-expiry: option<u64>,
+    ) -> result<_, string>;
+    encumber-bucket: func(
+        bucket-id: list<u8>,
+        add-encumbered-le: list<u8>,
+        new-final-reclaim: u64,
+    ) -> result<_, string>;
+    unencumber-bucket: func(
+        bucket-id: list<u8>,
+        sub-encumbered-le: list<u8>,
+    ) -> result<_, string>;
+    expire-encumbrance: func(bucket-id: list<u8>) -> result<list<u8>, string>;
+    payout-from-bucket-sealed: func(
+        bucket-id: list<u8>,
+        value-le: list<u8>,
+        from-encumbered-le: list<u8>,
+        envelope: sealed-note-envelope,
+    ) -> result<list<u8>, string>;
+    payout-from-bucket-push: func(
+        bucket-id: list<u8>,
+        value-le: list<u8>,
+        from-encumbered-le: list<u8>,
+        recipient-ek: list<u8>,
+        spend-pk: list<u8>,
+        memo: list<u8>,
+    ) -> result<list<u8>, string>;
+    burn-from-bucket: func(
+        bucket-id: list<u8>,
+        value-le: list<u8>,
+        from-encumbered-le: list<u8>,
+    ) -> result<_, string>;
+    release-bucket-to-free: func(
+        bucket-id: list<u8>,
+        value-le: list<u8>,
+    ) -> result<_, string>;
+    rebalance-buckets-batch: func(ops: list<rebalance-op>) -> result<_, string>;
+    close-bucket: func(bucket-id: list<u8>) -> result<_, string>;
+    recycle-bucket: func(
+        bucket-id: list<u8>,
+        owner-id: list<u8>,
+        beneficiary-id: list<u8>,
+        amount-le: list<u8>,
+        acceptance-expiry: u64,
+    ) -> result<u64, string>;
+}

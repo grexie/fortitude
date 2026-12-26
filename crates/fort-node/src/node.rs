@@ -5,7 +5,7 @@ use crate::bft::{
 };
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
-    execute_block_staged_with_policy, parallel_pre_verify_with_policy, required_shielded_base_fee,
+    execute_block_staged_with_policy, parallel_pre_verify_full, required_shielded_base_fee,
     BlockExecutionOutput, ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
@@ -394,7 +394,8 @@ impl FortNode {
     }
 
     /// Computes the next `FIP-104` `(header.supply_root, ChainMeta.supply_snapshot)` for a block transition,
-    /// including any `FIP-101` immutable vesting releases settled in the block.
+    /// including `FIP-101` immutable vesting releases and `FIP-115` contract custody/burn deltas.
+    #[allow(clippy::too_many_arguments)]
     fn next_supply_commitment(
         &self,
         active_params: &ProtocolParams,
@@ -402,6 +403,9 @@ impl FortNode {
         base_fee_burned: u128,
         priority_tips_paid: u128,
         vesting_releases: [u128; 4],
+        contract_burned: u128,
+        custody_credit: u128,
+        custody_debit: u128,
     ) -> Result<(Option<[u8; 32]>, Option<fort_state::SupplyState>)> {
         if !active_params.enable_fip104_supply_root() {
             return Ok((None, prev_meta.supply_snapshot.clone()));
@@ -411,11 +415,14 @@ impl FortNode {
             .clone()
             .map(crate::economics::SupplySnapshot::from)
             .unwrap_or_else(|| crate::economics::SupplySnapshot::genesis_baseline(self.config.chain_id));
-        let next = prev.apply_block_transition_with_releases(
+        let next = prev.apply_block_transition_full(
             self.config.chain_id,
             base_fee_burned,
             priority_tips_paid,
             vesting_releases,
+            contract_burned,
+            custody_credit,
+            custody_debit,
         )?;
         let root = next.supply_root();
         Ok((Some(root), Some(fort_state::SupplyState::from(next))))
@@ -2014,6 +2021,7 @@ impl FortNode {
             active_params.allow_fee_sponsorship,
             self.config.sponsor_epoch_blocks,
             active_params.fixed_resource_fees,
+            active_params.allow_fip115_custody,
             tip_policy,
         )
         .await?;
@@ -2061,6 +2069,9 @@ impl FortNode {
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
             exec_out.vesting_releases,
+            exec_out.total_contract_burned,
+            exec_out.total_custody_credit,
+            exec_out.total_custody_debit,
         )?;
         ensure!(
             block.header.supply_root == expected_supply_root,
@@ -2410,9 +2421,35 @@ impl FortNode {
                     ));
                 }
                 TxKind::Shielded(s) if s.disclosed_value.unwrap_or(0) > 0 => {
-                    return Err(anyhow!(
-                        "positive disclosed_value on shielded transactions is prohibited at protocol v5+ (P0-14)"
-                    ));
+                    if !active_params.allow_fip115_custody {
+                        return Err(anyhow!(
+                            "positive disclosed_value on shielded transactions is prohibited at protocol v5+ (P0-14)"
+                        ));
+                    }
+                    let target = s.target_contract.ok_or_else(|| {
+                        anyhow!("FIP-115 positive attached_value requires deployed target_contract")
+                    })?;
+                    if s.deploy_salt.is_some() || target == Address::ZERO {
+                        return Err(anyhow!(
+                            "FIP-115 positive attached_value is forbidden on deploy or zero address"
+                        ));
+                    }
+                    if fort_state::is_fip101_vesting_contract(&target) {
+                        return Err(anyhow!(
+                            "FIP-101 vesting contracts are forbidden as FIP-115 custody targets"
+                        ));
+                    }
+                    let has_code = self
+                        .provider
+                        .get_account(&target)?
+                        .and_then(|a| a.code_hash)
+                        .is_some();
+                    if !has_code {
+                        return Err(anyhow!(
+                            "FIP-115 target_contract {} has no deployed code",
+                            target.to_bech32m()
+                        ));
+                    }
                 }
                 TxKind::Shielded(_) => {}
             }
@@ -2555,7 +2592,7 @@ impl FortNode {
                 }
             }
         }
-        let outcomes = parallel_pre_verify_with_policy(
+        let outcomes = parallel_pre_verify_full(
             std::slice::from_ref(tx),
             self.config.chain_id,
             self.config.genesis_hash,
@@ -2564,6 +2601,7 @@ impl FortNode {
             allow_shielded,
             active_params.shielded_only,
             active_params.allow_fee_sponsorship,
+            active_params.allow_fip115_custody,
         );
         if let Some(out) = outcomes.first() {
             if !out.valid {
@@ -3026,7 +3064,10 @@ impl FortNode {
                     if active_params.shielded_only {
                         let prohibited = match &tx.body.kind {
                             TxKind::Public(_) => true,
-                            TxKind::Shielded(s) => s.disclosed_value.unwrap_or(0) > 0,
+                            TxKind::Shielded(s) => {
+                                s.disclosed_value.unwrap_or(0) > 0
+                                    && !active_params.allow_fip115_custody
+                            }
                         };
                         if prohibited {
                             mp.seen_hashes.remove(&tx.tx_hash());
@@ -3084,6 +3125,7 @@ impl FortNode {
             active_params.allow_fee_sponsorship,
             self.config.sponsor_epoch_blocks,
             active_params.fixed_resource_fees,
+            active_params.allow_fip115_custody,
             tip_policy,
         )
         .await?;
@@ -3111,6 +3153,9 @@ impl FortNode {
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
             exec_out.vesting_releases,
+            exec_out.total_contract_burned,
+            exec_out.total_custody_credit,
+            exec_out.total_custody_debit,
         )?;
 
         let mut header = BlockHeader {
@@ -3393,7 +3438,10 @@ impl FortNode {
                     if active_params.shielded_only {
                         let prohibited = match &tx.body.kind {
                             TxKind::Public(_) => true,
-                            TxKind::Shielded(s) => s.disclosed_value.unwrap_or(0) > 0,
+                            TxKind::Shielded(s) => {
+                                s.disclosed_value.unwrap_or(0) > 0
+                                    && !active_params.allow_fip115_custody
+                            }
                         };
                         if prohibited {
                             continue;
@@ -3436,6 +3484,7 @@ impl FortNode {
             active_params.allow_fee_sponsorship,
             self.config.sponsor_epoch_blocks,
             active_params.fixed_resource_fees,
+            active_params.allow_fip115_custody,
             tip_policy,
         )
         .await?;
@@ -3471,6 +3520,9 @@ impl FortNode {
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
             exec_out.vesting_releases,
+            exec_out.total_contract_burned,
+            exec_out.total_custody_credit,
+            exec_out.total_custody_debit,
         )?;
 
         let mut header = BlockHeader {
@@ -3831,6 +3883,7 @@ impl FortNode {
             active_params.allow_fee_sponsorship,
             self.config.sponsor_epoch_blocks,
             active_params.fixed_resource_fees,
+            active_params.allow_fip115_custody,
             tip_policy,
         )
         .await?;
@@ -3857,6 +3910,9 @@ impl FortNode {
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
             exec_out.vesting_releases,
+            exec_out.total_contract_burned,
+            exec_out.total_custody_credit,
+            exec_out.total_custody_debit,
         )?;
         ensure!(
             block.header.supply_root == expected_supply_root,
@@ -4222,6 +4278,7 @@ impl FortNode {
             active_params.allow_fee_sponsorship,
             12_000,
             active_params.fixed_resource_fees,
+            active_params.allow_fip115_custody,
             tip_policy,
         )
         .await?;
