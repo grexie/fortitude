@@ -312,6 +312,19 @@ impl FortNode {
         let last_bft_qc_statement_hash = persisted_meta
             .last_bft_qc_statement_hash
             .or_else(|| latest_bft_qc.as_ref().map(|q| q.statement_hash()));
+        // Hydrate up to the last 256 persisted block headers so restarting a validator or follower
+        // mid-signaling-window preserves the exact on-chain `recent_headers` ring.
+        let mut recent_headers = VecDeque::new();
+        if persisted_meta.height > 0 {
+            let start_h = persisted_meta.height.saturating_sub(255).max(1);
+            for h in start_h..=persisted_meta.height {
+                if let Ok(Some(j)) = provider.load_persisted_block_json(h) {
+                    if let Ok(b) = serde_json::from_str::<Block>(&j) {
+                        recent_headers.push_back(b.header);
+                    }
+                }
+            }
+        }
         Self {
             config: Arc::new(config),
             provider,
@@ -337,7 +350,7 @@ impl FortNode {
                 activated_upgrades: persisted_meta.activated_upgrades,
                 excluded_validators: persisted_meta.excluded_validators,
                 readiness_votes: persisted_votes,
-                recent_headers: VecDeque::new(),
+                recent_headers,
                 blocks: HashMap::new(),
                 block_hashes: HashMap::new(),
                 block_order: VecDeque::new(),
@@ -391,6 +404,59 @@ impl FortNode {
             .and_then(|m| m.supply_snapshot)
             .map(crate::economics::SupplySnapshot::from)
             .unwrap_or_else(|| crate::economics::SupplySnapshot::genesis_baseline(self.config.chain_id))
+    }
+
+    /// Resolves signaling-gated protocol upgrade activations deterministically before `next_height`.
+    /// - Always evaluates committed on-chain `BlockHeader.upgrade_signal` across `recent_headers`.
+    /// - For pre-V10 single-leader PoA chains (where replicas cannot propose blocks), also consults
+    ///   gossiped `SignedReadinessVote`s.
+    /// - Once V10+ rotating-leader BFT is active, every validator proposes on-chain every `N` blocks,
+    ///   so off-chain `readiness_votes` are NOT consulted — guaranteeing 100% deterministic activation
+    ///   across validators, P2P/delta RPC followers, and historical archive replay!
+    fn resolve_signaling_activations(
+        &self,
+        next_height: u64,
+        recent_headers: &[BlockHeader],
+        votes: &[SignedReadinessVote],
+        next_activated: &mut BTreeMap<u32, u64>,
+    ) {
+        let tv = if self.config.trusted_validators.is_empty() {
+            None
+        } else {
+            Some(self.config.trusted_validators.as_slice())
+        };
+        let prev_bft_active = next_height > 1
+            && self
+                .config
+                .protocol_schedule
+                .params_for_height_with_activations(next_height - 1, next_activated)
+                .enable_bft_consensus();
+        self.config.protocol_schedule.evaluate_signaling_activations(
+            recent_headers,
+            tv,
+            next_height,
+            next_activated,
+        );
+        if !prev_bft_active {
+            if let Some(roster) = tv {
+                for u in &self.config.protocol_schedule.upgrades {
+                    if u.require_signaling
+                        && next_height >= u.activation_height
+                        && !next_activated.contains_key(&u.params.protocol_version)
+                        && ProtocolSchedule::signed_roster_quorum_reached(
+                            votes,
+                            self.config.chain_id,
+                            u.params.protocol_version,
+                            roster,
+                            u.quorum_num,
+                            u.quorum_den,
+                        )
+                    {
+                        next_activated.insert(u.params.protocol_version, next_height);
+                    }
+                }
+            }
+        }
     }
 
     /// Computes the next `FIP-104` `(header.supply_root, ChainMeta.supply_snapshot)` for a block transition,
@@ -1786,7 +1852,7 @@ impl FortNode {
             );
         }
 
-        // Resolve protocol rules BEFORE executing block (`[P1-10]`) — counting BOTH headers AND signed roster votes!
+        // Resolve protocol rules BEFORE executing block (`[P1-10]`)
         let mut next_activated = activated;
         {
             let (recent, votes) = {
@@ -1796,35 +1862,7 @@ impl FortNode {
                     h.readiness_votes.clone(),
                 )
             };
-            let tv = if self.config.trusted_validators.is_empty() {
-                None
-            } else {
-                Some(self.config.trusted_validators.as_slice())
-            };
-            self.config.protocol_schedule.evaluate_signaling_activations(
-                &recent,
-                tv,
-                expected_height,
-                &mut next_activated,
-            );
-            if let Some(roster) = tv {
-                for u in &self.config.protocol_schedule.upgrades {
-                    if u.require_signaling
-                        && expected_height >= u.activation_height
-                        && !next_activated.contains_key(&u.params.protocol_version)
-                        && ProtocolSchedule::signed_roster_quorum_reached(
-                            &votes,
-                            self.config.chain_id,
-                            u.params.protocol_version,
-                            roster,
-                            u.quorum_num,
-                            u.quorum_den,
-                        )
-                    {
-                        next_activated.insert(u.params.protocol_version, expected_height);
-                    }
-                }
-            }
+            self.resolve_signaling_activations(expected_height, &recent, &votes, &mut next_activated);
         }
         self.config
             .protocol_schedule
@@ -2967,35 +3005,7 @@ impl FortNode {
         };
 
         // Resolve signaling-gated protocol rules BEFORE selecting/executing any transaction (`[P1-10]`)!
-        let tv = if self.config.trusted_validators.is_empty() {
-            None
-        } else {
-            Some(self.config.trusted_validators.as_slice())
-        };
-        self.config.protocol_schedule.evaluate_signaling_activations(
-            &recent_headers,
-            tv,
-            height,
-            &mut next_activated,
-        );
-        if let Some(roster) = tv {
-            for u in &self.config.protocol_schedule.upgrades {
-                if u.require_signaling
-                    && height >= u.activation_height
-                    && !next_activated.contains_key(&u.params.protocol_version)
-                    && ProtocolSchedule::signed_roster_quorum_reached(
-                        &votes,
-                        self.config.chain_id,
-                        u.params.protocol_version,
-                        roster,
-                        u.quorum_num,
-                        u.quorum_den,
-                    )
-                {
-                    next_activated.insert(u.params.protocol_version, height);
-                }
-            }
-        }
+        self.resolve_signaling_activations(height, &recent_headers, &votes, &mut next_activated);
         let active_params = self
             .config
             .protocol_schedule
@@ -3318,35 +3328,7 @@ impl FortNode {
                 guard.excluded_validators.clone(),
             )
         };
-        let tv = if self.config.trusted_validators.is_empty() {
-            None
-        } else {
-            Some(self.config.trusted_validators.as_slice())
-        };
-        self.config.protocol_schedule.evaluate_signaling_activations(
-            &recent_headers,
-            tv,
-            height,
-            &mut next_activated,
-        );
-        if let Some(roster) = tv {
-            for u in &self.config.protocol_schedule.upgrades {
-                if u.require_signaling
-                    && height >= u.activation_height
-                    && !next_activated.contains_key(&u.params.protocol_version)
-                    && ProtocolSchedule::signed_roster_quorum_reached(
-                        &votes,
-                        self.config.chain_id,
-                        u.params.protocol_version,
-                        roster,
-                        u.quorum_num,
-                        u.quorum_den,
-                    )
-                {
-                    next_activated.insert(u.params.protocol_version, height);
-                }
-            }
-        }
+        self.resolve_signaling_activations(height, &recent_headers, &votes, &mut next_activated);
         let active_params = self
             .config
             .protocol_schedule
@@ -3695,35 +3677,12 @@ impl FortNode {
             "proposal proposer PQ signature invalid at height {expected_height}"
         );
 
-        let tv = if self.config.trusted_validators.is_empty() {
-            None
-        } else {
-            Some(self.config.trusted_validators.as_slice())
-        };
-        self.config.protocol_schedule.evaluate_signaling_activations(
-            &recent_headers,
-            tv,
+        self.resolve_signaling_activations(
             expected_height,
+            &recent_headers,
+            &votes,
             &mut next_activated,
         );
-        if let Some(roster) = tv {
-            for u in &self.config.protocol_schedule.upgrades {
-                if u.require_signaling
-                    && expected_height >= u.activation_height
-                    && !next_activated.contains_key(&u.params.protocol_version)
-                    && ProtocolSchedule::signed_roster_quorum_reached(
-                        &votes,
-                        self.config.chain_id,
-                        u.params.protocol_version,
-                        roster,
-                        u.quorum_num,
-                        u.quorum_den,
-                    )
-                {
-                    next_activated.insert(u.params.protocol_version, expected_height);
-                }
-            }
-        }
         self.config
             .protocol_schedule
             .validate_header_version(&block.header, &next_activated)?;

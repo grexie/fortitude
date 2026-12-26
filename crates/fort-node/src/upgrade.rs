@@ -505,6 +505,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.7.0-genesis-econ-custody".into(),
+                    activation_height: 200,
+                    params: ProtocolParams::v11_070_genesis_econ(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -512,17 +520,30 @@ impl ProtocolSchedule {
 
     /// Direct Protocol V10 (`v0.6.0` BFT) schedule active from Block 1 for clean multi-operator BFT testnets
     /// (`N = 1`, `N = 4`, `N = 10..21`), ensuring `certificates_complete: true` from Block 1.
+    /// Includes signaling-gated Protocol V11 (`v0.7.0`: `FIP-104` `supply_root`, `FIP-100` fixed resource fees,
+    /// `FIP-103` sponsorship, `FIP-114` ring-buffer rollover, `FIP-115` general shielded custody) activated
+    /// deterministically on-chain once >= 2/3 distinct validators signal `upgrade_signal = Some(11)`.
     pub fn v10_bft_genesis() -> Self {
         Self {
             base: ProtocolParams::v10_060_bft(),
-            upgrades: vec![UpgradeActivation {
-                name: "fortitude-v0.6.0-bft-genesis".into(),
-                activation_height: 1,
-                params: ProtocolParams::v10_060_bft(),
-                quorum_num: 2,
-                quorum_den: 3,
-                require_signaling: false,
-            }],
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.6.0-bft-genesis".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v10_060_bft(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.7.0-genesis-econ-custody".into(),
+                    activation_height: 10,
+                    params: ProtocolParams::v11_070_genesis_econ(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+            ],
             local_upgrade_signal: None,
         }
     }
