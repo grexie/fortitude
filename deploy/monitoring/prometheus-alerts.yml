@@ -1,0 +1,117 @@
+# Fortitude v0.6.0 BFT Validator & Multi-Day Soak Alerting Rules
+# Matches metrics exported by crates/fort-node/src/metrics.rs on --metrics-bind.
+
+groups:
+  - name: fortitude_consensus
+    interval: 15s
+    rules:
+      - alert: FortitudeChainStalled
+        expr: increase(fort_finalized_height[1m]) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Fortitude finalized height stalled on {{ $labels.instance }}"
+          description: "fort_finalized_height has not advanced in 2 minutes (check quorum, leader connectivity, or disk health)."
+
+      - alert: FortitudeCertificatesIncomplete
+        expr: fort_certificates_complete == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Missing contiguous finality certificates on {{ $labels.instance }}"
+          description: "fort_certificates_complete is 0; inspect /finality/list and peer history sync."
+
+      - alert: FortitudeHistoryIncomplete
+        expr: fort_history_complete == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Local block history incomplete on {{ $labels.instance }}"
+          description: "fort_history_complete has been 0 for 5 minutes (expected only during initial FIP-113 snapshot backfill)."
+
+      - alert: FortitudeByzantineEquivocationDetected
+        expr: increase(fort_bft_equivocations_detected_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Byzantine equivocation detected on {{ $labels.instance }}"
+          description: "A double-sign proof was observed on-chain; verify no duplicate validator keys are running."
+
+      - alert: FortitudeValidatorExcluded
+        expr: fort_bft_excluded_validators > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "One or more validators excluded on {{ $labels.instance }}"
+          description: "fort_bft_excluded_validators={{ $value }}; remaining active committee may approach quorum boundary."
+
+      - alert: FortitudeFrequentViewChanges
+        expr: increase(fort_bft_view_changes_total[5m]) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated BFT view changes on {{ $labels.instance }}"
+          description: "{{ $value }} view changes in the last 5 minutes; check WAN latency, packet loss, or offline peer validators."
+
+      - alert: FortitudeHighCommitLatency
+        expr: fort_bft_last_commit_latency_ms > 2000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High BFT commit latency on {{ $labels.instance }}"
+          description: "Last commit latency is {{ $value }} ms (target slot_ms is 300-500 ms)."
+
+      - alert: FortitudeDurableSignerInactive
+        expr: fort_signer_durable == 0 and on(instance) (fort_bft_proposals_built_total >= 0)
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Durable fenced signer WAL inactive on validator {{ $labels.instance }}"
+          description: "Validator must run with --require-durable-signer to prevent double-signing across restarts."
+
+      - alert: FortitudeSignerFencingChurn
+        expr: changes(fort_signer_fencing_token[15m]) > 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Signer fencing lease restarted repeatedly on {{ $labels.instance }}"
+          description: "fort_signer_fencing_token changed {{ $value }} times in 15m; check for crash loops or competing host mounts."
+
+  - name: fortitude_p2p_and_mempool
+    interval: 15s
+    rules:
+      - alert: FortitudeValidatorMeshDegraded
+        expr: fort_p2p_validator_peers_connected < (fort_bft_quorum_threshold - 1)
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Validator P2P mesh below quorum peer count on {{ $labels.instance }}"
+          description: "Connected validator peers ({{ $value }}) fell below (quorum_threshold - 1); check firewall port 9665/tcp."
+
+      - alert: FortitudeP2pHandshakeFailureSpike
+        expr: increase(fort_p2p_handshake_failures_total[5m]) > 20
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ML-KEM-768 P2P handshake failures spiking on {{ $labels.instance }}"
+          description: "{{ $value }} handshake failures in 5m; check peer chain_id/genesis_hash mismatch or port scan noise."
+
+      - alert: FortitudeMempoolBacklog
+        expr: fort_mempool_txs > 500
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Mempool backlog building on {{ $labels.instance }}"
+          description: "{{ $value }} transactions queued in mempool for over 2 minutes."
