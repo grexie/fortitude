@@ -41,8 +41,8 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-112](./FIP-112.md) | Storage & Proof-Network Monetary Emissions (`60M FORT` 20+ Year Declining Halvings) | `v0.7`–`v0.8` (V12) | Draft |
 | [FIP-113](./FIP-113.md) | Decentralised Snapshot, Proof of Retrievability (`PoR`) & Historical Receipt Recovery | `v0.6` Sync Active / `v0.8` PoR (V12) | Sync Active / PoR Draft |
 | [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1 Active `v0.5.0+`, **L2 Active `v0.5.3+`**, L3 `v0.8.0`) | `v0.5.0`–`v0.8.0` | L1–L2 Active / L3 Draft |
-| [FIP-115](./FIP-115.md) | General Shielded Contract Custody & Exclusive Reservation Buckets (Host-Enforced Conservation, `ReservedBucket`s, Cooperative Resizing/Recycling & `FIP-104` Burns) | `v0.7.0` (V11) | Draft |
-| [FIP-134](./FIP-134.md) | Decentralised Service Settlement, Held Tickets & Permissionless Single-Hop Credit Routing (Built on `FIP-115`; Multi-Hop HTLT Deferred) | `v0.7.0` (V11) | Draft |
+| [FIP-115](./FIP-115.md) | General Shielded Contract Custody & Exclusive Reservation Buckets (Host-Enforced Conservation, `ReservedBucket`s, Cooperative Resizing/Recycling & `FIP-104` Burns) | `v0.7.8` (V11) | Draft |
+| [FIP-134](./FIP-134.md) | Decentralised Service Settlement, Held Tickets & Permissionless Single-Hop Credit Routing (Built on `FIP-115`; Multi-Hop HTLT Deferred) | `v0.7.8` (V11) | Draft |
 
 ## Private Shielded ZK Contract Standards (`FIP-114` Level 2 — Zero Wallet Addresses Exposed)
 
