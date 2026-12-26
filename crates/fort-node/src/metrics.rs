@@ -17,7 +17,7 @@ use hyper_util::rt::TokioIo;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore};
@@ -27,6 +27,8 @@ const MAX_METRICS_CONCURRENT_CONNS: usize = 32;
 
 pub struct MetricsServerHandle {
     local_addr: SocketAddr,
+    bft_stats: Arc<OnceLock<Arc<BftRuntimeStats>>>,
+    p2p_stats: Arc<OnceLock<Arc<P2pStats>>>,
     shutdown: Option<oneshot::Sender<()>>,
     join: Option<tokio::task::JoinHandle<()>>,
 }
@@ -34,6 +36,16 @@ pub struct MetricsServerHandle {
 impl MetricsServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Late-binds BFT consensus telemetry after initial bootstrap completes (`[NEW-M1]`).
+    pub fn attach_bft_stats(&self, stats: Arc<BftRuntimeStats>) {
+        let _ = self.bft_stats.set(stats);
+    }
+
+    /// Late-binds P2P mesh telemetry after the P2P listener starts (`[NEW-M1]`).
+    pub fn attach_p2p_stats(&self, stats: Arc<P2pStats>) {
+        let _ = self.p2p_stats.set(stats);
     }
 
     pub async fn shutdown(mut self) {
@@ -186,8 +198,8 @@ pub fn render_prometheus_metrics(
     out
 }
 
-/// Starts the isolated internal Prometheus HTTP server (`GET /metrics`, `GET /healthz`)
-/// with bounded concurrency, strict header read timeouts, and blocking-pool metric rendering (`[D-HIGH-03]`).
+/// Starts the isolated internal Prometheus HTTP server (`GET /metrics`, `GET /healthz`, `GET /readyz`)
+/// with bounded concurrency, strict header read timeouts, and blocking-pool metric rendering (`[D-HIGH-03]`, `[NEW-M1]`).
 pub async fn start_metrics_server(
     bind_addr: SocketAddr,
     node: FortNode,
@@ -198,6 +210,16 @@ pub async fn start_metrics_server(
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let conn_sem = Arc::new(Semaphore::new(MAX_METRICS_CONCURRENT_CONNS));
+    let bft_cell = Arc::new(OnceLock::new());
+    if let Some(b) = bft_stats {
+        let _ = bft_cell.set(b);
+    }
+    let p2p_cell = Arc::new(OnceLock::new());
+    if let Some(p) = p2p_stats {
+        let _ = p2p_cell.set(p);
+    }
+    let bft_srv = bft_cell.clone();
+    let p2p_srv = p2p_cell.clone();
 
     let join = tokio::spawn(async move {
         loop {
@@ -216,8 +238,8 @@ pub async fn start_metrics_server(
                         continue;
                     };
                     let n = node.clone();
-                    let b = bft_stats.clone();
-                    let p = p2p_stats.clone();
+                    let b = bft_srv.clone();
+                    let p = p2p_srv.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let io = TokioIo::new(stream);
@@ -231,7 +253,11 @@ pub async fn start_metrics_server(
                                         let render = tokio::time::timeout(
                                             Duration::from_secs(5),
                                             tokio::task::spawn_blocking(move || {
-                                                render_prometheus_metrics(&n, b.as_deref(), p.as_deref())
+                                                render_prometheus_metrics(
+                                                    &n,
+                                                    b.get().map(|v| v.as_ref()),
+                                                    p.get().map(|v| v.as_ref()),
+                                                )
                                             }),
                                         )
                                         .await;
@@ -256,6 +282,23 @@ pub async fn start_metrics_server(
                                         .header("x-content-type-options", "nosniff")
                                         .body(Full::new(Bytes::from_static(b"ok\n")))
                                         .unwrap(),
+                                    (&Method::GET, "/readyz") => {
+                                        if n.latest_height() > 0 {
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header("content-type", "text/plain; charset=utf-8")
+                                                .header("x-content-type-options", "nosniff")
+                                                .body(Full::new(Bytes::from_static(b"ready\n")))
+                                                .unwrap()
+                                        } else {
+                                            Response::builder()
+                                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                                .header("content-type", "text/plain; charset=utf-8")
+                                                .header("x-content-type-options", "nosniff")
+                                                .body(Full::new(Bytes::from_static(b"bootstrapping\n")))
+                                                .unwrap()
+                                        }
+                                    }
                                     _ => Response::builder()
                                         .status(StatusCode::NOT_FOUND)
                                         .header("content-type", "text/plain; charset=utf-8")
@@ -283,6 +326,95 @@ pub async fn start_metrics_server(
 
     Ok(MetricsServerHandle {
         local_addr,
+        bft_stats: bft_cell,
+        p2p_stats: p2p_cell,
+        shutdown: Some(shutdown_tx),
+        join: Some(join),
+    })
+}
+
+/// Starts a lightweight temporary health listener on the RPC port while waiting on HTTP
+/// `--bootstrap-peers` quorum sync (`[NEW-M1]`).
+/// Serves `GET /healthz -> 200 {"ok":true,"status":"bootstrapping"}` and `503` for `/readyz` and all other routes.
+pub async fn start_bootstrap_health_probe(
+    bind_addr: SocketAddr,
+    node: FortNode,
+) -> Result<MetricsServerHandle> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let conn_sem = Arc::new(Semaphore::new(MAX_METRICS_CONCURRENT_CONNS));
+
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                res = listener.accept() => {
+                    let (stream, _) = match res {
+                        Ok(v) => v,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let n = node.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let n = n.clone();
+                            async move {
+                                let h = n.latest_height();
+                                let resp = match (req.method(), req.uri().path()) {
+                                    (&Method::GET, "/healthz") => {
+                                        let body = format!(
+                                            r#"{{"ok":true,"status":"bootstrapping","height":{h}}}"#
+                                        );
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .header("x-content-type-options", "nosniff")
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap()
+                                    }
+                                    _ => {
+                                        let body = format!(
+                                            r#"{{"ok":false,"status":"bootstrapping","height":{h},"error":"node is still bootstrapping from peers"}}"#
+                                        );
+                                        Response::builder()
+                                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                                            .header("content-type", "application/json")
+                                            .header("x-content-type-options", "nosniff")
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap()
+                                    }
+                                };
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        });
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            http1::Builder::new()
+                                .timer(hyper_util::rt::TokioTimer::new())
+                                .header_read_timeout(Duration::from_secs(3))
+                                .keep_alive(false)
+                                .serve_connection(io, svc),
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(MetricsServerHandle {
+        local_addr,
+        bft_stats: Arc::new(OnceLock::new()),
+        p2p_stats: Arc::new(OnceLock::new()),
         shutdown: Some(shutdown_tx),
         join: Some(join),
     })
@@ -330,6 +462,78 @@ mod tests {
         assert!(text.contains("fort_chain_height 0"));
         assert!(text.contains("fort_bft_commits_total 7"));
         assert!(text.contains("fort_p2p_peers_connected 3"));
+
+        // Verify /healthz (200) and /readyz (503 while height == 0)
+        let h_req = Request::builder()
+            .uri(format!("http://{addr}/healthz"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(client.request(h_req).await.unwrap().status(), StatusCode::OK);
+        let r_req = Request::builder()
+            .uri(format!("http://{addr}/readyz"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            client.request(r_req).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_health_probe_and_late_metrics_attach_work() {
+        let cfg = NodeConfig::devnet_default().unwrap();
+        let node = FortNode::new(
+            cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_v9_defaults().unwrap(),
+        );
+        let probe = start_bootstrap_health_probe("127.0.0.1:0".parse().unwrap(), node.clone())
+            .await
+            .unwrap();
+        let p_addr = probe.local_addr();
+        let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build_http::<Full<Bytes>>();
+        let hz = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{p_addr}/healthz"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
+        let rz = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{p_addr}/readyz"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rz.status(), StatusCode::SERVICE_UNAVAILABLE);
+        probe.shutdown().await;
+
+        // Verify late-binding of stats onto an already-running metrics server (`[NEW-M1]`).
+        let msrv = start_metrics_server("127.0.0.1:0".parse().unwrap(), node, None, None)
+            .await
+            .unwrap();
+        let p2p = Arc::new(P2pStats::default());
+        p2p.peers_connected.store(4, Ordering::Relaxed);
+        msrv.attach_p2p_stats(p2p);
+        let m_resp = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{}/metrics", msrv.local_addr()))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = String::from_utf8(m_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(body.contains("fort_p2p_peers_connected 4"));
+        msrv.shutdown().await;
     }
 }

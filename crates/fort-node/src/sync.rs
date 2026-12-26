@@ -24,16 +24,109 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+
+static SYNC_TLS_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+
+fn sync_tls_connector() -> Result<TlsConnector> {
+    if let Some(c) = SYNC_TLS_CONNECTOR.get() {
+        return Ok(c.clone());
+    }
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let conn = TlsConnector::from(Arc::new(cfg));
+    let _ = SYNC_TLS_CONNECTOR.set(conn.clone());
+    Ok(conn)
+}
+
+/// Parses an `http://` or `https://` sync peer URL into `(use_tls, host, port, host_header, path_and_query)`.
+fn parse_sync_peer_uri(url: &str) -> Result<(bool, String, u16, String, String)> {
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|e| anyhow!("invalid sync peer URL '{url}': {e}"))?;
+    let use_tls = match uri.scheme_str() {
+        Some("http") => false,
+        Some("https") => true,
+        other => bail!("unsupported sync peer URL scheme {other:?} in '{url}' (expected http or https)"),
+    };
+    let auth = uri
+        .authority()
+        .ok_or_else(|| anyhow!("sync peer URL '{url}' is missing host authority"))?;
+    let host_raw = auth.host();
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if host.is_empty() {
+        bail!("sync peer URL '{url}' has an empty host");
+    }
+    let default_port = if use_tls { 443 } else { 80 };
+    let port = auth.port_u16().unwrap_or(default_port);
+    let host_header = if port == default_port {
+        host_raw.to_string()
+    } else {
+        format!("{host_raw}:{port}")
+    };
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    Ok((use_tls, host, port, host_header, path_and_query))
+}
+
+/// Sends an HTTP/1.1 request over plain TCP (`http://`) or pure-Rust TLS (`https://` via `rustls` + `webpki-roots`).
+async fn send_sync_http_request(
+    method: Method,
+    url: &str,
+    body: Option<Bytes>,
+    content_type: Option<&str>,
+) -> Result<Response<Incoming>> {
+    let (use_tls, host, port, host_header, path_and_query) = parse_sync_peer_uri(url)?;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(&path_and_query)
+        .header(http::header::HOST, &host_header)
+        .header(http::header::CONNECTION, "close");
+    if let Some(ct) = content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, ct);
+    }
+    let req = builder.body(Full::new(body.unwrap_or_default()))?;
+    let stream = TcpStream::connect((host.as_str(), port)).await?;
+    if use_tls {
+        let connector = sync_tls_connector()?;
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| anyhow!("invalid TLS server name '{host}' in sync peer URL"))?;
+        let tls_stream = connector.connect(server_name, stream).await?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await?;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(30), conn).await;
+        });
+        Ok(sender.send_request(req).await?)
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(30), conn).await;
+        });
+        Ok(sender.send_request(req).await?)
+    }
+}
 
 const PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -143,12 +236,20 @@ impl FinalityCertificate {
         if self.attestations.len() > 256 { return Err("too_many_attestations"); }
         let trusted = trusted_validators.filter(|vs| !vs.is_empty());
         let mut distinct = HashSet::new();
+        let mut expected_proto: Option<u32> = None;
         for att in &self.attestations {
             if !distinct.insert(att.validator) { return Err("duplicate_signer"); }
             if att.height != self.height || att.block_hash != self.block_hash
                 || att.roots != self.roots || att.manifest_hash != self.manifest_hash
             {
                 return Err("statement");
+            }
+            if let Some(p) = expected_proto {
+                if att.protocol_version != p {
+                    return Err("statement");
+                }
+            } else {
+                expected_proto = Some(att.protocol_version);
             }
             if att.chain_id != expected_chain_id || att.genesis_hash != expected_genesis {
                 return Err("attestation_network");
@@ -952,12 +1053,7 @@ async fn fetch_delta(url: &str) -> Result<DeltaSyncBundle> {
 
 async fn fetch_bytes_bounded(url: &str, max_bytes: usize) -> Result<Bytes> {
     let fut = async {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(url)
-            .body(Full::new(Bytes::new()))?;
-        let resp = client.request(req).await?;
+        let resp = send_sync_http_request(Method::GET, url, None, None).await?;
         if !resp.status().is_success() {
             bail!("HTTP {} from {url}", resp.status());
         }
@@ -976,15 +1072,15 @@ async fn fetch_bytes_bounded(url: &str, max_bytes: usize) -> Result<Bytes> {
 /// Relays a signed upgrade readiness vote to an upstream consensus peer's `/sync/upgrade-vote` (`[P1-10]`).
 pub async fn relay_upgrade_vote_to_peer(peer_base_url: &str, vote: &SignedReadinessVote) -> Result<()> {
     let fut = async {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
         let bytes = serde_json::to_vec(vote)?;
         let url = format!("{}/sync/upgrade-vote", peer_base_url.trim_end_matches('/'));
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(&url)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(bytes)))?;
-        let resp = client.request(req).await?;
+        let resp = send_sync_http_request(
+            Method::POST,
+            &url,
+            Some(Bytes::from(bytes)),
+            Some("application/json"),
+        )
+        .await?;
         if !resp.status().is_success() {
             bail!("upstream peer rejected upgrade vote (HTTP {})", resp.status());
         }
@@ -1590,15 +1686,15 @@ pub async fn audit_4080_sources(node: &FortNode, peers: &[String]) {
 /// Relays a signed transaction to an upstream root consensus node's `/sync/tx` endpoint.
 pub async fn relay_tx_to_peer(peer_base_url: &str, env: &TxEnvelope) -> Result<[u8; 32]> {
     let fut = async {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
         let bytes = serde_json::to_vec(env)?;
         let url = format!("{}/sync/tx", peer_base_url.trim_end_matches('/'));
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(&url)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(bytes)))?;
-        let resp = client.request(req).await?;
+        let resp = send_sync_http_request(
+            Method::POST,
+            &url,
+            Some(Bytes::from(bytes)),
+            Some("application/json"),
+        )
+        .await?;
         let status = resp.status();
         let body = Limited::new(resp.into_body(), 64 * 1024)
             .collect()
@@ -1920,4 +2016,40 @@ pub async fn bootstrap_from_quorum_with_archive(
     }
 
     Err(last_err)
+}
+
+#[cfg(test)]
+mod sync_tls_tests {
+    use super::*;
+
+    #[test]
+    fn parse_sync_peer_uri_supports_http_and_https() {
+        let (tls, host, port, hdr, pq) =
+            parse_sync_peer_uri("https://rpc.testnet.fortitude.grexie.com/sync/checkpoint?x=1")
+                .unwrap();
+        assert!(tls);
+        assert_eq!(host, "rpc.testnet.fortitude.grexie.com");
+        assert_eq!(port, 443);
+        assert_eq!(hdr, "rpc.testnet.fortitude.grexie.com");
+        assert_eq!(pq, "/sync/checkpoint?x=1");
+
+        let (tls2, host2, port2, hdr2, pq2) =
+            parse_sync_peer_uri("https://sync.example.com:8443/sync/delta").unwrap();
+        assert!(tls2);
+        assert_eq!(host2, "sync.example.com");
+        assert_eq!(port2, 8443);
+        assert_eq!(hdr2, "sync.example.com:8443");
+        assert_eq!(pq2, "/sync/delta");
+
+        let (tls3, host3, port3, hdr3, pq3) =
+            parse_sync_peer_uri("http://127.0.0.1:9090/sync/healthz").unwrap();
+        assert!(!tls3);
+        assert_eq!(host3, "127.0.0.1");
+        assert_eq!(port3, 9090);
+        assert_eq!(hdr3, "127.0.0.1:9090");
+        assert_eq!(pq3, "/sync/healthz");
+
+        assert!(parse_sync_peer_uri("ftp://example.com/sync").is_err());
+        assert!(sync_tls_connector().is_ok());
+    }
 }

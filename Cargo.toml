@@ -15,10 +15,11 @@ exclude = [
     "examples/treasury-vesting",
     "examples/fir1-token",
     "examples/fip115-custody-vault",
+    "examples/frc134-settlement",
 ]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/grexie/fortitude"

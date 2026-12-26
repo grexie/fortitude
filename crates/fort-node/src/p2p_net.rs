@@ -46,6 +46,11 @@ const PEER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(35);
 const REKEY_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_HANDSHAKES: usize = 16;
 const MAX_HANDSHAKES_PER_IP: usize = 2;
+const HANDSHAKE_RATE_WINDOW: Duration = Duration::from_secs(10);
+const MAX_HANDSHAKES_PER_PUBLIC_IP_WINDOW: u32 = 6;
+const MAX_HANDSHAKES_PER_LOOPBACK_WINDOW: u32 = 64;
+const HANDSHAKE_FAILURES_BEFORE_BAN: u32 = 3;
+const MAX_FOLLOWER_MSGS_PER_SEC: u32 = 1_000;
 const MAX_INFLIGHT_CHUNKS_PER_PEER: usize = 4;
 const MAX_GLOBAL_REASSEMBLY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BAN_MAP_ENTRIES: usize = 4_096;
@@ -77,6 +82,37 @@ fn ip_bucket_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Returns `true` iff `ip` is globally routable (excludes loopback, RFC1918, CGNAT, link-local, ULA, unspecified, multicast).
+fn is_public_routable_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+            let is_this_net = o[0] == 0;
+            let is_reserved = o[0] >= 240;
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !is_cgnat
+                && !is_this_net
+                && !is_reserved
+        }
+        IpAddr::V6(v6) => {
+            let s0 = v6.segments()[0];
+            let link_local = (s0 & 0xffc0) == 0xfe80;
+            let ula = (s0 & 0xfe00) == 0xfc00;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !link_local
+                && !ula
+        }
+    }
+}
+
 /// Validates a candidate PEX `SocketAddr` string, rejecting port 0, unspecified, multicast, and link-local IPs (`[B-H05]`).
 fn is_valid_pex_addr(s: &str) -> bool {
     let Ok(sa) = s.parse::<SocketAddr>() else {
@@ -92,6 +128,13 @@ fn is_valid_pex_addr(s: &str) -> bool {
             !v6.is_unspecified() && !v6.is_multicast() && !link_local
         }
     }
+}
+
+fn is_public_pex_addr(s: &str) -> bool {
+    let Ok(sa) = s.parse::<SocketAddr>() else {
+        return false;
+    };
+    sa.port() != 0 && is_public_routable_ip(sa.ip())
 }
 
 fn random_req_id(fallback_counter: &AtomicU64) -> u64 {
@@ -332,8 +375,11 @@ struct P2pInner {
     node: FortNode,
     stats: Arc<P2pStats>,
     peers: RwLock<HashMap<Address, ConnectedPeer>>,
+    static_peer_ips: HashSet<IpAddr>,
     ip_counts: Mutex<HashMap<IpAddr, usize>>,
     ip_handshakes: Mutex<HashMap<IpAddr, usize>>,
+    ip_hs_window: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    ip_hs_failures: Mutex<HashMap<IpAddr, u32>>,
     in_flight_dials: Mutex<HashSet<String>>,
     in_flight_need_blocks: Mutex<HashSet<u64>>,
     banned_ips: Mutex<HashMap<IpAddr, Instant>>,
@@ -366,6 +412,94 @@ impl P2pInner {
             guard.remove(&key);
         }
         false
+    }
+
+    fn ban_ip(&self, ip: IpAddr) {
+        let key = ip_bucket_key(ip);
+        if key.is_loopback() || self.static_peer_ips.contains(&key) {
+            return;
+        }
+        let now = Instant::now();
+        let until = now + self.config.ban_duration;
+        let mut bi = self.banned_ips.lock().unwrap();
+        if bi.len() >= MAX_BAN_MAP_ENTRIES {
+            bi.retain(|_, &mut u| u > now);
+            if bi.len() >= MAX_BAN_MAP_ENTRIES {
+                // Evict soonest-expiring entry so new attackers are ALWAYS banned (never fail-open).
+                if let Some((&evict_k, _)) = bi.iter().min_by_key(|(_, &u)| u) {
+                    bi.remove(&evict_k);
+                }
+            }
+        }
+        bi.insert(key, until);
+        self.stats.peers_banned.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bounded per-IP handshake attempt rate limit protecting public seeds from ML-DSA/ML-KEM CPU floods.
+    fn check_and_record_handshake_rate(&self, ip: IpAddr) -> bool {
+        let key = ip_bucket_key(ip);
+        if self.static_peer_ips.contains(&key) {
+            return true;
+        }
+        let cap = if key.is_loopback() {
+            MAX_HANDSHAKES_PER_LOOPBACK_WINDOW
+        } else {
+            MAX_HANDSHAKES_PER_PUBLIC_IP_WINDOW
+        };
+        let now = Instant::now();
+        let mut win = self.ip_hs_window.lock().unwrap();
+        if win.len() >= MAX_BAN_MAP_ENTRIES {
+            win.retain(|_, (t, _)| now.duration_since(*t) < HANDSHAKE_RATE_WINDOW);
+        }
+        match win.get_mut(&key) {
+            Some((start, count)) if now.duration_since(*start) < HANDSHAKE_RATE_WINDOW => {
+                if *count >= cap {
+                    return false;
+                }
+                *count += 1;
+                true
+            }
+            _ => {
+                if win.len() >= MAX_BAN_MAP_ENTRIES {
+                    // Fail CLOSED under distributed flood saturation rather than letting unlimited handshakes through!
+                    return false;
+                }
+                win.insert(key, (now, 1));
+                true
+            }
+        }
+    }
+
+    fn record_handshake_failure(&self, ip: IpAddr) {
+        let key = ip_bucket_key(ip);
+        if key.is_loopback() || self.static_peer_ips.contains(&key) {
+            return;
+        }
+        let should_ban = {
+            let mut fails = self.ip_hs_failures.lock().unwrap();
+            if fails.len() >= MAX_BAN_MAP_ENTRIES && !fails.contains_key(&key) {
+                // Evict single lowest-count entry instead of wiping all attacker counters!
+                if let Some((&evict_k, _)) = fails.iter().min_by_key(|(_, &c)| c) {
+                    fails.remove(&evict_k);
+                }
+            }
+            let c = fails.entry(key).or_insert(0);
+            *c = c.saturating_add(1);
+            if *c >= HANDSHAKE_FAILURES_BEFORE_BAN {
+                fails.remove(&key);
+                true
+            } else {
+                false
+            }
+        };
+        if should_ban {
+            self.ban_ip(key);
+        }
+    }
+
+    fn clear_handshake_failures(&self, ip: IpAddr) {
+        let key = ip_bucket_key(ip);
+        self.ip_hs_failures.lock().unwrap().remove(&key);
     }
 
     fn is_peer_banned(&self, peer_id: &Address) -> bool {
@@ -513,9 +647,14 @@ impl P2pHandle {
         let listener = TcpListener::bind(config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let mut known_init = HashSet::new();
+        let mut static_peer_ips = HashSet::new();
         for p in &config.static_peers {
-            if !p.trim().is_empty() {
-                known_init.insert(p.trim().to_string());
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                known_init.insert(trimmed.to_string());
+                if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+                    static_peer_ips.insert(ip_bucket_key(sa.ip()));
+                }
             }
         }
         let (shutdown_tx, _) = watch::channel(false);
@@ -524,8 +663,11 @@ impl P2pHandle {
             node,
             stats: Arc::new(P2pStats::default()),
             peers: RwLock::new(HashMap::new()),
+            static_peer_ips,
             ip_counts: Mutex::new(HashMap::new()),
             ip_handshakes: Mutex::new(HashMap::new()),
+            ip_hs_window: Mutex::new(HashMap::new()),
+            ip_hs_failures: Mutex::new(HashMap::new()),
             in_flight_dials: Mutex::new(HashSet::new()),
             in_flight_need_blocks: Mutex::new(HashSet::new()),
             banned_ips: Mutex::new(HashMap::new()),
@@ -563,7 +705,9 @@ impl P2pHandle {
                         };
                         let _ = stream.set_nodelay(true);
                         let ip_key = ip_bucket_key(remote_addr.ip());
-                        if inner_acc.is_ip_banned(ip_key) {
+                        if inner_acc.is_ip_banned(ip_key)
+                            || !inner_acc.check_and_record_handshake_rate(ip_key)
+                        {
                             drop(stream);
                             continue;
                         }
@@ -915,6 +1059,88 @@ impl P2pHandle {
         results
     }
 
+    /// Queries ONLY connected `PeerPlane::Validator` peers concurrently for their pinned `FORTSS01`
+    /// snapshot manifests (5s total ceiling), preventing untrusted `PublicFollower` peers from stalling
+    /// a sentry/seed node's snapshot refresh loop.
+    pub async fn request_validator_snapshot_manifests(&self) -> Vec<(Address, Vec<u8>)> {
+        let validators: Vec<(Address, mpsc::Sender<WriterCmd>)> = self
+            .inner
+            .peers
+            .read()
+            .unwrap()
+            .values()
+            .filter(|p| p.plane == PeerPlane::Validator)
+            .map(|p| (p.peer_id, p.tx.clone()))
+            .collect();
+        let futs = validators.into_iter().map(|(peer_id, peer_tx)| async move {
+            let req_id = random_req_id(&self.inner.next_req_id);
+            let (tx, rx) = oneshot::channel();
+            self.inner
+                .pending_reqs
+                .lock()
+                .unwrap()
+                .insert((peer_id, req_id), PendingReq::SnapshotManifest(tx));
+            let _guard = PendingReqGuard {
+                inner: self.inner.clone(),
+                key: (peer_id, req_id),
+            };
+            if tokio::time::timeout(
+                Duration::from_secs(2),
+                peer_tx.send(WriterCmd::Send(P2pMessage::GetSnapshotManifest { req_id })),
+            )
+            .await
+            .map(|r| r.is_err())
+            .unwrap_or(true)
+            {
+                return None;
+            }
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+        });
+        futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Requests a verified snapshot chunk strictly from connected `PeerPlane::Validator` peers.
+    pub async fn request_verified_snapshot_chunk_from_validators<F>(
+        &self,
+        preferred_peer: Option<Address>,
+        manifest_hash: [u8; 32],
+        chunk_index: u32,
+        mut validator: F,
+    ) -> Option<(Vec<u8>, Vec<[u8; 32]>)>
+    where
+        F: FnMut(&[u8], &[[u8; 32]]) -> bool,
+    {
+        let mut peers: Vec<(Address, mpsc::Sender<WriterCmd>)> = self
+            .inner
+            .peers
+            .read()
+            .unwrap()
+            .values()
+            .filter(|p| p.plane == PeerPlane::Validator)
+            .map(|p| (p.peer_id, p.tx.clone()))
+            .collect();
+        peers.sort_by_key(|(id, _)| if preferred_peer == Some(*id) { 0u8 } else { 1u8 });
+        for (peer_id, peer_tx) in peers {
+            if let Some((bytes, proof)) = self
+                .request_snapshot_chunk_from_peer(peer_id, &peer_tx, manifest_hash, chunk_index)
+                .await
+            {
+                if validator(&bytes, &proof) {
+                    return Some((bytes, proof));
+                }
+            }
+        }
+        None
+    }
+
     /// Requests a single verified `FORTSS01` snapshot chunk + Merkle inclusion proof from `preferred_peer`
     /// with automatic multi-peer fallback (`[B-C05]`, `[C-H2]`).
     pub async fn request_snapshot_chunk(
@@ -1094,6 +1320,20 @@ async fn handle_inbound_conn(
         let hello: P2pHello = serde_json::from_slice(&hello_bytes)?;
         let peer_id = Address::from_pubkey(&hello.node_pubkey);
         let plane = inner.classify_peer(&peer_id)?;
+        // Reject when plane peer cap is already full BEFORE running expensive ML-DSA/ML-KEM crypto!
+        {
+            let peers = inner.peers.read().unwrap();
+            if !peers.contains_key(&peer_id) {
+                let plane_count = peers.values().filter(|p| p.plane == plane).count();
+                let cap = match plane {
+                    PeerPlane::Validator => inner.config.max_validator_peers,
+                    PeerPlane::PublicFollower => inner.config.max_follower_peers,
+                };
+                if plane_count >= cap {
+                    bail!("P2P {plane:?} peer cap ({cap}) reached before handshake crypto");
+                }
+            }
+        }
         // Offload ML-DSA + ML-KEM handshake crypto to blocking thread pool (`[B-H01]`)
         let kp = inner.node.validator_key().clone();
         let cid = inner.node.chain_id();
@@ -1134,13 +1374,18 @@ async fn handle_inbound_conn(
     }
 
     let (peer_id, peer_alg, peer_pubkey, plane, channel) = match handshake_res {
-        Ok(Ok(v)) => v,
+        Ok(Ok(v)) => {
+            inner.clear_handshake_failures(ip_key);
+            v
+        }
         Ok(Err(e)) => {
             inner.stats.handshake_failures.fetch_add(1, Ordering::Relaxed);
+            inner.record_handshake_failure(ip_key);
             return Err(e);
         }
         Err(_) => {
             inner.stats.handshake_failures.fetch_add(1, Ordering::Relaxed);
+            inner.record_handshake_failure(ip_key);
             bail!("inbound handshake timeout");
         }
     };
@@ -1373,6 +1618,7 @@ async fn run_peer_session(
     }));
 
     let mut bucket = PeerTokenBucket::new(inner.config.peer_bytes_per_sec);
+    let mut follower_msg_win = (Instant::now(), 0u32);
     let mut reassembly: HashMap<u64, ReassemblyBuf> = HashMap::new();
     let mut peer_reassembly_bytes: usize = 0;
     let mut last_rekey = Instant::now();
@@ -1555,6 +1801,21 @@ async fn run_peer_session(
                     }
                 }
                 other => {
+                    if plane == PeerPlane::PublicFollower {
+                        let now = Instant::now();
+                        if now.duration_since(follower_msg_win.0) >= Duration::from_secs(1) {
+                            follower_msg_win = (now, 1);
+                        } else {
+                            follower_msg_win.1 = follower_msg_win.1.saturating_add(1);
+                            if follower_msg_win.1 > MAX_FOLLOWER_MSGS_PER_SEC {
+                                if inner.penalize_peer(peer_id, remote_addr.ip(), 5) {
+                                    frame_err = Some(anyhow!("public follower exceeded per-second message rate limit"));
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if dispatch_inbound_message(&inner, peer_id, remote_addr, plane, &tx, other).await {
                         frame_err = Some(anyhow!("peer banned during message dispatch"));
                         break;
@@ -2068,7 +2329,7 @@ async fn dispatch_inbound_message(
         }
         P2pMessage::Pong { .. } => {}
         P2pMessage::GetPeers => {
-            // [B-M02] Never leak Validator-plane private IPs to `PublicFollower` peers!
+            // [B-M02] Never leak Validator-plane or private RFC1918/ULA IPs to `PublicFollower` peers!
             let addrs: Vec<String> = inner
                 .peers
                 .read()
@@ -2076,15 +2337,27 @@ async fn dispatch_inbound_message(
                 .values()
                 .filter(|p| plane == PeerPlane::Validator || p.plane == PeerPlane::PublicFollower)
                 .filter_map(|p| p.advertised_addr.clone())
-                .filter(|a| is_valid_pex_addr(a))
+                .filter(|a| {
+                    if plane == PeerPlane::PublicFollower {
+                        is_public_pex_addr(a)
+                    } else {
+                        is_valid_pex_addr(a)
+                    }
+                })
                 .take(MAX_PEX_ADDRS)
                 .collect();
             let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::Peers { addrs }));
         }
         P2pMessage::Peers { addrs } => {
+            // Never accept private/RFC1918/loopback PEX addresses from untrusted `PublicFollower` peers!
             let mut known = inner.known_addrs.lock().unwrap();
             for a in addrs.into_iter().take(MAX_PEX_ADDRS) {
-                if known.len() < 256 && is_valid_pex_addr(&a) {
+                let allowed = if plane == PeerPlane::PublicFollower {
+                    is_public_pex_addr(&a)
+                } else {
+                    is_valid_pex_addr(&a)
+                };
+                if known.len() < 256 && allowed {
                     known.insert(a);
                 }
             }
@@ -2192,7 +2465,14 @@ async fn dispatch_inbound_message(
             }
         }
         P2pMessage::BlockTxn { txs, .. } => {
+            if plane != PeerPlane::Validator {
+                return inner.penalize_peer(peer_id, remote_addr.ip(), 25);
+            }
             for (_idx, tx) in txs.into_iter().take(256) {
+                let h = tx.tx_hash();
+                if inner.tx_dedup.lock().unwrap().contains(&h) {
+                    continue;
+                }
                 let node_c = inner.node.clone();
                 let tx_c = tx.clone();
                 let val_res = tokio::task::spawn_blocking(move || {
@@ -2204,6 +2484,7 @@ async fn dispatch_inbound_message(
                 if let Some(wire_bytes) = val_res {
                     if inner.node.preflight_attached_value_call(&tx).await.is_ok() {
                         let _ = inner.node.submit_tx_prevalidated(tx, wire_bytes);
+                        inner.tx_dedup.lock().unwrap().insert_if_new(h);
                     }
                 }
             }
@@ -2890,5 +3171,18 @@ mod tests {
         for p in &p2ps[0..3] {
             p.shutdown();
         }
+    }
+
+    #[test]
+    fn public_seed_anti_dos_pex_filter_and_handshake_bans() {
+        assert!(!is_public_pex_addr("10.0.1.5:9665"));
+        assert!(!is_public_pex_addr("172.31.12.4:9665"));
+        assert!(!is_public_pex_addr("192.168.1.10:9665"));
+        assert!(!is_public_pex_addr("100.64.0.1:9665"));
+        assert!(!is_public_pex_addr("127.0.0.1:9665"));
+        assert!(!is_public_pex_addr("[fc00::1]:9665"));
+        assert!(!is_public_pex_addr("[fe80::1]:9665"));
+        assert!(is_public_pex_addr("18.130.50.10:9665"));
+        assert!(is_public_pex_addr("[2606:4700:4700::1111]:9665"));
     }
 }

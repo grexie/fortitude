@@ -62,7 +62,10 @@ pub use bft_engine::{
 };
 pub use faucet::{FaucetConfig, FaucetRequest, FaucetResponse, TestnetFaucet};
 pub use fee::LocalFeeMarket;
-pub use metrics::{render_prometheus_metrics, start_metrics_server, MetricsServerHandle};
+pub use metrics::{
+    render_prometheus_metrics, start_bootstrap_health_probe, start_metrics_server,
+    MetricsServerHandle,
+};
 pub use node::{
     BlockEvent, BlockProducerHandle, FortNode, NodeConfig, SignerStatusSummary,
     StagedBlockProposal, DEFAULT_MAX_MEMPOOL_BYTES, MAX_EVIDENCE_PER_BLOCK,
@@ -87,8 +90,9 @@ pub use scheduler::{
 };
 pub use snapshot::{
     backfill_history_and_certs_from_p2p, sync_chunked_snapshot_from_http,
-    sync_chunked_snapshot_from_p2p, verify_snapshot_chunk, ChunkedSnapshotManifest,
-    PinnedSnapshotStore, SnapshotChunkPayload, DEFAULT_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_MAGIC,
+    sync_chunked_snapshot_from_p2p, verify_snapshot_chunk, CachedSnapshotRelay,
+    ChunkedSnapshotManifest, PinnedSnapshotStore, SnapshotChunkPayload,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_MAGIC,
 };
 pub use sync::{
     bootstrap_from_archive, bootstrap_from_quorum, bootstrap_from_quorum_with_archive,

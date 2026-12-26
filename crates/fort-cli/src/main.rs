@@ -148,11 +148,14 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
     },
-    /// Start a Fortitude node (`--role validator` disables public RPC; `--role rpc` runs rate-limited RPC & optional shielded faucet).
+    /// Start a Fortitude node (`--role validator` disables public RPC; `--role observer` runs a non-voting standby validator; `--role rpc` runs rate-limited RPC & optional shielded faucet).
     Node {
-        /// Node role: `validator` (root consensus node, public RPC OFF!), `rpc` (public rate-limited RPC + optional faucet), or `full` (devnet all-in-one).
+        /// Node role: `validator` (root consensus node, public RPC OFF!), `observer` (non-voting standby validator, public RPC OFF!), `rpc` (public rate-limited RPC + optional faucet), or `full` (devnet all-in-one).
         #[arg(long, default_value = "full")]
         role: String,
+        /// Shorthand alias for `--role observer`: pre-sync and verify BFT finality over P2P without validator roster membership or public RPC (`[NEW-M2]`).
+        #[arg(long, env = "FORT_OBSERVER", default_value_t = false)]
+        observer: bool,
         #[arg(long, default_value = "0.0.0.0:8545")]
         bind: SocketAddr,
         /// Internal consensus & peer state-sync bind address (exposed on root validators).
@@ -271,6 +274,15 @@ enum Commands {
         /// Comma-separated DNS seed `hostname:port` endpoints resolved periodically for P2P discovery.
         #[arg(long, env = "FORT_P2P_SEEDS", default_value = "")]
         p2p_seeds: String,
+        /// Maximum simultaneous P2P connections allowed from one source IP/prefix (default 8; set 4 on public seeds).
+        #[arg(long, env = "FORT_P2P_MAX_PER_IP", default_value_t = 8)]
+        p2p_max_per_ip: usize,
+        /// Maximum simultaneous public follower P2P peers (default 64).
+        #[arg(long, env = "FORT_P2P_MAX_FOLLOWER_PEERS", default_value_t = 64)]
+        p2p_max_follower_peers: usize,
+        /// Sustained per-peer inbound byte rate limit in bytes/sec (default 16 MiB/s).
+        #[arg(long, env = "FORT_P2P_PEER_BYTES_PER_SEC", default_value_t = 16 * 1024 * 1024)]
+        p2p_peer_bytes_per_sec: u64,
         /// Optional internal-only Prometheus `/metrics` HTTP bind address (e.g. `127.0.0.1:9100`; NEVER public `:8545`).
         #[arg(long, env = "FORT_METRICS_BIND")]
         metrics_bind: Option<SocketAddr>,
@@ -900,6 +912,7 @@ async fn main() -> Result<()> {
 
         Commands::Node {
             role,
+            observer,
             bind,
             sync_bind,
             db,
@@ -938,6 +951,9 @@ async fn main() -> Result<()> {
             p2p_advertise,
             p2p_peers,
             p2p_seeds,
+            p2p_max_per_ip,
+            p2p_max_follower_peers,
+            p2p_peer_bytes_per_sec,
             metrics_bind,
             serve_history,
             bft_base_timeout_ms,
@@ -954,10 +970,14 @@ async fn main() -> Result<()> {
                     "SECURITY [NODE-M09]: seed material passed on CLI argv is visible in process listings; use environment variables / AWS Secrets Manager instead"
                 );
             }
-            let role_norm = role.to_ascii_lowercase();
+            let role_norm = if observer {
+                "observer".to_string()
+            } else {
+                role.to_ascii_lowercase()
+            };
             anyhow::ensure!(
-                matches!(role_norm.as_str(), "validator" | "rpc" | "full"),
-                "--role must be 'validator', 'rpc', or 'full' (got '{role}')"
+                matches!(role_norm.as_str(), "validator" | "observer" | "rpc" | "full"),
+                "--role must be 'validator', 'observer', 'rpc', or 'full' (got '{role}')"
             );
             anyhow::ensure!(
                 (50..=60_000).contains(&slot_ms),
@@ -1151,6 +1171,19 @@ async fn main() -> Result<()> {
             let vm = FortVm::with_defaults()?;
             let node = FortNode::with_archiver(cfg, provider, vm, archiver);
 
+            // Bind internal Prometheus `/metrics`, `/healthz`, and `/readyz` BEFORE bootstrap loops
+            // so operators can inspect bootstrap progress & liveness immediately (`[NEW-M1]`).
+            let metrics_srv = if let Some(m_bind) = metrics_bind {
+                let m = fort_node::start_metrics_server(m_bind, node.clone(), None, None).await?;
+                tracing::info!(
+                    "Fortitude internal Prometheus metrics listening on http://{}/metrics (also /healthz, /readyz)",
+                    m.local_addr()
+                );
+                Some(m)
+            } else {
+                None
+            };
+
             // Parse peer list for quorum state-sync bootstrap and/or upstream tx relay.
             let peers: Vec<String> = bootstrap_peers
                 .split(',')
@@ -1236,6 +1269,14 @@ async fn main() -> Result<()> {
 
             let started_empty = node.latest_height() == 0;
             if !peers.is_empty() {
+                // Expose `/healthz` (200) and `/readyz` (503) on the RPC port while waiting on HTTP bootstrap quorum (`[NEW-M1]`).
+                let bootstrap_probe = if role_norm == "rpc" || role_norm == "full" {
+                    fort_node::start_bootstrap_health_probe(bind, node.clone())
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
                 tracing::info!(
                     "Bootstrapping live state from {} consensus peer(s) (min_quorum={}, trusted_set={}, archive={})...",
                     peers.len(),
@@ -1244,7 +1285,7 @@ async fn main() -> Result<()> {
                     s3_archive_cfg.is_some(),
                 );
                 let mut attempts = 0u32;
-                let ckpt = loop {
+                let boot_res = loop {
                     match bootstrap_from_quorum_with_archive(
                         &node,
                         &peers,
@@ -1254,7 +1295,7 @@ async fn main() -> Result<()> {
                     )
                     .await
                     {
-                        Ok(c) => break c,
+                        Ok(c) => break Ok(c),
                         Err(e) if attempts < 30 => {
                             attempts += 1;
                             tracing::warn!(
@@ -1263,9 +1304,13 @@ async fn main() -> Result<()> {
                             );
                             tokio::time::sleep(Duration::from_secs(2)).await;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => break Err(e),
                     }
                 };
+                if let Some(probe) = bootstrap_probe {
+                    probe.shutdown().await;
+                }
+                let ckpt = boot_res?;
                 tracing::info!(
                     "Quorum state-sync complete at height={} state_root={}",
                     ckpt.height,
@@ -1411,6 +1456,7 @@ async fn main() -> Result<()> {
                     None
                 }
             });
+            let mut sentry_snapshot_relay: Option<Arc<fort_node::CachedSnapshotRelay>> = None;
             let p2p_handle = if let Some(p_bind) = effective_p2p_bind {
                 let mut p_cfg = fort_node::P2pConfig::default_for_bind(p_bind);
                 p_cfg.advertise_addr = p2p_advertise.clone();
@@ -1419,9 +1465,16 @@ async fn main() -> Result<()> {
                 p_cfg.validator_allowlist = trusted_opt.clone();
                 p_cfg.allow_public_followers = true;
                 p_cfg.serve_history = serve_history;
+                p_cfg.max_per_ip = p2p_max_per_ip.clamp(1, 64);
+                p_cfg.max_follower_peers = p2p_max_follower_peers.clamp(1, 512);
+                p_cfg.peer_bytes_per_sec = p2p_peer_bytes_per_sec.clamp(256 * 1024, 128 * 1024 * 1024);
                 let h = fort_node::P2pHandle::start(node.clone(), p_cfg).await?;
-                // [D-CRIT-03] Only trusted validators/full nodes sign and serve `FORTSS01` manifests.
-                if role_norm != "rpc" {
+                if let Some(ref m) = metrics_srv {
+                    m.attach_p2p_stats(h.stats());
+                }
+                // [D-CRIT-03] Only trusted validators/full nodes sign and serve fresh `FORTSS01` manifests.
+                // Observer/sentry nodes relay verbatim validator-quorum-signed `FORTSS01` snapshots (`[NEW-H2]`).
+                if role_norm == "validator" || role_norm == "full" {
                     let snap_store = fort_node::PinnedSnapshotStore::new(
                         node.clone(),
                         archive_cache_dir.clone(),
@@ -1429,6 +1482,10 @@ async fn main() -> Result<()> {
                         10,
                     );
                     h.attach_snapshot_responder(snap_store);
+                } else if role_norm == "observer" && serve_history {
+                    let relay = fort_node::CachedSnapshotRelay::new();
+                    h.attach_snapshot_responder(relay.clone());
+                    sentry_snapshot_relay = Some(relay);
                 }
                 tracing::info!(
                     "Fortitude v{} ML-KEM-768 P2P mesh listening on {} (static_peers={}, dns_seeds={}, serve_history={})",
@@ -1459,14 +1516,21 @@ async fn main() -> Result<()> {
             // Genesis root validators (`peers.is_empty()`) can fund the genesis faucet account &
             // deploy/initialize FIR1 without mounting the public RPC or faucet HTTP endpoints.
             let mut faucet_opt: Option<TestnetFaucet> = None;
-            let faucet_kp_opt: Option<PqKeypair> = match faucet_seed_hex {
-                Some(h) if !h.trim().is_empty() => {
-                    Some(PqKeypair::from_seed(SigAlg::MlDsa65, &hex::decode(h.trim())?)?)
+            let faucet_kp_opt: Option<PqKeypair> = if role_norm == "observer" {
+                None
+            } else {
+                match faucet_seed_hex {
+                    Some(h) if !h.trim().is_empty() => {
+                        Some(PqKeypair::from_seed(SigAlg::MlDsa65, &hex::decode(h.trim())?)?)
+                    }
+                    _ if enable_faucet
+                        && role_norm != "validator"
+                        && !require_quorum_readiness =>
+                    {
+                        Some(PqKeypair::generate(SigAlg::MlDsa65)?)
+                    }
+                    _ => None,
                 }
-                _ if enable_faucet && role_norm != "validator" && !require_quorum_readiness => {
-                    Some(PqKeypair::generate(SigAlg::MlDsa65)?)
-                }
-                _ => None,
             };
 
             let is_bft_fresh_genesis = is_bft
@@ -1539,8 +1603,10 @@ async fn main() -> Result<()> {
                     faucet_shielded.derive_caller_tag(&Address::ZERO, Some(genesis_caller_salt));
 
                 // Strictly ONE-TIME genesis shielded treasury funding for non-BFT PoA (`[P0-03]`, `[P0-14]`):
-                let is_fresh_genesis =
-                    peers.is_empty() && node.latest_height() == 0 && node.list_notes(0, 1)?.is_empty();
+                let is_fresh_genesis = (role_norm == "validator" || role_norm == "full")
+                    && peers.is_empty()
+                    && node.latest_height() == 0
+                    && node.list_notes(0, 1)?.is_empty();
                 if is_fresh_genesis && !bft_treasury_seeded && !is_bft {
                     for slot in 0..4u8 {
                         let memo = format!("fortitude-v0.5.0-shielded-treasury-{slot}");
@@ -1755,7 +1821,7 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                if enable_faucet && role_norm != "validator" {
+                if enable_faucet && role_norm != "validator" && role_norm != "observer" {
                     let mut faucet = TestnetFaucet::new(
                         node.clone(),
                         FaucetConfig {
@@ -1784,9 +1850,9 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Zero-S3 P2P cold-join, continuous backfill & quorum-readiness liveness for BFT RPCs (`[D-HIGH-01]`):
+            // Zero-S3 P2P cold-join, continuous backfill & quorum-readiness liveness for BFT RPCs and observers (`[D-HIGH-01]`, `[NEW-M2]`):
             let mut p2p_follower_handle: Option<tokio::task::JoinHandle<()>> = None;
-            if is_bft && role_norm == "rpc" && peers.is_empty() {
+            if is_bft && (role_norm == "rpc" || role_norm == "observer") && peers.is_empty() {
                 if let Some(ref p2p_h) = p2p_handle {
                     let n_c = node.clone();
                     let p_c = p2p_h.clone();
@@ -1797,6 +1863,7 @@ async fn main() -> Result<()> {
                         min_quorum.max(1)
                     };
                     let staging = archive_cache_dir.clone();
+                    let relay_opt = sentry_snapshot_relay.clone();
                     p2p_follower_handle = Some(tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(Duration::from_millis(500));
                         let mut tick_count = 0u64;
@@ -1805,6 +1872,29 @@ async fn main() -> Result<()> {
                             tick_count = tick_count.wrapping_add(1);
                             if p_c.peer_count() == 0 {
                                 continue;
+                            }
+                            if let Some(ref relay) = relay_opt {
+                                let cached_h = relay.latest_height();
+                                if (cached_h == 0 && tick_count % 4 == 1)
+                                    || (cached_h > 0 && tick_count % 60 == 1)
+                                {
+                                    // Refresh asynchronously off the sync loop so snapshot downloads never stall block/cert sync!
+                                    let relay_c = relay.clone();
+                                    let n_snap = n_c.clone();
+                                    let p_snap = p_c.clone();
+                                    let tv_snap = tv_c.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(Some(sh)) = relay_c
+                                            .refresh_from_p2p(&n_snap, &p_snap, tv_snap.as_deref(), q_min)
+                                            .await
+                                        {
+                                            tracing::info!(
+                                                height = sh,
+                                                "Refreshed verbatim validator-signed FORTSS01 snapshot cache on sentry/seed"
+                                            );
+                                        }
+                                    });
+                                }
                             }
                             if n_c.latest_height() == 0 {
                                 let started = std::time::Instant::now();
@@ -1902,6 +1992,9 @@ async fn main() -> Result<()> {
                         produce_empty_blocks: bft_produce_empty,
                     },
                 )?;
+                if let Some(ref m) = metrics_srv {
+                    m.attach_bft_stats(r.stats.clone());
+                }
                 tracing::info!(
                     "Fortitude v{} BFT consensus engine ACTIVE (committee={}, quorum={}, base_timeout={}ms)",
                     env!("CARGO_PKG_VERSION"),
@@ -1915,25 +2008,6 @@ async fn main() -> Result<()> {
             };
             let producer = if is_primary_producer {
                 Some(node.start_block_producer(false))
-            } else {
-                None
-            };
-
-            let metrics_srv = if let Some(m_bind) = metrics_bind {
-                let bft_stats = bft_runner.as_ref().map(|r| r.stats.clone());
-                let p2p_stats = p2p_handle.as_ref().map(|p| p.stats());
-                let m = fort_node::start_metrics_server(
-                    m_bind,
-                    node.clone(),
-                    bft_stats,
-                    p2p_stats,
-                )
-                .await?;
-                tracing::info!(
-                    "Fortitude internal Prometheus metrics listening on http://{}/metrics",
-                    m.local_addr()
-                );
-                Some(m)
             } else {
                 None
             };
@@ -1956,7 +2030,7 @@ async fn main() -> Result<()> {
                     node.chain_id()
                 );
                 Some(s)
-            } else if role_norm == "rpc" && serve_history {
+            } else if (role_norm == "rpc" || role_norm == "observer") && serve_history {
                 // [D-CRIT-03] Public RPC nodes opting into history serving expose ONLY read-only
                 // `/sync/healthz` and `/sync/archive/*` — never validator signing or tx relay endpoints!
                 let s = fort_node::start_readonly_history_sync_server(node.clone(), sync_bind, 512)
@@ -2077,6 +2151,14 @@ async fn main() -> Result<()> {
                     node.validator_address().to_bech32m()
                 );
                 Some(r)
+            } else if role_norm == "observer" {
+                tracing::info!(
+                    "Fortitude v{} OBSERVER / STANDBY VALIDATOR active (public RPC DISABLED, voting DISABLED, chain_id={}, validator_id={})",
+                    env!("CARGO_PKG_VERSION"),
+                    node.chain_id(),
+                    node.validator_address().to_bech32m()
+                );
+                None
             } else {
                 tracing::info!(
                     "Fortitude v{} ROOT VALIDATOR active (public RPC DISABLED, chain_id={}, leader={}, validator={})",

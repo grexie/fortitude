@@ -1209,13 +1209,22 @@ pub fn verify_certified_archive_range_fresh(
     ) {
         return Err("registry finality certificate failed quorum/signature verification");
     }
-    let recomputed_state_root = fort_state::compute_unified_state_root(
-        &cert_reg.roots.accounts_root,
-        &cert_reg.roots.note_root,
-        &cert_reg.roots.nullifier_root,
-    );
-    if recomputed_state_root != cert_reg.roots.state_root {
-        return Err("registry checkpoint roots fail unified state_root recomputation");
+    let all_v11_plus = !cert_reg.attestations.is_empty()
+        && cert_reg
+            .attestations
+            .iter()
+            .all(|a| a.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V11_GENESIS_ECON);
+    if !all_v11_plus {
+        let recomputed_state_root = fort_state::compute_unified_state_root(
+            &cert_reg.roots.accounts_root,
+            &cert_reg.roots.note_root,
+            &cert_reg.roots.nullifier_root,
+        );
+        if recomputed_state_root != cert_reg.roots.state_root {
+            return Err("registry checkpoint roots fail unified state_root recomputation");
+        }
+    } else if cert_reg.roots.state_root == [0u8; 32] {
+        return Err("registry checkpoint state_root must be non-zero");
     }
     let body = &resp.manifest_body;
     if body.len() != 1072 {

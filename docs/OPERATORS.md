@@ -1,32 +1,47 @@
-# Fortitude `v0.7.1` Validator & Full-Node Operator Runbook
+# Fortitude `v0.7.2` Validator, Observer & RPC Operator Runbook
 
 ## 1. Overview & Minimum Requirements
-Fortitude `v0.7.1` runs multi-operator post-quantum BFT consensus (**Protocol V12**, upgraded in place on Chain `4314` from V10 → V11 at height `14,815` → V12 at height `18,502`; genesis hash `79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`) over an authenticated `ML-KEM-768` + `ML-DSA-65` TCP mesh with `FIP-113` chunked Merkle snapshots (`FORTSS01`), peer-served `FORTAR01` history, `FIP-115` shielded contract custody, `FIP-104` certified `/supply`, `FIP-100` fixed resource fees, and V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` contract cloning. **No AWS account or S3 bucket is required.**
+Fortitude `v0.7.2` runs multi-operator post-quantum BFT consensus (**Protocol V12**, upgraded in place on Chain `4314` from V10 -> V11 at height `14,815` -> V12 at height `18,502`; genesis hash `79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`) over an authenticated `ML-KEM-768` + `ML-DSA-65` TCP mesh with `FIP-113` chunked Merkle snapshots (`FORTSS01`), peer-served `FORTAR01` history, `FIP-115` shielded contract custody, `FIP-104` certified `/supply`, `FIP-100` fixed resource fees, V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` contract cloning, non-voting `--role observer` standby mode, pure-Rust HTTPS `--bootstrap-peers`, and sentry-hardened public P2P DNS seeds. **No AWS account or S3 bucket is required.**
 
 Official multi-arch Docker image (`linux/amd64` + `linux/arm64`):
 ```bash
-docker pull ghcr.io/grexie/fortitude:v0.7.1
+docker pull ghcr.io/grexie/fortitude:v0.7.2
 ```
 
+- **Public Chain `4314` P2P DNS Seeds (ML-KEM-768 + ML-DSA-65 encrypted TCP):**
+  - `seed1.fortitude.grexie.com:9665`
+  - `seed.testnet.fortitude.grexie.com:9665`
 - **CPU:** 2+ vCPU (`arm64` Graviton / Apple Silicon or `x86_64` AVX2/AVX-512; 4+ vCPU recommended for multi-tenant RPC)
-- **RAM:** 1 GiB minimum (2–4 GiB recommended for RPC/archive nodes)
+- **RAM:** 1 GiB minimum (2-4 GiB recommended for RPC/archive nodes)
 - **Disk:** 20+ GiB SSD for SQLite ledger + `<db>.signer.json` anti-equivocation WAL
 - **Network Ports:**
-  - `9665/tcp` — `ML-KEM-768` + `ML-DSA-65` P2P mesh (publicly reachable or VPC-peered)
-  - `8545/tcp` — Public JSON-RPC / WebSocket (**RPC nodes only**; strictly disabled on `--role validator`)
-  - `9090/tcp` — Peer HTTP sync (`/sync/*`; read-only `/sync/archive/*` on `--role rpc --serve-history true`, firewall to trusted peers on validators)
-  - `9100/tcp` — Internal Prometheus `/metrics` (**bind to `127.0.0.1:9100` only**)
+  - `9665/tcp`: `ML-KEM-768` + `ML-DSA-65` P2P mesh (publicly reachable on sentry/seed/RPC nodes; keep validator `:9665` private behind sentry nodes!)
+  - `8545/tcp`: Public JSON-RPC / WebSocket (**RPC nodes only**; strictly disabled on `--role validator` and `--role observer`)
+  - `9090/tcp`: Peer HTTP sync (`/sync/*`; read-only `/sync/archive/*` on `--role rpc`/`--role observer` with `--serve-history true`, firewall to trusted peers on validators)
+  - `9100/tcp`: Internal Prometheus `/metrics`, `/healthz`, and `/readyz` (**bind to `127.0.0.1:9100` or private VPC only**; binds immediately before bootstrap loops)
 
 ### Quickstart: Independent RPC Node via Docker Compose (`Standard` or `Archive`)
 ```bash
 cd deploy/docker
 cp rpc.env.example rpc.env
-# Edit rpc.env to set FORT_P2P_PEERS to your validator/peering endpoints
+# rpc.env is pre-configured with Chain 4314's pinned 4-validator roster and public P2P DNS seeds!
 docker compose -f docker-compose.rpc.yml --profile standard up -d   # Pruned fast-sync RPC
 # OR:
 docker compose -f docker-compose.rpc.yml --profile archive up -d    # Full Block-1 archive RPC + FORTAR01
 ```
 *(Do NOT set `FORT_ARCHIVE_S3_BUCKET` unless you own that bucket and want the node to upload blocks.)*
+
+### Pre-Sync & Standby Validator Mode (`--role observer` / `--observer`)
+Prospective external validators who are not yet in `FORT_TRUSTED_VALIDATORS` can run a non-voting observer / sentry node to pre-sync Block-1 history, verify `ML-KEM-768` peering, and prove uptime before roster admission (public RPC `:8545` stays closed and no BFT votes are signed):
+```bash
+fort node --role observer --consensus bft --chain-id 4314 \
+  --db /var/lib/fortitude/observer.sqlite \
+  --p2p-bind 0.0.0.0:9665 \
+  --p2p-seeds seed1.fortitude.grexie.com:9665,seed.testnet.fortitude.grexie.com:9665 \
+  --metrics-bind 127.0.0.1:9100 \
+  --trusted-validators "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3,fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa,fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk,fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd"
+```
+Observer/sentry nodes connected to private validators automatically cache and relay verbatim validator-quorum-signed `FORTSS01` snapshots without exposing validator keys or private IPs. For public seeds, preserve real client source IPs (direct public IP / EIP or NLB instance target), configure `FORT_P2P_MAX_PER_IP=4`, `FORT_P2P_MAX_FOLLOWER_PEERS=64`, and `FORT_P2P_PEER_BYTES_PER_SEC=4194304`, and point load-balancer health checks at `http://<host>:9100/healthz` (never raw TCP probes to `:9665`).
 
 ## 2. Quorum Sizing (`strict_bft_quorum = floor(2N/3) + 1`)
 | Validators (`N`) | Quorum Required | Faults Tolerated (`f`) | Notes |

@@ -514,6 +514,133 @@ impl SnapshotP2pResponder for PinnedSnapshotStore {
     }
 }
 
+/// Sentry / public-seed snapshot relay cache (`[NEW-H2]`): fetches verbatim validator-signed
+/// `FORTSS01` manifests + Merkle-verified chunks from upstream validators over the private VPC,
+/// verifies `ChunkedSnapshotManifest::verify` and every chunk proof, and serves them verbatim
+/// to joining external RPC/observer peers without ever exposing private validator keys or IPs.
+pub struct CachedSnapshotRelay {
+    state: RwLock<CachedRelayState>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct CachedRelayState {
+    latest_manifest_hash: Option<[u8; 32]>,
+    latest_height: u64,
+    entries: HashMap<[u8; 32], Arc<CachedRelayEntry>>,
+    order: Vec<[u8; 32]>,
+}
+
+struct CachedRelayEntry {
+    manifest_json: Vec<u8>,
+    chunks: Vec<(Vec<u8>, Vec<[u8; 32]>)>,
+}
+
+impl CachedSnapshotRelay {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: RwLock::new(CachedRelayState::default()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn latest_height(&self) -> u64 {
+        self.state.read().unwrap().latest_height
+    }
+
+    /// Pulls and cryptographically verifies the latest validator-signed `FORTSS01` snapshot
+    /// strictly from connected `PeerPlane::Validator` peers (preventing follower stalls and
+    /// 64 MiB JSON padding amplification), caching the canonical serialized manifest + chunks.
+    pub async fn refresh_from_p2p(
+        &self,
+        node: &FortNode,
+        p2p: &P2pHandle,
+        trusted_validators: Option<&[Address]>,
+        min_quorum: usize,
+    ) -> Result<Option<u64>> {
+        let Ok(_guard) = self.refresh_lock.try_lock() else {
+            return Ok(None);
+        };
+        let cur_cached_h = self.latest_height();
+        // Query ONLY authenticated Validator-plane peers concurrently (never untrusted PublicFollowers!)
+        let manifests = p2p.request_validator_snapshot_manifests().await;
+        let mut best: Option<(Address, ChunkedSnapshotManifest)> = None;
+        for (peer_id, raw) in manifests {
+            if raw.len() > 512 * 1024 {
+                continue;
+            }
+            if let Ok(m) = serde_json::from_slice::<ChunkedSnapshotManifest>(&raw) {
+                if m.height <= cur_cached_h {
+                    continue;
+                }
+                if m.verify(node.chain_id(), node.genesis_hash(), trusted_validators, min_quorum)
+                    .is_ok()
+                {
+                    if best.as_ref().is_none_or(|(_, b)| m.height > b.height) {
+                        best = Some((peer_id, m));
+                    }
+                }
+            }
+        }
+        let Some((preferred_peer, manifest)) = best else {
+            return Ok(None);
+        };
+        // Re-serialize canonically so unknown fields / whitespace padding can never enter cache!
+        let manifest_json = serde_json::to_vec(&manifest)?;
+        let mut chunks = Vec::with_capacity(manifest.chunk_count as usize);
+        for idx in 0..manifest.chunk_count {
+            let (bytes, proof) = p2p
+                .request_verified_snapshot_chunk_from_validators(
+                    Some(preferred_peer),
+                    manifest.manifest_hash,
+                    idx,
+                    |b, p| verify_snapshot_chunk(&manifest, idx, b, p).is_ok(),
+                )
+                .await
+                .ok_or_else(|| anyhow!("failed to fetch verified snapshot chunk {idx} for sentry cache"))?;
+            chunks.push((bytes, proof));
+        }
+        let height = manifest.height;
+        let mh = manifest.manifest_hash;
+        let entry = Arc::new(CachedRelayEntry {
+            manifest_json,
+            chunks,
+        });
+        {
+            let mut st = self.state.write().unwrap();
+            st.entries.insert(mh, entry);
+            st.order.retain(|x| x != &mh);
+            st.order.push(mh);
+            // Retain strictly 1 in-RAM snapshot on lightweight sentry/seed hosts to cap RAM usage.
+            while st.order.len() > 1 {
+                let evicted = st.order.remove(0);
+                st.entries.remove(&evicted);
+            }
+            st.latest_manifest_hash = Some(mh);
+            st.latest_height = height;
+        }
+        Ok(Some(height))
+    }
+}
+
+impl SnapshotP2pResponder for CachedSnapshotRelay {
+    fn get_manifest_json(&self) -> Option<Vec<u8>> {
+        let st = self.state.read().unwrap();
+        let mh = st.latest_manifest_hash?;
+        Some(st.entries.get(&mh)?.manifest_json.clone())
+    }
+
+    fn get_chunk(
+        &self,
+        manifest_hash: &[u8; 32],
+        chunk_index: u32,
+    ) -> Option<(Vec<u8>, Vec<[u8; 32]>)> {
+        let st = self.state.read().unwrap();
+        let entry = st.entries.get(manifest_hash)?;
+        entry.chunks.get(chunk_index as usize).cloned()
+    }
+}
+
 /// Verifies a single `FORTSS01` chunk against `manifest.chunks_merkle_root` using index-bound `FIP-113` Merkle proof.
 pub fn verify_snapshot_chunk(
     manifest: &ChunkedSnapshotManifest,
