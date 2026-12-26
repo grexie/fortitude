@@ -373,6 +373,23 @@ enum Commands {
         #[arg(long)]
         statement: PathBuf,
     },
+    /// Air-gapped `FIP-101` KoalaBear `forts2:` mainnet treasury custody ceremony (`v0.7.0`).
+    /// Generates 4 independent shielded wallets (`0600` secret files in `--secrets-dir`), verifies
+    /// round-trip restore, and writes the public `forts2:` manifest to `--out-manifest`.
+    TreasuryCeremony {
+        /// Output path for the public 4-role `FIP-101` KoalaBear `forts2:` manifest JSON.
+        #[arg(long)]
+        out_manifest: PathBuf,
+        /// Directory where the 4 private custody key files will be created atomically (`0600`).
+        #[arg(long)]
+        secrets_dir: PathBuf,
+    },
+    /// Offline verification of a 4-role `FIP-101` KoalaBear `forts2:` mainnet treasury manifest.
+    TreasuryVerify {
+        /// Path to the `FIP-101` KoalaBear `forts2:` manifest JSON file.
+        #[arg(long)]
+        manifest: PathBuf,
+    },
 }
 
 const CLI_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2701,6 +2718,109 @@ async fn main() -> Result<()> {
                     "statement_bytes": st_bytes.len(),
                     "proof_weight": weight,
                     "cold_verify_ms": (ms * 100.0).round() / 100.0,
+                }))?
+            );
+        }
+        Commands::TreasuryCeremony {
+            out_manifest,
+            secrets_dir,
+        } => {
+            use fort_state::treasury::{
+                verify_koala_treasury_manifest, KoalaTreasuryManifest, KoalaTreasuryPin,
+            };
+            use zeroize::Zeroizing;
+            let roles = [
+                ("grexie_treasury", 10_000_000u64),
+                ("ecosystem_grants", 15_000_000u64),
+                ("community_adoption", 10_000_000u64),
+                ("security_research", 5_000_000u64),
+            ];
+            for (role_name, _) in roles {
+                let existing = secrets_dir.join(format!("{role_name}.wallet.json"));
+                anyhow::ensure!(
+                    !existing.exists(),
+                    "refusing to overwrite existing treasury secret file {}",
+                    existing.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&secrets_dir)?;
+                std::fs::set_permissions(&secrets_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(&secrets_dir)?;
+            }
+            let mut pins = Vec::with_capacity(4);
+            for (role_name, cap) in roles {
+                let wallet = ShieldedWallet::generate()?;
+                let addr = wallet.payment_address();
+                addr.validate_koala_spend_pk()?;
+                let forts2 = addr.to_forts2()?;
+                let secret_path = secrets_dir.join(format!("{role_name}.wallet.json"));
+                let secret_json = Zeroizing::new(serde_json::to_string_pretty(&wallet)?);
+                write_secret_file(&secret_path, &secret_json).await?;
+                // Self-verify private restore from disk before publishing the public record!
+                let restored_raw = Zeroizing::new(std::fs::read_to_string(&secret_path)?);
+                let restored: ShieldedWallet = serde_json::from_str(&restored_raw)?;
+                anyhow::ensure!(
+                    restored.payment_address().to_forts2()? == forts2,
+                    "ceremony self-restore mismatch for {role_name}"
+                );
+                pins.push(KoalaTreasuryPin {
+                    allocation_fort: cap,
+                    address_sha3_256: hex::encode(fort_crypto::sha3_256(forts2.as_bytes())),
+                    display_id: addr.display_id.to_bech32m(),
+                    spend_pk: hex::encode(addr.spend_pk),
+                    address: forts2,
+                });
+            }
+            let manifest = KoalaTreasuryManifest {
+                grexie_treasury: pins[0].clone(),
+                ecosystem_grants: pins[1].clone(),
+                community_adoption: pins[2].clone(),
+                security_research: pins[3].clone(),
+            };
+            let manifest_json = serde_json::to_string_pretty(&manifest)?;
+            // Fail closed if any invariant fails before writing public manifest
+            let _ = verify_koala_treasury_manifest(&manifest_json)?;
+            if let Some(parent) = out_manifest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&out_manifest, format!("{manifest_json}\n"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "manifest": out_manifest.display().to_string(),
+                    "secrets_dir": secrets_dir.display().to_string(),
+                    "grexie_treasury": manifest.grexie_treasury.display_id,
+                    "ecosystem_grants": manifest.ecosystem_grants.display_id,
+                    "community_adoption": manifest.community_adoption.display_id,
+                    "security_research": manifest.security_research.display_id,
+                }))?
+            );
+        }
+        Commands::TreasuryVerify { manifest } => {
+            let raw = std::fs::read_to_string(&manifest)?;
+            let resolved = fort_state::treasury::verify_koala_treasury_manifest(&raw)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "roles": {
+                        "grexie_treasury": resolved[0].display_id.to_bech32m(),
+                        "ecosystem_grants": resolved[1].display_id.to_bech32m(),
+                        "community_adoption": resolved[2].display_id.to_bech32m(),
+                        "security_research": resolved[3].display_id.to_bech32m(),
+                    }
                 }))?
             );
         }

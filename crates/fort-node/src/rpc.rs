@@ -1961,7 +1961,39 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path == "/economics/preview" {
-        return json_response(StatusCode::OK, crate::economics::preview(node.chain_id()));
+        let active = node
+            .active_protocol_params(node.latest_height().saturating_add(1))
+            .fixed_resource_fees;
+        return json_response(
+            StatusCode::OK,
+            crate::economics::preview_with_active(node.chain_id(), active),
+        );
+    }
+
+    if method == Method::GET && path.starts_with("/sponsor/") {
+        let id_hex = &path["/sponsor/".len()..];
+        let Ok(sponsor_id) = parse_hash32(id_hex) else {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid sponsor_id hex" }));
+        };
+        let Some(budget) = node.provider().get_sponsor_budget(&sponsor_id).ok().flatten() else {
+            return json_response(StatusCode::NOT_FOUND, json!({ "error": "sponsor not found" }));
+        };
+        let last_epoch = node.provider().get_sponsor_epoch(&sponsor_id).unwrap_or(0);
+        let current_epoch = node.latest_height().saturating_add(1) / node.sponsor_epoch_blocks();
+        let effective_epoch_spent =
+            crate::scheduler::effective_sponsor_epoch_spent(&budget, last_epoch, current_epoch);
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "sponsor_id": hex::encode(budget.sponsor_id),
+                "remaining_budget": budget.remaining_budget.to_string(),
+                "max_fee_per_tx": budget.max_fee_per_tx.to_string(),
+                "max_spend_per_epoch": budget.max_spend_per_epoch.to_string(),
+                "epoch_spent": effective_epoch_spent.to_string(),
+                "current_epoch": current_epoch,
+                "last_epoch": last_epoch,
+            }),
+        );
     }
 
     if method == Method::GET && path == "/supply" {
@@ -3432,6 +3464,39 @@ async fn dispatch_json_rpc(
         "fort_getValidators" => Ok(build_validators_value(node)),
 
         "fort_getSupply" => Ok(build_supply_value(node)),
+
+        "fort_getSponsorBudget" => {
+            let id_str = param_at(&params, "sponsor_id", 0)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing sponsor_id".to_string()))?;
+            let sponsor_id = parse_hash32(id_str).map_err(|e| (-32602, e))?;
+            let budget = node
+                .provider()
+                .get_sponsor_budget(&sponsor_id)
+                .map_err(|e| (-32000, e.to_string()))?;
+            match budget {
+                Some(b) => {
+                    let last_epoch = node.provider().get_sponsor_epoch(&sponsor_id).unwrap_or(0);
+                    let current_epoch =
+                        node.latest_height().saturating_add(1) / node.sponsor_epoch_blocks();
+                    let effective_epoch_spent = crate::scheduler::effective_sponsor_epoch_spent(
+                        &b,
+                        last_epoch,
+                        current_epoch,
+                    );
+                    Ok(json!({
+                        "sponsor_id": hex::encode(b.sponsor_id),
+                        "remaining_budget": b.remaining_budget.to_string(),
+                        "max_fee_per_tx": b.max_fee_per_tx.to_string(),
+                        "max_spend_per_epoch": b.max_spend_per_epoch.to_string(),
+                        "epoch_spent": effective_epoch_spent.to_string(),
+                        "current_epoch": current_epoch,
+                        "last_epoch": last_epoch,
+                    }))
+                }
+                None => Ok(Value::Null),
+            }
+        }
 
         "fort_gasPrice" => {
             let target = param_at(&params, "target", 0)

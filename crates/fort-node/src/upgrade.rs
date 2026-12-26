@@ -100,6 +100,10 @@ pub struct ProtocolParams {
     /// transactions are permitted. Strictly `false` across live Chain `4080` (`V1..=V6`).
     #[serde(default)]
     pub allow_fee_sponsorship: bool,
+    /// When `true` (Protocol V11+, `FIP-100`), transaction base fees follow deterministic
+    /// `fixed-fort-v1` resource pricing instead of `FIP-1559` dynamic local fee markets.
+    #[serde(default)]
+    pub fixed_resource_fees: bool,
 }
 
 impl ProtocolParams {
@@ -128,6 +132,7 @@ impl ProtocolParams {
             shielded_only: false,
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
@@ -142,6 +147,7 @@ impl ProtocolParams {
             shielded_only: false,
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
@@ -156,6 +162,7 @@ impl ProtocolParams {
             shielded_only: false,
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
@@ -170,6 +177,7 @@ impl ProtocolParams {
             shielded_only: false,
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
@@ -184,6 +192,7 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: false,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
@@ -198,6 +207,7 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
@@ -248,6 +258,7 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: true,
             allow_fee_sponsorship: true,
+            fixed_resource_fees: false,
         }
     }
 
@@ -263,6 +274,7 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
@@ -279,6 +291,7 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
@@ -295,11 +308,13 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
+            fixed_resource_fees: false,
         }
     }
 
     /// Fortitude v0.7.0 Protocol V11 parameters activating `FIP-104` `BlockHeader.supply_root`
-    /// (`b"fort:blk:hdr:v5:"`), certified `/supply`, and `FIP-103` shielded fee sponsorship.
+    /// (`b"fort:blk:hdr:v5:"`), certified `/supply`, reconciled `FIP-100` fixed resource fees,
+    /// and `FIP-103` shielded fee sponsorship.
     pub fn v11_070_genesis_econ() -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION_V11_GENESIS_ECON,
@@ -311,6 +326,7 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: true,
             allow_fee_sponsorship: true,
+            fixed_resource_fees: true,
         }
     }
 }

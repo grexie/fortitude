@@ -6,6 +6,7 @@ pub mod fuel;
 pub mod pq;
 pub mod privacy;
 pub mod signer;
+pub mod webauthn_prf;
 mod payment_address;
 
 pub use fort_zk::koala::{
@@ -44,6 +45,7 @@ pub use fort_zk::{
 pub use address::{Address, FORT_ADDRESS_HRP};
 pub use signer::{LocalKeypairSigner, ValidatorSigner};
 pub use fuel::PqFuelSchedule;
+pub use webauthn_prf::{derive_webauthn_prf_v1_wallet, WEBAUTHN_PRF_SALT_V1};
 pub use pq::{
     batch_verify, blake3_hash, random_bytes, sha3_256, shake256_xof, verify_signature,
     BatchVerifyItem, ExpandedKemDecapsulator, KemKeypair, PqKeypair, SigAlg, FORT_SIG_CONTEXT,

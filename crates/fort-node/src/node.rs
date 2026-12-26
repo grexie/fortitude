@@ -5,14 +5,13 @@ use crate::bft::{
 };
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
-    execute_block_staged_with_sponsorship_epoch, parallel_pre_verify_with_policy,
+    execute_block_staged_with_policy, parallel_pre_verify_with_policy, required_shielded_base_fee,
     BlockExecutionOutput, ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
 use crate::types::{
     compute_list_root, default_genesis_hash, Block, BlockHeader, TxEnvelope, TxKind, TxReceipt,
-    CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
-    SHIELDED_TRANSFER_FLAT_GAS,
+    DEFAULT_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
 };
 use crate::upgrade::{
     effective_quorum_threshold, ProtocolParams, ProtocolSchedule, SignedReadinessVote,
@@ -361,6 +360,10 @@ impl FortNode {
         self.config.allow_shielded
     }
 
+    pub fn sponsor_epoch_blocks(&self) -> u64 {
+        self.config.sponsor_epoch_blocks.max(1)
+    }
+
     pub fn trusted_validators(&self) -> &[Address] {
         &self.config.trusted_validators
     }
@@ -390,13 +393,15 @@ impl FortNode {
             .unwrap_or_else(|| crate::economics::SupplySnapshot::genesis_baseline(self.config.chain_id))
     }
 
-    /// Computes the next `FIP-104` `(header.supply_root, ChainMeta.supply_snapshot)` for a block transition.
+    /// Computes the next `FIP-104` `(header.supply_root, ChainMeta.supply_snapshot)` for a block transition,
+    /// including any `FIP-101` immutable vesting releases settled in the block.
     fn next_supply_commitment(
         &self,
         active_params: &ProtocolParams,
         prev_meta: &ChainMeta,
         base_fee_burned: u128,
         priority_tips_paid: u128,
+        vesting_releases: [u128; 4],
     ) -> Result<(Option<[u8; 32]>, Option<fort_state::SupplyState>)> {
         if !active_params.enable_fip104_supply_root() {
             return Ok((None, prev_meta.supply_snapshot.clone()));
@@ -406,10 +411,11 @@ impl FortNode {
             .clone()
             .map(crate::economics::SupplySnapshot::from)
             .unwrap_or_else(|| crate::economics::SupplySnapshot::genesis_baseline(self.config.chain_id));
-        let next = prev.apply_block_transition(
+        let next = prev.apply_block_transition_with_releases(
             self.config.chain_id,
             base_fee_burned,
             priority_tips_paid,
+            vesting_releases,
         )?;
         let root = next.supply_root();
         Ok((Some(root), Some(fort_state::SupplyState::from(next))))
@@ -1992,7 +1998,7 @@ impl FortNode {
 
         // Stage execution WITHOUT mutating SQLite or RAM, verify ALL roots/receipts/fees FIRST,
         // then commit ledger + ChainMeta + block + receipts in ONE atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged_with_sponsorship_epoch(
+        let (exec_out, mut batch) = execute_block_staged_with_policy(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -2007,6 +2013,7 @@ impl FortNode {
             active_params.shielded_only,
             active_params.allow_fee_sponsorship,
             self.config.sponsor_epoch_blocks,
+            active_params.fixed_resource_fees,
             tip_policy,
         )
         .await?;
@@ -2053,6 +2060,7 @@ impl FortNode {
             &prev_meta,
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
+            exec_out.vesting_releases,
         )?;
         ensure!(
             block.header.supply_root == expected_supply_root,
@@ -2468,7 +2476,13 @@ impl FortNode {
                             active_params.protocol_version
                         ));
                     }
-                    let min_fee_needed = base_fee.saturating_mul(tx.body.gas_limit as u128);
+                    let min_fee_needed = required_shielded_base_fee(
+                        active_params.fixed_resource_fees,
+                        base_fee,
+                        tx.body.gas_limit,
+                        pq_cost,
+                        s,
+                    )?;
                     if sp.max_sponsored_fee < min_fee_needed {
                         return Err(anyhow!(
                             "FIP-103 max_sponsored_fee {} below base fee floor {}",
@@ -2510,20 +2524,14 @@ impl FortNode {
                         return Err(anyhow!("FIP-103 sponsor epoch spending cap exceeded"));
                     }
                 } else {
-                    // Enforce fee floor matching scheduler execution rules (`[NODE-H02]`).
-                    let min_gas = if s.target_contract.is_none() && s.deploy_salt.is_none() {
-                        SHIELDED_TRANSFER_FLAT_GAS
-                            .saturating_add(pq_cost)
-                            .min(tx.body.gas_limit)
-                    } else if s.deploy_salt.is_some() {
-                        CONTRACT_DEPLOY_BASE_GAS
-                            .saturating_add(pq_cost)
-                            .saturating_add((s.payload.len() as u64).saturating_mul(20))
-                            .min(tx.body.gas_limit)
-                    } else {
-                        tx.body.gas_limit
-                    };
-                    let min_fee_needed = base_fee.saturating_mul(min_gas as u128);
+                    // Enforce fee floor matching scheduler execution rules (`[NODE-H02]`, `FIP-100`).
+                    let min_fee_needed = required_shielded_base_fee(
+                        active_params.fixed_resource_fees,
+                        base_fee,
+                        tx.body.gas_limit,
+                        pq_cost,
+                        s,
+                    )?;
                     if s.fee < min_fee_needed {
                         return Err(anyhow!(
                             "insufficient shielded fee: {} < base fee floor {}",
@@ -3060,7 +3068,7 @@ impl FortNode {
 
         // Stage execution WITHOUT committing yet so ledger + ChainMeta + block + receipts commit
         // in ONE single crash-safe atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged_with_sponsorship_epoch(
+        let (exec_out, mut batch) = execute_block_staged_with_policy(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -3075,6 +3083,7 @@ impl FortNode {
             active_params.shielded_only,
             active_params.allow_fee_sponsorship,
             self.config.sponsor_epoch_blocks,
+            active_params.fixed_resource_fees,
             tip_policy,
         )
         .await?;
@@ -3101,6 +3110,7 @@ impl FortNode {
             &prev_meta,
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
+            exec_out.vesting_releases,
         )?;
 
         let mut header = BlockHeader {
@@ -3410,7 +3420,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (exec_out, mut batch) = execute_block_staged_with_sponsorship_epoch(
+        let (exec_out, mut batch) = execute_block_staged_with_policy(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -3425,6 +3435,7 @@ impl FortNode {
             active_params.shielded_only,
             active_params.allow_fee_sponsorship,
             self.config.sponsor_epoch_blocks,
+            active_params.fixed_resource_fees,
             tip_policy,
         )
         .await?;
@@ -3459,6 +3470,7 @@ impl FortNode {
             &prev_meta,
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
+            exec_out.vesting_releases,
         )?;
 
         let mut header = BlockHeader {
@@ -3803,7 +3815,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (exec_out, mut batch) = execute_block_staged_with_sponsorship_epoch(
+        let (exec_out, mut batch) = execute_block_staged_with_policy(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -3818,6 +3830,7 @@ impl FortNode {
             active_params.shielded_only,
             active_params.allow_fee_sponsorship,
             self.config.sponsor_epoch_blocks,
+            active_params.fixed_resource_fees,
             tip_policy,
         )
         .await?;
@@ -3843,6 +3856,7 @@ impl FortNode {
             &prev_meta,
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
+            exec_out.vesting_releases,
         )?;
         ensure!(
             block.header.supply_root == expected_supply_root,
@@ -4192,7 +4206,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (out, batch) = execute_block_staged_with_sponsorship_epoch(
+        let (out, batch) = execute_block_staged_with_policy(
             block.header.chain_id,
             genesis_hash,
             block.header.height,
@@ -4207,6 +4221,7 @@ impl FortNode {
             active_params.shielded_only,
             active_params.allow_fee_sponsorship,
             12_000,
+            active_params.fixed_resource_fees,
             tip_policy,
         )
         .await?;

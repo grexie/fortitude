@@ -100,6 +100,11 @@ pub fn quote(request: QuoteRequest) -> Result<Quote> {
     })
 }
 
+/// Deterministic `FIP-100` `fixed-fort-v1` base resource fee for a single operation (V11+).
+pub fn fixed_base_fee(operation: Operation) -> Result<u128> {
+    operation_base(operation)
+}
+
 fn operation_base(operation: Operation) -> Result<u128> {
     match operation {
         Operation::ShieldedTransfer => Ok(TRANSFER),
@@ -521,7 +526,42 @@ impl SupplySnapshot {
         base_fee_burned: u128,
         priority_tips_paid: u128,
     ) -> Result<Self> {
+        self.apply_block_transition_with_releases(
+            chain_id,
+            base_fee_burned,
+            priority_tips_paid,
+            [0u128; 4],
+        )
+    }
+
+    /// Computes the deterministic next `FIP-104` `SupplySnapshot` including any `FIP-101`
+    /// immutable vesting contract releases (`[grexie, ecosystem, community, security]`) settled
+    /// in the block. Per `FIP-104` Rule 4, treasury releases transfer prefunded principal out of
+    /// vesting contracts and NEVER increase `total_emitted`.
+    pub fn apply_block_transition_with_releases(
+        &self,
+        chain_id: u64,
+        base_fee_burned: u128,
+        priority_tips_paid: u128,
+        vesting_releases: [u128; 4],
+    ) -> Result<Self> {
         let mut next = self.clone();
+        next.grexie_treasury_emitted = next
+            .grexie_treasury_emitted
+            .checked_add(vesting_releases[0])
+            .context("grexie_treasury_emitted overflow")?;
+        next.ecosystem_grants_emitted = next
+            .ecosystem_grants_emitted
+            .checked_add(vesting_releases[1])
+            .context("ecosystem_grants_emitted overflow")?;
+        next.community_adoption_emitted = next
+            .community_adoption_emitted
+            .checked_add(vesting_releases[2])
+            .context("community_adoption_emitted overflow")?;
+        next.security_research_emitted = next
+            .security_research_emitted
+            .checked_add(vesting_releases[3])
+            .context("security_research_emitted overflow")?;
         next.total_base_fee_burned = next
             .total_base_fee_burned
             .checked_add(base_fee_burned)
@@ -603,13 +643,19 @@ impl From<SupplySnapshot> for fort_state::SupplyState {
 
 /// Publish strings for monetary amounts so all clients preserve integer precision.
 pub fn preview(serving_chain: u64) -> Value {
+    preview_with_active(serving_chain, false)
+}
+
+pub fn preview_with_active(serving_chain: u64, active: bool) -> Value {
     use fort_state::{
         treasury::GREXIE_PRIVATE_SALE_CAP,
         vesting::{CAPS, FORT},
     };
     json!({
-        "model": MODEL, "active": false, "serving_chain_id": serving_chain,
-        "target_chain_id": MAINNET_CHAIN_ID, "status": "draft", "automatic_repricing": false,
+        "model": MODEL, "active": active, "serving_chain_id": serving_chain,
+        "target_chain_id": MAINNET_CHAIN_ID,
+        "status": if active { "active_v11" } else { "draft" },
+        "automatic_repricing": false,
         "fees": {
             "unit": "FORT base units", "decimals": 18, "transfer": TRANSFER.to_string(),
             "simple_call": CALL.to_string(), "simple_call_fuel": SIMPLE_CALL_FUEL,

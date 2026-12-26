@@ -80,8 +80,9 @@ pub use p2p_net::{
 pub use rpc::{start_rpc_server, RpcQueueConfig, RpcServerHandle};
 pub use scheduler::{
     effective_sponsor_epoch_spent, execute_block, execute_block_staged,
-    execute_block_staged_with_sponsorship, execute_block_staged_with_sponsorship_epoch,
-    parallel_pre_verify, parallel_pre_verify_with_policy, partition_parallel_waves,
+    execute_block_staged_with_policy, execute_block_staged_with_sponsorship,
+    execute_block_staged_with_sponsorship_epoch, parallel_pre_verify,
+    parallel_pre_verify_with_policy, partition_parallel_waves, required_shielded_base_fee,
     BlockExecutionOutput, PreVerifyOutcome, ProposerTipPolicy,
 };
 pub use snapshot::{

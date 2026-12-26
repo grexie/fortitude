@@ -1212,7 +1212,7 @@ fn r14_a14_timestamp_vesting_and_pinned_beneficiary() {
         assert_eq!(at(u64::MAX),cap);
     }
     let recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient().unwrap();
-    let expected_display = "fort196v4fpv0k39ghydkq6snxhvu8tnwsqr43zufke2a6afrh5s3kn4s43ahq2";
+    let expected_display = "fort1g4cksmed4xdl9hlzegpa7c5ns6lwq2cw7qtqe8mcdxytlg8r5nystpsduq";
     assert_eq!(recipient.display_id.to_bech32m(), expected_display);
     let parsed = Address::parse(expected_display).unwrap();
     assert_eq!(parsed.to_bech32m(), expected_display);

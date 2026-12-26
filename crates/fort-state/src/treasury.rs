@@ -45,22 +45,22 @@ impl MainnetTreasury {
             Self::GrexieTreasury => (
                 pins.grexie_treasury,
                 10_000_000,
-                "715998e8ebe624aaecad8b9b139284ec7d588246fc2d8f9ec6261ff68f550f52",
+                "fa6ac04af6b0615190926da2f476bcbbca01f23ff48c102518f0e58c3f1cd16b",
             ),
             Self::EcosystemGrants => (
                 pins.ecosystem_grants,
                 15_000_000,
-                "acad103abde6a10e6875d808b9e59f701e2e0306d0ccfbd3ad4d544363fd36ac",
+                "0c48a1a1192295a5c9897cc01418d31d7eb572e889ba2bfddb9291f850cf3abd",
             ),
             Self::CommunityAdoption => (
                 pins.community_adoption,
                 10_000_000,
-                "0a8012098db56f39ce362f207a81aaa5fb6315c4c098b386b8d994073c88fbdf",
+                "0cf276457395f9dde3a7df98efba7f473d393709bf481506aa3e1645dd516c50",
             ),
             Self::SecurityResearch => (
                 pins.security_research,
                 5_000_000,
-                "ea1fa26f0ccddecad2f9795cc7269459e11ad412e96f85c31d2f9c60e5b94647",
+                "af11ae43bb0e5bbb4c0f785aa25f7b57e803c1ae3d119eb9b4f4623d6ffe3864",
             ),
         };
         ensure!(pin.allocation_fort == cap, "wrong FIP-101 cap");
@@ -69,9 +69,10 @@ impl MainnetTreasury {
                 && hex::encode(sha3_256(pin.address.as_bytes())) == digest,
             "wrong FIP-101 recipient"
         );
-        let address = ShieldedPaymentAddress::from_forts1_legacy(&pin.address)?;
+        let address = ShieldedPaymentAddress::from_forts2(&pin.address)?;
+        address.validate_koala_spend_pk()?;
         ensure!(
-            address.to_forts1_legacy()? == pin.address
+            address.to_forts2()? == pin.address
                 && address.display_id.to_bech32m() == pin.display_id
                 && hex::encode(address.spend_pk) == pin.spend_pk,
             "inconsistent FIP-101 public keys"
@@ -100,28 +101,54 @@ mod tests {
     }
 
     #[test]
-    fn vesting_genesis_fails_closed_on_legacy_goldilocks_pins() {
-        // Archived draft manifest can still be inspected via recipient() (using legacy decoder)
+    fn vesting_genesis_succeeds_with_koala_forts2_pins_and_rejects_tampering() {
+        // 1. All 4 pinned Vault recipients resolve cleanly as canonical KoalaBear forts2: addresses.
+        let mut seen = std::collections::HashSet::new();
         for role in [
             MainnetTreasury::GrexieTreasury,
             MainnetTreasury::EcosystemGrants,
             MainnetTreasury::CommunityAdoption,
             MainnetTreasury::SecurityResearch,
         ] {
-            let addr = role.recipient().expect("archived draft pin resolves");
-            // Draft pins carry legacy Goldilocks spend_pk and fail strict KoalaBear validation
-            assert!(addr.validate_koala_spend_pk().is_err());
+            let addr = role.recipient().expect("pinned KoalaBear forts2: treasury resolves");
+            addr.validate_koala_spend_pk().expect("canonical KoalaBear spend_pk");
+            assert!(seen.insert(addr.spend_pk), "duplicate spend_pk across roles");
         }
-        // Mainnet Chain 4134 genesis MUST fail closed until custody keys are re-derived on KoalaBear!
+        // 2. verify_koala_treasury_manifest accepts the pinned manifest verbatim.
+        let verified = verify_koala_treasury_manifest(MANIFEST).expect("manifest verifies");
+        assert_eq!(verified.len(), 4);
+
+        // 3. Chain 4134 vesting_genesis succeeds with the pinned KoalaBear forts2: recipients.
         let fake_wasm = b"\0asm\x01\x00\x00\x00";
         let hash = sha3_256(fake_wasm);
-        let err = vesting_genesis(MAINNET_CHAIN_ID, 1_900_000_000_000, fake_wasm, hash)
-            .expect_err("vesting_genesis must fail closed on legacy Goldilocks treasury pins");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("KoalaBear") && msg.contains("Goldilocks"),
-            "unexpected error: {msg}"
-        );
+        let batch = vesting_genesis(MAINNET_CHAIN_ID, 1_900_000_000_000, fake_wasm, hash)
+            .expect("vesting_genesis must succeed with canonical KoalaBear forts2: pins");
+        assert_eq!(batch.accounts.len(), 4);
+        let batch2 = vesting_genesis_from_koala_manifest(
+            MAINNET_CHAIN_ID,
+            1_900_000_000_000,
+            fake_wasm,
+            hash,
+            MANIFEST,
+        )
+        .expect("vesting_genesis_from_koala_manifest must succeed");
+        assert_eq!(batch2.accounts.len(), 4);
+
+        // 4. Tampered checksum, duplicate role, or legacy forts1: prefix MUST fail closed!
+        let mut bad: KoalaTreasuryManifest = serde_json::from_str(MANIFEST).unwrap();
+        let mut addr_bytes = bad.grexie_treasury.address.clone().into_bytes();
+        addr_bytes[20] = if addr_bytes[20] == b'A' { b'B' } else { b'A' };
+        bad.grexie_treasury.address = String::from_utf8(addr_bytes).unwrap();
+        bad.grexie_treasury.address_sha3_256 =
+            hex::encode(sha3_256(bad.grexie_treasury.address.as_bytes()));
+        assert!(verify_koala_treasury_manifest(&serde_json::to_string(&bad).unwrap()).is_err());
+
+        let mut dup: KoalaTreasuryManifest = serde_json::from_str(MANIFEST).unwrap();
+        dup.community_adoption = dup.grexie_treasury.clone();
+        assert!(verify_koala_treasury_manifest(&serde_json::to_string(&dup).unwrap()).is_err());
+
+        // Wrong chain ID must fail closed
+        assert!(vesting_genesis(4314, 1_900_000_000_000, fake_wasm, hash).is_err());
     }
 }
 
@@ -167,6 +194,135 @@ pub fn vesting_genesis(
 
 pub fn vesting_contract_address(index: u8) -> fort_crypto::Address {
     fort_crypto::Address(sha3_256(&[b"fort:4134:fip101:vesting:v1:".as_slice(), &[index]].concat()))
+}
+
+/// Public KoalaBear `forts2:` treasury record produced by `fort treasury-ceremony` (`v0.7.0`, `FIP-101`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KoalaTreasuryPin {
+    pub allocation_fort: u64,
+    pub address: String,
+    pub address_sha3_256: String,
+    pub display_id: String,
+    pub spend_pk: String,
+}
+
+/// Complete 4-role mainnet KoalaBear `forts2:` treasury manifest (`FIP-101`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KoalaTreasuryManifest {
+    pub grexie_treasury: KoalaTreasuryPin,
+    pub ecosystem_grants: KoalaTreasuryPin,
+    pub community_adoption: KoalaTreasuryPin,
+    pub security_research: KoalaTreasuryPin,
+}
+
+/// Strictly verifies a 4-role KoalaBear `forts2:` `FIP-101` mainnet treasury manifest:
+/// - Exact lifetime caps (`10M / 15M / 10M / 5M FORT`)
+/// - Strict checksummed `forts2:` decoding (`validate_koala_spend_pk` + canonical `ML-KEM-768` `viewing_ek`)
+/// - Exact `address_sha3_256`, `display_id`, and `spend_pk` consistency
+/// - Zero duplicate `spend_pk`, `viewing_ek`, or `display_id` across the 4 independent roles.
+pub fn verify_koala_treasury_manifest(json_str: &str) -> Result<[ShieldedPaymentAddress; 4]> {
+    let manifest: KoalaTreasuryManifest =
+        serde_json::from_str(json_str).context("parse FIP-101 KoalaBear treasury manifest")?;
+    let expected = [
+        ("grexie_treasury", 10_000_000u64, &manifest.grexie_treasury),
+        ("ecosystem_grants", 15_000_000u64, &manifest.ecosystem_grants),
+        ("community_adoption", 10_000_000u64, &manifest.community_adoption),
+        ("security_research", 5_000_000u64, &manifest.security_research),
+    ];
+    let mut resolved = Vec::with_capacity(4);
+    let mut seen_spk = std::collections::HashSet::new();
+    let mut seen_ek = std::collections::HashSet::new();
+    let mut seen_id = std::collections::HashSet::new();
+    for (role_name, cap, pin) in expected {
+        ensure!(
+            pin.allocation_fort == cap,
+            "FIP-101 role {role_name} allocation_fort {} != expected {cap}",
+            pin.allocation_fort
+        );
+        ensure!(
+            pin.address.starts_with("forts2:"),
+            "FIP-101 role {role_name} must use checksummed KoalaBear forts2: address"
+        );
+        let computed_digest = hex::encode(sha3_256(pin.address.as_bytes()));
+        ensure!(
+            pin.address_sha3_256 == computed_digest,
+            "FIP-101 role {role_name} address_sha3_256 mismatch"
+        );
+        let addr = ShieldedPaymentAddress::from_forts2(&pin.address)
+            .with_context(|| format!("invalid forts2: address for role {role_name}"))?;
+        addr.validate_koala_spend_pk()
+            .with_context(|| format!("non-canonical KoalaBear spend_pk for role {role_name}"))?;
+        ensure!(
+            addr.to_forts2()? == pin.address
+                && addr.display_id.to_bech32m() == pin.display_id
+                && hex::encode(addr.spend_pk) == pin.spend_pk,
+            "FIP-101 role {role_name} public key / display_id mismatch"
+        );
+        ensure!(
+            seen_spk.insert(addr.spend_pk),
+            "FIP-101 duplicate spend_pk across treasury roles ({role_name})"
+        );
+        ensure!(
+            seen_ek.insert(addr.viewing_ek.clone()),
+            "FIP-101 duplicate viewing_ek across treasury roles ({role_name})"
+        );
+        ensure!(
+            seen_id.insert(addr.display_id),
+            "FIP-101 duplicate display_id across treasury roles ({role_name})"
+        );
+        resolved.push(addr);
+    }
+    Ok(resolved.try_into().expect("exactly 4 roles"))
+}
+
+/// Builds a fresh Chain `4134` genesis `StateWriteBatch` from an audited KoalaBear `forts2:`
+/// `FIP-101` ceremony manifest (`v0.7.0`).
+pub fn vesting_genesis_from_koala_manifest(
+    chain_id: u64,
+    genesis_ms: u64,
+    component: &[u8],
+    expected_code_hash: [u8; 32],
+    manifest_json: &str,
+) -> Result<crate::StateWriteBatch> {
+    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS};
+    ensure!(
+        chain_id == MAINNET_CHAIN_ID,
+        "vesting genesis belongs to Fortitude production 4134"
+    );
+    ensure!(
+        genesis_ms.checked_add(TERM_MS).is_some(),
+        "invalid genesis time"
+    );
+    ensure!(
+        component.starts_with(b"\0asm") && sha3_256(component) == expected_code_hash,
+        "wrong genesis vesting component"
+    );
+    let recipients = verify_koala_treasury_manifest(manifest_json)?;
+    let mut batch = crate::StateWriteBatch::default();
+    batch.code.insert(expected_code_hash, component.to_vec());
+    for (i, receiver) in recipients.iter().enumerate() {
+        let address = vesting_contract_address(i as u8);
+        let mut config = vec![i as u8];
+        config.extend_from_slice(&genesis_ms.to_le_bytes());
+        config.extend_from_slice(&receiver.spend_pk);
+        config.extend_from_slice(&receiver.viewing_ek);
+        ensure!(config.len() == 1225, "invalid treasury config length");
+        batch.accounts.insert(
+            address,
+            crate::Account {
+                balance: CAPS[i],
+                code_hash: Some(expected_code_hash),
+                ..Default::default()
+            },
+        );
+        batch.storage.insert((address, CONFIG.to_vec()), Some(config));
+        batch
+            .storage
+            .insert((address, RELEASED.to_vec()), Some(0u128.to_le_bytes().to_vec()));
+    }
+    Ok(batch)
 }
 
 /// FIP-101 company inventory limit in base units, within Grexie's first release.

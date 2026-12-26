@@ -278,6 +278,48 @@ pub struct BlockExecutionOutput {
     pub parallel_waves: usize,
     pub max_wave_width: usize,
     pub gas_by_target: BTreeMap<Address, u64>,
+    /// Per-treasury `FIP-101` vesting releases settled in this block (`[grexie, ecosystem, community, security]`).
+    pub vesting_releases: [u128; 4],
+}
+
+/// Canonical base fee floor shared identically between mempool admission and block execution:
+/// - `fixed_resource_fees == false` (`V1..=V10`): `FIP-1559` local fee market (`base_fee * gas`).
+/// - `fixed_resource_fees == true` (`V11+`): `FIP-100` `fixed-fort-v1` deterministic rates.
+pub fn required_shielded_base_fee(
+    fixed_resource_fees: bool,
+    local_base_fee: u128,
+    gas_limit: u64,
+    pq_fuel: u64,
+    s: &crate::types::ShieldedTxBody,
+) -> Result<u128> {
+    if fixed_resource_fees {
+        let op = if s.target_contract.is_none() && s.deploy_salt.is_none() {
+            crate::economics::Operation::ShieldedTransfer
+        } else if s.deploy_salt.is_some() {
+            crate::economics::Operation::ContractDeploy {
+                code_bytes: s.payload.len() as u64,
+            }
+        } else {
+            crate::economics::Operation::ContractCall {
+                fuel_limit: gas_limit,
+            }
+        };
+        crate::economics::fixed_base_fee(op)
+    } else {
+        let min_gas = if s.target_contract.is_none() && s.deploy_salt.is_none() {
+            SHIELDED_TRANSFER_FLAT_GAS
+                .saturating_add(pq_fuel)
+                .min(gas_limit)
+        } else if s.deploy_salt.is_some() {
+            CONTRACT_DEPLOY_BASE_GAS
+                .saturating_add(pq_fuel)
+                .saturating_add((s.payload.len() as u64).saturating_mul(20))
+                .min(gas_limit)
+        } else {
+            gas_limit
+        };
+        Ok(local_base_fee.saturating_mul(min_gas as u128))
+    }
 }
 
 /// Pre-verified auth metadata for a single transaction.
@@ -754,6 +796,46 @@ pub async fn execute_block_staged_with_sponsorship_epoch(
     sponsor_epoch_blocks: u64,
     tip_policy: ProposerTipPolicy<'_>,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    execute_block_staged_with_policy(
+        chain_id,
+        genesis_hash,
+        block_height,
+        block_timestamp_ms,
+        proposer,
+        txs,
+        provider,
+        vm,
+        fee_market,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        allow_fee_sponsorship,
+        sponsor_epoch_blocks,
+        false,
+        tip_policy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_block_staged_with_policy(
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    proposer: Address,
+    txs: &[TxEnvelope],
+    provider: Arc<dyn StateProvider>,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    sponsor_epoch_blocks: u64,
+    fixed_resource_fees: bool,
+    tip_policy: ProposerTipPolicy<'_>,
+) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
     // Hard consensus gate (`[P0-14]`): when `shielded_only` is active (Protocol V5+), ANY block
     // containing a non-anonymous `TxKind::Public` transaction or positive `disclosed_value` MUST
     // fail validation completely leaving ledger state 100% unchanged!
@@ -897,6 +979,7 @@ pub async fn execute_block_staged_with_sponsorship_epoch(
                 block_height,
                 block_timestamp_ms,
                 sponsor_epoch_blocks,
+                fixed_resource_fees,
                 env,
                 pre,
                 stateful_err,
@@ -994,6 +1077,21 @@ pub async fn execute_block_staged_with_sponsorship_epoch(
 
     // Stage 4: Preview exact resulting Merkle roots WITHOUT committing yet (`[P0-03]`)!
     let batch = overlay.into_batch();
+    let mut vesting_releases = [0u128; 4];
+    if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
+        for role_idx in 0..4usize {
+            let v_addr = fort_state::treasury::vesting_contract_address(role_idx as u8);
+            if let Some(next_acct) = batch.accounts.get(&v_addr) {
+                let prev_balance = provider
+                    .get_account(&v_addr)?
+                    .map(|a| a.balance)
+                    .unwrap_or(0);
+                if next_acct.balance < prev_balance {
+                    vesting_releases[role_idx] = prev_balance - next_acct.balance;
+                }
+            }
+        }
+    }
     let roots = provider.preview_batch_roots(&batch)?;
     let receipts: Vec<TxReceipt> = receipts_map.into_values().collect();
 
@@ -1007,6 +1105,7 @@ pub async fn execute_block_staged_with_sponsorship_epoch(
             parallel_waves,
             max_wave_width,
             gas_by_target,
+            vesting_releases,
         },
         batch,
     ))
@@ -1018,6 +1117,7 @@ async fn execute_single_tx(
     block_height: u64,
     block_timestamp_ms: u64,
     sponsor_epoch_blocks: u64,
+    fixed_resource_fees: bool,
     env: &TxEnvelope,
     pre: &PreVerifyOutcome,
     stateful_err: Option<String>,
@@ -1083,6 +1183,7 @@ async fn execute_single_tx(
                 block_height,
                 block_timestamp_ms,
                 sponsor_epoch_blocks,
+                fixed_resource_fees,
                 env,
                 s,
                 pre.pq_fuel,
@@ -1150,6 +1251,7 @@ async fn execute_shielded_tx(
     block_height: u64,
     block_timestamp_ms: u64,
     sponsor_epoch_blocks: u64,
+    fixed_resource_fees: bool,
     env: &TxEnvelope,
     s: &crate::types::ShieldedTxBody,
     pq_fuel: u64,
@@ -1164,7 +1266,25 @@ async fn execute_shielded_tx(
     // Case 1: Pure shielded FORT transfer (no contract call, no deploy) — skips Wasm VM!
     if target.is_none() && s.deploy_salt.is_none() {
         let fuel = SHIELDED_TRANSFER_FLAT_GAS.saturating_add(pq_fuel);
-        let min_fee_needed = base_fee.saturating_mul(fuel.min(env.body.gas_limit) as u128);
+        let min_fee_needed = match required_shielded_base_fee(
+            fixed_resource_fees,
+            base_fee,
+            env.body.gas_limit,
+            pq_fuel,
+            s,
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                return rejected_underfunded_shielded(
+                    tx_index,
+                    tx_hash,
+                    block_height,
+                    fuel,
+                    s.fee,
+                    u128::MAX,
+                );
+            }
+        };
         if s.fee < min_fee_needed {
             return rejected_underfunded_shielded(
                 tx_index,
@@ -1176,7 +1296,12 @@ async fn execute_shielded_tx(
             );
         }
         if fuel > env.body.gas_limit {
-            return failed_shielded(
+            let burned_override = if fixed_resource_fees {
+                Some(min_fee_needed)
+            } else {
+                None
+            };
+            return failed_shielded_with_burn(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -1184,6 +1309,7 @@ async fn execute_shielded_tx(
                 env.body.gas_limit,
                 s.fee,
                 base_fee,
+                burned_override,
                 s,
                 target,
             );
@@ -1228,7 +1354,25 @@ async fn execute_shielded_tx(
             .saturating_add(pq_fuel)
             .saturating_add((s.payload.len() as u64).saturating_mul(20));
         // Enforce upfront shielded base-fee coverage BEFORE compiling bytecode (`[C-04]`).
-        let min_fee_needed = base_fee.saturating_mul(fuel.min(env.body.gas_limit) as u128);
+        let min_fee_needed = match required_shielded_base_fee(
+            fixed_resource_fees,
+            base_fee,
+            env.body.gas_limit,
+            pq_fuel,
+            s,
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                return rejected_underfunded_shielded(
+                    tx_index,
+                    tx_hash,
+                    block_height,
+                    pq_fuel,
+                    s.fee,
+                    u128::MAX,
+                );
+            }
+        };
         if s.fee < min_fee_needed {
             return rejected_underfunded_shielded(
                 tx_index,
@@ -1239,8 +1383,13 @@ async fn execute_shielded_tx(
                 min_fee_needed,
             );
         }
+        let burned_override = if fixed_resource_fees {
+            Some(min_fee_needed)
+        } else {
+            None
+        };
         if fuel > env.body.gas_limit {
-            return failed_shielded(
+            return failed_shielded_with_burn(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -1248,6 +1397,7 @@ async fn execute_shielded_tx(
                 env.body.gas_limit,
                 s.fee,
                 base_fee,
+                burned_override,
                 s,
                 None,
             );
@@ -1257,7 +1407,11 @@ async fn execute_shielded_tx(
             Ok(prepared) => {
                 let contract_addr =
                     Address::derive_contract(&s.caller_tag, &salt, &prepared.code_hash);
-                let burned = base_fee.saturating_mul(fuel as u128).min(s.fee);
+                let burned = if fixed_resource_fees {
+                    min_fee_needed.min(s.fee)
+                } else {
+                    base_fee.saturating_mul(fuel as u128).min(s.fee)
+                };
                 let tip = s.fee.saturating_sub(burned);
 
                 let mut batch = StateWriteBatch::default();
@@ -1297,7 +1451,7 @@ async fn execute_shielded_tx(
                 };
             }
             Err(e) => {
-                return failed_shielded(
+                return failed_shielded_with_burn(
                     tx_index,
                     tx_hash,
                     block_height,
@@ -1305,6 +1459,7 @@ async fn execute_shielded_tx(
                     fuel,
                     s.fee,
                     base_fee,
+                    burned_override,
                     s,
                     None,
                 );
@@ -1315,7 +1470,25 @@ async fn execute_shielded_tx(
     // Case 3: Anonymous smart-contract invocation (ZERO caller address exposed!)
     let contract_addr = target.expect("target checked above");
     // Enforce upfront base-fee coverage (from user `s.fee` OR FIP-103 sponsor ceiling) BEFORE entering Wasmtime (`[C-04]`, `[A15]`).
-    let min_fee_needed = base_fee.saturating_mul(env.body.gas_limit as u128);
+    let min_fee_needed = match required_shielded_base_fee(
+        fixed_resource_fees,
+        base_fee,
+        env.body.gas_limit,
+        pq_fuel,
+        s,
+    ) {
+        Ok(v) => v,
+        Err(_) => {
+            return rejected_underfunded_shielded(
+                tx_index,
+                tx_hash,
+                block_height,
+                pq_fuel,
+                s.fee,
+                u128::MAX,
+            );
+        }
+    };
     let sponsor_ctx = if let Some(ref sp) = s.fee_sponsor {
         let Some(budget) = snapshot.get_sponsor_budget(&sp.sponsor_id).ok().flatten() else {
             return rejected_underfunded_shielded(tx_index, tx_hash, block_height, pq_fuel, 0, min_fee_needed);
@@ -1324,6 +1497,7 @@ async fn execute_shielded_tx(
         let last_ep = snapshot.get_sponsor_epoch(&sp.sponsor_id).unwrap_or(0);
         let eff_spent = effective_sponsor_epoch_spent(&budget, last_ep, cur_ep);
         if sp.max_sponsored_fee < min_fee_needed
+            || min_fee_needed > budget.max_fee_per_tx
             || budget.remaining_budget < min_fee_needed
             || eff_spent.saturating_add(min_fee_needed) > budget.max_spend_per_epoch
         {
@@ -1332,7 +1506,9 @@ async fn execute_shielded_tx(
                 tx_hash,
                 block_height,
                 pq_fuel,
-                sp.max_sponsored_fee.min(budget.remaining_budget),
+                sp.max_sponsored_fee
+                    .min(budget.max_fee_per_tx)
+                    .min(budget.remaining_budget),
                 min_fee_needed,
             );
         }
@@ -1353,10 +1529,16 @@ async fn execute_shielded_tx(
 
     let failed_sponsored_or_shielded = |status: String, fuel: u64| {
         if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
-            let actual_fee = base_fee
-                .saturating_mul(fuel as u128)
+            let computed_base = if fixed_resource_fees {
+                min_fee_needed
+            } else {
+                base_fee.saturating_mul(fuel as u128)
+            };
+            let actual_fee = computed_base
                 .min(sp.max_sponsored_fee)
-                .min(budget.remaining_budget);
+                .min(budget.max_fee_per_tx)
+                .min(budget.remaining_budget)
+                .min(budget.max_spend_per_epoch.saturating_sub(eff_spent));
             let mut next_budget = budget.clone();
             next_budget.remaining_budget = next_budget.remaining_budget.saturating_sub(actual_fee);
             next_budget.epoch_spent = eff_spent.saturating_add(actual_fee);
@@ -1389,7 +1571,12 @@ async fn execute_shielded_tx(
                 hotspot_target: Some(contract_addr),
             }
         } else {
-            failed_shielded(
+            let burned_override = if fixed_resource_fees {
+                Some(min_fee_needed)
+            } else {
+                None
+            };
+            failed_shielded_with_burn(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -1397,6 +1584,7 @@ async fn execute_shielded_tx(
                 fuel,
                 s.fee,
                 base_fee,
+                burned_override,
                 s,
                 Some(contract_addr),
             )
@@ -1477,10 +1665,16 @@ async fn execute_shielded_tx(
                         batch.accounts.insert(contract_addr, updated_contract);
                     }
                     let (gas_paid, burned, tip) = if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
-                        let actual_fee = base_fee
-                            .saturating_mul(total_fuel as u128)
+                        let computed_base = if fixed_resource_fees {
+                            min_fee_needed
+                        } else {
+                            base_fee.saturating_mul(total_fuel as u128)
+                        };
+                        let actual_fee = computed_base
                             .min(sp.max_sponsored_fee)
-                            .min(budget.remaining_budget);
+                            .min(budget.max_fee_per_tx)
+                            .min(budget.remaining_budget)
+                            .min(budget.max_spend_per_epoch.saturating_sub(eff_spent));
                         let mut next_budget = budget.clone();
                         next_budget.remaining_budget = next_budget.remaining_budget.saturating_sub(actual_fee);
                         next_budget.epoch_spent = eff_spent.saturating_add(actual_fee);
@@ -1489,7 +1683,11 @@ async fn execute_shielded_tx(
                         batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
                         (actual_fee, actual_fee, 0)
                     } else {
-                        let burned = base_fee.saturating_mul(total_fuel as u128).min(s.fee);
+                        let burned = if fixed_resource_fees {
+                            min_fee_needed.min(s.fee)
+                        } else {
+                            base_fee.saturating_mul(total_fuel as u128).min(s.fee)
+                        };
                         let tip = s.fee.saturating_sub(burned);
                         (s.fee, burned, tip)
                     };
@@ -1526,7 +1724,7 @@ async fn execute_shielded_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn failed_shielded(
+fn failed_shielded_with_burn(
     tx_index: usize,
     tx_hash: [u8; 32],
     block_height: u64,
@@ -1534,10 +1732,13 @@ fn failed_shielded(
     fuel_consumed: u64,
     fee: u128,
     base_fee: u128,
+    burned_override: Option<u128>,
     s: &crate::types::ShieldedTxBody,
     hotspot_target: Option<Address>,
 ) -> SingleTxOutcome {
-    let burned = base_fee.saturating_mul(fuel_consumed as u128).min(fee);
+    let burned = burned_override
+        .unwrap_or_else(|| base_fee.saturating_mul(fuel_consumed as u128))
+        .min(fee);
     let tip = fee.saturating_sub(burned);
     // Record nullifiers & user's change notes so fee is paid and failing tx cannot be replayed,
     // while keeping ALL contract storage writes & contract-emitted notes 100% REVERTED!

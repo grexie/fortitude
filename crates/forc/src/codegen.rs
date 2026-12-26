@@ -2317,8 +2317,34 @@ impl<'a> Codegen<'a> {
                 }
             }
             LValue::Index { .. } => {
-                self.check_can_write_state("mapping assignment")?;
                 let (map_name, indices) = flatten_lvalue_indices(target)?;
+                if let Some(Type::Array(inner)) = locals.get(&map_name).cloned() {
+                    if indices.len() != 1 || op != AssignOp::Assign {
+                        bail!("local array assignment only supports single-index `arr[i] = val`");
+                    }
+                    let elem_bytes = fixed_elem_byte_width(&inner)?;
+                    if elem_bytes != 32 {
+                        bail!("local array element assignment currently supports 32-byte elements (uint256/tag32/bytes32)");
+                    }
+                    let idx_ty = self.emit_expr(out, &indices[0], locals, Some(&Type::Uint(64)))?;
+                    self.emit_coerce(out, &idx_ty, &Type::Uint(64))?;
+                    let idx_loc = self.alloc_extra_local("aidx", "i64");
+                    let _ = writeln!(out, "    (local.set {idx_loc})");
+                    self.emit_revert_guard(out, ret_ty);
+                    let vty = self.emit_expr(out, value, locals, Some(&inner))?;
+                    self.emit_coerce(out, &vty, &inner)?;
+                    let val_loc = self.alloc_extra_local("aval", "i32");
+                    let _ = writeln!(out, "    (local.set {val_loc})");
+                    self.emit_revert_guard(out, ret_ty);
+                    let (oob_p, oob_l) = self.intern_str("array index out of bounds");
+                    let _ = writeln!(
+                        out,
+                        "    (if (i32.eqz (local.get $l_{map_name}))\n      (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n      (else\n        (if (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{map_name})) (i32.const 32))))\n          (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n          (else\n            (call $memcpy (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.mul (i32.wrap_i64 (local.get {idx_loc})) (i32.const 32))) (local.get {val_loc}) (i32.const 32))\n          )\n        )\n      )\n    )"
+                    );
+                    self.emit_revert_guard(out, ret_ty);
+                    return Ok(());
+                }
+                self.check_can_write_state("mapping assignment")?;
                 let sv = self
                     .state_vars
                     .get(&map_name)
@@ -2898,12 +2924,41 @@ impl<'a> Codegen<'a> {
                         }
                         _ => {}
                     }
+                    if field == "length" {
+                        if let Some(Type::Array(inner)) = locals.get(obj.as_str()).cloned() {
+                            let elem_bytes = fixed_elem_byte_width(&inner)?;
+                            let _ = writeln!(
+                                out,
+                                "    (if (result i64) (i32.eqz (local.get $l_{obj}))\n      (then (i64.const 0))\n      (else (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{obj})) (i32.const {elem_bytes}))))\n    )"
+                            );
+                            return Ok(Type::Uint(64));
+                        }
+                    }
                 }
                 bail!("unsupported member access `.{field}`")
             }
             Expr::Index { .. } => {
-                self.check_can_read_state("mapping read")?;
                 let (map_name, indices) = flatten_expr_indices(expr)?;
+                if let Some(Type::Array(inner)) = locals.get(&map_name).cloned() {
+                    if indices.len() != 1 {
+                        bail!("local array indexing expects 1 index");
+                    }
+                    let elem_bytes = fixed_elem_byte_width(&inner)?;
+                    if elem_bytes != 32 {
+                        bail!("local array indexing currently supports 32-byte elements (uint256/tag32/bytes32)");
+                    }
+                    let idx_ty = self.emit_expr(out, &indices[0], locals, Some(&Type::Uint(64)))?;
+                    self.emit_coerce(out, &idx_ty, &Type::Uint(64))?;
+                    let idx_loc = self.alloc_extra_local("ridx", "i64");
+                    let out_loc = self.alloc_extra_local("rout", "i32");
+                    let (oob_p, oob_l) = self.intern_str("array index out of bounds");
+                    let _ = writeln!(
+                        out,
+                        "    (local.set {idx_loc})\n    (local.set {out_loc} (call $alloc (i32.const 32)))\n    (if (i32.eqz (local.get $l_{map_name}))\n      (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n      (else\n        (if (i64.ge_u (local.get {idx_loc}) (i64.extend_i32_u (i32.div_u (i32.load (local.get $l_{map_name})) (i32.const 32))))\n          (then (call $set_revert (i32.const {oob_p}) (i32.const {oob_l})))\n          (else\n            (call $memcpy (local.get {out_loc}) (i32.add (i32.add (local.get $l_{map_name}) (i32.const 4)) (i32.mul (i32.wrap_i64 (local.get {idx_loc})) (i32.const 32))) (i32.const 32))\n          )\n        )\n      )\n    )\n    (local.get {out_loc})"
+                    );
+                    return Ok(*inner);
+                }
+                self.check_can_read_state("mapping read")?;
                 let sv = self
                     .state_vars
                     .get(&map_name)
@@ -3000,6 +3055,21 @@ impl<'a> Codegen<'a> {
                         let ety = self.emit_expr(out, &args[0], locals, Some(&target))?;
                         self.emit_coerce(out, &ety, &target)?;
                         return Ok(target);
+                    }
+                    "allocUint256Array" => {
+                        if args.len() != 1 {
+                            bail!("allocUint256Array expects 1 uint64 length argument");
+                        }
+                        let lty = self.emit_expr(out, &args[0], locals, Some(&Type::Uint(64)))?;
+                        self.emit_coerce(out, &lty, &Type::Uint(64))?;
+                        let cnt_loc = self.alloc_extra_local("acnt", "i64");
+                        let buf_loc = self.alloc_extra_local("abuf", "i32");
+                        let (lim_p, lim_l) = self.intern_str("array allocation exceeds limit");
+                        let _ = writeln!(
+                            out,
+                            "    (local.set {cnt_loc})\n    (if (i64.gt_u (local.get {cnt_loc}) (i64.const 1024))\n      (then\n        (call $set_revert (i32.const {lim_p}) (i32.const {lim_l}))\n        (local.set {buf_loc} (call $alloc (i32.const 4)))\n        (i32.store (local.get {buf_loc}) (i32.const 0))\n      )\n      (else\n        (local.set $tmp_i32 (i32.mul (i32.wrap_i64 (local.get {cnt_loc})) (i32.const 32)))\n        (local.set {buf_loc} (call $alloc (i32.add (i32.const 4) (local.get $tmp_i32))))\n        (i32.store (local.get {buf_loc}) (local.get $tmp_i32))\n      )\n    )\n    (local.get {buf_loc})"
+                        );
+                        return Ok(Type::Array(Box::new(Type::Uint(256))));
                     }
                     "gasleft" => {
                         if !args.is_empty() {
@@ -3488,11 +3558,19 @@ impl<'a> Codegen<'a> {
                         ("block", _) => return Some(Type::Uint(64)),
                         _ => {}
                     }
+                    if field == "length" && matches!(locals.get(o.as_str()), Some(Type::Array(_))) {
+                        return Some(Type::Uint(64));
+                    }
                 }
                 None
             }
             Expr::Index { .. } => {
                 if let Ok((name, idxs)) = flatten_expr_indices(expr) {
+                    if let Some(Type::Array(inner)) = locals.get(&name) {
+                        if idxs.len() == 1 {
+                            return Some((**inner).clone());
+                        }
+                    }
                     if let Some(sv) = self.state_vars.get(&name) {
                         if let Ok((_, vty)) = unwrap_mapping(&sv.ty, idxs.len()) {
                             return Some(vty);
@@ -3531,6 +3609,7 @@ impl<'a> Codegen<'a> {
                 "sstore" => Some(Type::Void),
                 "zkVerify" | "zk.verify" => Some(Type::Bool),
                 "delegatecall" | "proxy.delegatecall" => Some(Type::Bytes),
+                "allocUint256Array" => Some(Type::Array(Box::new(Type::Uint(256)))),
                 "gasleft" => Some(Type::Uint(64)),
                 other => {
                     // `[AUDIT-M01]`: recognize `shielded mapping` methods in type inference so comparisons

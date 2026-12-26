@@ -1161,3 +1161,209 @@ async fn v070_certified_supply_and_cursor_notes_envelope() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
+    use fort_crypto::{Address, ShieldedProof};
+    use fort_node::economics::{fixed_base_fee, Operation, SupplySnapshot, CALL, TRANSFER};
+    use fort_node::types::{FeeSponsorAuth, ShieldedTxBody, TxWitness};
+    use fort_node::{BftVote, BftVoteType, QuorumCertificate};
+    use fort_state::{Account, SponsorBudget, StateProvider, StateWriteBatch};
+
+    let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let sponsor_id = FeeSponsorAuth::derive_sponsor_id(&sponsor_kp.pubkey);
+    let target = Address([0x42u8; 32]);
+
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.validator_key = kp.clone();
+    cfg.trusted_validators = vec![kp.address()];
+    cfg.sponsor_epoch_blocks = 2;
+    cfg.protocol_schedule = ProtocolSchedule {
+        base: ProtocolParams::v11_070_genesis_econ(),
+        upgrades: vec![],
+        local_upgrade_signal: None,
+    };
+    let provider = Arc::new(MemoryStateProvider::new());
+    let mut seed = StateWriteBatch::default();
+    seed.sponsor_updates.insert(
+        sponsor_id,
+        SponsorBudget {
+            sponsor_id,
+            remaining_budget: 1_000_000_000_000, // 1e12 (> CALL = 200e9)
+            max_fee_per_tx: 300_000_000_000,
+            max_spend_per_epoch: 500_000_000_000,
+            epoch_spent: 0,
+        },
+    );
+    seed.accounts.insert(target, Account::default());
+    provider.commit_batch(seed).unwrap();
+
+    let node = FortNode::new(cfg, provider.clone(), FortVm::with_defaults().unwrap());
+    let srv = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig::default(),
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}", srv.local_addr());
+
+    // 1. GET /economics/preview reports active_v11 on V11 node
+    let (st, _, prev) = http_req(Method::GET, &format!("{base}/economics/preview"), &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prev["active"], true);
+    assert_eq!(prev["status"], "active_v11");
+    assert_eq!(prev["fees"]["transfer"], TRANSFER.to_string());
+    assert_eq!(prev["fees"]["simple_call"], CALL.to_string());
+
+    // 2. FIP-103 Mode A sponsored call under V11:
+    //    - max_sponsored_fee below FIP-100 CALL floor (200_000_000_000) MUST be rejected at mempool admission
+    let make_sponsored = |nonce: u64, max_fee: u128, expiry_height: u64| {
+        let mut body = TxBody {
+            chain_id: node.chain_id(),
+            gas_limit: 200_000,
+            gas_price: 10,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root: [0; 32],
+                nullifiers: vec![],
+                output_commitments: vec![],
+                encrypted_notes: vec![],
+                attached_value_commitment: [0; 32],
+                disclosed_value: None,
+                fee: 0,
+                caller_tag: [0x11; 32],
+                target_contract: Some(target),
+                deploy_salt: None,
+                payload: vec![1, 2, 3, 4],
+                fee_sponsor: None,
+            }),
+        };
+        let digest = body.unsigned_sponsored_body_digest().unwrap();
+        let auth = FeeSponsorAuth::sign(
+            node.chain_id(),
+            node.genesis_hash(),
+            sponsor_id,
+            nonce,
+            max_fee,
+            expiry_height,
+            Some(target),
+            &digest,
+            &sponsor_kp,
+        )
+        .unwrap();
+        if let TxKind::Shielded(ref mut s) = body.kind {
+            s.fee_sponsor = Some(auth);
+        }
+        TxEnvelope {
+            body,
+            witness: TxWitness::Shielded(ShieldedProof {
+                version: 3,
+                stark_proof: vec![],
+            }),
+        }
+    };
+
+    let expected_call_fee = fixed_base_fee(Operation::ContractCall {
+        fuel_limit: 200_000,
+    })
+    .unwrap();
+    assert_eq!(expected_call_fee, 200_000_000_000);
+
+    let underfunded_tx = make_sponsored(0, expected_call_fee - 1, 10);
+    assert!(
+        node.submit_tx(underfunded_tx).is_err(),
+        "V11 must reject sponsored call below FIP-100 ContractCall floor"
+    );
+
+    // Valid sponsored call executes in block 1 (reverts ContractNotFound, still charges exact FIP-100 base!)
+    let valid_tx = make_sponsored(0, 250_000_000_000, 10);
+    node.submit_tx(valid_tx).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let staged1 = node
+        .build_block_proposal(0, now_ms, None, vec![])
+        .await
+        .unwrap();
+    assert_eq!(staged1.block.receipts.len(), 1);
+    assert_eq!(staged1.block.receipts[0].base_fee_burned, expected_call_fee);
+    let vote1 = BftVote::sign(
+        node.chain_id(),
+        node.genesis_hash(),
+        11,
+        1,
+        0,
+        BftVoteType::Commit,
+        staged1.block.header.block_hash(),
+        staged1.block.header.timestamp_ms,
+        staged1.roots,
+        staged1.manifest_hash,
+        None,
+        &kp,
+    )
+    .unwrap();
+    node.commit_finalized_block(staged1, QuorumCertificate::from_votes(&[vote1]).unwrap())
+        .await
+        .unwrap();
+
+    // 3. GET /sponsor/{id} and fort_getSponsorBudget reflect exact deduction and epoch rollover ([AUDIT-M04])
+    //    sponsor_epoch_blocks = 2: block 1 is epoch 0, next block 2 is epoch 1 -> effective epoch_spent rolls to "0"!
+    let sid_hex = hex::encode(sponsor_id);
+    let (st, _, sp_rest) =
+        http_req(Method::GET, &format!("{base}/sponsor/{sid_hex}"), &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sp_rest["remaining_budget"],
+        (1_000_000_000_000u128 - expected_call_fee).to_string()
+    );
+    assert_eq!(sp_rest["last_epoch"], 0);
+    assert_eq!(sp_rest["current_epoch"], 1);
+    assert_eq!(sp_rest["epoch_spent"], "0");
+
+    let (st, _, sp_rpc) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "fort_getSponsorBudget",
+            "params": [sid_hex]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sp_rpc["result"]["remaining_budget"], sp_rest["remaining_budget"]);
+    assert_eq!(sp_rpc["result"]["epoch_spent"], "0");
+
+    // 4. Certified /supply reflects the exact FIP-100 base fee burn!
+    let (st, _, sup) = http_req(Method::GET, &format!("{base}/supply"), &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sup["snapshot"]["total_base_fee_burned"],
+        expected_call_fee.to_string()
+    );
+    assert_eq!(sup["invariants_ok"], true);
+
+    // 5. FIP-101 + FIP-104 Rule 4: vesting releases increment role emitted counter WITHOUT increasing total_emitted!
+    let base_snap = SupplySnapshot::genesis_baseline(fort_state::treasury::MAINNET_CHAIN_ID);
+    let released_amt = 1_000_000 * fort_state::vesting::FORT;
+    let next_snap = base_snap
+        .apply_block_transition_with_releases(
+            fort_state::treasury::MAINNET_CHAIN_ID,
+            CALL,
+            0,
+            [released_amt, 0, 0, 0],
+        )
+        .unwrap();
+    assert_eq!(next_snap.grexie_treasury_emitted, released_amt);
+    assert_eq!(next_snap.total_emitted, base_snap.total_emitted);
+    assert_eq!(next_snap.total_base_fee_burned, CALL);
+    next_snap.verify_invariants().unwrap();
+
+    srv.shutdown().await;
+}

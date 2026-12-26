@@ -210,4 +210,23 @@ mod tests {
         bad.display_id = Address::ZERO;
         assert!(bad.to_forts1().is_err());
     }
+
+    #[test]
+    fn vault_go_koala_forts2_cross_vector_parity() {
+        // Cross-checked byte-for-byte with Grexie Vault Go implementation (fortitude_koala.go).
+        let w0 = crate::ShieldedWallet::from_master_seed(&[0x11; 32]).unwrap();
+        let a0 = w0.payment_address();
+        let s2_0 = a0.to_forts2().unwrap();
+        assert_eq!(
+            s2_0,
+            "forts2:dA6sKtWpTxoUB8clONXDWWzNs2wKI7Rrwu33YH9lpQ279VQHWSqBNc3w4mQKSxs4WTBPBX98J5tPYz6xRl0RDCxuJp6eGYSDxHYNBoJWkxWzM27GkM0bBopzBIs2toWnWKYjdmzceWj1A8rMqHxQsI1UIRzSWbaHccaTEU56sQGzBLWG50QXcLQ0sm6ca6bwhpCWcn-AGrZH431JRJK5xz95FsEwISM8MaBzOq5sEX2wXCT0C5PyuwPTsMHwmzWZarOg5MFzQ77yiAyWKqUTAJXINnNuMiK7NzTY12YdqcMPJmc_lhjqbALZUray-SrVIxK_LFTRuRWZC5meeo3KOQCNdr84aqmoaYQV00GIQT_vhbL86LxulbYxLC-Hc5wF_AAook6mUwslATtgemLIx0MCSgDE9qKMZpVFtX7DIUCuGCT8bALaWiN7MUEfXGRiOVO_vJViSUUpgZ9ZWzlJZxNLWUc7eDU-lKZP1Rxd88d0KiapAlPjACi2CrMjrGZughEmyHts8pbg8WIK10rw9hTzC4aHTFg-hk1UmE3I0zW4sGIEQWgN6Qjjljyr92dwKABl0Vn2pFeQ0GZdx5WOsQ7BBpq_ZIftc8Ti1i6xNgswWj9CiRzA9YGmCU1u8ppn-Ejxaa_0c3L112zMCHC8Am0r93ne4AlzOq5G685LU2g68CmB232ZUGd4AbH_GxCtVAEjdF_P5QviOA-8FRClgFGW5kyx7Ma9ybprUpNoCIy0UazwOJpcoCAc5g5QIcFUmIsVx1E_5HeaXFmbKqUpsnJuNrXix2aPObUyWHTnRylG9DsElSzBVc9eqjWRUBAOuDs_9X9jUUaoe6oYEpx-GVSGolVr3IHSkjXtJn6my0rms5_Jxp2kuW6UFqD4igUSxppjU51qKXRPyMDkQpk1FSCdknBANUi00TQP2KXBywvT9xUlRKJ7cKSNiAA_WkJ9W0a00DXboBaKW8VXMolCBrw8CEuIAyxXRGkgRMjqWT5iijFh5Ae7CFLClEvQeRPg1hWWKQjsVVgRt3p-8Che9s_4sjQxp3CVKpWEK4G45ENvS65mcA4_3Kd2FSDZqxn1-WNC0oig5hc-41a2RX9qdkmMMGPIkBzndIEXoS-GtXznEo91eEi1xbuwiHqc_KwRRlDhdTduQpNCI75YxqRjwS7f989VKEeYcHfs2iXP6HZ7ka6qFWQ79WBvjGx5-ziBOFaQ5MAf1FtABJ48aJs3hXEd8UxOLADZpGJfNl87KG96C15DOavf5wsINFdqcRLkMzPi0aSNF58GyLAZ-pAQ2oWDhw_Sy0OdihsXKXAeEF8AqTPNMY6PUysCrKeA0Y8jG6XnXLm7LDFmamHUsAdJZ6HryiGIonuvws-0NVgyYLvmKZfYKqxx2rSy95LMgme_5X04_GSVzIoo24SsrE6hcwwu7Ka1Z3x6MhrdJJROskp_6Ya2yaoXMEugpY8pjDpuoSKv6g8FdDt5AgemK7b0IwKOWTdiOG0wt6f84kNEy3qlBV_KB5Rzh0FmoZD15GidmJt7m5gFaAgv17j8KLLP6DEZy35og4ffqKIXcC6dGy9AZz2SOxN4p50QvTSARCtyW_RcnlTw3XN6z3JgXkGZp-YlN0s"
+        );
+        let w1 = crate::ShieldedWallet::from_master_seed(&[0x22; 32]).unwrap();
+        let a1 = w1.payment_address();
+        let s2_1 = a1.to_forts2().unwrap();
+        assert_eq!(
+            s2_1,
+            "forts2:0khNZaNKXHoLjf1BiHwNLDHJpGIqChRFVqb-febDgSXD4wcxvFsxhaPcRXONjKnERMzHRzYDuWzsiqxo6kp_8caayytkhKAgGqHRNRcYpmUwGJBywI56PCKHHFGgRrtxCXaE16hAK4XI1k1S1gZ9NKw5qJyIxSpC1CwTxl9QkisEA73e-ovPRlDC9D51FVUzEpeYRCX5w77ZVSXF8I-chM7aZXb8-GvAhW_zg6DLIMsVZzaNJKCn5WllhhMYMkV1AJlW0w2Jl7yWZWiHa3afU6HA803rcb4jd7Vlkk_Wk52jGRRXEHup-HnT0rfT5sX6vFy5dTrzBcz_fD8gc49V8MVSY2GyVy_fy0luNKou58e_xTsERmtgDDo07DhkKSDY0Lv0hq2h6jRroiAEdVYniFFeBHKPVRFsEiSV1Ro6uLlHjHc9YSZnbFgRe7-6Zrlz6CJwOjkS9m-SkEfW4Ff_5YaGqqPVvJANMQz19Dv9Yy9kOjs7cg-6IUStqSO39nXu9JiZXEQigrQ8EhT8NykvC5MxBwQCRj7jSU2ygBrytcWW4JJdO6k8d1Y5AB_l4saBBVqsLHAqhVFQ-Xi7bEyNTMBcYGG4JUV8jCWB-sCOci9m-R_NYRiIUV0E0nwvGKbcCn9C-a2X409OGALdpEhLKn0ORXLu8pdjFVNvEZUNpV-4kgi59FR0pRNkU7QXYco6Ucwa4n7j-Su504v9YLxTVsTDERirGAER-oWTxEANx4Mh4BjmMmiopLFT2GpPQ0roYqB8shSy6igwxZe9KFrsKsM2Spw5sW_QCFY9i6uGo0L5IYuA7GXtJ7kaNn92xH-_sS4GMRpOqUQnI47G80YfcRp4Wa5YQVdfKU9NCLzOZjXhQgdoq6mzU4St0ZyWNi_o2wQIeFIACloL7GzOrCm3-E1a9MVtGKmJzG6RtgQCtMPrW3qu5R2GexX-FYMdGwzEl0qcGJTCo0r_AkKQkGOBB8ZTVDcVOZoALY4pl8Vz_Fbwm5JQC79K0oyVxYhiIcaaIBkvYrbc5jA4Mn473EiGyx8QW25HxiCzk7g802ISGlcdhl8q5jPD28vb1Zys6WQzZ7W9BwMiQ1n793pyRA8xB87UDDs4zKxk2ir81pLdQAkGCHeqww_DGguUq7ZNCkm4e3nVKE_7oJWktrsxzDtKS4tKmagdQHvTkGJA4Zze0Yb3sxl117TK_DcXO0vfABQEsxPDc7Y2AIQlmavraiKiUpv2J7AqZTomWWBHi8vOXCjra4LgJKnWU0A-TJnlsCK8LMUZ13kOQ6Iek5__pSTEJZXE-oDhREpsdI5BVcvwl0rjtD00G3AwqJ10uwbPIoZpQSzQZHgb4rd6w7q1AgChR8KjMKMZ4M4npaku8m5WK8uR2s2AaXgsWKC9uzQaiGoDF2EfOKsVPDFpQ57B26iqVzfjpjP-53zJ-g44cbxY8ZVEVCXSDAspyDU5qFvwmgJa25YpfH6FMyPZgwSndALGU8EtUjJth2ml2EmJNy5dVFVLJmx_-F_DLJ15FXGWElA1mUUjyD7eIqflarQqx1jpp0TVYmLvKI65B6H7NmoMsZkkre3F8rydvhcX52CW91zwkhhnXJ9-XpihsiweQXlvcZbx5oE"
+        );
+    }
 }

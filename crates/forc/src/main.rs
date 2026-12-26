@@ -56,6 +56,19 @@ enum Commands {
         #[arg(long)]
         contract: Option<String>,
     },
+    /// Verify `FIP-1967` V7 slot storage-layout upgrade compatibility between two `.for` contracts.
+    CheckUpgrade {
+        /// Path to the currently deployed implementation `.for` file.
+        old: PathBuf,
+        /// Path to the candidate upgraded implementation `.for` file.
+        new: PathBuf,
+        /// Optional contract name in the old file.
+        #[arg(long)]
+        old_contract: Option<String>,
+        /// Optional contract name in the new file.
+        #[arg(long)]
+        new_contract: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -132,6 +145,36 @@ fn main() -> Result<()> {
             let src = std::fs::read_to_string(&input)?;
             let compiled = forc::compile_source(&src, contract.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&compiled.abi)?);
+        }
+        Commands::CheckUpgrade {
+            old,
+            new,
+            old_contract,
+            new_contract,
+        } => {
+            let old_src = std::fs::read_to_string(&old)?;
+            let new_src = std::fs::read_to_string(&new)?;
+            let old_c = forc::compile_for(&old_src, old_contract.as_deref(), forc::StorageTarget::Slots)?;
+            let new_c = forc::compile_for(&new_src, new_contract.as_deref(), forc::StorageTarget::Slots)?;
+            let conflicts = forc::layout::check_upgrade_layout(&old_c.layout, &new_c.layout);
+            if conflicts.is_empty() {
+                println!(
+                    "OK: `{}` ({} slots/fields) -> `{}` ({} slots/fields) is storage-layout compatible",
+                    old_c.contract_name,
+                    old_c.layout.len(),
+                    new_c.contract_name,
+                    new_c.layout.len()
+                );
+            } else {
+                eprintln!(
+                    "ERROR: storage-layout upgrade conflict(s) detected ({} -> {}):",
+                    old_c.contract_name, new_c.contract_name
+                );
+                for c in &conflicts {
+                    eprintln!("  - {}: {}", c.field, c.reason);
+                }
+                anyhow::bail!("storage-layout upgrade check failed ({} conflict(s))", conflicts.len());
+            }
         }
     }
     Ok(())
