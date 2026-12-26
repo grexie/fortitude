@@ -35,9 +35,9 @@ services:
     stop_grace_period: 30s
     depends_on:
       - fort-validator
+    env_file:
+      - ./validator.env
     environment:
-      FORT_CHAIN_ID: "${FORT_CHAIN_ID:-4314}"
-      FORT_TRUSTED_VALIDATORS: "${FORT_TRUSTED_VALIDATORS:?set FORT_TRUSTED_VALIDATORS to the pinned genesis validator roster}"
       FORT_P2P_PEERS: "fort-validator:9665"
     command:
       - node
@@ -55,6 +55,9 @@ services:
       - 0.0.0.0:9101
       - --serve-history
       - "false"
+      - --min-quorum
+      - "3"
+      - --require-quorum-readiness
     ports:
       - "8545:8545/tcp"
       - "127.0.0.1:9101:9101/tcp"

@@ -22,8 +22,8 @@
 //! ### FRC-165 (`interfaceId = 0x80ada41b`)
 //! - `0x80ada41b` `supportsInterface(bytes4) -> bool`
 //!
-//! ### Constructor
-//! - `0x012306a7` `init(string,string,u8,string,uint256,tag32) -> bool`
+//! ### Constructor (Protocol V12 reserved `init` opcode `0x00000000`)
+//! - `0x00000000` `init(string,string,u8,string,uint256,tag32) -> bool`
 //!
 //! ### Optional Non-Standard Testnet Faucet Extension (NOT part of FRC-20 interface ID)
 //! - `0x052d988e` `configureFaucet(uint256,u64) -> bool` (admin-only)
@@ -173,7 +173,7 @@ const SEL_TRANSFER: [u8; 4] = [0x3b, 0x1f, 0x03, 0x3a]; // transfer(tag32,uint25
 const SEL_APPROVE: [u8; 4] = [0x65, 0x72, 0xbd, 0xbb]; // approve(tag32,uint256)
 const SEL_ALLOWANCE: [u8; 4] = [0x90, 0x78, 0xe1, 0xe9]; // allowance(tag32,tag32)
 const SEL_TRANSFER_FROM: [u8; 4] = [0xbf, 0xaf, 0x92, 0x5b]; // transferFrom(tag32,tag32,uint256)
-const SEL_INIT: [u8; 4] = [0x01, 0x23, 0x06, 0xa7]; // init(string,string,u8,string,uint256,tag32)
+const SEL_INIT: [u8; 4] = [0x00, 0x00, 0x00, 0x00]; // Protocol V12 reserved init opcode (FIP-4)
 
 // Separate non-standard Testnet Faucet extension selectors (excluded from FRC-20 interface ID)
 const SEL_CONFIGURE_FAUCET: [u8; 4] = [0x05, 0x2d, 0x98, 0x8e]; // configureFaucet(uint256,u64)

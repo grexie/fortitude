@@ -143,7 +143,7 @@ impl BlockOverlay {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SnapshotOverlay {
     accounts: BTreeMap<Address, Account>,
     storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
@@ -409,6 +409,32 @@ impl TxOverlay {
 
     pub fn snapshot(&self) -> &StateSnapshot {
         &self.snapshot
+    }
+
+    /// Returns a read-only `StateSnapshot` overlaid with this transaction's pending cloned accounts,
+    /// extra storage, and contract storage writes so child `clone-contract`/`init-cloned` frames
+    /// can inspect contracts created earlier in the same transaction.
+    pub fn snapshot_with_clones(&self) -> StateSnapshot {
+        if self.cloned_accounts.is_empty()
+            && self.extra_storage.is_empty()
+            && self.writes.is_empty()
+        {
+            return self.snapshot.clone();
+        }
+        let mut ov = (*self.snapshot.overlay).clone();
+        for (addr, acct) in &self.cloned_accounts {
+            ov.accounts.insert(*addr, acct.clone());
+        }
+        for (k, v) in &self.extra_storage {
+            ov.storage.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.writes {
+            ov.storage.insert((self.contract, k.clone()), v.clone());
+        }
+        StateSnapshot {
+            base: self.snapshot.base.clone(),
+            overlay: Arc::new(ov),
+        }
     }
 
     pub fn next_emit_seq(&mut self) -> u32 {

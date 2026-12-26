@@ -19,9 +19,23 @@ selector(sig)         = SHA3-256(UTF8(sig))[0..4]   // All other methods (MUST N
 ### Reserved Constructor Opcode `0x00000000` & Host-Enforced Creator/Copier Init (Protocol V12)
 - `0x00000000` is permanently reserved for contract initialization (`init(...)`). `forc` rejects any regular function or public getter whose SHA3-256 selector collides with `0x00000000`.
 - Because `init` always uses the universal opcode `0x00000000` regardless of constructor parameter types, the Protocol V12 host enforces creator-only initialization across **every** contract without breaking shielded deployer unlinkability:
-  - **Shielded deployer (`FORTDEP1` / `FORTCLN1`):** The deploy envelope commits `creator_tag` (the deployer's contract-scoped `caller_tag` for the derived contract address). Only a call carrying that STARK-proven `caller_tag` may invoke `0x00000000`; all other callers (and all pre-init calls) are rejected at both mempool admission and execution. Once `0x00000000` succeeds, the pending-init lock is cleared atomically and `0x00000000` can never be called again.
-  - **Contract code-copying (`clone-contract` / `init-cloned`):** When a factory contract copies code from an existing contract address, the host binds `pending_creator_init` to the **copying contract's address**, so only the copying contract can invoke `0x00000000` on the copied contract.
-  - **`FIP-1967` proxies:** A proxy's `pending_creator_init` and initialized sentinel slot live in the **proxy's** storage namespace, not the implementation's, so a proxy creator calling `0x00000000` on the proxy initializes proxy state cleanly without touching the implementation's init lock.
+  - **Shielded deployer (`FORTDEP1`):** Deploy envelope wire format:
+    ```text
+    FORTDEP1 (8 B) || creator_tag (32 B; all-zero disables init lock) || component_bytes (1..=65,536 B)
+    ```
+    Only a call carrying that STARK-proven contract-scoped `caller_tag` may invoke `0x00000000`; all other callers (and all pre-init calls) are rejected at both mempool admission and execution. Once `0x00000000` succeeds, the pending-init lock is cleared atomically and `0x00000000` can never be called again.
+  - **Top-level code-copying deploy (`FORTCLN1`, exact 72 bytes):**
+    ```text
+    FORTCLN1 (8 B) || source_contract_addr (32 B, non-zero, non-FIP-101) || creator_tag (32 B; all-zero disables init lock)
+    ```
+    Copies `source_contract_addr`'s deployed `code_hash` without re-uploading bytecode and binds `pending_creator_init` to `creator_tag`.
+  - **Contract-to-contract code-copying (`solid:chain-ctx/context@0.1.0`):**
+    ```wit
+    clone-contract: func(source-addr: list<u8>, salt: list<u8>, init-payload: list<u8>) -> result<list<u8>, string>;
+    init-cloned: func(cloned-addr: list<u8>, init-payload: list<u8>) -> result<list<u8>, string>;
+    ```
+    When a factory contract copies code from an existing contract address, the host binds `pending_creator_init` to the **copying contract's address**, so only the copying contract can invoke `0x00000000` on the copied contract (atomically via non-empty `init-payload` or deferred via `init-cloned`).
+  - **`FIP-1967` proxies:** A proxy's `pending_creator_init` and initialized sentinel slot live in the **proxy's** storage namespace, not the implementation's, so a proxy creator calling `0x00000000` on the proxy initializes proxy state cleanly without touching the implementation's init lock. Under Protocol V12, `delegate-call` rejects `0x00000000` payloads outside an authorized init frame.
 
 ### Canonical Type Names (Integer Types up to `uint256` / `int256`)
 | Type | Encoding | Size |

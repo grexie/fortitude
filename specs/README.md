@@ -8,40 +8,40 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 ## Language & Compiler
 - **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling directly to Fortitude WASI Preview 2 `.wasm`/`.solid` components (supporting legacy `kv` and active V7/V8/V9 `slots` storage).
 
-## Core Protocol Standards (FIPs — Active on `v0.6.0` / Protocol V10 BFT)
+## Core Protocol Standards (FIPs — Active on `v0.7.1` / Protocol V12 BFT)
 
 | Spec | Title | Ethereum Analog | Status |
 |---|---|---|---|
 | [FIP-1](./FIP-1.md) | FIP & FRC Process, Lifecycle, and Storage-Weighted Governance | EIP-1 | Active |
-| [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`, `FIP-114` L2 `u32` LE `zkProof`) & 4-Byte SHA3-256 Method Selectors | Solidity ABI | Final |
-| [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public historical, `fort:tx:body:v2:` shielded, draft `v4:sponsored`) | EIP-155 | Final |
-| [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips | EIP-1559 | Final |
-| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots & Deterministic `delegate-call` Execution (Host Active; UUPS / Transparent Stdlib Targeted at `v0.7.0`) | EIP-1967 | Active (`v0.5.0`–`v0.6.0`) / Stdlib `v0.7.0` |
+| [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`, `FIP-114` L2 `u32` LE `zkProof`), Reserved Creator-Only `0x00000000` `init` Opcode & `FORTCLN1` Cloning (V12) | Solidity ABI | Final |
+| [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public historical, `fort:tx:body:v2:` shielded, `v4:sponsored`) | EIP-155 | Final |
+| [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips (V1–V10; reconciled with `FIP-100` in V11+) | EIP-1559 | Final |
+| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots, Deterministic `delegate-call` Execution & UUPS/Transparent Stdlib | EIP-1967 | Active (`v0.5.0`–`v0.7.1`) |
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Final |
-| [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets | EIP-4337 | Draft (`v0.7.0`) |
+| [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets | EIP-4337 | Active Reference (`v0.7.0+`) |
 
 ## Economics, Custody, Settlement & Proof-of-Storage Roadmap (`FIP-100`–`FIP-115` & `FRC-134`, All Pre-`v0.9.0`)
 
-> **Implementation Posture:** Every FIP and FRC specification below targets implementation strictly **pre-`v0.9.0`** across **`v0.6.0` (V10, Live) → `v0.7.0` (V11) → `v0.8.0` (V12 Feature Freeze)**, reserving **`v0.9.0`** exclusively for independent external cryptographic, PQ/STARK, storage-proof, VM, BFT, custody, and contract **audits, remediations, and Chain `4134` dress rehearsal** ahead of **`v1.0.0` Mainnet Genesis**. Live **`v0.6.0` Testnet (`Chain 4314`, Protocol V10 Multi-Operator BFT)** operates a clean 4-validator multi-AZ BFT committee (`3`-of-`4` strict `> 2N/3` quorum, `certificates_complete: true` from Block 1, live `ML-KEM-768` + `ML-DSA-65` encrypted TCP P2P mesh, `FIP-113` `FORTSS01` chunked Merkle snapshots + peer-served `FORTAR01` history, pure-Rust SigV4 optional S3, and disposable testnet balances that do not convert to mainnet `FORT`). **`FIP-114` Level 1 & Level 2** (`Fip114L2Air`, `shielded external` circuits, `shielded mapping` Poseidon2 trees, `FRC-34/734/3455/2634/4634`) and `FIP-1967` host `delegate-call` proxies are active on Chain `4314` (`v0.5.3`–`v0.6.0`). **`v0.7.0` (Protocol V11)** targets `FIP-100`/`1559` reconciled fees, `FIP-101` KoalaBear treasury ceremony & immutable vesting, `FIP-103` shielded paymasters, `FIP-104` `BlockHeader.supply_root`, `FIP-114` L2 `shielded mapping` 64-root ring-buffer rollover, Honeypot `FRC-34` support, **`FIP-115`** general shielded contract custody & exclusive reservation buckets (`FRC-134` decentralised service settlement moved out of Core as a versioned application-layer reference contract + wire spec on top of `FIP-115`/`FIP-114` with zero L1 consensus changes), `FIP-1967` UUPS/Transparent stdlib, `FIP-4337` AA, and Draft public FRCs (`FRC-721`/`1155`/`4626`). **`v0.8.0` (Protocol V12)** completes block-level Proof Network `batch_seal` consensus, `FIP-108`/`113` distributed archive & `PoR`, unified KoalaBear Proof-of-Storage (`FIP-102`, `FIP-105`–`112`), 100-seat storage-weighted BFT, and `FIP-114` Level 3. **`v0.9.0`** adds zero new FIPs or FRCs and is dedicated solely to independent third-party audits, remediations, and pre-mainnet trials prior to **`v1.0.0`** (Chain `4134`). Historical retired Chain `4080` (`v0.4.6`) archived 38 blocks with 21 sparse checkpoints (`3, 10, 20–38`); live `Chain 4314` counts are exposed dynamically via `/status`. Storage-proof credits, penalties, emissions, storage-weighted governance, and `FIP-103` fee sponsorship remain disabled / observation-only pending `v0.8.0` completion, `A09`/`A10` compliance, and `v0.9.0` independent review.
+> **Implementation Posture:** Every FIP and FRC specification below targets implementation strictly **pre-`v0.9.0`** across **`v0.6.0` (V10) → `v0.7.0`/`v0.7.1` (V11 → V12, Live on Chain `4314`) → `v0.8.0` (V13 Feature Freeze)**, reserving **`v0.9.0`** exclusively for independent external cryptographic, PQ/STARK, storage-proof, VM, BFT, custody, and contract **audits, remediations, and Chain `4134` dress rehearsal** ahead of **`v1.0.0` Mainnet Genesis**. Live **`v0.7.1` Testnet (`Chain 4314`, Protocol V12 Multi-Operator BFT)** upgraded in place with zero chain reset (`V10 → V11` at height `14,815` `→ V12` at height `18,502`) and operates a 4-validator multi-AZ BFT committee (`3`-of-`4` strict `> 2N/3` quorum, `certificates_complete: true` from Block 1, live `ML-KEM-768` + `ML-DSA-65` encrypted TCP P2P mesh, `FIP-115` shielded contract custody & custody/bucket RPCs, `FIP-100` fixed resource fees, `FIP-103` shielded paymasters, `FIP-104` certified `/supply` & `BlockHeader.supply_root`, Protocol V12 reserved `0x00000000` creator/copier-only `init` + `FORTCLN1`/`clone-contract` code-copying, `FIP-113` `FORTSS01` chunked Merkle snapshots + peer-served `FORTAR01` history, and initialized `FIP-114` Level 2 `FRC-34/734/3455/2634/4634` contracts). **`v0.8.0` (Protocol V13)** completes block-level Proof Network `batch_seal` consensus, `FIP-108`/`113` distributed archive & `PoR`, unified KoalaBear Proof-of-Storage (`FIP-102`, `FIP-105`–`112`), 100-seat storage-weighted BFT, and `FIP-114` Level 3. **`v0.9.0`** adds zero new FIPs or FRCs and is dedicated solely to independent third-party audits, remediations, and pre-mainnet trials prior to **`v1.0.0`** (Chain `4134`). Storage-proof credits, penalties, mainnet emissions, and storage-weighted governance remain observation-only pending `v0.8.0` completion, `A09`/`A10` compliance, and `v0.9.0` independent review.
 
 | Spec | Title | Target Phase | Status |
 |---|---|---|---|
-| [FIP-100](./FIP-100.md) | Monetary policy, 100M maximum supply and fixed FORT resource fees | `v0.7.0` (V11) | Draft |
-| [FIP-101](./FIP-101.md) | Genesis allocations, ten-year vesting and private sale from Grexie’s initial release | `v0.7.0` (V11) | Draft |
-| [FIP-102](./FIP-102.md) | Permissionless Validator Admission (Zero Initial FORT Required) | `v0.8.0` (V12) | Draft |
-| [FIP-103](./FIP-103.md) | Application-Sponsored Transaction Fees (Shielded Paymaster for Honeypot & dApps) | `v0.7.0` (V11) | Draft |
-| [FIP-104](./FIP-104.md) | Publicly Verifiable Aggregate Supply, Emissions & Burns (`BlockHeader.supply_root`) | `v0.7.0` (V11) | Draft |
-| [FIP-105](./FIP-105.md) | Proof of Storage & Committed Capacity (`32 GiB` Sectors, Atomic Archive Replacement) | `v0.6`–`v0.8` (V12) | Draft (Research) |
-| [FIP-106](./FIP-106.md) | Proof of Replication (`PoRep`) with Stacked DRG and Winterfell (Transcript v2) | `v0.6`–`v0.8` impl / `v0.9` trials | Draft (Research Programme) |
-| [FIP-107](./FIP-107.md) | Proof of Spacetime (`PoSt`) for Sealed Fortitude Sectors (32-Region Observation Profile, Transcript v2) | `v0.6`–`v0.8` impl / `v0.9` trials | Draft (Research Programme) |
-| [FIP-108](./FIP-108.md) | Distributed Historical Archive & Erasure Coding (`6`-of-`10` Immutable Segments) | `v0.5`–`v0.8` (V12) | Draft |
-| [FIP-109](./FIP-109.md) | Storage-Weighted BFT Committee Selection, Uniform `1×` Weight & Leader Recovery | `v0.6`–`v0.8` (V12) | Draft (Research) |
-| [FIP-110](./FIP-110.md) | Shielded Validator & Proof Network Rewards, Five-Pillar Split (`30/25/20/15/10%`) & `7`-Day Maturity | `v0.7`–`v0.8` (V12) | Draft |
-| [FIP-111](./FIP-111.md) | Storage Faults, Recovery, Equivocation Exclusion & Automatic Reassignment | `v0.6`–`v0.8` (V12) | Draft |
-| [FIP-112](./FIP-112.md) | Storage & Proof-Network Monetary Emissions (`60M FORT` 20+ Year Declining Halvings) | `v0.7`–`v0.8` (V12) | Draft |
-| [FIP-113](./FIP-113.md) | Decentralised Snapshot, Proof of Retrievability (`PoR`) & Historical Receipt Recovery | `v0.6` Sync Active / `v0.8` PoR (V12) | Sync Active / PoR Draft |
-| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1 Active `v0.5.0+`, **L2 Active `v0.5.3+`**, L3 `v0.8.0`) | `v0.5.0`–`v0.8.0` | L1–L2 Active / L3 Draft |
-| [FIP-115](./FIP-115.md) | General Shielded Contract Custody & Exclusive Reservation Buckets (Host-Enforced Conservation, `ReservedBucket`s, Caller-Sealed ML-KEM Payouts, Cooperative Resizing/Recycling & `FIP-104` Burns) | `v0.7.0` (V11) | Draft (Ready for `v0.7.0`) |
+| [FIP-100](./FIP-100.md) | Monetary policy, 100M maximum supply and fixed FORT resource fees | `v0.7.0+` (V11–V12) | Active on Testnet / Mainnet Draft |
+| [FIP-101](./FIP-101.md) | Genesis allocations, ten-year vesting and KoalaBear `forts2:` treasury ceremony | `v0.7.0+` (V11–V12) | Ceremony Complete / Mainnet Genesis |
+| [FIP-102](./FIP-102.md) | Permissionless Validator Admission (Zero Initial FORT Required) | `v0.8.0` (V13) | Draft |
+| [FIP-103](./FIP-103.md) | Application-Sponsored Transaction Fees (Shielded Paymaster for Honeypot & dApps) | `v0.7.0+` (V11–V12) | Active on Testnet |
+| [FIP-104](./FIP-104.md) | Publicly Verifiable Aggregate Supply, Emissions & Burns (`BlockHeader.supply_root`) | `v0.7.0+` (V11–V12) | Active on Testnet |
+| [FIP-105](./FIP-105.md) | Proof of Storage & Committed Capacity (`32 GiB` Sectors, Atomic Archive Replacement) | `v0.8.0` (V13) | Draft (Research) |
+| [FIP-106](./FIP-106.md) | Proof of Replication (`PoRep`) with Stacked DRG and Winterfell (Transcript v2) | `v0.8.0` impl / `v0.9` trials | Draft (Research Programme) |
+| [FIP-107](./FIP-107.md) | Proof of Spacetime (`PoSt`) for Sealed Fortitude Sectors (32-Region Observation Profile, Transcript v2) | `v0.8.0` impl / `v0.9` trials | Draft (Research Programme) |
+| [FIP-108](./FIP-108.md) | Distributed Historical Archive & Erasure Coding (`6`-of-`10` Immutable Segments) | `v0.8.0` (V13) | Draft |
+| [FIP-109](./FIP-109.md) | Storage-Weighted BFT Committee Selection, Uniform `1×` Weight & Leader Recovery | `v0.8.0` (V13) | Draft (Research) |
+| [FIP-110](./FIP-110.md) | Shielded Validator & Proof Network Rewards, Five-Pillar Split (`30/25/20/15/10%`) & `7`-Day Maturity | `v0.8.0` (V13) | Draft |
+| [FIP-111](./FIP-111.md) | Storage Faults, Recovery, Equivocation Exclusion & Automatic Reassignment | `v0.8.0` (V13) | Draft |
+| [FIP-112](./FIP-112.md) | Storage & Proof-Network Monetary Emissions (`60M FORT` 20+ Year Declining Halvings) | `v0.8.0` (V13) | Draft |
+| [FIP-113](./FIP-113.md) | Decentralised Snapshot, Proof of Retrievability (`PoR`) & Historical Receipt Recovery | `v0.6` Sync Active / `v0.8` PoR (V13) | Sync Active / PoR Draft |
+| [FIP-114](./FIP-114.md) | Programmable Shielded Contracts & Forlica ZK Primitives (L1–L2 + Rollover Active, L3 `v0.8.0` / V13) | `v0.5.0`–`v0.8.0` | L1–L2 Active / L3 Draft |
+| [FIP-115](./FIP-115.md) | General Shielded Contract Custody & Exclusive Reservation Buckets (Host-Enforced Conservation, `ReservedBucket`s, Caller-Sealed ML-KEM Payouts, Cooperative Resizing/Recycling, Custody RPCs & `FIP-104` Burns) | `v0.7.0+` (V11–V12) | Active on Testnet |
 
 ## Private Shielded ZK Contract Standards (`FIP-114` Level 2 — Zero Wallet Addresses Exposed)
 

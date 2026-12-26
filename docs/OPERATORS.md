@@ -1,16 +1,32 @@
-# Fortitude `v0.6.0` Validator & Full-Node Operator Runbook
+# Fortitude `v0.7.1` Validator & Full-Node Operator Runbook
 
 ## 1. Overview & Minimum Requirements
-Fortitude `v0.6.0` runs multi-operator post-quantum BFT consensus (`Protocol V10`) over an authenticated `ML-KEM-768` + `ML-DSA-65` TCP mesh with `FIP-113` chunked Merkle snapshots (`FORTSS01`) and peer-served `FORTAR01` history. **No AWS account or S3 bucket is required.**
+Fortitude `v0.7.1` runs multi-operator post-quantum BFT consensus (**Protocol V12**, upgraded in place on Chain `4314` from V10 → V11 at height `14,815` → V12 at height `18,502`; genesis hash `79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`) over an authenticated `ML-KEM-768` + `ML-DSA-65` TCP mesh with `FIP-113` chunked Merkle snapshots (`FORTSS01`), peer-served `FORTAR01` history, `FIP-115` shielded contract custody, `FIP-104` certified `/supply`, `FIP-100` fixed resource fees, and V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` contract cloning. **No AWS account or S3 bucket is required.**
 
-- **CPU:** 2+ vCPU (`arm64` Graviton / Apple Silicon or `x86_64` AVX2/AVX-512)
-- **RAM:** 1 GiB minimum (2 GiB recommended for RPC/history nodes)
+Official multi-arch Docker image (`linux/amd64` + `linux/arm64`):
+```bash
+docker pull ghcr.io/grexie/fortitude:v0.7.1
+```
+
+- **CPU:** 2+ vCPU (`arm64` Graviton / Apple Silicon or `x86_64` AVX2/AVX-512; 4+ vCPU recommended for multi-tenant RPC)
+- **RAM:** 1 GiB minimum (2–4 GiB recommended for RPC/archive nodes)
 - **Disk:** 20+ GiB SSD for SQLite ledger + `<db>.signer.json` anti-equivocation WAL
 - **Network Ports:**
   - `9665/tcp` — `ML-KEM-768` + `ML-DSA-65` P2P mesh (publicly reachable or VPC-peered)
   - `8545/tcp` — Public JSON-RPC / WebSocket (**RPC nodes only**; strictly disabled on `--role validator`)
-  - `9090/tcp` — Internal peer HTTP sync (`/sync/*`, firewall to trusted peers or localhost)
+  - `9090/tcp` — Peer HTTP sync (`/sync/*`; read-only `/sync/archive/*` on `--role rpc --serve-history true`, firewall to trusted peers on validators)
   - `9100/tcp` — Internal Prometheus `/metrics` (**bind to `127.0.0.1:9100` only**)
+
+### Quickstart: Independent RPC Node via Docker Compose (`Standard` or `Archive`)
+```bash
+cd deploy/docker
+cp rpc.env.example rpc.env
+# Edit rpc.env to set FORT_P2P_PEERS to your validator/peering endpoints
+docker compose -f docker-compose.rpc.yml --profile standard up -d   # Pruned fast-sync RPC
+# OR:
+docker compose -f docker-compose.rpc.yml --profile archive up -d    # Full Block-1 archive RPC + FORTAR01
+```
+*(Do NOT set `FORT_ARCHIVE_S3_BUCKET` unless you own that bucket and want the node to upload blocks.)*
 
 ## 2. Quorum Sizing (`strict_bft_quorum = floor(2N/3) + 1`)
 | Validators (`N`) | Quorum Required | Faults Tolerated (`f`) | Notes |
@@ -47,7 +63,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fort-validator
 - Always stop validators with `SIGTERM` (`systemctl stop fort-validator` or `docker stop -t 30`), allowing `fort` to cleanly stop consensus signing first and release `<db>.signer.lease.json` last.
 
 ## 6. Onboarding External Validators (`4 → 7–10+` Multi-Operator Ceremony)
-In `v0.6.0` (`Protocol V10`), `FORT_TRUSTED_VALIDATORS` is a pinned genesis committee (dynamic storage-weighted committee admission lands in `v0.8.0` / `FIP-102` + `FIP-109`):
+In `v0.7.x` (`Protocol V12`), `FORT_TRUSTED_VALIDATORS` is a pinned genesis committee (dynamic storage-weighted committee admission lands in `v0.8.0` / Protocol V13 `FIP-102` + `FIP-109`). Validators should set `FORT_SIGNAL_UPGRADE=12` (and optionally `FORT_PROPOSER_SHIELDED_SEED_HEX=<64-hex-seed>` to receive shielded proposer priority tips rather than burning them):
 
 - **Joining live Chain `4314` today as a verifying RPC / archive follower (`--role rpc`):** Pin `FORT_TRUSTED_VALIDATORS` to the active 4-validator multi-AZ roster:
   ```text

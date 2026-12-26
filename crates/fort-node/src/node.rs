@@ -2690,6 +2690,12 @@ impl FortNode {
     /// Validates and admits a signed transaction (`TxEnvelope`) to the bounded mempool (`[H-05]`, `[P0-01]`, `[P1-05]`, `[P1-13]`).
     pub fn submit_tx(&self, tx: TxEnvelope) -> Result<[u8; 32]> {
         let exact_wire_bytes = self.validate_tx_for_admission(&tx)?;
+        self.submit_tx_prevalidated(tx, exact_wire_bytes)
+    }
+
+    /// Admits a transaction that has ALREADY passed [`Self::validate_tx_for_admission`] (and any
+    /// attached-value preflight) without running Plonky3 STARK verification a second time.
+    pub fn submit_tx_prevalidated(&self, tx: TxEnvelope, exact_wire_bytes: usize) -> Result<[u8; 32]> {
         let hash = tx.tx_hash();
         let mut mp = self.mempool.lock().unwrap();
         if mp.seen_hashes.contains(&hash) {
@@ -3700,6 +3706,9 @@ impl FortNode {
                 let mut mp = self.mempool.lock().unwrap();
                 mp.queue
                     .retain(|(t, _)| !dropped_hashes.contains(&t.tx_hash()));
+                for h in &dropped_hashes {
+                    mp.seen_hashes.remove(h);
+                }
                 mp.rebuild_indexes();
             }
             let (rerun_out, rerun_batch) = execute_block_staged_with_policy(
@@ -4476,7 +4485,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (out, batch) = execute_block_staged_with_policy(
+        let (out, mut batch) = execute_block_staged_with_policy(
             block.header.chain_id,
             genesis_hash,
             block.header.height,
@@ -4510,6 +4519,34 @@ impl FortNode {
                 "replay mismatch at height {}: state_root or fee/receipt commitment diverged from header",
                 block.header.height
             );
+        }
+        if active_params.enable_fip104_supply_root() {
+            let mut meta = provider.get_chain_meta().unwrap_or_default();
+            let prev = meta
+                .supply_snapshot
+                .clone()
+                .map(crate::economics::SupplySnapshot::from)
+                .unwrap_or_else(|| {
+                    crate::economics::SupplySnapshot::genesis_baseline(block.header.chain_id)
+                });
+            let next = prev.apply_block_transition_full(
+                block.header.chain_id,
+                out.total_base_fee_burned,
+                out.total_priority_tips,
+                out.vesting_releases,
+                out.total_contract_burned,
+                out.total_custody_credit,
+                out.total_custody_debit,
+            )?;
+            let expected_supply_root = Some(next.supply_root());
+            if expected_supply_root != block.header.supply_root {
+                bail!(
+                    "replay mismatch at height {}: FIP-104 supply_root diverged from header",
+                    block.header.height
+                );
+            }
+            meta.supply_snapshot = Some(fort_state::SupplyState::from(next));
+            batch.meta = Some(meta);
         }
         if block.receipts != out.receipts {
             bail!(

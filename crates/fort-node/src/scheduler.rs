@@ -73,6 +73,18 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             }
             if let Some(target) = s.target_contract {
                 reads.insert(ResourceKey::DeploymentBarrier);
+                // Protocol V12 creator-only `init` (0x00000000): always serialize reads/writes on
+                // `(Address::ZERO, pending_creator_init_key(target))` so two `init` calls (or an
+                // `init` + post-init call) with disjoint FIP-2930 access lists never race in the same wave.
+                let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&target);
+                reads.insert(ResourceKey::ContractStorage(sys_addr, sys_key.clone()));
+                let is_init_call =
+                    s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR;
+                if is_init_call {
+                    writes.insert(ResourceKey::ContractStorage(sys_addr, sys_key));
+                    writes.insert(ResourceKey::ContractWhole(target));
+                    writes.insert(ResourceKey::Account(target));
+                }
                 for rk in &tx.body.read_set {
                     if rk.contract != target {
                         reads.insert(ResourceKey::Account(rk.contract));
@@ -90,8 +102,10 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 }
                 // If caller declared explicit read/write sets, schedule concurrently on disjoint keys
                 // (enforced strictly at runtime via `AccessScope::Restricted` — `[C-03]`).
-                // Otherwise conservatively lock the contract's whole storage.
+                // Otherwise conservatively lock the contract's whole storage and DeploymentBarrier
+                // (since unrestricted calls may invoke V12 `clone-contract` / `init-cloned`).
                 if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
+                    writes.insert(ResourceKey::DeploymentBarrier);
                     writes.insert(ResourceKey::ContractWhole(target));
                     writes.insert(ResourceKey::Account(target));
                 } else {
@@ -308,9 +322,20 @@ pub fn required_shielded_base_fee(
         let op = if s.target_contract.is_none() && s.deploy_salt.is_none() {
             crate::economics::Operation::ShieldedTransfer
         } else if s.deploy_salt.is_some() {
-            crate::economics::Operation::ContractDeploy {
-                code_bytes: s.payload.len() as u64,
-            }
+            // Backwards-compatible fix for `FORTDEP1` envelopes (40-byte header + up to 65,536-byte
+            // component): preserve exact `s.payload.len()` pricing for <= 65,536 bytes while allowing
+            // valid 65,497..=65,536-byte `FORTDEP1` bytecode payloads instead of rejecting them.
+            let raw_len = s.payload.len();
+            const MAX_DEPLOY_BYTES: usize = 65_536;
+            let code_bytes = if raw_len > MAX_DEPLOY_BYTES
+                && s.payload.starts_with(b"FORTDEP1")
+                && raw_len <= MAX_DEPLOY_BYTES + 40
+            {
+                (raw_len - 40) as u64
+            } else {
+                raw_len as u64
+            };
+            crate::economics::Operation::ContractDeploy { code_bytes }
         } else {
             crate::economics::Operation::ContractCall {
                 fuel_limit: gas_limit,

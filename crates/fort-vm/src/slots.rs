@@ -38,6 +38,16 @@ impl Journal {
     pub(crate) fn refund(&self, gross: u64) -> u64 {
         (self.credits.max(0) as u64).min(gross / 5)
     }
+
+    pub(crate) fn merge_child_events(&mut self, child_events: Vec<Vec<u8>>) {
+        for ev in child_events {
+            if self.events.len() >= 64 || self.event_bytes.saturating_add(ev.len()) > 4096 {
+                break;
+            }
+            self.event_bytes += ev.len();
+            self.events.push(ev);
+        }
+    }
 }
 
 // Returns the additional charge (after any cold surcharge) and the signed

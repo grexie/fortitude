@@ -1979,20 +1979,28 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path.starts_with("/sponsor/") {
+        if ensure_rpc_ready(&node, &policy).is_err() {
+            return rest_quorum_not_ready();
+        }
         let id_hex = &path["/sponsor/".len()..];
         let Ok(sponsor_id) = parse_hash32(id_hex) else {
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid sponsor_id hex" }));
         };
-        let Some(budget) = node.provider().get_sponsor_budget(&sponsor_id).ok().flatten() else {
-            return json_response(StatusCode::NOT_FOUND, json!({ "error": "sponsor not found" }));
-        };
-        let last_epoch = node.provider().get_sponsor_epoch(&sponsor_id).unwrap_or(0);
-        let current_epoch = node.latest_height().saturating_add(1) / node.sponsor_epoch_blocks();
-        let effective_epoch_spent =
-            crate::scheduler::effective_sponsor_epoch_spent(&budget, last_epoch, current_epoch);
-        return json_response(
-            StatusCode::OK,
-            json!({
+        let node_c = node.clone();
+        return match run_blocking_rpc(&policy, move || {
+            let Some(budget) = node_c
+                .provider()
+                .get_sponsor_budget(&sponsor_id)
+                .map_err(|e| (-32000, e.to_string()))?
+            else {
+                return Ok(None);
+            };
+            let last_epoch = node_c.provider().get_sponsor_epoch(&sponsor_id).unwrap_or(0);
+            let current_epoch =
+                node_c.latest_height().saturating_add(1) / node_c.sponsor_epoch_blocks();
+            let effective_epoch_spent =
+                crate::scheduler::effective_sponsor_epoch_spent(&budget, last_epoch, current_epoch);
+            Ok(Some(json!({
                 "sponsor_id": hex::encode(budget.sponsor_id),
                 "remaining_budget": budget.remaining_budget.to_string(),
                 "max_fee_per_tx": budget.max_fee_per_tx.to_string(),
@@ -2000,8 +2008,14 @@ async fn handle_http_route(
                 "epoch_spent": effective_epoch_spent.to_string(),
                 "current_epoch": current_epoch,
                 "last_epoch": last_epoch,
-            }),
-        );
+            })))
+        })
+        .await
+        {
+            Ok(Some(v)) => json_response(StatusCode::OK, v),
+            Ok(None) => json_response(StatusCode::NOT_FOUND, json!({ "error": "sponsor not found" })),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
     }
 
     if method == Method::GET && path == "/supply" {
@@ -2029,6 +2043,9 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path.starts_with("/custody/") {
+        if ensure_rpc_ready(&node, &policy).is_err() {
+            return rest_quorum_not_ready();
+        }
         let rest = &path["/custody/".len()..];
         let (addr_str, maybe_bucket) = match rest.split_once("/bucket/") {
             Some((a, b)) => (a, Some(b)),
@@ -2043,11 +2060,11 @@ async fn handle_http_route(
                 Ok(b) => b,
                 Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
             };
-            let h = node.latest_height();
-            return match node.get_custody_bucket(&addr, &bucket_id) {
-                Ok(Some(b)) => json_response(
-                    StatusCode::OK,
-                    json!({
+            let node_c = node.clone();
+            return match run_blocking_rpc(&policy, move || {
+                let h = node_c.latest_height();
+                match node_c.get_custody_bucket(&addr, &bucket_id) {
+                    Ok(Some(b)) => Ok(json!({
                         "contract": addr.to_bech32m(),
                         "bucket_id": hex::encode(b.bucket_id),
                         "exists": true,
@@ -2062,46 +2079,53 @@ async fn handle_http_route(
                         "state": format!("{:?}", b.state),
                         "effective_state": format!("{:?}", b.effective_state(h)),
                         "height": h,
-                    }),
-                ),
-                Ok(None) => json_response(
-                    StatusCode::OK,
-                    json!({
+                    })),
+                    Ok(None) => Ok(json!({
                         "contract": addr.to_bech32m(),
                         "bucket_id": hex::encode(bucket_id),
                         "exists": false,
                         "height": h,
-                    }),
-                ),
-                Err(e) => json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": e.to_string() }),
-                ),
+                    })),
+                    Err(e) => Err((-32000, e.to_string())),
+                }
+            })
+            .await
+            {
+                Ok(v) => json_response(StatusCode::OK, v),
+                Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
             };
         }
-        let h = node.latest_height();
-        let params = node.active_protocol_params(h.saturating_add(1));
-        return match node.get_custody_state(&addr) {
-            Ok(opt) => {
-                let cs = opt.unwrap_or_default();
-                json_response(
-                    StatusCode::OK,
-                    json!({
-                        "contract": addr.to_bech32m(),
-                        "custody_balance": cs.custody_balance.to_string(),
-                        "reserved_total": cs.reserved_total.to_string(),
-                        "free_balance": cs.free_balance().unwrap_or(0).to_string(),
-                        "active_bucket_count": cs.active_bucket_count,
-                        "immutable_vesting": fort_state::is_fip101_vesting_contract(&addr),
-                        "fip115_active": params.allow_fip115_custody,
-                        "height": h,
-                    }),
-                )
+        let node_c = node.clone();
+        return match run_blocking_rpc(&policy, move || {
+            let h = node_c.latest_height();
+            let params = node_c.active_protocol_params(h.saturating_add(1));
+            let immutable_vesting = fort_state::is_fip101_vesting_contract(&addr);
+            let mut cs = node_c
+                .get_custody_state(&addr)
+                .map_err(|e| (-32000, e.to_string()))?
+                .unwrap_or_default();
+            if cs.custody_balance == 0 && !immutable_vesting {
+                if let Ok(Some(acct)) = node_c.provider().get_account(&addr) {
+                    if acct.code_hash.is_some() && acct.balance > 0 {
+                        cs.custody_balance = acct.balance;
+                    }
+                }
             }
-            Err(e) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "error": e.to_string() }),
-            ),
+            Ok(json!({
+                "contract": addr.to_bech32m(),
+                "custody_balance": cs.custody_balance.to_string(),
+                "reserved_total": cs.reserved_total.to_string(),
+                "free_balance": cs.free_balance().unwrap_or(0).to_string(),
+                "active_bucket_count": cs.active_bucket_count,
+                "immutable_vesting": immutable_vesting,
+                "fip115_active": params.allow_fip115_custody,
+                "height": h,
+            }))
+        })
+        .await
+        {
+            Ok(v) => json_response(StatusCode::OK, v),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
         };
     }
 
@@ -3486,10 +3510,10 @@ async fn submit_or_relay_tx(
         node.notify_relayed_pending_tx(hash);
         return Ok((hash, true));
     }
-    {
+    let wire_bytes = {
         let node_c = node.clone();
         let env_c = env.clone();
-        run_blocking_rpc(policy, move || {
+        let wb = run_blocking_rpc(policy, move || {
             node_c
                 .validate_tx_for_admission(&env_c)
                 .map_err(|e| (-32000, e.to_string()))
@@ -3499,12 +3523,13 @@ async fn submit_or_relay_tx(
         node.preflight_attached_value_call(&env)
             .await
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    }
+        wb
+    };
     let env_for_p2p = policy.p2p_handle.as_ref().map(|_| env.clone());
     let node_c = node.clone();
     let res = run_blocking_rpc(policy, move || {
         node_c
-            .submit_tx(env)
+            .submit_tx_prevalidated(env, wire_bytes)
             .map(|h| (h, false))
             .map_err(|e| (-32000, e.to_string()))
     })
@@ -3571,63 +3596,84 @@ async fn dispatch_json_rpc(
         "fort_getSupply" => Ok(build_supply_value(node)),
 
         "fort_getSponsorBudget" => {
+            ensure_rpc_ready(node, policy)?;
             let id_str = param_at(&params, "sponsor_id", 0)
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| (-32602, "missing sponsor_id".to_string()))?;
             let sponsor_id = parse_hash32(id_str).map_err(|e| (-32602, e))?;
-            let budget = node
-                .provider()
-                .get_sponsor_budget(&sponsor_id)
-                .map_err(|e| (-32000, e.to_string()))?;
-            match budget {
-                Some(b) => {
-                    let last_epoch = node.provider().get_sponsor_epoch(&sponsor_id).unwrap_or(0);
-                    let current_epoch =
-                        node.latest_height().saturating_add(1) / node.sponsor_epoch_blocks();
-                    let effective_epoch_spent = crate::scheduler::effective_sponsor_epoch_spent(
-                        &b,
-                        last_epoch,
-                        current_epoch,
-                    );
-                    Ok(json!({
-                        "sponsor_id": hex::encode(b.sponsor_id),
-                        "remaining_budget": b.remaining_budget.to_string(),
-                        "max_fee_per_tx": b.max_fee_per_tx.to_string(),
-                        "max_spend_per_epoch": b.max_spend_per_epoch.to_string(),
-                        "epoch_spent": effective_epoch_spent.to_string(),
-                        "current_epoch": current_epoch,
-                        "last_epoch": last_epoch,
-                    }))
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || {
+                let budget = node_c
+                    .provider()
+                    .get_sponsor_budget(&sponsor_id)
+                    .map_err(|e| (-32000, e.to_string()))?;
+                match budget {
+                    Some(b) => {
+                        let last_epoch =
+                            node_c.provider().get_sponsor_epoch(&sponsor_id).unwrap_or(0);
+                        let current_epoch = node_c.latest_height().saturating_add(1)
+                            / node_c.sponsor_epoch_blocks();
+                        let effective_epoch_spent =
+                            crate::scheduler::effective_sponsor_epoch_spent(
+                                &b,
+                                last_epoch,
+                                current_epoch,
+                            );
+                        Ok(json!({
+                            "sponsor_id": hex::encode(b.sponsor_id),
+                            "remaining_budget": b.remaining_budget.to_string(),
+                            "max_fee_per_tx": b.max_fee_per_tx.to_string(),
+                            "max_spend_per_epoch": b.max_spend_per_epoch.to_string(),
+                            "epoch_spent": effective_epoch_spent.to_string(),
+                            "current_epoch": current_epoch,
+                            "last_epoch": last_epoch,
+                        }))
+                    }
+                    None => Ok(Value::Null),
                 }
-                None => Ok(Value::Null),
-            }
+            })
+            .await
         }
 
         "fort_getCustodyInfo" => {
+            ensure_rpc_ready(node, policy)?;
             let addr_str = param_at(&params, "address", 0)
                 .or_else(|| params.get("contract"))
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| (-32602, "missing contract address".to_string()))?;
             let addr = parse_address_flexible(addr_str).map_err(|e| (-32602, e))?;
-            let h = node.latest_height();
-            let active_params = node.active_protocol_params(h.saturating_add(1));
-            let cs = node
-                .get_custody_state(&addr)
-                .map_err(|e| (-32000, e.to_string()))?
-                .unwrap_or_default();
-            Ok(json!({
-                "contract": addr.to_bech32m(),
-                "custody_balance": cs.custody_balance.to_string(),
-                "reserved_total": cs.reserved_total.to_string(),
-                "free_balance": cs.free_balance().unwrap_or(0).to_string(),
-                "active_bucket_count": cs.active_bucket_count,
-                "immutable_vesting": fort_state::is_fip101_vesting_contract(&addr),
-                "fip115_active": active_params.allow_fip115_custody,
-                "height": h,
-            }))
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || {
+                let h = node_c.latest_height();
+                let active_params = node_c.active_protocol_params(h.saturating_add(1));
+                let immutable_vesting = fort_state::is_fip101_vesting_contract(&addr);
+                let mut cs = node_c
+                    .get_custody_state(&addr)
+                    .map_err(|e| (-32000, e.to_string()))?
+                    .unwrap_or_default();
+                if cs.custody_balance == 0 && !immutable_vesting {
+                    if let Ok(Some(acct)) = node_c.provider().get_account(&addr) {
+                        if acct.code_hash.is_some() && acct.balance > 0 {
+                            cs.custody_balance = acct.balance;
+                        }
+                    }
+                }
+                Ok(json!({
+                    "contract": addr.to_bech32m(),
+                    "custody_balance": cs.custody_balance.to_string(),
+                    "reserved_total": cs.reserved_total.to_string(),
+                    "free_balance": cs.free_balance().unwrap_or(0).to_string(),
+                    "active_bucket_count": cs.active_bucket_count,
+                    "immutable_vesting": immutable_vesting,
+                    "fip115_active": active_params.allow_fip115_custody,
+                    "height": h,
+                }))
+            })
+            .await
         }
 
         "fort_getBucket" => {
+            ensure_rpc_ready(node, policy)?;
             let addr_str = param_at(&params, "address", 0)
                 .or_else(|| params.get("contract"))
                 .and_then(|v| v.as_str())
@@ -3638,34 +3684,38 @@ async fn dispatch_json_rpc(
                 .ok_or_else(|| (-32602, "missing bucket_id".to_string()))?;
             let addr = parse_address_flexible(addr_str).map_err(|e| (-32602, e))?;
             let bucket_id = parse_hash32(bucket_str).map_err(|e| (-32602, e))?;
-            let h = node.latest_height();
-            match node
-                .get_custody_bucket(&addr, &bucket_id)
-                .map_err(|e| (-32000, e.to_string()))?
-            {
-                Some(b) => Ok(json!({
-                    "contract": addr.to_bech32m(),
-                    "bucket_id": hex::encode(b.bucket_id),
-                    "exists": true,
-                    "epoch": b.epoch,
-                    "owner_id": hex::encode(b.owner_id),
-                    "beneficiary_id": hex::encode(b.beneficiary_id),
-                    "balance": b.balance.to_string(),
-                    "encumbered_balance": b.encumbered_balance.to_string(),
-                    "unencumbered_balance": b.unencumbered_balance().unwrap_or(0).to_string(),
-                    "acceptance_expiry": b.acceptance_expiry,
-                    "final_reclaim_height": b.final_reclaim_height,
-                    "state": format!("{:?}", b.state),
-                    "effective_state": format!("{:?}", b.effective_state(h)),
-                    "height": h,
-                })),
-                None => Ok(json!({
-                    "contract": addr.to_bech32m(),
-                    "bucket_id": hex::encode(bucket_id),
-                    "exists": false,
-                    "height": h,
-                })),
-            }
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || {
+                let h = node_c.latest_height();
+                match node_c
+                    .get_custody_bucket(&addr, &bucket_id)
+                    .map_err(|e| (-32000, e.to_string()))?
+                {
+                    Some(b) => Ok(json!({
+                        "contract": addr.to_bech32m(),
+                        "bucket_id": hex::encode(b.bucket_id),
+                        "exists": true,
+                        "epoch": b.epoch,
+                        "owner_id": hex::encode(b.owner_id),
+                        "beneficiary_id": hex::encode(b.beneficiary_id),
+                        "balance": b.balance.to_string(),
+                        "encumbered_balance": b.encumbered_balance.to_string(),
+                        "unencumbered_balance": b.unencumbered_balance().unwrap_or(0).to_string(),
+                        "acceptance_expiry": b.acceptance_expiry,
+                        "final_reclaim_height": b.final_reclaim_height,
+                        "state": format!("{:?}", b.state),
+                        "effective_state": format!("{:?}", b.effective_state(h)),
+                        "height": h,
+                    })),
+                    None => Ok(json!({
+                        "contract": addr.to_bech32m(),
+                        "bucket_id": hex::encode(bucket_id),
+                        "exists": false,
+                        "height": h,
+                    })),
+                }
+            })
+            .await
         }
 
         "fort_gasPrice" => {

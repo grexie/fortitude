@@ -26,6 +26,22 @@ fn copy_fuel(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(32).saturating_mul(16)
 }
 
+#[inline]
+fn guard_fixed_slice(
+    store: &mut wasmtime::StoreContextMut<'_, WorkerState>,
+    raw: &[u8],
+    label: &str,
+) -> wasmtime::Result<()> {
+    if raw.len() > 64 {
+        let _ = consume_host_fuel(store, copy_fuel(raw.len()));
+        return Err(wasmtime::Error::msg(format!(
+            "{label} length {} exceeds host fixed-argument cap (64 bytes)",
+            raw.len()
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ComponentType, Lift, Lower)]
 #[component(enum)]
 #[repr(u8)]
@@ -314,6 +330,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         "burn-custody",
         |mut store, (value_le,): (Vec<u8>,)| -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &value_le, "value-le")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let value = match parse_u128_le(&value_le, "value-le") {
                 Ok(v) => v,
@@ -343,6 +360,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         )|
          -> wasmtime::Result<(Result<u64, String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&mut store, &owner_id, "owner-id")?;
+            guard_fixed_slice(&mut store, &beneficiary_id, "beneficiary-id")?;
+            guard_fixed_slice(&mut store, &amount_le, "amount-le")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_RESERVE_NEW)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -380,6 +401,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         "get-bucket",
         |mut store, (bucket_id,): (Vec<u8>,)| -> wasmtime::Result<(Option<WitBucketInfo>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_READ)?;
             let Ok(bid) = parse_bytes32(&bucket_id, "bucket-id") else {
                 return Ok((None,));
@@ -415,6 +437,8 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
          (bucket_id, new_amount_le, new_acceptance_expiry): (Vec<u8>, Vec<u8>, Option<u64>)|
          -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&mut store, &new_amount_le, "new-amount-le")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_RESIZE_RECYCLE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -446,6 +470,8 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
          (bucket_id, add_encumbered_le, new_final_reclaim): (Vec<u8>, Vec<u8>, u64)|
          -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&mut store, &add_encumbered_le, "add-encumbered-le")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -477,6 +503,8 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
          (bucket_id, sub_encumbered_le): (Vec<u8>, Vec<u8>)|
          -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&mut store, &sub_encumbered_le, "sub-encumbered-le")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -502,6 +530,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         "expire-encumbrance",
         |mut store, (bucket_id,): (Vec<u8>,)| -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -713,11 +742,22 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store, (ops,): (Vec<WitRebalanceOp>,)| -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
             if ops.len() > MAX_REBALANCE_OPS {
-                consume_host_fuel(&mut store, FUEL_CUSTODY_REBALANCE_BASE)?;
+                let extra_bytes: usize = ops
+                    .iter()
+                    .map(|o| o.bucket_id.len().saturating_add(o.delta_le.len()))
+                    .sum();
+                consume_host_fuel(
+                    &mut store,
+                    FUEL_CUSTODY_REBALANCE_BASE.saturating_add(copy_fuel(extra_bytes)),
+                )?;
                 return Ok((Err(format!(
                     "rebalance-buckets-batch op count {} exceeds MAX_REBALANCE_OPS ({MAX_REBALANCE_OPS})",
                     ops.len()
                 )),));
+            }
+            for op in &ops {
+                guard_fixed_slice(&mut store, &op.bucket_id, "op.bucket-id")?;
+                guard_fixed_slice(&mut store, &op.delta_le, "op.delta-le")?;
             }
             let fuel = FUEL_CUSTODY_REBALANCE_BASE
                 .saturating_add((ops.len() as u64).saturating_mul(FUEL_CUSTODY_REBALANCE_PER_OP));
@@ -756,6 +796,7 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         "close-bucket",
         |mut store, (bucket_id,): (Vec<u8>,)| -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -785,6 +826,10 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         )|
          -> wasmtime::Result<(Result<u64, String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&mut store, &owner_id, "owner-id")?;
+            guard_fixed_slice(&mut store, &beneficiary_id, "beneficiary-id")?;
+            guard_fixed_slice(&mut store, &amount_le, "amount-le")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_RESIZE_RECYCLE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,

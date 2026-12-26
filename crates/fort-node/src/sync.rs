@@ -802,17 +802,19 @@ async fn handle_sync_req(
             .await
             .map_err(|e| anyhow!("tx validation task failed: {e}"))
             .and_then(|r| r);
-        if let Err(e) = val_res {
-            return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
-        }
+        let wire_bytes = match val_res {
+            Ok(wb) => wb,
+            Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+        };
         if let Err(e) = node.preflight_attached_value_call(&env).await {
             return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
         }
         let node_c = node.clone();
-        let submit_res = tokio::task::spawn_blocking(move || node_c.submit_tx(env))
-            .await
-            .map_err(|e| anyhow!("tx submit task failed: {e}"))
-            .and_then(|r| r);
+        let submit_res =
+            tokio::task::spawn_blocking(move || node_c.submit_tx_prevalidated(env, wire_bytes))
+                .await
+                .map_err(|e| anyhow!("tx submit task failed: {e}"))
+                .and_then(|r| r);
         return match submit_res {
             Ok(hash) => json_resp(StatusCode::ACCEPTED, json!({ "tx_hash": hex::encode(hash) })),
             Err(e) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),

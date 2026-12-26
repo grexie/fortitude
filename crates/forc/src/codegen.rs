@@ -4114,8 +4114,10 @@ impl<'a> Codegen<'a> {
             w.push_str("        (br $done)\n      ))\n");
         }
 
-        // 4. Auto-synthesized FRC-165 `supportsInterface(bytes4)` (`0x80ada41b`)
-        if !has_supports_iface {
+        // 4. Auto-synthesized FRC-165 `supportsInterface(bytes4)` (`0x80ada41b`).
+        // Proxy contracts (`fallback()` with no declared base interfaces) intentionally forward
+        // `supportsInterface` to their implementation rather than intercepting and returning false.
+        if !has_supports_iface && !(self.contract.fallback.is_some() && self.contract.bases.is_empty()) {
             let mut supported_ids: Vec<u32> = vec![0x80ada41b];
             for base in &self.contract.bases {
                 if let Some(iface) = self.unit.interfaces.iter().find(|i| &i.name == base) {

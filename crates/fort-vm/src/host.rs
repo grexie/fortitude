@@ -72,6 +72,9 @@ pub struct ContractCallState {
     pub v11_fip115: bool,
     /// Whether Protocol V12 (`v0.7.1`: contract code-copying & creator/copier-only init) is active.
     pub v12_clone_init: bool,
+    /// `true` only when the active execution frame is an authorized `0x00000000` (`init`) call
+    /// (top-level creator init or `clone-contract` / `init-cloned` copier init).
+    pub is_init_frame: bool,
     /// Handle to the active `FortVm` used to compile/instantiate nested `FIP-1967` delegate frames.
     pub vm_handle: Option<crate::FortVm>,
     /// Storage mode (`None`, `Kv`, or `Slots`) of the active call chain (`[VM-C02]`).
@@ -723,8 +726,29 @@ impl HostExtension for FortHostExtension {
                             return Ok((Err("VM handle unavailable for delegate-call".to_string()),));
                         };
 
+                        // Protocol V12: disallow re-entering reserved `init` (0x00000000) via
+                        // `delegate-call` from a non-init outer frame (protects FIP-1967 proxies
+                        // whose implementation relies on V12 creator/single-use init enforcement).
+                        let (is_v12, is_init_frame) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            (st.v12_clone_init, st.is_init_frame)
+                        };
+                        if is_v12
+                            && !is_init_frame
+                            && payload.len() >= 4
+                            && payload[..4] == fort_crypto::INIT_SELECTOR
+                        {
+                            return Ok((Err(
+                                "delegate-call cannot invoke reserved init opcode 0x00000000 outside an authorized init frame"
+                                    .to_string(),
+                            ),));
+                        }
+
                         // Enforce AccessScope check when running in a restricted parallel wave (`[VM-L01]`)
-                        // and resolve deployed implementation code from snapshot.
+                        // and resolve deployed implementation code from overlay/snapshot.
                         let (impl_code_hash, impl_component) = {
                             let st = store
                                 .data()
@@ -743,15 +767,14 @@ impl HostExtension for FortHostExtension {
                                     ),));
                                 }
                             }
-                            let snap = st.overlay.snapshot();
-                            let acct = match snap.get_account(&impl_addr) {
+                            let acct = match st.overlay.get_account_with_overlay(&impl_addr) {
                                 Ok(a) => a,
                                 Err(e) => return Ok((Err(format!("impl account lookup failed: {e}")),)),
                             };
                             let Some(code_hash) = acct.code_hash else {
                                 return Ok((Err("delegate-call target has no deployed code".to_string()),));
                             };
-                            let Some(code) = snap.get_code(&code_hash).ok().flatten() else {
+                            let Some(code) = st.overlay.snapshot().get_code(&code_hash).ok().flatten() else {
                                 return Ok((Err("delegate-call target code bytes missing".to_string()),));
                             };
                             (code_hash, code)
@@ -786,6 +809,7 @@ impl HostExtension for FortHostExtension {
                                 child_journal,
                                 depth + 1,
                                 caller_storage_mode,
+                                is_init_frame,
                             )
                             .await
                             .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
@@ -907,7 +931,7 @@ impl HostExtension for FortHostExtension {
                             return Ok((Err("VM handle unavailable for clone-contract".to_string()),));
                         };
 
-                        let (code_hash, code_bytes, new_addr, snap) = {
+                        let (code_hash, code_bytes, new_addr, existing, snap) = {
                             let st = store
                                 .data()
                                 .get_extension::<ContractCallState>()
@@ -940,10 +964,10 @@ impl HostExtension for FortHostExtension {
                             if existing.code_hash.is_some() {
                                 return Ok((Err("cloned contract address already deployed".to_string()),));
                             }
-                            (code_hash, code_bytes, new_addr, st.overlay.snapshot().clone())
+                            (code_hash, code_bytes, new_addr, existing, st.overlay.snapshot_with_clones())
                         };
 
-                        let mut new_acct = fort_state::Account::default();
+                        let mut new_acct = existing;
                         new_acct.code_hash = Some(code_hash);
                         let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&new_addr);
 
@@ -980,7 +1004,7 @@ impl HostExtension for FortHostExtension {
                             attached_value_commitment: [0u8; 32],
                             disclosed_value: None,
                         };
-                        let (res, maybe_batch, child_fuel_used, child_oof) = vm
+                        let (res, maybe_batch, child_events, child_fuel_used, child_oof) = vm
                             .execute_cloned_init_frame(
                                 code_hash,
                                 &code_bytes,
@@ -1002,14 +1026,21 @@ impl HostExtension for FortHostExtension {
 
                         match (res, maybe_batch) {
                             (Ok(_), Some(child_batch)) => {
-                                let st = store
-                                    .data_mut()
-                                    .get_extension_mut::<ContractCallState>()
-                                    .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
-                                st.overlay.insert_cloned_account(new_addr, new_acct);
-                                st.overlay.merge_child_clone_batch(child_batch);
-                                // Init succeeded atomically as copying contract -> unlocked!
-                                st.overlay.insert_extra_storage(sys_addr, sys_key, None);
+                                {
+                                    let st = store
+                                        .data_mut()
+                                        .get_extension_mut::<ContractCallState>()
+                                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                                    st.overlay.insert_cloned_account(new_addr, new_acct);
+                                    st.overlay.merge_child_clone_batch(child_batch);
+                                    // Init succeeded atomically as copying contract -> unlocked!
+                                    st.overlay.insert_extra_storage(sys_addr, sys_key, None);
+                                }
+                                if !child_events.is_empty() {
+                                    if let Some(j) = store.data_mut().get_extension_mut::<slots::Journal>() {
+                                        j.merge_child_events(child_events);
+                                    }
+                                }
                                 Ok((Ok(new_addr.0.to_vec()),))
                             }
                             (Err(msg), _) => Ok((Err(msg),)),
@@ -1106,7 +1137,7 @@ impl HostExtension for FortHostExtension {
                             let Some(code_bytes) = st.overlay.snapshot().get_code(&code_hash).ok().flatten() else {
                                 return Ok((Err("cloned contract code bytes missing".to_string()),));
                             };
-                            (code_hash, code_bytes, st.overlay.snapshot().clone())
+                            (code_hash, code_bytes, st.overlay.snapshot_with_clones())
                         };
 
                         let remaining_fuel = store.get_fuel().unwrap_or(0);
@@ -1119,7 +1150,7 @@ impl HostExtension for FortHostExtension {
                             attached_value_commitment: [0u8; 32],
                             disclosed_value: None,
                         };
-                        let (res, maybe_batch, child_fuel_used, child_oof) = vm
+                        let (res, maybe_batch, child_events, child_fuel_used, child_oof) = vm
                             .execute_cloned_init_frame(
                                 code_hash,
                                 &code_bytes,
@@ -1141,12 +1172,19 @@ impl HostExtension for FortHostExtension {
 
                         match (res, maybe_batch) {
                             (Ok(out), Some(child_batch)) => {
-                                let st = store
-                                    .data_mut()
-                                    .get_extension_mut::<ContractCallState>()
-                                    .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
-                                st.overlay.merge_child_clone_batch(child_batch);
-                                st.overlay.insert_extra_storage(sys_addr, sys_key, None);
+                                {
+                                    let st = store
+                                        .data_mut()
+                                        .get_extension_mut::<ContractCallState>()
+                                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                                    st.overlay.merge_child_clone_batch(child_batch);
+                                    st.overlay.insert_extra_storage(sys_addr, sys_key, None);
+                                }
+                                if !child_events.is_empty() {
+                                    if let Some(j) = store.data_mut().get_extension_mut::<slots::Journal>() {
+                                        j.merge_child_events(child_events);
+                                    }
+                                }
                                 Ok((Ok(out),))
                             }
                             (Err(msg), _) => Ok((Err(msg),)),

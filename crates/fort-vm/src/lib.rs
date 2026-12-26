@@ -485,6 +485,7 @@ impl FortVm {
         journal: Option<slots::Journal>,
         delegate_depth: u8,
         caller_storage_mode: StorageMode,
+        is_init_frame: bool,
     ) -> Result<(
         std::result::Result<Vec<u8>, String>,
         TxOverlay,
@@ -554,6 +555,7 @@ impl FortVm {
             v9_fip114_l2: self.v9_fip114_l2,
             v11_fip115: self.v11_fip115,
             v12_clone_init: self.v12_clone_init,
+            is_init_frame,
             vm_handle: Some(vm_clone),
             storage_mode: child_storage_mode,
         });
@@ -672,12 +674,17 @@ impl FortVm {
     ) -> Result<(
         std::result::Result<Vec<u8>, String>,
         Option<StateWriteBatch>,
+        Vec<Vec<u8>>,
         u64,
         bool,
     )> {
         let cached = self.compile_and_cache(code_hash, component_bytes)?;
         let child_addr = child_ctx.contract_address;
-        let child_overlay = TxOverlay::new(child_addr, snapshot.clone());
+        // Disable mutating FIP-115 custody/payout inside isolated cloned-init frames so child
+        // custody/notes can never be silently dropped on parent merge (`TxOverlay::new` already
+        // sets `payout_budget = 0`).
+        let child_overlay = TxOverlay::new(child_addr, snapshot.clone())
+            .with_fip115_context(0, false);
         let vm_clone = self.clone();
         let mut store = self
             .supervisor
@@ -690,6 +697,7 @@ impl FortVm {
                     v9_fip114_l2: self.v9_fip114_l2,
                     v11_fip115: self.v11_fip115,
                     v12_clone_init: self.v12_clone_init,
+                    is_init_frame: true,
                     vm_handle: Some(vm_clone),
                     storage_mode: cached.storage_mode,
                 });
@@ -714,7 +722,7 @@ impl FortVm {
                     || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
                     || msg.contains("all fuel consumed")
                     || msg.contains("OutOfFuel");
-                return Ok((Err(format!("cloned init trapped: {err}")), None, fuel_used, is_oof));
+                return Ok((Err(format!("cloned init trapped: {err}")), None, vec![], fuel_used, is_oof));
             }
         };
 
@@ -741,6 +749,11 @@ impl FortVm {
         let fuel_used = gas_limit.saturating_sub(store.get_fuel().unwrap_or(0));
         match exec_res {
             Ok(Ok(out)) if out.len() <= MAX_RETURN_DATA_BYTES => {
+                let child_events = store
+                    .data()
+                    .get_extension::<slots::Journal>()
+                    .map(|j| j.events.clone())
+                    .unwrap_or_default();
                 let overlay = std::mem::replace(
                     &mut store
                         .data_mut()
@@ -750,7 +763,7 @@ impl FortVm {
                     TxOverlay::new(child_addr, snapshot),
                 );
                 let commit = overlay.into_write_batch_with_custody();
-                Ok((Ok(out), Some(commit.batch), fuel_used, false))
+                Ok((Ok(out), Some(commit.batch), child_events, fuel_used, false))
             }
             Ok(Ok(out)) => Ok((
                 Err(format!(
@@ -759,16 +772,17 @@ impl FortVm {
                     MAX_RETURN_DATA_BYTES
                 )),
                 None,
+                vec![],
                 fuel_used,
                 false,
             )),
-            Ok(Err(reason)) => Ok((Err(reason), None, fuel_used, false)),
+            Ok(Err(reason)) => Ok((Err(reason), None, vec![], fuel_used, false)),
             Err(err) => {
                 let is_oof = store.data().out_of_fuel
                     || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
                     || err.to_string().contains("all fuel consumed")
                     || err.to_string().contains("OutOfFuel");
-                Ok((Err(format!("cloned init trapped: {err}")), None, fuel_used, is_oof))
+                Ok((Err(format!("cloned init trapped: {err}")), None, vec![], fuel_used, is_oof))
             }
         }
     }
@@ -817,6 +831,7 @@ impl FortVm {
                     v9_fip114_l2: self.v9_fip114_l2,
                     v11_fip115: self.v11_fip115,
                     v12_clone_init: self.v12_clone_init,
+                    is_init_frame: payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR,
                     vm_handle: Some(vm_clone),
                     storage_mode,
                 });

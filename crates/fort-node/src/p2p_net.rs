@@ -2121,8 +2121,19 @@ async fn dispatch_inbound_message(
         P2pMessage::Tx { tx } => {
             let h = tx.tx_hash();
             if !inner.tx_dedup.lock().unwrap().contains(&h) {
-                if inner.node.submit_tx(tx).is_ok() {
-                    if inner.tx_dedup.lock().unwrap().insert_if_new(h) {
+                let node_c = inner.node.clone();
+                let tx_c = tx.clone();
+                let val_res = tokio::task::spawn_blocking(move || {
+                    node_c.validate_tx_for_admission(&tx_c)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                if let Some(wire_bytes) = val_res {
+                    if inner.node.preflight_attached_value_call(&tx).await.is_ok()
+                        && inner.node.submit_tx_prevalidated(tx, wire_bytes).is_ok()
+                        && inner.tx_dedup.lock().unwrap().insert_if_new(h)
+                    {
                         inner.broadcast_msg(
                             P2pMessage::TxInv { hashes: vec![h] },
                             false,
@@ -2182,7 +2193,19 @@ async fn dispatch_inbound_message(
         }
         P2pMessage::BlockTxn { txs, .. } => {
             for (_idx, tx) in txs.into_iter().take(256) {
-                let _ = inner.node.submit_tx(tx);
+                let node_c = inner.node.clone();
+                let tx_c = tx.clone();
+                let val_res = tokio::task::spawn_blocking(move || {
+                    node_c.validate_tx_for_admission(&tx_c)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                if let Some(wire_bytes) = val_res {
+                    if inner.node.preflight_attached_value_call(&tx).await.is_ok() {
+                        let _ = inner.node.submit_tx_prevalidated(tx, wire_bytes);
+                    }
+                }
             }
         }
         // [B-C03 / B-H08] Consensus plane messages strictly restricted to `PeerPlane::Validator`,

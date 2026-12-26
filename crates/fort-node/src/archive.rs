@@ -159,7 +159,7 @@ impl S3ArchiveConfig {
         let session_token = std::env::var("AWS_SESSION_TOKEN").ok().filter(|s| !s.is_empty());
         let endpoint_override = std::env::var("FORT_ARCHIVE_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
         let prefix =
-            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.5.1".into());
+            std::env::var("FORT_ARCHIVE_S3_PREFIX").unwrap_or_else(|_| "testnet-v0.6.0".into());
         Some(Self {
             bucket,
             region,
