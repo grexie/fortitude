@@ -567,18 +567,39 @@ impl CachedSnapshotRelay {
         let mut best: Option<(Address, ChunkedSnapshotManifest)> = None;
         for (peer_id, raw) in manifests {
             if raw.len() > 512 * 1024 {
+                tracing::warn!(
+                    peer = %peer_id.to_bech32m(),
+                    bytes = raw.len(),
+                    "CachedSnapshotRelay rejected oversized validator FORTSS01 manifest (>512 KiB)"
+                );
                 continue;
             }
-            if let Ok(m) = serde_json::from_slice::<ChunkedSnapshotManifest>(&raw) {
-                if m.height <= cur_cached_h {
-                    continue;
-                }
-                if m.verify(node.chain_id(), node.genesis_hash(), trusted_validators, min_quorum)
-                    .is_ok()
-                {
-                    if best.as_ref().is_none_or(|(_, b)| m.height > b.height) {
-                        best = Some((peer_id, m));
+            match serde_json::from_slice::<ChunkedSnapshotManifest>(&raw) {
+                Ok(m) => {
+                    if m.height <= cur_cached_h {
+                        continue;
                     }
+                    match m.verify(node.chain_id(), node.genesis_hash(), trusted_validators, min_quorum) {
+                        Ok(()) => {
+                            if best.as_ref().is_none_or(|(_, b)| m.height > b.height) {
+                                best = Some((peer_id, m));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                peer = %peer_id.to_bech32m(),
+                                height = m.height,
+                                "CachedSnapshotRelay rejected validator FORTSS01 manifest: {e}"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        peer = %peer_id.to_bech32m(),
+                        bytes = raw.len(),
+                        "CachedSnapshotRelay failed to parse validator FORTSS01 manifest JSON: {e}"
+                    );
                 }
             }
         }
@@ -694,26 +715,46 @@ pub async fn sync_chunked_snapshot_from_p2p(
 ) -> Result<ChunkedSnapshotManifest> {
     let raw_manifests = p2p.request_all_snapshot_manifests().await;
     let mut best: Option<(Address, ChunkedSnapshotManifest)> = None;
+    let mut reject_reasons: Vec<String> = Vec::new();
     for (peer_id, manifest_bytes) in raw_manifests {
-        let Ok(m) = serde_json::from_slice::<ChunkedSnapshotManifest>(&manifest_bytes) else {
-            continue;
+        let m = match serde_json::from_slice::<ChunkedSnapshotManifest>(&manifest_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                let reason = format!("{}: invalid manifest JSON ({e})", peer_id.to_bech32m());
+                tracing::warn!("FORTSS01 manifest rejected from {reason}");
+                reject_reasons.push(reason);
+                continue;
+            }
         };
-        if m.verify(
+        if let Err(e) = m.verify(
             node.chain_id(),
             node.genesis_hash(),
             trusted_validators,
             min_quorum,
-        )
-        .is_err()
-        {
+        ) {
+            let reason = format!(
+                "{}: manifest height={} verify failed ({e})",
+                peer_id.to_bech32m(),
+                m.height
+            );
+            tracing::warn!("FORTSS01 manifest rejected from {reason}");
+            reject_reasons.push(reason);
             continue;
         }
         if best.as_ref().map(|(_, cur)| m.height > cur.height).unwrap_or(true) {
             best = Some((peer_id, m));
         }
     }
-    let (primary_peer, manifest) = best
-        .ok_or_else(|| anyhow!("no connected P2P peer served a verified FORTSS01 snapshot manifest"))?;
+    let (primary_peer, manifest) = best.ok_or_else(|| {
+        if reject_reasons.is_empty() {
+            anyhow!("no connected P2P peer served a verified FORTSS01 snapshot manifest")
+        } else {
+            anyhow!(
+                "no connected P2P peer served a verified FORTSS01 snapshot manifest (rejections: {})",
+                reject_reasons.join("; ")
+            )
+        }
+    })?;
     ensure!(
         manifest.height > node.latest_height(),
         "remote snapshot height {} does not advance beyond local height {}",
@@ -1222,6 +1263,73 @@ mod tests {
         assert_eq!(cidx.last, Some(synced_m.height));
         assert_eq!(cidx.count, synced_m.height);
 
+        // [V072-H1] Now verify a non-validator sentry (`CachedSnapshotRelay`) relays the verbatim
+        // validator-signed FORTSS01 snapshot to an external PublicFollower connected ONLY to the sentry!
+        let sentry_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let sentry_node = make_bft_node(sentry_kp, roster.clone(), Some(&dir.join("sentry.sqlite")));
+        let mut sentry_cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+        sentry_cfg.validator_allowlist = Some(roster.clone());
+        sentry_cfg.allow_public_followers = true;
+        sentry_cfg.serve_history = true;
+        sentry_cfg.max_per_ip = 64;
+        let sentry_p2p = P2pHandle::start(sentry_node.clone(), sentry_cfg).await.unwrap();
+        let relay = CachedSnapshotRelay::new();
+        sentry_p2p.attach_snapshot_responder(relay.clone());
+        let sentry_addr = sentry_p2p.local_addr().to_string();
+        let sentry_p2p_c = sentry_p2p.clone();
+        let val0_addr = addrs[0].clone();
+        tokio::spawn(async move {
+            let _ = sentry_p2p_c.connect_peer(val0_addr).await;
+        });
+        for _ in 0..60 {
+            if sentry_p2p.validator_peer_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(sentry_p2p.validator_peer_count() >= 1);
+        let relayed_h = relay
+            .refresh_from_p2p(&sentry_node, &sentry_p2p, Some(&roster), 3)
+            .await
+            .unwrap()
+            .expect("sentry CachedSnapshotRelay must cache validator-signed FORTSS01 snapshot");
+        assert!(relayed_h >= 3);
+
+        // External observer/RPC connects ONLY to the sentry (both classify each other as PublicFollower!)
+        let ext_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let ext_node = make_bft_node(ext_kp, roster.clone(), Some(&dir.join("ext.sqlite")));
+        let mut ext_cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+        ext_cfg.validator_allowlist = Some(roster.clone());
+        ext_cfg.allow_public_followers = true;
+        ext_cfg.max_per_ip = 64;
+        let ext_p2p = P2pHandle::start(ext_node.clone(), ext_cfg).await.unwrap();
+        let ext_p2p_c = ext_p2p.clone();
+        tokio::spawn(async move {
+            let _ = ext_p2p_c.connect_peer(sentry_addr).await;
+        });
+        for _ in 0..60 {
+            if ext_p2p.peer_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(ext_p2p.validator_peer_count(), 0);
+        assert_eq!(ext_p2p.peer_count(), 1);
+        let ext_m = sync_chunked_snapshot_from_p2p(
+            &ext_node,
+            &ext_p2p,
+            Some(&roster),
+            3,
+            Some(&dir.join("ext_staging")),
+        )
+        .await
+        .expect("external PublicFollower must cold-sync FORTSS01 snapshot through sentry relay");
+        assert_eq!(ext_m.height, relayed_h);
+        assert_eq!(ext_node.latest_height(), relayed_h);
+        assert_eq!(ext_node.state_roots().unwrap(), ext_m.roots);
+
+        ext_p2p.shutdown();
+        sentry_p2p.shutdown();
         cold_p2p.shutdown();
         for r in runners {
             r.shutdown().await;

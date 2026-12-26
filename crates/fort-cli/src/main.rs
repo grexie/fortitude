@@ -1185,7 +1185,7 @@ async fn main() -> Result<()> {
             };
 
             // Parse peer list for quorum state-sync bootstrap and/or upstream tx relay.
-            let peers: Vec<String> = bootstrap_peers
+            let mut peers: Vec<String> = bootstrap_peers
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1268,6 +1268,8 @@ async fn main() -> Result<()> {
             }
 
             let started_empty = node.latest_height() == 0;
+            let has_p2p_fallback =
+                is_bft && (!p2p_static_list.is_empty() || !p2p_seed_list.is_empty());
             if !peers.is_empty() {
                 // Expose `/healthz` (200) and `/readyz` (503) on the RPC port while waiting on HTTP bootstrap quorum (`[NEW-M1]`).
                 let bootstrap_probe = if role_norm == "rpc" || role_norm == "full" {
@@ -1284,6 +1286,7 @@ async fn main() -> Result<()> {
                     trusted_opt.as_ref().map(|v| v.len()).unwrap_or(0),
                     s3_archive_cfg.is_some(),
                 );
+                let max_http_attempts = if has_p2p_fallback { 3u32 } else { 30u32 };
                 let mut attempts = 0u32;
                 let boot_res = loop {
                     match bootstrap_from_quorum_with_archive(
@@ -1296,26 +1299,45 @@ async fn main() -> Result<()> {
                     .await
                     {
                         Ok(c) => break Ok(c),
-                        Err(e) if attempts < 30 => {
-                            attempts += 1;
-                            tracing::warn!(
-                                attempt = attempts,
-                                "Waiting for root consensus peer(s) to become ready: {e}"
-                            );
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        Err(e) => {
+                            let err_str = format!("{e:#}");
+                            let is_404 = err_str.contains("404");
+                            if has_p2p_fallback && (is_404 || attempts >= max_http_attempts) {
+                                tracing::warn!(
+                                    "HTTP --bootstrap-peers did not serve /sync/checkpoint ({err_str}); falling back to ML-KEM-768 P2P FORTSS01 snapshot sync (`[V072-M1]`)"
+                                );
+                                break Err(e);
+                            }
+                            if attempts < max_http_attempts {
+                                attempts += 1;
+                                tracing::warn!(
+                                    attempt = attempts,
+                                    "Waiting for root consensus peer(s) to become ready: {e}"
+                                );
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            } else {
+                                break Err(e);
+                            }
                         }
-                        Err(e) => break Err(e),
                     }
                 };
                 if let Some(probe) = bootstrap_probe {
                     probe.shutdown().await;
                 }
-                let ckpt = boot_res?;
-                tracing::info!(
-                    "Quorum state-sync complete at height={} state_root={}",
-                    ckpt.height,
-                    hex::encode(ckpt.roots.state_root)
-                );
+                match boot_res {
+                    Ok(ckpt) => {
+                        tracing::info!(
+                            "Quorum state-sync complete at height={} state_root={}",
+                            ckpt.height,
+                            hex::encode(ckpt.roots.state_root)
+                        );
+                    }
+                    Err(_) if has_p2p_fallback => {
+                        // Switch cleanly to P2P follower mode so P2P listener + FORTSS01 cold-sync run!
+                        peers.clear();
+                    }
+                    Err(e) => return Err(e),
+                }
             } else if !hydrate_peers.is_empty() && node.latest_height() == 0 {
                 // One-shot zero-reset leader hydration onto fresh durable EFS storage (`[A01]`).
                 tracing::info!(
@@ -1852,6 +1874,7 @@ async fn main() -> Result<()> {
 
             // Zero-S3 P2P cold-join, continuous backfill & quorum-readiness liveness for BFT RPCs and observers (`[D-HIGH-01]`, `[NEW-M2]`):
             let mut p2p_follower_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let mut sentry_relay_handle: Option<tokio::task::JoinHandle<()>> = None;
             if is_bft && (role_norm == "rpc" || role_norm == "observer") && peers.is_empty() {
                 if let Some(ref p2p_h) = p2p_handle {
                     let n_c = node.clone();
@@ -1863,7 +1886,54 @@ async fn main() -> Result<()> {
                         min_quorum.max(1)
                     };
                     let staging = archive_cache_dir.clone();
-                    let relay_opt = sentry_snapshot_relay.clone();
+
+                    // Dedicated non-blocking background loop for `CachedSnapshotRelay` (`[V072-H1]`):
+                    // Completely decoupled from historical `FORTAR01` backfill so public seeds populate
+                    // and serve validator-signed `FORTSS01` snapshots within seconds of startup!
+                    if let Some(relay) = sentry_snapshot_relay.clone() {
+                        let n_rel = n_c.clone();
+                        let p_rel = p_c.clone();
+                        let tv_rel = tv_c.clone();
+                        sentry_relay_handle = Some(tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+                            let mut ticks = 0u64;
+                            loop {
+                                ticker.tick().await;
+                                ticks = ticks.wrapping_add(1);
+                                if p_rel.validator_peer_count() == 0 {
+                                    continue;
+                                }
+                                let cached_h = relay.latest_height();
+                                if cached_h > 0 && ticks % 10 != 1 {
+                                    continue;
+                                }
+                                match relay
+                                    .refresh_from_p2p(&n_rel, &p_rel, tv_rel.as_deref(), q_min)
+                                    .await
+                                {
+                                    Ok(Some(sh)) => {
+                                        tracing::info!(
+                                            height = sh,
+                                            "Refreshed verbatim validator-signed FORTSS01 snapshot cache on sentry/seed"
+                                        );
+                                    }
+                                    Ok(None) if cached_h == 0 && ticks % 5 == 1 => {
+                                        tracing::warn!(
+                                            validator_peers = p_rel.validator_peer_count(),
+                                            "Sentry FORTSS01 snapshot relay still empty (no verified manifest returned yet)"
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        tracing::warn!("Sentry FORTSS01 snapshot cache refresh failed: {e}");
+                                    }
+                                }
+                            }
+                        }));
+                    }
+
+                    let backfill_in_flight =
+                        Arc::new(std::sync::atomic::AtomicBool::new(false));
                     p2p_follower_handle = Some(tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(Duration::from_millis(500));
                         let mut tick_count = 0u64;
@@ -1872,35 +1942,6 @@ async fn main() -> Result<()> {
                             tick_count = tick_count.wrapping_add(1);
                             if p_c.peer_count() == 0 {
                                 continue;
-                            }
-                            if let Some(ref relay) = relay_opt {
-                                let cached_h = relay.latest_height();
-                                if (cached_h == 0 && tick_count % 4 == 1)
-                                    || (cached_h > 0 && tick_count % 60 == 1)
-                                {
-                                    // Refresh asynchronously off the sync loop so snapshot downloads never stall block/cert sync!
-                                    let relay_c = relay.clone();
-                                    let n_snap = n_c.clone();
-                                    let p_snap = p_c.clone();
-                                    let tv_snap = tv_c.clone();
-                                    tokio::spawn(async move {
-                                        match relay_c
-                                            .refresh_from_p2p(&n_snap, &p_snap, tv_snap.as_deref(), q_min)
-                                            .await
-                                        {
-                                            Ok(Some(sh)) => {
-                                                tracing::info!(
-                                                    height = sh,
-                                                    "Refreshed verbatim validator-signed FORTSS01 snapshot cache on sentry/seed"
-                                                );
-                                            }
-                                            Ok(None) => {}
-                                            Err(e) => {
-                                                tracing::warn!("Sentry FORTSS01 snapshot cache refresh failed: {e}");
-                                            }
-                                        }
-                                    });
-                                }
                             }
                             if n_c.latest_height() == 0 {
                                 let started = std::time::Instant::now();
@@ -1921,13 +1962,41 @@ async fn main() -> Result<()> {
                                             "Cold-synced FORTSS01 snapshot over P2P"
                                         );
                                         n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
-                                        let _ = fort_node::backfill_history_and_certs_from_p2p(
-                                            &n_c,
-                                            &p_c,
-                                            m.height,
-                                            m.block_hash,
-                                        )
-                                        .await;
+                                        // Spawn Block-1 history/certificate backfill asynchronously so tip sync never stalls (`[V072-H1]`)!
+                                        if backfill_in_flight
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                std::sync::atomic::Ordering::AcqRel,
+                                                std::sync::atomic::Ordering::Acquire,
+                                            )
+                                            .is_ok()
+                                        {
+                                            let n_bf = n_c.clone();
+                                            let p_bf = p_c.clone();
+                                            let bf_flag = backfill_in_flight.clone();
+                                            let h_bf = m.height;
+                                            let bh_bf = m.block_hash;
+                                            tokio::spawn(async move {
+                                                match fort_node::backfill_history_and_certs_from_p2p(
+                                                    &n_bf, &p_bf, h_bf, bh_bf,
+                                                )
+                                                .await
+                                                {
+                                                    Ok((blks, certs)) => {
+                                                        tracing::info!(
+                                                            blocks = blks,
+                                                            certs = certs,
+                                                            "Completed async P2P FORTAR01 history & certificate backfill to Block 1"
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        tracing::warn!("Async P2P FORTAR01 history backfill incomplete: {e}");
+                                                    }
+                                                }
+                                                bf_flag.store(false, std::sync::atomic::Ordering::Release);
+                                            });
+                                        }
                                         continue;
                                     }
                                     Err(e) if tick_count % 10 == 1 => {
@@ -1944,15 +2013,33 @@ async fn main() -> Result<()> {
                                 pulled_any = true;
                             }
                             let tip_h = n_c.latest_height();
-                            if tip_h > 0 && !n_c.is_history_complete() && (tick_count % 5 == 0) {
+                            if tip_h > 0
+                                && !n_c.is_history_complete()
+                                && (tick_count % 20 == 0)
+                                && !backfill_in_flight.load(std::sync::atomic::Ordering::Acquire)
+                            {
                                 if let Some(blk) = n_c.get_block(tip_h) {
-                                    let _ = fort_node::backfill_history_and_certs_from_p2p(
-                                        &n_c,
-                                        &p_c,
-                                        tip_h,
-                                        blk.header.block_hash(),
-                                    )
-                                    .await;
+                                    if backfill_in_flight
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            std::sync::atomic::Ordering::AcqRel,
+                                            std::sync::atomic::Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                    {
+                                        let n_bf = n_c.clone();
+                                        let p_bf = p_c.clone();
+                                        let bf_flag = backfill_in_flight.clone();
+                                        let bh_bf = blk.header.block_hash();
+                                        tokio::spawn(async move {
+                                            let _ = fort_node::backfill_history_and_certs_from_p2p(
+                                                &n_bf, &p_bf, tip_h, bh_bf,
+                                            )
+                                            .await;
+                                            bf_flag.store(false, std::sync::atomic::Ordering::Release);
+                                        });
+                                    }
                                 }
                             }
                             // Refresh BFT quorum readiness observation periodically even during idle slots!
@@ -2264,6 +2351,10 @@ async fn main() -> Result<()> {
             }
             if let Some(s) = sync_srv {
                 s.shutdown().await;
+            }
+            if let Some(h) = sentry_relay_handle {
+                h.abort();
+                let _ = h.await;
             }
             if let Some(h) = p2p_follower_handle {
                 h.abort();
