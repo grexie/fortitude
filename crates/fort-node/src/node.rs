@@ -380,6 +380,41 @@ impl FortNode {
         self.history.read().unwrap().excluded_validators.clone()
     }
 
+    /// Returns the persisted `FIP-104` `SupplySnapshot` (or deterministic genesis baseline pre-V11).
+    pub fn supply_snapshot(&self) -> crate::economics::SupplySnapshot {
+        self.provider
+            .get_chain_meta()
+            .ok()
+            .and_then(|m| m.supply_snapshot)
+            .map(crate::economics::SupplySnapshot::from)
+            .unwrap_or_else(|| crate::economics::SupplySnapshot::genesis_baseline(self.config.chain_id))
+    }
+
+    /// Computes the next `FIP-104` `(header.supply_root, ChainMeta.supply_snapshot)` for a block transition.
+    fn next_supply_commitment(
+        &self,
+        active_params: &ProtocolParams,
+        prev_meta: &ChainMeta,
+        base_fee_burned: u128,
+        priority_tips_paid: u128,
+    ) -> Result<(Option<[u8; 32]>, Option<fort_state::SupplyState>)> {
+        if !active_params.enable_fip104_supply_root() {
+            return Ok((None, prev_meta.supply_snapshot.clone()));
+        }
+        let prev = prev_meta
+            .supply_snapshot
+            .clone()
+            .map(crate::economics::SupplySnapshot::from)
+            .unwrap_or_else(|| crate::economics::SupplySnapshot::genesis_baseline(self.config.chain_id));
+        let next = prev.apply_block_transition(
+            self.config.chain_id,
+            base_fee_burned,
+            priority_tips_paid,
+        )?;
+        let root = next.supply_root();
+        Ok((Some(root), Some(fort_state::SupplyState::from(next))))
+    }
+
     pub fn latest_bft_qc(&self) -> Option<QuorumCertificate> {
         self.history.read().unwrap().latest_bft_qc.clone()
     }
@@ -1880,6 +1915,13 @@ impl FortNode {
             );
         }
 
+        if !active_params.enable_fip104_supply_root() {
+            ensure!(
+                block.header.supply_root.is_none(),
+                "pre-V11 delta block {expected_height} cannot carry FIP-104 supply_root"
+            );
+        }
+
         // Complete structural, count, gas, and root validation (`[NODE-H01]`)
         if block.txs.len() != block.witnesses.len() || block.txs.len() != block.receipts.len() {
             bail!(
@@ -2006,6 +2048,16 @@ impl FortNode {
             )
         };
         let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
+        let (expected_supply_root, next_supply_state) = self.next_supply_commitment(
+            &active_params,
+            &prev_meta,
+            exec_out.total_base_fee_burned,
+            exec_out.total_priority_tips,
+        )?;
+        ensure!(
+            block.header.supply_root == expected_supply_root,
+            "delta block {expected_height} FIP-104 supply_root mismatch"
+        );
         let mut next_excluded = prev_meta.excluded_validators.clone();
         for addr in &newly_excluded {
             if !next_excluded.contains(addr) {
@@ -2041,6 +2093,7 @@ impl FortNode {
                 cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors.clone(),
                 excluded_validators: next_excluded.clone(),
                 last_bft_qc_statement_hash: Some(qc.statement_hash()),
+                supply_snapshot: next_supply_state.clone(),
             });
             let expected_manifest = self
                 .provider
@@ -2074,6 +2127,7 @@ impl FortNode {
             cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
             excluded_validators: next_excluded.clone(),
             last_bft_qc_statement_hash: next_qc_stmt_hash,
+            supply_snapshot: next_supply_state,
         };
         batch.meta = Some(new_meta);
         if let Some((_, ref cert)) = verified_bft_cert {
@@ -3041,6 +3095,13 @@ impl FortNode {
         }
 
         let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
+        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
+        let (hdr_supply_root, next_supply_state) = self.next_supply_commitment(
+            &active_params,
+            &prev_meta,
+            exec_out.total_base_fee_burned,
+            exec_out.total_priority_tips,
+        )?;
 
         let mut header = BlockHeader {
             chain_id: self.config.chain_id,
@@ -3066,6 +3127,7 @@ impl FortNode {
             parent_qc_hash: None,
             evidence_root: None,
             committee_root: None,
+            supply_root: hdr_supply_root,
         };
         let digest = header.signing_digest();
         header.proposer_sig = self.config.validator_key.sign(&digest)?;
@@ -3091,7 +3153,6 @@ impl FortNode {
                 )
             }
         };
-        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
         let next_meta = ChainMeta {
             height,
             last_block_hash: block_hash,
@@ -3112,6 +3173,7 @@ impl FortNode {
             cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
             excluded_validators: prev_meta.excluded_validators,
             last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
+            supply_snapshot: next_supply_state,
         };
 
         let block = Block {
@@ -3391,6 +3453,14 @@ impl FortNode {
             (None, None, None)
         };
 
+        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
+        let (hdr_supply_root, next_supply_state) = self.next_supply_commitment(
+            &active_params,
+            &prev_meta,
+            exec_out.total_base_fee_burned,
+            exec_out.total_priority_tips,
+        )?;
+
         let mut header = BlockHeader {
             chain_id: self.config.chain_id,
             protocol_version: active_params.protocol_version,
@@ -3419,12 +3489,12 @@ impl FortNode {
             parent_qc_hash: hdr_parent_qc,
             evidence_root: hdr_ev_root,
             committee_root: hdr_comm_root,
+            supply_root: hdr_supply_root,
         };
         let digest = header.signing_digest();
         header.proposer_sig = self.config.validator_key.sign(&digest)?;
         let block_hash = header.block_hash();
 
-        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
         let pending_votes_json = {
             let hist = self.history.read().unwrap();
             hist.readiness_votes
@@ -3461,6 +3531,7 @@ impl FortNode {
             cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
             excluded_validators: next_excluded,
             last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
+            supply_snapshot: next_supply_state,
         };
         batch.meta = Some(next_meta);
         let manifest_hash = self
@@ -3674,6 +3745,13 @@ impl FortNode {
             );
         }
 
+        if !active_params.enable_fip104_supply_root() {
+            ensure!(
+                block.header.supply_root.is_none(),
+                "pre-V11 proposal at height {expected_height} cannot carry FIP-104 supply_root"
+            );
+        }
+
         ensure!(
             block.txs.len() == block.witnesses.len() && block.txs.len() == block.receipts.len(),
             "proposal txs/witnesses/receipts length mismatch"
@@ -3760,6 +3838,16 @@ impl FortNode {
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
         let block_hash = block.header.block_hash();
         let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
+        let (expected_supply_root, next_supply_state) = self.next_supply_commitment(
+            &active_params,
+            &prev_meta,
+            exec_out.total_base_fee_burned,
+            exec_out.total_priority_tips,
+        )?;
+        ensure!(
+            block.header.supply_root == expected_supply_root,
+            "proposal FIP-104 supply_root mismatch at height {expected_height}"
+        );
         let pending_votes_json = {
             let hist = self.history.read().unwrap();
             hist.readiness_votes
@@ -3796,6 +3884,7 @@ impl FortNode {
             cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
             excluded_validators: next_excluded,
             last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
+            supply_snapshot: next_supply_state,
         };
         batch.meta = Some(next_meta);
         let manifest_hash = self
@@ -4533,5 +4622,115 @@ mod v051_audit_tests {
         let pf2 = StarkShieldedEngine::prove(&alice, &[SpendWitness::real(note, path), dsw2], &[o2, o3], 0, &vb2, None, &pi2).unwrap();
         let err = node.submit_tx(TxEnvelope { body: body2, witness: TxWitness::Shielded(pf2) }).unwrap_err();
         assert!(err.to_string().contains("nullifier already pending"));
+    }
+
+    #[tokio::test]
+    async fn v11_fip104_supply_root_header_commitment_and_tamper_rejection() {
+        use crate::bft::BftVote;
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let addr = kp.address();
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.validator_key = kp.clone();
+        cfg.trusted_validators = vec![addr];
+        cfg.protocol_schedule = ProtocolSchedule {
+            base: ProtocolParams::v11_070_genesis_econ(),
+            upgrades: vec![],
+            local_upgrade_signal: None,
+        };
+        let node = FortNode::new(
+            cfg.clone(),
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        // Block 1 under V11 commits FIP-104 supply_root into BlockHeader (b"fort:blk:hdr:v5:")
+        let staged = node
+            .build_block_proposal(0, now_ms, None, vec![])
+            .await
+            .unwrap();
+        assert_eq!(staged.block.header.protocol_version, 11);
+        let expected_root =
+            crate::economics::SupplySnapshot::genesis_baseline(node.chain_id()).supply_root();
+        assert_eq!(staged.block.header.supply_root, Some(expected_root));
+
+        // Tampering supply_root and re-signing MUST fail validate_block_proposal
+        let mut follower_cfg = cfg.clone();
+        follower_cfg.validator_key = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let follower = FortNode::new(
+            follower_cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let mut tampered = staged.block.clone();
+        tampered.header.supply_root = Some([0xFF; 32]);
+        let d = tampered.header.signing_digest();
+        tampered.header.proposer_sig = kp.sign(&d).unwrap();
+        let err = follower
+            .validate_block_proposal(&tampered, 60_000)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("supply_root mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // Valid proposal validates & commits cleanly on follower, preserving SupplyState across snapshot!
+        let f_staged = follower
+            .validate_block_proposal(&staged.block, 60_000)
+            .await
+            .unwrap();
+        let vote = BftVote::sign(
+            follower.chain_id(),
+            follower.genesis_hash(),
+            11,
+            1,
+            0,
+            BftVoteType::Commit,
+            staged.block.header.block_hash(),
+            staged.block.header.timestamp_ms,
+            f_staged.roots,
+            f_staged.manifest_hash,
+            None,
+            &kp,
+        )
+        .unwrap();
+        let qc = QuorumCertificate::from_votes(&[vote]).unwrap();
+        follower.commit_finalized_block(f_staged, qc).await.unwrap();
+        assert_eq!(follower.supply_snapshot().supply_root(), expected_root);
+        let snap = follower.provider().export_snapshot().unwrap();
+        assert!(snap.meta.supply_snapshot.is_some());
+
+        // Pre-V11 (V10) follower MUST reject any block carrying supply_root
+        let mut v10_cfg = cfg;
+        v10_cfg.protocol_schedule = ProtocolSchedule {
+            base: ProtocolParams::v10_060_bft(),
+            upgrades: vec![],
+            local_upgrade_signal: None,
+        };
+        let v10_node = FortNode::new(
+            v10_cfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_defaults().unwrap(),
+        );
+        let mut v10_staged = v10_node
+            .build_block_proposal(0, now_ms, None, vec![])
+            .await
+            .unwrap();
+        assert!(v10_staged.block.header.supply_root.is_none());
+        v10_staged.block.header.supply_root = Some(expected_root);
+        let d10 = v10_staged.block.header.signing_digest();
+        v10_staged.block.header.proposer_sig = kp.sign(&d10).unwrap();
+        let err10 = v10_node
+            .validate_block_proposal(&v10_staged.block, 60_000)
+            .await
+            .unwrap_err();
+        assert!(
+            err10.to_string().contains("cannot carry FIP-104 supply_root"),
+            "unexpected error: {err10}"
+        );
     }
 }

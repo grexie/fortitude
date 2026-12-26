@@ -1342,6 +1342,55 @@ fn build_validators_value(node: &FortNode) -> Value {
     })
 }
 
+fn build_supply_value(node: &FortNode) -> Value {
+    let height = node.latest_height();
+    let finalized_height = node.finalized_height();
+    let params = node.active_protocol_params(height.max(1));
+    let persisted = node
+        .provider()
+        .get_chain_meta()
+        .ok()
+        .and_then(|m| m.supply_snapshot);
+    let active = params.enable_fip104_supply_root() || persisted.is_some();
+    let snap = node.supply_snapshot();
+    let root = hex::encode(snap.supply_root());
+    let cert = if finalized_height > 0 {
+        node.get_finality_certificate(finalized_height)
+    } else {
+        None
+    };
+    let header_supply_root = if finalized_height > 0 {
+        node.get_block(finalized_height)
+            .and_then(|b| b.header.supply_root)
+            .map(hex::encode)
+    } else {
+        None
+    };
+    let certified =
+        active && cert.is_some() && header_supply_root.as_deref() == Some(root.as_str());
+    let status = if certified {
+        "certified_v11"
+    } else if active {
+        "active_v11"
+    } else {
+        "draft_baseline_only"
+    };
+    json!({
+        "active": active,
+        "certified": certified,
+        "status": status,
+        "chain_id": node.chain_id(),
+        "protocol_version": params.protocol_version,
+        "height": height,
+        "finalized_height": finalized_height,
+        "supply_root": root,
+        "header_supply_root": header_supply_root,
+        "invariants_ok": snap.verify_invariants_for_chain(node.chain_id()).is_ok(),
+        "snapshot": snap.to_json_strings(),
+        "finality_certificate": cert,
+    })
+}
+
 fn build_protocol_params_value(node: &FortNode) -> Value {
     let h = node.latest_height();
     let params = node.active_protocol_params(h.saturating_add(1));
@@ -1916,23 +1965,7 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path == "/supply" {
-        let finalized_height = node.finalized_height();
-        let height = node.latest_height();
-        let snap = crate::economics::SupplySnapshot::genesis_baseline(node.chain_id());
-        let root = hex::encode(snap.supply_root());
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "active": false,
-                "status": "draft_baseline_only",
-                "chain_id": node.chain_id(),
-                "height": height,
-                "finalized_height": finalized_height,
-                "supply_root": root,
-                "invariants_ok": snap.verify_invariants().is_ok(),
-                "snapshot": snap.to_json_strings(),
-            }),
-        );
+        return json_response(StatusCode::OK, build_supply_value(&node));
     }
 
     if method == Method::GET && path == "/status" {
@@ -2891,23 +2924,35 @@ async fn handle_http_route(
         let mut from = 0u64;
         let mut limit = 100usize;
         let mut compact = false;
+        let mut envelope = false;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                if k == "from" {
+                if k == "from" || k == "cursor" {
                     from = v.parse().unwrap_or(0);
                 } else if k == "limit" {
                     limit = v.parse().unwrap_or(100).min(1000);
                 } else if k == "compact" && (v == "1" || v == "true") {
                     compact = true;
+                } else if k == "envelope" && (v == "1" || v == "true") {
+                    envelope = true;
                 }
             }
         }
         let node_c = node.clone();
         let res = run_blocking_rpc(&policy, move || {
-            let notes = node_c
-                .list_notes(from, limit)
+            let fetch_limit = if envelope { limit.saturating_add(1) } else { limit };
+            let mut notes = node_c
+                .list_notes(from, fetch_limit)
                 .map_err(|e| (-32000, e.to_string()))?;
-            if compact {
+            let has_more = envelope && notes.len() > limit;
+            if has_more {
+                notes.truncate(limit);
+            }
+            let next_cursor = notes
+                .last()
+                .map(|n| n.leaf_index.saturating_add(1))
+                .unwrap_or(from);
+            let items = if compact {
                 let slim: Vec<Value> = notes
                     .into_iter()
                     .map(|n| {
@@ -2918,9 +2963,26 @@ async fn handle_http_route(
                         })
                     })
                     .collect();
-                Ok(Value::Array(slim))
+                Value::Array(slim)
             } else {
-                serde_json::to_value(notes).map_err(|e| (-32000, e.to_string()))
+                serde_json::to_value(notes).map_err(|e| (-32000, e.to_string()))?
+            };
+            if envelope {
+                let epoch = node_c
+                    .provider()
+                    .get_chain_meta()
+                    .map(|m| m.note_tree_epoch)
+                    .unwrap_or(0);
+                Ok(json!({
+                    "epoch": epoch,
+                    "from": from,
+                    "limit": limit,
+                    "next_cursor": next_cursor,
+                    "has_more": has_more,
+                    "notes": items,
+                }))
+            } else {
+                Ok(items)
             }
         })
         .await;
@@ -3369,19 +3431,7 @@ async fn dispatch_json_rpc(
 
         "fort_getValidators" => Ok(build_validators_value(node)),
 
-        "fort_getSupply" => {
-            let snap = crate::economics::SupplySnapshot::genesis_baseline(node.chain_id());
-            Ok(json!({
-                "active": false,
-                "status": "draft_baseline_only",
-                "chain_id": node.chain_id(),
-                "height": node.latest_height(),
-                "finalized_height": node.finalized_height(),
-                "supply_root": hex::encode(snap.supply_root()),
-                "invariants_ok": snap.verify_invariants().is_ok(),
-                "snapshot": snap.to_json_strings(),
-            }))
-        }
+        "fort_getSupply" => Ok(build_supply_value(node)),
 
         "fort_gasPrice" => {
             let target = param_at(&params, "target", 0)
@@ -4066,6 +4116,7 @@ async fn dispatch_json_rpc(
 
         "fort_listNotes" => {
             let from = param_at(&params, "from", 0)
+                .or_else(|| params.get("cursor"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             let limit = param_at(&params, "limit", 1)
@@ -4075,12 +4126,24 @@ async fn dispatch_json_rpc(
             let compact = param_at(&params, "compact", 2)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let envelope = param_at(&params, "envelope", 3)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let node_c = node.clone();
             let res = run_blocking_rpc(policy, move || {
-                let notes = node_c
-                    .list_notes(from, limit)
+                let fetch_limit = if envelope { limit.saturating_add(1) } else { limit };
+                let mut notes = node_c
+                    .list_notes(from, fetch_limit)
                     .map_err(|e| (-32000, e.to_string()))?;
-                if compact {
+                let has_more = envelope && notes.len() > limit;
+                if has_more {
+                    notes.truncate(limit);
+                }
+                let next_cursor = notes
+                    .last()
+                    .map(|n| n.leaf_index.saturating_add(1))
+                    .unwrap_or(from);
+                let items = if compact {
                     let slim: Vec<Value> = notes
                         .into_iter()
                         .map(|n| {
@@ -4091,9 +4154,26 @@ async fn dispatch_json_rpc(
                             })
                         })
                         .collect();
-                    Ok(Value::Array(slim))
+                    Value::Array(slim)
                 } else {
-                    serde_json::to_value(notes).map_err(|e| (-32000, e.to_string()))
+                    serde_json::to_value(notes).map_err(|e| (-32000, e.to_string()))?
+                };
+                if envelope {
+                    let epoch = node_c
+                        .provider()
+                        .get_chain_meta()
+                        .map(|m| m.note_tree_epoch)
+                        .unwrap_or(0);
+                    Ok(json!({
+                        "epoch": epoch,
+                        "from": from,
+                        "limit": limit,
+                        "next_cursor": next_cursor,
+                        "has_more": has_more,
+                        "notes": items,
+                    }))
+                } else {
+                    Ok(items)
                 }
             })
             .await?;

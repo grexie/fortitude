@@ -1007,3 +1007,157 @@ async fn audit_v052_rpc06_finalized_tag_and_sync02_relay_hex() {
     replica_sync.shutdown().await;
     leader_sync.shutdown().await;
 }
+
+#[tokio::test]
+async fn v070_certified_supply_and_cursor_notes_envelope() {
+    use fort_crypto::{EncryptedNote, ShieldedWallet, NATIVE_FORT_ASSET_ID};
+    use fort_node::{BftVote, BftVoteType, QuorumCertificate};
+    use fort_state::{StateProvider, StateWriteBatch};
+
+    let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.validator_key = kp.clone();
+    cfg.trusted_validators = vec![kp.address()];
+    cfg.protocol_schedule = ProtocolSchedule {
+        base: ProtocolParams::v11_070_genesis_econ(),
+        upgrades: vec![],
+        local_upgrade_signal: None,
+    };
+    let provider = Arc::new(MemoryStateProvider::new());
+    // Seed 5 shielded notes to exercise cursor pagination (limit=2 -> 3 pages: 2, 2, 1)
+    let alice = ShieldedWallet::generate().unwrap();
+    let mut seed_batch = StateWriteBatch::default();
+    for i in 0..5u128 {
+        let (n, enc) =
+            EncryptedNote::seal(&alice.payment_address(), 100 + i, NATIVE_FORT_ASSET_ID, b"n")
+                .unwrap();
+        seed_batch.new_notes.push((n.commitment(), enc));
+    }
+    provider.commit_batch(seed_batch).unwrap();
+
+    let node = FortNode::new(cfg, provider, FortVm::with_defaults().unwrap());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let staged = node
+        .build_block_proposal(0, now_ms, None, vec![])
+        .await
+        .unwrap();
+    let vote = BftVote::sign(
+        node.chain_id(),
+        node.genesis_hash(),
+        11,
+        1,
+        0,
+        BftVoteType::Commit,
+        staged.block.header.block_hash(),
+        staged.block.header.timestamp_ms,
+        staged.roots,
+        staged.manifest_hash,
+        None,
+        &kp,
+    )
+    .unwrap();
+    let qc = QuorumCertificate::from_votes(&[vote]).unwrap();
+    node.commit_finalized_block(staged, qc).await.unwrap();
+
+    let srv = start_rpc_server(
+        node.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        RpcQueueConfig::default(),
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}", srv.local_addr());
+
+    // 1. Live certified GET /supply + fort_getSupply under Protocol V11
+    let (st, _, sup) = http_req(Method::GET, &format!("{base}/supply"), &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sup["active"], true);
+    assert_eq!(sup["certified"], true);
+    assert_eq!(sup["status"], "certified_v11");
+    assert_eq!(sup["invariants_ok"], true);
+    assert_eq!(sup["supply_root"], sup["header_supply_root"]);
+    assert!(sup["finality_certificate"].is_object());
+
+    let (st, _, rpc_sup) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &[],
+        Some(json!({"jsonrpc":"2.0","id":1,"method":"fort_getSupply","params":[]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rpc_sup["result"]["certified"], true);
+    assert_eq!(rpc_sup["result"]["supply_root"], sup["supply_root"]);
+
+    // 2. Cursor-based /notes?envelope=1 pagination across 5 notes with limit=2 (and backward-compat array)
+    let (st, _, p1) = http_req(
+        Method::GET,
+        &format!("{base}/notes?cursor=0&limit=2&compact=1&envelope=1"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p1["epoch"], 0);
+    assert_eq!(p1["has_more"], true);
+    assert_eq!(p1["next_cursor"], 2);
+    assert_eq!(p1["notes"].as_array().unwrap().len(), 2);
+
+    let (st, _, p2) = http_req(
+        Method::GET,
+        &format!("{base}/notes?cursor=2&limit=2&compact=1&envelope=1"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p2["has_more"], true);
+    assert_eq!(p2["next_cursor"], 4);
+    assert_eq!(p2["notes"].as_array().unwrap().len(), 2);
+
+    let (st, _, p3) = http_req(
+        Method::GET,
+        &format!("{base}/notes?cursor=4&limit=2&compact=1&envelope=1"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p3["has_more"], false);
+    assert_eq!(p3["next_cursor"], 5);
+    assert_eq!(p3["notes"].as_array().unwrap().len(), 1);
+
+    // Backward-compatible plain array mode when envelope is omitted
+    let (st, _, legacy_arr) = http_req(
+        Method::GET,
+        &format!("{base}/notes?from=0&limit=5&compact=1"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(legacy_arr.as_array().unwrap().len(), 5);
+
+    // JSON-RPC fort_listNotes envelope mode
+    let (st, _, rpc_notes) = http_req(
+        Method::POST,
+        &format!("{base}/"),
+        &[],
+        Some(json!({
+            "jsonrpc":"2.0",
+            "id":2,
+            "method":"fort_listNotes",
+            "params":{"cursor":0,"limit":3,"compact":true,"envelope":true}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rpc_notes["result"]["has_more"], true);
+    assert_eq!(rpc_notes["result"]["next_cursor"], 3);
+    assert_eq!(rpc_notes["result"]["notes"].as_array().unwrap().len(), 3);
+
+    srv.shutdown().await;
+}

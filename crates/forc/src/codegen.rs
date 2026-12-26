@@ -1432,12 +1432,12 @@ impl<'a> Codegen<'a> {
             }
             let (zeros_p, _) = self.intern_bytes(&zeros_flat);
             let (empty_root_p, _) = self.intern_bytes(&koala_empty_note_tree_root_bytes());
-            let (err_full_p, err_full_l) = self.intern_str("shielded mapping: Merkle tree full");
             let (err_nf_p, err_nf_l) = self.intern_str("shielded mapping: nullifier already spent");
             if self.slots {
                 let _ = write!(
                     out,
-                    r#"  ;; FIP-114 Level 2: Depth-20 KoalaBear Poseidon2-16 shielded mapping helpers (V7/V8 slots)
+                    r#"  ;; FIP-114 Level 2 (v0.7.0): Depth-20 KoalaBear Poseidon2-16 shielded mapping
+  ;; with bounded 64-root refcounted ring-buffer + automatic 2^20 epoch rollover (slots)
   (func $smap_slot_key (param $base i64) (param $off i64) (result i32)
     (local $k i32) (local $s i64)
     (local.set $k (call $b32_zero))
@@ -1454,6 +1454,9 @@ impl<'a> Codegen<'a> {
   )
   (func $smap_next_index (param $base i64) (result i64)
     (i64.load (call $field (call $smap_slot_key (local.get $base) (i64.const 1)) (i32.const 24) (i32.const 8) (i32.const 0)))
+  )
+  (func $smap_epoch (param $base i64) (result i64)
+    (i64.load (call $field (call $smap_slot_key (local.get $base) (i64.const 7)) (i32.const 24) (i32.const 8) (i32.const 0)))
   )
   (func $smap_root (param $base i64) (result i32)
     (local $out i32)
@@ -1472,6 +1475,10 @@ impl<'a> Codegen<'a> {
       (then (return (i64.const 1)))
     )
     (local.set $slot (call $child (call $smap_slot_key (local.get $base) (i64.const 2)) (local.get $r)))
+    (if (i64.ne (i64.load (call $field (local.get $slot) (i32.const 24) (i32.const 8) (i32.const 0))) (i64.const 0))
+      (then (return (i64.const 1)))
+    )
+    (local.set $slot (call $child (call $smap_slot_key (local.get $base) (i64.const 8)) (local.get $r)))
     (i64.extend_i32_u (i32.ne (i32.wrap_i64 (i64.load (call $field (local.get $slot) (i32.const 31) (i32.const 1) (i32.const 0)))) (i32.const 0)))
   )
   (func $smap_is_nullified (param $base i64) (param $nf i32) (result i64)
@@ -1494,12 +1501,20 @@ impl<'a> Codegen<'a> {
   (func $smap_insert (param $base i64) (param $leaf i32) (result i32)
     (local $idx i64) (local $pos i64) (local $lv i32) (local $cur i32)
     (local $fr_base i32) (local $fr_slot i32) (local $left i32) (local $vr_slot i32)
+    (local $cursor i64) (local $ring_slot i32) (local $old_root i32) (local $old_cnt i64)
+    (local $prev_root i32) (local $arch_slot i32) (local $ep i64)
     (if (global.get $reverted) (then (return (call $b32_zero))))
     (local.set $idx (call $smap_next_index (local.get $base)))
     (if (i64.ge_u (local.get $idx) (i64.const 1048576))
       (then
-        (call $set_revert (i32.const {err_full_p}) (i32.const {err_full_l}))
-        (return (call $b32_zero))
+        ;; Automatic epoch rollover at 2^20 leaves: archive completed epoch root permanently,
+        ;; increment epoch counter, and restart active tree at leaf index 0.
+        (local.set $prev_root (call $get_word (call $smap_slot_key (local.get $base) (i64.const 0))))
+        (local.set $arch_slot (call $child (call $smap_slot_key (local.get $base) (i64.const 8)) (local.get $prev_root)))
+        (call $set_field (local.get $arch_slot) (call $u256_from_u64 (i64.const 1)) (i32.const 31) (i32.const 1))
+        (local.set $ep (call $smap_epoch (local.get $base)))
+        (call $set_field (call $smap_slot_key (local.get $base) (i64.const 7)) (call $u256_from_u64 (i64.add (local.get $ep) (i64.const 1))) (i32.const 24) (i32.const 8))
+        (local.set $idx (i64.const 0))
       )
     )
     (local.set $fr_base (call $smap_slot_key (local.get $base) (i64.const 4)))
@@ -1529,8 +1544,27 @@ impl<'a> Codegen<'a> {
     )
     (call $put_word (call $smap_slot_key (local.get $base) (i64.const 0)) (local.get $cur))
     (call $set_field (call $smap_slot_key (local.get $base) (i64.const 1)) (call $u256_from_u64 (i64.add (local.get $idx) (i64.const 1))) (i32.const 24) (i32.const 8))
+    ;; Bounded 64-root refcounted ring-buffer update (O(1) storage & O(1) validity lookup)
+    (local.set $cursor (i64.load (call $field (call $smap_slot_key (local.get $base) (i64.const 5)) (i32.const 24) (i32.const 8) (i32.const 0))))
+    (local.set $ring_slot (call $child (call $smap_slot_key (local.get $base) (i64.const 6))
+      (call $key_word (call $u256_from_u64 (i64.and (local.get $cursor) (i64.const 63))) (i32.const 24) (i32.const 8) (i32.const 0))))
+    (if (i64.ge_u (local.get $cursor) (i64.const 64))
+      (then
+        (local.set $old_root (call $get_word (local.get $ring_slot)))
+        (local.set $vr_slot (call $child (call $smap_slot_key (local.get $base) (i64.const 2)) (local.get $old_root)))
+        (local.set $old_cnt (i64.load (call $field (local.get $vr_slot) (i32.const 24) (i32.const 8) (i32.const 0))))
+        (if (i64.gt_u (local.get $old_cnt) (i64.const 0))
+          (then
+            (call $set_field (local.get $vr_slot) (call $u256_from_u64 (i64.sub (local.get $old_cnt) (i64.const 1))) (i32.const 24) (i32.const 8))
+          )
+        )
+      )
+    )
+    (call $put_word (local.get $ring_slot) (local.get $cur))
     (local.set $vr_slot (call $child (call $smap_slot_key (local.get $base) (i64.const 2)) (local.get $cur)))
-    (call $set_field (local.get $vr_slot) (call $u256_from_u64 (i64.const 1)) (i32.const 31) (i32.const 1))
+    (local.set $old_cnt (i64.load (call $field (local.get $vr_slot) (i32.const 24) (i32.const 8) (i32.const 0))))
+    (call $set_field (local.get $vr_slot) (call $u256_from_u64 (i64.add (local.get $old_cnt) (i64.const 1))) (i32.const 24) (i32.const 8))
+    (call $set_field (call $smap_slot_key (local.get $base) (i64.const 5)) (call $u256_from_u64 (i64.add (local.get $cursor) (i64.const 1))) (i32.const 24) (i32.const 8))
     (local.get $cur)
   )
 "#
@@ -1538,7 +1572,8 @@ impl<'a> Codegen<'a> {
             } else {
                 let _ = write!(
                     out,
-                    r#"  ;; FIP-114 Level 2: Depth-20 KoalaBear Poseidon2-16 shielded mapping helpers (legacy KV)
+                    r#"  ;; FIP-114 Level 2 (v0.7.0): Depth-20 KoalaBear Poseidon2-16 shielded mapping
+  ;; with bounded 64-root refcounted ring-buffer + automatic 2^20 epoch rollover (legacy KV)
   (func $smap_kv_key (param $pfx_p i32) (param $pfx_l i32) (param $tag i32) (param $arg_p i32) (param $arg_l i32) (result i32)
     (local $buf i32) (local $tot i32)
     (local.set $tot (i32.add (i32.add (local.get $pfx_l) (i32.const 1)) (local.get $arg_l)))
@@ -1554,6 +1589,11 @@ impl<'a> Codegen<'a> {
   (func $smap_next_index_kv (param $pp i32) (param $pl i32) (result i64)
     (local $k i32)
     (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 105) (i32.const 0) (i32.const 0)))
+    (call $kv_load_i64 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k)))
+  )
+  (func $smap_epoch_kv (param $pp i32) (param $pl i32) (result i64)
+    (local $k i32)
+    (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 101) (i32.const 0) (i32.const 0)))
     (call $kv_load_i64 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k)))
   )
   (func $smap_root_kv (param $pp i32) (param $pl i32) (result i32)
@@ -1574,6 +1614,10 @@ impl<'a> Codegen<'a> {
       (then (return (i64.const 1)))
     )
     (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 118) (local.get $r) (i32.const 32)))
+    (if (i64.ne (call $kv_load_i64 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k))) (i64.const 0))
+      (then (return (i64.const 1)))
+    )
+    (local.set $k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 97) (local.get $r) (i32.const 32)))
     (i64.extend_i32_u (i64.ne (call $kv_load_i64 (i32.add (local.get $k) (i32.const 4)) (i32.load (local.get $k))) (i64.const 0)))
   )
   (func $smap_is_nullified_kv (param $pp i32) (param $pl i32) (param $nf i32) (result i64)
@@ -1596,12 +1640,20 @@ impl<'a> Codegen<'a> {
   (func $smap_insert_kv (param $pp i32) (param $pl i32) (param $leaf i32) (result i32)
     (local $idx i64) (local $pos i64) (local $lv i32) (local $cur i32)
     (local $lvbuf i32) (local $fk i32) (local $left i32) (local $rk i32)
+    (local $cursor i64) (local $ring_k i32) (local $old_root i32) (local $old_cnt i64)
+    (local $prev_root i32) (local $ep i64)
     (if (global.get $reverted) (then (return (call $b32_zero))))
     (local.set $idx (call $smap_next_index_kv (local.get $pp) (local.get $pl)))
     (if (i64.ge_u (local.get $idx) (i64.const 1048576))
       (then
-        (call $set_revert (i32.const {err_full_p}) (i32.const {err_full_l}))
-        (return (call $b32_zero))
+        (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 114) (i32.const 0) (i32.const 0)))
+        (local.set $prev_root (call $kv_load_b32 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk))))
+        (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 97) (local.get $prev_root) (i32.const 32)))
+        (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.const 1))
+        (local.set $ep (call $smap_epoch_kv (local.get $pp) (local.get $pl)))
+        (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 101) (i32.const 0) (i32.const 0)))
+        (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.add (local.get $ep) (i64.const 1)))
+        (local.set $idx (i64.const 0))
       )
     )
     (local.set $lvbuf (call $alloc (i32.const 4)))
@@ -1633,8 +1685,29 @@ impl<'a> Codegen<'a> {
     (call $kv_set (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (local.get $cur) (i32.const 32))
     (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 105) (i32.const 0) (i32.const 0)))
     (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.add (local.get $idx) (i64.const 1)))
+    ;; Bounded 64-root refcounted ring-buffer update (legacy KV)
+    (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 99) (i32.const 0) (i32.const 0)))
+    (local.set $cursor (call $kv_load_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk))))
+    (i32.store (local.get $lvbuf) (i32.wrap_i64 (i64.and (local.get $cursor) (i64.const 63))))
+    (local.set $ring_k (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 115) (local.get $lvbuf) (i32.const 4)))
+    (if (i64.ge_u (local.get $cursor) (i64.const 64))
+      (then
+        (local.set $old_root (call $kv_load_b32 (i32.add (local.get $ring_k) (i32.const 4)) (i32.load (local.get $ring_k))))
+        (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 118) (local.get $old_root) (i32.const 32)))
+        (local.set $old_cnt (call $kv_load_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk))))
+        (if (i64.gt_u (local.get $old_cnt) (i64.const 0))
+          (then
+            (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.sub (local.get $old_cnt) (i64.const 1)))
+          )
+        )
+      )
+    )
+    (call $kv_set (i32.add (local.get $ring_k) (i32.const 4)) (i32.load (local.get $ring_k)) (local.get $cur) (i32.const 32))
     (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 118) (local.get $cur) (i32.const 32)))
-    (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.const 1))
+    (local.set $old_cnt (call $kv_load_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk))))
+    (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.add (local.get $old_cnt) (i64.const 1)))
+    (local.set $rk (call $smap_kv_key (local.get $pp) (local.get $pl) (i32.const 99) (i32.const 0) (i32.const 0)))
+    (call $kv_store_i64 (i32.add (local.get $rk) (i32.const 4)) (i32.load (local.get $rk)) (i64.add (local.get $cursor) (i64.const 1)))
     (local.get $cur)
   )
 "#
@@ -3133,6 +3206,19 @@ impl<'a> Codegen<'a> {
                                     });
                                     return Ok(Type::Uint(64));
                                 }
+                                "epoch" => {
+                                    self.check_can_read_state("shielded mapping .epoch()")?;
+                                    if !args.is_empty() {
+                                        bail!("{obj_name}.epoch() expects 0 arguments");
+                                    }
+                                    emit_base(self, out)?;
+                                    out.push_str(if self.slots {
+                                        "    (call $smap_epoch)\n"
+                                    } else {
+                                        "    (call $smap_epoch_kv)\n"
+                                    });
+                                    return Ok(Type::Uint(64));
+                                }
                                 "isValidRoot" => {
                                     self.check_can_read_state("shielded mapping .isValidRoot()")?;
                                     if args.len() != 1 {
@@ -3195,7 +3281,7 @@ impl<'a> Codegen<'a> {
                                 }
                                 other => bail!(
                                     "unknown shielded mapping method `{obj_name}.{other}()` \
-                                     (supported: root, nextIndex, isValidRoot, isNullified, nullify, insert)"
+                                     (supported: root, nextIndex, epoch, isValidRoot, isNullified, nullify, insert)"
                                 ),
                             }
                         }
@@ -3454,7 +3540,7 @@ impl<'a> Codegen<'a> {
                             if sv.is_shielded {
                                 return match method {
                                     "root" | "insert" => Some(Type::Bytes32),
-                                    "nextIndex" => Some(Type::Uint(64)),
+                                    "nextIndex" | "epoch" => Some(Type::Uint(64)),
                                     "isValidRoot" | "isNullified" => Some(Type::Bool),
                                     "nullify" => Some(Type::Void),
                                     _ => None,

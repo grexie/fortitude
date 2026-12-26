@@ -2229,3 +2229,165 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
     assert_eq!(onchain_root.as_slice(), &tree.root());
     println!("V9_HARDENED_UPGRADE_OK height={} mint_fuel={}", node.latest_height(), mint_rcpt.fuel_consumed);
 }
+
+#[tokio::test]
+async fn v070_fip114_l2_shielded_mapping_64_root_ring_buffer_and_epoch_rollover() {
+    let src = r#"
+contract RingRolloverTest {
+    shielded mapping(bytes32 => uint128) private notes;
+
+    function pushLeaf(bytes32 leaf) external returns (bytes32) {
+        return notes.insert(leaf);
+    }
+
+    function curRoot() external view returns (bytes32) {
+        return notes.root();
+    }
+
+    function curNextIndex() external view returns (uint64) {
+        return notes.nextIndex();
+    }
+
+    function curEpoch() external view returns (uint64) {
+        return notes.epoch();
+    }
+
+    function validRoot(bytes32 r) external view returns (bool) {
+        return notes.isValidRoot(r);
+    }
+}
+"#;
+    for target in [StorageTarget::Slots, StorageTarget::Legacy] {
+        let compiled = compile_for(src, None, target).expect("compile RingRolloverTest");
+        let vm = FortVm::with_v9_defaults().unwrap();
+        let provider = Arc::new(MemoryStateProvider::new());
+        let contract = Address([0x77; 32]);
+        let mut h = ContractHarness::deploy(vm, provider.clone(), contract, &compiled.solid_bytes);
+
+        let sel_push = fip4_selector("pushLeaf(bytes32)");
+        let sel_valid = fip4_selector("validRoot(bytes32)");
+        let sel_idx = fip4_selector("curNextIndex()");
+        let sel_ep = fip4_selector("curEpoch()");
+        let sel_root = fip4_selector("curRoot()");
+
+        // 1. Insert 70 leaves and verify bounded 64-root ring-buffer eviction:
+        //    roots[0..6] (first 6) MUST be evicted, roots[6..70] (latest 64) MUST remain valid!
+        let mut roots: Vec<[u8; 32]> = Vec::new();
+        for i in 0u64..70 {
+            let leaf = hash_bytes_to_koala_bytes32(&format!("ring-leaf-{i}").into_bytes());
+            let mut pl = Vec::from(sel_push);
+            pl.extend_from_slice(&leaf);
+            let ret = h.view(pl).await;
+            assert_eq!(ret.len(), 32);
+            let mut r = [0u8; 32];
+            r.copy_from_slice(&ret);
+            roots.push(r);
+        }
+        for i in 0..6 {
+            let mut pl = Vec::from(sel_valid);
+            pl.extend_from_slice(&roots[i]);
+            let ret = h.view(pl).await;
+            assert_eq!(ret, vec![0u8], "target={target:?} root[{i}] should be evicted after 70 inserts");
+        }
+        for i in 6..70 {
+            let mut pl = Vec::from(sel_valid);
+            pl.extend_from_slice(&roots[i]);
+            let ret = h.view(pl).await;
+            assert_eq!(ret, vec![1u8], "target={target:?} root[{i}] should stay valid inside 64-root ring");
+        }
+        let ep0 = u64::from_le_bytes(h.view(sel_ep.to_vec()).await.try_into().unwrap());
+        let idx70 = u64::from_le_bytes(h.view(sel_idx.to_vec()).await.try_into().unwrap());
+        assert_eq!(ep0, 0);
+        assert_eq!(idx70, 70);
+
+        // 2. Simulate reaching the 2^20 (1,048,576) leaf boundary by advancing nextIndex to 1,048,576,
+        //    then inserting a new leaf — verifying automatic epoch rollover (epoch 0 -> 1, nextIndex -> 1)
+        //    and permanent retention of epoch 0's final root even after 66 MORE inserts in epoch 1!
+        let epoch0_final_root = roots[69];
+        let mut bump = StateWriteBatch::default();
+        match target {
+            StorageTarget::Slots => {
+                let mut idx_key = [0u8; 32];
+                idx_key[31] = 1;
+                let mut cur_word = provider
+                    .get_storage(&contract, &idx_key)
+                    .unwrap()
+                    .expect("nextIndex slot exists");
+                assert_eq!(cur_word.len(), 32);
+                if &cur_word[24..32] == &70u64.to_le_bytes() {
+                    cur_word[24..32].copy_from_slice(&1_048_576u64.to_le_bytes());
+                } else {
+                    let mut be = [0u8; 32];
+                    be[24..32].copy_from_slice(&1_048_576u64.to_be_bytes());
+                    cur_word = be.to_vec();
+                }
+                bump.storage.insert((contract, idx_key.to_vec()), Some(cur_word));
+            }
+            StorageTarget::Legacy => {
+                bump.storage.insert(
+                    (contract, b"sm:notes:i".to_vec()),
+                    Some(1_048_576u64.to_le_bytes().to_vec()),
+                );
+            }
+        }
+        provider.commit_batch(bump).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(h.view(sel_idx.to_vec()).await.try_into().unwrap()),
+            1_048_576
+        );
+
+        // Insert leaf 0 of Epoch 1: MUST roll over automatically without reverting!
+        let ep1_leaf0 = hash_bytes_to_koala_bytes32(b"epoch1-leaf-0");
+        let mut pl_ep1 = Vec::from(sel_push);
+        pl_ep1.extend_from_slice(&ep1_leaf0);
+        let ep1_root0 = h.view(pl_ep1).await;
+        let mut expected_ep1_tree = ClientShieldedTree::new();
+        expected_ep1_tree.insert(ep1_leaf0);
+        assert_eq!(
+            ep1_root0.as_slice(),
+            &expected_ep1_tree.root(),
+            "target={target:?} epoch 1 root0 must match fresh single-leaf tree (zero stale frontier bleed!)"
+        );
+        assert_eq!(
+            u64::from_le_bytes(h.view(sel_ep.to_vec()).await.try_into().unwrap()),
+            1,
+            "epoch must increment to 1 on rollover"
+        );
+        assert_eq!(
+            u64::from_le_bytes(h.view(sel_idx.to_vec()).await.try_into().unwrap()),
+            1,
+            "nextIndex must reset to 1 after first epoch-1 insert"
+        );
+
+        // Insert 66 MORE leaves in Epoch 1 (flushing the entire 64-root ring buffer!)
+        // and verify epoch0_final_root STILL returns validRoot == true permanently!
+        for j in 1u64..=66 {
+            let leaf = hash_bytes_to_koala_bytes32(&format!("epoch1-leaf-{j}").into_bytes());
+            expected_ep1_tree.insert(leaf);
+            let mut pl = Vec::from(sel_push);
+            pl.extend_from_slice(&leaf);
+            h.view(pl).await;
+        }
+        assert_eq!(
+            h.view(sel_root.to_vec()).await.as_slice(),
+            &expected_ep1_tree.root(),
+            "target={target:?} epoch 1 multi-insert tree must match client tree bit-for-bit"
+        );
+        // Epoch 0 final root MUST remain permanently archived & valid even after 67 epoch-1 inserts!
+        let mut pl_arch = Vec::from(sel_valid);
+        pl_arch.extend_from_slice(&epoch0_final_root);
+        assert_eq!(
+            h.view(pl_arch).await,
+            vec![1u8],
+            "target={target:?} archived epoch-0 final root must stay permanently valid"
+        );
+        // Non-final epoch-0 root[68] MUST have been evicted from the 64-root ring buffer!
+        let mut pl_evicted = Vec::from(sel_valid);
+        pl_evicted.extend_from_slice(&roots[68]);
+        assert_eq!(
+            h.view(pl_evicted).await,
+            vec![0u8],
+            "target={target:?} non-final epoch-0 intermediate root must age out of ring buffer"
+        );
+    }
+}

@@ -118,6 +118,52 @@ pub struct ChainMeta {
     /// zero-retention (`max_retained_blocks == 0`) nodes recover `parent_qc_hash` across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_bft_qc_statement_hash: Option<[u8; 32]>,
+    /// Persisted `FIP-104` aggregate supply state (`v0.7.0`, Protocol V11+).
+    /// Committed in `ChainMeta::commitment()` ONLY when `Some(...)` so V1–V10 manifests stay identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supply_snapshot: Option<SupplyState>,
+}
+
+/// Persisted canonical `FIP-104` aggregate supply counters committed in `BlockHeader.supply_root` (V11+).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupplyState {
+    pub genesis_initial_minted: u128,
+    pub validator_rewards_emitted: u128,
+    pub validator_pending_liabilities: u128,
+    pub ecosystem_grants_emitted: u128,
+    pub community_adoption_emitted: u128,
+    pub grexie_treasury_emitted: u128,
+    pub security_research_emitted: u128,
+    pub total_base_fee_burned: u128,
+    pub total_priority_tips_paid: u128,
+    pub legacy_v5_frozen_public_tips: u128,
+    pub total_emitted: u128,
+    pub issued_net_of_burns: u128,
+}
+
+impl SupplyState {
+    /// Canonical `FIP-104` `supply_root = SHA3-256("fort:supply:v1:" || canonical_le_encode)`.
+    pub fn supply_root(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(15 + 12 * 16);
+        buf.extend_from_slice(b"fort:supply:v1:");
+        for v in [
+            self.genesis_initial_minted,
+            self.validator_rewards_emitted,
+            self.validator_pending_liabilities,
+            self.ecosystem_grants_emitted,
+            self.community_adoption_emitted,
+            self.grexie_treasury_emitted,
+            self.security_research_emitted,
+            self.total_base_fee_burned,
+            self.total_priority_tips_paid,
+            self.legacy_v5_frozen_public_tips,
+            self.total_emitted,
+            self.issued_net_of_burns,
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        sha3_256(&buf)
+    }
 }
 
 /// Durable BFT validator lock state persisted & fsynced before transmitting consensus votes (`v0.6.0`, `FIP-109`).
@@ -255,6 +301,7 @@ impl Default for ChainMeta {
             cert_reconcile_peer_cursors: BTreeMap::new(),
             excluded_validators: Vec::new(),
             last_bft_qc_statement_hash: None,
+            supply_snapshot: None,
         }
     }
 }
@@ -306,6 +353,10 @@ impl ChainMeta {
             for addr in &sorted {
                 buf.extend_from_slice(addr.as_bytes());
             }
+        }
+        if let Some(ref supply) = self.supply_snapshot {
+            buf.extend_from_slice(b"fort:snap:supply:v1:");
+            buf.extend_from_slice(&supply.supply_root());
         }
         sha3_256(&buf)
     }
@@ -1626,6 +1677,7 @@ impl MemoryStateInner {
                 || !snapshot.historical_epochs.is_empty()
                 || !snapshot.meta.excluded_validators.is_empty()
                 || snapshot.meta.last_bft_qc_statement_hash.is_some()
+                || snapshot.meta.supply_snapshot.is_some()
                 || !snapshot.sponsor_budgets.is_empty()
                 || !snapshot.sponsor_used_nonces.is_empty()
                 || !snapshot.sponsor_budget_epochs.is_empty()

@@ -226,6 +226,11 @@ impl ProtocolParams {
         self.protocol_version >= PROTOCOL_VERSION_V10_BFT
     }
 
+    /// True when Protocol V11 (`v0.7.0`, `FIP-104` `BlockHeader.supply_root` / `b"fort:blk:hdr:v5:"`) is active (V11+).
+    pub fn enable_fip104_supply_root(&self) -> bool {
+        self.protocol_version >= PROTOCOL_VERSION_V11_GENESIS_ECON
+    }
+
     /// True when Permissionless Proof Network block-level batch seal accounting (`FIP-100`/`FIP-110`) is active (V12+).
     pub fn enable_proof_network(&self) -> bool {
         self.protocol_version >= PROTOCOL_VERSION_V12_PROOF_NETWORK
@@ -290,6 +295,22 @@ impl ProtocolParams {
             shielded_only: true,
             shielded_proposer_tips: true,
             allow_fee_sponsorship: false,
+        }
+    }
+
+    /// Fortitude v0.7.0 Protocol V11 parameters activating `FIP-104` `BlockHeader.supply_root`
+    /// (`b"fort:blk:hdr:v5:"`), certified `/supply`, and `FIP-103` shielded fee sponsorship.
+    pub fn v11_070_genesis_econ() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V11_GENESIS_ECON,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
+            allow_fee_sponsorship: true,
         }
     }
 }
@@ -801,6 +822,7 @@ mod deployment_limits {
             parent_qc_hash: None,
             evidence_root: None,
             committee_root: None,
+            supply_root: None,
         };
         // Duplicate `a` in trusted_validators slice must still treat unique roster size as 3 (so 2/3 = 2 votes!).
         let dup_roster = [a, a, b, c];

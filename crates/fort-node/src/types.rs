@@ -659,6 +659,9 @@ pub struct BlockHeader {
     /// SHA3-256 commitment over the sorted active validator committee at this height (V10+ BFT; `None` on V1–V9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committee_root: Option<[u8; 32]>,
+    /// Canonical `FIP-104` aggregate `SupplySnapshot` commitment (`SHA3-256("fort:supply:v1:" || ...)`; V11+; `None` on V1–V10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supply_root: Option<[u8; 32]>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -674,12 +677,17 @@ impl BlockHeader {
     ///
     /// - Protocol `V1..=V9`: strictly uses `b"fort:blk:hdr:v3:"` byte-for-byte unchanged so historical
     ///   Chain `4080` and `4314` replay hashes remain identical!
-    /// - Protocol `V10+` (`PROTOCOL_VERSION_V10_BFT`): uses `b"fort:blk:hdr:v4:"` committing to
+    /// - Protocol `V10` (`PROTOCOL_VERSION_V10_BFT`): uses `b"fort:blk:hdr:v4:"` committing to
     ///   `round`, `parent_qc_hash`, `evidence_root`, and `committee_root`.
+    /// - Protocol `V11+` (`PROTOCOL_VERSION_V11_GENESIS_ECON`): uses `b"fort:blk:hdr:v5:"` committing
+    ///   to all V4 fields plus `FIP-104` `supply_root`.
     pub fn signing_digest(&self) -> [u8; 32] {
+        let is_v5 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V11_GENESIS_ECON;
         let is_v4 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V10_BFT;
-        let mut buf = Vec::with_capacity(512 + self.proposer_pubkey.len());
-        if is_v4 {
+        let mut buf = Vec::with_capacity(560 + self.proposer_pubkey.len());
+        if is_v5 {
+            buf.extend_from_slice(b"fort:blk:hdr:v5:");
+        } else if is_v4 {
             buf.extend_from_slice(b"fort:blk:hdr:v4:");
         } else {
             buf.extend_from_slice(b"fort:blk:hdr:v3:");
@@ -725,6 +733,15 @@ impl BlockHeader {
                 None => buf.push(0),
             }
             match self.committee_root {
+                Some(h) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&h);
+                }
+                None => buf.push(0),
+            }
+        }
+        if is_v5 {
+            match self.supply_root {
                 Some(h) => {
                     buf.push(1);
                     buf.extend_from_slice(&h);

@@ -454,6 +454,97 @@ impl SupplySnapshot {
         Ok(())
     }
 
+    /// Chain-aware `FIP-104` invariant verification:
+    /// - On mainnet (`4134`), strictly enforces `total_base_fee_burned <= total_emitted`.
+    /// - On non-mainnet testnets/devnets (where `genesis_initial_minted == 0`), enforces all caps
+    ///   and verifies `issued_net_of_burns == total_emitted.saturating_sub(total_base_fee_burned)`.
+    pub fn verify_invariants_for_chain(&self, chain_id: u64) -> Result<()> {
+        if chain_id == MAINNET_CHAIN_ID {
+            return self.verify_invariants();
+        }
+        ensure!(
+            self.genesis_initial_minted <= GENESIS_VESTING_CAP,
+            "genesis_initial_minted exceeds 40M FORT cap"
+        );
+        ensure!(
+            self.grexie_treasury_emitted <= 10_000_000 * FORT,
+            "grexie_treasury_emitted exceeds 10M FORT cap"
+        );
+        ensure!(
+            self.ecosystem_grants_emitted <= 15_000_000 * FORT,
+            "ecosystem_grants_emitted exceeds 15M FORT cap"
+        );
+        ensure!(
+            self.community_adoption_emitted <= 10_000_000 * FORT,
+            "community_adoption_emitted exceeds 10M FORT cap"
+        );
+        ensure!(
+            self.security_research_emitted <= 5_000_000 * FORT,
+            "security_research_emitted exceeds 5M FORT cap"
+        );
+        let rewards_committed = self
+            .validator_rewards_emitted
+            .checked_add(self.validator_pending_liabilities)
+            .context("rewards commitment overflow")?;
+        ensure!(
+            rewards_committed <= REWARDS_POOL_CAP,
+            "validator rewards + pending liabilities exceed 60M FORT pool cap"
+        );
+        let expected_emitted = self
+            .genesis_initial_minted
+            .checked_add(self.validator_rewards_emitted)
+            .context("total_emitted overflow")?;
+        ensure!(
+            self.total_emitted == expected_emitted,
+            "total_emitted != genesis_initial_minted + validator_rewards_emitted"
+        );
+        let total_committed = self
+            .total_emitted
+            .checked_add(self.validator_pending_liabilities)
+            .context("total supply commitment overflow")?;
+        ensure!(
+            total_committed <= MAX_SUPPLY_CAP,
+            "total_emitted + pending_liabilities exceed 100M FORT lifetime cap"
+        );
+        let expected_net = self.total_emitted.saturating_sub(self.total_base_fee_burned);
+        ensure!(
+            self.issued_net_of_burns == expected_net,
+            "issued_net_of_burns mismatch on testnet"
+        );
+        Ok(())
+    }
+
+    /// Computes the deterministic next `FIP-104` `SupplySnapshot` for a V11+ block transition.
+    pub fn apply_block_transition(
+        &self,
+        chain_id: u64,
+        base_fee_burned: u128,
+        priority_tips_paid: u128,
+    ) -> Result<Self> {
+        let mut next = self.clone();
+        next.total_base_fee_burned = next
+            .total_base_fee_burned
+            .checked_add(base_fee_burned)
+            .context("total_base_fee_burned overflow")?;
+        next.total_priority_tips_paid = next
+            .total_priority_tips_paid
+            .checked_add(priority_tips_paid)
+            .context("total_priority_tips_paid overflow")?;
+        next.total_emitted = next
+            .genesis_initial_minted
+            .checked_add(next.validator_rewards_emitted)
+            .context("total_emitted overflow")?;
+        next.issued_net_of_burns = if chain_id == MAINNET_CHAIN_ID {
+            next.total_emitted
+                .checked_sub(next.total_base_fee_burned)
+                .context("total_base_fee_burned exceeds total_emitted on mainnet")?
+        } else {
+            next.total_emitted.saturating_sub(next.total_base_fee_burned)
+        };
+        next.verify_invariants_for_chain(chain_id)?;
+        Ok(next)
+    }
+
     pub fn to_json_strings(&self) -> Value {
         json!({
             "genesis_initial_minted": self.genesis_initial_minted.to_string(),
@@ -469,6 +560,44 @@ impl SupplySnapshot {
             "total_emitted": self.total_emitted.to_string(),
             "issued_net_of_burns": self.issued_net_of_burns.to_string(),
         })
+    }
+}
+
+impl From<fort_state::SupplyState> for SupplySnapshot {
+    fn from(s: fort_state::SupplyState) -> Self {
+        Self {
+            genesis_initial_minted: s.genesis_initial_minted,
+            validator_rewards_emitted: s.validator_rewards_emitted,
+            validator_pending_liabilities: s.validator_pending_liabilities,
+            ecosystem_grants_emitted: s.ecosystem_grants_emitted,
+            community_adoption_emitted: s.community_adoption_emitted,
+            grexie_treasury_emitted: s.grexie_treasury_emitted,
+            security_research_emitted: s.security_research_emitted,
+            total_base_fee_burned: s.total_base_fee_burned,
+            total_priority_tips_paid: s.total_priority_tips_paid,
+            legacy_v5_frozen_public_tips: s.legacy_v5_frozen_public_tips,
+            total_emitted: s.total_emitted,
+            issued_net_of_burns: s.issued_net_of_burns,
+        }
+    }
+}
+
+impl From<SupplySnapshot> for fort_state::SupplyState {
+    fn from(s: SupplySnapshot) -> Self {
+        Self {
+            genesis_initial_minted: s.genesis_initial_minted,
+            validator_rewards_emitted: s.validator_rewards_emitted,
+            validator_pending_liabilities: s.validator_pending_liabilities,
+            ecosystem_grants_emitted: s.ecosystem_grants_emitted,
+            community_adoption_emitted: s.community_adoption_emitted,
+            grexie_treasury_emitted: s.grexie_treasury_emitted,
+            security_research_emitted: s.security_research_emitted,
+            total_base_fee_burned: s.total_base_fee_burned,
+            total_priority_tips_paid: s.total_priority_tips_paid,
+            legacy_v5_frozen_public_tips: s.legacy_v5_frozen_public_tips,
+            total_emitted: s.total_emitted,
+            issued_net_of_burns: s.issued_net_of_burns,
+        }
     }
 }
 

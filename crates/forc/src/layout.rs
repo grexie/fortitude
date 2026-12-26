@@ -24,12 +24,16 @@ pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
             sv.name
         );
         if sv.is_shielded {
-            // `shielded mapping` reserves 5 full 32-byte slots:
+            // `shielded mapping` reserves 9 full 32-byte slots (`v0.7.0` 64-root ring-buffer + epoch rollover):
             //   base + 0: root (bytes32)
-            //   base + 1: nextIndex (uint64)
-            //   base + 2: validRoots (mapping bytes32 => bool)
+            //   base + 1: nextIndex (uint64, 0..=2^20 within active epoch)
+            //   base + 2: ringValidCount (mapping bytes32 => uint64, O(1) refcount for 64-root ring)
             //   base + 3: nullifiers (mapping bytes32 => bool)
             //   base + 4: frontier (mapping uint64 => bytes32)
+            //   base + 5: ringCursor (uint64, monotonic active ring writes; slot = cursor & 63)
+            //   base + 6: ringSlots (mapping uint64 => bytes32, 64-entry circular root buffer)
+            //   base + 7: epoch (uint64, incremented on automatic 2^20 leaf rollover)
+            //   base + 8: archivedRoots (mapping bytes32 => bool, permanent final roots of prior epochs)
             if offset > 0 {
                 slot += 1;
                 offset = 0;
@@ -40,7 +44,7 @@ pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
                 offset: 0,
                 ty: format!("shielded {}", sv.ty.canonical_fip4()),
             });
-            slot += 5;
+            slot += 9;
             continue;
         }
         let mut ty = &sv.ty;
