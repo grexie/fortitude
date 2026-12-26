@@ -1,13 +1,18 @@
 # Standalone Independent Fortitude RPC Node (Chain 4314 Testnet · Protocol V11 · Multi-Arch linux/amd64 + linux/arm64)
 #
-# Quickstart:
-#   cp rpc.env.example rpc.env
-#   # Set FORT_P2P_PEERS (or FORT_P2P_SEEDS) to reachable Chain 4314 P2P peers
-#   docker compose -f docker-compose.rpc.yml up -d
-#   curl -s http://127.0.0.1:8545/status
+# Supports BOTH RPC modes from one official image (`ghcr.io/grexie/fortitude:v0.7.0`):
+#   1. Standard (pruned, 128-block ring, fast FORTSS01 snapshot bootstrap):
+#        cp rpc.env.example rpc.env
+#        docker compose -f docker-compose.rpc.yml --profile standard up -d
+#   2. Archive (full historical blocks, receipts, finality certificates & note commitments from Block 1 + read-only FORTAR01 serving):
+#        cp rpc.env.example rpc.env
+#        docker compose -f docker-compose.rpc.yml --profile archive up -d
+#
+# Verify: curl -s http://127.0.0.1:8545/status
 
 services:
   fort-rpc:
+    profiles: ["standard"]
     image: ghcr.io/grexie/fortitude:v0.7.0
     restart: unless-stopped
     stop_grace_period: 30s
@@ -23,6 +28,7 @@ services:
       - "4314"
       - --db
       - /data/fort-4314-rpc.sqlite
+      - --stateless
       - --bind
       - 0.0.0.0:8545
       - --p2p-bind
@@ -30,7 +36,7 @@ services:
       - --metrics-bind
       - 0.0.0.0:9100
       - --serve-history
-      - "true"
+      - "false"
       - --min-quorum
       - "3"
       - --max-inflight
@@ -50,5 +56,53 @@ services:
       retries: 3
       start_period: 30s
 
+  fort-rpc-archive:
+    profiles: ["archive"]
+    image: ghcr.io/grexie/fortitude:v0.7.0
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - ./rpc.env
+    command:
+      - node
+      - --role
+      - rpc
+      - --consensus
+      - bft
+      - --chain-id
+      - "4314"
+      - --db
+      - /data/fort-4314-archive.sqlite
+      - --bind
+      - 0.0.0.0:8545
+      - --sync-bind
+      - 0.0.0.0:9090
+      - --p2p-bind
+      - 0.0.0.0:9665
+      - --metrics-bind
+      - 0.0.0.0:9100
+      - --serve-history
+      - "true"
+      - --min-quorum
+      - "3"
+      - --max-inflight
+      - "128"
+      - --max-per-client
+      - "16"
+    ports:
+      - "8545:8545/tcp"
+      - "9090:9090/tcp"
+      - "9665:9665/tcp"
+      - "127.0.0.1:9100:9100/tcp"
+    volumes:
+      - fort-rpc-archive-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8545/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
 volumes:
   fort-rpc-data:
+  fort-rpc-archive-data:
