@@ -43,13 +43,17 @@ contract UUPSUpgradeable is IFIP1967UUPS {
     uint64 public pendingActivateHeight;
     uint256 public value;
 
+    /// `[PROXY-M01]` Lock bare implementation contract on deployment so it cannot be taken over directly.
+    constructor() {
+        initializedVersion = 18446744073709551615;
+    }
+
     function initialize(tag32 initialAdmin, uint256 initialValue) external returns (bool) {
         require(initializedVersion == 0, "UUPS: already initialized");
         require(initialAdmin != tag32(0), "UUPS: zero admin");
         bytes32 existingAdmin = sload(FIP1967_ADMIN_SLOT);
-        if (existingAdmin != bytes32(0)) {
-            require(bytes32(msg.sender) == existingAdmin, "UUPS: only admin");
-        }
+        // `[PROXY-M01]` Require call through an initialized proxy (`FIP1967_ADMIN_SLOT` set by proxy constructor).
+        require(existingAdmin != bytes32(0) && bytes32(msg.sender) == existingAdmin, "UUPS: only proxy admin");
         initializedVersion = 1;
         value = initialValue;
         sstore(FIP1967_ADMIN_SLOT, bytes32(initialAdmin));

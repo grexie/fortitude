@@ -44,10 +44,11 @@ pub const BPS_DENOMINATOR: u128 = 10_000;
 /// Standard 512-row wallet payment/contract call has `proof_weight = 1` (0.00000001 FORT = 10^10 base units).
 pub const PROVER_FEE_PER_WEIGHT: u128 = 10_000_000_000;
 
-/// Maximum bootstrap emission credited per verified unit proof weight in an epoch (`0.01 FORT/weight`).
-/// Prevents low-volume epochs from over-subsidizing single transactions or rewarding idle CPU capacity:
+/// Maximum bootstrap emission credited per verified unit proof weight in an epoch (`2.5 × 10^-8 FORT/weight`).
+/// `[AUD-02]` Strictly `< TRANSFER_BASE` (`5 × 10^-8 FORT`) so self-transfer Proof Network wash-spam
+/// is ALWAYS strictly net-negative (burned base fee exceeds maximum prover emission per weight):
 /// `proof_network_accrued = min(pillar_ceiling, total_verified_weight * max_emission_per_weight)`.
-pub const DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT: u128 = 10_000_000_000_000_000;
+pub const DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT: u128 = 25_000_000_000;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Operation {

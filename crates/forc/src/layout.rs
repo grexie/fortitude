@@ -67,7 +67,13 @@ pub fn check_upgrade_layout(old: &[Field], new: &[Field]) -> Vec<LayoutConflict>
         }
     }
     if let Some(last_old) = old.last() {
-        let mut prev_pos = (last_old.slot, last_old.offset);
+        // `[FORC-L01]` Account for multi-slot `shielded mapping` (9 slots) so appended fields
+        // cannot collide with slots `last_old.slot + 1 .. last_old.slot + 8`!
+        let mut prev_pos = if last_old.ty.starts_with("shielded mapping") {
+            (last_old.slot.saturating_add(8), 31)
+        } else {
+            (last_old.slot, last_old.offset)
+        };
         for extra in new.iter().skip(old.len()) {
             let cur_pos = (extra.slot, extra.offset);
             if cur_pos <= prev_pos {
@@ -79,7 +85,11 @@ pub fn check_upgrade_layout(old: &[Field], new: &[Field]) -> Vec<LayoutConflict>
                     ),
                 });
             }
-            prev_pos = cur_pos;
+            prev_pos = if extra.ty.starts_with("shielded mapping") {
+                (extra.slot.saturating_add(8), 31)
+            } else {
+                cur_pos
+            };
         }
     }
     conflicts

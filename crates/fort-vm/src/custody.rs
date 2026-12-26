@@ -685,6 +685,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
          (bucket_id, value_le, from_encumbered_le): (Vec<u8>, Vec<u8>, Vec<u8>)|
          -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&mut store, &value_le, "value-le")?;
+            guard_fixed_slice(&mut store, &from_encumbered_le, "from-encumbered-le")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -716,6 +719,8 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
          (bucket_id, value_le): (Vec<u8>, Vec<u8>)|
          -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
+            guard_fixed_slice(&mut store, &bucket_id, "bucket-id")?;
+            guard_fixed_slice(&mut store, &value_le, "value-le")?;
             consume_host_fuel(&mut store, FUEL_CUSTODY_MUTATE)?;
             let bid = match parse_bytes32(&bucket_id, "bucket-id") {
                 Ok(v) => v,
@@ -742,18 +747,23 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         |mut store, (ops,): (Vec<WitRebalanceOp>,)| -> wasmtime::Result<(Result<(), String>,)> {
             ensure_v11(&store)?;
             if ops.len() > MAX_REBALANCE_OPS {
+                // `[VM-AUD-05]` Charge for the lifted `Vec<WitRebalanceOp>` struct footprint too!
                 let extra_bytes: usize = ops
-                    .iter()
-                    .map(|o| o.bucket_id.len().saturating_add(o.delta_le.len()))
-                    .sum();
+                    .len()
+                    .saturating_mul(std::mem::size_of::<WitRebalanceOp>())
+                    .saturating_add(
+                        ops.iter()
+                            .map(|o| o.bucket_id.len().saturating_add(o.delta_le.len()))
+                            .fold(0usize, usize::saturating_add),
+                    );
                 consume_host_fuel(
                     &mut store,
                     FUEL_CUSTODY_REBALANCE_BASE.saturating_add(copy_fuel(extra_bytes)),
                 )?;
-                return Ok((Err(format!(
+                return Err(wasmtime::Error::msg(format!(
                     "rebalance-buckets-batch op count {} exceeds MAX_REBALANCE_OPS ({MAX_REBALANCE_OPS})",
                     ops.len()
-                )),));
+                )));
             }
             for op in &ops {
                 guard_fixed_slice(&mut store, &op.bucket_id, "op.bucket-id")?;

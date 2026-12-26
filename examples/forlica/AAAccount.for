@@ -66,26 +66,29 @@ contract AAAccount is IFIP4337Account {
         return true;
     }
 
+    /// `[AA-C01]` Restrict raw `delegatecall` strictly to `owner` (never session keys!) so a
+    /// restricted session key cannot overwrite `owner`/`guardian`/`sessionEpoch` storage slots.
     function executeDelegate(bytes32 target, bytes memory payload, uint64 expectedNonce) external returns (bytes memory) {
         require(target != bytes32(0), "AA: zero target");
         require(expectedNonce == nonce, "AA: invalid nonce");
-        tag32 caller = msg.sender;
-        if (caller != owner) {
-            uint64 exp = sessionExpiry[caller];
-            require(sessionKeyEpoch[caller] == sessionEpoch, "AA: session revoked");
-            require(exp > 0 && block.number <= exp, "AA: session expired");
-            require(sessionTarget[caller] == target, "AA: target not allowed");
-        }
+        require(msg.sender == owner, "AA: only owner may delegatecall");
         nonce = nonce + 1;
         bytes memory res = delegatecall(target, payload);
         emit Executed(target, expectedNonce, sha3(payload));
         return res;
     }
 
+    function setGuardian(tag32 nextGuardian) external returns (bool) {
+        require(msg.sender == owner, "AA: only owner");
+        guardian = nextGuardian;
+        return true;
+    }
+
+    /// `[AA-H01]` Enforce minimum 24h recovery timelock (288,000 blocks at 300ms/block).
     function proposeRecovery(tag32 newOwner, uint64 delayBlocks) external returns (uint64) {
         require(guardian != tag32(0) && msg.sender == guardian, "AA: only guardian");
         require(newOwner != tag32(0), "AA: zero new owner");
-        require(delayBlocks > 0, "AA: zero delay");
+        require(delayBlocks >= 288000, "AA: delay below 24h minimum");
         uint64 activateAt = block.number + delayBlocks;
         pendingOwner = newOwner;
         recoveryActivateBlock = activateAt;

@@ -112,6 +112,8 @@ contract FRC34 is IFRC34, IFRC165 {
     /// Isolated depth-20 KoalaBear Poseidon2-16 wallet-private keyed KV map (`DOM_FRC34_KV`).
     /// Strictly separated from `entries` so KV writes can never exhaust the token balance tree.
     shielded mapping(bytes32 => bytes32) private kvEntries;
+    mapping(bytes32 => bool) private seenCommitments;
+    mapping(bytes32 => bool) private seenKvCommitments;
 
     constructor(
         string memory _name,
@@ -213,12 +215,15 @@ contract FRC34 is IFRC34, IFRC165 {
         require(amount > 0, "FRC34: zero mint");
         require(minterComm == minterCommitment, "FRC34: invalid minter");
         require(outCm0 != outCm1, "FRC34: duplicate output");
+        require(!seenCommitments[outCm0] && !seenCommitments[outCm1], "FRC34: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC34: auxHash mismatch");
         uint128 nextSupply = totalSupply + amount;
         require(nextSupply <= maxSupply, "FRC34: maxSupply exceeded");
 
         entries.nullify(mintNf);
         totalSupply = nextSupply;
+        seenCommitments[outCm0] = true;
+        seenCommitments[outCm1] = true;
         entries.insert(outCm0);
         entries.insert(outCm1);
         emit ShieldedMint(mintNf, outCm0, outCm1, amount, auxHash, encryptedNotes);
@@ -301,10 +306,13 @@ contract FRC34 is IFRC34, IFRC165 {
         require(entries.isValidRoot(anchorRoot), "FRC34: unknown anchor root");
         require(nf0 != nf1, "FRC34: duplicate nullifier");
         require(outCm0 != outCm1, "FRC34: duplicate output");
+        require(!seenCommitments[outCm0] && !seenCommitments[outCm1], "FRC34: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC34: auxHash mismatch");
 
         entries.nullify(nf0);
         entries.nullify(nf1);
+        seenCommitments[outCm0] = true;
+        seenCommitments[outCm1] = true;
         entries.insert(outCm0);
         entries.insert(outCm1);
         emit ShieldedTransfer(nf0, nf1, outCm0, outCm1, auxHash, encryptedNotes);
@@ -374,10 +382,12 @@ contract FRC34 is IFRC34, IFRC165 {
         require(totalSupply >= burnAmount, "FRC34: insufficient supply");
         require(entries.isValidRoot(anchorRoot), "FRC34: unknown anchor root");
         require(nf0 != nf1, "FRC34: duplicate nullifier");
+        require(!seenCommitments[changeCm], "FRC34: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC34: auxHash mismatch");
 
         entries.nullify(nf0);
         entries.nullify(nf1);
+        seenCommitments[changeCm] = true;
         entries.insert(changeCm);
         totalSupply -= burnAmount;
         emit ShieldedBurn(nf0, nf1, changeCm, burnAmount, auxHash, encryptedNotes);
@@ -413,6 +423,8 @@ contract FRC34 is IFRC34, IFRC165 {
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC34: domain mismatch");
         require(auxHash == crypto.poseidon2(encryptedEntry), "FRC34: auxHash mismatch");
+        require(!seenKvCommitments[newCm], "FRC34: kv commitment already exists");
+        seenKvCommitments[newCm] = true;
         kvEntries.nullify(initNf);
         kvEntries.insert(newCm);
         emit ShieldedMapCreated(initNf, newCm, auxHash, encryptedEntry);
@@ -456,6 +468,8 @@ contract FRC34 is IFRC34, IFRC165 {
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC34: domain mismatch");
         require(kvEntries.isValidRoot(anchorRoot), "FRC34: unknown kv anchor root");
         require(auxHash == crypto.poseidon2(encryptedEntry), "FRC34: auxHash mismatch");
+        require(!seenKvCommitments[newCm], "FRC34: kv commitment already exists");
+        seenKvCommitments[newCm] = true;
         kvEntries.nullify(prevNf);
         kvEntries.insert(newCm);
         emit ShieldedMapUpdated(prevNf, newCm, auxHash, encryptedEntry);

@@ -1872,9 +1872,60 @@ async fn main() -> Result<()> {
                 }
             }
 
+            // `[SYNC-03]` Always spawn `sentry_relay_handle` whenever `CachedSnapshotRelay` is attached,
+            // even if `--bootstrap-peers` was also configured!
+            let mut sentry_relay_handle: Option<tokio::task::JoinHandle<()>> = None;
+            if is_bft {
+                if let (Some(p2p_h), Some(relay)) = (p2p_handle.as_ref(), sentry_snapshot_relay.clone()) {
+                    let n_rel = node.clone();
+                    let p_rel = p2p_h.clone();
+                    let tv_rel = trusted_opt.clone();
+                    let q_min = if let Some(ref tv) = tv_rel {
+                        fort_node::strict_bft_quorum(tv.len()).max(min_quorum)
+                    } else {
+                        min_quorum.max(1)
+                    };
+                    sentry_relay_handle = Some(tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_secs(3));
+                        let mut ticks = 0u64;
+                        loop {
+                            ticker.tick().await;
+                            ticks = ticks.wrapping_add(1);
+                            if p_rel.validator_peer_count() == 0 {
+                                continue;
+                            }
+                            let cached_h = relay.latest_height();
+                            if cached_h > 0 && ticks % 10 != 1 {
+                                continue;
+                            }
+                            match relay
+                                .refresh_from_p2p(&n_rel, &p_rel, tv_rel.as_deref(), q_min)
+                                .await
+                            {
+                                Ok(Some(sh)) => {
+                                    tracing::info!(
+                                        height = sh,
+                                        "Refreshed verbatim validator-signed FORTSS01 snapshot cache on sentry/seed"
+                                    );
+                                }
+                                Ok(None) if cached_h == 0 && ticks % 5 == 1 => {
+                                    tracing::warn!(
+                                        validator_peers = p_rel.validator_peer_count(),
+                                        "Sentry FORTSS01 snapshot relay still empty (no verified manifest returned yet)"
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    tracing::warn!("Sentry FORTSS01 snapshot cache refresh failed: {e}");
+                                }
+                            }
+                        }
+                    }));
+                }
+            }
+
             // Zero-S3 P2P cold-join, continuous backfill & quorum-readiness liveness for BFT RPCs and observers (`[D-HIGH-01]`, `[NEW-M2]`):
             let mut p2p_follower_handle: Option<tokio::task::JoinHandle<()>> = None;
-            let mut sentry_relay_handle: Option<tokio::task::JoinHandle<()>> = None;
             if is_bft && (role_norm == "rpc" || role_norm == "observer") && peers.is_empty() {
                 if let Some(ref p2p_h) = p2p_handle {
                     let n_c = node.clone();
@@ -1887,56 +1938,13 @@ async fn main() -> Result<()> {
                     };
                     let staging = archive_cache_dir.clone();
 
-                    // Dedicated non-blocking background loop for `CachedSnapshotRelay` (`[V072-H1]`):
-                    // Completely decoupled from historical `FORTAR01` backfill so public seeds populate
-                    // and serve validator-signed `FORTSS01` snapshots within seconds of startup!
-                    if let Some(relay) = sentry_snapshot_relay.clone() {
-                        let n_rel = n_c.clone();
-                        let p_rel = p_c.clone();
-                        let tv_rel = tv_c.clone();
-                        sentry_relay_handle = Some(tokio::spawn(async move {
-                            let mut ticker = tokio::time::interval(Duration::from_secs(3));
-                            let mut ticks = 0u64;
-                            loop {
-                                ticker.tick().await;
-                                ticks = ticks.wrapping_add(1);
-                                if p_rel.validator_peer_count() == 0 {
-                                    continue;
-                                }
-                                let cached_h = relay.latest_height();
-                                if cached_h > 0 && ticks % 10 != 1 {
-                                    continue;
-                                }
-                                match relay
-                                    .refresh_from_p2p(&n_rel, &p_rel, tv_rel.as_deref(), q_min)
-                                    .await
-                                {
-                                    Ok(Some(sh)) => {
-                                        tracing::info!(
-                                            height = sh,
-                                            "Refreshed verbatim validator-signed FORTSS01 snapshot cache on sentry/seed"
-                                        );
-                                    }
-                                    Ok(None) if cached_h == 0 && ticks % 5 == 1 => {
-                                        tracing::warn!(
-                                            validator_peers = p_rel.validator_peer_count(),
-                                            "Sentry FORTSS01 snapshot relay still empty (no verified manifest returned yet)"
-                                        );
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        tracing::warn!("Sentry FORTSS01 snapshot cache refresh failed: {e}");
-                                    }
-                                }
-                            }
-                        }));
-                    }
-
                     let backfill_in_flight =
                         Arc::new(std::sync::atomic::AtomicBool::new(false));
                     p2p_follower_handle = Some(tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(Duration::from_millis(500));
                         let mut tick_count = 0u64;
+                        let mut stalled_ticks = 0u64;
+                        let mut last_observed_cert_height = 0u64;
                         loop {
                             ticker.tick().await;
                             tick_count = tick_count.wrapping_add(1);
@@ -2012,6 +2020,42 @@ async fn main() -> Result<()> {
                                 }
                                 pulled_any = true;
                             }
+                            if pulled_any {
+                                stalled_ticks = 0;
+                            } else {
+                                stalled_ticks = stalled_ticks.saturating_add(1);
+                            }
+                            // `[SYNC-01]` If a restarted P2P follower fell >128 blocks behind the ring
+                            // buffer (`request_block` stalled for >=10s), recover via `FORTSS01` snapshot!
+                            if !pulled_any && n_c.latest_height() > 0 && stalled_ticks > 0 && stalled_ticks % 20 == 0 {
+                                let started = std::time::Instant::now();
+                                let active_comm = n_c.active_committee();
+                                let tv_snap: Option<&[Address]> = if active_comm.is_empty() {
+                                    tv_c.as_deref()
+                                } else {
+                                    Some(active_comm.as_slice())
+                                };
+                                let q_snap = tv_snap
+                                    .map(|tv| fort_node::strict_bft_quorum(tv.len()).max(min_quorum))
+                                    .unwrap_or(q_min);
+                                if let Ok(m) = fort_node::sync_chunked_snapshot_from_p2p(
+                                    &n_c,
+                                    &p_c,
+                                    tv_snap,
+                                    q_snap,
+                                    staging.as_deref(),
+                                )
+                                .await
+                                {
+                                    tracing::info!(
+                                        height = m.height,
+                                        "Recovered lagged P2P follower via FORTSS01 snapshot"
+                                    );
+                                    n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
+                                    last_observed_cert_height = m.height;
+                                    stalled_ticks = 0;
+                                }
+                            }
                             let tip_h = n_c.latest_height();
                             if tip_h > 0
                                 && !n_c.is_history_complete()
@@ -2042,10 +2086,20 @@ async fn main() -> Result<()> {
                                     }
                                 }
                             }
-                            // Refresh BFT quorum readiness observation periodically even during idle slots!
-                            if !pulled_any && tip_h > 0 && (tick_count % 10 == 0) {
+                            // `[SYNC-01]` Verify P2P finality certificates against `active_committee()` and
+                            // ONLY refresh `observe_bft_quorum` when tip height genuinely advances (never
+                            // indefinitely re-marking an unchanged partitioned height as ready!).
+                            if tip_h > last_observed_cert_height && (pulled_any || tick_count % 10 == 0) {
                                 let started = std::time::Instant::now();
-                                let tv_ref = tv_c.as_deref();
+                                let active_comm = n_c.active_committee();
+                                let tv_ref: Option<&[Address]> = if active_comm.is_empty() {
+                                    tv_c.as_deref()
+                                } else {
+                                    Some(active_comm.as_slice())
+                                };
+                                let q_eff = tv_ref
+                                    .map(|tv| fort_node::strict_bft_quorum(tv.len()).max(min_quorum))
+                                    .unwrap_or(q_min);
                                 let cid = n_c.chain_id();
                                 let gh = n_c.genesis_hash();
                                 if let Some(raw_cert) = p_c
@@ -2054,7 +2108,7 @@ async fn main() -> Result<()> {
                                             .ok()
                                             .is_some_and(|c| {
                                                 c.height == tip_h
-                                                    && c.verify(cid, gh, tv_ref, q_min)
+                                                    && c.verify(cid, gh, tv_ref, q_eff)
                                             })
                                     })
                                     .await
@@ -2069,6 +2123,7 @@ async fn main() -> Result<()> {
                                             cert.roots,
                                             started,
                                         );
+                                        last_observed_cert_height = cert.height;
                                     }
                                 }
                             }

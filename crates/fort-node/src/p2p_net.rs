@@ -54,7 +54,7 @@ const MAX_FOLLOWER_MSGS_PER_SEC: u32 = 1_000;
 const MAX_INFLIGHT_CHUNKS_PER_PEER: usize = 4;
 const MAX_GLOBAL_REASSEMBLY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BAN_MAP_ENTRIES: usize = 4_096;
-const MAX_COMPACT_BLOCK_SHORT_IDS: usize = 4_096;
+const MAX_COMPACT_BLOCK_SHORT_IDS: usize = 1_024;
 const MAX_CONCURRENT_HISTORY_SERVES: usize = 8;
 const DEDUP_CACHE_CAP: usize = 16_384;
 const MAX_PEX_ADDRS: usize = 32;
@@ -398,6 +398,8 @@ struct P2pInner {
     handshake_sem: Arc<Semaphore>,
     history_serve_sem: Arc<Semaphore>,
     global_reassembly_bytes: AtomicUsize,
+    follower_reassembly_bytes: AtomicUsize,
+    tx_reject_dedup: Mutex<DedupCache>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -461,8 +463,14 @@ impl P2pInner {
             }
             _ => {
                 if win.len() >= MAX_BAN_MAP_ENTRIES {
-                    // Fail CLOSED under distributed flood saturation rather than letting unlimited handshakes through!
-                    return false;
+                    // `[P2P-05]` Evict oldest entry instead of global fail-closed lockout cliff!
+                    if let Some(evict_k) = win
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| *k)
+                    {
+                        win.remove(&evict_k);
+                    }
                 }
                 win.insert(key, (now, 1));
                 true
@@ -515,14 +523,24 @@ impl P2pInner {
 
     fn penalize_peer(&self, peer_id: Address, ip: IpAddr, delta: i32) -> bool {
         let mut should_ban = false;
+        let mut is_validator = false;
         {
             let mut peers = self.peers.write().unwrap();
             if let Some(p) = peers.get_mut(&peer_id) {
-                p.score = p.score.saturating_sub(delta);
-                if p.score <= 0 {
-                    should_ban = true;
+                if p.plane == PeerPlane::Validator {
+                    is_validator = true;
+                } else {
+                    p.score = p.score.saturating_sub(delta);
+                    if p.score <= 0 {
+                        should_ban = true;
+                    }
                 }
             }
+        }
+        // `[P2P-01 / P2P-06]` Never ban authenticated Validator-plane peers on transport faults,
+        // delegate IP ban to `ban_ip()` (protecting loopback & static_peer_ips), and evict soonest-expiring!
+        if is_validator {
+            return false;
         }
         if should_ban {
             let now = Instant::now();
@@ -531,21 +549,15 @@ impl P2pInner {
                 let mut bp = self.banned_peers.lock().unwrap();
                 if bp.len() >= MAX_BAN_MAP_ENTRIES {
                     bp.retain(|_, &mut u| u > now);
+                    if bp.len() >= MAX_BAN_MAP_ENTRIES {
+                        if let Some(evict_k) = bp.iter().min_by_key(|(_, u)| **u).map(|(k, _)| *k) {
+                            bp.remove(&evict_k);
+                        }
+                    }
                 }
-                if bp.len() < MAX_BAN_MAP_ENTRIES {
-                    bp.insert(peer_id, until);
-                }
+                bp.insert(peer_id, until);
             }
-            {
-                let mut bi = self.banned_ips.lock().unwrap();
-                if bi.len() >= MAX_BAN_MAP_ENTRIES {
-                    bi.retain(|_, &mut u| u > now);
-                }
-                if bi.len() < MAX_BAN_MAP_ENTRIES {
-                    bi.insert(ip_bucket_key(ip), until);
-                }
-            }
-            self.stats.peers_banned.fetch_add(1, Ordering::Relaxed);
+            self.ban_ip(ip);
         }
         should_ban
     }
@@ -683,6 +695,8 @@ impl P2pHandle {
             handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
             history_serve_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HISTORY_SERVES)),
             global_reassembly_bytes: AtomicUsize::new(0),
+            follower_reassembly_bytes: AtomicUsize::new(0),
+            tx_reject_dedup: Mutex::new(DedupCache::new()),
             shutdown_tx,
         });
 
@@ -1027,10 +1041,10 @@ impl P2pHandle {
 
     /// Queries ALL connected peers for their pinned `FORTSS01` snapshot manifest so callers can
     /// select the highest verified height (`[C-H2]`).
+    /// Queries connected peers concurrently (`[SYNC-02]`) for their latest pinned `FORTSS01` snapshot manifest.
     pub async fn request_all_snapshot_manifests(&self) -> Vec<(Address, Vec<u8>)> {
         let peers = self.inner.sorted_peer_senders(None);
-        let mut results = Vec::new();
-        for (peer_id, peer_tx) in peers {
+        let futs = peers.into_iter().map(|(peer_id, peer_tx)| async move {
             let req_id = random_req_id(&self.inner.next_req_id);
             let (tx, rx) = oneshot::channel();
             self.inner
@@ -1050,13 +1064,19 @@ impl P2pHandle {
             .map(|r| r.is_err())
             .unwrap_or(true)
             {
-                continue;
+                return None;
             }
-            if let Ok(Ok(Some(res))) = tokio::time::timeout(Duration::from_secs(15), rx).await {
-                results.push(res);
-            }
-        }
-        results
+            tokio::time::timeout(Duration::from_secs(8), rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+        });
+        futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Queries ONLY connected `PeerPlane::Validator` peers concurrently for their pinned `FORTSS01`
@@ -1680,17 +1700,26 @@ async fn run_peer_session(
                 }
             };
             last_activity = Instant::now();
+            let reassembly_counter = if plane == PeerPlane::Validator {
+                &inner.global_reassembly_bytes
+            } else {
+                &inner.follower_reassembly_bytes
+            };
             let decoded_msg = match decode_plaintext_envelope(
                 &plaintext,
                 &mut reassembly,
                 &mut peer_reassembly_bytes,
-                &inner.global_reassembly_bytes,
+                reassembly_counter,
                 &inner.stats,
             ) {
                 Ok(Some(m)) => m,
                 Ok(None) => continue,
                 Err(e) => {
-                    inner.penalize_peer(peer_id, remote_addr.ip(), 100);
+                    // `[P2P-01]` Local resource-shedding cap does not penalize/ban honest peers.
+                    let msg = format!("{e:#}");
+                    if !msg.contains("global P2P reassembly byte cap exceeded") {
+                        inner.penalize_peer(peer_id, remote_addr.ip(), 100);
+                    }
                     frame_err = Some(e);
                     break;
                 }
@@ -1864,7 +1893,11 @@ async fn run_peer_session(
                 });
                 if reclaimed > 0 {
                     peer_reassembly_bytes = peer_reassembly_bytes.saturating_sub(reclaimed);
-                    inner.global_reassembly_bytes.fetch_sub(reclaimed, Ordering::Relaxed);
+                    if plane == PeerPlane::Validator {
+                        inner.global_reassembly_bytes.fetch_sub(reclaimed, Ordering::Relaxed);
+                    } else {
+                        inner.follower_reassembly_bytes.fetch_sub(reclaimed, Ordering::Relaxed);
+                    }
                 }
                 // [B-C01] Disconnect dead/silent peers after 35s with no activity!
                 if last_activity.elapsed() > PEER_LIVENESS_TIMEOUT {
@@ -1912,9 +1945,15 @@ async fn run_peer_session(
 
     // Refund any remaining reassembly bytes owned by this peer
     if peer_reassembly_bytes > 0 {
-        inner
-            .global_reassembly_bytes
-            .fetch_sub(peer_reassembly_bytes, Ordering::Relaxed);
+        if plane == PeerPlane::Validator {
+            inner
+                .global_reassembly_bytes
+                .fetch_sub(peer_reassembly_bytes, Ordering::Relaxed);
+        } else {
+            inner
+                .follower_reassembly_bytes
+                .fetch_sub(peer_reassembly_bytes, Ordering::Relaxed);
+        }
     }
     drop(tx);
     writer_handle.abort();
@@ -2349,7 +2388,11 @@ async fn dispatch_inbound_message(
             let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::Peers { addrs }));
         }
         P2pMessage::Peers { addrs } => {
-            // Never accept private/RFC1918/loopback PEX addresses from untrusted `PublicFollower` peers!
+            // `[P2P-02]` Never accept or outbound-dial PEX addresses from untrusted `PublicFollower` peers
+            // on validators/seeds (prevents permanent `known_addrs` eclipse & 2s outbound dial amplification)!
+            if plane == PeerPlane::PublicFollower && inner.config.validator_allowlist.is_some() {
+                return false;
+            }
             let mut known = inner.known_addrs.lock().unwrap();
             for a in addrs.into_iter().take(MAX_PEX_ADDRS) {
                 let allowed = if plane == PeerPlane::PublicFollower {
@@ -2393,31 +2436,42 @@ async fn dispatch_inbound_message(
         }
         P2pMessage::Tx { tx } => {
             let h = tx.tx_hash();
-            if !inner.tx_dedup.lock().unwrap().contains(&h) {
-                let node_c = inner.node.clone();
-                let tx_c = tx.clone();
-                let val_res = tokio::task::spawn_blocking(move || {
-                    node_c.validate_tx_for_admission(&tx_c)
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok());
-                if let Some(wire_bytes) = val_res {
-                    if inner.node.preflight_attached_value_call(&tx).await.is_ok()
-                        && inner.node.submit_tx_prevalidated(tx, wire_bytes).is_ok()
-                        && inner.tx_dedup.lock().unwrap().insert_if_new(h)
-                    {
-                        inner.broadcast_msg(
-                            P2pMessage::TxInv { hashes: vec![h] },
-                            false,
-                            Some(peer_id),
-                        );
-                    }
+            // `[P2P-04]` Skip already-accepted OR recently-rejected tx hashes so invalid STARKs
+            // cannot be replayed to saturate `spawn_blocking`!
+            if inner.tx_dedup.lock().unwrap().contains(&h)
+                || inner.tx_reject_dedup.lock().unwrap().contains(&h)
+            {
+                return false;
+            }
+            let node_c = inner.node.clone();
+            let tx_c = tx.clone();
+            let val_res = tokio::task::spawn_blocking(move || {
+                node_c.validate_tx_for_admission(&tx_c)
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+            if let Some(wire_bytes) = val_res {
+                if inner.node.preflight_attached_value_call(&tx).await.is_ok()
+                    && inner.node.submit_tx_prevalidated(tx, wire_bytes).is_ok()
+                    && inner.tx_dedup.lock().unwrap().insert_if_new(h)
+                {
+                    inner.broadcast_msg(
+                        P2pMessage::TxInv { hashes: vec![h] },
+                        false,
+                        Some(peer_id),
+                    );
                 }
+            } else {
+                inner.tx_reject_dedup.lock().unwrap().insert_if_new(h);
+                return inner.penalize_peer(peer_id, remote_addr.ip(), 10);
             }
         }
         P2pMessage::CompactBlock(ann) => {
-            // [B-H03] Cap short_tx_ids to prevent CPU amplification!
+            // `[P2P-03]` Restrict CompactBlock to authenticated Validator-plane peers and cap short IDs!
+            if plane != PeerPlane::Validator {
+                return inner.penalize_peer(peer_id, remote_addr.ip(), 25);
+            }
             if ann.short_tx_ids.len() > MAX_COMPACT_BLOCK_SHORT_IDS {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }

@@ -78,20 +78,22 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
         return true;
     }
 
-    /// @notice Floor conversion: floor(assets * (totalSupply + 1) / (totalAssets + 1))
+    /// @notice Floor conversion with asymmetric 1000:1 virtual offset (`[FRC4626-L01]`) resisting first-depositor inflation.
     function convertToShares(uint256 assets) external view returns (uint256) {
-        return (assets * (totalSupply + 1)) / (totalAssets + 1);
+        return (assets * (totalSupply + 1000)) / (totalAssets + 1);
     }
 
-    /// @notice Floor conversion: floor(shares * (totalAssets + 1) / (totalSupply + 1))
+    /// @notice Floor conversion: floor(shares * (totalAssets + 1) / (totalSupply + 1000))
     function convertToAssets(uint256 shares) external view returns (uint256) {
-        return (shares * (totalAssets + 1)) / (totalSupply + 1);
+        return (shares * (totalAssets + 1)) / (totalSupply + 1000);
     }
 
+    /// `[FRC4626-C01]` Accounting-only vault requires authorized `yieldManager` (custodian) to credit deposits.
     function deposit(uint256 assets, tag32 receiver) external returns (uint256) {
+        require(msg.sender == yieldManager, "FRC4626: only custodian");
         require(receiver != tag32(0), "FRC4626: zero receiver");
         require(assets > 0, "FRC4626: zero assets");
-        uint256 shares = (assets * (totalSupply + 1)) / (totalAssets + 1);
+        uint256 shares = (assets * (totalSupply + 1000)) / (totalAssets + 1);
         require(shares > 0, "FRC4626: zero shares");
         totalAssets += assets;
         totalSupply += shares;
@@ -101,12 +103,13 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
         return shares;
     }
 
-    /// @notice Mint exact `shares` charging ceil(shares * (totalAssets + 1) / (totalSupply + 1)) assets.
+    /// @notice Mint exact `shares` charging ceil(shares * (totalAssets + 1) / (totalSupply + 1000)) assets.
     function mint(uint256 shares, tag32 receiver) external returns (uint256) {
+        require(msg.sender == yieldManager, "FRC4626: only custodian");
         require(receiver != tag32(0), "FRC4626: zero receiver");
         require(shares > 0, "FRC4626: zero shares");
         uint256 num = shares * (totalAssets + 1);
-        uint256 den = totalSupply + 1;
+        uint256 den = totalSupply + 1000;
         uint256 assets = (num + den - 1) / den;
         totalAssets += assets;
         totalSupply += shares;
@@ -116,11 +119,11 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
         return assets;
     }
 
-    /// @notice Withdraw exact `assets` burning ceil(assets * (totalSupply + 1) / (totalAssets + 1)) shares.
+    /// @notice Withdraw exact `assets` burning ceil(assets * (totalSupply + 1000) / (totalAssets + 1)) shares.
     function withdraw(uint256 assets, tag32 receiver, tag32 owner) external returns (uint256) {
         require(receiver != tag32(0), "FRC4626: zero receiver");
         require(assets > 0 && assets <= totalAssets, "FRC4626: invalid assets");
-        uint256 num = assets * (totalSupply + 1);
+        uint256 num = assets * (totalSupply + 1000);
         uint256 den = totalAssets + 1;
         uint256 shares = (num + den - 1) / den;
         require(shares > 0 && balanceOf[owner] >= shares, "FRC4626: insufficient shares");

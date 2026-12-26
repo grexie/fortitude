@@ -33,7 +33,7 @@ All proofs bind `domainSeparator = P2Compress(P2Hash(this.address), P2Hash(chain
 ### Constructor (`init`)
 | Selector | Canonical Signature | Arguments |
 |---|---|---|
-| `0xe9aa7164` | `init(string,string,u8,string,bytes32,uint128,u64)` | `name`, `symbol`, `decimals`, `iconUrl`, `minterCommitment`, `maxSupply`, `chainId` |
+| `0x00000000` (V12; legacy pre-V12 `0xe9aa7164`) | `init(string,string,u8,string,bytes32,uint128,u64)` | `name`, `symbol`, `decimals`, `iconUrl`, `minterCommitment`, `maxSupply`, `chainId` |
 
 ### View & Shielded External Methods (`IFRC34 = 0x8aca7b37`)
 | Selector | Canonical Signature | Mutating | Circuit Weight / `verifier_id` |

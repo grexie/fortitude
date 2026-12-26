@@ -58,7 +58,7 @@ Compile the full reference implementation with `forc build examples/forlica/FRC2
 ### Constructor / One-Time Initialization
 | Selector | Canonical Signature | Arguments |
 |---|---|---|
-| `0x012306a7` | `init(string,string,u8,string,uint256,tag32)` | `name`, `symbol`, `decimals`, `iconUrl` (SVG URL), `initialSupply: uint256`, `initialHolder: tag32` |
+| `0x00000000` (V12; legacy pre-V12 `0x012306a7`) | `init(string,string,u8,string,uint256,tag32)` | `name`, `symbol`, `decimals`, `iconUrl` (SVG URL), `initialSupply: uint256`, `initialHolder: tag32` |
 
 `init` MUST revert if the contract has already been initialized (legacy `m:init` or the V7 initialization word).
 

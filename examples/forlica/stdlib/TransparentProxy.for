@@ -41,6 +41,7 @@ contract TransparentProxy is ITransparentProxy {
         require(bytes32(msg.sender) == sload(FIP1967_ADMIN_SLOT), "TransparentProxy: only admin");
         require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "TransparentProxy: frozen");
         require(newImpl != bytes32(0), "TransparentProxy: zero impl");
+        require(newImpl != this.address, "TransparentProxy: self impl");
         sstore(FIP1967_IMPL_SLOT, newImpl);
         emit Upgraded(newImpl);
         return true;

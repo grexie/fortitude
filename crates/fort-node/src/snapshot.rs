@@ -632,8 +632,9 @@ impl CachedSnapshotRelay {
             st.entries.insert(mh, entry);
             st.order.retain(|x| x != &mh);
             st.order.push(mh);
-            // Retain strictly 1 in-RAM snapshot on lightweight sentry/seed hosts to cap RAM usage.
-            while st.order.len() > 1 {
+            // `[SYNC-02]` Retain 2 snapshots on sentry/seed hosts so external peers downloading chunks
+            // across a 30s refresh boundary never see mid-download chunk eviction!
+            while st.order.len() > 2 {
                 let evicted = st.order.remove(0);
                 st.entries.remove(&evicted);
             }
@@ -717,6 +718,17 @@ pub async fn sync_chunked_snapshot_from_p2p(
     let mut best: Option<(Address, ChunkedSnapshotManifest)> = None;
     let mut reject_reasons: Vec<String> = Vec::new();
     for (peer_id, manifest_bytes) in raw_manifests {
+        // `[SYNC-02]` Cap P2P manifest JSON at 512 KiB before parsing (matching `CachedSnapshotRelay`)!
+        if manifest_bytes.len() > 512 * 1024 {
+            let reason = format!(
+                "{}: oversized manifest JSON ({} bytes > 512 KiB)",
+                peer_id.to_bech32m(),
+                manifest_bytes.len()
+            );
+            tracing::warn!("FORTSS01 manifest rejected from {reason}");
+            reject_reasons.push(reason);
+            continue;
+        }
         let m = match serde_json::from_slice::<ChunkedSnapshotManifest>(&manifest_bytes) {
             Ok(m) => m,
             Err(e) => {

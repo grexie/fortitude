@@ -478,7 +478,7 @@ async fn handle_sync_req(
             && (path == "/sync/healthz"
                 || path.starts_with("/sync/archive/block/")
                 || path == "/sync/certificates"
-                || path == "/sync/certificates/index");
+                || path == "/sync/certificates/heights");
         if !allowed {
             return json_resp(
                 StatusCode::FORBIDDEN,

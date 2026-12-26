@@ -1445,6 +1445,9 @@ fn format_smt_proof(proof: Option<Vec<(bool, [u8; 32])>>) -> Option<Vec<Value>> 
     })
 }
 
+const MAX_LOG_FILTER_ENTRIES: usize = 64;
+const MAX_READONLY_CALL_PAYLOAD_BYTES: usize = 65_536;
+
 fn parse_log_filter_from_json(obj: &Value) -> Result<LogFilter, String> {
     let mut filter = LogFilter::default();
     if let Some(addr_v) = obj.get("address") {
@@ -1455,6 +1458,11 @@ fn parse_log_filter_from_json(obj: &Value) -> Result<LogFilter, String> {
                     set.insert(parse_address_flexible(s)?);
                 }
             } else if let Some(arr) = addr_v.as_array() {
+                if arr.len() > MAX_LOG_FILTER_ENTRIES {
+                    return Err(format!(
+                        "`address` filter exceeds maximum {MAX_LOG_FILTER_ENTRIES} entries"
+                    ));
+                }
                 if arr.is_empty() {
                     filter.match_none = true;
                 } else {
@@ -1507,6 +1515,11 @@ fn parse_log_filter_from_json(obj: &Value) -> Result<LogFilter, String> {
                 } else if let Some(s) = first.as_str() {
                     t0_set.insert(parse_hash32(s)?);
                 } else if let Some(arr) = first.as_array() {
+                    if arr.len() > MAX_LOG_FILTER_ENTRIES {
+                        return Err(format!(
+                            "`topics[0]` filter exceeds maximum {MAX_LOG_FILTER_ENTRIES} entries"
+                        ));
+                    }
                     if arr.is_empty() {
                         filter.match_none = true;
                     } else {
@@ -3211,6 +3224,12 @@ async fn handle_http_route(
                 json!({ "error": "invalid `data_hex`" }),
             );
         };
+        if payload.len() > MAX_READONLY_CALL_PAYLOAD_BYTES {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": format!("call payload exceeds maximum {MAX_READONLY_CALL_PAYLOAD_BYTES} bytes") }),
+            );
+        }
         let caller_tag: [u8; 32] = match v.get("caller_tag_hex").and_then(|x| x.as_str()) {
             Some(h) if !h.is_empty() => match parse_hash32(h) {
                 Ok(arr) => arr,
@@ -3222,6 +3241,12 @@ async fn handle_http_route(
                 }
             },
             _ => [0u8; 32],
+        };
+        let Ok(_call_permit) = policy.blocking_sem.clone().try_acquire_owned() else {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": "RPC call concurrency limit reached; retry shortly" }),
+            );
         };
         let height = node.latest_height();
         let state_root = node.state_roots().ok().map(|r| hex::encode(r.state_root));
@@ -4215,10 +4240,21 @@ async fn dispatch_json_rpc(
                 .unwrap_or("");
             let payload =
                 hex::decode(data_hex.trim_start_matches("0x")).map_err(|e| (-32602, e.to_string()))?;
+            if payload.len() > MAX_READONLY_CALL_PAYLOAD_BYTES {
+                return Err((
+                    -32602,
+                    format!("call payload exceeds maximum {MAX_READONLY_CALL_PAYLOAD_BYTES} bytes"),
+                ));
+            }
             let caller_tag: [u8; 32] = match obj.get("caller_tag_hex").and_then(|v| v.as_str()) {
                 Some(h) if !h.is_empty() => parse_hash32(h).map_err(|e| (-32602, e))?,
                 _ => [0u8; 32],
             };
+            let _call_permit = policy
+                .blocking_sem
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| (-32005, "RPC call concurrency limit reached; retry shortly".to_string()))?;
             let out = tokio::time::timeout(
                 RPC_CALL_TIMEOUT,
                 node.call_contract_readonly(contract, caller_tag, payload),

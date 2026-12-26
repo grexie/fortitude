@@ -901,9 +901,13 @@ impl HostExtension for FortHostExtension {
                             .len()
                             .saturating_add(salt_bytes.len())
                             .saturating_add(init_payload.len());
+                        // `[VM-AUD-07]` State-creation fuel floor (32,000) matching permanent account + init-slot creation.
+                        const CLONE_CONTRACT_BASE_FUEL: u64 = 32_000;
+                        const MAX_CLONES_PER_TX: usize = 64;
                         consume_host_fuel(
                             &mut store,
-                            pf.delegate_call_base
+                            CLONE_CONTRACT_BASE_FUEL
+                                .max(pf.delegate_call_base)
                                 .saturating_add(host_copy_fuel(total_bytes)),
                         )?;
                         let Ok(source_raw) = <[u8; 32]>::try_from(source_bytes) else {
@@ -931,7 +935,7 @@ impl HostExtension for FortHostExtension {
                             return Ok((Err("VM handle unavailable for clone-contract".to_string()),));
                         };
 
-                        let (code_hash, code_bytes, new_addr, existing, snap) = {
+                        let (code_hash, code_bytes, new_addr, existing, snap_opt) = {
                             let st = store
                                 .data()
                                 .get_extension::<ContractCallState>()
@@ -941,6 +945,11 @@ impl HostExtension for FortHostExtension {
                                     "clone-contract requires unrestricted execution scope"
                                         .to_string(),
                                 ),));
+                            }
+                            if st.overlay.cloned_account_count() >= MAX_CLONES_PER_TX {
+                                return Ok((Err(format!(
+                                    "clone-contract per-tx limit ({MAX_CLONES_PER_TX}) exceeded"
+                                )),));
                             }
                             let src_acct = match st.overlay.get_account_with_overlay(&source_addr) {
                                 Ok(a) => a,
@@ -964,7 +973,13 @@ impl HostExtension for FortHostExtension {
                             if existing.code_hash.is_some() {
                                 return Ok((Err("cloned contract address already deployed".to_string()),));
                             }
-                            (code_hash, code_bytes, new_addr, existing, st.overlay.snapshot_with_clones())
+                            // `[VM-AUD-07]` Avoid deep-cloning block `SnapshotOverlay` when `init_payload` is empty!
+                            let snap_opt = if init_payload.is_empty() {
+                                None
+                            } else {
+                                Some(st.overlay.snapshot_with_clones())
+                            };
+                            (code_hash, code_bytes, new_addr, existing, snap_opt)
                         };
 
                         let mut new_acct = existing;
@@ -1011,7 +1026,7 @@ impl HostExtension for FortHostExtension {
                                 child_ctx,
                                 init_payload,
                                 remaining_fuel,
-                                snap,
+                                snap_opt.expect("snap_opt populated for non-empty init_payload"),
                                 depth + 1,
                             )
                             .await

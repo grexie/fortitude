@@ -131,6 +131,13 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 if p.data.is_empty() || p.value > 0 {
                     // Native value transfer or value-bearing call mutates target balance.
                     writes.insert(ResourceKey::Account(to));
+                    if !p.data.is_empty()
+                        && tx.body.read_set.is_empty()
+                        && tx.body.write_set.is_empty()
+                    {
+                        // `[WAVE-M01]` Unrestricted value-bearing contract calls also lock storage.
+                        writes.insert(ResourceKey::ContractWhole(to));
+                    }
                 } else if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
                     // Unrestricted contract call locks target storage & account conservatively.
                     writes.insert(ResourceKey::ContractWhole(to));
@@ -552,6 +559,14 @@ pub fn parallel_pre_verify_full(
                                 public_sender: None,
                             };
                         };
+                        if sponsor.sig_alg != fort_crypto::SigAlg::MlDsa65 {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some("FIP-103 sponsor signature must use ML-DSA-65".into()),
+                                pq_fuel: 0,
+                                public_sender: None,
+                            };
+                        }
                         if !sponsor.verify(expected_chain_id, expected_genesis_hash, &unsigned_digest) {
                             return PreVerifyOutcome {
                                 valid: false,
@@ -570,7 +585,25 @@ pub fn parallel_pre_verify_full(
                         }
                         // Zero-balance sponsored onboarding calls carry no shielded spend notes or attached value,
                         // authenticated strictly by the independent sponsor ML-DSA-65 signature (FIP-103 Mode A).
+                        // [ZK-01 / VM-AUD-01] Mode A has no user STARK proof, so `caller_tag` MUST be zero
+                        // and Mode A MUST NOT invoke reserved Protocol V12 creator-only `init` (`0x00000000`)!
                         if s.nullifiers.is_empty() && s.output_commitments.is_empty() {
+                            if s.caller_tag != [0u8; 32] {
+                                return PreVerifyOutcome {
+                                    valid: false,
+                                    reason: Some("FIP-103 Mode A zero-note sponsored call must use zero caller_tag".into()),
+                                    pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                    public_sender: None,
+                                };
+                            }
+                            if s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR {
+                                return PreVerifyOutcome {
+                                    valid: false,
+                                    reason: Some("FIP-103 Mode A zero-note sponsored call cannot invoke creator init (0x00000000)".into()),
+                                    pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                    public_sender: None,
+                                };
+                            }
                             if !s.encrypted_notes.is_empty() {
                                 return PreVerifyOutcome {
                                     valid: false,
@@ -606,14 +639,21 @@ pub fn parallel_pre_verify_full(
                             };
                         }
                     }
-                    if env.body.gas_limit <= pq_fuel.shielded_proof_verify {
+                    let shielded_pq_cost = if s.fee_sponsor.is_some() {
+                        pq_fuel
+                            .shielded_proof_verify
+                            .saturating_add(pq_fuel.ml_dsa_65_verify)
+                    } else {
+                        pq_fuel.shielded_proof_verify
+                    };
+                    if env.body.gas_limit <= shielded_pq_cost {
                         return PreVerifyOutcome {
                             valid: false,
                             reason: Some(format!(
                                 "gas_limit {} must exceed shielded PQ verification fuel {}",
-                                env.body.gas_limit, pq_fuel.shielded_proof_verify
+                                env.body.gas_limit, shielded_pq_cost
                             )),
-                            pq_fuel: pq_fuel.shielded_proof_verify,
+                            pq_fuel: shielded_pq_cost,
                             public_sender: None,
                         };
                     }
@@ -1881,6 +1921,13 @@ async fn execute_shielded_tx(
         .flatten();
     if vm.v12_clone_init() {
         if is_init_opcode {
+            if s.fee_sponsor.is_some() && s.nullifiers.is_empty() {
+                return failed_sponsored_or_shielded(
+                    "init (0x00000000) cannot be invoked by FIP-103 Mode A zero-note call".into(),
+                    pq_fuel,
+                )
+                .into();
+            }
             match pending_creator_init {
                 Some(ref expected_creator) if s.caller_tag.as_slice() == expected_creator.as_slice() => {}
                 Some(_) => {
@@ -1913,9 +1960,17 @@ async fn execute_shielded_tx(
 
     let vm_gas_limit = env.body.gas_limit - pq_fuel;
     let attached_value = s.disclosed_value.unwrap_or(0);
-    // Payout budget (`[C-02]`): exclusive wave calls may draw from `contract.balance + attached_value`;
-    // concurrent key-sharded wave calls cannot race on shared contract balance.
-    let payout_budget = if target_exclusive {
+    let is_vesting_target = fort_state::is_fip101_vesting_contract(&contract_addr);
+    // Payout budget (`[C-02]`, `[VM-AUD-02]`): under Protocol V11+ (`FIP-115`), NEVER include
+    // unaccepted `attached_value` in legacy `payout_budget`; `attached_value` becomes spendable
+    // only after explicit `accept-custody()`.
+    let payout_budget = if vm.v11_fip115() && !is_vesting_target {
+        if target_exclusive {
+            contract_acct.balance
+        } else {
+            0
+        }
+    } else if target_exclusive {
         contract_acct.balance.saturating_add(attached_value)
     } else {
         attached_value
@@ -1961,10 +2016,21 @@ async fn execute_shielded_tx(
                     {
                         batch.new_notes.push((*cm, enc.clone()));
                     }
-                    // Apply verified contract balance delta (`[C-02]`, `FIP-115`):
-                    // When FIP-115 host custody was mutated, sync Account.balance directly from the
-                    // host-verified `custody_final_balance`; otherwise apply legacy delta.
+                    // Apply verified contract balance delta (`[C-02]`, `FIP-115`, `[VM-AUD-02]`):
+                    // When FIP-115 host custody was mutated, verify exact per-tx balance conservation
+                    // and sync Account.balance directly from host-verified `custody_final_balance`.
                     if let Some(final_custody_bal) = res.custody_final_balance {
+                        let lhs = contract_acct.balance.checked_add(res.custody_accepted_amount);
+                        let rhs = final_custody_bal
+                            .checked_add(res.emitted_value_total)
+                            .and_then(|v| v.checked_add(res.custody_burned));
+                        if lhs != rhs || lhs.is_none() {
+                            return failed_sponsored_or_shielded(
+                                "FIP-115 custody balance conservation invariant violated".into(),
+                                total_fuel,
+                            )
+                            .into();
+                        }
                         let mut updated_contract = contract_acct;
                         updated_contract.balance = final_custody_bal;
                         batch.accounts.insert(contract_addr, updated_contract);

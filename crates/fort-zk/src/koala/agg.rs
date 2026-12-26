@@ -1024,36 +1024,57 @@ struct ColdVerifierCache {
 
 static COLD_VERIFIER_CACHE: OnceLock<Mutex<ColdVerifierCache>> = OnceLock::new();
 
-/// Returns a cached (bounded, 32-entry FIFO) `ColdOuterSealVerifier` for `descriptor_bytes`,
-/// avoiding repeated AIR reconstruction on repeated cold batch seal verifications (`ZK-M05`).
-pub fn get_or_decode_koala_descriptor(
-    descriptor_bytes: &[u8],
-) -> Result<(u32, u32, Arc<ColdOuterSealVerifier>)> {
-    let vid = descriptor_verifier_id(descriptor_bytes);
+/// Looks up a cached `ColdOuterSealVerifier` in the 32-entry LRU cache (`[ZK-06]`).
+fn lookup_cached_koala_descriptor(vid: &[u8; 32]) -> Option<(u32, u32, Arc<ColdOuterSealVerifier>)> {
     let cache = COLD_VERIFIER_CACHE.get_or_init(|| {
         Mutex::new(ColdVerifierCache {
             map: HashMap::with_capacity(COLD_VERIFIER_CACHE_CAP),
             order: VecDeque::with_capacity(COLD_VERIFIER_CACHE_CAP),
         })
     });
-    if let Ok(guard) = cache.lock() {
-        if let Some(entry) = guard.map.get(&vid) {
-            return Ok(entry.clone());
+    let mut guard = cache.lock().ok()?;
+    let entry = guard.map.get(vid)?.clone();
+    // Promote on LRU hit
+    guard.order.retain(|k| k != vid);
+    guard.order.push_back(*vid);
+    Some(entry)
+}
+
+/// Inserts a verified `ColdOuterSealVerifier` into the bounded 32-entry LRU cache (`[ZK-06]`).
+fn insert_cached_koala_descriptor(vid: [u8; 32], entry: (u32, u32, Arc<ColdOuterSealVerifier>)) {
+    let cache = COLD_VERIFIER_CACHE.get_or_init(|| {
+        Mutex::new(ColdVerifierCache {
+            map: HashMap::with_capacity(COLD_VERIFIER_CACHE_CAP),
+            order: VecDeque::with_capacity(COLD_VERIFIER_CACHE_CAP),
+        })
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.map.contains_key(&vid) {
+            guard.order.retain(|k| k != &vid);
+            guard.order.push_back(vid);
+            return;
         }
+        if guard.order.len() >= COLD_VERIFIER_CACHE_CAP {
+            if let Some(evict) = guard.order.pop_front() {
+                guard.map.remove(&evict);
+            }
+        }
+        guard.order.push_back(vid);
+        guard.map.insert(vid, entry);
+    }
+}
+
+/// Returns a cached (bounded, 32-entry LRU) `ColdOuterSealVerifier` for `descriptor_bytes`.
+pub fn get_or_decode_koala_descriptor(
+    descriptor_bytes: &[u8],
+) -> Result<(u32, u32, Arc<ColdOuterSealVerifier>)> {
+    let vid = descriptor_verifier_id(descriptor_bytes);
+    if let Some(entry) = lookup_cached_koala_descriptor(&vid) {
+        return Ok(entry);
     }
     let (chain_id, batch_size, verifier) = decode_koala_descriptor(descriptor_bytes)?;
     let entry = (chain_id, batch_size, Arc::new(verifier));
-    if let Ok(mut guard) = cache.lock() {
-        if !guard.map.contains_key(&vid) {
-            if guard.order.len() >= COLD_VERIFIER_CACHE_CAP {
-                if let Some(evict) = guard.order.pop_front() {
-                    guard.map.remove(&evict);
-                }
-            }
-            guard.order.push_back(vid);
-            guard.map.insert(vid, entry.clone());
-        }
-    }
+    insert_cached_koala_descriptor(vid, entry.clone());
     Ok(entry)
 }
 
@@ -1171,18 +1192,29 @@ pub fn verify_koala_batch_seal(descriptor_bytes: &[u8], seal: &KoalaBatchSeal) -
         seal.verifier_id == expected_vid,
         "batch seal verifier_id mismatch"
     );
-    let (chain_id, batch_size, verifier) = get_or_decode_koala_descriptor(descriptor_bytes)?;
+    // `[ZK-06]` Validate statement root & decode outer seal BEFORE descriptor decoding,
+    // and only insert into `COLD_VERIFIER_CACHE` AFTER cryptographic verification succeeds!
+    let root = super::hash::bytes32_to_koala_strict(&seal.statements_root)
+        .map_err(|e| anyhow::anyhow!("invalid statements_root: {e}"))?;
+    let batch = decode_outer_seal(&seal.seal_bytes)?;
+    let (chain_id, batch_size, verifier, was_cached) =
+        if let Some((cid, bs, v)) = lookup_cached_koala_descriptor(&expected_vid) {
+            (cid, bs, v, true)
+        } else {
+            let (cid, bs, v) = decode_koala_descriptor(descriptor_bytes)?;
+            (cid, bs, Arc::new(v), false)
+        };
     ensure!(
         chain_id == seal.chain_id && batch_size == seal.batch_size,
         "batch seal chain_id/batch_size mismatch against descriptor"
     );
-    let root = super::hash::bytes32_to_koala_strict(&seal.statements_root)
-        .map_err(|e| anyhow::anyhow!("invalid statements_root: {e}"))?;
     let ctx = bytes32_to_koala_hashed(&seal.context_hash);
     let payout = bytes32_to_koala_hashed(&seal.prover_payout);
     let expected = compute_outer_statement(chain_id, root, batch_size as usize, ctx, payout);
-    let batch = decode_outer_seal(&seal.seal_bytes)?;
     verifier.verify(&batch, &expected)?;
+    if !was_cached {
+        insert_cached_koala_descriptor(expected_vid, (chain_id, batch_size, verifier));
+    }
     Ok(())
 }
 

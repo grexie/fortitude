@@ -46,9 +46,17 @@ pub unsafe extern "C" fn cabi_realloc(
     align: usize,
     new_len: usize,
 ) -> *mut u8 {
-    let layout = Layout::from_size_align_unchecked(new_len.max(1), align.max(1));
+    // `[RUST-H01]` Trap on invalid alignment or OOM instead of returning null (`0x00000000`)!
+    let eff_align = align.max(1);
+    if !eff_align.is_power_of_two() {
+        core::arch::wasm32::unreachable();
+    }
+    let layout = Layout::from_size_align_unchecked(new_len.max(1), eff_align);
     let new_ptr = ALLOC.alloc(layout);
-    if !old_ptr.is_null() && old_len > 0 && !new_ptr.is_null() {
+    if new_ptr.is_null() {
+        core::arch::wasm32::unreachable();
+    }
+    if !old_ptr.is_null() && old_len > 0 {
         core::ptr::copy_nonoverlapping(old_ptr, new_ptr, old_len.min(new_len));
     }
     new_ptr
@@ -93,10 +101,11 @@ impl Guest for Treasury {
         let due = vested
             .checked_sub(paid)
             .ok_or("inconsistent timestamp or counter")?;
-        // Reject both disclosed AND hidden attached shielded value commitments (`[VM-L01]`).
-        if context::attached_value_commitment().iter().any(|&b| b != 0)
-            || context::disclosed_value_le().is_some_and(|v| v.iter().any(|&b| b != 0))
-        {
+        // `[VEST-C01]` Reject any positive disclosed deposit while permitting standard shielded
+        // zero-value transactions (whose Poseidon2 hiding `attached_value_commitment` is non-zero!).
+        // L1 consensus (`fort-node` / `fort-state`) additionally forbids FIP-115 custody targeting
+        // immutable FIP-101 vesting contracts.
+        if context::disclosed_value_le().is_some_and(|v| v.iter().any(|&b| b != 0)) {
             return Err("treasury does not take deposits".into());
         }
         match input.as_slice() {

@@ -2594,12 +2594,38 @@ impl FortNode {
                         }
                     }
                 }
-                let base_fee = self.base_fee_for(s.target_contract);
-                let pq_cost = if s.fee_sponsor.is_some()
+                let is_mode_a = s.fee_sponsor.is_some()
                     && s.nullifiers.is_empty()
-                    && s.output_commitments.is_empty()
-                {
+                    && s.output_commitments.is_empty();
+                if is_mode_a {
+                    // `[ZK-01 / VM-AUD-01]` Mode A zero-note sponsored call has no user STARK proof,
+                    // so `caller_tag` MUST be zero and it MUST NOT invoke creator-only `init` (`0x00000000`)!
+                    if s.caller_tag != [0u8; 32] {
+                        return Err(anyhow!(
+                            "FIP-103 Mode A zero-note sponsored call must use zero caller_tag"
+                        ));
+                    }
+                    if s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR {
+                        return Err(anyhow!(
+                            "FIP-103 Mode A zero-note sponsored call cannot invoke creator init (0x00000000)"
+                        ));
+                    }
+                }
+                // `[NEG-M1]` Reject zero `gas_price` on shielded tx RPC/mempool admission (while preserving
+                // deterministic replay of historical Chain 4314 blocks in `validate_block_proposal`).
+                if tx.body.gas_price == 0 {
+                    return Err(anyhow!(
+                        "shielded tx gas_price must be non-zero"
+                    ));
+                }
+                let base_fee = self.base_fee_for(s.target_contract);
+                let pq_cost = if is_mode_a {
                     self.vm.pq_fuel().ml_dsa_65_verify
+                } else if s.fee_sponsor.is_some() {
+                    self.vm
+                        .pq_fuel()
+                        .shielded_proof_verify
+                        .saturating_add(self.vm.pq_fuel().ml_dsa_65_verify)
                 } else {
                     self.vm.pq_fuel().shielded_proof_verify
                 };
@@ -2608,6 +2634,11 @@ impl FortNode {
                         return Err(anyhow!(
                             "FIP-103 fee sponsorship is inactive at protocol v{}",
                             active_params.protocol_version
+                        ));
+                    }
+                    if sp.sig_alg != fort_crypto::SigAlg::MlDsa65 {
+                        return Err(anyhow!(
+                            "FIP-103 sponsor authorization must use ML-DSA-65"
                         ));
                     }
                     let min_fee_needed = required_shielded_base_fee(
@@ -3209,21 +3240,16 @@ impl FortNode {
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
 
         let mut drained = Vec::new();
+        let fixed_fees = active_params.fixed_resource_fees;
         {
             let mut mp = self.mempool.lock().unwrap();
             if !mp.queue.is_empty() {
-                let mut candidates: Vec<(usize, u128, TxEnvelope, usize)> = mp
+                let mut candidates: Vec<(usize, (u128, u128), TxEnvelope, usize)> = mp
                     .queue
                     .drain(..)
                     .enumerate()
                     .map(|(arrival_idx, (tx, wire_sz))| {
-                        let priority = match &tx.body.kind {
-                            TxKind::Shielded(s) => {
-                                let gl = (tx.body.gas_limit.max(1)) as u128;
-                                s.fee / gl
-                            }
-                            TxKind::Public(_) => tx.body.gas_price,
-                        };
+                        let priority = tx_mempool_priority(&tx, fixed_fees);
                         (arrival_idx, priority, tx, wire_sz)
                     })
                     .collect();
@@ -3616,20 +3642,18 @@ impl FortNode {
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
 
         // Non-destructive mempool selection (keeps txs queued until Commit QC finalizes!)
+        let fixed_fees = active_params.fixed_resource_fees;
         let selected: Vec<TxEnvelope> = {
             let mp = self.mempool.lock().unwrap();
             if mp.queue.is_empty() {
                 Vec::new()
             } else {
-                let mut candidates: Vec<(usize, u128, TxEnvelope, usize)> = mp
+                let mut candidates: Vec<(usize, (u128, u128), TxEnvelope, usize)> = mp
                     .queue
                     .iter()
                     .enumerate()
                     .map(|(arrival_idx, (tx, wire_sz))| {
-                        let priority = match &tx.body.kind {
-                            TxKind::Shielded(s) => s.fee / (tx.body.gas_limit.max(1) as u128),
-                            TxKind::Public(_) => tx.body.gas_price,
-                        };
+                        let priority = tx_mempool_priority(tx, fixed_fees);
                         (arrival_idx, priority, tx.clone(), *wire_sz)
                     })
                     .collect();
@@ -4136,6 +4160,17 @@ impl FortNode {
         .await?;
 
         let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
+        // `[VM-AUD-06]` Reject blocks packing zero-fee reverting `disclosed_value > 0` calls
+        // (prevents Byzantine proposers from replaying 0-gas reverting txs in every block).
+        for (env, rcpt) in envs.iter().zip(exec_out.receipts.iter()) {
+            if let TxKind::Shielded(ref s) = env.body.kind {
+                if s.disclosed_value.unwrap_or(0) > 0 && !rcpt.success && rcpt.gas_paid == 0 {
+                    bail!(
+                        "proposal contains reverting disclosed_value > 0 transaction with zero gas_paid at height {expected_height}"
+                    );
+                }
+            }
+        }
         ensure!(
             exec_out.roots.state_root == block.header.state_root
                 && exec_out.roots.accounts_root == block.header.accounts_root
@@ -4666,6 +4701,33 @@ fn sparse_public_index_preserves_every_checkpoint() {
     assert!(archive_present(&rows));
 }
 
+/// Computes mempool ordering priority `(tip_per_gas, raw_tip)`.
+///
+/// `[WAVE-H01]` Under `FIP-100` (`fixed_resource_fees == true`, Protocol V11+), burned base fees
+/// are strictly subtracted BEFORE dividing by `gas_limit` so attackers cannot front-run honest
+/// zero-tip users at zero extra cost by shrinking `gas_limit`, and burned base fees on calls/deploys
+/// can never invert priority against real proposer tips. Zero-tip transactions tie at `(0, 0)` and
+/// preserve strict FIFO arrival order.
+fn tx_mempool_priority(tx: &TxEnvelope, fixed_resource_fees: bool) -> (u128, u128) {
+    let gl = (tx.body.gas_limit.max(1)) as u128;
+    match &tx.body.kind {
+        TxKind::Shielded(s) => {
+            if fixed_resource_fees {
+                if s.fee_sponsor.is_some() {
+                    return (0, 0);
+                }
+                let base = required_shielded_base_fee(true, 0, tx.body.gas_limit, 0, s)
+                    .unwrap_or(u128::MAX);
+                let tip = s.fee.saturating_sub(base);
+                (tip / gl, tip)
+            } else {
+                (s.fee / gl, s.fee)
+            }
+        }
+        TxKind::Public(_) => (tx.body.gas_price, tx.body.gas_price),
+    }
+}
+
 #[cfg(test)]
 mod v051_audit_tests {
     use super::*;
@@ -4701,7 +4763,7 @@ mod v051_audit_tests {
                 attached_value_commitment: [0; 32],
                 disclosed_value: None,
                 fee: 0,
-                caller_tag: [0x11; 32],
+                caller_tag: [0u8; 32],
                 target_contract: Some(target),
                 deploy_salt: None,
                 payload: vec![1, 2, 3, 4],
@@ -4854,6 +4916,29 @@ mod v051_audit_tests {
         // [NODE-H03] target_contract == Some(Address::ZERO) MUST be rejected!
         let zero_target = mk_sponsored_tx(node.chain_id(), node.genesis_hash(), &sponsor, Address::ZERO, 98, 10_000_000, 500_000, 10);
         assert!(node.submit_tx(zero_target).is_err());
+
+        // [ZK-01 / VM-AUD-01] Mode A zero-note sponsored calls MUST reject non-zero caller_tag and `0x00000000` init!
+        {
+            let mut spoof = mk_sponsored_tx(node.chain_id(), node.genesis_hash(), &sponsor, target_a, 97, 10_000_000, 500_000, 10);
+            if let TxKind::Shielded(ref mut s) = spoof.body.kind {
+                s.caller_tag = [0x42; 32];
+                s.fee_sponsor = None;
+            }
+            let digest = spoof.body.unsigned_sponsored_body_digest().unwrap();
+            let auth = FeeSponsorAuth::sign(node.chain_id(), node.genesis_hash(), [0xAA; 32], 97, 10_000_000, 10, Some(target_a), &digest, &sponsor).unwrap();
+            if let TxKind::Shielded(ref mut s) = spoof.body.kind { s.fee_sponsor = Some(auth); }
+            assert!(node.submit_tx(spoof).is_err(), "Mode A with non-zero caller_tag must be rejected");
+
+            let mut init_call = mk_sponsored_tx(node.chain_id(), node.genesis_hash(), &sponsor, target_a, 96, 10_000_000, 500_000, 10);
+            if let TxKind::Shielded(ref mut s) = init_call.body.kind {
+                s.payload = vec![0, 0, 0, 0, 1, 2];
+                s.fee_sponsor = None;
+            }
+            let digest2 = init_call.body.unsigned_sponsored_body_digest().unwrap();
+            let auth2 = FeeSponsorAuth::sign(node.chain_id(), node.genesis_hash(), [0xAA; 32], 96, 10_000_000, 10, Some(target_a), &digest2, &sponsor).unwrap();
+            if let TxKind::Shielded(ref mut s) = init_call.body.kind { s.fee_sponsor = Some(auth2); }
+            assert!(node.submit_tx(init_call).is_err(), "Mode A calling 0x00000000 init must be rejected");
+        }
 
         // [NODE-C02] Admit tx1 (reserves 10M of 15M budget). Duplicate nonce 1 OR over-budget tx2 (10M + 10M > 15M) MUST fail!
         node.submit_tx(tx1.clone()).unwrap();

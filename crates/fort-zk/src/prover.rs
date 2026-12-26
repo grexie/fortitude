@@ -558,8 +558,16 @@ pub fn verify_shielded_stark(
             return Err(format!("disclosed_limbs[{i}] exceeds u32::MAX"));
         }
     }
+    // `[ZK-10]` Reject duplicate nullifiers in legacy ShieldedTxAir verifier too!
+    if pub_inputs.nullifiers[0] == pub_inputs.nullifiers[1] {
+        return Err("duplicate nullifiers within shielded transaction".into());
+    }
+    // `[ZK-02]` Strictly reject trailing bytes / non-canonical encodings before inspecting `fri_proof.num_partitions()`!
     let proof = Proof::from_bytes(proof_bytes)
         .map_err(|e| format!("malformed STARK proof bytes: {e}"))?;
+    if proof.to_bytes() != proof_bytes {
+        return Err("malformed STARK proof: trailing or non-canonical bytes rejected".into());
+    }
     let ti = proof.trace_info();
     if ti.is_multi_segment()
         || ti.main_trace_width() != TRACE_WIDTH
@@ -593,24 +601,24 @@ pub fn verify_shielded_stark(
     if proof_bytes.len() < 9 || proof_bytes[proof_bytes.len() - 9] >= 6 {
         return Err("invalid ShieldedTxAir proof FRI partition count".into());
     }
-    if proof.fri_proof.num_partitions() >= 64 {
-        return Err(format!(
-            "invalid ShieldedTxAir proof FRI num_partitions: {}",
-            proof.fri_proof.num_partitions()
-        ));
-    }
     let acceptable = AcceptableOptions::OptionSet(vec![default_proof_options()]);
     let pub_cloned = pub_inputs.clone();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        if proof.fri_proof.num_partitions() >= 64 {
+            return Err(format!(
+                "invalid ShieldedTxAir proof FRI num_partitions: {}",
+                proof.fri_proof.num_partitions()
+            ));
+        }
         winterfell::verify::<
             ShieldedTxAir,
             Blake3_256<BaseElement>,
             DefaultRandomCoin<Blake3_256<BaseElement>>,
             MerkleTree<Blake3_256<BaseElement>>,
         >(proof, pub_cloned, &acceptable)
+        .map_err(|e| format!("STARK proof verification failed: {e}"))
     }))
     .map_err(|_| "STARK proof verification rejected malformed proof".to_string())?
-    .map_err(|e| format!("STARK proof verification failed: {e}"))
 }
 
 /// Helper to compute expected public outputs (`nullifiers`, `out_cms`, `val_cm`, `caller_tag`)

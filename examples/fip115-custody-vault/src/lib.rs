@@ -48,9 +48,16 @@ pub unsafe extern "C" fn cabi_realloc(
     align: usize,
     new_len: usize,
 ) -> *mut u8 {
-    let layout = Layout::from_size_align_unchecked(new_len.max(1), align.max(1));
+    let eff_align = align.max(1);
+    if !eff_align.is_power_of_two() {
+        core::arch::wasm32::unreachable();
+    }
+    let layout = Layout::from_size_align_unchecked(new_len.max(1), eff_align);
     let new_ptr = ALLOC.alloc(layout);
-    if !old_ptr.is_null() && old_len > 0 && !new_ptr.is_null() {
+    if new_ptr.is_null() {
+        core::arch::wasm32::unreachable();
+    }
+    if !old_ptr.is_null() && old_len > 0 {
         core::ptr::copy_nonoverlapping(old_ptr, new_ptr, old_len.min(new_len));
     }
     new_ptr

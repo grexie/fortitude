@@ -116,6 +116,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
     shielded mapping(bytes32 => uint128) private shareBalances;
     mapping(bytes32 => uint128) public redeemClaimAssets;
     mapping(bytes32 => bool) private usedClaimCommitments;
+    mapping(bytes32 => bool) private seenCommitments;
 
     constructor(
         string memory _name,
@@ -219,6 +220,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         require(assets > 0, "FRC4634: zero deposit");
         require(sharesOut > 0, "FRC4634: zero shares");
         require(shareCm0 != shareCm1, "FRC4634: duplicate share commitment");
+        require(!seenCommitments[shareCm0] && !seenCommitments[shareCm1], "FRC4634: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC4634: auxHash mismatch");
         uint256 expected = (uint256(assets) * (uint256(totalShares) + uint256(virtualSharesOffset))) / (uint256(totalAssets) + uint256(virtualAssetsOffset));
         require(expected > 0, "FRC4634: zero expected shares");
@@ -232,6 +234,8 @@ contract FRC4634 is IFRC4634, IFRC165 {
         shareBalances.nullify(depositNf);
         totalAssets = nextAssets;
         totalShares = nextShares;
+        seenCommitments[shareCm0] = true;
+        seenCommitments[shareCm1] = true;
         shareBalances.insert(shareCm0);
         shareBalances.insert(shareCm1);
         emit ShieldedDeposit(depositNf, assets, sharesOut, shareCm0, shareCm1, auxHash, encryptedNotes);
@@ -301,10 +305,13 @@ contract FRC4634 is IFRC4634, IFRC165 {
         require(shareBalances.isValidRoot(anchorRoot), "FRC4634: unknown anchor root");
         require(nf0 != nf1, "FRC4634: duplicate nullifier");
         require(outCm0 != outCm1, "FRC4634: duplicate output");
+        require(!seenCommitments[outCm0] && !seenCommitments[outCm1], "FRC4634: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC4634: auxHash mismatch");
 
         shareBalances.nullify(nf0);
         shareBalances.nullify(nf1);
+        seenCommitments[outCm0] = true;
+        seenCommitments[outCm1] = true;
         shareBalances.insert(outCm0);
         shareBalances.insert(outCm1);
         emit ShieldedShareTransfer(nf0, nf1, outCm0, outCm1, auxHash, encryptedNotes);
@@ -374,6 +381,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         require(totalShares >= sharesToRedeem, "FRC4634: insufficient shares");
         require(shareBalances.isValidRoot(anchorRoot), "FRC4634: unknown anchor root");
         require(nf0 != nf1, "FRC4634: duplicate nullifier");
+        require(!seenCommitments[changeCm], "FRC4634: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC4634: auxHash mismatch");
 
         uint256 out256 = (uint256(sharesToRedeem) * (uint256(totalAssets) + uint256(virtualAssetsOffset))) / (uint256(totalShares) + uint256(virtualSharesOffset));
@@ -383,6 +391,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
 
         shareBalances.nullify(nf0);
         shareBalances.nullify(nf1);
+        seenCommitments[changeCm] = true;
         shareBalances.insert(changeCm);
         totalShares -= sharesToRedeem;
         totalAssets -= assetsOut;

@@ -257,6 +257,7 @@ pub struct TxOverlay {
     // FIP-115 host-enforced custody & bucket overlay (`v0.7.0`, Protocol V11)
     attached_value: u128,
     target_exclusive: bool,
+    fip115_active: bool,
     custody_accepted: bool,
     custody_accepted_amount: u128,
     custody_burned: u128,
@@ -317,6 +318,7 @@ impl TxOverlay {
             emitted_notes: Vec::new(),
             attached_value: 0,
             target_exclusive,
+            fip115_active: false,
             custody_accepted: false,
             custody_accepted_amount: 0,
             custody_burned: 0,
@@ -332,6 +334,12 @@ impl TxOverlay {
     pub fn with_fip115_context(mut self, attached_value: u128, target_exclusive: bool) -> Self {
         self.attached_value = attached_value;
         self.target_exclusive = target_exclusive;
+        self
+    }
+
+    /// Marks whether Protocol V11+ (`FIP-115`) custody accounting is active on this call (`[VM-AUD-02]`).
+    pub fn with_fip115_active(mut self, active: bool) -> Self {
+        self.fip115_active = active;
         self
     }
 
@@ -578,8 +586,20 @@ impl TxOverlay {
                 Some(existing) => existing,
                 None => {
                     let acct = self.snapshot.get_account(&self.contract)?;
+                    // `[VM-AUD-02]` Defense-in-depth: subtract any already-emitted shielded value
+                    // in this tx so lazy initialization can NEVER restore spent balance!
+                    let net_bal = acct
+                        .balance
+                        .checked_sub(self.emitted_value_total)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "FIP-115 custody conservation error: emitted {} exceeds initial balance {}",
+                                self.emitted_value_total,
+                                acct.balance
+                            )
+                        })?;
                     ContractCustodyState {
-                        custody_balance: acct.balance,
+                        custody_balance: net_bal,
                         reserved_total: 0,
                         active_bucket_count: 0,
                     }
@@ -812,6 +832,17 @@ impl TxOverlay {
             .get_bucket(&bucket_id)?
             .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
         ensure!(bucket.state != BucketState::Closed, "cannot encumber Closed bucket");
+        // `[VM-AUD-08]` Enforce FIP-115 §2.3 & FRC-134 §4.2:
+        // - An active encumbrance (`encumbered_balance > 0`) cannot be extended or added at/after its terminal `final_reclaim_height`.
+        // - An unencumbered bucket may still register its initial encumbrance during the post-expiry grace window
+        //   as long as `new_final_reclaim > block_height` and `new_final_reclaim <= acceptance_expiry + MAX_EXTENSION_WINDOW`.
+        if bucket.encumbered_balance > 0 {
+            ensure!(
+                block_height < bucket.final_reclaim_height,
+                "cannot encumber bucket at or after terminal final_reclaim_height ({block_height} >= {})",
+                bucket.final_reclaim_height
+            );
+        }
         ensure!(
             add_encumbered > 0 || new_final_reclaim > bucket.final_reclaim_height,
             "encumber-bucket must add encumbrance or advance final_reclaim_height"
@@ -1198,17 +1229,25 @@ impl TxOverlay {
         Ok(next_epoch)
     }
 
+    /// Number of contracts cloned within this transaction overlay (`[VM-AUD-07]`).
+    pub fn cloned_account_count(&self) -> usize {
+        self.cloned_accounts.len()
+    }
+
     /// Emits a balance-checked shielded output note backed by `free_balance` (when `FIP-115` custody
-    /// state is present) or legacy `payout_budget` (`[C-02]`).
+    /// is active on non-vesting contracts) or legacy `payout_budget` (`[C-02]`, `[VM-AUD-02]`).
     pub fn emit_shielded_output(
         &mut self,
         value: u128,
         commitment: [u8; 32],
         encrypted_note: EncryptedNote,
     ) -> Result<()> {
-        // When the contract has active FIP-115 custody state, strictly debit from `free_balance`
-        // so legacy `emit-shielded-output` can NEVER spend `reserved_total`!
-        if self.peek_existing_custody_state()?.is_some() {
+        // Under Protocol V11+ (`FIP-115`), ALWAYS route non-vesting contracts through `free_balance`
+        // custody accounting so legacy `emit-shielded-output` can NEVER bypass `accept-custody()`
+        // or spend `reserved_total` (`[VM-AUD-02]`)!
+        if (self.fip115_active && !crate::is_fip101_vesting_contract(&self.contract))
+            || self.peek_existing_custody_state()?.is_some()
+        {
             return self.emit_from_free_custody(value, commitment, encrypted_note);
         }
         let next_total = self

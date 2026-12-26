@@ -637,7 +637,7 @@ impl BftEngine {
                     .as_ref()
                     .map(|q| q.block_hash)
                     .or(self.lock_state.locked_block_hash);
-                let (proposal_env, staged_opt) = if let Some(target_bh) = target_reproposal_hash {
+                let proposal_opt = if let Some(target_bh) = target_reproposal_hash {
                     if let Some(staged) = self.staged_proposals.get(&target_bh).cloned() {
                         let matching_qc = self
                             .high_qc_for_height
@@ -651,28 +651,32 @@ impl BftEngine {
                             self.last_tc_for_height.clone(),
                             self.node.validator_key(),
                         )?;
-                        (env, Some(staged))
+                        Some((env, Some(staged)))
                     } else {
+                        // `[BFT-01]` Request missing locked block body WITHOUT early return so
+                        // the leader still hits the round-timeout check below instead of deadlocking!
                         out.push(BftOutboundMsg::NeedBlock { height: self.height });
-                        return Ok(out);
+                        None
                     }
                 } else {
-                    self.build_fresh_proposal().await?
+                    Some(self.build_fresh_proposal().await?)
                 };
 
-                // [A-C06] Durably WAL-record our proposal BEFORE broadcasting onto P2P!
-                let bh = proposal_env.block.header.block_hash();
-                self.node
-                    .record_bft_proposal_durably(self.height, self.round, bh)?;
-                self.proposed_in_round = true;
-                self.stats.proposals_built.fetch_add(1, Ordering::Relaxed);
-                if let Some(staged) = staged_opt {
-                    self.staged_proposals.insert(bh, staged);
+                if let Some((proposal_env, staged_opt)) = proposal_opt {
+                    // [A-C06] Durably WAL-record our proposal BEFORE broadcasting onto P2P!
+                    let bh = proposal_env.block.header.block_hash();
+                    self.node
+                        .record_bft_proposal_durably(self.height, self.round, bh)?;
+                    self.proposed_in_round = true;
+                    self.stats.proposals_built.fetch_add(1, Ordering::Relaxed);
+                    if let Some(staged) = staged_opt {
+                        self.staged_proposals.insert(bh, staged);
+                    }
+                    out.push(BftOutboundMsg::Proposal(proposal_env.clone()));
+                    // Immediately process our own proposal to emit our Prepare vote!
+                    self.handle_proposal(proposal_env, &mut out).await?;
+                    return Ok(out);
                 }
-                out.push(BftOutboundMsg::Proposal(proposal_env.clone()));
-                // Immediately process our own proposal to emit our Prepare vote!
-                self.handle_proposal(proposal_env, &mut out).await?;
-                return Ok(out);
             }
         }
 
@@ -1202,11 +1206,14 @@ impl BftEngine {
             }
         }
 
+        // `[BFT-02]` Filter mismatched `protocol_version` BEFORE `first_vote_by_signer` / `timeouts`
+        // so a Byzantine validator cannot poison `first_vote_by_signer` with a bogus protocol version!
+        if vote.protocol_version != expected_proto {
+            return Ok(());
+        }
+
         // Handle Timeout votes separately (keyed by `(round, protocol_version)` `[A-C04]`)
         if vote.vote_type == BftVoteType::Timeout {
-            if vote.protocol_version != expected_proto {
-                return Ok(());
-            }
             let r = vote.round;
             let entry = self
                 .pool

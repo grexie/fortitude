@@ -785,8 +785,12 @@ pub fn verify_storage_seal_stark(
         ));
     }
     verify_storage_seal_openings(pub_inputs)?;
+    // `[ZK-02]` Strictly reject trailing bytes / non-canonical encodings before inspecting `fri_proof.num_partitions()`!
     let proof = Proof::from_bytes(proof_bytes)
         .map_err(|e| format!("malformed StorageSealAir proof bytes: {e}"))?;
+    if proof.to_bytes() != proof_bytes {
+        return Err("malformed StorageSealAir proof: trailing or non-canonical bytes rejected".into());
+    }
     let ti = proof.trace_info();
     if ti.is_multi_segment()
         || ti.main_trace_width() != SEAL_TRACE_WIDTH
@@ -818,28 +822,28 @@ pub fn verify_storage_seal_stark(
         ));
     }
     // `Proof::to_bytes` ends with `[fri_proof.num_partitions (u8 log2), pow_nonce (8B)]`.
-    // Guard raw log2 byte BEFORE calling `proof.fri_proof.num_partitions()` (`2usize.pow(n)`).
+    // Guard raw log2 byte AND verify `num_partitions()` inside `catch_unwind`.
     if proof_bytes.len() < 9 || proof_bytes[proof_bytes.len() - 9] >= 6 {
         return Err("invalid StorageSealAir proof FRI partition count".into());
-    }
-    if proof.fri_proof.num_partitions() >= 64 {
-        return Err(format!(
-            "invalid StorageSealAir proof FRI num_partitions: {}",
-            proof.fri_proof.num_partitions()
-        ));
     }
     let acceptable = AcceptableOptions::OptionSet(vec![storage_seal_proof_options()]);
     let pub_cloned = pub_inputs.clone();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        if proof.fri_proof.num_partitions() >= 64 {
+            return Err(format!(
+                "invalid StorageSealAir proof FRI num_partitions: {}",
+                proof.fri_proof.num_partitions()
+            ));
+        }
         winterfell::verify::<
             StorageSealAir,
             Blake3_256<BaseElement>,
             DefaultRandomCoin<Blake3_256<BaseElement>>,
             MerkleTree<Blake3_256<BaseElement>>,
         >(proof, pub_cloned, &acceptable)
+        .map_err(|e| format!("StorageSealAir verification failed: {e}"))
     }))
     .map_err(|_| "StorageSealAir verification rejected malformed proof".to_string())?
-    .map_err(|e| format!("StorageSealAir verification failed: {e}"))
 }
 
 #[cfg(test)]

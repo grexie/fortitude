@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.7.2 Operator Image
+# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.7.3 Operator Image
 # Zero AWS/S3 dependency required (pure-Rust SigV4 built in for optional S3 archival; no awscli).
 
 ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm

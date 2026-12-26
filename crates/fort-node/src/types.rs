@@ -160,6 +160,9 @@ impl FeeSponsorAuth {
         genesis_hash: [u8; 32],
         unsigned_tx_body_digest: &[u8; 32],
     ) -> bool {
+        if self.sig_alg != fort_crypto::SigAlg::MlDsa65 {
+            return false;
+        }
         if Self::derive_sponsor_id(&self.sponsor_pubkey) != self.sponsor_id {
             return false;
         }

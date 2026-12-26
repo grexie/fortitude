@@ -52,9 +52,16 @@ pub unsafe extern "C" fn cabi_realloc(
     align: usize,
     new_len: usize,
 ) -> *mut u8 {
-    let layout = Layout::from_size_align_unchecked(new_len.max(1), align.max(1));
+    let eff_align = align.max(1);
+    if !eff_align.is_power_of_two() {
+        core::arch::wasm32::unreachable();
+    }
+    let layout = Layout::from_size_align_unchecked(new_len.max(1), eff_align);
     let new_ptr = ALLOC.alloc(layout);
-    if !old_ptr.is_null() && old_len > 0 && !new_ptr.is_null() {
+    if new_ptr.is_null() {
+        core::arch::wasm32::unreachable();
+    }
+    if !old_ptr.is_null() && old_len > 0 {
         core::ptr::copy_nonoverlapping(old_ptr, new_ptr, old_len.min(new_len));
     }
     new_ptr
@@ -335,6 +342,11 @@ impl Guest for Frc134Settlement {
                 let ticket_pk_hash = read_slice(&input, &mut off, 32)?;
                 let withdrawal_delay = read_u64(&input, &mut off)?;
                 let bond_amount = read_u128(&input, &mut off)?;
+                // `[FRC134-H02]` Bound withdrawal delay to <= 2,016,000 blocks (~7 days) preventing u64::MAX permanent lockup!
+                const MAX_WITHDRAWAL_DELAY: u64 = 2_016_000;
+                if withdrawal_delay > MAX_WITHDRAWAL_DELAY {
+                    return Err("withdrawalDelay exceeds maximum (2,016,000 blocks)".into());
+                }
 
                 let oslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_OWNER));
                 if !is_zero32(&slots::load(&oslot)) {
@@ -456,9 +468,11 @@ impl Guest for Frc134Settlement {
                     return Err("vault withdrawal delay not elapsed".into());
                 }
                 let bslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_BAL));
-                let (bal, _bond) = unpack_u128_pair(&slots::load(&bslot));
-                if bal == 0 || bal != expected_amt {
-                    return Err("vault balance mismatch with expectedAmount".into());
+                let (bal, bond) = unpack_u128_pair(&slots::load(&bslot));
+                // `[FRC134-H01]` Allow withdrawing `expected_amt <= bal` so 1-wei `depositVault`
+                // front-running can NEVER permanently DoS `finalizeWithdraw`!
+                if expected_amt == 0 || expected_amt > bal {
+                    return Err("invalid expectedAmount for finalizeWithdraw".into());
                 }
 
                 let owner_pk = load_registered_key(&owner_pk_hash)?;
@@ -483,11 +497,16 @@ impl Guest for Frc134Settlement {
 
                 let mut eoff = 0usize;
                 let env = read_sealed_envelope(env_bytes, &mut eoff)?;
+                if eoff != env_bytes.len() {
+                    return Err("trailing bytes in sealed envelope".into());
+                }
+                let remaining_bal = bal.checked_sub(expected_amt).ok_or("vault underflow")?;
+                let next_bond = if remaining_bal == 0 { 0 } else { bond };
                 let next_epoch = epoch.checked_add(1).ok_or("vault epoch overflow")?;
-                slots::store(&bslot, &pack_u128_pair(0, 0));
+                slots::store(&bslot, &pack_u128_pair(remaining_bal, next_bond));
                 slots::store(&mslot, &pack_u64_quad(delay, 0, next_epoch, 0));
-                let _ = custody::emit_sealed_output(&bal.to_le_bytes(), &env)?;
-                Ok(bal.to_le_bytes().to_vec())
+                let _ = custody::emit_sealed_output(&expected_amt.to_le_bytes(), &env)?;
+                Ok(expected_amt.to_le_bytes().to_vec())
             }
 
             // openBucket(bytes32 bucketId, bytes32 ownerPkHash, bytes32 beneficiaryPkHash, uint128 amount, u64 acceptanceExpiry, u64 graceBlocks) -> u64 epoch
@@ -503,8 +522,13 @@ impl Guest for Frc134Settlement {
                 if amount == 0 {
                     return Err("bucket amount must be > 0".into());
                 }
-                if grace_blocks < MIN_GRACE_BLOCKS {
-                    return Err("graceBlocks below minimum (2)".into());
+                // `[FRC134-M01]` Enforce upper bound on graceBlocks (< MAX_EXTENSION_WINDOW) and checked_add!
+                const MAX_GRACE_BLOCKS: u64 = 1_008_000;
+                if grace_blocks < MIN_GRACE_BLOCKS || grace_blocks > MAX_GRACE_BLOCKS {
+                    return Err("graceBlocks out of allowed range [2, 1_008_000]".into());
+                }
+                if acceptance_expiry.checked_add(grace_blocks).is_none() {
+                    return Err("acceptanceExpiry + graceBlocks overflow".into());
                 }
                 if acceptance_expiry <= context::block_height() {
                     return Err("acceptanceExpiry must be in the future".into());
@@ -644,6 +668,11 @@ impl Guest for Frc134Settlement {
                     || !eq_bytes(&preimage[40..72], &caddr)
                 {
                     return Err("ticket preimage chain/genesis/contract mismatch".into());
+                }
+                // `[FRC134-H03]` Bind upstream_bucket to canonical `source_id` (`preimage[73..105]`)
+                // so a front-runner cannot spoof bucket IDs in the emitted VETO event!
+                if !eq_bytes(&preimage[73..105], upstream_bucket) {
+                    return Err("upstreamBucketId does not match ticket preimage source_id".into());
                 }
                 let committed_veto_pk_hash = &preimage[185..217];
                 let supplied_pk_hash = hash_with_domain(b"fort:frc134:pk:v1:", &[consumer_pk]);

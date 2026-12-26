@@ -2388,13 +2388,17 @@ impl<'a> Codegen<'a> {
                     self.emit_revert_guard(out, ret_ty);
                     return Ok(());
                 }
+                // Compute key buffer ONCE (`[FORC-M03]` prevents double-evaluation of side-effecting keys in Legacy mode!)
+                self.emit_mapping_key_buf(out, &map_name, &indices, &key_tys, locals)?;
+                let mkey_loc = self.alloc_extra_local("mkey", "i32");
+                let _ = writeln!(out, "    (local.set {mkey_loc})");
                 // Compute new value first, then store in dedicated Wasm local (eliminates `32840` scratch collision `[FORC-C05]`).
                 if op == AssignOp::Assign {
                     let ety = self.emit_expr(out, value, locals, Some(&val_ty))?;
                     self.emit_coerce(out, &ety, &val_ty)?;
                 } else {
-                    // Read current mapping value
-                    self.emit_mapping_key_buf(out, &map_name, &indices, &key_tys, locals)?;
+                    // Read current mapping value from cached `mkey_loc`
+                    let _ = writeln!(out, "    (local.get {mkey_loc})");
                     self.emit_kv_load_from_keybuf(out, &val_ty)?;
                     let ety = self.emit_expr(out, value, locals, Some(&val_ty))?;
                     self.emit_coerce(out, &ety, &val_ty)?;
@@ -2404,7 +2408,7 @@ impl<'a> Codegen<'a> {
                     let rhs_loc = self.alloc_extra_local("rhs64", "i64");
                     let _ = writeln!(out, "    (local.set {rhs_loc})");
                     self.emit_revert_guard(out, ret_ty);
-                    self.emit_mapping_key_buf(out, &map_name, &indices, &key_tys, locals)?;
+                    let _ = writeln!(out, "    (local.get {mkey_loc})");
                     out.push_str("    (local.set $tmp_i32)\n");
                     let _ = writeln!(
                         out,
@@ -2414,7 +2418,7 @@ impl<'a> Codegen<'a> {
                     let rhs_loc = self.alloc_extra_local("rhs32", "i32");
                     let _ = writeln!(out, "    (local.set {rhs_loc})");
                     self.emit_revert_guard(out, ret_ty);
-                    self.emit_mapping_key_buf(out, &map_name, &indices, &key_tys, locals)?;
+                    let _ = writeln!(out, "    (local.get {mkey_loc})");
                     out.push_str("    (local.set $tmp_i32)\n");
                     if val_ty.is_dynamic() {
                         let _ = writeln!(
@@ -4115,9 +4119,10 @@ impl<'a> Codegen<'a> {
         }
 
         // 4. Auto-synthesized FRC-165 `supportsInterface(bytes4)` (`0x80ada41b`).
-        // Proxy contracts (`fallback()` with no declared base interfaces) intentionally forward
-        // `supportsInterface` to their implementation rather than intercepting and returning false.
-        if !has_supports_iface && !(self.contract.fallback.is_some() && self.contract.bases.is_empty()) {
+        // `[FORC-M02]` Proxy contracts with `fallback()` forward `supportsInterface` to their
+        // implementation unless they explicitly implement `IFRC165`!
+        let explicit_frc165 = self.contract.bases.iter().any(|b| b == "IFRC165");
+        if !has_supports_iface && !(self.contract.fallback.is_some() && !explicit_frc165) {
             let mut supported_ids: Vec<u32> = vec![0x80ada41b];
             for base in &self.contract.bases {
                 if let Some(iface) = self.unit.interfaces.iter().find(|i| &i.name == base) {

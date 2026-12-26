@@ -190,7 +190,8 @@ pub fn asset_id_to_felts(asset_id: &[u8; 32]) -> Felt4 {
     if *asset_id == [0u8; 32] {
         [BaseElement::ZERO; 4]
     } else {
-        bytes32_to_felts_strict(asset_id).unwrap_or_else(|_| bytes32_to_felts_hashed(asset_id))
+        // `[ZK-04]` Always hash non-zero asset IDs unconditionally to avoid raw-vs-hashed collisions.
+        bytes32_to_felts_hashed(asset_id)
     }
 }
 

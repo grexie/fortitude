@@ -95,6 +95,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
     mapping(bytes32 => uint128) public totalSupplyOf;
     mapping(bytes32 => string) private classUris;
     mapping(bytes32 => bool) private classUriSet;
+    mapping(bytes32 => bool) private seenCommitments;
 
     constructor(
         string memory _name,
@@ -175,6 +176,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
         require(amount > 0, "FRC3455: zero mint");
         require(minterComm == minterCommitment, "FRC3455: invalid minter");
         require(outCm0 != outCm1, "FRC3455: duplicate output");
+        require(!seenCommitments[outCm0] && !seenCommitments[outCm1], "FRC3455: commitment already exists");
         require(
             auxHash == crypto.poseidon2Compress(crypto.poseidon2(classUri), crypto.poseidon2(encryptedNotes)),
             "FRC3455: auxHash mismatch"
@@ -186,6 +188,8 @@ contract FRC3455 is IFRC3455, IFRC165 {
             classUris[tokenClassHash] = classUri;
             classUriSet[tokenClassHash] = true;
         }
+        seenCommitments[outCm0] = true;
+        seenCommitments[outCm1] = true;
         balances.insert(outCm0);
         balances.insert(outCm1);
         emit ShieldedClassMint(mintNf, tokenClassHash, outCm0, outCm1, amount, auxHash, encryptedNotes);
@@ -254,10 +258,13 @@ contract FRC3455 is IFRC3455, IFRC165 {
         require(balances.isValidRoot(anchorRoot), "FRC3455: unknown anchor root");
         require(nf0 != nf1, "FRC3455: duplicate nullifier");
         require(outCm0 != outCm1, "FRC3455: duplicate output");
+        require(!seenCommitments[outCm0] && !seenCommitments[outCm1], "FRC3455: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC3455: auxHash mismatch");
 
         balances.nullify(nf0);
         balances.nullify(nf1);
+        seenCommitments[outCm0] = true;
+        seenCommitments[outCm1] = true;
         balances.insert(outCm0);
         balances.insert(outCm1);
         emit ShieldedSingleTransfer(nf0, nf1, outCm0, outCm1, auxHash, encryptedNotes);
@@ -346,10 +353,19 @@ contract FRC3455 is IFRC3455, IFRC165 {
                 && outCmA1 != outCmB0 && outCmA1 != outCmB1 && outCmB0 != outCmB1,
             "FRC3455: duplicate output"
         );
+        require(
+            !seenCommitments[outCmA0] && !seenCommitments[outCmA1]
+                && !seenCommitments[outCmB0] && !seenCommitments[outCmB1],
+            "FRC3455: commitment already exists"
+        );
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC3455: auxHash mismatch");
 
         balances.nullify(nfA);
         balances.nullify(nfB);
+        seenCommitments[outCmA0] = true;
+        seenCommitments[outCmA1] = true;
+        seenCommitments[outCmB0] = true;
+        seenCommitments[outCmB1] = true;
         balances.insert(outCmA0);
         balances.insert(outCmA1);
         balances.insert(outCmB0);
@@ -413,10 +429,12 @@ contract FRC3455 is IFRC3455, IFRC165 {
         require(totalSupplyOf[tokenClassHash] >= burnAmount, "FRC3455: insufficient class supply");
         require(balances.isValidRoot(anchorRoot), "FRC3455: unknown anchor root");
         require(nf0 != nf1, "FRC3455: duplicate nullifier");
+        require(!seenCommitments[changeCm], "FRC3455: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNotes), "FRC3455: auxHash mismatch");
 
         balances.nullify(nf0);
         balances.nullify(nf1);
+        seenCommitments[changeCm] = true;
         balances.insert(changeCm);
         totalSupplyOf[tokenClassHash] -= burnAmount;
         emit ShieldedClassBurn(tokenClassHash, nf0, nf1, changeCm, burnAmount, auxHash, encryptedNotes);

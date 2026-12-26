@@ -1,11 +1,11 @@
-# Fortitude `v0.7.2` Validator, Observer & RPC Operator Runbook
+# Fortitude `v0.7.3` Validator, Observer & RPC Operator Runbook
 
 ## 1. Overview & Minimum Requirements
-Fortitude `v0.7.2` runs multi-operator post-quantum BFT consensus (**Protocol V12**, upgraded in place on Chain `4314` from V10 -> V11 at height `14,815` -> V12 at height `18,502`; genesis hash `79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`) over an authenticated `ML-KEM-768` + `ML-DSA-65` TCP mesh with `FIP-113` chunked Merkle snapshots (`FORTSS01`), peer-served `FORTAR01` history, `FIP-115` shielded contract custody, `FIP-104` certified `/supply`, `FIP-100` fixed resource fees, V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` contract cloning, non-voting `--role observer` standby mode, pure-Rust HTTPS `--bootstrap-peers`, and sentry-hardened public P2P DNS seeds. **No AWS account or S3 bucket is required.**
+Fortitude `v0.7.3` runs multi-operator post-quantum BFT consensus (**Protocol V12**, upgraded in place on Chain `4314` from V10 -> V11 at height `14,815` -> V12 at height `18,502`; genesis hash `79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`) over an authenticated `ML-KEM-768` + `ML-DSA-65` TCP mesh with `FIP-113` chunked Merkle snapshots (`FORTSS01`), peer-served `FORTAR01` history, `FIP-115` shielded contract custody, `FIP-104` certified `/supply`, `FIP-100` fixed resource fees, V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` contract cloning, non-voting `--role observer` standby mode, pure-Rust HTTPS `--bootstrap-peers`, and sentry-hardened public P2P DNS seeds. **No AWS account or S3 bucket is required.**
 
 Official multi-arch Docker image (`linux/amd64` + `linux/arm64`):
 ```bash
-docker pull ghcr.io/grexie/fortitude:v0.7.2
+docker pull ghcr.io/grexie/fortitude:v0.7.3
 ```
 
 - **Public Chain `4314` P2P DNS Seeds (ML-KEM-768 + ML-DSA-65 encrypted TCP):**

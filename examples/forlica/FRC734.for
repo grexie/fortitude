@@ -73,6 +73,7 @@ contract FRC734 is IFRC734, IFRC165 {
     shielded mapping(bytes32 => bytes32) private ownership;
     mapping(bytes32 => bool) private mintedTokens;
     mapping(bytes32 => string) private tokenUris;
+    mapping(bytes32 => bool) private seenCommitments;
 
     constructor(
         string memory _name,
@@ -148,6 +149,7 @@ contract FRC734 is IFRC734, IFRC165 {
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC734: domain mismatch");
         require(minterComm == minterCommitment, "FRC734: invalid minter");
         require(!mintedTokens[tokenIdHash], "FRC734: duplicate tokenId");
+        require(!seenCommitments[outCm], "FRC734: commitment already exists");
         require(
             auxHash == crypto.poseidon2Compress(crypto.poseidon2(uri), crypto.poseidon2(encryptedNote)),
             "FRC734: auxHash mismatch"
@@ -156,6 +158,7 @@ contract FRC734 is IFRC734, IFRC165 {
         mintedTokens[tokenIdHash] = true;
         tokenUris[tokenIdHash] = uri;
         totalMinted += 1;
+        seenCommitments[outCm] = true;
         ownership.insert(outCm);
         emit ShieldedNFTMint(tokenIdHash, outCm, auxHash, encryptedNote);
         return true;
@@ -195,8 +198,10 @@ contract FRC734 is IFRC734, IFRC165 {
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC734: domain mismatch");
         require(ownership.isValidRoot(anchorRoot), "FRC734: unknown anchor root");
+        require(!seenCommitments[outCm], "FRC734: commitment already exists");
         require(auxHash == crypto.poseidon2(encryptedNote), "FRC734: auxHash mismatch");
         ownership.nullify(nf);
+        seenCommitments[outCm] = true;
         ownership.insert(outCm);
         emit ShieldedNFTTransfer(nf, outCm, auxHash, encryptedNote);
         return true;

@@ -314,7 +314,9 @@ pub fn koala_asset_id_to_digest(asset_id: &[u8; 32]) -> KoalaDigest {
     if *asset_id == [0u8; 32] {
         [KoalaBear::ZERO; 8]
     } else {
-        bytes32_to_koala_strict(asset_id).unwrap_or_else(|_| bytes32_to_koala_hashed(asset_id))
+        // `[ZK-04]` Always hash non-zero asset IDs unconditionally (matching `koala_target_contract_to_digest`)
+        // to eliminate deterministic cross-asset collisions between raw and hashed 32-byte IDs!
+        bytes32_to_koala_hashed(asset_id)
     }
 }
 

@@ -308,12 +308,18 @@ pub fn verify_region_schedule_seed(body: &[u8], region_indices: &[u32; 32]) -> b
     if derive_fip107_region_indices(&seed, 0x7F_FFFF).as_ref() == Some(region_indices) {
         return true;
     }
-    // Support reduced power-of-two test fixtures (2^6..2^22 regions) while still binding exact seed derivation.
-    (6u32..23).any(|bits| {
-        let mask = (1u32 << bits) - 1;
-        region_indices.iter().all(|&ri| ri <= mask)
-            && derive_fip107_region_indices(&seed, mask).as_ref() == Some(region_indices)
-    })
+    // `[ZK-08]` Reduced power-of-two fixture masks are strictly test-only; production builds enforce 0x7F_FFFF!
+    #[cfg(test)]
+    {
+        if (6u32..23).any(|bits| {
+            let mask = (1u32 << bits) - 1;
+            region_indices.iter().all(|&ri| ri <= mask)
+                && derive_fip107_region_indices(&seed, mask).as_ref() == Some(region_indices)
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 // Only called with the digest computed from this same immutable job.

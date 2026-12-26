@@ -116,6 +116,10 @@ impl ShieldedWallet {
 
     /// Deterministically creates a wallet from a 32-byte master seed (useful for tests/recovery/faucet).
     pub fn from_master_seed(master: &[u8; 32]) -> Result<Self> {
+        // `[ZK-09]` Reject all-zero master seed to prevent accidental zero-entropy wallets.
+        if master.iter().all(|&b| b == 0) {
+            bail!("master seed cannot be all-zero");
+        }
         let expanded = Zeroizing::new(shake256_xof(master, 32 + 64 + 32));
         let spend_key: [u8; 32] = expanded[0..32].try_into().unwrap();
         let viewing_key = KemKeypair::from_seed(&expanded[32..96])?;

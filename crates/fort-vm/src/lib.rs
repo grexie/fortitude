@@ -219,12 +219,26 @@ impl FortVm {
         pq_fuel: PqFuelSchedule,
     ) -> Result<Self> {
         let max_bytecode_bytes = chain_config.max_bytecode_bytes;
-        // Reserve `MAX_DELEGATE_DEPTH + 1` pool instances per top-level permit (`[VM-C01]`)
-        // so nested `FIP-1967` delegate-calls NEVER fail nondeterministically under pool saturation!
+        // Reserve `MAX_DELEGATE_DEPTH + 1` pool instances per top-level permit (`[VM-C01]`, `[VM-AUD-04]`)
+        // and ensure core-instance/memory/table/stack pool ceilings accommodate multi-core-instance
+        // components across all concurrent top-level permits without nondeterministic pool exhaustion!
         let slots_per_call = (MAX_DELEGATE_DEPTH as usize) + 1;
         if let Some(ref mut p) = chain_config.pooling {
             if (p.total_component_instances as usize) < slots_per_call {
                 p.total_component_instances = slots_per_call as u32;
+            }
+            let min_core_slots = p.total_component_instances.saturating_mul(4);
+            if p.total_core_instances < min_core_slots {
+                p.total_core_instances = min_core_slots;
+            }
+            if p.total_memories < min_core_slots {
+                p.total_memories = min_core_slots;
+            }
+            if p.total_tables < min_core_slots {
+                p.total_tables = min_core_slots;
+            }
+            if p.total_stacks < min_core_slots {
+                p.total_stacks = min_core_slots;
             }
         }
         let pool_slots = chain_config
@@ -306,6 +320,10 @@ impl FortVm {
     }
 
     /// Returns `true` when Protocol V12 (`v0.7.1`: code-copying & creator-only init) is active.
+    pub fn v11_fip115(&self) -> bool {
+        self.v11_fip115
+    }
+
     pub fn v12_clone_init(&self) -> bool {
         self.v12_clone_init
     }
@@ -816,7 +834,8 @@ impl FortVm {
             AccessScope::Restricted { writes, .. } => writes.contains(custody_key.as_slice()),
         };
         let overlay = TxOverlay::new_scoped(contract_addr, snapshot, access_scope, payout_budget)
-            .with_fip115_context(attached_value, target_exclusive);
+            .with_fip115_context(attached_value, target_exclusive)
+            .with_fip115_active(self.v11_fip115);
 
         let vm_clone = self.clone();
         let storage_mode = cached.storage_mode;
@@ -943,6 +962,17 @@ impl FortVm {
                 custody_final_balance: None,
             }),
             Err(err) => {
+                // `[VM-AUD-04]` Never convert Wasmtime pooling/allocator exhaustion into a guest
+                // `VmStatus::Trapped` (which would cause nondeterministic state-root divergence!).
+                let err_msg = format!("{err:#}");
+                if err_msg.contains("maximum concurrent")
+                    || err_msg.contains("pooling allocator")
+                    || err_msg.contains("failed to allocate")
+                {
+                    return Err(anyhow::anyhow!(
+                        "internal VM pooling exhaustion (fail-closed to prevent nondeterminism): {err_msg}"
+                    ));
+                }
                 let status = if store.data().out_of_fuel {
                     VmStatus::OutOfFuel
                 } else if let Some(trap) = err.downcast_ref::<Trap>() {

@@ -860,3 +860,91 @@ async fn fip115_gate_8_live_v11_stark_block_sealed_payout_fip104_sqlite_and_snap
 
     let _ = std::fs::remove_file(&tmp_db);
 }
+
+#[tokio::test]
+async fn vm_aud_02_legacy_emit_cannot_double_mint_or_spend_unaccepted_custody() {
+    let wasm = load_fip115_wasm();
+    let code_hash = sha3_256(&wasm);
+    let contract = Address([0x99u8; 32]);
+    let provider = Arc::new(MemoryStateProvider::new());
+    let mut setup = StateWriteBatch::default();
+    setup.code.insert(code_hash, wasm.clone());
+    setup.accounts.insert(
+        contract,
+        Account {
+            nonce: 0,
+            balance: 5 * MIN_BUCKET_AMOUNT,
+            code_hash: Some(code_hash),
+            storage_root: [0u8; 32],
+        },
+    );
+    provider.commit_batch(setup).unwrap();
+
+    let vm = FortVm::with_v11_defaults().unwrap();
+    let bob = ShieldedWallet::generate().unwrap();
+    let bob_pa = bob.payment_address();
+
+    // 1. Legacy emit-shielded-output (0x12) attempting to spend MORE than existing account balance
+    //    using unaccepted attached_value MUST fail closed under V11+!
+    let mut over_payload = vec![0x12];
+    over_payload.extend_from_slice(&bob_pa.viewing_ek);
+    over_payload.extend_from_slice(&bob_pa.spend_pk);
+    over_payload.extend_from_slice(&(6 * MIN_BUCKET_AMOUNT).to_le_bytes());
+    let res_over = vm_call(
+        &vm,
+        &provider,
+        contract,
+        code_hash,
+        &wasm,
+        10,
+        Some(5 * MIN_BUCKET_AMOUNT),
+        AccessScope::Unrestricted,
+        over_payload,
+    )
+    .await;
+    assert!(
+        !matches!(res_over.status, VmStatus::Success(_)),
+        "[VM-AUD-02] legacy emit must NEVER spend unaccepted attached_value"
+    );
+    assert_eq!(
+        provider.get_account(&contract).unwrap().unwrap().balance,
+        5 * MIN_BUCKET_AMOUNT
+    );
+
+    // 2. Legacy emit-shielded-output (0x12) spending valid pre-existing balance (2 * MIN)
+    //    MUST debit custody_state directly so total custody drops from 5 -> 3 (never double-counted)!
+    let mut ok_payload = vec![0x12];
+    ok_payload.extend_from_slice(&bob_pa.viewing_ek);
+    ok_payload.extend_from_slice(&bob_pa.spend_pk);
+    ok_payload.extend_from_slice(&(2 * MIN_BUCKET_AMOUNT).to_le_bytes());
+    let res_ok = vm_call(
+        &vm,
+        &provider,
+        contract,
+        code_hash,
+        &wasm,
+        11,
+        None,
+        AccessScope::Unrestricted,
+        ok_payload,
+    )
+    .await;
+    assert!(
+        matches!(res_ok.status, VmStatus::Success(_)),
+        "valid legacy emit from free custody should succeed: {:?}",
+        res_ok.status
+    );
+    assert_eq!(
+        provider
+            .get_custody_state(&contract)
+            .unwrap()
+            .unwrap()
+            .custody_balance,
+        3 * MIN_BUCKET_AMOUNT,
+        "[VM-AUD-02] legacy emit MUST debit ContractCustodyState directly"
+    );
+    assert_eq!(
+        provider.get_account(&contract).unwrap().unwrap().balance,
+        3 * MIN_BUCKET_AMOUNT
+    );
+}

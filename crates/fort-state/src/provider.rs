@@ -4648,6 +4648,8 @@ impl StateProvider for SqliteStateProvider {
 
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
         let json = serde_json::to_string(&meta)?;
+        // `[VM-AUD-11]` Hold RAM cache write lock across SQLite commit (matching `commit_batch`).
+        let mut guard = self.cache.inner.write().unwrap();
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
@@ -4655,7 +4657,8 @@ impl StateProvider for SqliteStateProvider {
                 params![json],
             )?;
         }
-        self.cache.commit_chain_meta(meta)
+        guard.meta = meta;
+        Ok(())
     }
 
     fn persist_block_and_receipts(
@@ -5117,6 +5120,8 @@ impl StateProvider for SqliteStateProvider {
 
     fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
         let json = serde_json::to_string(&budget)?;
+        // `[VM-AUD-11]` Hold RAM cache write lock across SQLite commit (matching `commit_batch`).
+        let mut guard = self.cache.inner.write().unwrap();
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
@@ -5124,7 +5129,8 @@ impl StateProvider for SqliteStateProvider {
                 params![budget.sponsor_id.as_slice(), json],
             )?;
         }
-        self.cache.register_sponsor_budget(budget)
+        guard.sponsor_budgets.insert(budget.sponsor_id, budget);
+        Ok(())
     }
 
     fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
