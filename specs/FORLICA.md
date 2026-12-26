@@ -68,7 +68,7 @@ forc abi examples/forlica/FRC20.for
 
 ## 5. Storage targets
 
-Active Chain `4314` (`v0.5.4`) runs Protocol V9 (activated in-place over Protocol V8 blocks `1..=9`) with `--storage legacy` (`solid:chain-state/kv@0.1.0`), `--storage slots` (`solid:chain-state/slots@0.1.0`), and `FIP-114` Level 2 `shielded mapping` / `circuit { ... }` enabled (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **Protocol V7/V8/V9 slots contract** as follows:
+Active Chain `4314` (`v0.7.4`, Protocol V12) supports `--storage legacy` (`solid:chain-state/kv@0.1.0`), `--storage slots` (`solid:chain-state/slots@0.1.0`), `FIP-114` Level 2 `shielded mapping` / `circuit { ... }`, `FIP-115` shielded custody, and Protocol V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` cloning (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **slots contract** as follows:
 
 ```bash
 forc build examples/forlica/FRC20.for --storage slots --layout frc20.layout.json \
@@ -92,3 +92,14 @@ Strings and bytes use the [Solidity short and long layout](https://docs.solidity
 V7 slot contracts emit ordered public event records into successful receipts. The VM charges 375 fuel plus 8 per byte. It permits at most 64 nonempty events totaling 4,096 bytes per transaction. A failed call discards both events and writes. This removes the growing per-transfer event mapping from new token contracts. Token balances and allowances still occupy storage.
 
 Eventless receipts omit `events` and retain the exact `fort:rcpt:v2:` digest. For a receipt with events use `fort:rcpt:v3:`, the same field order through the length-prefixed output, then a little-endian u32 count and a little-endian u32 length followed by the raw bytes of each event in order. The receipt commitment binds both event contents and boundaries. Use a V7-aware client for these receipts.
+
+---
+
+## `v0.8.0` Roadmap: Solidity Feature-for-Feature Comparison & Parity
+
+Before the `v0.9.0` feature freeze, **`v0.8.0` (Protocol V13)** adds a complete **feature-for-feature comparison and compiler parity pass against Solidity `0.8.x`** (preserving Fortitude's deterministic integer-only Wasm / post-quantum shielded invariants):
+
+- **Libraries & `using ... for`:** Reusable `library` declarations (`internal` zero-overhead inlining and linked/delegate external libraries) plus `using Lib for uint256` / `using Lib for *` method-syntax bindings.
+- **Typed Contract / Interface Casting & Cross-Contract Calls:** Casting `address` / `tag32` / contract public keys to typed contract interfaces (e.g., `IFRC20(tokenAddr).transfer(...)`, `IEntryPoint(ep).handleOps(...)`) compiled directly to `v0.8.0` host `call_contract` (invoking target contract storage under `FIP-114` Level 3) alongside existing `delegate-call` (`FIP-1967`) and `clone-contract` (`FORTCLN1`).
+- **Checked vs. Unchecked Arithmetic:** Explicit audit and full parity for checked-by-default integer arithmetic (`+`, `-`, `*`, `/`, `%`, `**`, narrowing casts, and signed negation reverting deterministically on overflow, underflow, or divide-by-zero) plus `unchecked { ... }` blocks for intentional wrapping math (loop counters, fixed-width accumulators).
+- **Language & Type Completeness Audit:** Side-by-side comparison table and gap closure across Solidity `0.8.x` features including `struct` (storage & memory), `enum`, fixed & dynamic arrays (`T[N]`, `T[]`, `.push`/`.pop`/`.length`), custom `error` declarations + `revert CustomError(...)`, `modifier`s, contract inheritance (`is`, `virtual`/`override`, `super`), `abstract contract` & `interface` conformance checking, `constant` & `immutable` bindings, `try`/`catch` over external `call_contract`, `abi.encode` / `abi.decode` / `abi.encodeWithSelector`, bit/shift semantics, and explicit documentation of intentional Fortitude-only differences (no floating-point opcodes, no `tx.origin` / transparent wallet exposure, `FIP-4` SHA3-256 selectors, `tag32` pseudonymous callers, and native `shielded mapping` / `circuit` ZK blocks).

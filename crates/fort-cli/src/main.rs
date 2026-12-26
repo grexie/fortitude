@@ -402,6 +402,100 @@ enum Commands {
         #[arg(long)]
         manifest: PathBuf,
     },
+    /// `FIP-103` Shielded Paymaster / Fee Sponsor utilities (`id`, `sign`, `status`).
+    Sponsor {
+        #[command(subcommand)]
+        action: SponsorCommands,
+    },
+    /// Offline `FIP-106` / `FIP-110` / `FIP-112` five-pillar emission & reward schedule simulation.
+    /// Zero network access or state mutation; verifies exact `60,000,000 FORT` pool cap conservation.
+    EmissionSim {
+        /// Starting hourly accounting epoch index (default `0`).
+        #[arg(long, default_value_t = 0)]
+        start_epoch: u64,
+        /// Number of hourly accounting epochs to simulate (default `8760` = 1 year; ignored when `--eras` is set).
+        #[arg(long, default_value_t = 8760)]
+        epochs: u64,
+        /// Optional number of 4-year halving eras (`35,040` hourly epochs each, e.g. `--eras 5` = 20 years).
+        #[arg(long)]
+        eras: Option<u64>,
+        /// Prior cumulative emitted rewards in base units (default `0`).
+        #[arg(long, default_value_t = 0)]
+        already_emitted: u128,
+        /// Canonical non-duplicate batch seals credited per epoch (default `12`).
+        #[arg(long, default_value_t = 12)]
+        seals_per_epoch: usize,
+        /// Verified transaction proof weight per seal (default `256`).
+        #[arg(long, default_value_t = 256)]
+        proof_weight_per_seal: u64,
+        /// Whether Pillar 1 (`30%` Verified Storage Capacity) is active (default `true`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        storage_active: bool,
+        /// Whether Pillar 2 (`25%` Archive Preservation) is active (default `true`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        archive_active: bool,
+        /// Whether Pillar 4 (`15%` BFT Consensus Attestations) is active (default `true`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        bft_active: bool,
+        /// Whether Pillar 5 (`10%` Retrieval Audits) is active (default `true`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        retrieval_active: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SponsorCommands {
+    /// Derive canonical `FIP-103` `sponsor_id` (`SHA3-256("fort:sponsor:id:v1:" || pk)`) from an ML-DSA-65 keypair.
+    Id {
+        /// Path to the sponsor `ML-DSA-65` keypair JSON file generated via `fort keygen`.
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Sign a `FIP-103` `FeeSponsorAuth` (`ML-DSA-65`) over an unsigned shielded `TxEnvelope` JSON file.
+    Sign {
+        /// Path to the sponsor `ML-DSA-65` keypair JSON file.
+        #[arg(long)]
+        key: PathBuf,
+        /// Path to an unsigned `TxEnvelope` JSON file (`TxKind::Shielded`, `fee == 0`).
+        #[arg(long)]
+        tx_file: PathBuf,
+        /// Unique monotonic sponsor ticket nonce (`U64_LE`).
+        #[arg(long)]
+        nonce: u64,
+        /// Maximum sponsored fee ceiling in base units (`u128`).
+        #[arg(long)]
+        max_fee: u128,
+        /// Block height expiry (`current_height < expiry_height <= current_height + 64`).
+        #[arg(long)]
+        expiry_height: u64,
+        /// Network genesis hash (64-char hex; optional if `--rpc` is provided).
+        #[arg(long)]
+        genesis_hash: Option<String>,
+        /// Optional RPC base URL to fetch `genesis_hash` if `--genesis-hash` is omitted.
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Optional 32-byte hex sponsorship rule profile digest (defaults to all-zero).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional `fort1...` target contract scope restriction.
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional output path for the signed sponsored `TxEnvelope` JSON (stdout if omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Query on-chain `FIP-103` sponsor budget via JSON-RPC `fort_getSponsorBudget`.
+    Status {
+        /// RPC base URL (e.g. `https://rpc.testnet.fortitude.grexie.com`).
+        #[arg(long, default_value = "https://rpc.testnet.fortitude.grexie.com")]
+        rpc: String,
+        /// 64-char hex `sponsor_id` (mutually exclusive with `--key`).
+        #[arg(long)]
+        sponsor_id: Option<String>,
+        /// Path to the sponsor `ML-DSA-65` keypair JSON file (derives `sponsor_id` automatically).
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
 }
 
 const CLI_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -3120,9 +3214,353 @@ async fn async_main() -> Result<()> {
                 }))?
             );
         }
+        Commands::Sponsor { action } => match action {
+            SponsorCommands::Id { key } => {
+                let kp: PqKeypair = serde_json::from_str(&std::fs::read_to_string(&key)?)?;
+                if kp.alg != SigAlg::MlDsa65 {
+                    return Err(anyhow!(
+                        "FIP-103 sponsor key must use ML-DSA-65, got {}",
+                        kp.alg.as_str()
+                    ));
+                }
+                let sponsor_id = fort_node::FeeSponsorAuth::derive_sponsor_id(&kp.pubkey);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "sponsor_id": hex::encode(sponsor_id),
+                        "address": kp.address().to_bech32m(),
+                        "sig_alg": kp.alg.as_str(),
+                        "pubkey_bytes": kp.pubkey.len(),
+                    }))?
+                );
+            }
+            SponsorCommands::Sign {
+                key,
+                tx_file,
+                nonce,
+                max_fee,
+                expiry_height,
+                genesis_hash,
+                rpc,
+                profile,
+                target,
+                out,
+            } => {
+                let kp: PqKeypair = serde_json::from_str(&std::fs::read_to_string(&key)?)?;
+                let mut tx: TxEnvelope =
+                    serde_json::from_str(&std::fs::read_to_string(&tx_file)?)?;
+                let ghash: [u8; 32] = if let Some(gh_hex) = genesis_hash {
+                    let bytes = hex::decode(gh_hex.trim_start_matches("0x"))?;
+                    bytes
+                        .try_into()
+                        .map_err(|_| anyhow!("--genesis-hash must be 32 bytes (64 hex chars)"))?
+                } else if let Some(rpc_url) = rpc {
+                    let status = http_get_json(&format!(
+                        "{}/status",
+                        rpc_url.trim_end_matches('/')
+                    ))
+                    .await?;
+                    let gh_str = status["genesis_hash"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("RPC /status missing genesis_hash"))?;
+                    let bytes = hex::decode(gh_str.trim_start_matches("0x"))?;
+                    bytes
+                        .try_into()
+                        .map_err(|_| anyhow!("RPC /status returned malformed genesis_hash"))?
+                } else {
+                    return Err(anyhow!(
+                        "must specify either --genesis-hash or --rpc to bind FIP-103 sponsor digest"
+                    ));
+                };
+                let profile_bytes: [u8; 32] = match profile {
+                    Some(p) => {
+                        let bytes = hex::decode(p.trim_start_matches("0x"))?;
+                        bytes
+                            .try_into()
+                            .map_err(|_| anyhow!("--profile must be 32 bytes (64 hex chars)"))?
+                    }
+                    None => [0u8; 32],
+                };
+                let target_scope = match target {
+                    Some(t) => Some(Address::from_bech32m(&t)?),
+                    None => None,
+                };
+                let auth = sign_sponsored_tx_envelope(
+                    &mut tx,
+                    ghash,
+                    profile_bytes,
+                    nonce,
+                    max_fee,
+                    expiry_height,
+                    target_scope,
+                    &kp,
+                )?;
+                let out_json = serde_json::to_string_pretty(&tx)?;
+                if let Some(path) = out {
+                    std::fs::write(&path, &out_json)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "out": path.display().to_string(),
+                            "tx_hash": hex::encode(tx.tx_hash()),
+                            "sponsor_id": hex::encode(auth.sponsor_id),
+                            "sponsor_nonce": auth.sponsor_nonce,
+                            "max_sponsored_fee": auth.max_sponsored_fee.to_string(),
+                            "expiry_height": auth.expiry_height,
+                        }))?
+                    );
+                } else {
+                    println!("{out_json}");
+                }
+            }
+            SponsorCommands::Status {
+                rpc,
+                sponsor_id,
+                key,
+            } => {
+                let sid_hex = match (sponsor_id, key) {
+                    (Some(s), None) => {
+                        let clean = s.trim_start_matches("0x").to_string();
+                        if clean.len() != 64 || hex::decode(&clean).is_err() {
+                            return Err(anyhow!("--sponsor-id must be 64 hex chars"));
+                        }
+                        clean
+                    }
+                    (None, Some(kpath)) => {
+                        let kp: PqKeypair =
+                            serde_json::from_str(&std::fs::read_to_string(&kpath)?)?;
+                        hex::encode(fort_node::FeeSponsorAuth::derive_sponsor_id(&kp.pubkey))
+                    }
+                    _ => {
+                        return Err(anyhow!(
+                            "specify exactly one of --sponsor-id or --key"
+                        ));
+                    }
+                };
+                let resp = http_post_json(
+                    rpc.trim_end_matches('/'),
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "fort_getSponsorBudget",
+                        "params": [sid_hex],
+                    }),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
+        Commands::EmissionSim {
+            start_epoch,
+            epochs,
+            eras,
+            already_emitted,
+            seals_per_epoch,
+            proof_weight_per_seal,
+            storage_active,
+            archive_active,
+            bft_active,
+            retrieval_active,
+        } => {
+            let total_epochs = match eras {
+                Some(e) => e.saturating_mul(fort_node::economics::ERA_EPOCHS),
+                None => epochs,
+            };
+            let report = run_fip112_emission_simulation(
+                start_epoch,
+                total_epochs,
+                already_emitted,
+                seals_per_epoch,
+                proof_weight_per_seal,
+                storage_active,
+                archive_active,
+                bft_active,
+                retrieval_active,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
     }
 
     Ok(())
+}
+
+fn sign_sponsored_tx_envelope(
+    tx: &mut TxEnvelope,
+    genesis_hash: [u8; 32],
+    profile: [u8; 32],
+    nonce: u64,
+    max_fee: u128,
+    expiry_height: u64,
+    target_scope: Option<Address>,
+    sponsor_kp: &PqKeypair,
+) -> Result<fort_node::FeeSponsorAuth> {
+    if sponsor_kp.alg != SigAlg::MlDsa65 {
+        return Err(anyhow!(
+            "FIP-103 sponsor authorization requires ML-DSA-65, got {}",
+            sponsor_kp.alg.as_str()
+        ));
+    }
+    let chain_id = tx.body.chain_id;
+    {
+        let TxKind::Shielded(ref mut s) = tx.body.kind else {
+            return Err(anyhow!(
+                "FIP-103 fee sponsorship applies only to TxKind::Shielded transactions"
+            ));
+        };
+        if s.fee != 0 {
+            return Err(anyhow!(
+                "FIP-103 single-payer invariant requires shielded tx fee == 0, got {}",
+                s.fee
+            ));
+        }
+        s.fee_sponsor = None;
+    }
+    let unsigned_digest = tx
+        .body
+        .unsigned_sponsored_body_digest()
+        .ok_or_else(|| anyhow!("failed to compute unsigned FIP-103 sponsored body digest"))?;
+    let auth = fort_node::FeeSponsorAuth::sign(
+        chain_id,
+        genesis_hash,
+        profile,
+        nonce,
+        max_fee,
+        expiry_height,
+        target_scope,
+        &unsigned_digest,
+        sponsor_kp,
+    )?;
+    if !auth.verify(chain_id, genesis_hash, &unsigned_digest) {
+        return Err(anyhow!("FIP-103 sponsor signature self-verification failed"));
+    }
+    if let TxKind::Shielded(ref mut s) = tx.body.kind {
+        s.fee_sponsor = Some(auth.clone());
+    }
+    Ok(auth)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fip112_emission_simulation(
+    start_epoch: u64,
+    total_epochs: u64,
+    already_emitted: u128,
+    seals_per_epoch: usize,
+    proof_weight_per_seal: u64,
+    storage_active: bool,
+    archive_active: bool,
+    bft_active: bool,
+    retrieval_active: bool,
+) -> Result<serde_json::Value> {
+    use fort_node::economics::{
+        compute_five_pillar_emission, EpochParticipation, VerifiedSealWork,
+        DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT, ERA_EPOCHS, REWARDS_POOL_CAP,
+    };
+    const MAX_SIM_EPOCHS: u64 = ERA_EPOCHS * 20;
+    if total_epochs == 0 || total_epochs > MAX_SIM_EPOCHS {
+        return Err(anyhow!(
+            "simulation epochs must be in 1..={MAX_SIM_EPOCHS}, got {total_epochs}"
+        ));
+    }
+    let seals_capped = seals_per_epoch.min(256);
+    let seals: Vec<VerifiedSealWork> = (0..seals_capped)
+        .map(|idx| {
+            let mut batch_id = [0u8; 32];
+            batch_id[..8].copy_from_slice(&(idx as u64 + 1).to_le_bytes());
+            let mut payout = [0u8; 32];
+            payout[0] = (idx as u8).wrapping_add(1);
+            VerifiedSealWork {
+                batch_id,
+                prover_payout: payout,
+                verified_proof_weight: proof_weight_per_seal,
+            }
+        })
+        .collect();
+    let input = EpochParticipation {
+        has_verified_storage_capacity: storage_active,
+        has_useful_archive_bytes: archive_active,
+        has_bft_consensus_attestations: bft_active,
+        has_verified_retrieval_audits: retrieval_active,
+        accepted_batch_seals: seals,
+        max_prover_emission_per_weight: DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT,
+    };
+
+    let mut cumulative = already_emitted;
+    let mut total_ceiling: u128 = 0;
+    let mut total_accrued: u128 = 0;
+    let mut total_unminted: u128 = 0;
+    let mut p_storage: u128 = 0;
+    let mut p_archive: u128 = 0;
+    let mut p_proof: u128 = 0;
+    let mut p_bft: u128 = 0;
+    let mut p_retrieval: u128 = 0;
+    let mut per_era: std::collections::BTreeMap<u64, (u64, u128, u128, u128)> =
+        std::collections::BTreeMap::new();
+
+    for offset in 0..total_epochs {
+        let ep = start_epoch.saturating_add(offset);
+        let b = compute_five_pillar_emission(ep, cumulative, 0, &input);
+        cumulative = cumulative.saturating_add(b.total_accrued);
+        total_ceiling = total_ceiling.saturating_add(b.epoch_ceiling);
+        total_accrued = total_accrued.saturating_add(b.total_accrued);
+        total_unminted = total_unminted.saturating_add(b.unminted_remainder);
+        p_storage = p_storage.saturating_add(b.storage_capacity_share);
+        p_archive = p_archive.saturating_add(b.archive_preservation_share);
+        p_proof = p_proof.saturating_add(b.proof_network_share);
+        p_bft = p_bft.saturating_add(b.bft_consensus_share);
+        p_retrieval = p_retrieval.saturating_add(b.retrieval_audits_share);
+        let era = ep / ERA_EPOCHS;
+        let entry = per_era.entry(era).or_insert((0, 0, 0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(b.epoch_ceiling);
+        entry.2 = entry.2.saturating_add(b.total_accrued);
+        entry.3 = entry.3.saturating_add(b.unminted_remainder);
+    }
+
+    let invariants_ok = total_accrued.saturating_add(total_unminted) == total_ceiling
+        && cumulative <= REWARDS_POOL_CAP
+        && p_storage
+            .saturating_add(p_archive)
+            .saturating_add(p_proof)
+            .saturating_add(p_bft)
+            .saturating_add(p_retrieval)
+            == total_accrued;
+
+    let eras_json: Vec<serde_json::Value> = per_era
+        .into_iter()
+        .map(|(era, (cnt, ceil, acc, unm))| {
+            serde_json::json!({
+                "era": era,
+                "epochs": cnt,
+                "ceiling_units": ceil.to_string(),
+                "accrued_units": acc.to_string(),
+                "unminted_units": unm.to_string(),
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "mode": "offline_simulation",
+        "spec": ["FIP-106", "FIP-110", "FIP-112"],
+        "start_epoch": start_epoch,
+        "epochs_simulated": total_epochs,
+        "rewards_pool_cap_units": REWARDS_POOL_CAP.to_string(),
+        "starting_emitted_units": already_emitted.to_string(),
+        "ending_emitted_units": cumulative.to_string(),
+        "remaining_headroom_units": REWARDS_POOL_CAP.saturating_sub(cumulative).to_string(),
+        "total_ceiling_units": total_ceiling.to_string(),
+        "total_accrued_units": total_accrued.to_string(),
+        "total_unminted_units": total_unminted.to_string(),
+        "pillars": {
+            "storage_capacity_30pct": p_storage.to_string(),
+            "archive_preservation_25pct": p_archive.to_string(),
+            "proof_network_20pct": p_proof.to_string(),
+            "bft_consensus_15pct": p_bft.to_string(),
+            "retrieval_audits_10pct": p_retrieval.to_string(),
+        },
+        "eras": eras_json,
+        "invariants_ok": invariants_ok,
+    }))
 }
 
 #[cfg(test)]
@@ -3159,5 +3597,76 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fip103_sponsor_cli_sign_and_fip112_emission_sim_invariants() {
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let target = Address([0x42; 32]);
+        let genesis_hash = [0xAB; 32];
+        let mut tx = TxEnvelope {
+            body: TxBody {
+                chain_id: 4314,
+                gas_limit: 500_000,
+                gas_price: 1_000_000,
+                read_set: Vec::new(),
+                write_set: Vec::new(),
+                kind: TxKind::Shielded(ShieldedTxBody {
+                    anchor_root: [0x11; 32],
+                    nullifiers: Vec::new(),
+                    output_commitments: Vec::new(),
+                    encrypted_notes: Vec::new(),
+                    attached_value_commitment: [0u8; 32],
+                    disclosed_value: None,
+                    fee: 0,
+                    caller_tag: [0u8; 32],
+                    target_contract: Some(target),
+                    deploy_salt: None,
+                    payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                    fee_sponsor: None,
+                }),
+            },
+            witness: TxWitness::Shielded(fort_crypto::ShieldedProof {
+                version: 3,
+                stark_proof: Vec::new(),
+            }),
+        };
+
+        let auth = sign_sponsored_tx_envelope(
+            &mut tx,
+            genesis_hash,
+            [0x01; 32],
+            7,
+            500_000_000_000,
+            100,
+            Some(target),
+            &kp,
+        )
+        .unwrap();
+        assert_eq!(auth.sponsor_nonce, 7);
+        assert_eq!(
+            auth.sponsor_id,
+            fort_node::FeeSponsorAuth::derive_sponsor_id(&kp.pubkey)
+        );
+        let unsigned = tx.body.unsigned_sponsored_body_digest().unwrap();
+        assert!(auth.verify(4314, genesis_hash, &unsigned));
+
+        // Offline FIP-112 five-pillar emission simulation across 5 eras (20 years) must obey 60M FORT cap.
+        let sim = run_fip112_emission_simulation(
+            0,
+            fort_node::economics::ERA_EPOCHS * 5,
+            0,
+            12,
+            256,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(sim["invariants_ok"], serde_json::json!(true));
+        assert_eq!(sim["eras"].as_array().unwrap().len(), 5);
+        let ending: u128 = sim["ending_emitted_units"].as_str().unwrap().parse().unwrap();
+        assert!(ending > 0 && ending <= fort_node::economics::REWARDS_POOL_CAP);
     }
 }
