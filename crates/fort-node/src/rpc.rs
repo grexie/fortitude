@@ -2032,7 +2032,11 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path == "/supply" {
-        return json_response(StatusCode::OK, build_supply_value(&node));
+        let node_c = node.clone();
+        return match run_blocking_rpc(&policy, move || Ok(build_supply_value(&node_c))).await {
+            Ok(v) => json_response(StatusCode::OK, v),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
     }
 
     if method == Method::GET && path == "/status" {
@@ -2048,7 +2052,11 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path == "/validators" {
-        return json_response(StatusCode::OK, build_validators_value(&node));
+        let node_c = node.clone();
+        return match run_blocking_rpc(&policy, move || Ok(build_validators_value(&node_c))).await {
+            Ok(v) => json_response(StatusCode::OK, v),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
     }
 
     if method == Method::GET && path == "/protocol-params" {
@@ -3616,9 +3624,15 @@ async fn dispatch_json_rpc(
 
         "fort_protocolParams" => Ok(build_protocol_params_value(node)),
 
-        "fort_getValidators" => Ok(build_validators_value(node)),
+        "fort_getValidators" => {
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || Ok(build_validators_value(&node_c))).await
+        }
 
-        "fort_getSupply" => Ok(build_supply_value(node)),
+        "fort_getSupply" => {
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || Ok(build_supply_value(&node_c))).await
+        }
 
         "fort_getSponsorBudget" => {
             ensure_rpc_ready(node, policy)?;

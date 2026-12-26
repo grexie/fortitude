@@ -637,7 +637,7 @@ impl StateWriteBatch {
 
 /// Local index snapshot. Reconciliation tracks the greatest peer page endpoint
 /// actually checked. It does not assert continuous coverage or peer agreement.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CertificateIndex {
     pub first: Option<u64>,
     pub last: Option<u64>,
@@ -3348,6 +3348,10 @@ pub struct SqliteStateProvider {
     /// kept outside `MemoryStateInner` so block commits never clone it. Historical
     /// heights beyond `MAX_RAM_BLOCK_HASH_CACHE` are served via SQLite `idx_blocks_hash`.
     block_hash_cache: RwLock<BlockHashIndexCache>,
+    /// O(1) RAM cache of `finality_certificates` index (`MIN`, `MAX`, `COUNT`, `reconciled`)
+    /// backed by the durable 1-row `certificate_index_meta` table so `GET /status` and paged
+    /// certificate queries never scan the full `finality_certificates` table on EFS/disk.
+    cert_index_cache: RwLock<CertificateIndex>,
     signer_sidecar_path: Option<std::path::PathBuf>,
     signer_lease_path: Option<std::path::PathBuf>,
     lease_holder_id: Option<String>,
@@ -3822,6 +3826,12 @@ impl SqliteStateProvider {
             CREATE TABLE IF NOT EXISTS finality_certificates (
                 height INTEGER PRIMARY KEY,
                 cert_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS certificate_index_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                first_height INTEGER,
+                last_height INTEGER,
+                cert_count INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS validator_signer_watermarks (
                 chain_id INTEGER NOT NULL,
@@ -4523,11 +4533,81 @@ impl SqliteStateProvider {
                 (None, None, 0, 0, DEFAULT_SIGNER_LEASE_TTL_MS)
             };
 
+        // Hydrate O(1) `CertificateIndex` cache from durable 1-row `certificate_index_meta`.
+        // Verify `(first, last)` against O(log N) PK seeks; only fall back to a one-time
+        // `COUNT(*)` scan on legacy pre-migration DBs where `certificate_index_meta` is absent
+        // or out of sync with the table bounds.
+        let cert_index_init = {
+            let (actual_first, actual_last, reconciled): (Option<u64>, Option<u64>, u64) = conn
+                .query_row(
+                    "SELECT (SELECT MIN(height) FROM finality_certificates),
+                            (SELECT MAX(height) FROM finality_certificates),
+                            COALESCE((SELECT checked_height FROM local_reconciliation WHERE id=1), 0)",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<i64>>(0)?.map(|n| n as u64),
+                            r.get::<_, Option<i64>>(1)?.map(|n| n as u64),
+                            r.get::<_, i64>(2)? as u64,
+                        ))
+                    },
+                )?;
+            let meta_row: Option<(Option<u64>, Option<u64>, u64)> = conn
+                .query_row(
+                    "SELECT first_height, last_height, cert_count FROM certificate_index_meta WHERE id = 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<i64>>(0)?.map(|n| n as u64),
+                            r.get::<_, Option<i64>>(1)?.map(|n| n as u64),
+                            r.get::<_, i64>(2)? as u64,
+                        ))
+                    },
+                )
+                .optional()?;
+            let count = match meta_row {
+                Some((mf, ml, mc))
+                    if mf == actual_first
+                        && ml == actual_last
+                        && (actual_first.is_none() || mc > 0) =>
+                {
+                    mc
+                }
+                _ => {
+                    let computed: u64 = if actual_first.is_none() {
+                        0
+                    } else {
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM finality_certificates",
+                            [],
+                            |r| Ok(r.get::<_, i64>(0)? as u64),
+                        )?
+                    };
+                    conn.execute(
+                        "INSERT OR REPLACE INTO certificate_index_meta (id, first_height, last_height, cert_count) VALUES (1, ?1, ?2, ?3)",
+                        params![
+                            actual_first.map(|h| i64::try_from(h)).transpose()?,
+                            actual_last.map(|h| i64::try_from(h)).transpose()?,
+                            i64::try_from(computed)?,
+                        ],
+                    )?;
+                    computed
+                }
+            };
+            CertificateIndex {
+                first: actual_first,
+                last: actual_last,
+                count,
+                reconciled,
+            }
+        };
+
         Ok(Self {
             history_tier: None,
             conn: Mutex::new(conn),
             cache,
             block_hash_cache: RwLock::new(BlockHashIndexCache::bounded(MAX_RAM_BLOCK_HASH_CACHE)),
+            cert_index_cache: RwLock::new(cert_index_init),
             signer_sidecar_path,
             signer_lease_path,
             lease_holder_id,
@@ -4792,12 +4872,37 @@ impl StateProvider for SqliteStateProvider {
 
     fn persist_finality_certificate(&self, height: u64, cert_json: &str) -> Result<()> {
         let height_i64 = i64::try_from(height)?;
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "INSERT OR REPLACE INTO finality_certificates (height, cert_json) VALUES (?1, ?2)",
+        let inserted_new = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            let existed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM finality_certificates WHERE height = ?1)",
+                params![height_i64],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            tx.execute(
+                "INSERT INTO finality_certificates (height, cert_json) VALUES (?1, ?2) ON CONFLICT(height) DO UPDATE SET cert_json = excluded.cert_json",
                 params![height_i64, cert_json],
             )?;
+            if !existed {
+                tx.execute(
+                    "INSERT INTO certificate_index_meta (id, first_height, last_height, cert_count)
+                     VALUES (1, ?1, ?1, 1)
+                     ON CONFLICT(id) DO UPDATE SET
+                         first_height = CASE WHEN first_height IS NULL OR excluded.first_height < first_height THEN excluded.first_height ELSE first_height END,
+                         last_height = CASE WHEN last_height IS NULL OR excluded.last_height > last_height THEN excluded.last_height ELSE last_height END,
+                         cert_count = cert_count + 1",
+                    params![height_i64],
+                )?;
+            }
+            tx.commit()?;
+            !existed
+        };
+        if inserted_new {
+            let mut idx = self.cert_index_cache.write().unwrap();
+            idx.first = Some(idx.first.map_or(height, |f| f.min(height)));
+            idx.last = Some(idx.last.map_or(height, |l| l.max(height)));
+            idx.count = idx.count.saturating_add(1);
         }
         {
             let mut guard = self.cache.inner.write().unwrap();
@@ -4886,33 +4991,23 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn certificate_index(&self) -> Result<CertificateIndex> {
-        // Scalar subqueries share a snapshot and can each use the index.
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row(
-            "SELECT (SELECT MIN(height) FROM finality_certificates),
-                    (SELECT MAX(height) FROM finality_certificates),
-                    (SELECT COUNT(*) FROM finality_certificates),
-                    COALESCE((SELECT checked_height FROM local_reconciliation WHERE id=1),0)",
-            [],
-            |r| Ok(CertificateIndex {
-                first: r.get::<_, Option<i64>>(0)?.map(|n| n as u64),
-                last: r.get::<_, Option<i64>>(1)?.map(|n| n as u64),
-                count: r.get::<_, i64>(2)? as u64,
-                reconciled: r.get::<_, i64>(3)? as u64,
-            }),
-        )?)
+        Ok(*self.cert_index_cache.read().unwrap())
     }
 
     fn mark_reconciled(&self, height: u64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        if conn.execute(
-            "INSERT INTO local_reconciliation (id, checked_height)
-             SELECT 1, height FROM finality_certificates WHERE height=?1
-             ON CONFLICT(id) DO UPDATE SET checked_height=MAX(checked_height,excluded.checked_height)",
-            params![i64::try_from(height)?],
-        )? != 1 {
-            bail!("reconciliation endpoint absent from index");
+        {
+            let conn = self.conn.lock().unwrap();
+            if conn.execute(
+                "INSERT INTO local_reconciliation (id, checked_height)
+                 SELECT 1, height FROM finality_certificates WHERE height=?1
+                 ON CONFLICT(id) DO UPDATE SET checked_height=MAX(checked_height,excluded.checked_height)",
+                params![i64::try_from(height)?],
+            )? != 1 {
+                bail!("reconciliation endpoint absent from index");
+            }
         }
+        let mut idx = self.cert_index_cache.write().unwrap();
+        idx.reconciled = idx.reconciled.max(height);
         Ok(())
     }
 
@@ -4936,15 +5031,11 @@ impl StateProvider for SqliteStateProvider {
         after_height: u64,
         limit: usize,
     ) -> Result<(Vec<u64>, u64)> {
-        let conn = self.conn.lock().unwrap();
-        let total: u64 = conn.query_row(
-            "SELECT COUNT(*) FROM finality_certificates",
-            [],
-            |r| Ok(r.get::<_, i64>(0)? as u64),
-        )?;
+        let total = self.cert_index_cache.read().unwrap().count;
         if after_height > i64::MAX as u64 {
             return Ok((Vec::new(), total));
         }
+        let conn = self.conn.lock().unwrap();
         let safe_limit = limit.min(MAX_QUERY_LIMIT);
         let mut stmt = conn.prepare_cached(
             "SELECT height FROM finality_certificates WHERE height > ?1 ORDER BY height ASC LIMIT ?2",
@@ -5775,11 +5866,30 @@ impl StateProvider for SqliteStateProvider {
                 rec_stmt.execute(params![tx_hash.as_slice(), height_i64, rec_json])?;
             }
         }
+        let mut inserted_cert_height: Option<u64> = None;
         if let Some((cert_h, ref cert_json)) = batch.finality_cert_record {
+            let cert_h_i64 = i64::try_from(cert_h)?;
+            let existed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM finality_certificates WHERE height = ?1)",
+                params![cert_h_i64],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
             tx.execute(
-                "INSERT OR REPLACE INTO finality_certificates (height, cert_json) VALUES (?1, ?2)",
-                params![i64::try_from(cert_h)?, cert_json],
+                "INSERT INTO finality_certificates (height, cert_json) VALUES (?1, ?2) ON CONFLICT(height) DO UPDATE SET cert_json = excluded.cert_json",
+                params![cert_h_i64, cert_json],
             )?;
+            if !existed {
+                tx.execute(
+                    "INSERT INTO certificate_index_meta (id, first_height, last_height, cert_count)
+                     VALUES (1, ?1, ?1, 1)
+                     ON CONFLICT(id) DO UPDATE SET
+                         first_height = CASE WHEN first_height IS NULL OR excluded.first_height < first_height THEN excluded.first_height ELSE first_height END,
+                         last_height = CASE WHEN last_height IS NULL OR excluded.last_height > last_height THEN excluded.last_height ELSE last_height END,
+                         cert_count = cert_count + 1",
+                    params![cert_h_i64],
+                )?;
+                inserted_cert_height = Some(cert_h);
+            }
             staged.finality_certs.insert(cert_h, cert_json.clone());
             while staged.finality_certs.len() > MAX_RAM_FINALITY_CERTS {
                 if let Some((&oldest, _)) = staged.finality_certs.iter().next() {
@@ -5791,6 +5901,12 @@ impl StateProvider for SqliteStateProvider {
         }
 
         tx.commit()?;
+        if let Some(ch) = inserted_cert_height {
+            let mut idx = self.cert_index_cache.write().unwrap();
+            idx.first = Some(idx.first.map_or(ch, |f| f.min(ch)));
+            idx.last = Some(idx.last.map_or(ch, |l| l.max(ch)));
+            idx.count = idx.count.saturating_add(1);
+        }
         if let Some((height, bh)) = committed_block_hash {
             self.block_hash_cache.write().unwrap().insert(bh, height);
         }
@@ -6958,6 +7074,88 @@ mod storage_staging_tests {
         );
         let manifest = snap.compute_manifest_hash(&roots);
         mem.import_snapshot_verified(snap, roots, Some(manifest)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn certificate_index_meta_o1_cache_and_migration() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort_cert_idx_meta_{}_{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("cert_idx.sqlite");
+
+        {
+            let db = SqliteStateProvider::open(&db_path).unwrap();
+            assert_eq!(
+                db.certificate_index().unwrap(),
+                CertificateIndex {
+                    first: None,
+                    last: None,
+                    count: 0,
+                    reconciled: 0,
+                }
+            );
+            db.persist_finality_certificate(5, r#"{"h":5}"#).unwrap();
+            db.persist_finality_certificate(2, r#"{"h":2}"#).unwrap();
+            // Duplicate overwrite must NOT increment count.
+            db.persist_finality_certificate(5, r#"{"h":5,"v":2}"#).unwrap();
+            // Insert via commit_batch finality_cert_record.
+            let mut batch = StateWriteBatch::default();
+            batch.finality_cert_record = Some((9, r#"{"h":9}"#.to_string()));
+            db.commit_batch(batch).unwrap();
+            db.mark_reconciled(5).unwrap();
+
+            assert_eq!(
+                db.certificate_index().unwrap(),
+                CertificateIndex {
+                    first: Some(2),
+                    last: Some(9),
+                    count: 3,
+                    reconciled: 5,
+                }
+            );
+            let (heights, total) = db.list_finality_certificate_heights_paged(0, 10).unwrap();
+            assert_eq!(heights, vec![2, 5, 9]);
+            assert_eq!(total, 3);
+        }
+
+        // Reopen: should hydrate directly from certificate_index_meta in O(1).
+        {
+            let db = SqliteStateProvider::open(&db_path).unwrap();
+            assert_eq!(
+                db.certificate_index().unwrap(),
+                CertificateIndex {
+                    first: Some(2),
+                    last: Some(9),
+                    count: 3,
+                    reconciled: 5,
+                }
+            );
+            // Simulate legacy pre-migration DB by deleting certificate_index_meta row.
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM certificate_index_meta", [])
+                .unwrap();
+        }
+
+        // Reopen after simulated legacy migration: must compute exact count once & persist meta.
+        {
+            let db = SqliteStateProvider::open(&db_path).unwrap();
+            assert_eq!(
+                db.certificate_index().unwrap(),
+                CertificateIndex {
+                    first: Some(2),
+                    last: Some(9),
+                    count: 3,
+                    reconciled: 5,
+                }
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

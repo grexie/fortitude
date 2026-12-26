@@ -608,22 +608,33 @@ impl FortNode {
         {
             bail!("readiness vote signer not in trusted_validators roster");
         }
+        let candidate_votes = {
+            let hist = self.history.read().unwrap();
+            if hist
+                .readiness_votes
+                .iter()
+                .any(|v| v.validator == vote.validator && v.target_version == vote.target_version)
+            {
+                return Ok(false);
+            }
+            let mut v = hist.readiness_votes.clone();
+            v.push(vote.clone());
+            v
+        };
+        let votes_json: Vec<String> = candidate_votes
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut meta = self.provider.get_chain_meta()?;
+        meta.pending_upgrade_votes_json = votes_json;
+        self.provider.commit_chain_meta(meta)?;
         let mut hist = self.history.write().unwrap();
         if !hist
             .readiness_votes
             .iter()
             .any(|v| v.validator == vote.validator && v.target_version == vote.target_version)
         {
-            let mut candidate_votes = hist.readiness_votes.clone();
-            candidate_votes.push(vote);
-            let votes_json: Vec<String> = candidate_votes
-                .iter()
-                .map(serde_json::to_string)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut meta = self.provider.get_chain_meta()?;
-            meta.pending_upgrade_votes_json = votes_json;
-            self.provider.commit_chain_meta(meta)?;
-            hist.readiness_votes = candidate_votes;
+            hist.readiness_votes.push(vote);
             return Ok(true);
         }
         Ok(false)
@@ -1390,14 +1401,23 @@ impl FortNode {
     }
 
     pub fn record_finalized_head(&self, height: u64, block_hash: [u8; 32]) {
-        let mut hist = self.history.write().unwrap();
-        if height > hist.finalized_height {
-            hist.finalized_height = height;
-            hist.finalized_block_hash = block_hash;
+        let advanced = {
+            let mut hist = self.history.write().unwrap();
+            if height > hist.finalized_height {
+                hist.finalized_height = height;
+                hist.finalized_block_hash = block_hash;
+                true
+            } else {
+                false
+            }
+        };
+        if advanced {
             if let Ok(mut meta) = self.provider.get_chain_meta() {
-                meta.finalized_height = height;
-                meta.finalized_block_hash = block_hash;
-                let _ = self.provider.commit_chain_meta(meta);
+                if height > meta.finalized_height {
+                    meta.finalized_height = height;
+                    meta.finalized_block_hash = block_hash;
+                    let _ = self.provider.commit_chain_meta(meta);
+                }
             }
         }
     }
