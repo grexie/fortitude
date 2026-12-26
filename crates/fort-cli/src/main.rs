@@ -497,8 +497,19 @@ async fn http_post_json(url: &str, payload: &impl serde::Serialize) -> Result<Va
         .map_err(|_| anyhow!("HTTP POST {url} timed out after {}s", CLI_HTTP_TIMEOUT.as_secs()))?
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(4);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -2014,20 +2025,41 @@ async fn main() -> Result<()> {
                                 }
                             }
                             let mut pulled_any = false;
-                            while let Some(blk) = p_c.request_block(n_c.latest_height() + 1).await {
-                                if n_c.apply_verified_block(blk).await.is_err() {
+                            let mut pulled_this_tick = 0usize;
+                            while pulled_this_tick < 32 {
+                                let next_h = n_c.latest_height() + 1;
+                                let Some(blk) = p_c.request_block(next_h).await else {
                                     break;
+                                };
+                                match n_c.apply_verified_block(blk).await {
+                                    Ok(()) => {
+                                        pulled_any = true;
+                                        pulled_this_tick += 1;
+                                        tokio::task::yield_now().await;
+                                    }
+                                    Err(e) => {
+                                        if tick_count % 10 == 1 {
+                                            tracing::warn!(
+                                                height = next_h,
+                                                "P2P follower failed to apply block: {e}"
+                                            );
+                                        }
+                                        break;
+                                    }
                                 }
-                                pulled_any = true;
                             }
                             if pulled_any {
                                 stalled_ticks = 0;
                             } else {
                                 stalled_ticks = stalled_ticks.saturating_add(1);
                             }
-                            // `[SYNC-01]` If a restarted P2P follower fell >128 blocks behind the ring
-                            // buffer (`request_block` stalled for >=10s), recover via `FORTSS01` snapshot!
-                            if !pulled_any && n_c.latest_height() > 0 && stalled_ticks > 0 && stalled_ticks % 20 == 0 {
+                            // `[SYNC-01]` If a restarted P2P follower fell >64 blocks behind the ring
+                            // buffer (`request_block` stalled for >=20s), recover via `FORTSS01` snapshot!
+                            if !pulled_any
+                                && n_c.latest_height() > 0
+                                && stalled_ticks > 0
+                                && stalled_ticks % 40 == 0
+                            {
                                 let started = std::time::Instant::now();
                                 let active_comm = n_c.active_committee();
                                 let tv_snap: Option<&[Address]> = if active_comm.is_empty() {
@@ -2038,22 +2070,40 @@ async fn main() -> Result<()> {
                                 let q_snap = tv_snap
                                     .map(|tv| fort_node::strict_bft_quorum(tv.len()).max(min_quorum))
                                     .unwrap_or(q_min);
-                                if let Ok(m) = fort_node::sync_chunked_snapshot_from_p2p(
-                                    &n_c,
-                                    &p_c,
-                                    tv_snap,
-                                    q_snap,
-                                    staging.as_deref(),
-                                )
-                                .await
-                                {
-                                    tracing::info!(
-                                        height = m.height,
-                                        "Recovered lagged P2P follower via FORTSS01 snapshot"
-                                    );
-                                    n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
-                                    last_observed_cert_height = m.height;
-                                    stalled_ticks = 0;
+                                // Check that a peer snapshot is genuinely >= 64 blocks ahead before rewriting EFS SQLite!
+                                let local_h = n_c.latest_height();
+                                let peer_ahead = p_c
+                                    .request_all_snapshot_manifests()
+                                    .await
+                                    .into_iter()
+                                    .filter_map(|(_, raw)| {
+                                        if raw.len() > 512 * 1024 {
+                                            return None;
+                                        }
+                                        serde_json::from_slice::<fort_node::ChunkedSnapshotManifest>(&raw)
+                                            .ok()
+                                            .map(|m| m.height)
+                                    })
+                                    .max()
+                                    .unwrap_or(0);
+                                if peer_ahead >= local_h.saturating_add(64) {
+                                    if let Ok(m) = fort_node::sync_chunked_snapshot_from_p2p(
+                                        &n_c,
+                                        &p_c,
+                                        tv_snap,
+                                        q_snap,
+                                        staging.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        tracing::info!(
+                                            height = m.height,
+                                            "Recovered lagged P2P follower via FORTSS01 snapshot"
+                                        );
+                                        n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
+                                        last_observed_cert_height = m.height;
+                                        stalled_ticks = 0;
+                                    }
                                 }
                             }
                             let tip_h = n_c.latest_height();

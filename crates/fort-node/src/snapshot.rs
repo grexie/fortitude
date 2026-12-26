@@ -841,19 +841,28 @@ pub async fn sync_chunked_snapshot_from_p2p(
         manifest.total_bytes
     );
 
-    let raw_json =
-        decompress_fip108_deterministic_v1(&compressed, MAX_SNAPSHOT_UNCOMPRESSED_BYTES)?;
-    ensure!(
-        raw_json.len() as u64 == manifest.uncompressed_bytes,
-        "decompressed snapshot length {} != manifest {}",
-        raw_json.len(),
-        manifest.uncompressed_bytes
-    );
-    let snapshot: FullStateSnapshot = serde_json::from_slice(&raw_json)?;
-    node.hydrate_from_verified_snapshot(snapshot, manifest.checkpoint.clone())?;
-    if let Some(ref cert) = manifest.finality_cert {
-        let _ = record_sync_certificate(node, cert.clone());
-    }
+    let node_clone = node.clone();
+    let ckpt_clone = manifest.checkpoint.clone();
+    let expected_uncomp = manifest.uncompressed_bytes;
+    let cert_opt = manifest.finality_cert.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let raw_json =
+            decompress_fip108_deterministic_v1(&compressed, MAX_SNAPSHOT_UNCOMPRESSED_BYTES)?;
+        ensure!(
+            raw_json.len() as u64 == expected_uncomp,
+            "decompressed snapshot length {} != manifest {}",
+            raw_json.len(),
+            expected_uncomp
+        );
+        let snapshot: FullStateSnapshot = serde_json::from_slice(&raw_json)?;
+        node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
+        if let Some(cert) = cert_opt {
+            let _ = record_sync_certificate(&node_clone, cert);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!("snapshot hydrate task panicked: {e}"))??;
     Ok(manifest)
 }
 
@@ -1006,19 +1015,28 @@ pub async fn sync_chunked_snapshot_from_http(
         compressed.len(),
         manifest.total_bytes
     );
-    let raw_json =
-        decompress_fip108_deterministic_v1(&compressed, MAX_SNAPSHOT_UNCOMPRESSED_BYTES)?;
-    ensure!(
-        raw_json.len() as u64 == manifest.uncompressed_bytes,
-        "decompressed HTTP snapshot length {} != manifest {}",
-        raw_json.len(),
-        manifest.uncompressed_bytes
-    );
-    let snapshot: FullStateSnapshot = serde_json::from_slice(&raw_json)?;
-    node.hydrate_from_verified_snapshot(snapshot, manifest.checkpoint.clone())?;
-    if let Some(ref cert) = manifest.finality_cert {
-        let _ = record_sync_certificate(node, cert.clone());
-    }
+    let node_clone = node.clone();
+    let ckpt_clone = manifest.checkpoint.clone();
+    let expected_uncomp = manifest.uncompressed_bytes;
+    let cert_opt = manifest.finality_cert.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let raw_json =
+            decompress_fip108_deterministic_v1(&compressed, MAX_SNAPSHOT_UNCOMPRESSED_BYTES)?;
+        ensure!(
+            raw_json.len() as u64 == expected_uncomp,
+            "decompressed HTTP snapshot length {} != manifest {}",
+            raw_json.len(),
+            expected_uncomp
+        );
+        let snapshot: FullStateSnapshot = serde_json::from_slice(&raw_json)?;
+        node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
+        if let Some(cert) = cert_opt {
+            let _ = record_sync_certificate(&node_clone, cert);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!("HTTP snapshot hydrate task panicked: {e}"))??;
     Ok(manifest)
 }
 
