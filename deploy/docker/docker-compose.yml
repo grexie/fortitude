@@ -1,6 +1,6 @@
 services:
   fort-validator:
-    image: ghcr.io/grexie/fortitude:v0.6.0
+    image: ghcr.io/grexie/fortitude:v0.7.0
     restart: unless-stopped
     stop_grace_period: 30s
     env_file:
@@ -30,7 +30,7 @@ services:
       - fort-validator-data:/data
 
   fort-rpc:
-    image: ghcr.io/grexie/fortitude:v0.6.0
+    image: ghcr.io/grexie/fortitude:v0.7.0
     restart: unless-stopped
     stop_grace_period: 30s
     depends_on:
