@@ -11,6 +11,7 @@
 //! - DNS seeds (`--p2p-seeds`) + bounded PEX (`GetPeers`/`Peers`), mempool gossip (`TxInv`/`GetTx`/`Tx`),
 //!   `CompactBlockAnnouncement` + `GetBlockTxn`/`BlockTxn`, and peer-served `FORTAR01` / `FORTDL01` / `FORTSS01`.
 
+use crate::bft::BftVoteType;
 use crate::bft_engine::{
     BftEngine, BftEngineConfig, BftInboundMsg, BftOutboundMsg, BftRuntimeStats,
 };
@@ -375,7 +376,8 @@ struct P2pInner {
     node: FortNode,
     stats: Arc<P2pStats>,
     peers: RwLock<HashMap<Address, ConnectedPeer>>,
-    static_peer_ips: HashSet<IpAddr>,
+    static_peer_ips: RwLock<HashSet<IpAddr>>,
+    self_addrs: Mutex<HashSet<String>>,
     ip_counts: Mutex<HashMap<IpAddr, usize>>,
     ip_handshakes: Mutex<HashMap<IpAddr, usize>>,
     ip_hs_window: Mutex<HashMap<IpAddr, (Instant, u32)>>,
@@ -387,6 +389,8 @@ struct P2pInner {
     known_addrs: Mutex<HashSet<String>>,
     /// Dedicated BFT gossip dedup cache isolated from public tx traffic (`[B-H08]`).
     bft_dedup: Mutex<DedupCache>,
+    /// Short cooldown map (1s) allowing periodic partition/restart re-delivery of `TimeoutVote`, `TimeoutCert`, and `Qc`.
+    bft_rebroadcast_cooldown: Mutex<HashMap<[u8; 32], Instant>>,
     /// Dedicated mempool tx dedup cache (`[B-H08]`).
     tx_dedup: Mutex<DedupCache>,
     bft_in_tx: RwLock<Option<mpsc::Sender<BftInboundMsg>>>,
@@ -416,9 +420,35 @@ impl P2pInner {
         false
     }
 
+    fn is_static_peer_ip(&self, key: IpAddr) -> bool {
+        self.static_peer_ips.read().unwrap().contains(&key)
+    }
+
+    /// Returns `true` if a periodic liveness message (`TimeoutVote`, `TimeoutCert`, `Qc`) may be
+    /// re-delivered now (1s per-key cooldown, bounded map), preventing permanent `bft_dedup` lockout
+    /// across validator restarts and partitions.
+    fn allow_bft_liveness_rebroadcast(&self, key: [u8; 32]) -> bool {
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(1);
+        let mut guard = self.bft_rebroadcast_cooldown.lock().unwrap();
+        if let Some(&last) = guard.get(&key) {
+            if now.duration_since(last) < cooldown {
+                return false;
+            }
+        }
+        if guard.len() >= 4_096 {
+            guard.retain(|_, &mut t| now.duration_since(t) < cooldown * 10);
+            if guard.len() >= 4_096 {
+                guard.clear();
+            }
+        }
+        guard.insert(key, now);
+        true
+    }
+
     fn ban_ip(&self, ip: IpAddr) {
         let key = ip_bucket_key(ip);
-        if key.is_loopback() || self.static_peer_ips.contains(&key) {
+        if key.is_loopback() || self.is_static_peer_ip(key) {
             return;
         }
         let now = Instant::now();
@@ -440,7 +470,7 @@ impl P2pInner {
     /// Bounded per-IP handshake attempt rate limit protecting public seeds from ML-DSA/ML-KEM CPU floods.
     fn check_and_record_handshake_rate(&self, ip: IpAddr) -> bool {
         let key = ip_bucket_key(ip);
-        if self.static_peer_ips.contains(&key) {
+        if self.is_static_peer_ip(key) {
             return true;
         }
         let cap = if key.is_loopback() {
@@ -480,7 +510,7 @@ impl P2pInner {
 
     fn record_handshake_failure(&self, ip: IpAddr) {
         let key = ip_bucket_key(ip);
-        if key.is_loopback() || self.static_peer_ips.contains(&key) {
+        if key.is_loopback() || self.is_static_peer_ip(key) {
             return;
         }
         let should_ban = {
@@ -675,7 +705,8 @@ impl P2pHandle {
             node,
             stats: Arc::new(P2pStats::default()),
             peers: RwLock::new(HashMap::new()),
-            static_peer_ips,
+            static_peer_ips: RwLock::new(static_peer_ips),
+            self_addrs: Mutex::new(HashSet::new()),
             ip_counts: Mutex::new(HashMap::new()),
             ip_handshakes: Mutex::new(HashMap::new()),
             ip_hs_window: Mutex::new(HashMap::new()),
@@ -686,6 +717,7 @@ impl P2pHandle {
             banned_peers: Mutex::new(HashMap::new()),
             known_addrs: Mutex::new(known_init),
             bft_dedup: Mutex::new(DedupCache::new()),
+            bft_rebroadcast_cooldown: Mutex::new(HashMap::new()),
             tx_dedup: Mutex::new(DedupCache::new()),
             bft_in_tx: RwLock::new(None),
             snapshot_responder: RwLock::new(None),
@@ -797,6 +829,22 @@ impl P2pHandle {
                 if *dial_shutdown.borrow() {
                     break;
                 }
+                // Resolve static peer hostnames so their IPs are exempt from handshake rate limits/bans
+                for sp in &inner_dial.config.static_peers {
+                    if sp.parse::<SocketAddr>().is_err() {
+                        if let Ok(Ok(resolved)) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tokio::net::lookup_host(sp.as_str()),
+                        )
+                        .await
+                        {
+                            let mut sp_ips = inner_dial.static_peer_ips.write().unwrap();
+                            for sa in resolved.take(8) {
+                                sp_ips.insert(ip_bucket_key(sa.ip()));
+                            }
+                        }
+                    }
+                }
                 // Resolve DNS seeds with 3s timeout (`[B-H05]`)
                 for seed in &inner_dial.config.dns_seeds {
                     if let Ok(Ok(resolved)) = tokio::time::timeout(
@@ -805,10 +853,12 @@ impl P2pHandle {
                     )
                     .await
                     {
+                        let self_set = inner_dial.self_addrs.lock().unwrap().clone();
                         let mut known = inner_dial.known_addrs.lock().unwrap();
                         for sa in resolved.take(16) {
                             let s = sa.to_string();
-                            if known.len() < 256 && is_valid_pex_addr(&s) {
+                            if known.len() < 256 && is_valid_pex_addr(&s) && !self_set.contains(&s)
+                            {
                                 known.insert(s);
                             }
                         }
@@ -837,10 +887,12 @@ impl P2pHandle {
                         .collect()
                 };
                 let self_adv = inner_dial.config.advertise_addr.clone();
+                let self_set = inner_dial.self_addrs.lock().unwrap().clone();
                 for addr_str in candidates {
                     if already_connected_addrs.contains(&addr_str)
                         || addr_str == local_addr.to_string()
                         || self_adv.as_deref() == Some(addr_str.as_str())
+                        || self_set.contains(&addr_str)
                     {
                         continue;
                     }
@@ -1399,8 +1451,10 @@ async fn handle_inbound_conn(
             v
         }
         Ok(Err(e)) => {
-            inner.stats.handshake_failures.fetch_add(1, Ordering::Relaxed);
-            inner.record_handshake_failure(ip_key);
+            if !format!("{e:#}").contains("refusing self-connection") {
+                inner.stats.handshake_failures.fetch_add(1, Ordering::Relaxed);
+                inner.record_handshake_failure(ip_key);
+            }
             return Err(e);
         }
         Err(_) => {
@@ -1435,7 +1489,17 @@ async fn dial_outbound_peer(
         tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&addr_str)).await??;
     let _ = stream.set_nodelay(true);
     let remote_addr = stream.peer_addr()?;
+    let remote_str = remote_addr.to_string();
     let ip_key = ip_bucket_key(remote_addr.ip());
+    // Skip dialing if we already hold a live session to this resolved (ip, port) (prevents 2s hostname re-dial loops)
+    {
+        let peers = inner.peers.read().unwrap();
+        if peers.values().any(|p| {
+            p.remote_addr == remote_addr || p.advertised_addr.as_deref() == Some(remote_str.as_str())
+        }) {
+            return Ok(());
+        }
+    }
     if inner.is_ip_banned(ip_key) {
         bail!("outbound target IP {} is temporarily banned", remote_addr.ip());
     }
@@ -1482,6 +1546,12 @@ async fn dial_outbound_peer(
             let accept_bytes = read_len_prefixed(&mut stream, MAX_HANDSHAKE_WIRE_BYTES).await?;
             let accept: P2pAccept = serde_json::from_slice(&accept_bytes)?;
             let peer_id = Address::from_pubkey(&accept.peer_pubkey);
+            if peer_id == inner.node.validator_address() {
+                let mut sa = inner.self_addrs.lock().unwrap();
+                sa.insert(addr_str.clone());
+                sa.insert(remote_addr.to_string());
+                bail!("refusing self-connection");
+            }
             let plane = inner.classify_peer(&peer_id)?;
             let accept_c = accept.clone();
             let session =
@@ -1574,6 +1644,15 @@ async fn run_peer_session(
         );
     }
     inner.update_peer_gauges();
+    if plane == PeerPlane::Validator {
+        tracing::info!(
+            peer = %peer_id.to_bech32m(),
+            remote = %remote_addr,
+            initiator = is_initiator,
+            validator_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed),
+            "P2P Validator peer connected"
+        );
+    }
 
     // [B-C04] Split `TcpStream` and `P2pTransportChannel` into independent concurrent writer & reader tasks
     // so slow-loris TCP writes NEVER stall consensus reads and simultaneous large transfers never deadlock!
@@ -1965,6 +2044,15 @@ async fn run_peer_session(
         }
     }
     inner.update_peer_gauges();
+    if plane == PeerPlane::Validator {
+        tracing::info!(
+            peer = %peer_id.to_bech32m(),
+            remote = %remote_addr,
+            validator_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed),
+            reason = ?res.as_ref().err().map(|e| format!("{e:#}")),
+            "P2P Validator peer disconnected"
+        );
+    }
     res
 }
 
@@ -2344,9 +2432,14 @@ async fn dispatch_inbound_message(
     match msg {
         P2pMessage::Ping {
             nonce,
+            height,
             listen_port,
-            ..
         } => {
+            if plane == PeerPlane::Validator && height > inner.node.latest_height() {
+                if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
+                    let _ = tx.try_send(BftInboundMsg::PeerHeight(height));
+                }
+            }
             if listen_port > 0 {
                 let adv = SocketAddr::new(remote_addr.ip(), listen_port).to_string();
                 if is_valid_pex_addr(&adv) {
@@ -2366,7 +2459,13 @@ async fn dispatch_inbound_message(
                 height: inner.node.latest_height(),
             }));
         }
-        P2pMessage::Pong { .. } => {}
+        P2pMessage::Pong { height, .. } => {
+            if plane == PeerPlane::Validator && height > inner.node.latest_height() {
+                if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
+                    let _ = tx.try_send(BftInboundMsg::PeerHeight(height));
+                }
+            }
+        }
         P2pMessage::GetPeers => {
             // [B-M02] Never leak Validator-plane or private RFC1918/ULA IPs to `PublicFollower` peers!
             let addrs: Vec<String> = inner
@@ -2575,7 +2674,11 @@ async fn dispatch_inbound_message(
             let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftVote(v.clone())) else {
                 return false;
             };
-            if inner.bft_dedup.lock().unwrap().contains(&dedup_key) {
+            let is_timeout = v.vote_type == BftVoteType::Timeout;
+            if !is_timeout && inner.bft_dedup.lock().unwrap().contains(&dedup_key) {
+                return false;
+            }
+            if is_timeout && !inner.allow_bft_liveness_rebroadcast(dedup_key) {
                 return false;
             }
             if !trusted_roster.contains(&v.sig.validator)
@@ -2583,7 +2686,7 @@ async fn dispatch_inbound_message(
             {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
-            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+            if is_timeout || inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
                 if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                     let _ = tx.try_send(BftInboundMsg::Vote(v.clone()));
                 }
@@ -2595,7 +2698,7 @@ async fn dispatch_inbound_message(
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
             let dedup_key = qc.qc_hash();
-            if inner.bft_dedup.lock().unwrap().contains(&dedup_key) {
+            if !inner.allow_bft_liveness_rebroadcast(dedup_key) {
                 return false;
             }
             if qc
@@ -2604,12 +2707,10 @@ async fn dispatch_inbound_message(
             {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
-            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
-                if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
-                    let _ = tx.try_send(BftInboundMsg::Qc(qc.clone()));
-                }
-                inner.broadcast_msg(P2pMessage::BftQc(qc), true, Some(peer_id));
+            if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
+                let _ = tx.try_send(BftInboundMsg::Qc(qc.clone()));
             }
+            inner.broadcast_msg(P2pMessage::BftQc(qc), true, Some(peer_id));
         }
         P2pMessage::BftTimeoutCert(tc) => {
             if plane != PeerPlane::Validator {
@@ -2618,7 +2719,7 @@ async fn dispatch_inbound_message(
             let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftTimeoutCert(tc.clone())) else {
                 return false;
             };
-            if inner.bft_dedup.lock().unwrap().contains(&dedup_key) {
+            if !inner.allow_bft_liveness_rebroadcast(dedup_key) {
                 return false;
             }
             if tc
@@ -2627,12 +2728,10 @@ async fn dispatch_inbound_message(
             {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
-            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
-                if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
-                    let _ = tx.try_send(BftInboundMsg::TimeoutCert(tc.clone()));
-                }
-                inner.broadcast_msg(P2pMessage::BftTimeoutCert(tc), true, Some(peer_id));
+            if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
+                let _ = tx.try_send(BftInboundMsg::TimeoutCert(tc.clone()));
             }
+            inner.broadcast_msg(P2pMessage::BftTimeoutCert(tc), true, Some(peer_id));
         }
         P2pMessage::BftEquivocation(ev) => {
             if plane != PeerPlane::Validator {

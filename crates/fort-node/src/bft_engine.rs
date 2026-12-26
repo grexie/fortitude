@@ -185,6 +185,8 @@ pub enum BftInboundMsg {
     Equivocation(EquivocationEvidence),
     /// A full finalized block retrieved via P2P catch-up sync.
     SyncedBlock(Block),
+    /// Finalized height advertised by an authenticated Validator-plane peer (`Ping`/`Pong`).
+    PeerHeight(u64),
 }
 
 struct RoundVotePool {
@@ -266,6 +268,12 @@ pub struct BftEngine {
     future_votes: HashMap<u64, Vec<BftVote>>,
     future_qcs: HashMap<u64, Vec<QuorumCertificate>>,
     future_tcs: HashMap<u64, Vec<TimeoutCertificate>>,
+    /// Highest finalized height observed from authenticated validator peers (drives pipelined `NeedBlock` catch-up).
+    highest_observed_finalized_height: u64,
+    /// Throttle timestamp for periodic `NeedBlock` retries in `tick()`.
+    last_need_block_at: Option<Instant>,
+    /// Whether persisted restart state (`last_tc_for_height` / `high_qc_for_height`) has been broadcast once.
+    startup_state_announced: bool,
 }
 
 impl BftEngine {
@@ -353,6 +361,21 @@ impl BftEngine {
         stats.current_height.store(target_height, Ordering::Relaxed);
         stats.current_round.store(start_round as u64, Ordering::Relaxed);
         let now = Instant::now();
+        let latest_h = node.latest_height();
+        tracing::info!(
+            target_height,
+            start_round,
+            locked_round = ?persisted_lock.locked_round,
+            has_high_qc = high_qc_for_height.is_some(),
+            has_locked_block = pending_locked_block.is_some(),
+            has_last_tc = last_tc_for_height.is_some(),
+            proposed_in_round,
+            voted_prepare,
+            voted_precommit,
+            voted_commit,
+            voted_timeout,
+            "BFT engine initialized"
+        );
 
         Ok(Self {
             node,
@@ -381,6 +404,9 @@ impl BftEngine {
             future_votes: HashMap::new(),
             future_qcs: HashMap::new(),
             future_tcs: HashMap::new(),
+            highest_observed_finalized_height: latest_h,
+            last_need_block_at: None,
+            startup_state_announced: false,
         })
     }
 
@@ -468,6 +494,10 @@ impl BftEngine {
 
         self.stats.current_height.store(self.height, Ordering::Relaxed);
         self.stats.current_round.store(0, Ordering::Relaxed);
+        self.highest_observed_finalized_height = self
+            .highest_observed_finalized_height
+            .max(self.node.latest_height());
+        self.last_need_block_at = None;
         Ok(())
     }
 
@@ -475,6 +505,7 @@ impl BftEngine {
         if new_round <= self.round {
             return Ok(());
         }
+        let old_round = self.round;
         self.round = new_round;
         let now = Instant::now();
         self.round_started_at = now;
@@ -497,6 +528,13 @@ impl BftEngine {
         self.future_round_proposals.retain(|&r, _| r >= new_round && r <= new_round.saturating_add(MAX_BFT_ROUND_AHEAD));
         self.stats.current_round.store(new_round as u64, Ordering::Relaxed);
         self.stats.view_changes.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            height = self.height,
+            from_round = old_round,
+            to_round = new_round,
+            has_tc = self.last_tc_for_height.is_some(),
+            "BFT view-change advanced round"
+        );
         Ok(())
     }
 
@@ -514,15 +552,44 @@ impl BftEngine {
             if blk.header.height == self.height {
                 let bh = blk.header.block_hash();
                 if !self.staged_proposals.contains_key(&bh) {
-                    if let Ok(staged) = self
+                    match self
                         .node
                         .validate_block_proposal(&blk, self.config.max_clock_drift_ms)
                         .await
                     {
-                        self.staged_proposals.insert(bh, staged);
+                        Ok(staged) => {
+                            self.staged_proposals.insert(bh, staged);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                height = self.height,
+                                block_hash = %hex::encode(bh),
+                                "Failed to re-stage persisted locked/valid block after restart: {e}"
+                            );
+                        }
                     }
                 }
             }
+        }
+        // On first tick after restart with persisted round > 0 state, immediately announce our
+        // verified TC / high QC so peers at lower rounds can converge without waiting a full timeout.
+        if !self.startup_state_announced {
+            self.startup_state_announced = true;
+            if let Some(ref tc) = self.last_tc_for_height {
+                out.push(BftOutboundMsg::TimeoutCert(tc.clone()));
+            }
+            if let Some(ref qc) = self.high_qc_for_height {
+                out.push(BftOutboundMsg::Qc(qc.clone()));
+            }
+        }
+        // Continuous catch-up: if authenticated validator peers are ahead, keep pulling missing blocks!
+        if self.node.latest_height() < self.highest_observed_finalized_height
+            && self
+                .last_need_block_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            self.last_need_block_at = Some(Instant::now());
+            out.push(BftOutboundMsg::NeedBlock { height: self.height });
         }
         // Replay any buffered proposals for our current round (`[A-H02]`)
         if let Some(buffered) = self.future_round_proposals.remove(&self.round) {
@@ -655,6 +722,18 @@ impl BftEngine {
                     } else {
                         // `[BFT-01]` Request missing locked block body WITHOUT early return so
                         // the leader still hits the round-timeout check below instead of deadlocking!
+                        if self
+                            .last_need_block_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                        {
+                            self.last_need_block_at = Some(Instant::now());
+                            tracing::warn!(
+                                height = self.height,
+                                round = self.round,
+                                target_bh = %hex::encode(target_bh),
+                                "BFT leader missing locked/high-QC block body for re-proposal"
+                            );
+                        }
                         out.push(BftOutboundMsg::NeedBlock { height: self.height });
                         None
                     }
@@ -680,15 +759,24 @@ impl BftEngine {
             }
         }
 
-        // Check exponential round timeout & periodic Timeout/TC re-broadcast for partition recovery (`[A-H02]`)
+        // Check exponential round timeout & periodic Timeout/TC/QC re-broadcast for partition recovery (`[A-H02]`)
         if committee.len() > 1 {
             let timeout = self.current_round_timeout();
             if !self.voted_timeout && self.round_started_at.elapsed() >= timeout {
                 self.emit_timeout_vote(&mut out)?;
+                if let Some(ref tc) = self.last_tc_for_height {
+                    out.push(BftOutboundMsg::TimeoutCert(tc.clone()));
+                }
+                if let Some(ref qc) = self.high_qc_for_height {
+                    out.push(BftOutboundMsg::Qc(qc.clone()));
+                }
             } else if self.voted_timeout && self.last_timeout_rebroadcast_at.elapsed() >= timeout {
                 self.emit_timeout_vote(&mut out)?;
                 if let Some(ref tc) = self.last_tc_for_height {
                     out.push(BftOutboundMsg::TimeoutCert(tc.clone()));
+                }
+                if let Some(ref qc) = self.high_qc_for_height {
+                    out.push(BftOutboundMsg::Qc(qc.clone()));
                 }
             }
         }
@@ -750,8 +838,23 @@ impl BftEngine {
             high_qc_round,
             self.node.validator_key(),
         )?;
+        let was_voted = self.voted_timeout;
         self.voted_timeout = true;
         self.last_timeout_rebroadcast_at = Instant::now();
+        if !was_voted {
+            tracing::info!(
+                height = self.height,
+                round = self.round,
+                proposed_in_round = self.proposed_in_round,
+                voted_prepare = self.voted_prepare,
+                voted_precommit = self.voted_precommit,
+                voted_commit = self.voted_commit,
+                locked_round = ?self.lock_state.locked_round,
+                has_high_qc = self.high_qc_for_height.is_some(),
+                has_last_tc = self.last_tc_for_height.is_some(),
+                "BFT round timed out; emitted TimeoutVote"
+            );
+        }
         out.push(BftOutboundMsg::Vote(tv.clone()));
         self.handle_vote(tv, out)?;
         Ok(())
@@ -782,12 +885,16 @@ impl BftEngine {
                     if !self.is_trusted_or_active(&env.sender) || !env.verify_sender() {
                         return Ok(out);
                     }
+                    self.highest_observed_finalized_height = self
+                        .highest_observed_finalized_height
+                        .max(env.height.saturating_sub(1));
                     if env.height <= self.height + 4 {
                         let q = self.future_proposals.entry(env.height).or_default();
                         if q.len() < 8 {
                             q.push(env);
                         }
                     }
+                    self.last_need_block_at = Some(Instant::now());
                     out.push(BftOutboundMsg::NeedBlock { height: self.height });
                     return Ok(out);
                 }
@@ -804,12 +911,17 @@ impl BftEngine {
                     {
                         return Ok(out);
                     }
+                    self.highest_observed_finalized_height = self
+                        .highest_observed_finalized_height
+                        .max(vote.height.saturating_sub(1));
                     if vote.height <= self.height + 4 {
                         let q = self.future_votes.entry(vote.height).or_default();
                         if q.len() < 128 {
                             q.push(vote);
                         }
                     }
+                    self.last_need_block_at = Some(Instant::now());
+                    out.push(BftOutboundMsg::NeedBlock { height: self.height });
                     return Ok(out);
                 }
                 let prev_round = self.round;
@@ -842,12 +954,16 @@ impl BftEngine {
                     {
                         return Ok(out);
                     }
+                    self.highest_observed_finalized_height = self
+                        .highest_observed_finalized_height
+                        .max(qc.height.saturating_sub(1));
                     if qc.height <= self.height + 4 {
                         let q = self.future_qcs.entry(qc.height).or_default();
                         if q.len() < 16 {
                             q.push(qc);
                         }
                     }
+                    self.last_need_block_at = Some(Instant::now());
                     out.push(BftOutboundMsg::NeedBlock { height: self.height });
                     return Ok(out);
                 }
@@ -864,16 +980,23 @@ impl BftEngine {
                     } else {
                         self.node.trusted_validators().to_vec()
                     };
-                    if tc.height <= self.height + 4
-                        && tc
-                            .verify(self.node.chain_id(), self.node.genesis_hash(), &roster)
-                            .is_ok()
+                    if tc
+                        .verify(self.node.chain_id(), self.node.genesis_hash(), &roster)
+                        .is_err()
                     {
+                        return Ok(out);
+                    }
+                    self.highest_observed_finalized_height = self
+                        .highest_observed_finalized_height
+                        .max(tc.height.saturating_sub(1));
+                    if tc.height <= self.height + 4 {
                         let q = self.future_tcs.entry(tc.height).or_default();
                         if q.len() < 8 {
                             q.push(tc);
                         }
                     }
+                    self.last_need_block_at = Some(Instant::now());
+                    out.push(BftOutboundMsg::NeedBlock { height: self.height });
                     return Ok(out);
                 }
                 let prev_round = self.round;
@@ -897,7 +1020,21 @@ impl BftEngine {
                     } else {
                         self.reset_for_next_height()?;
                         self.drain_future_for_current_height(&mut out).await?;
+                        // Pipeline next catch-up block immediately when peers are still ahead!
+                        if self.node.latest_height() < self.highest_observed_finalized_height {
+                            self.last_need_block_at = Some(Instant::now());
+                            out.push(BftOutboundMsg::NeedBlock { height: self.height });
+                        }
                     }
+                }
+            }
+            BftInboundMsg::PeerHeight(peer_h) => {
+                if peer_h > self.highest_observed_finalized_height {
+                    self.highest_observed_finalized_height = peer_h;
+                }
+                if self.node.latest_height() < self.highest_observed_finalized_height {
+                    self.last_need_block_at = Some(Instant::now());
+                    out.push(BftOutboundMsg::NeedBlock { height: self.height });
                 }
             }
         }
@@ -1089,6 +1226,30 @@ impl BftEngine {
             return Ok(());
         }
         if env.round < self.round {
+            // If we hold a lock or high QC for this exact block hash without the body, stage it now!
+            let bh = env.block.header.block_hash();
+            let needs_body = (self
+                .high_qc_for_height
+                .as_ref()
+                .map(|q| q.block_hash)
+                == Some(bh)
+                || self.lock_state.locked_block_hash == Some(bh))
+                && !self.staged_proposals.contains_key(&bh);
+            if needs_body {
+                if let Ok(staged) = self
+                    .node
+                    .validate_block_proposal(&env.block, self.config.max_clock_drift_ms)
+                    .await
+                {
+                    self.staged_proposals.insert(bh, staged);
+                    if self.lock_state.locked_block_json.is_none() {
+                        self.lock_state.locked_block_json = serde_json::to_string(&env.block).ok();
+                        if self.is_active_validator() {
+                            let _ = self.node.save_bft_lock_state(&self.lock_state);
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -1108,6 +1269,19 @@ impl BftEngine {
             {
                 Ok(s) => {
                     self.staged_proposals.insert(bh, s.clone());
+                    if (self
+                        .high_qc_for_height
+                        .as_ref()
+                        .map(|q| q.block_hash)
+                        == Some(bh)
+                        || self.lock_state.locked_block_hash == Some(bh))
+                        && self.lock_state.locked_block_json.is_none()
+                    {
+                        self.lock_state.locked_block_json = serde_json::to_string(&env.block).ok();
+                        if self.is_active_validator() {
+                            let _ = self.node.save_bft_lock_state(&self.lock_state);
+                        }
+                    }
                     s
                 }
                 Err(e) => {
@@ -1120,6 +1294,16 @@ impl BftEngine {
                 }
             }
         };
+
+        // If a Prepare/PreCommit QC for `(self.round, bh)` arrived BEFORE this proposal,
+        // process it immediately now that `staged_proposals` has `bh`!
+        if let Some(qc) = self
+            .high_qc_for_height
+            .clone()
+            .filter(|q| q.round == self.round && q.block_hash == bh)
+        {
+            self.process_verified_qc_sync(qc, out)?;
+        }
 
         if !self.is_active_validator() || self.voted_prepare {
             return Ok(());
@@ -1164,9 +1348,7 @@ impl BftEngine {
     }
 
     fn handle_vote(&mut self, vote: BftVote, out: &mut Vec<BftOutboundMsg>) -> Result<()> {
-        if vote.height != self.height
-            || vote.round > self.round.saturating_add(MAX_BFT_ROUND_AHEAD)
-        {
+        if vote.height != self.height {
             return Ok(());
         }
         let committee = self.node.active_committee();
@@ -1182,8 +1364,9 @@ impl BftEngine {
             .active_protocol_params(self.height)
             .protocol_version;
 
-        // [A-H02] Tendermint `f + 1` round catch-up rule: if at least `f + 1` active committee
-        // members have cast verified votes at rounds > `self.round`, jump to the highest such round!
+        // [A-H02] Tendermint `f + 1` round catch-up rule: runs BEFORE the `MAX_BFT_ROUND_AHEAD`
+        // vote-pool cap (`highest_round_by_peer` is strictly bounded to `<= committee.len()` entries),
+        // so a restarted validator >64 rounds behind can ALWAYS converge onto the live quorum's round!
         if committee.len() > 1 && vote.round > self.round {
             self.pool
                 .highest_round_by_peer
@@ -1204,6 +1387,10 @@ impl BftEngine {
                     self.advance_round(target_r, None)?;
                 }
             }
+        }
+
+        if vote.round > self.round.saturating_add(MAX_BFT_ROUND_AHEAD) {
+            return Ok(());
         }
 
         // `[BFT-02]` Filter mismatched `protocol_version` BEFORE `first_vote_by_signer` / `timeouts`
@@ -1452,7 +1639,7 @@ impl BftEngine {
         qc: QuorumCertificate,
         out: &mut Vec<BftOutboundMsg>,
     ) -> Result<()> {
-        if qc.height != self.height || qc.round > self.round.saturating_add(MAX_BFT_ROUND_AHEAD) {
+        if qc.height != self.height {
             return Ok(());
         }
         let committee = self.node.active_committee();
@@ -1485,7 +1672,7 @@ impl BftEngine {
     }
 
     fn handle_tc(&mut self, tc: TimeoutCertificate) -> Result<()> {
-        if tc.height != self.height || tc.round > self.round.saturating_add(MAX_BFT_ROUND_AHEAD) {
+        if tc.height != self.height {
             return Ok(());
         }
         let committee = self.node.active_committee();
@@ -1935,5 +2122,209 @@ mod tests {
             3,
             "A-H02: f+1 verified round-3 votes must catch up lagging validator from round 0 to 3"
         );
+    }
+
+    #[tokio::test]
+    async fn v076_bft_lagging_validator_pipelined_catchup_and_large_round_gap_convergence() {
+        let kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let mut roster: Vec<Address> = kps.iter().map(|k| k.address()).collect();
+        roster.sort();
+
+        let mut nodes = Vec::new();
+        let mut engines = Vec::new();
+        for kp in &kps {
+            let n = make_bft_node(kp.clone(), roster.clone());
+            let cfg = BftEngineConfig {
+                slot_interval: Duration::from_millis(0),
+                base_round_timeout: Duration::from_secs(30),
+                max_round_timeout: Duration::from_secs(60),
+                ..Default::default()
+            };
+            let eng = BftEngine::new(n.clone(), cfg, Arc::new(BftRuntimeStats::default())).unwrap();
+            nodes.push(n);
+            engines.push(eng);
+        }
+
+        // 1. Take validator 0 offline and finalize 6 blocks with validators 1..=3.
+        let mut online = [false, true, true, true];
+        for target_h in 1..=6u64 {
+            for _ in 0..24 {
+                let cur_h = engines[1].height();
+                let cur_r = engines[1].round();
+                if deterministic_proposer(&roster, cur_h, cur_r) == Some(kps[0].address()) {
+                    for i in 1..4 {
+                        engines[i].expire_round_timer_for_test();
+                    }
+                }
+                let mut q: VecDeque<(usize, BftOutboundMsg)> = VecDeque::new();
+                for i in 1..4 {
+                    for m in engines[i].tick().await.unwrap() {
+                        q.push_back((i, m));
+                    }
+                }
+                while let Some((src, msg)) = q.pop_front() {
+                    if let BftOutboundMsg::NeedBlock { height } = msg {
+                        if let Some(blk) = (1..4).find_map(|i| nodes[i].get_block(height)) {
+                            for mm in engines[src]
+                                .on_message(BftInboundMsg::SyncedBlock(blk))
+                                .await
+                                .unwrap()
+                            {
+                                q.push_back((src, mm));
+                            }
+                        }
+                        continue;
+                    }
+                    let inbound = match msg {
+                        BftOutboundMsg::Proposal(p) => BftInboundMsg::Proposal(p),
+                        BftOutboundMsg::Vote(v) => BftInboundMsg::Vote(v),
+                        BftOutboundMsg::Qc(qc) => BftInboundMsg::Qc(qc),
+                        BftOutboundMsg::TimeoutCert(tc) => BftInboundMsg::TimeoutCert(tc),
+                        BftOutboundMsg::Equivocation(e) => BftInboundMsg::Equivocation(e),
+                        BftOutboundMsg::NeedBlock { .. } => unreachable!(),
+                    };
+                    for dst in 1..4 {
+                        if dst != src {
+                            for mm in engines[dst].on_message(inbound.clone()).await.unwrap() {
+                                q.push_back((dst, mm));
+                            }
+                        }
+                    }
+                }
+                if (1..4).all(|i| nodes[i].latest_height() >= target_h) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(nodes[0].latest_height(), 0);
+        for i in 1..4 {
+            assert_eq!(nodes[i].latest_height(), 6);
+        }
+
+        // 2. Deliver ONLY a single future-height TimeoutVote (height 7, round 80 > MAX_BFT_ROUND_AHEAD!)
+        // to lagging validator 0 -> must trigger pipelined NeedBlock catch-up all the way from 0 -> 6!
+        let tv_h7_r80_v1 = BftVote::sign(
+            nodes[1].chain_id(),
+            nodes[1].genesis_hash(),
+            PROTOCOL_VERSION_V10_BFT,
+            7,
+            80,
+            BftVoteType::Timeout,
+            [0u8; 32],
+            0,
+            StateRoots::default(),
+            [0u8; 32],
+            None,
+            &kps[1],
+        )
+        .unwrap();
+        let mut q: VecDeque<BftOutboundMsg> = engines[0]
+            .on_message(BftInboundMsg::Vote(tv_h7_r80_v1.clone()))
+            .await
+            .unwrap()
+            .into();
+        while let Some(msg) = q.pop_front() {
+            if let BftOutboundMsg::NeedBlock { height } = msg {
+                if let Some(blk) = nodes[1].get_block(height) {
+                    for mm in engines[0]
+                        .on_message(BftInboundMsg::SyncedBlock(blk))
+                        .await
+                        .unwrap()
+                    {
+                        q.push_back(mm);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            nodes[0].latest_height(),
+            6,
+            "Lagging validator must pipeline NeedBlock catch-up across all 6 blocks from a single future-height TimeoutVote"
+        );
+        assert_eq!(engines[0].height(), 7);
+        assert_eq!(engines[0].round(), 0);
+
+        // 3. Deliver f+1 (= 2) verified TimeoutVotes at round 80 (> MAX_BFT_ROUND_AHEAD = 64!)
+        // -> validator 0 must jump cleanly from round 0 -> round 80!
+        let tv_h7_r80_v2 = BftVote::sign(
+            nodes[2].chain_id(),
+            nodes[2].genesis_hash(),
+            PROTOCOL_VERSION_V10_BFT,
+            7,
+            80,
+            BftVoteType::Timeout,
+            [0u8; 32],
+            0,
+            StateRoots::default(),
+            [0u8; 32],
+            None,
+            &kps[2],
+        )
+        .unwrap();
+        let _ = engines[0]
+            .on_message(BftInboundMsg::Vote(tv_h7_r80_v1))
+            .await
+            .unwrap();
+        let _ = engines[0]
+            .on_message(BftInboundMsg::Vote(tv_h7_r80_v2))
+            .await
+            .unwrap();
+        assert_eq!(
+            engines[0].round(),
+            80,
+            "f+1 catch-up must converge across round gaps > MAX_BFT_ROUND_AHEAD (64)"
+        );
+
+        // 4. Bring all 4 online and verify height 7 finalizes cleanly even with validators starting at split rounds!
+        online[0] = true;
+        // Advance engines[1..=3] to split rounds (80, 79, 0) via verified votes / TCs and prove convergence!
+        for _ in 0..32 {
+            let mut batch: VecDeque<(usize, BftOutboundMsg)> = VecDeque::new();
+            for i in 0..4 {
+                if online[i] {
+                    engines[i].expire_round_timer_for_test();
+                    for m in engines[i].tick().await.unwrap() {
+                        batch.push_back((i, m));
+                    }
+                }
+            }
+            while let Some((src, msg)) = batch.pop_front() {
+                if let BftOutboundMsg::NeedBlock { height } = msg {
+                    if let Some(blk) = (0..4).find_map(|i| nodes[i].get_block(height)) {
+                        for mm in engines[src]
+                            .on_message(BftInboundMsg::SyncedBlock(blk))
+                            .await
+                            .unwrap()
+                        {
+                            batch.push_back((src, mm));
+                        }
+                    }
+                    continue;
+                }
+                let inbound = match msg {
+                    BftOutboundMsg::Proposal(p) => BftInboundMsg::Proposal(p),
+                    BftOutboundMsg::Vote(v) => BftInboundMsg::Vote(v),
+                    BftOutboundMsg::Qc(qc) => BftInboundMsg::Qc(qc),
+                    BftOutboundMsg::TimeoutCert(tc) => BftInboundMsg::TimeoutCert(tc),
+                    BftOutboundMsg::Equivocation(e) => BftInboundMsg::Equivocation(e),
+                    BftOutboundMsg::NeedBlock { .. } => unreachable!(),
+                };
+                for dst in 0..4 {
+                    if dst != src {
+                        for mm in engines[dst].on_message(inbound.clone()).await.unwrap() {
+                            batch.push_back((dst, mm));
+                        }
+                    }
+                }
+            }
+            if nodes.iter().all(|n| n.latest_height() >= 7) {
+                break;
+            }
+        }
+        for n in &nodes {
+            assert_eq!(n.latest_height(), 7, "All 4 validators must converge and finalize height 7");
+        }
     }
 }

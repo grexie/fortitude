@@ -1,6 +1,6 @@
 # Standalone Independent Fortitude RPC Node (Chain 4314 Testnet, Protocol V12, Multi-Arch linux/amd64 + linux/arm64)
 #
-# Supports BOTH RPC modes from one official image (`ghcr.io/grexie/fortitude:v0.7.5`):
+# Supports BOTH RPC modes from one official image (`ghcr.io/grexie/fortitude:v0.7.6`):
 #   1. Standard (pruned, 128-block ring, fast FORTSS01 snapshot bootstrap):
 #        cp rpc.env.example rpc.env
 #        docker compose -f docker-compose.rpc.yml --profile standard up -d
@@ -13,7 +13,7 @@
 services:
   fort-rpc:
     profiles: ["standard"]
-    image: ghcr.io/grexie/fortitude:v0.7.5
+    image: ghcr.io/grexie/fortitude:v0.7.6
     restart: unless-stopped
     stop_grace_period: 30s
     env_file:
@@ -58,7 +58,7 @@ services:
 
   fort-rpc-archive:
     profiles: ["archive"]
-    image: ghcr.io/grexie/fortitude:v0.7.5
+    image: ghcr.io/grexie/fortitude:v0.7.6
     restart: unless-stopped
     stop_grace_period: 30s
     env_file:
