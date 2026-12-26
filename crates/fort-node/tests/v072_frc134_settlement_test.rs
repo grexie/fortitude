@@ -355,3 +355,428 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
     assert_eq!(r_p2.status, VmStatus::Success(claim_amt.to_le_bytes().to_vec()));
     assert_eq!(r_p2.emitted_value_total, claim_amt);
 }
+
+#[tokio::test]
+#[ignore]
+async fn live_probe_seed1_p2p_sync() {
+    use fort_node::{FortNode, NodeConfig, P2pConfig, P2pHandle, ProtocolSchedule};
+    let mut cfg = NodeConfig::shared_network_default().unwrap();
+    cfg.chain_id = 4314;
+    cfg.genesis_hash = default_genesis_hash(4314);
+    cfg.protocol_schedule = ProtocolSchedule::v10_bft_genesis();
+    for s in [
+        "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+        "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
+        "fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk",
+        "fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd",
+    ] {
+        cfg.trusted_validators.push(Address::parse(s).unwrap());
+    }
+    let node = FortNode::new(
+        cfg,
+        Arc::new(MemoryStateProvider::new()),
+        FortVm::with_defaults().unwrap(),
+    );
+    let mut p_cfg = P2pConfig::default_for_bind("127.0.0.1:0".parse().unwrap());
+    p_cfg.validator_allowlist = Some(node.trusted_validators().to_vec());
+    p_cfg.allow_public_followers = true;
+    p_cfg.serve_history = false;
+    let p2p = P2pHandle::start(node.clone(), p_cfg).await.unwrap();
+    let p2p_c = p2p.clone();
+    tokio::spawn(async move {
+        let _ = p2p_c.connect_peer("seed1.fortitude.grexie.com:9665".to_string()).await;
+    });
+    for _ in 0..40 {
+        if p2p.peer_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    println!("SEED1_CONNECTED peers={:?}", p2p.connected_peers());
+    let mans = p2p.request_all_snapshot_manifests().await;
+    println!("SEED1_MANIFESTS count={}", mans.len());
+    for (pid, raw) in &mans {
+        println!("  peer={} bytes={}", pid.to_bech32m(), raw.len());
+        match serde_json::from_slice::<fort_node::ChunkedSnapshotManifest>(raw) {
+            Ok(m) => {
+                let vr = m.verify(4314, default_genesis_hash(4314), Some(node.trusted_validators()), 3);
+                println!("  parsed height={} chunks={} total={} verify={:?}", m.height, m.chunk_count, m.total_bytes, vr);
+            }
+            Err(e) => println!("  parse_err={e}"),
+        }
+    }
+    let b1 = p2p.request_block(1).await;
+    println!("SEED1_BLOCK1 present={}", b1.is_some());
+    let c1 = p2p.request_finality_cert(1).await;
+    println!("SEED1_CERT1 present={}", c1.is_some());
+    p2p.shutdown();
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_deploy_frc134_testnet() {
+    use fort_crypto::{
+        compute_value_commitment, random_bytes, SpendWitness, StarkShieldedEngine,
+    };
+    use fort_node::types::{ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness};
+    use fort_state::NoteCommitmentTree;
+    use std::process::Command;
+
+    let rpc = "https://rpc.testnet.fortitude.grexie.com";
+    let seed_hex = std::env::var("FORT_DEPLOY_SEED_HEX").expect("set FORT_DEPLOY_SEED_HEX");
+    let seed32: [u8; 32] = hex::decode(seed_hex.trim())
+        .unwrap()
+        .try_into()
+        .expect("32-byte seed");
+    let wallet = ShieldedWallet::from_master_seed(&seed32).unwrap();
+    let genesis = default_genesis_hash(4314);
+
+    let curl_get = |path: &str| -> serde_json::Value {
+        let out = Command::new("curl")
+            .args(["-fsS", &format!("{rpc}{path}")])
+            .output()
+            .expect("curl get");
+        assert!(out.status.success(), "GET {path} failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).expect("parse json")
+    };
+    let curl_post = |path: &str, body: &serde_json::Value| -> serde_json::Value {
+        let raw = serde_json::to_string(body).unwrap();
+        let out = Command::new("curl")
+            .args([
+                "-fsS",
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                "@-",
+                &format!("{rpc}{path}"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn curl");
+        use std::io::Write;
+        let mut child = out;
+        child.stdin.as_mut().unwrap().write_all(raw.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "POST {path} failed: {} {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse json")
+    };
+
+    // Fetch all notes to build local Merkle tree & pick an unspent note owned by wallet
+    let mut tree = NoteCommitmentTree::new();
+    let mut owned: Vec<(u64, ShieldedNote, [u8; 32])> = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let resp = curl_get(&format!("/notes?from={cursor}&limit=200"));
+        let list = resp
+            .as_array()
+            .or_else(|| resp["notes"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        if list.is_empty() {
+            break;
+        }
+        for rec in &list {
+            let leaf_index = rec["leaf_index"].as_u64().unwrap();
+            let cm: [u8; 32] = if let Some(s) = rec["commitment"].as_str() {
+                hex::decode(s.trim_start_matches("0x")).unwrap().try_into().unwrap()
+            } else {
+                rec["commitment"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as u8)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap()
+            };
+            let idx = tree.append(cm);
+            assert_eq!(idx, leaf_index);
+            if let Ok(enc) = serde_json::from_value::<EncryptedNote>(rec["encrypted_note"].clone()) {
+                if let Some(note) = wallet.try_open_note(&cm, &enc) {
+                    if note.asset_id == NATIVE_FORT_ASSET_ID && note.value >= 10_000_000_000_000 {
+                        let nf = wallet.nullifier_for(&note);
+                        owned.push((leaf_index, note, nf));
+                    }
+                }
+            }
+            cursor = leaf_index + 1;
+        }
+        if list.len() < 200 {
+            break;
+        }
+    }
+    let mut chosen = None;
+    for (leaf_idx, note, nf) in owned.into_iter().rev() {
+        let nf_resp = curl_get(&format!("/nullifier/{}", hex::encode(nf)));
+        if !nf_resp["spent"].as_bool().unwrap_or(true) {
+            chosen = Some((leaf_idx, note, nf));
+            break;
+        }
+    }
+    let (mut cur_leaf, mut cur_note, mut cur_nf) =
+        chosen.expect("no unspent native FORT note found for deploy wallet");
+    println!("FOUND_UNSPENT_NOTE leaf={cur_leaf} value={}", cur_note.value);
+
+    let submit_and_wait = |env: &TxEnvelope| -> serde_json::Value {
+        let val = serde_json::to_value(env).unwrap();
+        let sub = curl_post("/tx", &val);
+        let txh = sub["tx_hash"].as_str().unwrap().to_string();
+        for _ in 0..40 {
+            let out = Command::new("curl")
+                .args(["-sS", &format!("{rpc}/receipt/{txh}")])
+                .output()
+                .unwrap();
+            if let Ok(r) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if r.get("success").is_some() {
+                    return r;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        panic!("timeout waiting for receipt {txh}");
+    };
+
+    let sync_new_notes = |tree: &mut NoteCommitmentTree, cursor: &mut u64| -> Vec<(u64, ShieldedNote, [u8; 32])> {
+        let mut newly = Vec::new();
+        loop {
+            let resp = curl_get(&format!("/notes?from={}&limit=200", *cursor));
+            let list = resp
+                .as_array()
+                .or_else(|| resp["notes"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            if list.is_empty() {
+                break;
+            }
+            for rec in &list {
+                let leaf_index = rec["leaf_index"].as_u64().unwrap();
+                let cm: [u8; 32] = if let Some(s) = rec["commitment"].as_str() {
+                    hex::decode(s.trim_start_matches("0x")).unwrap().try_into().unwrap()
+                } else {
+                    rec["commitment"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect::<Vec<_>>().try_into().unwrap()
+                };
+                tree.append(cm);
+                if let Ok(enc) = serde_json::from_value::<EncryptedNote>(rec["encrypted_note"].clone()) {
+                    if let Some(note) = wallet.try_open_note(&cm, &enc) {
+                        if note.asset_id == NATIVE_FORT_ASSET_ID && note.value >= 1_000_000_000_000 {
+                            let nf = wallet.nullifier_for(&note);
+                            newly.push((leaf_index, note, nf));
+                        }
+                    }
+                }
+                *cursor = leaf_index + 1;
+            }
+            if list.len() < 200 {
+                break;
+            }
+        }
+        newly
+    };
+
+    let build_and_send = |tree: &mut NoteCommitmentTree,
+                              cursor: &mut u64,
+                              cur_leaf: &mut u64,
+                              cur_note: &mut ShieldedNote,
+                              cur_nf: &mut [u8; 32],
+                              target: Option<Address>,
+                              deploy_salt: Option<[u8; 32]>,
+                              tag_salt: Option<[u8; 32]>,
+                              gas_limit: u64,
+                              fee: u128,
+                              attached: u128,
+                              payload: Vec<u8>|
+     -> serde_json::Value {
+        let path = tree.merkle_path(*cur_leaf).expect("merkle path");
+        let anchor_root = tree.root();
+        let change = cur_note.value - fee - attached;
+        let (out_change, enc_change) =
+            EncryptedNote::seal(&wallet.payment_address(), change, NATIVE_FORT_ASSET_ID, b"frc134-chg").unwrap();
+        let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy().unwrap();
+        let (dummy_sw, nf1) = wallet.dummy_spend().unwrap();
+        let val_blinding = random_bytes::<32>().unwrap();
+        let val_cm = compute_value_commitment(attached, &val_blinding);
+        let scope_addr = target.unwrap_or(Address::ZERO);
+        let caller_tag = wallet.derive_caller_tag(&scope_addr, tag_salt);
+        let body = TxBody {
+            chain_id: 4314,
+            gas_limit,
+            gas_price: 100,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root,
+                nullifiers: vec![*cur_nf, nf1],
+                output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
+                encrypted_notes: vec![enc_change, enc_decoy],
+                attached_value_commitment: val_cm,
+                disclosed_value: if attached > 0 { Some(attached) } else { None },
+                fee,
+                caller_tag,
+                target_contract: target,
+                deploy_salt,
+                payload,
+                fee_sponsor: None,
+            }),
+        };
+        let pub_inputs = body.shielded_public_inputs(genesis).unwrap();
+        let proof = StarkShieldedEngine::prove(
+            &wallet,
+            &[SpendWitness::real(cur_note.clone(), path), dummy_sw],
+            &[out_change.clone(), out_decoy],
+            attached,
+            &val_blinding,
+            tag_salt,
+            &pub_inputs,
+        )
+        .unwrap();
+        let env = TxEnvelope {
+            body,
+            witness: TxWitness::Shielded(proof),
+        };
+        let rcpt = submit_and_wait(&env);
+        assert_eq!(rcpt["success"].as_bool(), Some(true), "tx failed: {rcpt}");
+        // Refresh tree with newly appended notes and grab our change note!
+        let newly = sync_new_notes(tree, cursor);
+        let next = newly
+            .into_iter()
+            .find(|(_, n, _)| n.commitment() == out_change.commitment())
+            .expect("change note not found in /notes");
+        *cur_leaf = next.0;
+        *cur_note = next.1;
+        *cur_nf = next.2;
+        rcpt
+    };
+
+    // 1. Deploy (or reuse existing) FRC-134 Settlement Contract with FORTDEP1 creator-only init envelope
+    let wasm = load_frc134_wasm();
+    let code_hash = sha3_256(&wasm);
+    let deploy_salt = sha3_256(b"fort:v072:frc134-settlement:deploy:v1:");
+    let creator_salt = sha3_256(b"fort:v072:frc134-settlement:creator:v1:");
+    let deploy_tag = wallet.derive_caller_tag(&Address::ZERO, Some(creator_salt));
+    let contract_addr = if let Ok(existing) = std::env::var("FORT_EXISTING_FRC134_ADDR") {
+        Address::from_bech32m(existing.trim()).expect("valid bech32m address")
+    } else {
+        Address::derive_contract(&deploy_tag, &deploy_salt, &code_hash)
+    };
+    let deployed = contract_addr.to_bech32m();
+
+    if std::env::var("FORT_EXISTING_FRC134_ADDR").is_err() {
+        let creator_contract_tag = wallet.derive_caller_tag(&contract_addr, None);
+        let mut fortdep1 = Vec::with_capacity(8 + 32 + wasm.len());
+        fortdep1.extend_from_slice(b"FORTDEP1");
+        fortdep1.extend_from_slice(&creator_contract_tag);
+        fortdep1.extend_from_slice(&wasm);
+
+        let deploy_fee = 250_000_000_000u128 + (fortdep1.len() as u128) * 1_000_000 + 5_000_000_000;
+        let dep_rcpt = build_and_send(
+            &mut tree,
+            &mut cursor,
+            &mut cur_leaf,
+            &mut cur_note,
+            &mut cur_nf,
+            None,
+            Some(deploy_salt),
+            Some(creator_salt),
+            5_000_000,
+            deploy_fee,
+            0,
+            fortdep1,
+        );
+        assert_eq!(dep_rcpt["deployed_contract"].as_str(), Some(deployed.as_str()));
+        println!("DEPLOYED_FRC134 addr={deployed} tx={} block={} size={}", dep_rcpt["tx_hash"], dep_rcpt["block_height"], wasm.len());
+
+        // 2. Initialize via reserved 0x00000000 creator-only init()
+        let init_rcpt = build_and_send(
+            &mut tree,
+            &mut cursor,
+            &mut cur_leaf,
+            &mut cur_note,
+            &mut cur_nf,
+            Some(contract_addr),
+            None,
+            None,
+            500_000,
+            500_000_000_000,
+            0,
+            vec![0, 0, 0, 0],
+        );
+        println!("INIT_FRC134 tx={} block={}", init_rcpt["tx_hash"], init_rcpt["block_height"]);
+    }
+
+    // 3. Verify supportsInterface(IFRC134Settlement) via JSON-RPC fort_call
+    let mut si134 = fip4_selector("supportsInterface(bytes4)").to_vec();
+    si134.extend_from_slice(&[0x23, 0x51, 0x69, 0xae]);
+    let call_res = curl_post(
+        "/rpc",
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "fort_call",
+            "params": [{ "to": deployed, "data": format!("0x{}", hex::encode(&si134)) }, "latest"],
+        }),
+    );
+    assert_eq!(call_res["result"]["output_hex"].as_str(), Some("01"));
+    println!("SUPPORTS_IFRC134={call_res}");
+
+    // 4. Register deterministic demo owner + provider keys & open a live 2 FORT FIP-115 bucket!
+    let owner_kp = PqKeypair::from_seed(SigAlg::MlDsa65, &sha3_256(b"fort:v072:frc134:demo-owner")).unwrap();
+    let prov_kp = PqKeypair::from_seed(SigAlg::MlDsa65, &sha3_256(b"fort:v072:frc134:demo-provider")).unwrap();
+    let owner_hash = sha3_256(&[b"fort:frc134:pk:v1:".as_slice(), &owner_kp.pubkey].concat());
+    let prov_hash = sha3_256(&[b"fort:frc134:pk:v1:".as_slice(), &prov_kp.pubkey].concat());
+
+    let fmt_tx = |v: &serde_json::Value| -> String {
+        if let Some(s) = v.as_str() {
+            s.to_string()
+        } else if let Some(arr) = v.as_array() {
+            let bytes: Vec<u8> = arr.iter().map(|x| x.as_u64().unwrap() as u8).collect();
+            hex::encode(bytes)
+        } else {
+            v.to_string()
+        }
+    };
+
+    if std::env::var("FORT_SKIP_KEY_REG").is_err() {
+        let mut rk1 = fip4_selector("registerKey(bytes)").to_vec();
+        rk1.extend_from_slice(&(owner_kp.pubkey.len() as u16).to_le_bytes());
+        rk1.extend_from_slice(&owner_kp.pubkey);
+        let rk1_r = build_and_send(&mut tree, &mut cursor, &mut cur_leaf, &mut cur_note, &mut cur_nf, Some(contract_addr), None, None, 3_000_000, 3_000_000_000_000, 0, rk1);
+        println!("REGISTER_OWNER_KEY tx={} block={}", fmt_tx(&rk1_r["tx_hash"]), rk1_r["block_height"]);
+
+        let mut rk2 = fip4_selector("registerKey(bytes)").to_vec();
+        rk2.extend_from_slice(&(prov_kp.pubkey.len() as u16).to_le_bytes());
+        rk2.extend_from_slice(&prov_kp.pubkey);
+        let rk2_r = build_and_send(&mut tree, &mut cursor, &mut cur_leaf, &mut cur_note, &mut cur_nf, Some(contract_addr), None, None, 3_000_000, 3_000_000_000_000, 0, rk2);
+        println!("REGISTER_PROVIDER_KEY tx={} block={}", fmt_tx(&rk2_r["tx_hash"]), rk2_r["block_height"]);
+    }
+
+    let status = curl_get("/status");
+    let tip_h = status["height"].as_u64().unwrap();
+    let bucket_id = sha3_256(b"fort:v072:frc134:demo-bucket-1");
+    let bucket_amt: u128 = 2_000_000_000_000; // 2 FORT
+    let expiry = tip_h + 10_000;
+    let mut ob = fip4_selector("openBucket(bytes32,bytes32,bytes32,uint128,u64,u64)").to_vec();
+    ob.extend_from_slice(&bucket_id);
+    ob.extend_from_slice(&owner_hash);
+    ob.extend_from_slice(&prov_hash);
+    ob.extend_from_slice(&bucket_amt.to_le_bytes());
+    ob.extend_from_slice(&expiry.to_le_bytes());
+    ob.extend_from_slice(&50u64.to_le_bytes());
+    let ob_r = build_and_send(&mut tree, &mut cursor, &mut cur_leaf, &mut cur_note, &mut cur_nf, Some(contract_addr), None, None, 3_000_000, 3_000_000_000_000, bucket_amt, ob);
+    println!("OPEN_BUCKET_HEX tx={} block={} bucket_id=0x{}", fmt_tx(&ob_r["tx_hash"]), ob_r["block_height"], hex::encode(bucket_id));
+    println!("OPEN_BUCKET tx={} block={} bucket_id=0x{}", ob_r["tx_hash"], ob_r["block_height"], hex::encode(bucket_id));
+
+    let custody_info = curl_get(&format!("/custody/{deployed}"));
+    let bucket_info = curl_get(&format!("/custody/{deployed}/bucket/{}", hex::encode(bucket_id)));
+    println!("LIVE_CUSTODY={custody_info}");
+    println!("LIVE_BUCKET={bucket_info}");
+}
+

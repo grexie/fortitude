@@ -1479,7 +1479,7 @@ async fn main() -> Result<()> {
                         node.clone(),
                         archive_cache_dir.clone(),
                         fort_node::DEFAULT_SNAPSHOT_CHUNK_BYTES,
-                        10,
+                        50,
                     );
                     h.attach_snapshot_responder(snap_store);
                 } else if role_norm == "observer" && serve_history {
@@ -1884,21 +1884,27 @@ async fn main() -> Result<()> {
                                     let p_snap = p_c.clone();
                                     let tv_snap = tv_c.clone();
                                     tokio::spawn(async move {
-                                        if let Ok(Some(sh)) = relay_c
+                                        match relay_c
                                             .refresh_from_p2p(&n_snap, &p_snap, tv_snap.as_deref(), q_min)
                                             .await
                                         {
-                                            tracing::info!(
-                                                height = sh,
-                                                "Refreshed verbatim validator-signed FORTSS01 snapshot cache on sentry/seed"
-                                            );
+                                            Ok(Some(sh)) => {
+                                                tracing::info!(
+                                                    height = sh,
+                                                    "Refreshed verbatim validator-signed FORTSS01 snapshot cache on sentry/seed"
+                                                );
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                tracing::warn!("Sentry FORTSS01 snapshot cache refresh failed: {e}");
+                                            }
                                         }
                                     });
                                 }
                             }
                             if n_c.latest_height() == 0 {
                                 let started = std::time::Instant::now();
-                                if let Ok(m) = fort_node::sync_chunked_snapshot_from_p2p(
+                                match fort_node::sync_chunked_snapshot_from_p2p(
                                     &n_c,
                                     &p_c,
                                     tv_c.as_deref(),
@@ -1907,15 +1913,27 @@ async fn main() -> Result<()> {
                                 )
                                 .await
                                 {
-                                    n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
-                                    let _ = fort_node::backfill_history_and_certs_from_p2p(
-                                        &n_c,
-                                        &p_c,
-                                        m.height,
-                                        m.block_hash,
-                                    )
-                                    .await;
-                                    continue;
+                                    Ok(m) => {
+                                        tracing::info!(
+                                            height = m.height,
+                                            chunks = m.chunk_count,
+                                            bytes = m.total_bytes,
+                                            "Cold-synced FORTSS01 snapshot over P2P"
+                                        );
+                                        n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
+                                        let _ = fort_node::backfill_history_and_certs_from_p2p(
+                                            &n_c,
+                                            &p_c,
+                                            m.height,
+                                            m.block_hash,
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                    Err(e) if tick_count % 10 == 1 => {
+                                        tracing::warn!("Waiting for verified FORTSS01 P2P snapshot: {e}");
+                                    }
+                                    Err(_) => {}
                                 }
                             }
                             let mut pulled_any = false;

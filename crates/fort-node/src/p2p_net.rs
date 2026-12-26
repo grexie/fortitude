@@ -1052,7 +1052,7 @@ impl P2pHandle {
             {
                 continue;
             }
-            if let Ok(Ok(Some(res))) = tokio::time::timeout(Duration::from_secs(5), rx).await {
+            if let Ok(Ok(Some(res))) = tokio::time::timeout(Duration::from_secs(15), rx).await {
                 results.push(res);
             }
         }
@@ -1094,7 +1094,7 @@ impl P2pHandle {
             {
                 return None;
             }
-            tokio::time::timeout(Duration::from_secs(5), rx)
+            tokio::time::timeout(Duration::from_secs(15), rx)
                 .await
                 .ok()
                 .and_then(|r| r.ok())

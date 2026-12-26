@@ -1,5 +1,5 @@
 {
-  "version": "0.7.1",
+  "version": "0.7.2",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
@@ -8,6 +8,10 @@
     "consensus_mode": "bft",
     "validator_count": 4,
     "quorum_threshold": 3,
+    "p2p_dns_seeds": [
+      "seed1.fortitude.grexie.com:9665",
+      "seed.testnet.fortitude.grexie.com:9665"
+    ],
     "trusted_validators": [
       "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
       "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
@@ -108,6 +112,20 @@
       "custody_balance_base": "10000000000000",
       "reserved_total_base": "5000000000000"
     },
+    "live_frc134_settlement": {
+      "address": "fort17s3yvfv2yhv35aucfgesfmtk3xsvv0amqp0x6g0483q2qr03nr5snzz3c6",
+      "interface_id": "0x235169ae",
+      "size_bytes": 37127,
+      "deploy_tx": "d053f0a1a850617b1a2afd80c054c2ce57056507f93afe9f7aa1ee882f5de0dc",
+      "deploy_block_height": 24477,
+      "init_tx": "7653ccb556c0d8e47dfaca765dc732d6d585d1903c95c51661f912708f9146ef",
+      "init_block_height": 24478,
+      "open_bucket_tx": "88eea9a7c4052da5847f9d343c7725d553b6f86f370aecc2db42fa9b89b154b6",
+      "open_bucket_block_height": 25302,
+      "sample_bucket_id": "0xb1ffe47acadac4a080117db2d7e61e8531f0579091504983d3f723d6010dbc4b",
+      "custody_balance_base": "2000000000000",
+      "reserved_total_base": "2000000000000"
+    },
     "live_v12_clone_demo": {
       "template_address": "fort1zcjt0c03v5ydy04k28h2lgvkxqsv5nndg9qpaa74nuqjt0968k5q3k4mka",
       "template_deploy_tx": "4b2ceecd8f6f10001c93276fdc9129bc7887e27ba364f70b9fbdac741a977055",
@@ -119,7 +137,7 @@
       "clone_init_block_height": 19392,
       "clone_domain_separator": "0x839a6a509a994d1a2b9e716420d0a637b4523c319604341f8805aa3fd95fc52c"
     },
-    "note": "Live Chain 4314 runs Protocol V12 Multi-Operator BFT (v0.7.1, upgraded in-place V10 -> V11 at 14,815 -> V12 at 18,502 with zero chain reset; 4-validator multi-AZ committee across eu-west-2a/b/c, strict 3-of-4 quorum, certificates_complete: true from Block 1, live ML-KEM-768 + ML-DSA-65 encrypted TCP P2P mesh, FIP-113 FORTSS01 chunked Merkle snapshots & peer-served FORTAR01 history, pure-Rust SigV4 optional S3, Prometheus /metrics): native KoalaBear + Poseidon2-16 FRI ZK-STARKs, FIP-115 shielded contract custody & custody/bucket RPCs, Protocol V12 reserved 0x00000000 creator/copier-only init & FORTCLN1/clone-contract code-copying, FIP-104 certified BlockHeader.supply_root & /supply, FIP-100 fixed resource fees, FIP-103 paymasters, shielded proposer tips, FIP-114 Level 1 & Level 2 (Fip114L2Air programmable circuits, 64-root ring-buffer rollover, initialized live FRC-34/734/3455/2634/4634 contracts), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. v0.8.0 (Protocol V13) targets Proof Network batch_seal, FIP-108/113 distributed archive & PoR, Proof-of-Storage (FIP-102/105-112), 100-seat storage-weighted BFT, and FIP-114 Level 3. v0.9.0 is strictly reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis."
+    "note": "Live Chain 4314 runs Protocol V12 Multi-Operator BFT (v0.7.2, upgraded in-place V10 -> V11 at 14,815 -> V12 at 18,502 with zero chain reset; 4-validator multi-AZ committee across eu-west-2a/b/c, strict 3-of-4 quorum, certificates_complete: true from Block 1, live ML-KEM-768 + ML-DSA-65 encrypted TCP P2P mesh with DoS-isolated public sentry DNS seeds seed1.fortitude.grexie.com:9665 and seed.testnet.fortitude.grexie.com:9665, non-voting --role observer standby mode, pure-Rust HTTPS bootstrap sync, FIP-113 FORTSS01 chunked Merkle snapshots & peer-served FORTAR01 history, pure-Rust SigV4 optional S3, Prometheus /metrics + /readyz): native KoalaBear + Poseidon2-16 FRI ZK-STARKs, FIP-115 shielded contract custody & custody/bucket RPCs, live reference FRC-134 settlement contract (0x235169ae), Protocol V12 reserved 0x00000000 creator/copier-only init & FORTCLN1/clone-contract code-copying, FIP-104 certified BlockHeader.supply_root & /supply, FIP-100 fixed resource fees, FIP-103 paymasters, shielded proposer tips, FIP-114 Level 1 & Level 2 (Fip114L2Air programmable circuits, 64-root ring-buffer rollover, initialized live FRC-34/734/3455/2634/4634 contracts), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. v0.8.0 (Protocol V13) targets Proof Network batch_seal, FIP-108/113 distributed archive & PoR, Proof-of-Storage (FIP-102/105-112), 100-seat storage-weighted BFT, and FIP-114 Level 3. v0.9.0 is strictly reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis."
   },
   "v6_chain_4080_vectors": {
     "chain_id": 4080,
@@ -156,7 +174,8 @@
     "IFRC734": "0x08239655",
     "IFRC3455": "0x3460c4e6",
     "IFRC2634": "0xccd20671",
-    "IFRC4634": "0x9d48c77a"
+    "IFRC4634": "0x9d48c77a",
+    "IFRC134Settlement": "0x235169ae"
   },
   "fip4337_v1_vectors": {
     "prf_salt": "fortitude:webauthn:prf:v1",

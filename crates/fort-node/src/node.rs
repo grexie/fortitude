@@ -1551,12 +1551,36 @@ impl FortNode {
     }
 
     /// Exports the live state snapshot + signed checkpoint for peer quorum state-sync,
-    /// routing through `signed_checkpoint()` for anti-equivocation & continuity enforcement
-    /// and verifying exact `(height, block_hash, manifest_hash)` consistency (`[NODE-H05]`).
+    /// routing through `signed_checkpoint()` (or the already-committed `FinalityCertificate`
+    /// attestation at `snapshot.meta.height` so rapid BFT block commits never race with SQLite
+    /// snapshot export!) and verifying exact `(height, block_hash, manifest_hash)` consistency (`[NODE-H05]`).
     pub fn export_sync_bundle(&self) -> Result<StateSyncBundle> {
+        let local_val = self.validator_address();
         for _attempt in 0..3 {
-            let checkpoint = self.signed_checkpoint()?;
             let snapshot = self.provider.export_snapshot()?;
+            // Fast, race-free path: if this validator already signed a finalized checkpoint at
+            // `snapshot.meta.height` (always true on live BFT validators), reuse that exact
+            // attestation so concurrent 300-400ms block commits never invalidate the export!
+            if snapshot.meta.height > 0 {
+                if let Some(cert) = self.get_finality_certificate(snapshot.meta.height) {
+                    if let Some(att) = cert
+                        .attestations
+                        .into_iter()
+                        .find(|a| a.validator == local_val)
+                    {
+                        if att.block_hash == snapshot.meta.last_block_hash
+                            && snapshot.compute_manifest_hash(&att.roots) == att.manifest_hash
+                            && att.verify(self.config.chain_id, self.config.genesis_hash)
+                        {
+                            return Ok(StateSyncBundle {
+                                checkpoint: att,
+                                snapshot,
+                            });
+                        }
+                    }
+                }
+            }
+            let checkpoint = self.signed_checkpoint()?;
             if snapshot.meta.height == checkpoint.height
                 && snapshot.meta.last_block_hash == checkpoint.block_hash
                 && snapshot.compute_manifest_hash(&checkpoint.roots) == checkpoint.manifest_hash
