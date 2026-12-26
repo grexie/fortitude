@@ -1266,6 +1266,13 @@ fn build_code_info_value(node: &FortNode, addr: &Address) -> Result<Value, Strin
         .unwrap_or(false);
     let immutable_vesting = is_immutable_vesting_contract(addr);
     let is_proxy = impl_addr.is_some() && !immutable_vesting;
+    let (sys_init_addr, sys_init_key) = fort_state::pending_creator_init_key(addr);
+    let pending_creator_init = node
+        .provider()
+        .get_storage(&sys_init_addr, &sys_init_key)
+        .ok()
+        .flatten()
+        .map(hex::encode);
 
     Ok(json!({
         "address": addr.to_bech32m(),
@@ -1278,6 +1285,7 @@ fn build_code_info_value(node: &FortNode, addr: &Address) -> Result<Value, Strin
         "storage_mode": storage_mode,
         "storage_root": hex::encode(acct.storage_root),
         "immutable_vesting": immutable_vesting,
+        "pending_creator_init": pending_creator_init,
         "proxy": {
             "is_fip1967_proxy": is_proxy,
             "implementation": impl_addr,
@@ -1394,7 +1402,7 @@ fn build_supply_value(node: &FortNode) -> Value {
 fn build_protocol_params_value(node: &FortNode) -> Value {
     let h = node.latest_height();
     let params = node.active_protocol_params(h.saturating_add(1));
-    let active_base_fee = node.base_fee_for(None);
+    let active_base_fee = node.effective_base_fee_for(None);
     json!({
         "chain_id": node.chain_id(),
         "genesis_hash": hex::encode(node.genesis_hash()),
@@ -2018,6 +2026,83 @@ async fn handle_http_route(
 
     if method == Method::GET && path == "/protocol-params" {
         return json_response(StatusCode::OK, build_protocol_params_value(&node));
+    }
+
+    if method == Method::GET && path.starts_with("/custody/") {
+        let rest = &path["/custody/".len()..];
+        let (addr_str, maybe_bucket) = match rest.split_once("/bucket/") {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest.trim_end_matches('/'), None),
+        };
+        let addr = match parse_address_flexible(addr_str) {
+            Ok(a) => a,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        };
+        if let Some(bucket_hex) = maybe_bucket {
+            let bucket_id = match parse_hash32(bucket_hex) {
+                Ok(b) => b,
+                Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+            };
+            let h = node.latest_height();
+            return match node.get_custody_bucket(&addr, &bucket_id) {
+                Ok(Some(b)) => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "contract": addr.to_bech32m(),
+                        "bucket_id": hex::encode(b.bucket_id),
+                        "exists": true,
+                        "epoch": b.epoch,
+                        "owner_id": hex::encode(b.owner_id),
+                        "beneficiary_id": hex::encode(b.beneficiary_id),
+                        "balance": b.balance.to_string(),
+                        "encumbered_balance": b.encumbered_balance.to_string(),
+                        "unencumbered_balance": b.unencumbered_balance().unwrap_or(0).to_string(),
+                        "acceptance_expiry": b.acceptance_expiry,
+                        "final_reclaim_height": b.final_reclaim_height,
+                        "state": format!("{:?}", b.state),
+                        "effective_state": format!("{:?}", b.effective_state(h)),
+                        "height": h,
+                    }),
+                ),
+                Ok(None) => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "contract": addr.to_bech32m(),
+                        "bucket_id": hex::encode(bucket_id),
+                        "exists": false,
+                        "height": h,
+                    }),
+                ),
+                Err(e) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e.to_string() }),
+                ),
+            };
+        }
+        let h = node.latest_height();
+        let params = node.active_protocol_params(h.saturating_add(1));
+        return match node.get_custody_state(&addr) {
+            Ok(opt) => {
+                let cs = opt.unwrap_or_default();
+                json_response(
+                    StatusCode::OK,
+                    json!({
+                        "contract": addr.to_bech32m(),
+                        "custody_balance": cs.custody_balance.to_string(),
+                        "reserved_total": cs.reserved_total.to_string(),
+                        "free_balance": cs.free_balance().unwrap_or(0).to_string(),
+                        "active_bucket_count": cs.active_bucket_count,
+                        "immutable_vesting": fort_state::is_fip101_vesting_contract(&addr),
+                        "fip115_active": params.allow_fip115_custody,
+                        "height": h,
+                    }),
+                )
+            }
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": e.to_string() }),
+            ),
+        };
     }
 
     if method == Method::GET && path == "/mempool" {
@@ -3354,6 +3439,9 @@ async fn submit_or_relay_tx(
         })
         .await
         .map_err(|(_, msg)| (StatusCode::BAD_REQUEST, msg))?;
+        node.preflight_attached_value_call(&env)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         if let Some(ref p2p) = policy.p2p_handle {
             let _ = p2p.broadcast_tx(&env);
         }
@@ -3385,6 +3473,9 @@ async fn submit_or_relay_tx(
         })
         .await
         .map_err(|(_, msg)| (StatusCode::BAD_REQUEST, msg))?;
+        node.preflight_attached_value_call(&env)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         let hash = env.tx_hash();
         if p2p.broadcast_tx(&env) == 0 {
             return Err((
@@ -3394,6 +3485,20 @@ async fn submit_or_relay_tx(
         }
         node.notify_relayed_pending_tx(hash);
         return Ok((hash, true));
+    }
+    {
+        let node_c = node.clone();
+        let env_c = env.clone();
+        run_blocking_rpc(policy, move || {
+            node_c
+                .validate_tx_for_admission(&env_c)
+                .map_err(|e| (-32000, e.to_string()))
+        })
+        .await
+        .map_err(|(_, msg)| (StatusCode::BAD_REQUEST, msg))?;
+        node.preflight_attached_value_call(&env)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     }
     let env_for_p2p = policy.p2p_handle.as_ref().map(|_| env.clone());
     let node_c = node.clone();
@@ -3498,6 +3603,71 @@ async fn dispatch_json_rpc(
             }
         }
 
+        "fort_getCustodyInfo" => {
+            let addr_str = param_at(&params, "address", 0)
+                .or_else(|| params.get("contract"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing contract address".to_string()))?;
+            let addr = parse_address_flexible(addr_str).map_err(|e| (-32602, e))?;
+            let h = node.latest_height();
+            let active_params = node.active_protocol_params(h.saturating_add(1));
+            let cs = node
+                .get_custody_state(&addr)
+                .map_err(|e| (-32000, e.to_string()))?
+                .unwrap_or_default();
+            Ok(json!({
+                "contract": addr.to_bech32m(),
+                "custody_balance": cs.custody_balance.to_string(),
+                "reserved_total": cs.reserved_total.to_string(),
+                "free_balance": cs.free_balance().unwrap_or(0).to_string(),
+                "active_bucket_count": cs.active_bucket_count,
+                "immutable_vesting": fort_state::is_fip101_vesting_contract(&addr),
+                "fip115_active": active_params.allow_fip115_custody,
+                "height": h,
+            }))
+        }
+
+        "fort_getBucket" => {
+            let addr_str = param_at(&params, "address", 0)
+                .or_else(|| params.get("contract"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing contract address".to_string()))?;
+            let bucket_str = param_at(&params, "bucket_id", 1)
+                .or_else(|| params.get("bucketId"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing bucket_id".to_string()))?;
+            let addr = parse_address_flexible(addr_str).map_err(|e| (-32602, e))?;
+            let bucket_id = parse_hash32(bucket_str).map_err(|e| (-32602, e))?;
+            let h = node.latest_height();
+            match node
+                .get_custody_bucket(&addr, &bucket_id)
+                .map_err(|e| (-32000, e.to_string()))?
+            {
+                Some(b) => Ok(json!({
+                    "contract": addr.to_bech32m(),
+                    "bucket_id": hex::encode(b.bucket_id),
+                    "exists": true,
+                    "epoch": b.epoch,
+                    "owner_id": hex::encode(b.owner_id),
+                    "beneficiary_id": hex::encode(b.beneficiary_id),
+                    "balance": b.balance.to_string(),
+                    "encumbered_balance": b.encumbered_balance.to_string(),
+                    "unencumbered_balance": b.unencumbered_balance().unwrap_or(0).to_string(),
+                    "acceptance_expiry": b.acceptance_expiry,
+                    "final_reclaim_height": b.final_reclaim_height,
+                    "state": format!("{:?}", b.state),
+                    "effective_state": format!("{:?}", b.effective_state(h)),
+                    "height": h,
+                })),
+                None => Ok(json!({
+                    "contract": addr.to_bech32m(),
+                    "bucket_id": hex::encode(bucket_id),
+                    "exists": false,
+                    "height": h,
+                })),
+            }
+        }
+
         "fort_gasPrice" => {
             let target = param_at(&params, "target", 0)
                 .and_then(|v| v.as_str())
@@ -3505,13 +3675,34 @@ async fn dispatch_json_rpc(
                 .map(parse_address_flexible)
                 .transpose()
                 .map_err(|e| (-32602, e))?;
-            let fee = node.base_fee_for(target);
+            let h = node.latest_height();
+            let active_params = node.active_protocol_params(h.saturating_add(1));
+            let fee = node.effective_base_fee_for(target);
             Ok(json!({
                 "base_fee": fee.to_string(),
                 "base_fee_u64": u64::try_from(fee).ok(),
+                "fixed_resource_fees": active_params.fixed_resource_fees,
+                "fee_schedule": {
+                    "model": crate::economics::MODEL,
+                    "transfer": crate::economics::TRANSFER.to_string(),
+                    "simple_call": crate::economics::CALL.to_string(),
+                    "simple_call_fuel": crate::economics::SIMPLE_CALL_FUEL,
+                    "per_fuel": (crate::economics::CALL / u128::from(crate::economics::SIMPLE_CALL_FUEL)).to_string(),
+                    "deploy_base": crate::economics::DEPLOY.to_string(),
+                    "deploy_per_byte": crate::economics::PER_BYTE.to_string(),
+                },
+                "height": h,
+            }))
+        }
+
+        "fort_maxPriorityFeePerGas" => {
+            Ok(json!({
+                "max_priority_fee_per_gas": "0",
                 "height": node.latest_height(),
             }))
         }
+
+        "eth_maxPriorityFeePerGas" => Ok(json!("0x0")),
 
         "fort_feeHistory" => {
             let req_quorum = policy.require_quorum_readiness;
@@ -3553,10 +3744,14 @@ async fn dispatch_json_rpc(
                         }
                     }
                 }
+                let next_params = node_c.active_protocol_params(tip.saturating_add(1));
                 Ok(json!({
                     "oldest_block": if base_fee_burned.is_empty() { 0 } else { start },
                     "newest_block": end,
-                    "current_base_fee": node_c.base_fee_for(None).to_string(),
+                    "current_base_fee": node_c.effective_base_fee_for(None).to_string(),
+                    "fixed_resource_fees": next_params.fixed_resource_fees,
+                    "transfer_fee": crate::economics::TRANSFER.to_string(),
+                    "simple_call_fee": crate::economics::CALL.to_string(),
                     "base_fee_burned": base_fee_burned,
                     "priority_tips": priority_tips,
                     "gas_used": gas_used,

@@ -70,6 +70,8 @@ pub struct ContractCallState {
     pub v9_fip114_l2: bool,
     /// Whether Protocol V11 (`v0.7.0`: `FIP-115` general shielded custody & exclusive buckets) is active.
     pub v11_fip115: bool,
+    /// Whether Protocol V12 (`v0.7.1`: contract code-copying & creator/copier-only init) is active.
+    pub v12_clone_init: bool,
     /// Handle to the active `FortVm` used to compile/instantiate nested `FIP-1967` delegate frames.
     pub vm_handle: Option<crate::FortVm>,
     /// Storage mode (`None`, `Kv`, or `Slots`) of the active call chain (`[VM-C02]`).
@@ -839,6 +841,316 @@ impl HostExtension for FortHostExtension {
                             )),)),
                             Ok(out) => Ok((Ok(out),)),
                             Err(msg) => Ok((Err(msg),)),
+                        }
+                    })
+                },
+            )?;
+
+            // Protocol V12: Contract-to-contract code-copying (`clone-contract`) with copier-only `init`.
+            let pf = self.pq_fuel.clone();
+            inst.func_wrap_async(
+                "clone-contract",
+                move |mut store, (source_bytes, salt_bytes, init_payload): (Vec<u8>, Vec<u8>, Vec<u8>)| {
+                    let pf = pf.clone();
+                    Box::new(async move {
+                        let (v12, depth, ctx, vm_handle) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            (st.v12_clone_init, st.delegate_depth, st.ctx.clone(), st.vm_handle.clone())
+                        };
+                        if !v12 {
+                            return Err(wasmtime::Error::msg(
+                                "clone-contract requires protocol version >= 12",
+                            ));
+                        }
+                        if source_bytes.len() > 32
+                            || salt_bytes.len() > 32
+                            || init_payload.len() > MAX_DELEGATE_PAYLOAD_BYTES
+                        {
+                            return Err(wasmtime::Error::msg(
+                                "clone-contract input exceeds host size limits",
+                            ));
+                        }
+                        let total_bytes = source_bytes
+                            .len()
+                            .saturating_add(salt_bytes.len())
+                            .saturating_add(init_payload.len());
+                        consume_host_fuel(
+                            &mut store,
+                            pf.delegate_call_base
+                                .saturating_add(host_copy_fuel(total_bytes)),
+                        )?;
+                        let Ok(source_raw) = <[u8; 32]>::try_from(source_bytes) else {
+                            return Ok((Err("source_addr must be 32 bytes".to_string()),));
+                        };
+                        let Ok(salt) = <[u8; 32]>::try_from(salt_bytes) else {
+                            return Ok((Err("salt must be 32 bytes".to_string()),));
+                        };
+                        let source_addr = Address(source_raw);
+                        if source_addr == Address::ZERO {
+                            return Ok((Err("cannot clone code from zero address".to_string()),));
+                        }
+                        if is_immutable_vesting_contract(&source_addr) {
+                            return Ok((Err(
+                                "cannot clone code from immutable FIP-101 vesting contract"
+                                    .to_string(),
+                            ),));
+                        }
+                        if depth >= MAX_DELEGATE_DEPTH {
+                            return Ok((Err(format!(
+                                "clone-contract depth limit {MAX_DELEGATE_DEPTH} exceeded"
+                            )),));
+                        }
+                        let Some(vm) = vm_handle else {
+                            return Ok((Err("VM handle unavailable for clone-contract".to_string()),));
+                        };
+
+                        let (code_hash, code_bytes, new_addr, snap) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            if !matches!(st.overlay.access_scope(), AccessScope::Unrestricted) {
+                                return Ok((Err(
+                                    "clone-contract requires unrestricted execution scope"
+                                        .to_string(),
+                                ),));
+                            }
+                            let src_acct = match st.overlay.get_account_with_overlay(&source_addr) {
+                                Ok(a) => a,
+                                Err(e) => return Ok((Err(format!("source lookup failed: {e}")),)),
+                            };
+                            let Some(code_hash) = src_acct.code_hash else {
+                                return Ok((Err("clone source has no deployed code".to_string()),));
+                            };
+                            let Some(code_bytes) = st.overlay.snapshot().get_code(&code_hash).ok().flatten() else {
+                                return Ok((Err("clone source code bytes missing".to_string()),));
+                            };
+                            let new_addr = Address::derive_contract(
+                                ctx.contract_address.as_bytes(),
+                                &salt,
+                                &code_hash,
+                            );
+                            let existing = match st.overlay.get_account_with_overlay(&new_addr) {
+                                Ok(a) => a,
+                                Err(e) => return Ok((Err(format!("target lookup failed: {e}")),)),
+                            };
+                            if existing.code_hash.is_some() {
+                                return Ok((Err("cloned contract address already deployed".to_string()),));
+                            }
+                            (code_hash, code_bytes, new_addr, st.overlay.snapshot().clone())
+                        };
+
+                        let mut new_acct = fort_state::Account::default();
+                        new_acct.code_hash = Some(code_hash);
+                        let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&new_addr);
+
+                        if init_payload.is_empty() {
+                            // Lock copied contract so ONLY the copying contract (`ctx.contract_address`)
+                            // can initialize it via `init-cloned`!
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            st.overlay.insert_cloned_account(new_addr, new_acct);
+                            st.overlay.insert_extra_storage(
+                                sys_addr,
+                                sys_key,
+                                Some(ctx.contract_address.0.to_vec()),
+                            );
+                            return Ok((Ok(new_addr.0.to_vec()),));
+                        }
+
+                        // Atomic clone + copier-only `init` (opcode 0x00000000) in the same frame (`caller_tag == copying contract`).
+                        if init_payload.len() < 4 || init_payload[..4] != fort_crypto::INIT_SELECTOR {
+                            return Ok((Err(
+                                "clone-contract init_payload must start with reserved init opcode 0x00000000"
+                                    .to_string(),
+                            ),));
+                        }
+                        let remaining_fuel = store.get_fuel().unwrap_or(0);
+                        let child_ctx = ChainCallContext {
+                            block_height: ctx.block_height,
+                            block_timestamp: ctx.block_timestamp,
+                            tx_hash: ctx.tx_hash,
+                            caller_tag: ctx.contract_address.0,
+                            contract_address: new_addr,
+                            attached_value_commitment: [0u8; 32],
+                            disclosed_value: None,
+                        };
+                        let (res, maybe_batch, child_fuel_used, child_oof) = vm
+                            .execute_cloned_init_frame(
+                                code_hash,
+                                &code_bytes,
+                                child_ctx,
+                                init_payload,
+                                remaining_fuel,
+                                snap,
+                                depth + 1,
+                            )
+                            .await
+                            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+
+                        if child_oof {
+                            let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
+                            store.data_mut().out_of_fuel = true;
+                            return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+                        }
+                        consume_host_fuel(&mut store, child_fuel_used)?;
+
+                        match (res, maybe_batch) {
+                            (Ok(_), Some(child_batch)) => {
+                                let st = store
+                                    .data_mut()
+                                    .get_extension_mut::<ContractCallState>()
+                                    .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                                st.overlay.insert_cloned_account(new_addr, new_acct);
+                                st.overlay.merge_child_clone_batch(child_batch);
+                                // Init succeeded atomically as copying contract -> unlocked!
+                                st.overlay.insert_extra_storage(sys_addr, sys_key, None);
+                                Ok((Ok(new_addr.0.to_vec()),))
+                            }
+                            (Err(msg), _) => Ok((Err(msg),)),
+                            (Ok(_), None) => Ok((Err("cloned init produced no state batch".to_string()),)),
+                        }
+                    })
+                },
+            )?;
+
+            // Protocol V12: Delayed copier-only initialization (`init-cloned`) for a contract
+            // previously copied via `clone-contract` with empty `init-payload`.
+            let pf = self.pq_fuel.clone();
+            inst.func_wrap_async(
+                "init-cloned",
+                move |mut store, (cloned_bytes, init_payload): (Vec<u8>, Vec<u8>)| {
+                    let pf = pf.clone();
+                    Box::new(async move {
+                        let (v12, depth, ctx, vm_handle) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            (st.v12_clone_init, st.delegate_depth, st.ctx.clone(), st.vm_handle.clone())
+                        };
+                        if !v12 {
+                            return Err(wasmtime::Error::msg(
+                                "init-cloned requires protocol version >= 12",
+                            ));
+                        }
+                        if cloned_bytes.len() > 32 || init_payload.len() > MAX_DELEGATE_PAYLOAD_BYTES
+                        {
+                            return Err(wasmtime::Error::msg(
+                                "init-cloned input exceeds host size limits",
+                            ));
+                        }
+                        let total_bytes = cloned_bytes.len().saturating_add(init_payload.len());
+                        consume_host_fuel(
+                            &mut store,
+                            pf.delegate_call_base
+                                .saturating_add(host_copy_fuel(total_bytes)),
+                        )?;
+                        if init_payload.len() < 4 || init_payload[..4] != fort_crypto::INIT_SELECTOR {
+                            return Ok((Err(
+                                "init-cloned payload must start with reserved init opcode 0x00000000"
+                                    .to_string(),
+                            ),));
+                        }
+                        let Ok(cloned_raw) = <[u8; 32]>::try_from(cloned_bytes) else {
+                            return Ok((Err("cloned_addr must be 32 bytes".to_string()),));
+                        };
+                        let cloned_addr = Address(cloned_raw);
+                        if depth >= MAX_DELEGATE_DEPTH {
+                            return Ok((Err(format!(
+                                "init-cloned depth limit {MAX_DELEGATE_DEPTH} exceeded"
+                            )),));
+                        }
+                        let Some(vm) = vm_handle else {
+                            return Ok((Err("VM handle unavailable for init-cloned".to_string()),));
+                        };
+
+                        let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&cloned_addr);
+                        let (code_hash, code_bytes, snap) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            if !matches!(st.overlay.access_scope(), AccessScope::Unrestricted) {
+                                return Ok((Err(
+                                    "init-cloned requires unrestricted execution scope".to_string(),
+                                ),));
+                            }
+                            let pending = match st.overlay.get_extra_storage(&sys_addr, &sys_key) {
+                                Ok(v) => v,
+                                Err(e) => return Ok((Err(format!("pending init lookup failed: {e}")),)),
+                            };
+                            let Some(expected_copier) = pending else {
+                                return Ok((Err(
+                                    "contract is not awaiting copier initialization".to_string(),
+                                ),));
+                            };
+                            if expected_copier.as_slice() != ctx.contract_address.as_bytes() {
+                                return Ok((Err(
+                                    "init for a copied contract may only be called by the copying contract"
+                                        .to_string(),
+                                ),));
+                            }
+                            let acct = match st.overlay.get_account_with_overlay(&cloned_addr) {
+                                Ok(a) => a,
+                                Err(e) => return Ok((Err(format!("cloned account lookup failed: {e}")),)),
+                            };
+                            let Some(code_hash) = acct.code_hash else {
+                                return Ok((Err("cloned contract has no deployed code".to_string()),));
+                            };
+                            let Some(code_bytes) = st.overlay.snapshot().get_code(&code_hash).ok().flatten() else {
+                                return Ok((Err("cloned contract code bytes missing".to_string()),));
+                            };
+                            (code_hash, code_bytes, st.overlay.snapshot().clone())
+                        };
+
+                        let remaining_fuel = store.get_fuel().unwrap_or(0);
+                        let child_ctx = ChainCallContext {
+                            block_height: ctx.block_height,
+                            block_timestamp: ctx.block_timestamp,
+                            tx_hash: ctx.tx_hash,
+                            caller_tag: ctx.contract_address.0,
+                            contract_address: cloned_addr,
+                            attached_value_commitment: [0u8; 32],
+                            disclosed_value: None,
+                        };
+                        let (res, maybe_batch, child_fuel_used, child_oof) = vm
+                            .execute_cloned_init_frame(
+                                code_hash,
+                                &code_bytes,
+                                child_ctx,
+                                init_payload,
+                                remaining_fuel,
+                                snap,
+                                depth + 1,
+                            )
+                            .await
+                            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+
+                        if child_oof {
+                            let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
+                            store.data_mut().out_of_fuel = true;
+                            return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+                        }
+                        consume_host_fuel(&mut store, child_fuel_used)?;
+
+                        match (res, maybe_batch) {
+                            (Ok(out), Some(child_batch)) => {
+                                let st = store
+                                    .data_mut()
+                                    .get_extension_mut::<ContractCallState>()
+                                    .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                                st.overlay.merge_child_clone_batch(child_batch);
+                                st.overlay.insert_extra_storage(sys_addr, sys_key, None);
+                                Ok((Ok(out),))
+                            }
+                            (Err(msg), _) => Ok((Err(msg),)),
+                            (Ok(_), None) => Ok((Err("init-cloned produced no state batch".to_string()),)),
                         }
                     })
                 },

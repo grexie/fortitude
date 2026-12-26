@@ -228,7 +228,7 @@ pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
     waves
 }
 
-fn build_access_scope(env: &TxEnvelope, contract_addr: Address) -> AccessScope {
+pub(crate) fn build_access_scope(env: &TxEnvelope, contract_addr: Address) -> AccessScope {
     if env.body.read_set.is_empty() && env.body.write_set.is_empty() {
         return AccessScope::Unrestricted;
     }
@@ -1526,11 +1526,87 @@ async fn execute_shielded_tx(
             )
             .into();
         }
-        // On-chain deploy rejects raw `.wat` and enforces pre-parse size limits (`[M-03]`).
-        match vm.prepare_contract_onchain(&s.payload) {
-            Ok(prepared) => {
-                let contract_addr =
-                    Address::derive_contract(&s.caller_tag, &salt, &prepared.code_hash);
+        // Protocol V12: Support `FORTCLN1` (copy code from existing contract address) and
+        // `FORTDEP1` (creator-only `init` lock) envelopes, plus deploy-address collision protection.
+        let v12_clone_init = vm.v12_clone_init();
+        let deploy_res: Result<(Address, [u8; 32], Option<Vec<u8>>, Option<[u8; 32]>)> =
+            (|| -> Result<(Address, [u8; 32], Option<Vec<u8>>, Option<[u8; 32]>)> {
+                if v12_clone_init && s.payload.starts_with(b"FORTCLN1") {
+                    anyhow::ensure!(
+                        s.payload.len() == 72,
+                        "FORTCLN1 clone deploy payload must be exactly 72 bytes"
+                    );
+                    let mut src_raw = [0u8; 32];
+                    src_raw.copy_from_slice(&s.payload[8..40]);
+                    let mut creator_tag = [0u8; 32];
+                    creator_tag.copy_from_slice(&s.payload[40..72]);
+                    let src_addr = Address(src_raw);
+                    anyhow::ensure!(
+                        src_addr != Address::ZERO,
+                        "cannot clone code from zero address"
+                    );
+                    anyhow::ensure!(
+                        !fort_state::is_fip101_vesting_contract(&src_addr),
+                        "cannot clone code from immutable FIP-101 vesting contract"
+                    );
+                    let src_acct = snapshot.get_account(&src_addr)?;
+                    let Some(code_hash) = src_acct.code_hash else {
+                        anyhow::bail!("clone source contract has no deployed code");
+                    };
+                    anyhow::ensure!(
+                        snapshot.get_code(&code_hash)?.is_some(),
+                        "clone source contract code bytes missing"
+                    );
+                    let contract_addr = Address::derive_contract(&s.caller_tag, &salt, &code_hash);
+                    anyhow::ensure!(
+                        snapshot.get_account(&contract_addr)?.code_hash.is_none(),
+                        "contract address already deployed"
+                    );
+                    let lock = (creator_tag != [0u8; 32]).then_some(creator_tag);
+                    Ok((contract_addr, code_hash, None, lock))
+                } else if v12_clone_init && s.payload.starts_with(b"FORTDEP1") {
+                    anyhow::ensure!(
+                        s.payload.len() > 40,
+                        "FORTDEP1 deploy envelope missing bytecode"
+                    );
+                    let mut creator_tag = [0u8; 32];
+                    creator_tag.copy_from_slice(&s.payload[8..40]);
+                    let prepared = vm.prepare_contract_onchain(&s.payload[40..])?;
+                    let contract_addr =
+                        Address::derive_contract(&s.caller_tag, &salt, &prepared.code_hash);
+                    anyhow::ensure!(
+                        snapshot.get_account(&contract_addr)?.code_hash.is_none(),
+                        "contract address already deployed"
+                    );
+                    let lock = (creator_tag != [0u8; 32]).then_some(creator_tag);
+                    Ok((
+                        contract_addr,
+                        prepared.code_hash,
+                        Some(prepared.component_bytes),
+                        lock,
+                    ))
+                } else {
+                    // On-chain deploy rejects raw `.wat` and enforces pre-parse size limits (`[M-03]`).
+                    let prepared = vm.prepare_contract_onchain(&s.payload)?;
+                    let contract_addr =
+                        Address::derive_contract(&s.caller_tag, &salt, &prepared.code_hash);
+                    if v12_clone_init {
+                        anyhow::ensure!(
+                            snapshot.get_account(&contract_addr)?.code_hash.is_none(),
+                            "contract address already deployed"
+                        );
+                    }
+                    Ok((
+                        contract_addr,
+                        prepared.code_hash,
+                        Some(prepared.component_bytes),
+                        None,
+                    ))
+                }
+            })();
+
+        match deploy_res {
+            Ok((contract_addr, code_hash, maybe_bytes, maybe_creator_lock)) => {
                 let burned = if fixed_resource_fees {
                     min_fee_needed.min(s.fee)
                 } else {
@@ -1547,12 +1623,18 @@ async fn execute_shielded_tx(
                 {
                     batch.new_notes.push((*cm, enc.clone()));
                 }
-                batch
-                    .code
-                    .insert(prepared.code_hash, prepared.component_bytes);
+                if let Some(component_bytes) = maybe_bytes {
+                    batch.code.insert(code_hash, component_bytes);
+                }
                 let mut acct = snapshot.get_account(&contract_addr).unwrap_or_default();
-                acct.code_hash = Some(prepared.code_hash);
+                acct.code_hash = Some(code_hash);
                 batch.accounts.insert(contract_addr, acct);
+                if let Some(creator_tag) = maybe_creator_lock {
+                    let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&contract_addr);
+                    batch
+                        .storage
+                        .insert((sys_addr, sys_key), Some(creator_tag.to_vec()));
+                }
 
                 return SingleTxOutcome {
                     tx_index,
@@ -1760,6 +1842,46 @@ async fn execute_shielded_tx(
         return failed_sponsored_or_shielded("ContractCodeMissing".into(), pq_fuel).into();
     };
 
+    // Protocol V12: Universal host-level creator/copier guard on special-cased `init` opcode `0x00000000`.
+    // - If `payload` starts with `0x00000000`, it is ONLY permitted when `pending_creator_init` is set
+    //   for this contract AND `s.caller_tag == expected_creator` (never callable by anyone else or twice!).
+    // - While `pending_creator_init` is set, non-creator or non-init calls are also blocked until the
+    //   creator completes `0x00000000` initialization.
+    let is_init_opcode =
+        s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR;
+    let (sys_init_addr, sys_init_key) = fort_state::pending_creator_init_key(&contract_addr);
+    let pending_creator_init = snapshot
+        .get_storage(&sys_init_addr, &sys_init_key)
+        .ok()
+        .flatten();
+    if vm.v12_clone_init() {
+        if is_init_opcode {
+            match pending_creator_init {
+                Some(ref expected_creator) if s.caller_tag.as_slice() == expected_creator.as_slice() => {}
+                Some(_) => {
+                    return failed_sponsored_or_shielded(
+                        "init (0x00000000) restricted to contract creator".into(),
+                        pq_fuel,
+                    )
+                    .into();
+                }
+                None => {
+                    return failed_sponsored_or_shielded(
+                        "init (0x00000000) blocked: contract is not awaiting creator initialization".into(),
+                        pq_fuel,
+                    )
+                    .into();
+                }
+            }
+        } else if pending_creator_init.is_some() {
+            return failed_sponsored_or_shielded(
+                "contract awaiting creator init (0x00000000)".into(),
+                pq_fuel,
+            )
+            .into();
+        }
+    }
+
     if pq_fuel >= env.body.gas_limit {
         return failed_sponsored_or_shielded("OutOfFuel".into(), env.body.gas_limit).into();
     }
@@ -1803,6 +1925,9 @@ async fn execute_shielded_tx(
             match res.status {
                 VmStatus::Success(output) => {
                     let mut batch = res.write_batch.unwrap_or_default();
+                    if is_init_opcode && pending_creator_init.is_some() {
+                        batch.storage.insert((sys_init_addr, sys_init_key), None);
+                    }
                     batch.nullifiers.extend(s.nullifiers.iter().copied());
                     for (cm, enc) in s
                         .output_commitments

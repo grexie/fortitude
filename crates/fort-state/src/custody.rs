@@ -49,6 +49,17 @@ pub fn bucket_state_key(contract: &Address, bucket_id: &[u8; 32]) -> [u8; 32] {
     sha3_256(&buf)
 }
 
+/// Canonical host-reserved storage key (`Address::ZERO`, inaccessible to Wasm `solid:chain-state`)
+/// storing the 32-byte authorized creator/copier tag for a newly deployed or cloned contract
+/// awaiting its first `init(...)` call (`Protocol V12`). Cleared atomically once the creator's
+/// first call succeeds.
+pub fn pending_creator_init_key(contract: &Address) -> (Address, Vec<u8>) {
+    let mut k = Vec::with_capacity(24 + 32);
+    k.extend_from_slice(b"fort:sys:creator-init:v1:");
+    k.extend_from_slice(contract.as_bytes());
+    (Address::ZERO, k)
+}
+
 /// Returns `true` iff `addr` is one of the 4 immutable `FIP-101` mainnet vesting contract addresses,
 /// which are strictly forbidden as `FIP-115` custody ingress or mutation targets (`FIP-115` §2.1).
 pub fn is_fip101_vesting_contract(addr: &Address) -> bool {

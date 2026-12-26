@@ -77,8 +77,17 @@ pub const FIP1967_FROZEN_SLOT: [u8; 32] = [
     0x3f, 0xcc, 0x31, 0x06, 0x2a, 0xf7, 0x43, 0xd0, 0xad, 0x08, 0x70, 0x58, 0xce, 0xca, 0x3b, 0xd8,
 ];
 
-/// Computes the canonical FIP-4 4-byte method selector: `SHA3-256(UTF8(signature))[0..4]`.
+/// Canonical reserved 4-byte constructor / `init` opcode selector (`0x00000000`, never SHA3-hashed).
+/// Enables universal host-level creator/copier enforcement on `init` across all contracts (`Protocol V12`).
+pub const INIT_SELECTOR: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+
+/// Computes the canonical FIP-4 4-byte method selector:
+/// - Special-cased constructor opcode `0x00000000` for `init` / `init(...)` (never SHA3-hashed).
+/// - `SHA3-256(UTF8(signature))[0..4]` for all other methods.
 pub fn fip4_selector(signature: &str) -> [u8; 4] {
+    if signature == "init" || signature.starts_with("init(") {
+        return INIT_SELECTOR;
+    }
     let digest = sha3_256(signature.as_bytes());
     [digest[0], digest[1], digest[2], digest[3]]
 }

@@ -125,8 +125,8 @@ struct CachedContract {
     storage_mode: StorageMode,
 }
 
-// A compiled V7/V8/V9/V11 component must never make a new import linkable in older protocol replay.
-type CacheKey = ([u8; 32], bool, bool, bool, bool);
+// A compiled V7/V8/V9/V11/V12 component must never make a new import linkable in older protocol replay.
+type CacheKey = ([u8; 32], bool, bool, bool, bool, bool);
 
 #[derive(Default)]
 struct BoundedContractCache {
@@ -206,6 +206,7 @@ pub struct FortVm {
     v8_features: bool,
     v9_fip114_l2: bool,
     v11_fip115: bool,
+    v12_clone_init: bool,
     max_bytecode_bytes: usize,
     slot_semaphore: Arc<Semaphore>,
     cache: Arc<RwLock<BoundedContractCache>>,
@@ -251,6 +252,7 @@ impl FortVm {
             v8_features: false,
             v9_fip114_l2: false,
             v11_fip115: false,
+            v12_clone_init: false,
             max_bytecode_bytes,
             slot_semaphore: Arc::new(Semaphore::new(top_level_permits)),
             cache: Arc::new(RwLock::new(BoundedContractCache::default())),
@@ -286,6 +288,11 @@ impl FortVm {
         Ok(Self::with_defaults()?.for_protocol(11))
     }
 
+    /// Convenience constructor with Protocol V12 (`v0.7.1`: contract code-copying & creator-only init) enabled.
+    pub fn with_v12_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(12))
+    }
+
     /// Node callers derive the version from the consensus schedule for this block.
     /// A cheap view shares the engine, bounded cache and concurrency semaphore.
     pub fn for_protocol(&self, version: u32) -> Self {
@@ -294,7 +301,13 @@ impl FortVm {
         vm.v8_features = version >= 8;
         vm.v9_fip114_l2 = version >= 9;
         vm.v11_fip115 = version >= 11;
+        vm.v12_clone_init = version >= 12;
         vm
+    }
+
+    /// Returns `true` when Protocol V12 (`v0.7.1`: code-copying & creator-only init) is active.
+    pub fn v12_clone_init(&self) -> bool {
+        self.v12_clone_init
     }
 
     pub fn engine(&self) -> &SolidEngine {
@@ -383,6 +396,7 @@ impl FortVm {
             self.v8_features,
             self.v9_fip114_l2,
             self.v11_fip115,
+            self.v12_clone_init,
         );
         if let Some(existing) = self.cache.read().unwrap().get(&key) {
             return Ok(existing);
@@ -449,6 +463,7 @@ impl FortVm {
             self.v8_features,
             self.v9_fip114_l2,
             self.v11_fip115,
+            self.v12_clone_init,
         ))
     }
 
@@ -538,6 +553,7 @@ impl FortVm {
             v8_features: self.v8_features,
             v9_fip114_l2: self.v9_fip114_l2,
             v11_fip115: self.v11_fip115,
+            v12_clone_init: self.v12_clone_init,
             vm_handle: Some(vm_clone),
             storage_mode: child_storage_mode,
         });
@@ -641,6 +657,122 @@ impl FortVm {
         })
     }
 
+    /// Executes an isolated child `init(...)` frame on a newly copied contract (`Protocol V12`)
+    /// with `ctx.caller_tag == copying_contract_address` and its own storage overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_cloned_init_frame(
+        &self,
+        code_hash: [u8; 32],
+        component_bytes: &[u8],
+        child_ctx: ChainCallContext,
+        init_payload: Vec<u8>,
+        gas_limit: u64,
+        snapshot: StateSnapshot,
+        delegate_depth: u8,
+    ) -> Result<(
+        std::result::Result<Vec<u8>, String>,
+        Option<StateWriteBatch>,
+        u64,
+        bool,
+    )> {
+        let cached = self.compile_and_cache(code_hash, component_bytes)?;
+        let child_addr = child_ctx.contract_address;
+        let child_overlay = TxOverlay::new(child_addr, snapshot.clone());
+        let vm_clone = self.clone();
+        let mut store = self
+            .supervisor
+            .build_chain_store(gas_limit, |state| {
+                state.insert_extension(ContractCallState {
+                    ctx: child_ctx,
+                    overlay: child_overlay,
+                    delegate_depth,
+                    v8_features: self.v8_features,
+                    v9_fip114_l2: self.v9_fip114_l2,
+                    v11_fip115: self.v11_fip115,
+                    v12_clone_init: self.v12_clone_init,
+                    vm_handle: Some(vm_clone),
+                    storage_mode: cached.storage_mode,
+                });
+                if self.slot_storage {
+                    state.insert_extension(slots::Journal::default());
+                }
+            })
+            .context("cloned init store init failed")?;
+
+        let instance = match cached.instance_pre.instantiate_async(&mut store).await {
+            Ok(inst) => inst,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if msg.contains("maximum concurrent")
+                    || msg.contains("pooling")
+                    || msg.contains("allocation limit")
+                {
+                    bail!("internal VM pooling capacity exhausted during cloned init: {msg}");
+                }
+                let fuel_used = gas_limit.saturating_sub(store.get_fuel().unwrap_or(0));
+                let is_oof = store.data().out_of_fuel
+                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
+                    || msg.contains("all fuel consumed")
+                    || msg.contains("OutOfFuel");
+                return Ok((Err(format!("cloned init trapped: {err}")), None, fuel_used, is_oof));
+            }
+        };
+
+        let exec_res: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
+            if let Ok(func) = instance
+                .get_typed_func::<(Vec<u8>,), (std::result::Result<Vec<u8>, String>,)>(
+                    &mut store,
+                    "execute",
+                )
+            {
+                let (res,) = func.call_async(&mut store, (init_payload,)).await?;
+                Ok(res)
+            } else if let Ok(func) = instance.get_typed_func::<(), ()>(&mut store, "run") {
+                func.call_async(&mut store, ()).await?;
+                Ok(Ok(Vec::new()))
+            } else {
+                Err(wasmtime::Error::msg(
+                    "cloned contract exports neither `execute` nor `run`",
+                ))
+            }
+        }
+        .await;
+
+        let fuel_used = gas_limit.saturating_sub(store.get_fuel().unwrap_or(0));
+        match exec_res {
+            Ok(Ok(out)) if out.len() <= MAX_RETURN_DATA_BYTES => {
+                let overlay = std::mem::replace(
+                    &mut store
+                        .data_mut()
+                        .get_extension_mut::<ContractCallState>()
+                        .expect("ContractCallState present")
+                        .overlay,
+                    TxOverlay::new(child_addr, snapshot),
+                );
+                let commit = overlay.into_write_batch_with_custody();
+                Ok((Ok(out), Some(commit.batch), fuel_used, false))
+            }
+            Ok(Ok(out)) => Ok((
+                Err(format!(
+                    "cloned init return data {} exceeds limit {}",
+                    out.len(),
+                    MAX_RETURN_DATA_BYTES
+                )),
+                None,
+                fuel_used,
+                false,
+            )),
+            Ok(Err(reason)) => Ok((Err(reason), None, fuel_used, false)),
+            Err(err) => {
+                let is_oof = store.data().out_of_fuel
+                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
+                    || err.to_string().contains("all fuel consumed")
+                    || err.to_string().contains("OutOfFuel");
+                Ok((Err(format!("cloned init trapped: {err}")), None, fuel_used, is_oof))
+            }
+        }
+    }
+
     /// Executes a deployed contract deterministically in an isolated pooled Wasmtime slot,
     /// bounded by `slot_semaphore` (`[M-01]`), `access_scope` (`[C-03]`), and `payout_budget` (`[C-02]`).
     #[allow(clippy::too_many_arguments)]
@@ -684,6 +816,7 @@ impl FortVm {
                     v8_features: self.v8_features,
                     v9_fip114_l2: self.v9_fip114_l2,
                     v11_fip115: self.v11_fip115,
+                    v12_clone_init: self.v12_clone_init,
                     vm_handle: Some(vm_clone),
                     storage_mode,
                 });

@@ -440,12 +440,17 @@ impl<'a> Codegen<'a> {
         };
 
         // Check for duplicate 4-byte FIP-4 selectors across all dispatchable entrypoints (`[FORC-M03]`).
+        // Always reserve `0x00000000` (`INIT_SELECTOR`, FIP-4 / Protocol V12) so no method or getter
+        // can ever collide with the special-cased constructor opcode even on constructorless contracts.
         let mut seen_selectors: HashMap<[u8; 4], String> = HashMap::new();
+        seen_selectors.insert(
+            fort_crypto::INIT_SELECTOR,
+            "reserved constructor opcode init (0x00000000)".to_string(),
+        );
         if let Some(ref ctor) = effective_ctor {
             let tys: Vec<Type> = ctor.params.iter().map(|p| p.ty.clone()).collect();
             let sig = canonical_signature("init", &tys);
-            let sel = fip4_selector(&sig);
-            seen_selectors.insert(sel, sig);
+            seen_selectors.insert(fort_crypto::INIT_SELECTOR, sig);
         }
         for sv in &self.contract.state_vars {
             if sv.visibility == Visibility::Public {
@@ -3968,10 +3973,10 @@ impl<'a> Codegen<'a> {
             );
         };
 
-        // 1. Constructor dispatch (`init(...)`)
+        // 1. Constructor dispatch (`init(...)` — special-cased opcode 0x00000000, never SHA3-hashed)
         if let Some(ctor) = effective_ctor {
             let tys: Vec<Type> = ctor.params.iter().map(|p| p.ty.clone()).collect();
-            let sel = u32::from_be_bytes(fip4_selector(&canonical_signature("init", &tys)));
+            let sel = u32::from_be_bytes(fort_crypto::INIT_SELECTOR);
             let _ = writeln!(
                 w,
                 "      (if (i32.and (i32.ge_u (local.get $len) (i32.const 4)) (i32.eq (local.get $sel) (i32.const {sel}))) (then"

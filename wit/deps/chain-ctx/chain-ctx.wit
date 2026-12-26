@@ -32,6 +32,15 @@ interface context {
     /// deployed contract at `impl-addr` (32 bytes) inside the calling proxy's storage namespace,
     /// preserving `caller-tag`, `attached-value-commitment`, and `disclosed-value`.
     delegate-call: func(impl-addr: list<u8>, payload: list<u8>) -> result<list<u8>, string>;
+    /// Protocol V12: Copies deployed contract code from `source-addr` (32 bytes) to a fresh
+    /// deterministic address `derive_contract(this.address, salt, code_hash)` and locks `init`
+    /// strictly to the copying contract (`this.address`). When `init-payload` is non-empty,
+    /// executes `init` atomically as `caller-tag == this.address` and unlocks the clone on success;
+    /// when empty, leaves the clone locked so only the copying contract may initialize it via `init-cloned`.
+    clone-contract: func(source-addr: list<u8>, salt: list<u8>, init-payload: list<u8>) -> result<list<u8>, string>;
+    /// Protocol V12: Initializes a previously copied contract (`cloned-addr`, 32 bytes) whose
+    /// `pending_creator_init` matches `this.address` (strictly blocking all other callers).
+    init-cloned: func(cloned-addr: list<u8>, init-payload: list<u8>) -> result<list<u8>, string>;
 }
 
 /// FIP-115: General shielded contract custody & exclusive reservation buckets (`v0.7.0`, Protocol V11).

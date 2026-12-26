@@ -9,11 +9,19 @@
 Specifies the canonical binary calling convention for all Fortitude Wasm (`wasm32-wasip2` `fort:contract/contract@0.1.0` and `fort:contract/contract-slots@0.1.0`) smart contracts so that method selectors are **1-for-1 reproducible** across every FRC specification, SDK, and validator implementation, using canonical **`uint256`** for token quantities and IDs.
 
 ## Method Selector Formula
-Every contract method is uniquely identified by the first **4 bytes** of the NIST FIPS 202 **SHA3-256** digest of its canonical UTF-8 signature string (no whitespace, canonical type names):
+Every regular contract method is uniquely identified by the first **4 bytes** of the NIST FIPS 202 **SHA3-256** digest of its canonical UTF-8 signature string (no whitespace, canonical type names), while the constructor / initialization entrypoint (`init(...)`) is **special-cased to the reserved 4-byte opcode `0x00000000`** (never SHA3-hashed):
 
 ```text
-selector(sig) = SHA3-256(UTF8(sig))[0..4]
+selector("init(...)") = 0x00000000   // Reserved constructor opcode (never SHA3-hashed)
+selector(sig)         = SHA3-256(UTF8(sig))[0..4]   // All other methods (MUST NOT collide with 0x00000000)
 ```
+
+### Reserved Constructor Opcode `0x00000000` & Host-Enforced Creator/Copier Init (Protocol V12)
+- `0x00000000` is permanently reserved for contract initialization (`init(...)`). `forc` rejects any regular function or public getter whose SHA3-256 selector collides with `0x00000000`.
+- Because `init` always uses the universal opcode `0x00000000` regardless of constructor parameter types, the Protocol V12 host enforces creator-only initialization across **every** contract without breaking shielded deployer unlinkability:
+  - **Shielded deployer (`FORTDEP1` / `FORTCLN1`):** The deploy envelope commits `creator_tag` (the deployer's contract-scoped `caller_tag` for the derived contract address). Only a call carrying that STARK-proven `caller_tag` may invoke `0x00000000`; all other callers (and all pre-init calls) are rejected at both mempool admission and execution. Once `0x00000000` succeeds, the pending-init lock is cleared atomically and `0x00000000` can never be called again.
+  - **Contract code-copying (`clone-contract` / `init-cloned`):** When a factory contract copies code from an existing contract address, the host binds `pending_creator_init` to the **copying contract's address**, so only the copying contract can invoke `0x00000000` on the copied contract.
+  - **`FIP-1967` proxies:** A proxy's `pending_creator_init` and initialized sentinel slot live in the **proxy's** storage namespace, not the implementation's, so a proxy creator calling `0x00000000` on the proxy initializes proxy state cleanly without touching the implementation's init lock.
 
 ### Canonical Type Names (Integer Types up to `uint256` / `int256`)
 | Type | Encoding | Size |

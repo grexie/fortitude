@@ -263,9 +263,12 @@ pub struct TxOverlay {
     custody_state: Option<ContractCustodyState>,
     custody_dirty: bool,
     bucket_writes: BTreeMap<[u8; 32], ReservedBucket>,
+    // Protocol V12: contract-to-contract code cloning & copier-only init state
+    cloned_accounts: BTreeMap<Address, Account>,
+    extra_storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
 }
 
-/// Rollback checkpoint for nested `FIP-1967` `delegate-call` frames inside a single transaction.
+/// Rollback checkpoint for nested `FIP-1967` `delegate-call` / V12 `clone-contract` frames inside a single transaction.
 #[derive(Clone)]
 pub struct TxOverlayCheckpoint {
     emitted_value_total: u128,
@@ -278,6 +281,8 @@ pub struct TxOverlayCheckpoint {
     custody_state: Option<ContractCustodyState>,
     custody_dirty: bool,
     bucket_writes: BTreeMap<[u8; 32], ReservedBucket>,
+    cloned_accounts: BTreeMap<Address, Account>,
+    extra_storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
 }
 
 /// Summary returned by `TxOverlay::into_write_batch_with_custody`.
@@ -318,6 +323,8 @@ impl TxOverlay {
             custody_state: None,
             custody_dirty: false,
             bucket_writes: BTreeMap::new(),
+            cloned_accounts: BTreeMap::new(),
+            extra_storage: BTreeMap::new(),
         }
     }
 
@@ -328,7 +335,7 @@ impl TxOverlay {
         self
     }
 
-    /// Captures a deterministic savepoint before entering a nested `FIP-1967` `delegate-call`.
+    /// Captures a deterministic savepoint before entering a nested `FIP-1967` `delegate-call` or V12 `clone-contract`.
     pub fn checkpoint(&self) -> TxOverlayCheckpoint {
         TxOverlayCheckpoint {
             emitted_value_total: self.emitted_value_total,
@@ -341,11 +348,13 @@ impl TxOverlay {
             custody_state: self.custody_state.clone(),
             custody_dirty: self.custody_dirty,
             bucket_writes: self.bucket_writes.clone(),
+            cloned_accounts: self.cloned_accounts.clone(),
+            extra_storage: self.extra_storage.clone(),
         }
     }
 
-    /// Atomically restores all storage writes, `FIP-115` custody/bucket state, and emitted shielded
-    /// notes to a prior savepoint if a nested `FIP-1967` `delegate-call` reverts or traps.
+    /// Atomically restores all storage writes, `FIP-115` custody/bucket state, V12 cloned contracts,
+    /// and emitted shielded notes to a prior savepoint if a nested frame reverts or traps.
     pub fn rollback(&mut self, cp: TxOverlayCheckpoint) {
         self.emitted_value_total = cp.emitted_value_total;
         self.emit_seq = cp.emit_seq;
@@ -357,6 +366,45 @@ impl TxOverlay {
         self.custody_state = cp.custody_state;
         self.custody_dirty = cp.custody_dirty;
         self.bucket_writes = cp.bucket_writes;
+        self.cloned_accounts = cp.cloned_accounts;
+        self.extra_storage = cp.extra_storage;
+    }
+
+    /// Reads an account, checking in-tx V12 cloned contracts before falling back to the base snapshot.
+    pub fn get_account_with_overlay(&self, addr: &Address) -> Result<Account> {
+        if let Some(a) = self.cloned_accounts.get(addr) {
+            return Ok(a.clone());
+        }
+        self.snapshot.get_account(addr)
+    }
+
+    /// Reads a storage entry for an arbitrary `(addr, key)` (used by host for V12 system keys),
+    /// checking in-tx overlay writes before falling back to the base snapshot.
+    pub fn get_extra_storage(&self, addr: &Address, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(v) = self.extra_storage.get(&(*addr, key.to_vec())) {
+            return Ok(v.clone());
+        }
+        self.snapshot.get_storage(addr, key)
+    }
+
+    /// Records a newly cloned contract account in the current transaction overlay.
+    pub fn insert_cloned_account(&mut self, addr: Address, acct: Account) {
+        self.cloned_accounts.insert(addr, acct);
+    }
+
+    /// Records a host-owned or child-contract storage write in the current transaction overlay.
+    pub fn insert_extra_storage(&mut self, addr: Address, key: Vec<u8>, val: Option<Vec<u8>>) {
+        self.extra_storage.insert((addr, key), val);
+    }
+
+    /// Merges a successful child cloned-contract `init` batch into this parent overlay atomically.
+    pub fn merge_child_clone_batch(&mut self, child_batch: StateWriteBatch) {
+        for (addr, acct) in child_batch.accounts {
+            self.cloned_accounts.insert(addr, acct);
+        }
+        for (k, v) in child_batch.storage {
+            self.extra_storage.insert(k, v);
+        }
     }
 
     pub fn snapshot(&self) -> &StateSnapshot {
@@ -1158,6 +1206,12 @@ impl TxOverlay {
         let mut batch = StateWriteBatch::default();
         for (k, v) in self.writes {
             batch.storage.insert((self.contract, k), v);
+        }
+        for (k, v) in self.extra_storage {
+            batch.storage.insert(k, v);
+        }
+        for (addr, acct) in self.cloned_accounts {
+            batch.accounts.insert(addr, acct);
         }
         batch.new_notes = self.emitted_notes;
         let custody_final_balance = if self.custody_dirty {

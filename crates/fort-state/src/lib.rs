@@ -10,7 +10,8 @@ pub mod trie;
 
 pub use custody::{
     bucket_state_key, compute_custody_commitment, custody_state_key, fold_custody_into_state_root,
-    is_fip101_vesting_contract, validate_custody_snapshot_invariants, BucketState,
+    is_fip101_vesting_contract, pending_creator_init_key, validate_custody_snapshot_invariants,
+    BucketState,
     ContractCustodyState, RebalanceOp, ReservedBucket, FUEL_CUSTODY_MUTATE, FUEL_CUSTODY_PUSH_PAYOUT,
     FUEL_CUSTODY_READ, FUEL_CUSTODY_REBALANCE_BASE, FUEL_CUSTODY_REBALANCE_PER_OP,
     FUEL_CUSTODY_RESERVE_NEW, FUEL_CUSTODY_RESIZE_RECYCLE, FUEL_CUSTODY_SEALED_PAYOUT,

@@ -779,6 +779,9 @@ async fn handle_sync_req(
             if let Err(e) = val_res {
                 return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
             }
+            if let Err(e) = node.preflight_attached_value_call(&env).await {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
+            }
             let mut last_err = String::from("no upstream leader reachable");
             for peer in upstream_leader_peers.iter() {
                 match relay_tx_to_peer(peer, &env).await {
@@ -792,6 +795,18 @@ async fn handle_sync_req(
                 }
             }
             return json_resp(StatusCode::BAD_GATEWAY, json!({ "error": last_err }));
+        }
+        let node_c = node.clone();
+        let env_c = env.clone();
+        let val_res = tokio::task::spawn_blocking(move || node_c.validate_tx_for_admission(&env_c))
+            .await
+            .map_err(|e| anyhow!("tx validation task failed: {e}"))
+            .and_then(|r| r);
+        if let Err(e) = val_res {
+            return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
+        }
+        if let Err(e) = node.preflight_attached_value_call(&env).await {
+            return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }));
         }
         let node_c = node.clone();
         let submit_res = tokio::task::spawn_blocking(move || node_c.submit_tx(env))

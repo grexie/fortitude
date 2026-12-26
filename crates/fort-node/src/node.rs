@@ -2544,6 +2544,32 @@ impl FortNode {
                         "shielded target_contract cannot be Address::ZERO (NODE-H03)"
                     ));
                 }
+                if let Some(target_addr) = s.target_contract {
+                    if active_params.allow_clone_and_creator_init {
+                        let is_init_opcode =
+                            s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR;
+                        let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&target_addr);
+                        let pending = self.provider.get_storage(&sys_addr, &sys_key)?;
+                        if is_init_opcode {
+                            match pending {
+                                Some(ref expected)
+                                    if s.caller_tag.as_slice() == expected.as_slice() => {}
+                                Some(_) => {
+                                    return Err(anyhow!(
+                                        "init (0x00000000) restricted to contract creator"
+                                    ));
+                                }
+                                None => {
+                                    return Err(anyhow!(
+                                        "init (0x00000000) blocked: contract is not awaiting creator initialization"
+                                    ));
+                                }
+                            }
+                        } else if pending.is_some() {
+                            return Err(anyhow!("contract awaiting creator init (0x00000000)"));
+                        }
+                    }
+                }
                 let base_fee = self.base_fee_for(s.target_contract);
                 let pq_cost = if s.fee_sponsor.is_some()
                     && s.nullifiers.is_empty()
@@ -2952,6 +2978,119 @@ impl FortNode {
         self.fee_market.read().unwrap().base_fee_for(target)
     }
 
+    /// Returns the effective per-fuel base fee for RPC/fee-estimation endpoints (`M-2`).
+    /// Under Protocol V11+ (`fixed_resource_fees == true`), returns the canonical `FIP-100`
+    /// per-fuel floor (`CALL / SIMPLE_CALL_FUEL == 1_000_000` base units/fuel); under V1–V10
+    /// returns the `FIP-1559` local fee-market rate.
+    pub fn effective_base_fee_for(&self, target: Option<Address>) -> u128 {
+        let params = self.active_protocol_params(self.latest_height().saturating_add(1));
+        if params.fixed_resource_fees {
+            crate::economics::CALL / u128::from(crate::economics::SIMPLE_CALL_FUEL)
+        } else {
+            self.base_fee_for(target)
+        }
+    }
+
+    /// Reads the host-owned `FIP-115` aggregate custody record for `contract`.
+    pub fn get_custody_state(
+        &self,
+        contract: &Address,
+    ) -> Result<Option<fort_state::ContractCustodyState>> {
+        self.provider.get_custody_state(contract)
+    }
+
+    /// Reads a single host-owned `FIP-115` `ReservedBucket` for `(contract, bucket_id)`.
+    pub fn get_custody_bucket(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+    ) -> Result<Option<fort_state::ReservedBucket>> {
+        self.provider.get_custody_bucket(contract, bucket_id)
+    }
+
+    /// Runs a bounded pre-flight simulation for shielded contract calls carrying positive
+    /// `disclosed_value > 0` (`FIP-115` Mode A) BEFORE admitting/relaying to the mempool (`[H-1]`).
+    /// Blocks free-execution DoS where a reverting attached-value call rolls back nullifiers
+    /// and pays 0 gas to preserve `FIP-115` §2.1 No-Trapped-Funds.
+    pub async fn preflight_attached_value_call(&self, tx: &TxEnvelope) -> Result<()> {
+        let TxKind::Shielded(s) = &tx.body.kind else {
+            return Ok(());
+        };
+        let attached_value = s.disclosed_value.unwrap_or(0);
+        if attached_value == 0 {
+            return Ok(());
+        }
+        let target = s.target_contract.ok_or_else(|| {
+            anyhow!("FIP-115 positive attached_value requires deployed target_contract")
+        })?;
+        let next_height = self.latest_height().saturating_add(1);
+        let active_params = self.active_protocol_params(next_height);
+        if !active_params.allow_fip115_custody {
+            return Err(anyhow!(
+                "FIP-115 positive attached_value is disabled at protocol v{}",
+                active_params.protocol_version
+            ));
+        }
+        let contract_acct = self.provider.get_account(&target)?.unwrap_or_default();
+        let code_hash = contract_acct.code_hash.ok_or_else(|| {
+            anyhow!(
+                "FIP-115 target_contract {} has no deployed code",
+                target.to_bech32m()
+            )
+        })?;
+        let code_bytes = self
+            .provider
+            .get_code(&code_hash)?
+            .ok_or_else(|| anyhow!("FIP-115 contract code missing"))?;
+        let pq_fuel = self.vm.pq_fuel().shielded_proof_verify;
+        if pq_fuel >= tx.body.gas_limit {
+            return Err(anyhow!("FIP-115 preflight rejected: OutOfFuel"));
+        }
+        let vm_gas_limit = tx.body.gas_limit - pq_fuel;
+        let snapshot = fort_state::StateSnapshot::from_provider(self.provider.clone());
+        let payout_budget = contract_acct.balance.saturating_add(attached_value);
+        let block_timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let ctx = fort_vm::ChainCallContext {
+            block_height: next_height,
+            block_timestamp,
+            tx_hash: tx.tx_hash(),
+            caller_tag: s.caller_tag,
+            contract_address: target,
+            attached_value_commitment: s.attached_value_commitment,
+            disclosed_value: s.disclosed_value,
+        };
+        let access_scope = crate::scheduler::build_access_scope(tx, target);
+        let res = self
+            .vm
+            .for_protocol(active_params.protocol_version)
+            .execute_contract(
+                code_hash,
+                &code_bytes,
+                ctx,
+                s.payload.clone(),
+                vm_gas_limit,
+                snapshot,
+                access_scope,
+                payout_budget,
+            )
+            .await?;
+        match res.status {
+            fort_vm::VmStatus::Success(_) => Ok(()),
+            fort_vm::VmStatus::Reverted(reason) => Err(anyhow!(
+                "FIP-115 preflight rejected reverting attached-value call: {reason}"
+            )),
+            fort_vm::VmStatus::OutOfFuel => Err(anyhow!(
+                "FIP-115 preflight rejected attached-value call: OutOfFuel"
+            )),
+            fort_vm::VmStatus::Trapped(reason) => Err(anyhow!(
+                "FIP-115 preflight rejected trapped attached-value call: {reason}"
+            )),
+        }
+    }
+
     fn record_block_and_receipts_in_history(&self, block: Block, also_persist_disk: bool) {
         let height = block.header.height;
         let bh = block.header.block_hash();
@@ -3128,7 +3267,7 @@ impl FortNode {
 
         // Stage execution WITHOUT committing yet so ledger + ChainMeta + block + receipts commit
         // in ONE single crash-safe atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged_with_policy(
+        let (mut exec_out, mut batch) = execute_block_staged_with_policy(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -3145,9 +3284,57 @@ impl FortNode {
             self.config.sponsor_epoch_blocks,
             active_params.fixed_resource_fees,
             active_params.allow_fip115_custody,
-            tip_policy,
+            tip_policy.clone(),
         )
         .await?;
+
+        // [H-1] Never include an unsponsored `FIP-115` `disclosed_value > 0` tx that reverted
+        // with `gas_paid == 0` in an honest block (free-execution DoS guard); drop it and re-stage.
+        let drop_indices: std::collections::HashSet<usize> = drained
+            .iter()
+            .zip(exec_out.receipts.iter())
+            .enumerate()
+            .filter_map(|(i, (tx, rcpt))| {
+                if !rcpt.success && rcpt.gas_paid == 0 {
+                    if let TxKind::Shielded(s) = &tx.body.kind {
+                        if s.fee_sponsor.is_none() && s.disclosed_value.unwrap_or(0) > 0 {
+                            return Some(i);
+                        }
+                    }
+                }
+                None
+            })
+            .collect();
+        if !drop_indices.is_empty() {
+            let mut idx = 0usize;
+            drained.retain(|_| {
+                let keep = !drop_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+            let (rerun_out, rerun_batch) = execute_block_staged_with_policy(
+                self.config.chain_id,
+                self.config.genesis_hash,
+                height,
+                effective_ts,
+                proposer,
+                &drained,
+                self.provider.clone(),
+                &self.vm.for_protocol(active_params.protocol_version),
+                &fm_snapshot,
+                active_params.max_tx_gas,
+                allow_shielded,
+                active_params.shielded_only,
+                active_params.allow_fee_sponsorship,
+                self.config.sponsor_epoch_blocks,
+                active_params.fixed_resource_fees,
+                active_params.allow_fip115_custody,
+                tip_policy,
+            )
+            .await?;
+            exec_out = rerun_out;
+            batch = rerun_batch;
+        }
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
         *self.last_wave_stats.write().unwrap() =
@@ -3459,7 +3646,8 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (exec_out, mut batch) = execute_block_staged_with_policy(
+        let mut selected = selected;
+        let (mut exec_out, mut batch) = execute_block_staged_with_policy(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -3476,9 +3664,67 @@ impl FortNode {
             self.config.sponsor_epoch_blocks,
             active_params.fixed_resource_fees,
             active_params.allow_fip115_custody,
-            tip_policy,
+            tip_policy.clone(),
         )
         .await?;
+
+        // [H-1] Never propose a BFT block containing an unsponsored `FIP-115` `disclosed_value > 0`
+        // tx that reverted with `gas_paid == 0`; evict it from the mempool and re-stage cleanly.
+        let drop_indices: std::collections::HashSet<usize> = selected
+            .iter()
+            .zip(exec_out.receipts.iter())
+            .enumerate()
+            .filter_map(|(i, (tx, rcpt))| {
+                if !rcpt.success && rcpt.gas_paid == 0 {
+                    if let TxKind::Shielded(s) = &tx.body.kind {
+                        if s.fee_sponsor.is_none() && s.disclosed_value.unwrap_or(0) > 0 {
+                            return Some(i);
+                        }
+                    }
+                }
+                None
+            })
+            .collect();
+        if !drop_indices.is_empty() {
+            let dropped_hashes: std::collections::HashSet<[u8; 32]> = drop_indices
+                .iter()
+                .map(|&i| selected[i].tx_hash())
+                .collect();
+            let mut idx = 0usize;
+            selected.retain(|_| {
+                let keep = !drop_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+            {
+                let mut mp = self.mempool.lock().unwrap();
+                mp.queue
+                    .retain(|(t, _)| !dropped_hashes.contains(&t.tx_hash()));
+                mp.rebuild_indexes();
+            }
+            let (rerun_out, rerun_batch) = execute_block_staged_with_policy(
+                self.config.chain_id,
+                self.config.genesis_hash,
+                height,
+                effective_ts,
+                proposer,
+                &selected,
+                self.provider.clone(),
+                &self.vm.for_protocol(active_params.protocol_version),
+                &fm_snapshot,
+                active_params.max_tx_gas,
+                self.config.allow_shielded,
+                active_params.shielded_only,
+                active_params.allow_fee_sponsorship,
+                self.config.sponsor_epoch_blocks,
+                active_params.fixed_resource_fees,
+                active_params.allow_fip115_custody,
+                tip_policy,
+            )
+            .await?;
+            exec_out = rerun_out;
+            batch = rerun_batch;
+        }
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
 

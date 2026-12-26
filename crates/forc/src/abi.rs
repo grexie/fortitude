@@ -201,7 +201,7 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
     if let Some(ctor) = &contract.constructor {
         let tys: Vec<Type> = ctor.params.iter().map(|p| p.ty.clone()).collect();
         let sig = canonical_signature("init", &tys);
-        let sel = fip4_selector(&sig);
+        let sel = fort_crypto::INIT_SELECTOR;
         entries.push(AbiEntry {
             kind: "constructor".into(),
             name: "init".into(),

@@ -386,8 +386,15 @@ impl TestnetFaucet {
 
                 let _guard = self.nonce_lock.lock().await;
                 let gas_limit: u64 = 200_000;
-                let base_fee = self.node.base_fee_for(None);
-                let fee: u128 = base_fee.saturating_mul(gas_limit as u128).max(5_000_000);
+                let next_params = self
+                    .node
+                    .active_protocol_params(self.node.latest_height().saturating_add(1));
+                let base_fee = self.node.effective_base_fee_for(None);
+                let fee: u128 = if next_params.fixed_resource_fees {
+                    crate::economics::fixed_base_fee(crate::economics::Operation::ShieldedTransfer)?
+                } else {
+                    base_fee.saturating_mul(gas_limit as u128).max(5_000_000)
+                };
                 let gas_price: u128 = base_fee.max(100);
                 let needed = self.cfg.fort_drip_amount.saturating_add(fee);
                 let skip_nfs = self.active_relayed_nullifiers();
@@ -513,8 +520,17 @@ impl TestnetFaucet {
                     return Err(FaucetRejection::Invalid("Choose a different tFRC20 recipient").into());
                 }
                 let gas_limit: u64 = 1_500_000;
-                let base_fee = self.node.base_fee_for(Some(contract));
-                let fee: u128 = base_fee.saturating_mul(gas_limit as u128).max(20_000_000);
+                let next_params = self
+                    .node
+                    .active_protocol_params(self.node.latest_height().saturating_add(1));
+                let base_fee = self.node.effective_base_fee_for(Some(contract));
+                let fee: u128 = if next_params.fixed_resource_fees {
+                    crate::economics::fixed_base_fee(crate::economics::Operation::ContractCall {
+                        fuel_limit: gas_limit,
+                    })?
+                } else {
+                    base_fee.saturating_mul(gas_limit as u128).max(20_000_000)
+                };
                 let gas_price: u128 = base_fee.max(100);
                 let skip_nfs = self.active_relayed_nullifiers();
                 let node_c = self.node.clone();

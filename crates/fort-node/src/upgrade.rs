@@ -33,9 +33,12 @@ pub const PROTOCOL_VERSION_V10_BFT: u32 = 10;
 /// Protocol Version 11 (`v0.7.0` target): FIP-101 KoalaBear genesis economics, FIP-104 `supply_root`,
 /// FIP-100/1559 fee reconciliation, and FIP-114 L2 `shielded mapping` ring-buffer rollover.
 pub const PROTOCOL_VERSION_V11_GENESIS_ECON: u32 = 11;
-/// Protocol Version 12 (`v1.1` target): Permissionless Proof Network block-level batch seal accounting
-/// (`FIP-100`/`FIP-110`, separated cleanly from V10 BFT under the Option A phased rollout).
-pub const PROTOCOL_VERSION_V12_PROOF_NETWORK: u32 = 12;
+/// Protocol Version 12 (`v0.7.1`): Creator/copier-only contract `init` (`FORTDEP1`, `pending_creator_init`),
+/// code-copy deployment from existing contract addresses (`FORTCLN1`), and factory `clone-contract` / `init-cloned`.
+pub const PROTOCOL_VERSION_V12_CLONE_INIT: u32 = 12;
+/// Protocol Version 13 (`v1.1` target): Permissionless Proof Network block-level batch seal accounting
+/// (`FIP-100`/`FIP-110`, separated cleanly under the Option A phased rollout).
+pub const PROTOCOL_VERSION_V12_PROOF_NETWORK: u32 = 13;
 /// Backwards-compatible alias pointing to `PROTOCOL_VERSION_V12_PROOF_NETWORK`.
 pub const PROTOCOL_VERSION_V10_PROOF_NETWORK: u32 = PROTOCOL_VERSION_V12_PROOF_NETWORK;
 
@@ -108,6 +111,10 @@ pub struct ProtocolParams {
     /// smart contracts may attach positive `disclosed_value` accepted explicitly via `accept-custody()`.
     #[serde(default)]
     pub allow_fip115_custody: bool,
+    /// When `true` (Protocol V12+, `v0.7.1`), enables creator-only contract `init` (`FORTDEP1`),
+    /// code-copy deploy from existing contract addresses (`FORTCLN1`), and factory `clone-contract`/`init-cloned`.
+    #[serde(default)]
+    pub allow_clone_and_creator_init: bool,
 }
 
 impl ProtocolParams {
@@ -117,10 +124,28 @@ impl ProtocolParams {
             return Ok(());
         }
         match kind {
-            crate::TxKind::Shielded(s) if s.deploy_salt.is_some() =>
-                fort_vm::check_deploy_code_size(&s.payload),
-            crate::TxKind::Public(p) if p.to.is_none() =>
-                fort_vm::check_deploy_code_size(&p.data),
+            crate::TxKind::Shielded(s) if s.deploy_salt.is_some() => {
+                if self.allow_clone_and_creator_init {
+                    if s.payload.starts_with(b"FORTCLN1") {
+                        anyhow::ensure!(
+                            s.payload.len() == 72,
+                            "FORTCLN1 clone deploy payload must be exactly 72 bytes"
+                        );
+                        return Ok(());
+                    }
+                    if s.payload.starts_with(b"FORTDEP1") {
+                        anyhow::ensure!(
+                            s.payload.len() > 40,
+                            "FORTDEP1 deploy envelope missing bytecode"
+                        );
+                        return fort_vm::check_deploy_code_size(&s.payload[40..]);
+                    }
+                }
+                fort_vm::check_deploy_code_size(&s.payload)
+            }
+            crate::TxKind::Public(p) if p.to.is_none() => {
+                fort_vm::check_deploy_code_size(&p.data)
+            }
             _ => Ok(()),
         }
     }
@@ -138,6 +163,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -154,6 +180,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -170,6 +197,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -186,6 +214,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -202,6 +231,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -218,6 +248,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -270,6 +301,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: true,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -287,6 +319,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -305,6 +338,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -323,6 +357,7 @@ impl ProtocolParams {
             allow_fee_sponsorship: false,
             fixed_resource_fees: false,
             allow_fip115_custody: false,
+            allow_clone_and_creator_init: false,
         }
     }
 
@@ -342,6 +377,26 @@ impl ProtocolParams {
             allow_fee_sponsorship: true,
             fixed_resource_fees: true,
             allow_fip115_custody: true,
+            allow_clone_and_creator_init: false,
+        }
+    }
+
+    /// Fortitude v0.7.1 Protocol V12 parameters activating creator-only contract `init` (`FORTDEP1`),
+    /// code-copy deployment from existing contract addresses (`FORTCLN1`), and factory `clone-contract` / `init-cloned`.
+    pub fn v12_071_clone_init() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V12_CLONE_INIT,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
+            allow_fee_sponsorship: true,
+            fixed_resource_fees: true,
+            allow_fip115_custody: true,
+            allow_clone_and_creator_init: true,
         }
     }
 }
@@ -513,6 +568,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.7.1-clone-creator-init".into(),
+                    activation_height: 250,
+                    params: ProtocolParams::v12_071_clone_init(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -520,9 +583,8 @@ impl ProtocolSchedule {
 
     /// Direct Protocol V10 (`v0.6.0` BFT) schedule active from Block 1 for clean multi-operator BFT testnets
     /// (`N = 1`, `N = 4`, `N = 10..21`), ensuring `certificates_complete: true` from Block 1.
-    /// Includes signaling-gated Protocol V11 (`v0.7.0`: `FIP-104` `supply_root`, `FIP-100` fixed resource fees,
-    /// `FIP-103` sponsorship, `FIP-114` ring-buffer rollover, `FIP-115` general shielded custody) activated
-    /// deterministically on-chain once >= 2/3 distinct validators signal `upgrade_signal = Some(11)`.
+    /// Includes signaling-gated Protocol V11 (`v0.7.0`) and Protocol V12 (`v0.7.1`: creator-only `init`
+    /// and contract code-copying) activated deterministically on-chain once >= 2/3 distinct validators signal.
     pub fn v10_bft_genesis() -> Self {
         Self {
             base: ProtocolParams::v10_060_bft(),
@@ -539,6 +601,14 @@ impl ProtocolSchedule {
                     name: "fortitude-v0.7.0-genesis-econ-custody".into(),
                     activation_height: 10,
                     params: ProtocolParams::v11_070_genesis_econ(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.7.1-clone-creator-init".into(),
+                    activation_height: 20,
+                    params: ProtocolParams::v12_071_clone_init(),
                     quorum_num: 2,
                     quorum_den: 3,
                     require_signaling: true,

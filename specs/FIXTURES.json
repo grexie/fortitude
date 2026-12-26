@@ -1,10 +1,10 @@
 {
-  "version": "0.6.0",
+  "version": "0.7.1",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
-    "active_protocol_version": 10,
-    "protocol_version": 10,
+    "active_protocol_version": 12,
+    "protocol_version": 12,
     "consensus_mode": "bft",
     "validator_count": 4,
     "quorum_threshold": 3,
@@ -16,7 +16,10 @@
     ],
     "shielded_only": true,
     "shielded_proposer_tips": true,
-    "allow_fee_sponsorship": false,
+    "allow_fee_sponsorship": true,
+    "fixed_resource_fees": true,
+    "allow_fip115_custody": true,
+    "allow_clone_and_creator_init": true,
     "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
     "koala_leaf_verifier_id": "c24a1dc53c90171b53a7dfda5cb673c5db23f89e286c4f493924f17b5beafae9",
     "koala_batch1024_seal_verifier_id": "52064301025ba6624a0bea07b675e15071c5de24756958d8dd92df7d47777b51",
@@ -24,12 +27,13 @@
     "fort_zk_wasm_sha256": "6f0ee89cf20bda1eeee5a9a0f363d67cedede4f4eeb02cf80f32fd39a9c24a51",
     "fort_zk_wasm_bytes": 1922845,
     "v10_bft_activated_at_height": 1,
+    "v11_genesis_econ_activated_at_height": 14815,
     "fip114_level2_active": true,
     "fip114_l2_descriptor_bytes": 556,
     "fip114_l2_max_proof_bytes": 196608,
     "fip114_l2_verify_per_weight_fuel": 15000,
     "fip114_l2_vk_cache_cap": 64,
-    "proof_network_target_protocol_version": 12,
+    "proof_network_target_protocol_version": 13,
     "archive_prefix": "testnet-v0.6.0",
     "live_tfrc20": {
       "address": "fort1fa6hrevkgns0cdpfhy9jq8saw66wve3mhyncqlwcfler39r38rjsmv87q0",
@@ -94,6 +98,7 @@
     "fip109_500b_12seat_epoch1_root": "b1d761fdc92bd66122d6ef9842f8977363c8345624b14bfebcd0a8f5e74c1c2b"
   },
   "fip4_selectors": {
+    "init(...) [reserved opcode]": "0x00000000",
     "supportsInterface(bytes4)": "0x80ada41b",
     "name()": "0x07ba2a17",
     "symbol()": "0x231782d8",
