@@ -453,7 +453,6 @@ def build_controller_userdata(
     phase_mode: str = "full",
     report_interval_secs: int = 600,
 ) -> str:
-    max_val_peers_arg = "" if role == "validator" else "  --p2p-max-validator-peers 3 \\\n"
     return f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active={failsafe_mins}m /sbin/poweroff || (sleep $(( {failsafe_mins} * 60 )) && /sbin/poweroff) &

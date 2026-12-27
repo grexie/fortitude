@@ -390,11 +390,18 @@ def run_adversarial_suite(store: CheckpointStore, topology: dict, healthy_rpcs: 
         store.state["adversarial_counters"]["rpc_flood_rejected"] += 1
     record_adv(store, "rpc-oversized-batch", c1 in (400, 413, 429), {"rpc": rpc, "http": c1})
 
-    c2, b2 = http_json(f"{rpc}/rpc", method="POST", payload={"jsonrpc": "2.0", "id": 1, "method": "fort_getLogs", "params": [{"fromBlock": "0x0", "toBlock": "0x800"}]})
+    # fort_getLogs clamps toBlock to current chain tip, so a 0..2048 query only exceeds the
+    # 1,000-block span cap once chain height > 1,050; on young chains test malformed block tag (-32602).
+    cur_h = max((int(n.get("height") or 0) for n in store.all_nodes()), default=0)
+    if cur_h > 1050:
+        log_params = [{"fromBlock": "0x0", "toBlock": "0x800"}]
+    else:
+        log_params = [{"fromBlock": "0xZZZZ_INVALID"}]
+    c2, b2 = http_json(f"{rpc}/rpc", method="POST", payload={"jsonrpc": "2.0", "id": 1, "method": "fort_getLogs", "params": log_params})
     ok_rej2 = c2 >= 400 or (isinstance(b2, dict) and "error" in b2)
     if ok_rej2:
         store.state["adversarial_counters"]["rpc_flood_rejected"] += 1
-    record_adv(store, "rpc-oversized-logs", ok_rej2, {"rpc": rpc, "http": c2})
+    record_adv(store, "rpc-oversized-logs", ok_rej2, {"rpc": rpc, "http": c2, "cur_h": cur_h})
 
     # 4. Deploy valid + hostile Forlica contracts (OOG loop, trap, counter) & test init-frontrun + custody-unauth
     for cname in ("counter.wasm", "hostile_oog.wasm", "hostile_trap.wasm"):
