@@ -139,7 +139,7 @@ def run_chaos_load(
         "--pregen-count", str(pregen_count),
         "--queue-capacity", str(max(256, pregen_count + 32)),
         "--track-finality", "true" if track_finality else "false",
-        "--finality-timeout-secs", "25",
+        "--finality-timeout-secs", "60",
     ]
     if PROVER_WORKERS > 0:
         cmd += ["--prover-workers", str(PROVER_WORKERS)]
@@ -436,6 +436,11 @@ def collect_and_upload_telemetry(store: CheckpointStore, oracle: CorrectnessOrac
     audit = oracle.run_audit_pass(store.all_nodes())
     store.add_transferred_bytes(oracle.total_bytes_read)
     oracle.total_bytes_read = 0
+    store.record_fleet_p2p_bytes_tx({
+        n["name"]: int(n.get("p2p_bytes_tx", 0))
+        for n in audit.get("nodes", [])
+        if n.get("p2p_bytes_tx") is not None
+    })
     cost = store.update_cost_estimate()
 
     if audit["critical_failures"]:
@@ -709,6 +714,60 @@ def main() -> int:
 
             else:  # 08-cold-recovery-reconciliation
                 heal_due_or_all(store, force_all=True)
+                # Launch a brand-new cold-joiner RPC node (empty /data, pure P2P FORTSS01+FORTAR01, zero S3)
+                # in us-east-1 and verify full cold reconstruction & state-root match!
+                if not store.state.get("cold_node_test_done") and not DRY_RUN_AWS and topology.get("region_amis", {}).get("us-east-1"):
+                    store.state["cold_node_test_done"] = True
+                    store.save()
+                    try:
+                        import base64
+                        cold_reg = "us-east-1"
+                        cold_ami = topology["region_amis"][cold_reg]
+                        cold_sg = topology["region_security_groups"][cold_reg]
+                        cold_ud = f"""#!/bin/bash
+set -euo pipefail
+systemd-run --on-active=45m /sbin/poweroff || (sleep 2700 && /sbin/poweroff) &
+dnf install -y docker >/dev/null 2>&1 || yum install -y docker >/dev/null 2>&1
+systemctl enable --now docker
+mkdir -p /opt/fort/data && chown -R 65532:65532 /opt/fort/data
+docker pull {topology['image']}
+docker run -d --name fort-cold --restart always --network host -v /opt/fort/data:/data -e RUST_LOG=info {topology['image']} node \\
+  --role full --consensus bft --chain-id {chain_id} --bind 0.0.0.0:8545 --sync-bind 0.0.0.0:9090 --p2p-bind 0.0.0.0:9665 \\
+  --p2p-peers "{topology.get('validator_peers_csv', '')}" --db /data/fort.db --slot-ms 1000 \\
+  --trusted-validators "{topology.get('trusted_validators_csv', '')}" --min-quorum 7 --rpc-requests-per-second 120 --serve-history true \\
+  --genesis-bulk-accounts {topology['bulk_accounts']} --genesis-bulk-amount {topology.get('amount_per_account', 10_000_000_000_000_000_000)} --genesis-bulk-seed-hex {topology['bulk_seed_hex']}
+"""
+                        ud_b64 = base64.b64encode(cold_ud.encode("utf-8")).decode("ascii")
+                        t_cold = time.time()
+                        raw_cold = aws_cmd([
+                            "ec2", "run-instances",
+                            "--image-id", cold_ami,
+                            "--instance-type", "t4g.small",
+                            "--security-group-ids", cold_sg,
+                            "--instance-initiated-shutdown-behavior", "terminate",
+                            "--tag-specifications", f"ResourceType=instance,Tags=[{{Key=Name,Value=chaos2-cold-joiner}},{{Key=ChaosRunId,Value={store.state['run_id']}}},{{Key=Project,Value=fortitude-chaos-2}},{{Key=Role,Value=cold_joiner}}]",
+                            "--user-data", ud_b64,
+                            "--query", "Instances[0].InstanceId", "--output", "text",
+                        ], region=cold_reg)
+                        cold_iid = raw_cold.strip()
+                        cold_ip = None
+                        for _ in range(30):
+                            time.sleep(3)
+                            ip = aws_cmd(["ec2", "describe-instances", "--instance-ids", cold_iid, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=cold_reg)
+                            if ip and ip != "None":
+                                cold_ip = ip
+                                break
+                        if cold_ip:
+                            store.state["nodes"][cold_iid] = {
+                                "instance_id": cold_iid, "name": "chaos2-cold-joiner", "role": "cold_joiner",
+                                "region": cold_reg, "instance_type": "t4g.small", "ebs_gb": 20,
+                                "public_ip": cold_ip, "rpc_url": f"http://{cold_ip}:8545",
+                                "launched_epoch": t_cold,
+                            }
+                            store.save()
+                            log_ev(store, "COLD_JOINER_LAUNCHED", {"instance_id": cold_iid, "region": cold_reg, "rpc_url": f"http://{cold_ip}:8545"})
+                    except Exception as e:
+                        log_ev(store, "COLD_JOINER_ERROR", {"error": str(e)})
                 run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=10, target_tps=2.0)
                 time.sleep(8.0)
 

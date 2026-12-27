@@ -21,9 +21,10 @@ use crate::p2p::{
     respond_p2p_handshake, respond_p2p_rekey, session_key_fingerprint, verify_p2p_confirm,
     CompactBlockAnnouncement, P2pAccept, P2pChunkFrame, P2pConfirm, P2pFrame, P2pHello,
     P2pMessage, P2pRekeyInit, P2pTransportChannel, P2pTxCipher, MAX_P2P_FRAME_BYTES,
-    MAX_P2P_STREAM_REASSEMBLY_BYTES, P2P_CHUNK_PAYLOAD_BYTES,
+    MAX_P2P_STREAM_REASSEMBLY_BYTES, P2P_CHUNK_PAYLOAD_BYTES, P2P_LOCAL_WIRE_CAPS,
+    P2P_WIRE_CAP_BINARY_BFT_TX,
 };
-use crate::types::{Block, TxEnvelope};
+use crate::types::{Block, TxEnvelope, TxWitness};
 use anyhow::{anyhow, bail, ensure, Result};
 use bytes::BytesMut;
 use fort_crypto::{random_bytes, sha3_256, Address, KemKeypair, SigAlg};
@@ -67,6 +68,10 @@ const PT_TAG_CHUNK: u8 = 0x01;
 const PT_TAG_BLOCK_RESP: u8 = 0x02;
 const PT_TAG_SNAP_CHUNK_RESP: u8 = 0x03;
 const PT_TAG_DELTA_RESP: u8 = 0x04;
+/// Binary-packed `BftProposalEnvelope` (compact `FORTAR01` block + JSON header/QC/TC metadata).
+const PT_TAG_BFT_PROPOSAL: u8 = 0x05;
+/// Binary-packed `P2pMessage::Tx` (raw `FTKOAL01` STARK proof bytes outside JSON).
+const PT_TAG_TX: u8 = 0x06;
 
 /// Canonicalizes IPv4-mapped IPv6 and collapses IPv6 addresses to their `/64` prefix for rate-limiting/bans (`[B-M03]`).
 fn ip_bucket_key(ip: IpAddr) -> IpAddr {
@@ -425,11 +430,11 @@ impl P2pInner {
     }
 
     /// Returns `true` if a periodic liveness message (`TimeoutVote`, `TimeoutCert`, `Qc`) may be
-    /// re-delivered now (1s per-key cooldown, bounded map), preventing permanent `bft_dedup` lockout
-    /// across validator restarts and partitions.
+    /// locally re-delivered now (5s per-key cooldown, bounded map), preventing permanent `bft_dedup`
+    /// lockout across validator restarts and partitions WITHOUT causing full-mesh echo storms.
     fn allow_bft_liveness_rebroadcast(&self, key: [u8; 32]) -> bool {
         let now = Instant::now();
-        let cooldown = Duration::from_secs(1);
+        let cooldown = Duration::from_secs(5);
         let mut guard = self.bft_rebroadcast_cooldown.lock().unwrap();
         if let Some(&last) = guard.get(&key) {
             if now.duration_since(last) < cooldown {
@@ -1425,12 +1430,13 @@ async fn handle_inbound_conn(
             verify_p2p_confirm(&session, &confirm),
             "inbound P2pConfirm MAC verification failed (possible P2pHello replay)"
         );
-        Ok::<(Address, SigAlg, Vec<u8>, PeerPlane, P2pTransportChannel), anyhow::Error>((
+        Ok::<(Address, SigAlg, Vec<u8>, PeerPlane, P2pTransportChannel, u32), anyhow::Error>((
             peer_id,
             hello.node_sig_alg,
             hello.node_pubkey,
             plane,
             P2pTransportChannel::new(session),
+            hello.wire_caps & P2P_LOCAL_WIRE_CAPS,
         ))
     })
     .await;
@@ -1445,7 +1451,7 @@ async fn handle_inbound_conn(
         }
     }
 
-    let (peer_id, peer_alg, peer_pubkey, plane, channel) = match handshake_res {
+    let (peer_id, peer_alg, peer_pubkey, plane, channel, wire_caps) = match handshake_res {
         Ok(Ok(v)) => {
             inner.clear_handshake_failures(ip_key);
             v
@@ -1476,6 +1482,7 @@ async fn handle_inbound_conn(
         false,
         listen_port,
         None,
+        wire_caps,
     )
     .await
 }
@@ -1532,7 +1539,7 @@ async fn dial_outbound_peer(
         ip_key,
     };
 
-    let (peer_id, peer_alg, peer_pubkey, plane, channel) =
+    let (peer_id, peer_alg, peer_pubkey, plane, channel, wire_caps) =
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let kp = inner.node.validator_key().clone();
             let cid = inner.node.chain_id();
@@ -1564,12 +1571,13 @@ async fn dial_outbound_peer(
             };
             let confirm_bytes = serde_json::to_vec(&confirm)?;
             write_len_prefixed(&mut stream, &confirm_bytes, 4096).await?;
-            Ok::<(Address, SigAlg, Vec<u8>, PeerPlane, P2pTransportChannel), anyhow::Error>((
+            Ok::<(Address, SigAlg, Vec<u8>, PeerPlane, P2pTransportChannel, u32), anyhow::Error>((
                 peer_id,
                 accept.peer_sig_alg,
                 accept.peer_pubkey,
                 plane,
                 P2pTransportChannel::new(session),
+                accept.wire_caps & P2P_LOCAL_WIRE_CAPS,
             ))
         })
         .await
@@ -1590,6 +1598,7 @@ async fn dial_outbound_peer(
         true,
         listen_port,
         Some(addr_str),
+        wire_caps,
     )
     .await
 }
@@ -1607,6 +1616,7 @@ async fn run_peer_session(
     is_initiator: bool,
     listen_port: u16,
     advertised_addr: Option<String>,
+    wire_caps: u32,
 ) -> Result<()> {
     let (tx, mut writer_rx) = mpsc::channel::<WriterCmd>(256);
     {
@@ -1677,6 +1687,7 @@ async fn run_peer_session(
                                 &mut tx_cipher,
                                 &msg,
                                 &mut next_stream_id,
+                                wire_caps,
                             )
                             .await
                             .is_err()
@@ -1692,6 +1703,7 @@ async fn run_peer_session(
                                 &mut tx_cipher,
                                 &msg,
                                 &mut next_stream_id,
+                                wire_caps,
                             )
                             .await
                             .is_err()
@@ -2076,8 +2088,64 @@ fn decode_binary_frame(wire: &[u8]) -> P2pFrame {
     }
 }
 
-fn encode_plaintext_message(msg: &P2pMessage) -> Result<Vec<u8>> {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BftProposalMetaWire {
+    height: u64,
+    round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    justify_qc: Option<crate::bft::QuorumCertificate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    justify_tc: Option<crate::bft::TimeoutCertificate>,
+    sender: Address,
+    sender_sig_alg: SigAlg,
+    sender_pubkey: Vec<u8>,
+    sender_sig: Vec<u8>,
+}
+
+fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>> {
     match msg {
+        P2pMessage::BftProposal(p) if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
+            let meta = BftProposalMetaWire {
+                height: p.height,
+                round: p.round,
+                justify_qc: p.justify_qc.clone(),
+                justify_tc: p.justify_tc.clone(),
+                sender: p.sender,
+                sender_sig_alg: p.sender_sig_alg,
+                sender_pubkey: p.sender_pubkey.clone(),
+                sender_sig: p.sender_sig.clone(),
+            };
+            let meta_bytes = serde_json::to_vec(&meta)?;
+            let packed_block = crate::packed::encode_archive(p.block.clone())?;
+            let meta_len = u32::try_from(meta_bytes.len())
+                .map_err(|_| anyhow!("BftProposal metadata exceeds u32"))?;
+            let mut out = Vec::with_capacity(5 + meta_bytes.len() + packed_block.len());
+            out.push(PT_TAG_BFT_PROPOSAL);
+            out.extend_from_slice(&meta_len.to_le_bytes());
+            out.extend_from_slice(&meta_bytes);
+            out.extend_from_slice(&packed_block);
+            Ok(out)
+        }
+        P2pMessage::Tx { tx } if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
+            let mut stripped = tx.clone();
+            let raw_proof = match &mut stripped.witness {
+                TxWitness::Shielded(proof) => Some(std::mem::take(&mut proof.stark_proof)),
+                _ => None,
+            };
+            let json = serde_json::to_vec(&stripped)?;
+            let json_len = u32::try_from(json.len())
+                .map_err(|_| anyhow!("Tx metadata exceeds u32"))?;
+            let proof_len = raw_proof.as_ref().map(|v| v.len()).unwrap_or(0);
+            let mut out = Vec::with_capacity(6 + json.len() + proof_len);
+            out.push(PT_TAG_TX);
+            out.push(if raw_proof.is_some() { 1 } else { 0 });
+            out.extend_from_slice(&json_len.to_le_bytes());
+            out.extend_from_slice(&json);
+            if let Some(proof) = raw_proof {
+                out.extend_from_slice(&proof);
+            }
+            Ok(out)
+        }
         P2pMessage::BlockResponse {
             req_id,
             height,
@@ -2217,6 +2285,54 @@ fn decode_plaintext_inner(raw: &[u8]) -> Result<P2pMessage> {
                 packed_delta,
             })
         }
+        PT_TAG_BFT_PROPOSAL => {
+            ensure!(raw.len() >= 5, "truncated BftProposal binary envelope");
+            let meta_len = u32::from_le_bytes(raw[1..5].try_into()?) as usize;
+            let meta_end = 5usize
+                .checked_add(meta_len)
+                .ok_or_else(|| anyhow!("BftProposal meta_len overflow"))?;
+            ensure!(raw.len() > meta_end, "truncated BftProposal packed block");
+            let meta: BftProposalMetaWire = serde_json::from_slice(&raw[5..meta_end])?;
+            let block = crate::packed::decode_archive(&raw[meta_end..])?;
+            Ok(P2pMessage::BftProposal(crate::bft_engine::BftProposalEnvelope {
+                height: meta.height,
+                round: meta.round,
+                block,
+                justify_qc: meta.justify_qc,
+                justify_tc: meta.justify_tc,
+                sender: meta.sender,
+                sender_sig_alg: meta.sender_sig_alg,
+                sender_pubkey: meta.sender_pubkey,
+                sender_sig: meta.sender_sig,
+            }))
+        }
+        PT_TAG_TX => {
+            ensure!(raw.len() >= 6, "truncated Tx binary envelope");
+            let has_proof = raw[1];
+            let json_len = u32::from_le_bytes(raw[2..6].try_into()?) as usize;
+            let json_end = 6usize
+                .checked_add(json_len)
+                .ok_or_else(|| anyhow!("Tx json_len overflow"))?;
+            ensure!(raw.len() >= json_end, "truncated Tx JSON body");
+            let mut tx: TxEnvelope = serde_json::from_slice(&raw[6..json_end])?;
+            match has_proof {
+                1 => {
+                    let TxWitness::Shielded(proof) = &mut tx.witness else {
+                        bail!("PT_TAG_TX has_proof=1 on non-shielded witness");
+                    };
+                    ensure!(
+                        proof.stark_proof.is_empty(),
+                        "PT_TAG_TX must not duplicate stark_proof inside JSON"
+                    );
+                    proof.stark_proof = raw[json_end..].to_vec();
+                }
+                0 => {
+                    ensure!(raw.len() == json_end, "trailing bytes on PT_TAG_TX has_proof=0");
+                }
+                other => bail!("invalid PT_TAG_TX has_proof flag {other}"),
+            }
+            Ok(P2pMessage::Tx { tx })
+        }
         other => bail!("unknown P2P plaintext envelope tag 0x{other:02x}"),
     }
 }
@@ -2263,8 +2379,9 @@ async fn send_encrypted_message_split(
     tx_cipher: &mut P2pTxCipher,
     msg: &P2pMessage,
     next_stream_id: &mut u64,
+    wire_caps: u32,
 ) -> Result<()> {
-    let raw = encode_plaintext_message(msg)?;
+    let raw = encode_plaintext_message(msg, wire_caps)?;
     if raw.len() <= P2P_CHUNK_PAYLOAD_BYTES {
         let frame = tx_cipher.seal_frame(&raw)?;
         let wire = encode_binary_frame(&frame);
@@ -2648,6 +2765,10 @@ async fn dispatch_inbound_message(
             if plane != PeerPlane::Validator {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
+            // Drop stale proposals already behind finalized height before verifying or rebroadcasting.
+            if p.height <= inner.node.finalized_height() {
+                return false;
+            }
             let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftProposal(p.clone())) else {
                 return false;
             };
@@ -2661,15 +2782,25 @@ async fn dispatch_inbound_message(
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
             if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+                let is_direct_from_proposer = peer_id == p.sender;
+                let has_txs = !p.block.txs.is_empty();
                 if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                     let _ = tx.try_send(BftInboundMsg::Proposal(p.clone()));
                 }
-                inner.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
+                // Avoid O(N^2) full-mesh amplification on large multi-tx proposals when received
+                // directly from the proposer in a well-connected validator mesh (>= 4 validator peers).
+                let val_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed);
+                if !(is_direct_from_proposer && has_txs && val_peers >= 4) {
+                    inner.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
+                }
             }
         }
         P2pMessage::BftVote(v) => {
             if plane != PeerPlane::Validator {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
+            }
+            if v.height <= inner.node.finalized_height() {
+                return false;
             }
             let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftVote(v.clone())) else {
                 return false;
@@ -2686,16 +2817,24 @@ async fn dispatch_inbound_message(
             {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
-            if is_timeout || inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+            let is_first = inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key);
+            if is_first || is_timeout {
                 if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                     let _ = tx.try_send(BftInboundMsg::Vote(v.clone()));
                 }
-                inner.broadcast_msg(P2pMessage::BftVote(v), true, Some(peer_id));
+                // Only mesh-rebroadcast on first sight; repeat timeout votes are delivered locally
+                // without echoing forever across all validator links.
+                if is_first {
+                    inner.broadcast_msg(P2pMessage::BftVote(v), true, Some(peer_id));
+                }
             }
         }
         P2pMessage::BftQc(qc) => {
             if plane != PeerPlane::Validator {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
+            }
+            if qc.height <= inner.node.finalized_height() {
+                return false;
             }
             let dedup_key = qc.qc_hash();
             if !inner.allow_bft_liveness_rebroadcast(dedup_key) {
@@ -2710,11 +2849,16 @@ async fn dispatch_inbound_message(
             if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                 let _ = tx.try_send(BftInboundMsg::Qc(qc.clone()));
             }
-            inner.broadcast_msg(P2pMessage::BftQc(qc), true, Some(peer_id));
+            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+                inner.broadcast_msg(P2pMessage::BftQc(qc), true, Some(peer_id));
+            }
         }
         P2pMessage::BftTimeoutCert(tc) => {
             if plane != PeerPlane::Validator {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
+            }
+            if tc.height <= inner.node.finalized_height() {
+                return false;
             }
             let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftTimeoutCert(tc.clone())) else {
                 return false;
@@ -2731,7 +2875,9 @@ async fn dispatch_inbound_message(
             if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                 let _ = tx.try_send(BftInboundMsg::TimeoutCert(tc.clone()));
             }
-            inner.broadcast_msg(P2pMessage::BftTimeoutCert(tc), true, Some(peer_id));
+            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+                inner.broadcast_msg(P2pMessage::BftTimeoutCert(tc), true, Some(peer_id));
+            }
         }
         P2pMessage::BftEquivocation(ev) => {
             if plane != PeerPlane::Validator {
@@ -3062,9 +3208,14 @@ pub fn spawn_bft_p2p_runner(
             }
             let now_h = node.latest_height();
             if now_h > last_committed_h {
-                for h in (last_committed_h + 1)..=now_h {
-                    if let Some(blk) = node.get_block(h) {
-                        p2p.broadcast_compact_block(&blk);
+                // Only active validators broadcast CompactBlock announcements; non-voting
+                // followers sending CompactBlock are penalized by receiving validators (`[P2P-03]`).
+                let is_active_val = node.active_committee().contains(&node.validator_address());
+                if is_active_val {
+                    for h in (last_committed_h + 1)..=now_h {
+                        if let Some(blk) = node.get_block(h) {
+                            p2p.broadcast_compact_block(&blk);
+                        }
                     }
                 }
                 last_committed_h = now_h;
@@ -3339,5 +3490,164 @@ mod tests {
         assert!(!is_public_pex_addr("[fe80::1]:9665"));
         assert!(is_public_pex_addr("18.130.50.10:9665"));
         assert!(is_public_pex_addr("[2606:4700:4700::1111]:9665"));
+    }
+
+    #[test]
+    fn binary_bft_proposal_and_tx_encoding_shrinks_stark_payloads_and_stays_v081_compatible() {
+        use crate::types::{BlockHeader, ShieldedTxBody, TxBody, TxKind, TxReceipt};
+        use fort_crypto::ShieldedProof;
+
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let fake_stark = vec![0xABu8; 54 * 1024]; // ~54 KiB canonical FTKOAL01 proof size
+        let tx = TxEnvelope {
+            body: TxBody {
+                chain_id: 431402,
+                gas_limit: 50_000,
+                gas_price: 1_000_000,
+                read_set: Vec::new(),
+                write_set: Vec::new(),
+                kind: TxKind::Shielded(ShieldedTxBody {
+                    anchor_root: [5u8; 32],
+                    nullifiers: vec![[1u8; 32], [2u8; 32]],
+                    output_commitments: vec![[3u8; 32], [4u8; 32]],
+                    encrypted_notes: Vec::new(),
+                    attached_value_commitment: [0u8; 32],
+                    disclosed_value: None,
+                    fee: 50_000_000_000,
+                    caller_tag: [0u8; 32],
+                    target_contract: None,
+                    deploy_salt: None,
+                    payload: Vec::new(),
+                    fee_sponsor: None,
+                }),
+            },
+            witness: TxWitness::Shielded(ShieldedProof {
+                version: 3,
+                stark_proof: fake_stark.clone(),
+            }),
+        };
+
+        // 1. PT_TAG_TX (0x06) vs legacy PT_TAG_JSON (0x00)
+        let tx_msg = P2pMessage::Tx { tx: tx.clone() };
+        let tx_legacy = encode_plaintext_message(&tx_msg, 0).unwrap();
+        let tx_bin = encode_plaintext_message(&tx_msg, P2P_WIRE_CAP_BINARY_BFT_TX).unwrap();
+        assert_eq!(tx_legacy[0], PT_TAG_JSON);
+        assert_eq!(tx_bin[0], PT_TAG_TX);
+        assert!(
+            tx_legacy.len() > tx_bin.len() * 3,
+            "expected >3x shrinkage on shielded Tx: legacy={} vs bin={}",
+            tx_legacy.len(),
+            tx_bin.len()
+        );
+        let decoded_tx = decode_plaintext_inner(&tx_bin).unwrap();
+        match decoded_tx {
+            P2pMessage::Tx { tx: got } => {
+                assert_eq!(got.tx_hash(), tx.tx_hash());
+                match got.witness {
+                    TxWitness::Shielded(p) => assert_eq!(p.stark_proof, fake_stark),
+                    _ => panic!("expected shielded witness"),
+                }
+            }
+            _ => panic!("expected P2pMessage::Tx"),
+        }
+
+        // 2. PT_TAG_BFT_PROPOSAL (0x05) vs legacy PT_TAG_JSON (0x00) across 10 shielded txs
+        let mut txs = Vec::new();
+        let mut wits = Vec::new();
+        let mut rcpts = Vec::new();
+        for idx in 0u32..10 {
+            txs.push(tx.body.clone());
+            wits.push(tx.witness.clone());
+            rcpts.push(TxReceipt {
+                tx_hash: tx.tx_hash(),
+                block_height: 895,
+                tx_index: idx,
+                success: true,
+                status: "ok".to_string(),
+                fuel_consumed: 50_000,
+                gas_paid: 50_000_000_000,
+                base_fee_burned: 50_000_000_000,
+                priority_tip: 0,
+                deployed_contract: None,
+                output: Vec::new(),
+                events: Vec::new(),
+            });
+        }
+        let tx_hashes: Vec<[u8; 32]> = txs
+            .iter()
+            .zip(wits.iter())
+            .map(|(b, w)| TxEnvelope { body: b.clone(), witness: w.clone() }.tx_hash())
+            .collect();
+        let wit_hashes: Vec<[u8; 32]> = wits.iter().map(|w| w.digest()).collect();
+        let rcpt_hashes: Vec<[u8; 32]> = rcpts.iter().map(|r| r.digest()).collect();
+        let blk = Block {
+            header: BlockHeader {
+                chain_id: 431402,
+                protocol_version: 13,
+                upgrade_signal: None,
+                height: 895,
+                timestamp_ms: 1_798_388_000_000,
+                parent_hash: [0u8; 32],
+                state_root: [0u8; 32],
+                accounts_root: [0u8; 32],
+                note_root: [0u8; 32],
+                nullifier_root: [0u8; 32],
+                txs_root: crate::types::compute_list_root(&tx_hashes),
+                witness_root: crate::types::compute_list_root(&wit_hashes),
+                receipts_root: crate::types::compute_list_root(&rcpt_hashes),
+                base_fee_burned: 0,
+                priority_tips: 0,
+                proposer: kp.address(),
+                proposer_sig_alg: kp.alg,
+                proposer_pubkey: kp.pubkey.clone(),
+                proposer_sig: Vec::new(),
+                round: 0,
+                parent_qc_hash: None,
+                evidence_root: None,
+                committee_root: None,
+                supply_root: None,
+                batch_seal_root: None,
+                beacon_root: None,
+                storage_root: None,
+                archive_manifest_root: None,
+            },
+            txs,
+            witnesses: wits,
+            receipts: rcpts,
+            bft_qc: None,
+            equivocation_evidence: Vec::new(),
+            proposer_tip_note: None,
+            batch_seal: None,
+        };
+        let prop = crate::bft_engine::BftProposalEnvelope::sign(
+            895,
+            0,
+            blk,
+            None,
+            None,
+            &kp,
+        )
+        .unwrap();
+        let prop_msg = P2pMessage::BftProposal(prop.clone());
+        let prop_legacy = encode_plaintext_message(&prop_msg, 0).unwrap();
+        let prop_bin = encode_plaintext_message(&prop_msg, P2P_WIRE_CAP_BINARY_BFT_TX).unwrap();
+        assert_eq!(prop_legacy[0], PT_TAG_JSON);
+        assert_eq!(prop_bin[0], PT_TAG_BFT_PROPOSAL);
+        assert!(
+            prop_legacy.len() > prop_bin.len() * 3,
+            "expected >3x shrinkage on 10-tx shielded BftProposal: legacy={} vs bin={}",
+            prop_legacy.len(),
+            prop_bin.len()
+        );
+        let decoded_prop = decode_plaintext_inner(&prop_bin).unwrap();
+        match decoded_prop {
+            P2pMessage::BftProposal(got) => {
+                assert_eq!(got.height, 895);
+                assert_eq!(got.block.txs.len(), 10);
+                assert_eq!(got.block.header.block_hash(), prop.block.header.block_hash());
+                assert!(got.verify_sender());
+            }
+            _ => panic!("expected P2pMessage::BftProposal"),
+        }
     }
 }

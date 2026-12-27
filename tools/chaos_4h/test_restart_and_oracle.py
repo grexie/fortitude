@@ -196,8 +196,26 @@ def test_oracle_invariants():
     print("PASS: test_oracle_invariants")
 
 
+def test_fleet_p2p_budget_guardrail():
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt_path = os.path.join(tmp, "budget_ckpt.json")
+        store = CheckpointStore(ckpt_path, sample_topology(), "run-budget", 14400, 123, budget_limit_usd=25.0)
+        # 50 GiB total P2P egress across 2 validators -> $4.50 transfer at $0.09/GiB (under $25)
+        store.record_fleet_p2p_bytes_tx({"val-0": 25 * 1024**3, "val-1": 25 * 1024**3})
+        assert not store.budget_exceeded()
+        # Spike to 300 GiB -> $27.00 > $25.00 budget limit -> MUST trip circuit breaker!
+        store.record_fleet_p2p_bytes_tx({"val-0": 150 * 1024**3, "val-1": 150 * 1024**3})
+        assert store.budget_exceeded(), "budget guardrail must trip on P2P egress spike"
+        # Counter reset on node restart must still accumulate monotonically
+        prev_total = store.state["cost_tracker"]["fleet_p2p_bytes_tx_total"]
+        store.record_fleet_p2p_bytes_tx({"val-0": 5 * 1024**3, "val-1": 150 * 1024**3})
+        assert store.state["cost_tracker"]["fleet_p2p_bytes_tx_total"] == prev_total + 5 * 1024**3
+    print("PASS: test_fleet_p2p_budget_guardrail")
+
+
 if __name__ == "__main__":
     test_checkpoint_crash_restart_and_reconciliation()
     test_real_subprocess_sigkill_and_restart()
     test_oracle_invariants()
+    test_fleet_p2p_budget_guardrail()
     print("ALL CHAOS CONTROLLER & ORACLE INTEGRATION TESTS PASSED")

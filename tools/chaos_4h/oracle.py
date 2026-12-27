@@ -28,6 +28,35 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def _http_get_text(url: str, timeout: float = 4.0) -> Tuple[int, str, int]:
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, raw.decode("utf-8", errors="replace"), len(raw)
+    except Exception:
+        return 0, "", 0
+
+
+def _parse_prom_metrics(text: str) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#") or " " not in line:
+            continue
+        k, v = line.split(" ", 1)
+        try:
+            out[k.strip()] = float(v.strip())
+        except ValueError:
+            continue
+    return out
+
+
+def _metrics_url_from_rpc(rpc_url: str) -> str:
+    host_part = rpc_url.split("//", 1)[-1].split("/", 1)[0]
+    host = host_part.split(":", 1)[0]
+    return f"http://{host}:9100/metrics"
+
+
 def _http_get_json(url: str, timeout: float = 6.0) -> Tuple[int, Any, float, int]:
     req = urllib.request.Request(url, method="GET")
     t0 = time.monotonic()
@@ -89,7 +118,9 @@ class CorrectnessOracle:
         rd_code, _, _, b2 = _http_get_json(f"{url}/readyz", timeout=4.0)
         sup_code, sup, _, b3 = _http_get_json(f"{url}/supply", timeout=5.0)
         comm_code, comm, _, b4 = _http_get_json(f"{url}/committee", timeout=5.0)
-        self.total_bytes_read += b1 + b2 + b3 + b4
+        m_code, m_text, b5 = _http_get_text(_metrics_url_from_rpc(url), timeout=3.0)
+        metrics = _parse_prom_metrics(m_text) if m_code == 200 else {}
+        self.total_bytes_read += b1 + b2 + b3 + b4 + b5
         return {
             "name": node["name"],
             "region": node["region"],
@@ -104,6 +135,7 @@ class CorrectnessOracle:
             "supply": sup if isinstance(sup, dict) else None,
             "committee_http": comm_code,
             "committee": comm if isinstance(comm, dict) else None,
+            "metrics": metrics,
         }
 
     def verify_finality_cert_crypto(self, rpc_url: str, height: int) -> dict:
@@ -299,8 +331,18 @@ class CorrectnessOracle:
         leaders = sorted({p["status"].get("current_leader") for p in healthy if p["status"].get("current_leader")})
 
         compact_nodes = []
+        fleet_p2p_tx_bytes = 0
+        fleet_p2p_rx_bytes = 0
+        max_peers_banned = 0
         for p in probes:
             st = p["status"] or {}
+            met = p.get("metrics") or {}
+            tx_b = int(met.get("fort_p2p_bytes_tx_total", 0))
+            rx_b = int(met.get("fort_p2p_bytes_rx_total", 0))
+            banned = int(met.get("fort_p2p_peers_banned_total", 0))
+            fleet_p2p_tx_bytes += tx_b
+            fleet_p2p_rx_bytes += rx_b
+            max_peers_banned = max(max_peers_banned, banned)
             compact_nodes.append({
                 "name": p["name"],
                 "region": p["region"],
@@ -319,6 +361,9 @@ class CorrectnessOracle:
                 "bft_view_changes": st.get("bft_view_changes"),
                 "current_leader": st.get("current_leader"),
                 "mempool_len": st.get("mempool_len"),
+                "p2p_bytes_tx": tx_b,
+                "p2p_bytes_rx": rx_b,
+                "p2p_peers_banned": banned,
             })
 
         return {
@@ -340,6 +385,9 @@ class CorrectnessOracle:
             "committee": committee_summary,
             "bft_max_round": max_round,
             "bft_max_view_changes": max_view_changes,
+            "fleet_p2p_bytes_tx": fleet_p2p_tx_bytes,
+            "fleet_p2p_bytes_rx": fleet_p2p_rx_bytes,
+            "max_peers_banned": max_peers_banned,
             "observed_leaders": leaders,
             "regions_online": sorted(list({p["region"] for p in healthy})),
             "critical_failures": critical_failures,

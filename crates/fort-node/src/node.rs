@@ -4005,7 +4005,16 @@ impl FortNode {
                     .collect();
                 candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-                const MAX_BLOCK_WIRE_BYTES: usize = 10 * 1024 * 1024;
+                // Adaptive per-block wire budget: default 4 MiB JSON (~20 shielded STARK txs,
+                // ~1.1 MiB binary-packed `FORTAR01`), halving on view-change recovery rounds (`round > 0`)
+                // so WAN congestion never locks validators in repeated oversized proposal timeouts.
+                let base_block_wire_bytes: usize = std::env::var("FORT_MAX_BLOCK_WIRE_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map(|v| v.clamp(256 * 1024, 10 * 1024 * 1024))
+                    .unwrap_or(4 * 1024 * 1024);
+                let max_block_wire_bytes: usize =
+                    (base_block_wire_bytes >> round.min(2)).max(256 * 1024);
                 let mut block_gas_used: u64 = 0;
                 let mut block_wire_bytes: usize = 0;
                 let mut picked = Vec::new();
@@ -4030,7 +4039,7 @@ impl FortNode {
                     let fits_gas = picked.is_empty()
                         || block_gas_used.saturating_add(gas) <= effective_block_gas;
                     let fits_wire = picked.is_empty()
-                        || block_wire_bytes.saturating_add(wire_sz) <= MAX_BLOCK_WIRE_BYTES;
+                        || block_wire_bytes.saturating_add(wire_sz) <= max_block_wire_bytes;
                     if picked.len() < effective_max_txs && fits_gas && fits_wire {
                         block_gas_used = block_gas_used.saturating_add(gas);
                         block_wire_bytes = block_wire_bytes.saturating_add(wire_sz);

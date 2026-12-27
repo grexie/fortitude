@@ -8,6 +8,16 @@ use fort_crypto::{random_bytes, sha3_256, verify_signature, Address, KemKeypair,
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+/// Wire capability bit: peer supports binary-packed `PT_TAG_BFT_PROPOSAL` (`0x05`) and `PT_TAG_TX` (`0x06`),
+/// avoiding 3.6× JSON integer-array expansion on shielded `FTKOAL01` STARK proofs (`v0.8.2`).
+pub const P2P_WIRE_CAP_BINARY_BFT_TX: u32 = 1 << 0;
+/// Bitmask of all P2P wire capabilities supported by this binary.
+pub const P2P_LOCAL_WIRE_CAPS: u32 = P2P_WIRE_CAP_BINARY_BFT_TX;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct P2pHello {
     pub chain_id: u64,
@@ -17,6 +27,8 @@ pub struct P2pHello {
     pub node_pubkey: Vec<u8>,
     pub kem_encapsulation_key: Vec<u8>,
     pub signature: Vec<u8>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub wire_caps: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +41,8 @@ pub struct P2pAccept {
     pub peer_pubkey: Vec<u8>,
     pub kem_ciphertext: Vec<u8>,
     pub signature: Vec<u8>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub wire_caps: u32,
 }
 
 /// 3rd handshake flight proving initiator liveliness and possession of the ML-KEM-768 decapsulation
@@ -205,6 +219,7 @@ pub fn initiate_p2p_handshake(
             node_pubkey: identity.pubkey.clone(),
             kem_encapsulation_key: kem.encapsulation_key.clone(),
             signature,
+            wire_caps: P2P_LOCAL_WIRE_CAPS,
         },
         kem,
     ))
@@ -277,6 +292,7 @@ pub fn respond_p2p_handshake(
             peer_pubkey: identity.pubkey.clone(),
             kem_ciphertext,
             signature,
+            wire_caps: P2P_LOCAL_WIRE_CAPS,
         },
         session,
     ))

@@ -31,7 +31,8 @@ INSTANCE_HOURLY_USD = {
 }
 EBS_GP3_GB_HOUR_USD = 0.08 / 730.0
 PUBLIC_IPV4_HOUR_USD = 0.005
-CROSS_REGION_TRANSFER_GB_USD = 0.02
+# Conservative AWS public-IPv4 egress ceiling ($0.09/GB) so the budget guardrail never underestimates P2P transfer
+CROSS_REGION_TRANSFER_GB_USD = 0.09
 
 
 def utc_now() -> datetime.datetime:
@@ -304,6 +305,23 @@ class CheckpointStore:
         self.state["cost_tracker"]["transferred_bytes"] = int(
             self.state["cost_tracker"].get("transferred_bytes", 0)
         ) + max(0, int(nbytes))
+
+    def record_fleet_p2p_bytes_tx(self, per_node_tx: Dict[str, int]) -> None:
+        """Accumulates monotonic per-node `fort_p2p_bytes_tx_total` across restarts into real transfer cost."""
+        ct = self.state["cost_tracker"]
+        prev_map = ct.setdefault("p2p_node_tx_hwm", {})
+        delta_total = 0
+        for name, val in per_node_tx.items():
+            val_i = max(0, int(val))
+            prev = int(prev_map.get(name, 0))
+            if val_i >= prev:
+                delta_total += val_i - prev
+            else:
+                # Node restarted and counter reset to 0
+                delta_total += val_i
+            prev_map[name] = val_i
+        ct["fleet_p2p_bytes_tx_total"] = int(ct.get("fleet_p2p_bytes_tx_total", 0)) + delta_total
+        self.add_transferred_bytes(delta_total)
 
     def update_cost_estimate(self) -> dict:
         hours = max(0.0, self.elapsed_secs() / 3600.0)

@@ -181,14 +181,22 @@ def build_node_userdata(
     trusted_validators_csv: str,
     peers_csv: str,
     validator_seed_hex: Optional[str],
+    p2p_advertise: Optional[str] = None,
     min_quorum: int = 7,
     failsafe_mins: int = 265,
 ) -> str:
     seed_env = f"-e FORT_VALIDATOR_SEED_HEX={validator_seed_hex}" if validator_seed_hex else ""
-    # Use `--role full` for validators in the isolated chaos net so the oracle & bot can inspect
-    # `/status` and `/committee` directly on each validator (public Maranaia stays untouched).
-    node_role_arg = "full" if role == "validator" else "rpc"
+    # Use `--role full` across both validators and non-voting followers (followers use ephemeral
+    # non-roster keys and deterministic 250k genesis so they join P2P directly without hitting the
+    # 256 MiB FORTSS01 JSON snapshot ceiling).
+    node_role_arg = "full"
     consensus_arg = "--consensus bft --signal-upgrade 13" if role == "validator" else "--consensus bft"
+    adv_arg = f'--p2p-advertise "{p2p_advertise}" \\' if p2p_advertise else ""
+    genesis_args = (
+        f"--genesis-bulk-accounts {bulk_accounts} \\\n"
+        f"  --genesis-bulk-amount {DEFAULT_AMOUNT_ATOMIC} \\\n"
+        f"  --genesis-bulk-seed-hex {bulk_seed_hex}"
+    )
     return f"""#!/bin/bash
 set -euo pipefail
 # Secondary on-instance shutdown failsafe (pairs with instance-initiated-shutdown-behavior=terminate)
@@ -197,6 +205,7 @@ systemd-run --on-active={failsafe_mins}m /sbin/poweroff || (sleep $(( {failsafe_
 dnf install -y docker >/dev/null 2>&1 || yum install -y docker >/dev/null 2>&1
 systemctl enable --now docker
 mkdir -p /opt/fort/data
+chown -R 65532:65532 /opt/fort/data
 
 cat >/etc/systemd/system/fort-node.service <<'EOF'
 [Unit]
@@ -219,19 +228,18 @@ ExecStart=/usr/bin/docker run --name fort-node --network host \\
   --bind 0.0.0.0:8545 \\
   --sync-bind 0.0.0.0:9090 \\
   --p2p-bind 0.0.0.0:9665 \\
+  {adv_arg}
   --p2p-peers "{peers_csv}" \\
   --metrics-bind 0.0.0.0:9100 \\
   --db /data/fort.db \\
   --slot-ms 1000 \\
-  --bft-base-timeout-ms 2500 \\
-  --bft-max-timeout-ms 10000 \\
+  --bft-base-timeout-ms 3000 \\
+  --bft-max-timeout-ms 16000 \\
   --trusted-validators "{trusted_validators_csv}" \\
   --min-quorum {min_quorum} \\
   --rpc-requests-per-second 120 \\
   --serve-history true \\
-  --genesis-bulk-accounts {bulk_accounts} \\
-  --genesis-bulk-amount {DEFAULT_AMOUNT_ATOMIC} \\
-  --genesis-bulk-seed-hex {bulk_seed_hex}
+  {genesis_args}
 ExecStop=/usr/bin/docker stop -t 10 fort-node
 
 [Install]
@@ -308,27 +316,42 @@ def handler(event, context):
         )
 
     fire_dt = utc_now() + datetime.timedelta(minutes=fire_after_mins)
-    sched_expr = f"at({fire_dt.strftime('%Y-%m-%dT%H:%M:%S')})"
-    sched_name = f"fort-chaos2-reap-{run_id}"[:64]
-    target_json = json.dumps({
-        "Arn": fn_arn,
-        "RoleArn": exec_role,
-        "Input": json.dumps({"run_id": run_id}),
-    })
+    cron_expr = f"cron({fire_dt.minute} {fire_dt.hour} {fire_dt.day} {fire_dt.month} ? {fire_dt.year})"
+    rule_name = f"fort-chaos2-reap-{run_id}"[:64]
     try:
-        aws(
+        rule_arn = aws(
             [
-                "scheduler", "create-schedule",
-                "--name", sched_name,
-                "--schedule-expression", sched_expr,
-                "--schedule-expression-timezone", "UTC",
-                "--flexible-time-window", '{"Mode":"OFF"}',
-                "--action-after-completion", "DELETE",
-                "--target", target_json,
+                "events", "put-rule",
+                "--name", rule_name,
+                "--schedule-expression", cron_expr,
+                "--state", "ENABLED",
+                "--query", "RuleArn", "--output", "text",
             ],
             region=BOT_REGION,
         )
-        return {"ok": True, "lambda_arn": fn_arn, "schedule_name": sched_name, "fire_at_utc": sched_expr}
+        try:
+            aws(
+                [
+                    "lambda", "add-permission",
+                    "--function-name", fn_name,
+                    "--statement-id", f"eb-{run_id}"[:64],
+                    "--action", "lambda:InvokeFunction",
+                    "--principal", "events.amazonaws.com",
+                    "--source-arn", rule_arn,
+                ],
+                region=BOT_REGION,
+            )
+        except Exception:
+            pass
+        targets_json = json.dumps([
+            {
+                "Id": "1",
+                "Arn": fn_arn,
+                "Input": json.dumps({"run_id": run_id}),
+            }
+        ])
+        aws(["events", "put-targets", "--rule", rule_name, "--targets", targets_json], region=BOT_REGION)
+        return {"ok": True, "lambda_arn": fn_arn, "rule_name": rule_name, "fire_at_utc": cron_expr}
     except Exception as e:
         return {"ok": False, "lambda_arn": fn_arn, "error": str(e)}
 
@@ -379,9 +402,13 @@ def teardown_run(run_id: str) -> dict:
         except Exception as e:
             summary["errors"].append(f"{reg}/sg: {e}")
 
-    sched_name = f"fort-chaos2-reap-{run_id}"[:64]
+    rule_name = f"fort-chaos2-reap-{run_id}"[:64]
     try:
-        aws(["scheduler", "delete-schedule", "--name", sched_name], region=BOT_REGION)
+        aws(["events", "remove-targets", "--rule", rule_name, "--ids", "1"], region=BOT_REGION)
+    except Exception:
+        pass
+    try:
+        aws(["events", "delete-rule", "--name", rule_name], region=BOT_REGION)
     except Exception:
         pass
     return summary
@@ -418,14 +445,12 @@ def verify_clean(run_id: str) -> dict:
 def build_controller_userdata(
     image: str,
     run_id: str,
-    topology_json: str,
-    bot_tar_b64: str,
+    bootstrap_s3_prefix: str,
     aws_env_b64: str,
     budget_limit_usd: float,
     duration_secs: int,
     failsafe_mins: int = 270,
 ) -> str:
-    topo_b64 = base64.b64encode(topology_json.encode("utf-8")).decode("ascii")
     return f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active={failsafe_mins}m /sbin/poweroff || (sleep $(( {failsafe_mins} * 60 )) && /sbin/poweroff) &
@@ -434,10 +459,12 @@ dnf install -y docker python3 awscli >/dev/null 2>&1 || yum install -y docker py
 systemctl enable --now docker
 
 mkdir -p /opt/fort-chaos/state /opt/fort-chaos/evidence /opt/fort-chaos/telemetry /opt/fort-chaos/contracts
-echo '{topo_b64}' | base64 -d > /opt/fort-chaos/topology.json
-echo '{bot_tar_b64}' | base64 -d | tar -xzf - -C /opt/fort-chaos
 echo '{aws_env_b64}' | base64 -d > /opt/fort-chaos/aws.env
 chmod 600 /opt/fort-chaos/aws.env
+set -a; source /opt/fort-chaos/aws.env; set +a
+aws s3 cp "{bootstrap_s3_prefix}/topology.json" /opt/fort-chaos/topology.json
+aws s3 cp "{bootstrap_s3_prefix}/bot.tar.gz" /tmp/bot.tar.gz
+tar -xzf /tmp/bot.tar.gz -C /opt/fort-chaos && rm -f /tmp/bot.tar.gz
 
 # Extract exact immutable `fort` & `forc` binaries from the pinned test container!
 docker pull {image}
@@ -660,7 +687,7 @@ def provision_global_network(
             image=image, role="validator", chain_id=chain_id,
             bulk_seed_hex=bulk_seed_hex, bulk_accounts=DEFAULT_BULK_ACCOUNTS,
             trusted_validators_csv=trusted_csv, peers_csv=peers,
-            validator_seed_hex=v["seed_hex"], min_quorum=7,
+            validator_seed_hex=v["seed_hex"], p2p_advertise=f"{my_ip}:9665", min_quorum=7,
         )
         nd = run_ec2_instance(reg, amis[reg], "t4g.medium", sgs[reg], ud, v["name"], run_id, "validator", expires_utc, ebs_gb=20)
         nd["validator_address"] = v["address"]
@@ -769,15 +796,24 @@ def provision_global_network(
         "root_nodes": root_nodes,
         "regional_nodes": regional_nodes,
         "region_security_groups": sgs,
+        "region_amis": amis,
+        "trusted_validators_csv": trusted_csv,
+        "validator_peers_csv": peers_all_vals_csv,
         "eip_allocations_by_region": eip_allocs_by_region,
         "watchdog": watchdog,
     }
 
-    # Pack tools/chaos_4h/*.py into tar.gz base64 for controller bootstrap
+    # Upload non-secret topology.json & bot.tar.gz to S3 bootstrap prefix to stay well under EC2's 25.6 KiB userdata cap
     tools_dir = os.path.dirname(os.path.abspath(__file__))
-    tbuf = io.BytesIO()
-    subprocess.run(["tar", "-czf", f"/tmp/chaos2-bot-{run_id}.tar.gz", "-C", tools_dir, "bot.py", "state.py", "oracle.py"], check=True)
-    bot_tar_b64 = base64.b64encode(open(f"/tmp/chaos2-bot-{run_id}.tar.gz", "rb").read()).decode("ascii")
+    bot_tar_path = f"/tmp/chaos2-bot-{run_id}.tar.gz"
+    topo_out = f"/tmp/chaos2-topology-{run_id}.json"
+    subprocess.run(["tar", "-czf", bot_tar_path, "-C", tools_dir, "bot.py", "state.py", "oracle.py"], check=True)
+    with open(topo_out, "w", encoding="utf-8") as f:
+        json.dump(topology, f, indent=2)
+    bootstrap_s3_prefix = f"s3://testnet-maranaia/chaos-4h-logs/{run_id}/_bootstrap"
+    aws(["s3", "cp", topo_out, f"{bootstrap_s3_prefix}/topology.json"], region=BOT_REGION)
+    aws(["s3", "cp", bot_tar_path, f"{bootstrap_s3_prefix}/bot.tar.gz"], region=BOT_REGION)
+
     # Convert shell `export K=V` env file into systemd EnvironmentFile `K=V` format
     aws_lines = []
     if aws_env_file and os.path.isfile(aws_env_file):
@@ -792,8 +828,8 @@ def provision_global_network(
     aws_env_b64 = base64.b64encode("\n".join(aws_lines).encode("utf-8")).decode("ascii")
 
     ctrl_ud = build_controller_userdata(
-        image=image, run_id=run_id, topology_json=json.dumps(topology),
-        bot_tar_b64=bot_tar_b64, aws_env_b64=aws_env_b64,
+        image=image, run_id=run_id, bootstrap_s3_prefix=bootstrap_s3_prefix,
+        aws_env_b64=aws_env_b64,
         budget_limit_usd=budget_limit_usd, duration_secs=duration_secs,
     )
     ctrl = run_ec2_instance(BOT_REGION, amis[BOT_REGION], "c7g.4xlarge", sgs[BOT_REGION], ctrl_ud, f"chaos2-controller-{run_id}", run_id, "controller", expires_utc, ebs_gb=30, iam_profile=iam_profile)
@@ -801,8 +837,7 @@ def provision_global_network(
     topology["bot_instance_id"] = ctrl["instance_id"]
     topology["bot_public_ip"] = ctrl["public_ip"]
 
-    topo_out = f"/tmp/chaos2-topology-{run_id}.json"
-    with open(topo_out, "w") as f:
+    with open(topo_out, "w", encoding="utf-8") as f:
         json.dump(topology, f, indent=2)
     print(f"[provision] GLOBAL CAMPAIGN LAUNCHED! Controller={ctrl['instance_id']} ({ctrl['public_ip']}) Topology={topo_out}", flush=True)
     return topology
