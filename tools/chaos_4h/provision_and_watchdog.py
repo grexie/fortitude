@@ -197,6 +197,7 @@ def build_node_userdata(
         f"  --genesis-bulk-amount {DEFAULT_AMOUNT_ATOMIC} \\\n"
         f"  --genesis-bulk-seed-hex {bulk_seed_hex}"
     )
+    max_val_peers_arg = "" if role == "validator" else "  --p2p-max-validator-peers 3 \\\n"
     return f"""#!/bin/bash
 set -euo pipefail
 # Secondary on-instance shutdown failsafe (pairs with instance-initiated-shutdown-behavior=terminate)
@@ -229,7 +230,7 @@ ExecStart=/usr/bin/docker run --name fort-node --network host \\
   --sync-bind 0.0.0.0:9090 \\
   --p2p-bind 0.0.0.0:9665 \\
 {adv_line}  --p2p-peers "{peers_csv}" \\
-  --metrics-bind 0.0.0.0:9100 \\
+{max_val_peers_arg}  --metrics-bind 0.0.0.0:9100 \\
   --db /data/fort.db \\
   --slot-ms 1000 \\
   --bft-base-timeout-ms 3000 \\
@@ -449,7 +450,10 @@ def build_controller_userdata(
     budget_limit_usd: float,
     duration_secs: int,
     failsafe_mins: int = 270,
+    phase_mode: str = "full",
+    report_interval_secs: int = 600,
 ) -> str:
+    max_val_peers_arg = "" if role == "validator" else "  --p2p-max-validator-peers 3 \\\n"
     return f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active={failsafe_mins}m /sbin/poweroff || (sleep $(( {failsafe_mins} * 60 )) && /sbin/poweroff) &
@@ -522,7 +526,8 @@ RestartSec=5
 EnvironmentFile=/opt/fort-chaos/aws.env
 Environment=CHAOS_RUN_ID={run_id}
 Environment=CHAOS_DURATION_SECS={duration_secs}
-Environment=CHAOS_REPORT_INTERVAL_SECS=600
+Environment=CHAOS_PHASE_MODE={phase_mode}
+Environment=CHAOS_REPORT_INTERVAL_SECS={report_interval_secs}
 Environment=CHAOS_BUDGET_LIMIT_USD={budget_limit_usd}
 Environment=CHAOS_TOPOLOGY_JSON=/opt/fort-chaos/topology.json
 Environment=CHAOS_CHECKPOINT_JSON=/opt/fort-chaos/state/checkpoint.json
@@ -627,6 +632,8 @@ def provision_global_network(
     duration_secs: int = 4 * 3600,
     budget_limit_usd: float = 25.0,
     iam_profile: Optional[str] = None,
+    phase_mode: str = "full",
+    report_interval_secs: int = 600,
 ) -> dict:
     expires_utc = utc_iso(time.time() + duration_secs + 35 * 60)
     chain_id = DEFAULT_CHAIN_ID
@@ -709,11 +716,14 @@ def provision_global_network(
         (reg, f"chaos2-rpc-{reg}", "rpc") for reg in GLOBAL_REGIONS
     ]
     def launch_rpc(spec):
-        reg, name, role = spec
+        idx, (reg, name, role) = spec
+        # Cap each non-voting follower to 3 deterministic validator uplinks (slashing follower-to-validator P2P fanout 3.3x!)
+        n_vals = len(all_val_peers)
+        subset = [all_val_peers[(idx * 3 + k) % n_vals] for k in range(min(3, n_vals))]
         ud = build_node_userdata(
             image=image, role="rpc", chain_id=chain_id,
             bulk_seed_hex=bulk_seed_hex, bulk_accounts=DEFAULT_BULK_ACCOUNTS,
-            trusted_validators_csv=trusted_csv, peers_csv=peers_all_vals_csv,
+            trusted_validators_csv=trusted_csv, peers_csv=",".join(subset),
             validator_seed_hex=None, min_quorum=7,
         )
         nd = run_ec2_instance(reg, amis[reg], "t4g.small", sgs[reg], ud, name, run_id, role, expires_utc, ebs_gb=20)
@@ -721,7 +731,7 @@ def provision_global_network(
         return nd
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=13) as ex:
-        rpc_nodes = list(ex.map(launch_rpc, rpc_specs))
+        rpc_nodes = list(ex.map(launch_rpc, list(enumerate(rpc_specs))))
     root_nodes = [n for n in rpc_nodes if n["role"] == "root_rpc"]
     regional_nodes = [n for n in rpc_nodes if n["role"] == "rpc"]
     print(f"[provision] Launched & verified shutdown=terminate on 3 eu-west-1 root RPCs + 10 regional RPCs!", flush=True)
@@ -830,6 +840,8 @@ def provision_global_network(
         image=image, run_id=run_id, bootstrap_s3_prefix=bootstrap_s3_prefix,
         aws_env_b64=aws_env_b64,
         budget_limit_usd=budget_limit_usd, duration_secs=duration_secs,
+        failsafe_mins=max(45, int(duration_secs / 60) + 30),
+        phase_mode=phase_mode, report_interval_secs=report_interval_secs,
     )
     ctrl = run_ec2_instance(BOT_REGION, amis[BOT_REGION], "c7g.4xlarge", sgs[BOT_REGION], ctrl_ud, f"chaos2-controller-{run_id}", run_id, "controller", expires_utc, ebs_gb=30, iam_profile=iam_profile)
     wait_public_ip_and_verify_shutdown(ctrl)
@@ -851,6 +863,8 @@ def main():
     ap.add_argument("--aws-env-file", default="")
     ap.add_argument("--duration-secs", type=int, default=4 * 3600)
     ap.add_argument("--budget-limit-usd", type=float, default=25.0)
+    ap.add_argument("--phase-mode", default="full", choices=["full", "p7-p8"])
+    ap.add_argument("--report-interval-secs", type=int, default=600)
     ap.add_argument("--iam-profile", default=None)
     ap.add_argument("--hours", type=float, default=4.5)
     ap.add_argument("--transfer-gb", type=float, default=120.0)
@@ -865,6 +879,7 @@ def main():
             image=args.image, run_id=run_id, fort_bin=args.fort_bin,
             aws_env_file=args.aws_env_file, duration_secs=args.duration_secs,
             budget_limit_usd=args.budget_limit_usd, iam_profile=args.iam_profile,
+            phase_mode=args.phase_mode, report_interval_secs=args.report_interval_secs,
         )
     elif args.action == "teardown":
         assert args.run_id, "--run-id required"

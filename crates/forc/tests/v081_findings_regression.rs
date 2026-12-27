@@ -171,6 +171,16 @@ contract LangFixes {
         return bytes4(x);
     }
 
+    function tupleFixedBytes(bytes32 x) external pure returns (bytes1, bytes2, bytes16, uint64) {
+        return (bytes1(x), bytes2(x), bytes16(x), 77);
+    }
+
+    function roundtripFixedBytesDecode(bytes32 x) external pure returns (bytes1, bytes2) {
+        bytes memory enc = abi.encode(bytes1(x), bytes2(x));
+        (bytes1 a, bytes2 b) = abi.decode(enc, (bytes1, bytes2));
+        return (a, b);
+    }
+
     function widenB2ToB32(bytes2 x) external pure returns (bytes32) {
         return bytes32(x);
     }
@@ -253,6 +263,21 @@ contract LangFixes {
     assert_eq!(
         run_lang(pl).await.status,
         VmStatus::Success(vec![0xAB, 0xCD, 0xEF, 0x01])
+    );
+
+    // v0.8.2: FixedBytes(1..31) tuple return & abi.decode round-trip
+    let mut pl = fip4_selector("tupleFixedBytes(bytes32)").to_vec();
+    pl.extend_from_slice(&sample);
+    let mut exp_tup = vec![0xAB, 0xAB, 0xCD];
+    exp_tup.extend_from_slice(&sample[..16]);
+    exp_tup.extend_from_slice(&77u64.to_le_bytes());
+    assert_eq!(run_lang(pl).await.status, VmStatus::Success(exp_tup));
+
+    let mut pl = fip4_selector("roundtripFixedBytesDecode(bytes32)").to_vec();
+    pl.extend_from_slice(&sample);
+    assert_eq!(
+        run_lang(pl).await.status,
+        VmStatus::Success(vec![0xAB, 0xAB, 0xCD])
     );
 
     let mut pl = fip4_selector("widenB2ToB32(bytes2)").to_vec();

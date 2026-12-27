@@ -6366,6 +6366,28 @@ impl<'a> Codegen<'a> {
                     "        (local.set $tmp_i32)\n        (local.set $slen (i32.load (local.get $tmp_i32)))\n        (if (i32.gt_u (local.get $slen) (i32.const 65535)) (then (call $set_revert (i32.const {l16_p}) (i32.const {l16_l}))))\n        (local.set $cur (call $alloc (i32.const 2)))\n        (i32.store16 (local.get $cur) (local.get $slen))\n        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (local.get $cur) (i32.const 2)))\n        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (i32.add (local.get $tmp_i32) (i32.const 4)) (local.get $slen)))"
                 );
             }
+            Type::FixedBytes(n) => {
+                let n = *n as usize;
+                if n <= 8 {
+                    let _ = writeln!(w, "        (local.set $ret_i64)\n        (local.set $tmp_i32 (call $alloc (i32.const {n})))");
+                    for i in 0..n {
+                        let sh = (n - 1 - i) * 8;
+                        let _ = writeln!(
+                            w,
+                            "        (i32.store8 offset={i} (local.get $tmp_i32) (i32.wrap_i64 (i64.shr_u (local.get $ret_i64) (i64.const {sh}))))"
+                        );
+                    }
+                    let _ = writeln!(
+                        w,
+                        "        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (local.get $tmp_i32) (i32.const {n})))"
+                    );
+                } else {
+                    let _ = writeln!(
+                        w,
+                        "        (local.set $tmp_i32)\n        (local.set $kbuf (call $key_concat (i32.add (local.get $kbuf) (i32.const 4)) (i32.load (local.get $kbuf)) (local.get $tmp_i32) (i32.const {n})))"
+                    );
+                }
+            }
             other => bail!("unsupported tuple return element type {:?}", other),
         }
         Ok(())
@@ -6470,6 +6492,28 @@ impl<'a> Codegen<'a> {
                     out,
                     "    (if (result i32) (i32.gt_u (i32.add (local.get {cur_loc}) (i32.const 2)) (local.get {end_loc}))\n      (then (call $set_revert (i32.const {tr_p}) (i32.const {tr_l})) (call $str_from_raw (i32.const 0) (i32.const 0)))\n      (else\n        (local.set {sl} (i32.load16_u (local.get {cur_loc})))\n        (local.set {cur_loc} (i32.add (local.get {cur_loc}) (i32.const 2)))\n        (if (result i32) (i32.gt_u (i32.add (local.get {cur_loc}) (local.get {sl})) (local.get {end_loc}))\n          (then (call $set_revert (i32.const {tr_p}) (i32.const {tr_l})) (call $str_from_raw (i32.const 0) (i32.const 0)))\n          (else\n            (local.set $tmp_i32 (call $str_from_raw (local.get {cur_loc}) (local.get {sl})))\n            (local.set {cur_loc} (i32.add (local.get {cur_loc}) (local.get {sl})))\n            (local.get $tmp_i32)))))"
                 );
+            }
+            Type::FixedBytes(n) => {
+                let n = *n as usize;
+                if n <= 8 {
+                    let mut expr = "(i64.const 0)".to_string();
+                    for i in 0..n {
+                        let sh = (n - 1 - i) * 8;
+                        let byte_load = format!(
+                            "(i64.shl (i64.load8_u offset={i} (local.get {cur_loc})) (i64.const {sh}))"
+                        );
+                        expr = format!("(i64.or {expr} {byte_load})");
+                    }
+                    let body = format!(
+                        "        (local.set $tmp_i64 {expr})\n        (local.set {cur_loc} (i32.add (local.get {cur_loc}) (i32.const {n})))\n        (local.get $tmp_i64)"
+                    );
+                    check_and_push(out, n, &body);
+                } else {
+                    let body = format!(
+                        "        (local.set $tmp_i32 (call $b32_zero))\n        (call $memcpy (local.get $tmp_i32) (local.get {cur_loc}) (i32.const {n}))\n        (local.set {cur_loc} (i32.add (local.get {cur_loc}) (i32.const {n})))\n        (local.get $tmp_i32)"
+                    );
+                    check_and_push(out, n, &body);
+                }
             }
             other => bail!("unsupported type {:?} in FIP-4 buffer decode", other),
         }
@@ -6755,7 +6799,16 @@ fn parse_abi_decode_type_expr(expr: &Expr) -> Result<Vec<Type>> {
             "tag32" | "address" => Ok(Type::Tag32),
             "string" => Ok(Type::String),
             "bytes" => Ok(Type::Bytes),
-            other => bail!("unsupported type `{other}` in abi.decode"),
+            other => {
+                if let Some(rest) = other.strip_prefix("bytes") {
+                    if let Ok(n) = rest.parse::<u8>() {
+                        if (1..=31).contains(&n) {
+                            return Ok(Type::FixedBytes(n));
+                        }
+                    }
+                }
+                bail!("unsupported type `{other}` in abi.decode")
+            }
         }
     };
     match expr {
@@ -6772,6 +6825,7 @@ fn fixed_elem_byte_width(ty: &Type) -> Result<usize> {
         Type::Uint(64) | Type::Int(64) => Ok(8),
         Type::Uint(128) | Type::Int(128) => Ok(16),
         Type::Uint(256) | Type::Int(256) | Type::Tag32 | Type::Bytes32 => Ok(32),
+        Type::FixedBytes(n) => Ok(*n as usize),
         other => bail!("unsupported dynamic array element type {:?}", other),
     }
 }

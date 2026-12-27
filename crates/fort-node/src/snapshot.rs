@@ -26,12 +26,20 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub const SNAPSHOT_MAGIC: &str = "FORTSS01";
+/// Compact binary snapshot magic (`v0.8.2`): packs shielded `notes`, `nullifiers`, `known_note_roots`,
+/// `code`, and `storage` as raw binary sections instead of 3.6× bloated JSON integer arrays, enabling
+/// 250,000+ shielded account cold-syncs over P2P & HTTP without hitting the 256 MiB JSON ceiling.
+pub const SNAPSHOT_MAGIC_V2: &str = "FORTSS02";
 /// Default chunk size (`512 KiB`) — fits easily in a single encrypted P2P frame and short per-chunk timeout.
 pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 512 * 1024;
-/// Hard ceiling on uncompressed `FullStateSnapshot` payload preventing decompression-bomb OOM.
+/// Hard ceiling on uncompressed `FORTSS01` JSON `FullStateSnapshot` payload preventing decompression-bomb OOM.
 pub const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 /// Hard ceiling on compressed `FORTSS01` payload (`128 MiB`).
 pub const MAX_SNAPSHOT_COMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+/// Hard ceiling on uncompressed `FORTSS02` compact binary payload (`1 GiB`, supporting >750k shielded notes).
+pub const MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
+/// Hard ceiling on compressed `FORTSS02` payload (`512 MiB`).
+pub const MAX_SNAPSHOT_V2_COMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 const PER_CHUNK_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Signed manifest committing to an immutable, pinned `FORTSS01` chunked snapshot stream.
@@ -65,7 +73,11 @@ pub struct ChunkedSnapshotManifest {
 impl ChunkedSnapshotManifest {
     pub fn manifest_sig_preimage(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(200);
-        buf.extend_from_slice(b"fort:snap:fortss01:sig:v1:");
+        if self.magic == SNAPSHOT_MAGIC_V2 {
+            buf.extend_from_slice(b"fort:snap:fortss02:sig:v1:");
+        } else {
+            buf.extend_from_slice(b"fort:snap:fortss01:sig:v1:");
+        }
         buf.extend_from_slice(&self.chain_id.to_le_bytes());
         buf.extend_from_slice(&self.genesis_hash);
         buf.extend_from_slice(&self.height.to_le_bytes());
@@ -88,7 +100,15 @@ impl ChunkedSnapshotManifest {
         min_quorum: usize,
     ) -> Result<()> {
         ensure!(min_quorum >= 1, "snapshot verify requires min_quorum >= 1");
-        ensure!(self.magic == SNAPSHOT_MAGIC, "invalid snapshot magic");
+        ensure!(
+            self.magic == SNAPSHOT_MAGIC || self.magic == SNAPSHOT_MAGIC_V2,
+            "invalid snapshot magic"
+        );
+        let (max_comp, max_uncomp) = if self.magic == SNAPSHOT_MAGIC_V2 {
+            (MAX_SNAPSHOT_V2_COMPRESSED_BYTES as u64, MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES as u64)
+        } else {
+            (MAX_SNAPSHOT_COMPRESSED_BYTES as u64, MAX_SNAPSHOT_UNCOMPRESSED_BYTES as u64)
+        };
         ensure!(
             self.chain_id == expected_chain_id && self.genesis_hash == expected_genesis,
             "snapshot manifest network domain mismatch"
@@ -99,9 +119,9 @@ impl ChunkedSnapshotManifest {
                 && (self.chunk_size as usize) <= 2 * 1024 * 1024
                 && self.chunk_count > 0
                 && self.total_bytes > 0
-                && self.total_bytes <= MAX_SNAPSHOT_COMPRESSED_BYTES as u64
+                && self.total_bytes <= max_comp
                 && self.uncompressed_bytes > 0
-                && self.uncompressed_bytes <= MAX_SNAPSHOT_UNCOMPRESSED_BYTES as u64,
+                && self.uncompressed_bytes <= max_uncomp,
             "snapshot manifest bounds invalid"
         );
         let expected_chunks = self.total_bytes.div_ceil(self.chunk_size as u64);
@@ -324,7 +344,200 @@ impl PinnedSnapshotEntry {
     }
 }
 
-/// Immutable pinned snapshot cache serving `FORTSS01` chunks over P2P and HTTP without mid-download drift.
+fn push_u32_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<()> {
+    let n = u32::try_from(b.len()).map_err(|_| anyhow!("FORTSS02 slice exceeds u32"))?;
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn read_u32_le(raw: &[u8], off: &mut usize) -> Result<u32> {
+    ensure!(raw.len() >= *off + 4, "FORTSS02 truncated u32");
+    let v = u32::from_le_bytes(raw[*off..*off + 4].try_into()?);
+    *off += 4;
+    Ok(v)
+}
+
+fn read_u64_le(raw: &[u8], off: &mut usize) -> Result<u64> {
+    ensure!(raw.len() >= *off + 8, "FORTSS02 truncated u64");
+    let v = u64::from_le_bytes(raw[*off..*off + 8].try_into()?);
+    *off += 8;
+    Ok(v)
+}
+
+fn read_fixed<const N: usize>(raw: &[u8], off: &mut usize) -> Result<[u8; N]> {
+    ensure!(raw.len() >= *off + N, "FORTSS02 truncated fixed bytes");
+    let mut arr = [0u8; N];
+    arr.copy_from_slice(&raw[*off..*off + N]);
+    *off += N;
+    Ok(arr)
+}
+
+fn read_u32_bytes(raw: &[u8], off: &mut usize) -> Result<Vec<u8>> {
+    let n = read_u32_le(raw, off)? as usize;
+    let end = off.checked_add(n).ok_or_else(|| anyhow!("FORTSS02 offset overflow"))?;
+    ensure!(raw.len() >= end, "FORTSS02 truncated byte slice");
+    let v = raw[*off..end].to_vec();
+    *off = end;
+    Ok(v)
+}
+
+/// Encodes `FullStateSnapshot` into compact binary `FORTSS02` (raw binary shielded notes, nullifiers,
+/// known roots, contract code & storage + tiny JSON remainder) avoiding 3.6× JSON integer-array bloat.
+pub fn encode_fortss02_snapshot(mut snapshot: FullStateSnapshot) -> Result<Vec<u8>> {
+    let notes = std::mem::take(&mut snapshot.notes);
+    let nullifiers = std::mem::take(&mut snapshot.nullifiers);
+    let known_roots = std::mem::take(&mut snapshot.known_note_roots);
+    let code = std::mem::take(&mut snapshot.code);
+    let storage = std::mem::take(&mut snapshot.storage);
+
+    let meta_json = serde_json::to_vec(&snapshot)?;
+    let est = 32
+        + meta_json.len()
+        + notes.len().saturating_mul(1_320)
+        + nullifiers.len().saturating_mul(32)
+        + known_roots.len().saturating_mul(32);
+    let mut out = Vec::with_capacity(est.min(MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES));
+    out.extend_from_slice(SNAPSHOT_MAGIC_V2.as_bytes());
+    push_u32_bytes(&mut out, &meta_json)?;
+
+    out.extend_from_slice(&(u32::try_from(notes.len())?).to_le_bytes());
+    for rec in notes {
+        out.extend_from_slice(&rec.leaf_index.to_le_bytes());
+        out.extend_from_slice(&rec.commitment);
+        out.extend_from_slice(&rec.encrypted_note.ephemeral_tag);
+        out.extend_from_slice(&rec.encrypted_note.mac);
+        push_u32_bytes(&mut out, &rec.encrypted_note.kem_ciphertext)?;
+        push_u32_bytes(&mut out, &rec.encrypted_note.ciphertext)?;
+    }
+
+    out.extend_from_slice(&(u32::try_from(nullifiers.len())?).to_le_bytes());
+    for nf in nullifiers {
+        out.extend_from_slice(&nf);
+    }
+
+    out.extend_from_slice(&(u32::try_from(known_roots.len())?).to_le_bytes());
+    for kr in known_roots {
+        out.extend_from_slice(&kr);
+    }
+
+    out.extend_from_slice(&(u32::try_from(code.len())?).to_le_bytes());
+    for (ch, bytes) in code {
+        out.extend_from_slice(&ch);
+        push_u32_bytes(&mut out, &bytes)?;
+    }
+
+    out.extend_from_slice(&(u32::try_from(storage.len())?).to_le_bytes());
+    for (addr, k, v) in storage {
+        out.extend_from_slice(addr.as_bytes());
+        push_u32_bytes(&mut out, &k)?;
+        push_u32_bytes(&mut out, &v)?;
+    }
+    Ok(out)
+}
+
+/// Decodes a compact binary `FORTSS02` payload back into a lossless `FullStateSnapshot`.
+pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
+    ensure!(
+        raw.len() >= 12 && &raw[..8] == SNAPSHOT_MAGIC_V2.as_bytes(),
+        "invalid FORTSS02 binary header"
+    );
+    let mut off = 8usize;
+    let meta_json = read_u32_bytes(raw, &mut off)?;
+    let mut snapshot: FullStateSnapshot = serde_json::from_slice(&meta_json)?;
+    ensure!(
+        snapshot.notes.is_empty()
+            && snapshot.nullifiers.is_empty()
+            && snapshot.known_note_roots.is_empty()
+            && snapshot.code.is_empty()
+            && snapshot.storage.is_empty(),
+        "FORTSS02 JSON shell must not duplicate binary sections"
+    );
+
+    let notes_len = read_u32_le(raw, &mut off)? as usize;
+    let mut notes = Vec::with_capacity(notes_len.min(1_000_000));
+    for _ in 0..notes_len {
+        let leaf_index = read_u64_le(raw, &mut off)?;
+        let commitment = read_fixed::<32>(raw, &mut off)?;
+        let ephemeral_tag = read_fixed::<4>(raw, &mut off)?;
+        let mac = read_fixed::<32>(raw, &mut off)?;
+        let kem_ciphertext = read_u32_bytes(raw, &mut off)?;
+        let ciphertext = read_u32_bytes(raw, &mut off)?;
+        notes.push(fort_state::ShieldedNoteRecord {
+            leaf_index,
+            commitment,
+            encrypted_note: fort_crypto::EncryptedNote {
+                kem_ciphertext,
+                ephemeral_tag,
+                ciphertext,
+                mac,
+            },
+        });
+    }
+    snapshot.notes = notes;
+
+    let nf_len = read_u32_le(raw, &mut off)? as usize;
+    let mut nullifiers = Vec::with_capacity(nf_len.min(1_000_000));
+    for _ in 0..nf_len {
+        nullifiers.push(read_fixed::<32>(raw, &mut off)?);
+    }
+    snapshot.nullifiers = nullifiers;
+
+    let kr_len = read_u32_le(raw, &mut off)? as usize;
+    let mut known_roots = Vec::with_capacity(kr_len.min(1_000_000));
+    for _ in 0..kr_len {
+        known_roots.push(read_fixed::<32>(raw, &mut off)?);
+    }
+    snapshot.known_note_roots = known_roots;
+
+    let code_len = read_u32_le(raw, &mut off)? as usize;
+    let mut code = Vec::with_capacity(code_len.min(100_000));
+    for _ in 0..code_len {
+        let ch = read_fixed::<32>(raw, &mut off)?;
+        let bytes = read_u32_bytes(raw, &mut off)?;
+        code.push((ch, bytes));
+    }
+    snapshot.code = code;
+
+    let st_len = read_u32_le(raw, &mut off)? as usize;
+    let mut storage = Vec::with_capacity(st_len.min(1_000_000));
+    for _ in 0..st_len {
+        let addr_b = read_fixed::<32>(raw, &mut off)?;
+        let k = read_u32_bytes(raw, &mut off)?;
+        let v = read_u32_bytes(raw, &mut off)?;
+        storage.push((Address(addr_b), k, v));
+    }
+    snapshot.storage = storage;
+
+    ensure!(off == raw.len(), "trailing bytes in FORTSS02 binary snapshot");
+    Ok(snapshot)
+}
+
+fn decode_snapshot_payload(
+    magic: &str,
+    compressed: &[u8],
+    expected_uncomp: u64,
+) -> Result<FullStateSnapshot> {
+    let max_uncomp = if magic == SNAPSHOT_MAGIC_V2 {
+        MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES
+    } else {
+        MAX_SNAPSHOT_UNCOMPRESSED_BYTES
+    };
+    let raw = decompress_fip108_deterministic_v1(compressed, max_uncomp)?;
+    ensure!(
+        raw.len() as u64 == expected_uncomp,
+        "decompressed snapshot length {} != manifest {}",
+        raw.len(),
+        expected_uncomp
+    );
+    if magic == SNAPSHOT_MAGIC_V2 {
+        decode_fortss02_snapshot(&raw)
+    } else {
+        Ok(serde_json::from_slice(&raw)?)
+    }
+}
+
+/// Immutable pinned snapshot cache serving `FORTSS01` / `FORTSS02` chunks over P2P and HTTP without mid-download drift.
 /// Keeps the 2 most recent pinned manifests alive so peers finishing a download across a refresh boundary succeed.
 pub struct PinnedSnapshotStore {
     node: FortNode,
@@ -393,7 +606,7 @@ impl PinnedSnapshotStore {
         self.pin_now_locked()
     }
 
-    /// Exports, deterministically compresses, pins to disk (if configured), and indexes a fresh `FORTSS01` snapshot.
+    /// Exports, deterministically compresses, pins to disk (if configured), and indexes a fresh snapshot.
     pub fn pin_now(&self) -> Result<ChunkedSnapshotManifest> {
         let _sf = self.pin_lock.lock().unwrap();
         self.pin_now_locked()
@@ -402,16 +615,41 @@ impl PinnedSnapshotStore {
     fn pin_now_locked(&self) -> Result<ChunkedSnapshotManifest> {
         let bundle = self.node.export_sync_bundle()?;
         let ckpt = bundle.checkpoint;
-        let raw_json = serde_json::to_vec(&bundle.snapshot)?;
-        let uncompressed_bytes = raw_json.len() as u64;
+        let force_v2 = std::env::var("FORT_SNAPSHOT_BINARY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let use_v2 = force_v2 || bundle.snapshot.notes.len() > 10_000;
+        let (magic_str, raw_bytes, max_comp) = if use_v2 {
+            let bin = encode_fortss02_snapshot(bundle.snapshot)?;
+            ensure!(
+                bin.len() <= MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES,
+                "FORTSS02 snapshot exceeds MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES"
+            );
+            (SNAPSHOT_MAGIC_V2, bin, MAX_SNAPSHOT_V2_COMPRESSED_BYTES)
+        } else {
+            let raw_json = serde_json::to_vec(&bundle.snapshot)?;
+            if raw_json.len() > 32 * 1024 * 1024 {
+                let bin = encode_fortss02_snapshot(bundle.snapshot)?;
+                ensure!(
+                    bin.len() <= MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES,
+                    "FORTSS02 snapshot exceeds MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES"
+                );
+                (SNAPSHOT_MAGIC_V2, bin, MAX_SNAPSHOT_V2_COMPRESSED_BYTES)
+            } else {
+                ensure!(
+                    raw_json.len() <= MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
+                    "snapshot exceeds MAX_SNAPSHOT_UNCOMPRESSED_BYTES"
+                );
+                (SNAPSHOT_MAGIC, raw_json, MAX_SNAPSHOT_COMPRESSED_BYTES)
+            }
+        };
+        let uncompressed_bytes = raw_bytes.len() as u64;
+        let compressed = compress_fip108_deterministic_v1(&raw_bytes)?;
+        drop(raw_bytes);
         ensure!(
-            raw_json.len() <= MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
-            "snapshot exceeds MAX_SNAPSHOT_UNCOMPRESSED_BYTES"
-        );
-        let compressed = compress_fip108_deterministic_v1(&raw_json)?;
-        ensure!(
-            compressed.len() <= MAX_SNAPSHOT_COMPRESSED_BYTES,
-            "compressed snapshot exceeds MAX_SNAPSHOT_COMPRESSED_BYTES"
+            compressed.len() <= max_comp,
+            "compressed snapshot ({}) exceeds limit ({max_comp})",
+            compressed.len()
         );
         let (chunks_merkle_root, leaves) = fip113_merkle_root_chunks(&compressed, self.chunk_size);
         let chunk_count = leaves.len() as u32;
@@ -420,7 +658,7 @@ impl PinnedSnapshotStore {
         let finality_cert = self.node.get_finality_certificate(ckpt.height);
 
         let mut manifest = ChunkedSnapshotManifest {
-            magic: SNAPSHOT_MAGIC.to_string(),
+            magic: magic_str.to_string(),
             chain_id: ckpt.chain_id,
             genesis_hash: ckpt.genesis_hash,
             height: ckpt.height,
@@ -797,7 +1035,7 @@ pub async fn sync_chunked_snapshot_from_p2p(
     let chunk_count = manifest.chunk_count;
     let mut idx = 0u32;
     while idx < chunk_count {
-        let wave_end = (idx + 4).min(chunk_count);
+        let wave_end = (idx + 8).min(chunk_count);
         let futs = (idx..wave_end).map(|ci| {
             let p2p_c = p2p.clone();
             let manifest_c = manifest.clone();
@@ -844,17 +1082,11 @@ pub async fn sync_chunked_snapshot_from_p2p(
     let node_clone = node.clone();
     let ckpt_clone = manifest.checkpoint.clone();
     let expected_uncomp = manifest.uncompressed_bytes;
+    let magic_clone = manifest.magic.clone();
     let cert_opt = manifest.finality_cert.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let raw_json =
-            decompress_fip108_deterministic_v1(&compressed, MAX_SNAPSHOT_UNCOMPRESSED_BYTES)?;
-        ensure!(
-            raw_json.len() as u64 == expected_uncomp,
-            "decompressed snapshot length {} != manifest {}",
-            raw_json.len(),
-            expected_uncomp
-        );
-        let snapshot: FullStateSnapshot = serde_json::from_slice(&raw_json)?;
+        let snapshot = decode_snapshot_payload(&magic_clone, &compressed, expected_uncomp)?;
+        drop(compressed);
         node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
         if let Some(cert) = cert_opt {
             let _ = record_sync_certificate(&node_clone, cert);
@@ -1018,17 +1250,11 @@ pub async fn sync_chunked_snapshot_from_http(
     let node_clone = node.clone();
     let ckpt_clone = manifest.checkpoint.clone();
     let expected_uncomp = manifest.uncompressed_bytes;
+    let magic_clone = manifest.magic.clone();
     let cert_opt = manifest.finality_cert.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let raw_json =
-            decompress_fip108_deterministic_v1(&compressed, MAX_SNAPSHOT_UNCOMPRESSED_BYTES)?;
-        ensure!(
-            raw_json.len() as u64 == expected_uncomp,
-            "decompressed HTTP snapshot length {} != manifest {}",
-            raw_json.len(),
-            expected_uncomp
-        );
-        let snapshot: FullStateSnapshot = serde_json::from_slice(&raw_json)?;
+        let snapshot = decode_snapshot_payload(&magic_clone, &compressed, expected_uncomp)?;
+        drop(compressed);
         node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
         if let Some(cert) = cert_opt {
             let _ = record_sync_certificate(&node_clone, cert);
@@ -1409,5 +1635,55 @@ mod tests {
             p.shutdown();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fortss02_compact_binary_snapshot_shrinks_shielded_notes_and_roundtrips() {
+        let mut notes = Vec::with_capacity(200);
+        for i in 0u64..200 {
+            notes.push(fort_state::ShieldedNoteRecord {
+                leaf_index: i,
+                commitment: [((i & 0xff) as u8); 32],
+                encrypted_note: fort_crypto::EncryptedNote {
+                    kem_ciphertext: vec![0x5Au8; 1088],
+                    ephemeral_tag: [1, 2, 3, 4],
+                    ciphertext: vec![0xA5u8; 144],
+                    mac: [0x99u8; 32],
+                },
+            });
+        }
+        let snap = FullStateSnapshot {
+            accounts: Vec::new(),
+            storage: vec![(Address([7u8; 32]), b"k".to_vec(), b"val".to_vec())],
+            code: vec![([8u8; 32], vec![0x00, 0x61, 0x73, 0x6d])],
+            nullifiers: vec![[3u8; 32], [4u8; 32]],
+            notes,
+            known_note_roots: vec![[5u8; 32]],
+            meta: fort_state::ChainMeta::default(),
+            sponsor_budgets: Vec::new(),
+            sponsor_used_nonces: Vec::new(),
+            sponsor_budget_epochs: Vec::new(),
+            historical_epochs: Vec::new(),
+            custody_states: Vec::new(),
+            custody_buckets: Vec::new(),
+            custody_notes: Vec::new(),
+            spent_custody_notes: Vec::new(),
+        };
+        let legacy_json = serde_json::to_vec(&snap).unwrap();
+        let bin = encode_fortss02_snapshot(snap.clone()).unwrap();
+        assert!(
+            legacy_json.len() > bin.len() * 3,
+            "expected >3x shrinkage on FORTSS02 vs FORTSS01 JSON: json={} bin={}",
+            legacy_json.len(),
+            bin.len()
+        );
+        let decoded = decode_fortss02_snapshot(&bin).unwrap();
+        assert_eq!(decoded.notes.len(), 200);
+        assert_eq!(decoded.notes[199].commitment, snap.notes[199].commitment);
+        assert_eq!(decoded.notes[199].encrypted_note.kem_ciphertext, snap.notes[199].encrypted_note.kem_ciphertext);
+        assert_eq!(decoded.nullifiers, snap.nullifiers);
+        assert_eq!(decoded.known_note_roots, snap.known_note_roots);
+        assert_eq!(decoded.code, snap.code);
+        assert_eq!(decoded.storage, snap.storage);
     }
 }

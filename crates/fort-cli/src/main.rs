@@ -293,6 +293,9 @@ enum Commands {
         /// Maximum simultaneous public follower P2P peers (default 64).
         #[arg(long, env = "FORT_P2P_MAX_FOLLOWER_PEERS", default_value_t = 64)]
         p2p_max_follower_peers: usize,
+        /// Maximum simultaneous validator-plane P2P peers (default 64; set 3 on non-voting followers to cap fanout).
+        #[arg(long, env = "FORT_P2P_MAX_VALIDATOR_PEERS", default_value_t = 64)]
+        p2p_max_validator_peers: usize,
         /// Sustained per-peer inbound byte rate limit in bytes/sec (default 16 MiB/s).
         #[arg(long, env = "FORT_P2P_PEER_BYTES_PER_SEC", default_value_t = 16 * 1024 * 1024)]
         p2p_peer_bytes_per_sec: u64,
@@ -1225,6 +1228,7 @@ async fn async_main() -> Result<()> {
             p2p_seeds,
             p2p_max_per_ip,
             p2p_max_follower_peers,
+            p2p_max_validator_peers,
             p2p_peer_bytes_per_sec,
             metrics_bind,
             serve_history,
@@ -1764,6 +1768,7 @@ async fn async_main() -> Result<()> {
                 p_cfg.serve_history = serve_history;
                 p_cfg.max_per_ip = p2p_max_per_ip.clamp(1, 64);
                 p_cfg.max_follower_peers = p2p_max_follower_peers.clamp(1, 512);
+                p_cfg.max_validator_peers = p2p_max_validator_peers.clamp(1, 256);
                 p_cfg.peer_bytes_per_sec = p2p_peer_bytes_per_sec.clamp(256 * 1024, 128 * 1024 * 1024);
                 let h = fort_node::P2pHandle::start(node.clone(), p_cfg).await?;
                 if let Some(ref m) = metrics_srv {

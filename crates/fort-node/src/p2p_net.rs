@@ -52,7 +52,7 @@ const HANDSHAKE_RATE_WINDOW: Duration = Duration::from_secs(10);
 const MAX_HANDSHAKES_PER_PUBLIC_IP_WINDOW: u32 = 6;
 const MAX_HANDSHAKES_PER_LOOPBACK_WINDOW: u32 = 64;
 const HANDSHAKE_FAILURES_BEFORE_BAN: u32 = 3;
-const MAX_FOLLOWER_MSGS_PER_SEC: u32 = 1_000;
+const MAX_FOLLOWER_MSGS_PER_SEC: u32 = 4_000;
 const MAX_INFLIGHT_CHUNKS_PER_PEER: usize = 4;
 const MAX_GLOBAL_REASSEMBLY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BAN_MAP_ENTRIES: usize = 4_096;
@@ -2780,23 +2780,36 @@ async fn dispatch_inbound_message(
             let val_res = tokio::task::spawn_blocking(move || {
                 node_c.validate_tx_for_admission(&tx_c)
             })
-            .await
-            .ok()
-            .and_then(|r| r.ok());
-            if let Some(wire_bytes) = val_res {
-                if inner.node.preflight_attached_value_call(&tx).await.is_ok()
-                    && inner.node.submit_tx_prevalidated(tx, wire_bytes).is_ok()
-                    && inner.tx_dedup.lock().unwrap().insert_if_new(h)
-                {
-                    inner.broadcast_msg(
-                        P2pMessage::TxInv { hashes: vec![h] },
-                        false,
-                        Some(peer_id),
-                    );
+            .await;
+            match val_res {
+                Ok(Ok(wire_bytes)) => {
+                    if inner.node.preflight_attached_value_call(&tx).await.is_ok()
+                        && inner.node.submit_tx_prevalidated(tx, wire_bytes).is_ok()
+                        && inner.tx_dedup.lock().unwrap().insert_if_new(h)
+                    {
+                        inner.broadcast_msg(
+                            P2pMessage::TxInv { hashes: vec![h] },
+                            false,
+                            Some(peer_id),
+                        );
+                    }
                 }
-            } else {
-                inner.tx_reject_dedup.lock().unwrap().insert_if_new(h);
-                return inner.penalize_peer(peer_id, remote_addr.ip(), 10);
+                Ok(Err(e)) => {
+                    inner.tx_reject_dedup.lock().unwrap().insert_if_new(h);
+                    // Do not ban honest followers for benign mempool-full / block-boundary races.
+                    let msg = format!("{e:#}").to_ascii_lowercase();
+                    let benign_race = msg.contains("mempool")
+                        || msg.contains("already")
+                        || msg.contains("duplicate")
+                        || msg.contains("nullifier")
+                        || msg.contains("anchor")
+                        || msg.contains("nonce")
+                        || msg.contains("expired");
+                    if !benign_race {
+                        return inner.penalize_peer(peer_id, remote_addr.ip(), 10);
+                    }
+                }
+                Err(_) => {}
             }
         }
         P2pMessage::CompactBlock(ann) => {

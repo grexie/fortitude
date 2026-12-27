@@ -260,16 +260,16 @@ class CorrectnessOracle:
                 else:
                     roots_now[h] = (sr, p["name"])
 
-        # 2. Cross-check exact finalized block hashes at common height across up to 6 diverse nodes!
+        # 2. Cross-check exact finalized block hashes at common height across up to 8 diverse nodes!
         common_h = min_h if min_h > 0 else 0
         block_hashes_checked = {}
         if common_h > 0 and healthy:
             sample_nodes = healthy[: min(8, len(healthy))]
             for p in sample_nodes:
-                code, hdr, _, b = _http_get_json(f"{p['rpc_url']}/block-header/{common_h}", timeout=4.0)
+                code, cert_obj, _, b = _http_get_json(f"{p['rpc_url']}/finality-certificate/{common_h}", timeout=4.0)
                 self.total_bytes_read += b
-                if code == 200 and isinstance(hdr, dict):
-                    bh = hdr.get("block_hash") or hdr.get("hash")
+                if code == 200 and isinstance(cert_obj, dict):
+                    bh = cert_obj.get("block_hash") or (cert_obj.get("certificate") or {}).get("block_hash")
                     if bh:
                         block_hashes_checked[p["name"]] = bh
                         prev_bh = self.seen_block_hashes_by_height.get(common_h)

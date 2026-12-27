@@ -65,10 +65,18 @@ PHASES = [
 SATURATION_TIERS_TPS = [1, 5, 10, 25, 50, 100, 250]
 
 
+PHASE_MODE = os.environ.get("CHAOS_PHASE_MODE", "full")
+
+
 def phase_for_elapsed(elapsed_secs: float, total_duration_secs: int = TOTAL_DURATION_SECS) -> Tuple[str, str, float]:
+    mins_real = elapsed_secs / 60.0
+    if PHASE_MODE == "p7-p8":
+        half = max(60.0, total_duration_secs / 2.0)
+        if elapsed_secs < half:
+            return ("07-combined-load-failures-v13", "Combined high load, failures, storage and proof-network workloads", mins_real)
+        return ("08-cold-recovery-reconciliation", "Cold-node reconstruction, backlog drainage and final reconciliation", mins_real)
     # Scale phase boundaries proportionally if running a short rehearsal (< 4h)
     scale = total_duration_secs / float(4 * 3600)
-    mins_real = elapsed_secs / 60.0
     mins_scaled = mins_real / max(scale, 1e-6)
     for start_m, end_m, slug, title in PHASES:
         if start_m <= mins_scaled < end_m:
@@ -724,6 +732,8 @@ def main() -> int:
                         cold_reg = "us-east-1"
                         cold_ami = topology["region_amis"][cold_reg]
                         cold_sg = topology["region_security_groups"][cold_reg]
+                        # True cold-joiner `--role rpc` (ZERO --genesis-bulk-accounts!): reconstructs all
+                        # 250,000 shielded accounts purely via `FORTSS02` compact binary P2P snapshot!
                         cold_ud = f"""#!/bin/bash
 set -euo pipefail
 systemd-run --on-active=45m /sbin/poweroff || (sleep 2700 && /sbin/poweroff) &
@@ -732,18 +742,18 @@ systemctl enable --now docker
 mkdir -p /opt/fort/data && chown -R 65532:65532 /opt/fort/data
 docker pull {topology['image']}
 docker run -d --name fort-cold --restart always --network host -v /opt/fort/data:/data -e RUST_LOG=info {topology['image']} node \\
-  --role full --consensus bft --chain-id {chain_id} --bind 0.0.0.0:8545 --sync-bind 0.0.0.0:9090 --p2p-bind 0.0.0.0:9665 \\
-  --p2p-peers "{topology.get('validator_peers_csv', '')}" --db /data/fort.db --slot-ms 1000 \\
-  --trusted-validators "{topology.get('trusted_validators_csv', '')}" --min-quorum 7 --rpc-requests-per-second 120 --serve-history true \\
-  --genesis-bulk-accounts {topology['bulk_accounts']} --genesis-bulk-amount {topology.get('amount_per_account', 10_000_000_000_000_000_000)} --genesis-bulk-seed-hex {topology['bulk_seed_hex']}
+  --role rpc --consensus bft --chain-id {chain_id} --bind 0.0.0.0:8545 --sync-bind 0.0.0.0:9090 --p2p-bind 0.0.0.0:9665 \\
+  --p2p-peers "{topology.get('validator_peers_csv', '')}" --p2p-max-validator-peers 4 --metrics-bind 0.0.0.0:9100 --db /data/fort.db --slot-ms 1000 \\
+  --trusted-validators "{topology.get('trusted_validators_csv', '')}" --min-quorum 7 --rpc-requests-per-second 120 --serve-history false
 """
                         ud_b64 = base64.b64encode(cold_ud.encode("utf-8")).decode("ascii")
                         t_cold = time.time()
                         raw_cold = aws_cmd([
                             "ec2", "run-instances",
                             "--image-id", cold_ami,
-                            "--instance-type", "t4g.small",
+                            "--instance-type", "t4g.medium",
                             "--security-group-ids", cold_sg,
+                            "--block-device-mappings", '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":30,"VolumeType":"gp3","DeleteOnTermination":true}}]',
                             "--instance-initiated-shutdown-behavior", "terminate",
                             "--tag-specifications", f"ResourceType=instance,Tags=[{{Key=Name,Value=chaos2-cold-joiner}},{{Key=ChaosRunId,Value={store.state['run_id']}}},{{Key=Project,Value=fortitude-chaos-2}},{{Key=Role,Value=cold_joiner}}]",
                             "--user-data", ud_b64,
@@ -760,7 +770,7 @@ docker run -d --name fort-cold --restart always --network host -v /opt/fort/data
                         if cold_ip:
                             store.state["nodes"][cold_iid] = {
                                 "instance_id": cold_iid, "name": "chaos2-cold-joiner", "role": "cold_joiner",
-                                "region": cold_reg, "instance_type": "t4g.small", "ebs_gb": 20,
+                                "region": cold_reg, "instance_type": "t4g.medium", "ebs_gb": 30,
                                 "public_ip": cold_ip, "rpc_url": f"http://{cold_ip}:8545",
                                 "launched_epoch": t_cold,
                             }
