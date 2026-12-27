@@ -1503,7 +1503,25 @@ impl BftEngine {
             if let Ok(qc) = QuorumCertificate::from_votes(&votes) {
                 if self.verify_qc_for_height(&qc, &committee) {
                     self.pool.emitted_qcs.insert(bucket_key);
-                    out.push(BftOutboundMsg::Qc(qc.clone()));
+                    // Avoid N-way duplicate QC storms in larger committees (`N > 4`): every validator
+                    // already collects votes directly to advance phases, so only the round proposer
+                    // (plus immediate backup `(proposer_idx + 1) % N` on Commit QCs) broadcasts the QC.
+                    let should_broadcast_qc = if committee.len() <= 4 {
+                        true
+                    } else {
+                        let me = self.node.validator_address();
+                        let leader = deterministic_proposer(&committee, self.height, qc.round);
+                        let is_leader = leader == Some(me);
+                        let is_backup = qc.vote_type == BftVoteType::Commit
+                            && leader
+                                .and_then(|l| committee.iter().position(|a| *a == l))
+                                .map(|idx| committee[(idx + 1) % committee.len()] == me)
+                                .unwrap_or(false);
+                        is_leader || is_backup
+                    };
+                    if should_broadcast_qc {
+                        out.push(BftOutboundMsg::Qc(qc.clone()));
+                    }
                     self.process_verified_qc_sync(qc, out)?;
                 }
             }
@@ -1519,6 +1537,11 @@ impl BftEngine {
         if qc.height != self.height {
             return Ok(());
         }
+        // Mark this `(round, vote_type, statement_hash)` QC phase as already seen so we never
+        // re-emit a redundant QC when additional votes arrive later in the same round.
+        self.pool
+            .emitted_qcs
+            .insert((qc.round, qc.vote_type, qc.statement_hash()));
         // [A-C02] Track highest Prepare/PreCommit QC monotonically (never regress round, never let
         // a Prepare QC overwrite a same-round PreCommit QC, and NEVER let Commit clobber `high_qc_for_height`).
         if matches!(qc.vote_type, BftVoteType::Prepare | BftVoteType::PreCommit) {

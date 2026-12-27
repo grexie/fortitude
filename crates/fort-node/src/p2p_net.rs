@@ -72,6 +72,12 @@ const PT_TAG_DELTA_RESP: u8 = 0x04;
 const PT_TAG_BFT_PROPOSAL: u8 = 0x05;
 /// Binary-packed `P2pMessage::Tx` (raw `FTKOAL01` STARK proof bytes outside JSON).
 const PT_TAG_TX: u8 = 0x06;
+/// Binary-packed `P2pMessage::BftVote` (raw ML-DSA pubkey/sig/checkpoint_sig bytes outside JSON).
+const PT_TAG_BFT_VOTE: u8 = 0x07;
+/// Binary-packed `P2pMessage::BftQc` (raw ML-DSA signature blobs outside JSON).
+const PT_TAG_BFT_QC: u8 = 0x08;
+/// Binary-packed `P2pMessage::BftTimeoutCert` (raw ML-DSA signature blobs outside JSON).
+const PT_TAG_BFT_TC: u8 = 0x09;
 
 /// Canonicalizes IPv4-mapped IPv6 and collapses IPv6 addresses to their `/64` prefix for rate-limiting/bans (`[B-M03]`).
 fn ip_bucket_key(ip: IpAddr) -> IpAddr {
@@ -2102,8 +2108,90 @@ struct BftProposalMetaWire {
     sender_sig: Vec<u8>,
 }
 
+fn push_len_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<()> {
+    let n = u32::try_from(b.len()).map_err(|_| anyhow!("binary field exceeds u32"))?;
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn read_len_bytes(raw: &[u8], off: &mut usize) -> Result<Vec<u8>> {
+    ensure!(raw.len() >= *off + 4, "truncated binary field length");
+    let n = u32::from_le_bytes(raw[*off..*off + 4].try_into()?) as usize;
+    *off += 4;
+    let end = off
+        .checked_add(n)
+        .ok_or_else(|| anyhow!("binary field offset overflow"))?;
+    ensure!(raw.len() >= end, "truncated binary field payload");
+    let v = raw[*off..end].to_vec();
+    *off = end;
+    Ok(v)
+}
+
+fn strip_validator_sig_raw(sig: &mut crate::bft::ValidatorSignature, out: &mut Vec<u8>) -> Result<()> {
+    let pk = std::mem::take(&mut sig.pubkey);
+    let s = std::mem::take(&mut sig.signature);
+    let cs = std::mem::take(&mut sig.checkpoint_sig);
+    push_len_bytes(out, &pk)?;
+    push_len_bytes(out, &s)?;
+    push_len_bytes(out, &cs)?;
+    Ok(())
+}
+
+fn restore_validator_sig_raw(
+    sig: &mut crate::bft::ValidatorSignature,
+    raw: &[u8],
+    off: &mut usize,
+) -> Result<()> {
+    ensure!(
+        sig.pubkey.is_empty() && sig.signature.is_empty() && sig.checkpoint_sig.is_empty(),
+        "binary BFT envelope must not duplicate signature fields in JSON"
+    );
+    sig.pubkey = read_len_bytes(raw, off)?;
+    sig.signature = read_len_bytes(raw, off)?;
+    sig.checkpoint_sig = read_len_bytes(raw, off)?;
+    Ok(())
+}
+
 fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>> {
     match msg {
+        P2pMessage::BftVote(v) if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
+            let mut stripped = v.clone();
+            let mut blobs = Vec::with_capacity(9 * 1024);
+            strip_validator_sig_raw(&mut stripped.sig, &mut blobs)?;
+            let json = serde_json::to_vec(&stripped)?;
+            let mut out = Vec::with_capacity(5 + json.len() + blobs.len());
+            out.push(PT_TAG_BFT_VOTE);
+            push_len_bytes(&mut out, &json)?;
+            out.extend_from_slice(&blobs);
+            Ok(out)
+        }
+        P2pMessage::BftQc(qc) if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
+            let mut stripped = qc.clone();
+            let mut blobs = Vec::with_capacity(stripped.signatures.len() * 9 * 1024);
+            for s in &mut stripped.signatures {
+                strip_validator_sig_raw(s, &mut blobs)?;
+            }
+            let json = serde_json::to_vec(&stripped)?;
+            let mut out = Vec::with_capacity(5 + json.len() + blobs.len());
+            out.push(PT_TAG_BFT_QC);
+            push_len_bytes(&mut out, &json)?;
+            out.extend_from_slice(&blobs);
+            Ok(out)
+        }
+        P2pMessage::BftTimeoutCert(tc) if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
+            let mut stripped = tc.clone();
+            let mut blobs = Vec::with_capacity(stripped.votes.len() * 6 * 1024);
+            for v in &mut stripped.votes {
+                strip_validator_sig_raw(&mut v.sig, &mut blobs)?;
+            }
+            let json = serde_json::to_vec(&stripped)?;
+            let mut out = Vec::with_capacity(5 + json.len() + blobs.len());
+            out.push(PT_TAG_BFT_TC);
+            push_len_bytes(&mut out, &json)?;
+            out.extend_from_slice(&blobs);
+            Ok(out)
+        }
         P2pMessage::BftProposal(p) if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
             let meta = BftProposalMetaWire {
                 height: p.height,
@@ -2332,6 +2420,34 @@ fn decode_plaintext_inner(raw: &[u8]) -> Result<P2pMessage> {
                 other => bail!("invalid PT_TAG_TX has_proof flag {other}"),
             }
             Ok(P2pMessage::Tx { tx })
+        }
+        PT_TAG_BFT_VOTE => {
+            let mut off = 1usize;
+            let json = read_len_bytes(raw, &mut off)?;
+            let mut v: crate::bft::BftVote = serde_json::from_slice(&json)?;
+            restore_validator_sig_raw(&mut v.sig, raw, &mut off)?;
+            ensure!(off == raw.len(), "trailing bytes on PT_TAG_BFT_VOTE");
+            Ok(P2pMessage::BftVote(v))
+        }
+        PT_TAG_BFT_QC => {
+            let mut off = 1usize;
+            let json = read_len_bytes(raw, &mut off)?;
+            let mut qc: crate::bft::QuorumCertificate = serde_json::from_slice(&json)?;
+            for s in &mut qc.signatures {
+                restore_validator_sig_raw(s, raw, &mut off)?;
+            }
+            ensure!(off == raw.len(), "trailing bytes on PT_TAG_BFT_QC");
+            Ok(P2pMessage::BftQc(qc))
+        }
+        PT_TAG_BFT_TC => {
+            let mut off = 1usize;
+            let json = read_len_bytes(raw, &mut off)?;
+            let mut tc: crate::bft::TimeoutCertificate = serde_json::from_slice(&json)?;
+            for v in &mut tc.votes {
+                restore_validator_sig_raw(&mut v.sig, raw, &mut off)?;
+            }
+            ensure!(off == raw.len(), "trailing bytes on PT_TAG_BFT_TC");
+            Ok(P2pMessage::BftTimeoutCert(tc))
         }
         other => bail!("unknown P2P plaintext envelope tag 0x{other:02x}"),
     }
@@ -2819,12 +2935,14 @@ async fn dispatch_inbound_message(
             }
             let is_first = inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key);
             if is_first || is_timeout {
+                let is_direct_from_voter = peer_id == v.sig.validator;
                 if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                     let _ = tx.try_send(BftInboundMsg::Vote(v.clone()));
                 }
-                // Only mesh-rebroadcast on first sight; repeat timeout votes are delivered locally
-                // without echoing forever across all validator links.
-                if is_first {
+                // Only mesh-rebroadcast on first sight, and skip redundant O(N^2) rebroadcasts
+                // when received directly from the voter in a full validator mesh (`val_peers >= 4`).
+                let val_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed);
+                if is_first && !(is_direct_from_voter && val_peers >= 4) {
                     inner.broadcast_msg(P2pMessage::BftVote(v), true, Some(peer_id));
                 }
             }
@@ -2836,7 +2954,12 @@ async fn dispatch_inbound_message(
             if qc.height <= inner.node.finalized_height() {
                 return false;
             }
-            let dedup_key = qc.qc_hash();
+            // Key by signer-subset-independent `(statement_hash, round)` so different 7-of-10
+            // signature subsets for the same phase don't flood the mesh 10x.
+            let mut phase_buf = [0u8; 36];
+            phase_buf[..32].copy_from_slice(&qc.statement_hash());
+            phase_buf[32..36].copy_from_slice(&qc.round.to_le_bytes());
+            let dedup_key = sha3_256(&phase_buf);
             if !inner.allow_bft_liveness_rebroadcast(dedup_key) {
                 return false;
             }
@@ -2849,7 +2972,8 @@ async fn dispatch_inbound_message(
             if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                 let _ = tx.try_send(BftInboundMsg::Qc(qc.clone()));
             }
-            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+            let val_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed);
+            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) && val_peers < 4 {
                 inner.broadcast_msg(P2pMessage::BftQc(qc), true, Some(peer_id));
             }
         }
@@ -2875,7 +2999,8 @@ async fn dispatch_inbound_message(
             if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                 let _ = tx.try_send(BftInboundMsg::TimeoutCert(tc.clone()));
             }
-            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+            let val_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed);
+            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) && val_peers < 4 {
                 inner.broadcast_msg(P2pMessage::BftTimeoutCert(tc), true, Some(peer_id));
             }
         }
@@ -3648,6 +3773,76 @@ mod tests {
                 assert!(got.verify_sender());
             }
             _ => panic!("expected P2pMessage::BftProposal"),
+        }
+
+        // 3. PT_TAG_BFT_VOTE (0x07), PT_TAG_BFT_QC (0x08), PT_TAG_BFT_TC (0x09) >3x shrinkage
+        let vote = crate::bft::BftVote::sign(
+            431402,
+            [7u8; 32],
+            13,
+            895,
+            0,
+            BftVoteType::Commit,
+            [9u8; 32],
+            1_798_388_000_000,
+            fort_state::StateRoots::default(),
+            [8u8; 32],
+            None,
+            &kp,
+        )
+        .unwrap();
+        let v_msg = P2pMessage::BftVote(vote.clone());
+        let v_leg = encode_plaintext_message(&v_msg, 0).unwrap();
+        let v_bin = encode_plaintext_message(&v_msg, P2P_WIRE_CAP_BINARY_BFT_TX).unwrap();
+        assert_eq!(v_bin[0], PT_TAG_BFT_VOTE);
+        assert!(v_leg.len() > v_bin.len() * 3, "BftVote shrinkage: {} vs {}", v_leg.len(), v_bin.len());
+        match decode_plaintext_inner(&v_bin).unwrap() {
+            P2pMessage::BftVote(got) => assert_eq!(got, vote),
+            _ => panic!("expected BftVote"),
+        }
+
+        let qc = crate::bft::QuorumCertificate::from_votes(&[vote.clone()]).unwrap();
+        let qc_msg = P2pMessage::BftQc(qc.clone());
+        let qc_leg = encode_plaintext_message(&qc_msg, 0).unwrap();
+        let qc_bin = encode_plaintext_message(&qc_msg, P2P_WIRE_CAP_BINARY_BFT_TX).unwrap();
+        assert_eq!(qc_bin[0], PT_TAG_BFT_QC);
+        assert!(qc_leg.len() > qc_bin.len() * 3, "BftQc shrinkage: {} vs {}", qc_leg.len(), qc_bin.len());
+        match decode_plaintext_inner(&qc_bin).unwrap() {
+            P2pMessage::BftQc(got) => assert_eq!(got, qc),
+            _ => panic!("expected BftQc"),
+        }
+
+        let tvote = crate::bft::BftVote::sign(
+            431402,
+            [7u8; 32],
+            13,
+            895,
+            1,
+            BftVoteType::Timeout,
+            [0u8; 32],
+            0,
+            fort_state::StateRoots::default(),
+            [0u8; 32],
+            Some(0),
+            &kp,
+        )
+        .unwrap();
+        let tc = crate::bft::TimeoutCertificate {
+            chain_id: 431402,
+            genesis_hash: [7u8; 32],
+            protocol_version: 13,
+            height: 895,
+            round: 1,
+            votes: vec![tvote],
+        };
+        let tc_msg = P2pMessage::BftTimeoutCert(tc.clone());
+        let tc_leg = encode_plaintext_message(&tc_msg, 0).unwrap();
+        let tc_bin = encode_plaintext_message(&tc_msg, P2P_WIRE_CAP_BINARY_BFT_TX).unwrap();
+        assert_eq!(tc_bin[0], PT_TAG_BFT_TC);
+        assert!(tc_leg.len() > tc_bin.len() * 3, "BftTimeoutCert shrinkage: {} vs {}", tc_leg.len(), tc_bin.len());
+        match decode_plaintext_inner(&tc_bin).unwrap() {
+            P2pMessage::BftTimeoutCert(got) => assert_eq!(got, tc),
+            _ => panic!("expected BftTimeoutCert"),
         }
     }
 }

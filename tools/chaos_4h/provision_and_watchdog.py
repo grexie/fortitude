@@ -191,7 +191,7 @@ def build_node_userdata(
     # 256 MiB FORTSS01 JSON snapshot ceiling).
     node_role_arg = "full"
     consensus_arg = "--consensus bft --signal-upgrade 13" if role == "validator" else "--consensus bft"
-    adv_arg = f'--p2p-advertise "{p2p_advertise}" \\' if p2p_advertise else ""
+    adv_line = f'  --p2p-advertise "{p2p_advertise}" \\\n' if p2p_advertise else ""
     genesis_args = (
         f"--genesis-bulk-accounts {bulk_accounts} \\\n"
         f"  --genesis-bulk-amount {DEFAULT_AMOUNT_ATOMIC} \\\n"
@@ -228,8 +228,7 @@ ExecStart=/usr/bin/docker run --name fort-node --network host \\
   --bind 0.0.0.0:8545 \\
   --sync-bind 0.0.0.0:9090 \\
   --p2p-bind 0.0.0.0:9665 \\
-  {adv_arg}
-  --p2p-peers "{peers_csv}" \\
+{adv_line}  --p2p-peers "{peers_csv}" \\
   --metrics-bind 0.0.0.0:9100 \\
   --db /data/fort.db \\
   --slot-ms 1000 \\
