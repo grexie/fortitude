@@ -205,6 +205,7 @@ pub struct VmExecutionResult {
 pub struct FortVm {
     engine: SolidEngine,
     supervisor: Supervisor,
+    supervisor_v13: Supervisor,
     host_ext: FortHostExtension,
     slot_storage: bool,
     v8_features: bool,
@@ -257,15 +258,25 @@ impl FortVm {
             .context("failed to initialize solid-core Chain Mode engine")?;
         let supervisor =
             Supervisor::new_chain(engine.clone()).context("failed to create Chain Mode supervisor")?;
+        let supervisor_v13 = Supervisor::new_chain(engine.clone())
+            .context("failed to create Chain Mode V13 supervisor")?;
         let host_ext = FortHostExtension {
+            state_fuel: state_fuel.clone(),
+            pq_fuel: pq_fuel.clone(),
+            v13_l3_composability: false,
+        };
+        let host_ext_v13 = FortHostExtension {
             state_fuel,
             pq_fuel,
+            v13_l3_composability: true,
         };
         supervisor.add_extension(Arc::new(host_ext.clone()));
+        supervisor_v13.add_extension(Arc::new(host_ext_v13));
 
         Ok(Self {
             engine,
             supervisor,
+            supervisor_v13,
             host_ext,
             slot_storage: false,
             v8_features: false,
@@ -453,8 +464,12 @@ impl FortVm {
                 .context("failed to deserialize .cwasm artifact")?
         };
 
-        let mut linker = self
-            .supervisor
+        let active_supervisor = if self.v13_l3_composability {
+            &self.supervisor_v13
+        } else {
+            &self.supervisor
+        };
+        let mut linker = active_supervisor
             .build_chain_linker()
             .context("failed to build zero-ambient-authority chain linker")?;
         let ty = hot_component.component_type();

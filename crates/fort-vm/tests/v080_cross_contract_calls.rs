@@ -703,7 +703,10 @@ async fn v13_restricted_multi_scope_and_v12_gating() {
     payload.extend_from_slice(&0u128.to_le_bytes());
     payload.push(0x01);
     payload.extend_from_slice(b"v12");
-    let res_v12 = vm_v12
+    // Under Protocol V12, `call-contract` / `static-call` are not registered on the
+    // `solid:chain-ctx/context@0.1.0` linker so V13 components fail pre-instantiation identically
+    // to `v0.7.6` (preserving byte-for-byte historical Chain 4314 V12 replay compatibility!).
+    let err_v12 = vm_v12
         .execute_contract(
             code_hash,
             &comp,
@@ -715,14 +718,12 @@ async fn v13_restricted_multi_scope_and_v12_gating() {
             0,
         )
         .await
-        .unwrap();
-    match res_v12.status {
-        VmStatus::Trapped(msg) => assert!(
-            msg.contains("Protocol V13"),
-            "expected Protocol V13 trap on V12, got {msg}"
-        ),
-        other => panic!("expected fail-closed Trapped on V12, got {other:?}"),
-    }
+        .expect_err("V12 linker must reject components importing V13 call-contract/static-call");
+    let msg_v12 = err_v12.to_string();
+    assert!(
+        msg_v12.contains("pre-instantiate") && msg_v12.contains("solid:chain-ctx/context@0.1.0"),
+        "expected v0.7.6-parity pre-instantiation error on V12, got {msg_v12}"
+    );
 
     // 2. RestrictedMulti without addr_b in call_targets rejects call-contract!
     let mut reads = BTreeMap::new();

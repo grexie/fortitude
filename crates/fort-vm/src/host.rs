@@ -89,6 +89,10 @@ pub struct ContractCallState {
 pub struct FortHostExtension {
     pub state_fuel: StateFuelSchedule,
     pub pq_fuel: PqFuelSchedule,
+    /// When `true` (Protocol V13+), registers `FIP-114` Level 3 `call-contract` and `static-call`
+    /// on `solid:chain-ctx/context@0.1.0`. Kept `false` for `V1..=V12` so historical pre-V13
+    /// deployment pre-instantiation matches `v0.7.6` byte-for-byte!
+    pub v13_l3_composability: bool,
 }
 
 impl Default for FortHostExtension {
@@ -96,6 +100,7 @@ impl Default for FortHostExtension {
         Self {
             state_fuel: StateFuelSchedule::default(),
             pq_fuel: PqFuelSchedule::default(),
+            v13_l3_composability: false,
         }
     }
 }
@@ -1224,6 +1229,7 @@ impl HostExtension for FortHostExtension {
                 },
             )?;
 
+            if self.v13_l3_composability {
             // Protocol V13 (FIP-114 Level 3): Mutable cross-contract call with optional Mode A value forwarding.
             let pf = self.pq_fuel.clone();
             inst.func_wrap_async(
@@ -1651,6 +1657,7 @@ impl HostExtension for FortHostExtension {
                     })
                 },
             )?;
+            }
         }
 
         Ok(())
