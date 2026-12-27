@@ -710,14 +710,30 @@ impl FortNode {
         }
     }
 
-    /// Readiness is local routing state, independent of the block production rate.
+    /// Readiness is local routing state, independent of the block production rate (`[NEW-O1]`):
+    /// allows a 45s quorum observation grace window and up to 2 newly finalized blocks in flight
+    /// so transient P2P jitter or concurrent block commits never flap `/readyz` to 503.
     fn observed_tip(&self) -> Option<(u64, StateRoots)> {
         let h = self.history.read().unwrap();
         let (when, height, hash, roots) = h.quorum_observation.as_ref()?;
-        (when.elapsed() < std::time::Duration::from_secs(15)
-            && *height == h.latest_height && *height == h.finalized_height
-            && *hash == h.last_block_hash && *hash == h.finalized_block_hash
-            && h.history_synced_floor <= 1).then(|| (*height, roots.clone()))
+        let fresh_enough = when.elapsed() < std::time::Duration::from_secs(45);
+        let tip_aligned = (*height == h.latest_height
+            && *height == h.finalized_height
+            && *hash == h.last_block_hash
+            && *hash == h.finalized_block_hash)
+            || (h.finalized_height >= *height
+                && h.finalized_height.saturating_sub(*height) <= 2
+                && h.latest_height == h.finalized_height
+                && h.last_block_hash == h.finalized_block_hash);
+        if !(fresh_enough && tip_aligned && h.history_synced_floor <= 1) {
+            return None;
+        }
+        let tip_roots = if h.finalized_height == *height {
+            roots.clone()
+        } else {
+            self.provider.state_roots().unwrap_or_else(|_| roots.clone())
+        };
+        Some((h.finalized_height, tip_roots))
     }
 
     pub fn rpc_ready(&self) -> bool {
@@ -1917,6 +1933,12 @@ impl FortNode {
             };
             self.resolve_signaling_activations(expected_height, &recent, &votes, &mut next_activated);
         }
+        // Hardcoded permanent non-downgrade floor: once Protocol V13 has been achieved,
+        // NEVER accept or validate any block/proposal downgrading below V13 under any circumstances!
+        crate::upgrade::ProtocolSchedule::enforce_v13_no_downgrade(
+            self.provider.get_chain_meta()?.active_protocol_version,
+            block.header.protocol_version,
+        )?;
         self.config
             .protocol_schedule
             .validate_header_version(&block.header, &next_activated)?;
@@ -2025,6 +2047,38 @@ impl FortNode {
                 "pre-V11 delta block {expected_height} cannot carry FIP-104 supply_root"
             );
         }
+        if active_params.protocol_version < crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            ensure!(
+                block.header.batch_seal_root.is_none()
+                    && block.header.beacon_root.is_none()
+                    && block.header.storage_root.is_none()
+                    && block.header.archive_manifest_root.is_none(),
+                "pre-V13 delta block {expected_height} cannot carry V13 header commitments"
+            );
+        } else {
+            let expected_beacon_root = crate::beacon::BeaconEngine::new(
+                self.provider.clone(),
+                self.config.genesis_hash,
+            )
+            .beacon_root()?;
+            let expected_storage_root = crate::epoch::EpochEngine::new(
+                self.provider.clone(),
+                crate::epoch::EpochConfig {
+                    chain_id: self.config.chain_id,
+                    ..Default::default()
+                },
+            )
+            .storage_root()?;
+            let expected_archive_root =
+                crate::archive_service::ArchiveService::new(self.provider.clone())
+                    .archive_manifest_root()?;
+            ensure!(
+                block.header.beacon_root == Some(expected_beacon_root)
+                    && block.header.storage_root == Some(expected_storage_root)
+                    && block.header.archive_manifest_root == Some(expected_archive_root),
+                "V13 delta block {expected_height} beacon/storage/archive header roots mismatch"
+            );
+        }
 
         // Complete structural, count, gas, and root validation (`[NODE-H01]`)
         if block.txs.len() != block.witnesses.len() || block.txs.len() != block.receipts.len() {
@@ -2076,10 +2130,39 @@ impl FortNode {
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
         let allow_shielded = self.config.allow_shielded;
 
-        // Reject unverified `batch_seal` until V9 header commitment + consensus Proof Network block aggregation activates (`[NODE-H01]`).
-        if block.batch_seal.is_some() {
-            bail!(
-                "delta block {expected_height} attached unverified batch_seal (rejected until header commitment activation)"
+        // Verify V13 Proof Network `batch_seal` cold against header commitment + registered descriptor,
+        // stage its state mutations for atomic commit, and reject any `batch_seal` on pre-V13 blocks (`[NODE-H01]`).
+        let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
+        if let Some(ref seal) = block.batch_seal {
+            if active_params.protocol_version < crate::upgrade::PROTOCOL_VERSION_V13_080
+                || !active_params.allow_storage_consensus
+            {
+                bail!(
+                    "delta block {expected_height} attached unverified batch_seal (rejected before V13 activation)"
+                );
+            }
+            let expected_root = crate::prover_network::compute_batch_seal_root(seal);
+            ensure!(
+                block.header.batch_seal_root == Some(expected_root),
+                "delta block {expected_height} batch_seal_root mismatch"
+            );
+            let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
+            let (batch_id, weight) = pne.verify_block_seal(
+                self.config.chain_id,
+                self.config.genesis_hash,
+                block.header.height,
+                block.header.parent_hash,
+                &block.txs,
+                seal,
+            )?;
+            let escrow_added = crate::economics::PROVER_FEE_PER_WEIGHT
+                .saturating_mul(u128::from(weight));
+            let (_, sbatch) = pne.stage_verified_seal_batch(batch_id, seal, weight, escrow_added)?;
+            staged_seal_batch = Some(sbatch);
+        } else if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            ensure!(
+                block.header.batch_seal_root.is_none(),
+                "delta block {expected_height} sets batch_seal_root without attached batch_seal"
             );
         }
 
@@ -2253,6 +2336,11 @@ impl FortNode {
                     .filter_map(|r| serde_json::to_string(r).ok().map(|j| (r.tx_hash, j)))
                     .collect();
                 batch.block_record = Some((block.header.height, blk_json, rcpt_pairs));
+            }
+        }
+        if let Some(sbatch) = staged_seal_batch {
+            for (k, v) in sbatch.storage {
+                batch.storage.insert(k, v);
             }
         }
         self.provider.commit_batch(batch)?;
@@ -2478,6 +2566,74 @@ impl FortNode {
         Ok((note, before_len, roots))
     }
 
+    /// Deterministically derives the `index`-th bulk genesis shielded account `(ShieldedNote, master_seed, commitment)`
+    /// for high-scale stress/chaos testnets (e.g. 250,000 individual accounts × 10 FORT).
+    pub fn derive_bulk_genesis_account(
+        chain_id: u64,
+        bulk_seed: &[u8; 32],
+        index: u32,
+        amount: u128,
+    ) -> (ShieldedNote, [u8; 32], [u8; 32]) {
+        let mut m_in = Vec::with_capacity(72);
+        m_in.extend_from_slice(b"fort:genesis:bulk:acct:v1:");
+        m_in.extend_from_slice(&chain_id.to_le_bytes());
+        m_in.extend_from_slice(bulk_seed);
+        m_in.extend_from_slice(&index.to_le_bytes());
+        let master_seed = fort_crypto::sha3_256(&m_in);
+        let spend_key_bytes = fort_crypto::shake256_xof(&master_seed, 32);
+        let spend_key: [u8; 32] = spend_key_bytes.try_into().unwrap();
+        let owner_spend_pk = fort_crypto::derive_spend_pk(&spend_key);
+
+        let mut b_in = Vec::with_capacity(72);
+        b_in.extend_from_slice(b"fort:genesis:bulk:blind:v1:");
+        b_in.extend_from_slice(&chain_id.to_le_bytes());
+        b_in.extend_from_slice(bulk_seed);
+        b_in.extend_from_slice(&index.to_le_bytes());
+        let blinding = fort_crypto::sha3_256(&b_in);
+
+        let note = ShieldedNote {
+            value: amount,
+            stealth_pk_hash: owner_spend_pk,
+            asset_id: NATIVE_FORT_ASSET_ID,
+            blinding,
+            memo: Vec::new(),
+            shared_secret: [0u8; 32],
+        };
+        let cm = note.commitment();
+        (note, master_seed, cm)
+    }
+
+    /// Deterministically seeds `count` individual shielded genesis accounts (each with `amount_per_account`
+    /// atomic FORT) in a SINGLE atomic `StateWriteBatch` using Rayon parallel derivation + `append_bulk`.
+    pub fn seed_genesis_bulk_shielded_accounts(
+        &self,
+        count: u32,
+        amount_per_account: u128,
+        bulk_seed: [u8; 32],
+    ) -> Result<StateRoots> {
+        use rayon::prelude::*;
+        let chain_id = self.config.chain_id;
+        let entries: Vec<([u8; 32], EncryptedNote)> = (0..count)
+            .into_par_iter()
+            .map(|i| {
+                let (_note, _seed, cm) =
+                    Self::derive_bulk_genesis_account(chain_id, &bulk_seed, i, amount_per_account);
+                let enc = EncryptedNote {
+                    kem_ciphertext: Vec::new(),
+                    ephemeral_tag: [cm[0], cm[1], cm[2], cm[3]],
+                    ciphertext: Vec::new(),
+                    mac: cm,
+                };
+                (cm, enc)
+            })
+            .collect();
+        let mut batch = StateWriteBatch::default();
+        batch.new_notes = entries;
+        let roots = self.provider.commit_batch(batch)?;
+        self.history.write().unwrap().cached_checkpoint = None;
+        Ok(roots)
+    }
+
     /// Credits a genesis transparent account (for validator/bootstrap/testing).
     pub fn credit_genesis_account(&self, addr: Address, amount: u128) -> Result<StateRoots> {
         let mut acct = self.provider.get_account(&addr)?.unwrap_or_default();
@@ -2543,7 +2699,18 @@ impl FortNode {
                     }
                 }
                 TxKind::Shielded(_) => {}
+                TxKind::System(_) => {
+                    if !active_params.allow_storage_consensus {
+                        return Err(anyhow!(
+                            "TxKind::System is disabled before Protocol V13 activation"
+                        ));
+                    }
+                }
             }
+        } else if matches!(tx.body.kind, TxKind::System(_)) && !active_params.allow_storage_consensus {
+            return Err(anyhow!(
+                "TxKind::System is disabled before Protocol V13 activation"
+            ));
         }
         active_params.check_deployment(&tx.body.kind)?;
         let gas_cap = active_params.max_tx_gas.min(MAX_TX_GAS);
@@ -2572,6 +2739,36 @@ impl FortNode {
 
         let allow_shielded = self.config.allow_shielded;
         match &tx.body.kind {
+            TxKind::System(sys) => {
+                if tx.body.gas_price != 0 {
+                    return Err(anyhow!("TxKind::System must have gas_price == 0"));
+                }
+                match &tx.witness {
+                    crate::types::TxWitness::PqSig {
+                        sig_alg,
+                        pubkey,
+                        signature,
+                    } => {
+                        if *sig_alg != fort_crypto::SigAlg::MlDsa65 {
+                            return Err(anyhow!("TxKind::System requires ML-DSA-65 signature"));
+                        }
+                        if Address::from_pubkey(pubkey) != sys.sender {
+                            return Err(anyhow!(
+                                "TxKind::System sender does not match ML-DSA-65 pubkey"
+                            ));
+                        }
+                        if !fort_crypto::verify_signature(
+                            *sig_alg,
+                            pubkey,
+                            &tx.body.tx_hash(),
+                            signature,
+                        ) {
+                            return Err(anyhow!("invalid ML-DSA-65 signature on TxKind::System"));
+                        }
+                    }
+                    _ => return Err(anyhow!("TxKind::System requires PqSig witness")),
+                }
+            }
             TxKind::Public(p) => {
                 let base_fee = self.base_fee_for(p.to);
                 if tx.body.gas_price < base_fee {
@@ -3302,6 +3499,7 @@ impl FortNode {
                                 s.disclosed_value.unwrap_or(0) > 0
                                     && !active_params.allow_fip115_custody
                             }
+                            TxKind::System(_) => !active_params.allow_storage_consensus,
                         };
                         if prohibited {
                             mp.seen_hashes.remove(&tx.tx_hash());
@@ -3465,6 +3663,45 @@ impl FortNode {
             evidence_root: None,
             committee_root: None,
             supply_root: hdr_supply_root,
+            batch_seal_root: None,
+            beacon_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+                Some(
+                    crate::beacon::BeaconEngine::new(
+                        self.provider.clone(),
+                        self.config.genesis_hash,
+                    )
+                    .beacon_root()
+                    .unwrap_or([0u8; 32]),
+                )
+            } else {
+                None
+            },
+            storage_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+                Some(
+                    crate::epoch::EpochEngine::new(
+                        self.provider.clone(),
+                        crate::epoch::EpochConfig {
+                            chain_id: self.config.chain_id,
+                            ..Default::default()
+                        },
+                    )
+                    .storage_root()
+                    .unwrap_or([0u8; 32]),
+                )
+            } else {
+                None
+            },
+            archive_manifest_root: if active_params.protocol_version
+                >= crate::upgrade::PROTOCOL_VERSION_V13_080
+            {
+                Some(
+                    crate::archive_service::ArchiveService::new(self.provider.clone())
+                        .archive_manifest_root()
+                        .unwrap_or([0u8; 32]),
+                )
+            } else {
+                None
+            },
         };
         let digest = header.signing_digest();
         header.proposer_sig = self.config.validator_key.sign(&digest)?;
@@ -3694,6 +3931,7 @@ impl FortNode {
                                 s.disclosed_value.unwrap_or(0) > 0
                                     && !active_params.allow_fip115_custody
                             }
+                            TxKind::System(_) => !active_params.allow_storage_consensus,
                         };
                         if prohibited {
                             continue;
@@ -3868,6 +4106,45 @@ impl FortNode {
             evidence_root: hdr_ev_root,
             committee_root: hdr_comm_root,
             supply_root: hdr_supply_root,
+            batch_seal_root: None,
+            beacon_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+                Some(
+                    crate::beacon::BeaconEngine::new(
+                        self.provider.clone(),
+                        self.config.genesis_hash,
+                    )
+                    .beacon_root()
+                    .unwrap_or([0u8; 32]),
+                )
+            } else {
+                None
+            },
+            storage_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+                Some(
+                    crate::epoch::EpochEngine::new(
+                        self.provider.clone(),
+                        crate::epoch::EpochConfig {
+                            chain_id: self.config.chain_id,
+                            ..Default::default()
+                        },
+                    )
+                    .storage_root()
+                    .unwrap_or([0u8; 32]),
+                )
+            } else {
+                None
+            },
+            archive_manifest_root: if active_params.protocol_version
+                >= crate::upgrade::PROTOCOL_VERSION_V13_080
+            {
+                Some(
+                    crate::archive_service::ArchiveService::new(self.provider.clone())
+                        .archive_manifest_root()
+                        .unwrap_or([0u8; 32]),
+                )
+            } else {
+                None
+            },
         };
         let digest = header.signing_digest();
         header.proposer_sig = self.config.validator_key.sign(&digest)?;
@@ -4015,6 +4292,12 @@ impl FortNode {
             &votes,
             &mut next_activated,
         );
+        // Hardcoded permanent non-downgrade floor: once Protocol V13 has been achieved,
+        // NEVER accept or validate any block/proposal downgrading below V13 under any circumstances!
+        crate::upgrade::ProtocolSchedule::enforce_v13_no_downgrade(
+            self.provider.get_chain_meta()?.active_protocol_version,
+            block.header.protocol_version,
+        )?;
         self.config
             .protocol_schedule
             .validate_header_version(&block.header, &next_activated)?;
@@ -4106,6 +4389,38 @@ impl FortNode {
                 "pre-V11 proposal at height {expected_height} cannot carry FIP-104 supply_root"
             );
         }
+        if active_params.protocol_version < crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            ensure!(
+                block.header.batch_seal_root.is_none()
+                    && block.header.beacon_root.is_none()
+                    && block.header.storage_root.is_none()
+                    && block.header.archive_manifest_root.is_none(),
+                "pre-V13 proposal at height {expected_height} cannot carry V13 header commitments"
+            );
+        } else {
+            let expected_beacon_root = crate::beacon::BeaconEngine::new(
+                self.provider.clone(),
+                self.config.genesis_hash,
+            )
+            .beacon_root()?;
+            let expected_storage_root = crate::epoch::EpochEngine::new(
+                self.provider.clone(),
+                crate::epoch::EpochConfig {
+                    chain_id: self.config.chain_id,
+                    ..Default::default()
+                },
+            )
+            .storage_root()?;
+            let expected_archive_root =
+                crate::archive_service::ArchiveService::new(self.provider.clone())
+                    .archive_manifest_root()?;
+            ensure!(
+                block.header.beacon_root == Some(expected_beacon_root)
+                    && block.header.storage_root == Some(expected_storage_root)
+                    && block.header.archive_manifest_root == Some(expected_archive_root),
+                "V13 proposal at height {expected_height} beacon/storage/archive header roots mismatch"
+            );
+        }
 
         ensure!(
             block.txs.len() == block.witnesses.len() && block.txs.len() == block.receipts.len(),
@@ -4126,10 +4441,37 @@ impl FortNode {
             total_declared_gas <= active_params.max_block_gas,
             "proposal declared gas exceeds max_block_gas"
         );
-        ensure!(
-            block.batch_seal.is_none(),
-            "proposal carries unverified batch_seal before V12 activation"
-        );
+        let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
+        if let Some(ref seal) = block.batch_seal {
+            ensure!(
+                active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080
+                    && active_params.allow_storage_consensus,
+                "proposal carries unverified batch_seal before V13 activation"
+            );
+            let expected_root = crate::prover_network::compute_batch_seal_root(seal);
+            ensure!(
+                block.header.batch_seal_root == Some(expected_root),
+                "proposal batch_seal_root mismatch at height {expected_height}"
+            );
+            let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
+            let (batch_id, weight) = pne.verify_block_seal(
+                self.config.chain_id,
+                self.config.genesis_hash,
+                block.header.height,
+                block.header.parent_hash,
+                &block.txs,
+                seal,
+            )?;
+            let escrow_added = crate::economics::PROVER_FEE_PER_WEIGHT
+                .saturating_mul(u128::from(weight));
+            let (_, sbatch) = pne.stage_verified_seal_batch(batch_id, seal, weight, escrow_added)?;
+            staged_seal_batch = Some(sbatch);
+        } else if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            ensure!(
+                block.header.batch_seal_root.is_none(),
+                "proposal sets batch_seal_root without attached batch_seal at height {expected_height}"
+            );
+        }
 
         let envs: Vec<TxEnvelope> = block
             .txs
@@ -4258,6 +4600,11 @@ impl FortNode {
             last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
             supply_snapshot: next_supply_state,
         };
+        if let Some(sbatch) = staged_seal_batch {
+            for (k, v) in sbatch.storage {
+                batch.storage.insert(k, v);
+            }
+        }
         batch.meta = Some(next_meta);
         let manifest_hash = self
             .provider
@@ -4530,9 +4877,37 @@ impl FortNode {
                 active_params.max_block_gas
             );
         }
-        if block.batch_seal.is_some() {
-            bail!(
-                "replay rejected block {} with unverified batch_seal",
+        if let Some(ref seal) = block.batch_seal {
+            if active_params.protocol_version < crate::upgrade::PROTOCOL_VERSION_V13_080
+                || !active_params.allow_storage_consensus
+            {
+                bail!(
+                    "replay rejected block {} with unverified batch_seal before V13",
+                    block.header.height
+                );
+            }
+            let expected_root = crate::prover_network::compute_batch_seal_root(seal);
+            ensure!(
+                block.header.batch_seal_root == Some(expected_root),
+                "replay block {} batch_seal_root mismatch",
+                block.header.height
+            );
+            let pne = crate::prover_network::ProverNetworkEngine::new(provider.clone());
+            let (batch_id, weight) = pne.verify_block_seal(
+                block.header.chain_id,
+                genesis_hash,
+                block.header.height,
+                block.header.parent_hash,
+                &block.txs,
+                seal,
+            )?;
+            let escrow_added = crate::economics::PROVER_FEE_PER_WEIGHT
+                .saturating_mul(u128::from(weight));
+            let _ = pne.record_verified_seal(batch_id, seal, weight, escrow_added)?;
+        } else if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            ensure!(
+                block.header.batch_seal_root.is_none(),
+                "replay block {} sets batch_seal_root without attached batch_seal",
                 block.header.height
             );
         }
@@ -4745,6 +5120,8 @@ fn tx_mempool_priority(tx: &TxEnvelope, fixed_resource_fees: bool) -> (u128, u12
             }
         }
         TxKind::Public(_) => (tx.body.gas_price, tx.body.gas_price),
+        // Fee-free `TxKind::System` gets bounded low priority (never u128::MAX censorship over paying users!).
+        TxKind::System(_) => (1, 0),
     }
 }
 

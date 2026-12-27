@@ -132,7 +132,7 @@ pub fn compile_contract_circuits(contract: &ContractDecl) -> Result<Vec<Compiled
         }
     }
     if let Some(ref fb) = contract.fallback {
-        if contains_circuit_block(&fb.body) {
+        if fb.body.as_deref().is_some_and(contains_circuit_block) {
             bail!(
                 "fallback() in `{}` cannot contain a `circuit {{ ... }}` block",
                 contract.name
@@ -148,7 +148,7 @@ pub fn compile_contract_circuits(contract: &ContractDecl) -> Result<Vec<Compiled
     for f in &contract.functions {
         if !f.sig.is_shielded {
             // Non-shielded functions MUST NOT contain `circuit { ... }` blocks.
-            if contains_circuit_block(&f.body) {
+            if f.body.as_deref().is_some_and(contains_circuit_block) {
                 bail!(
                     "function `{}` contains a `circuit {{ ... }}` block but is not marked `shielded`",
                     f.sig.name
@@ -1108,7 +1108,8 @@ fn compile_shielded_function(
     state_names: &HashSet<&str>,
 ) -> Result<CompiledForlicaCircuit> {
     let mut circuit_blocks: Vec<&[Stmt]> = Vec::new();
-    for s in &f.body {
+    let body = f.body.as_deref().unwrap_or(&[]);
+    for s in body {
         match s {
             Stmt::CircuitBlock(stmts) => circuit_blocks.push(stmts),
             // `[AUDIT-H03]`: forbid `circuit { ... }` nested inside control-flow statements!

@@ -5,12 +5,12 @@ Fortitude `v0.7.6` runs multi-operator post-quantum BFT consensus (**Protocol V1
 
 Official multi-arch Docker image (`linux/amd64` + `linux/arm64`):
 ```bash
-docker pull ghcr.io/grexie/fortitude:v0.7.6
+docker pull ghcr.io/grexie/fortitude:v0.8.0
 ```
 
 - **Public Chain `4314` P2P DNS Seeds (ML-KEM-768 + ML-DSA-65 encrypted TCP):**
-  - `seed1.fortitude.grexie.com:9665`
-  - `seed.testnet.fortitude.grexie.com:9665`
+  - `seed1.testnet-maranaia.fortitude.grexie.com:9665`
+  - `seed.testnet-maranaia.fortitude.grexie.com:9665`
 - **CPU:** 2+ vCPU (`arm64` Graviton / Apple Silicon or `x86_64` AVX2/AVX-512; 4+ vCPU recommended for multi-tenant RPC)
 - **RAM:** 1 GiB minimum (2-4 GiB recommended for RPC/archive nodes)
 - **Disk:** 20+ GiB SSD for SQLite ledger + `<db>.signer.json` anti-equivocation WAL
@@ -37,7 +37,7 @@ Prospective external validators who are not yet in `FORT_TRUSTED_VALIDATORS` can
 fort node --role observer --consensus bft --chain-id 4314 \
   --db /var/lib/fortitude/observer.sqlite \
   --p2p-bind 0.0.0.0:9665 \
-  --p2p-seeds seed1.fortitude.grexie.com:9665,seed.testnet.fortitude.grexie.com:9665 \
+  --p2p-seeds seed1.testnet-maranaia.fortitude.grexie.com:9665,seed.testnet-maranaia.fortitude.grexie.com:9665 \
   --metrics-bind 127.0.0.1:9100 \
   --trusted-validators "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3,fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa,fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk,fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd"
 ```
@@ -78,7 +78,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fort-validator
 - Always stop validators with `SIGTERM` (`systemctl stop fort-validator` or `docker stop -t 30`), allowing `fort` to cleanly stop consensus signing first and release `<db>.signer.lease.json` last.
 
 ## 6. Onboarding External Validators (`4 → 7–10+` Multi-Operator Ceremony)
-In `v0.7.x` (`Protocol V12`), `FORT_TRUSTED_VALIDATORS` is a pinned genesis committee (dynamic storage-weighted committee admission lands in `v0.8.0` / Protocol V13 `FIP-102` + `FIP-109`). Validators should set `FORT_SIGNAL_UPGRADE=12` (and optionally `FORT_PROPOSER_SHIELDED_SEED_HEX=<64-hex-seed>` to receive shielded proposer priority tips rather than burning them):
+In `v0.7.x` (`Protocol V12`), `FORT_TRUSTED_VALIDATORS` is a pinned genesis committee (dynamic storage-weighted committee admission lands in `v0.8.0` / Protocol V13 `FIP-102` + `FIP-109`). Validators should set `FORT_SIGNAL_UPGRADE=13` (and optionally `FORT_PROPOSER_SHIELDED_SEED_HEX=<64-hex-seed>` to receive shielded proposer priority tips rather than burning them):
 
 - **Joining live Chain `4314` today as a verifying RPC / archive follower (`--role rpc`):** Pin `FORT_TRUSTED_VALIDATORS` to the active 4-validator multi-AZ roster:
   ```text
@@ -106,11 +106,11 @@ Scrape `http://127.0.0.1:9100/metrics` with Prometheus using the ready-to-use co
 For multi-day live soak observation across public RPCs and internal/tunneled Prometheus endpoints:
 ```bash
 # Quick health check against live Chain 4314 RPC:
-python3 tools/soak_monitor.py --rpc https://rpc.testnet.fortitude.grexie.com --once
+python3 tools/soak_monitor.py --rpc https://rpc.testnet-maranaia.fortitude.grexie.com --once
 
 # 72-hour soak logging JSONL telemetry every 30s:
 python3 tools/soak_monitor.py \
-  --rpc https://rpc.testnet.fortitude.grexie.com \
+  --rpc https://rpc.testnet-maranaia.fortitude.grexie.com \
   --metrics http://127.0.0.1:9100/metrics \
   --interval 30 --duration 259200 --out soak-4314.jsonl
 ```

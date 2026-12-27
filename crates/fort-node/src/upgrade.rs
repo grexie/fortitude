@@ -36,11 +36,21 @@ pub const PROTOCOL_VERSION_V11_GENESIS_ECON: u32 = 11;
 /// Protocol Version 12 (`v0.7.1`): Creator/copier-only contract `init` (`FORTDEP1`, `pending_creator_init`),
 /// code-copy deployment from existing contract addresses (`FORTCLN1`), and factory `clone-contract` / `init-cloned`.
 pub const PROTOCOL_VERSION_V12_CLONE_INIT: u32 = 12;
-/// Protocol Version 13 (`v1.1` target): Permissionless Proof Network block-level batch seal accounting
-/// (`FIP-100`/`FIP-110`, separated cleanly under the Option A phased rollout).
-pub const PROTOCOL_VERSION_V12_PROOF_NETWORK: u32 = 13;
-/// Backwards-compatible alias pointing to `PROTOCOL_VERSION_V12_PROOF_NETWORK`.
-pub const PROTOCOL_VERSION_V10_PROOF_NETWORK: u32 = PROTOCOL_VERSION_V12_PROOF_NETWORK;
+/// Protocol Version 13 (`v0.8.0` Feature Freeze):
+/// - `FIP-114` Level 3 cross-contract calls (`call-contract` / `static-call`)
+/// - `FIP-115` Mode B hidden-amount `CustodyNote` STARKs & cross-contract custody forwarding
+/// - Proof Network block-level `batch_seal` consensus (`FIP-100`/`FIP-110`)
+/// - Unified KoalaBear Proof-of-Storage (`FIP-102`, `FIP-105`–`112`), distributed archive & `PoR` (`FIP-108`/`113`),
+///   and 100-seat storage-weighted BFT (`FIP-109`).
+pub const PROTOCOL_VERSION_V13_080: u32 = 13;
+/// Hardcoded earliest protocol version permitted once Protocol V13 has been achieved (`v0.8.0`).
+/// Historical pre-V13 blocks still replay under V1–V12, but once a chain reaches Protocol V13
+/// downgrading below V13 is unconditionally prohibited under any circumstances.
+pub const MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED: u32 = PROTOCOL_VERSION_V13_080;
+/// Backwards-compatible alias pointing to `PROTOCOL_VERSION_V13_080`.
+pub const PROTOCOL_VERSION_V12_PROOF_NETWORK: u32 = PROTOCOL_VERSION_V13_080;
+/// Backwards-compatible alias pointing to `PROTOCOL_VERSION_V13_080`.
+pub const PROTOCOL_VERSION_V10_PROOF_NETWORK: u32 = PROTOCOL_VERSION_V13_080;
 
 /// Strict Byzantine Fault Tolerant supermajority quorum (`> 2N/3`):
 /// `floor(2N/3) + 1` (`N=1 -> 1`, `N=2 -> 2`, `N=3 -> 3`, `N=4 -> 3`, `N=7 -> 5`, `N=10 -> 7`, `N=21 -> 15`).
@@ -115,6 +125,19 @@ pub struct ProtocolParams {
     /// code-copy deploy from existing contract addresses (`FORTCLN1`), and factory `clone-contract`/`init-cloned`.
     #[serde(default)]
     pub allow_clone_and_creator_init: bool,
+    /// When `true` (Protocol V13+, `v0.8.0`), enables `FIP-114` Level 3 cross-contract calls (`call-contract` / `static-call`).
+    #[serde(default)]
+    pub allow_cross_contract_calls: bool,
+    /// When `true` (Protocol V13+, `v0.8.0`), enables `FIP-115` Mode B hidden-amount `CustodyNote` STARKs & forwarding.
+    #[serde(default)]
+    pub allow_fip115_mode_b: bool,
+    /// When `true` (Protocol V13+, `v0.8.0`), enables consensus Proof-of-Storage (`FIP-102`/`105`/`106`/`107`/`111`),
+    /// distributed erasure-coded archive & `PoR` (`FIP-108`/`113`), and five-pillar epoch emissions (`FIP-110`/`112`).
+    #[serde(default)]
+    pub allow_storage_consensus: bool,
+    /// When `true` (Protocol V13+, `v0.8.0`), enables `FIP-109` 100-seat storage-weighted BFT committee selection.
+    #[serde(default)]
+    pub allow_weighted_bft_committee: bool,
 }
 
 impl ProtocolParams {
@@ -164,6 +187,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -181,6 +208,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -198,6 +229,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -215,6 +250,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -232,6 +271,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -249,6 +292,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -282,9 +329,29 @@ impl ProtocolParams {
         self.protocol_version >= PROTOCOL_VERSION_V11_GENESIS_ECON
     }
 
-    /// True when Permissionless Proof Network block-level batch seal accounting (`FIP-100`/`FIP-110`) is active (V12+).
+    /// True when Permissionless Proof Network block-level batch seal accounting (`FIP-100`/`FIP-110`) is active (V13+).
     pub fn enable_proof_network(&self) -> bool {
-        self.protocol_version >= PROTOCOL_VERSION_V12_PROOF_NETWORK
+        self.protocol_version >= PROTOCOL_VERSION_V13_080
+    }
+
+    /// True when `FIP-114` Level 3 cross-contract calls (`call-contract` / `static-call`) are active (V13+).
+    pub fn enable_fip114_level3(&self) -> bool {
+        self.allow_cross_contract_calls || self.protocol_version >= PROTOCOL_VERSION_V13_080
+    }
+
+    /// True when `FIP-115` Mode B hidden-amount `CustodyNote` STARKs & forwarding are active (V13+).
+    pub fn enable_fip115_mode_b(&self) -> bool {
+        self.allow_fip115_mode_b || self.protocol_version >= PROTOCOL_VERSION_V13_080
+    }
+
+    /// True when V13 Proof-of-Storage / Distributed Archive / PoR / Five-Pillar emissions are active.
+    pub fn enable_storage_consensus(&self) -> bool {
+        self.allow_storage_consensus || self.protocol_version >= PROTOCOL_VERSION_V13_080
+    }
+
+    /// True when V13 `FIP-109` 100-seat storage-weighted BFT committee selection is active.
+    pub fn enable_weighted_bft_committee(&self) -> bool {
+        self.allow_weighted_bft_committee || self.protocol_version >= PROTOCOL_VERSION_V13_080
     }
 
     /// Draft V7 parameters enabling canonical FIP-103 fee sponsorship in isolated testing only.
@@ -302,6 +369,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -320,6 +391,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -339,6 +414,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -358,6 +437,10 @@ impl ProtocolParams {
             fixed_resource_fees: false,
             allow_fip115_custody: false,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -378,6 +461,10 @@ impl ProtocolParams {
             fixed_resource_fees: true,
             allow_fip115_custody: true,
             allow_clone_and_creator_init: false,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
         }
     }
 
@@ -397,6 +484,34 @@ impl ProtocolParams {
             fixed_resource_fees: true,
             allow_fip115_custody: true,
             allow_clone_and_creator_init: true,
+            allow_cross_contract_calls: false,
+            allow_fip115_mode_b: false,
+            allow_storage_consensus: false,
+            allow_weighted_bft_committee: false,
+        }
+    }
+
+    /// Fortitude v0.8.0 Protocol V13 (Feature Freeze) parameters activating `FIP-114` Level 3
+    /// cross-contract calls, `FIP-115` Mode B `CustodyNote` STARKs, Proof Network `batch_seal`,
+    /// unified KoalaBear Proof-of-Storage, distributed archive & `PoR`, and 100-seat weighted BFT.
+    pub fn v13_080_feature_freeze() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V13_080,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 50_000_000,
+            max_txs_per_block: DEFAULT_MAX_TXS_PER_BLOCK,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
+            allow_fee_sponsorship: true,
+            fixed_resource_fees: true,
+            allow_fip115_custody: true,
+            allow_clone_and_creator_init: true,
+            allow_cross_contract_calls: true,
+            allow_fip115_mode_b: true,
+            allow_storage_consensus: true,
+            allow_weighted_bft_committee: true,
         }
     }
 }
@@ -480,7 +595,7 @@ impl Default for ProtocolSchedule {
             base: ProtocolParams::v1_devnet(),
             upgrades: vec![
                 UpgradeActivation {
-                    name: "fortitude-v0.1.2-testnet".into(),
+                    name: "fortitude-testnet-maranaia".into(),
                     activation_height: 1,
                     params: ProtocolParams::v2_testnet(),
                     quorum_num: 2,
@@ -576,6 +691,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.0-feature-freeze".into(),
+                    activation_height: 300,
+                    params: ProtocolParams::v13_080_feature_freeze(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -583,8 +706,7 @@ impl ProtocolSchedule {
 
     /// Direct Protocol V10 (`v0.6.0` BFT) schedule active from Block 1 for clean multi-operator BFT testnets
     /// (`N = 1`, `N = 4`, `N = 10..21`), ensuring `certificates_complete: true` from Block 1.
-    /// Includes signaling-gated Protocol V11 (`v0.7.0`) and Protocol V12 (`v0.7.1`: creator-only `init`
-    /// and contract code-copying) activated deterministically on-chain once >= 2/3 distinct validators signal.
+    /// Includes signaling-gated Protocol V11 (`v0.7.0`), Protocol V12 (`v0.7.1`), and Protocol V13 (`v0.8.0`).
     pub fn v10_bft_genesis() -> Self {
         Self {
             base: ProtocolParams::v10_060_bft(),
@@ -613,7 +735,31 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.0-feature-freeze".into(),
+                    activation_height: 30,
+                    params: ProtocolParams::v13_080_feature_freeze(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Direct Protocol V13 (`v0.8.0` Feature Freeze) schedule active from height 1 for isolated devnets/tests.
+    pub fn v13_080_genesis() -> Self {
+        Self {
+            base: ProtocolParams::v13_080_feature_freeze(),
+            upgrades: vec![UpgradeActivation {
+                name: "fortitude-v0.8.0-feature-freeze-genesis".into(),
+                activation_height: 1,
+                params: ProtocolParams::v13_080_feature_freeze(),
+                quorum_num: 2,
+                quorum_den: 3,
+                require_signaling: false,
+            }],
             local_upgrade_signal: None,
         }
     }
@@ -714,6 +860,10 @@ impl ProtocolSchedule {
     }
     /// Resolves the exact active `ProtocolParams` for `block_height` using persisted signaling
     /// activation heights (`activated_upgrades: version -> activated_at_height`, `[P1-10]`).
+    ///
+    /// Enforces strict monotonicity: upgrades can NEVER lower `protocol_version`, and once
+    /// Protocol V13 (`MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED`) has been achieved at or before
+    /// `block_height`, no lower protocol version can ever be selected.
     pub fn params_for_height_with_activations(
         &self,
         block_height: u64,
@@ -722,6 +872,9 @@ impl ProtocolSchedule {
         let mut active = &self.base;
         for u in &self.upgrades {
             if block_height < u.activation_height {
+                continue;
+            }
+            if u.params.protocol_version < active.protocol_version {
                 continue;
             }
             if u.require_signaling {
@@ -736,6 +889,44 @@ impl ProtocolSchedule {
             }
         }
         active
+    }
+
+    /// Hardcoded non-downgrade guard: once a chain has achieved Protocol V13 (`>= 13`),
+    /// downgrading to any protocol version `< 13` is unconditionally prohibited under any circumstances.
+    pub fn enforce_v13_no_downgrade(
+        achieved_version: u32,
+        candidate_version: u32,
+    ) -> anyhow::Result<()> {
+        if achieved_version >= MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED
+            && candidate_version < MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED
+        {
+            anyhow::bail!(
+                "protocol downgrade rejected: chain has already achieved Protocol V{achieved_version} (minimum supported once achieved is V{MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED}), refusing V{candidate_version}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns true if Protocol V13 (`>= 13`) has been achieved at or before `block_height`.
+    pub fn is_v13_achieved_at(
+        &self,
+        block_height: u64,
+        activated_upgrades: &BTreeMap<u32, u64>,
+    ) -> bool {
+        if self.base.protocol_version >= MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED {
+            return true;
+        }
+        if activated_upgrades
+            .iter()
+            .any(|(&v, &h)| v >= MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED && block_height >= h)
+        {
+            return true;
+        }
+        self.upgrades.iter().any(|u| {
+            !u.require_signaling
+                && u.params.protocol_version >= MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED
+                && block_height >= u.activation_height
+        })
     }
 
     /// Convenience helper resolving height-only upgrades when no signaling-gated upgrades are pending.
@@ -846,12 +1037,19 @@ impl ProtocolSchedule {
         }
     }
 
-    /// Validates that a peer's `BlockHeader.protocol_version` matches the expected height ruleset.
+    /// Validates that a peer's `BlockHeader.protocol_version` matches the expected height ruleset
+    /// and never downgrades below `MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED` once V13 is achieved.
     pub fn validate_header_version(
         &self,
         header: &BlockHeader,
         activated_upgrades: &BTreeMap<u32, u64>,
     ) -> anyhow::Result<()> {
+        if self.is_v13_achieved_at(header.height, activated_upgrades) {
+            Self::enforce_v13_no_downgrade(
+                MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED,
+                header.protocol_version,
+            )?;
+        }
         let expected = self
             .params_for_height_with_activations(header.height, activated_upgrades)
             .protocol_version;
@@ -945,6 +1143,10 @@ mod deployment_limits {
             evidence_root: None,
             committee_root: None,
             supply_root: None,
+            batch_seal_root: None,
+            beacon_root: None,
+            storage_root: None,
+            archive_manifest_root: None,
         };
         // Duplicate `a` in trusted_validators slice must still treat unique roster size as 3 (so 2/3 = 2 votes!).
         let dup_roster = [a, a, b, c];
@@ -999,5 +1201,69 @@ mod deployment_limits {
         assert_eq!(super::effective_quorum_threshold(4314, 10, 3), 3);
         assert_eq!(super::effective_quorum_threshold(4314, 10, 4), 3);
         assert_eq!(super::effective_quorum_threshold(4314, 10, 10), 7);
+    }
+
+    #[test]
+    fn v13_non_downgrade_floor_is_permanent_once_achieved() {
+        use super::{ProtocolSchedule, MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED};
+        use crate::types::BlockHeader;
+        use fort_crypto::{Address, SigAlg};
+        use std::collections::BTreeMap;
+
+        let sched = ProtocolSchedule::v8_050_genesis();
+        let mut activated = BTreeMap::new();
+        activated.insert(9, 10);
+        activated.insert(10, 100);
+        activated.insert(11, 200);
+        activated.insert(12, 250);
+        activated.insert(13, 300);
+
+        // Historical pre-V13 replay (heights < 300) still resolves V8..V12 cleanly!
+        assert!(!sched.is_v13_achieved_at(299, &activated));
+        assert_eq!(sched.params_for_height_with_activations(299, &activated).protocol_version, 12);
+
+        // Once V13 is achieved at height 300, V13 is permanently the earliest supported protocol!
+        assert!(sched.is_v13_achieved_at(300, &activated));
+        assert!(sched.is_v13_achieved_at(50_000, &activated));
+        assert!(ProtocolSchedule::enforce_v13_no_downgrade(13, 12).is_err());
+        assert!(ProtocolSchedule::enforce_v13_no_downgrade(13, 10).is_err());
+        assert!(ProtocolSchedule::enforce_v13_no_downgrade(14, 12).is_err());
+        assert!(ProtocolSchedule::enforce_v13_no_downgrade(13, MIN_PROTOCOL_VERSION_ONCE_V13_ACHIEVED).is_ok());
+        assert!(ProtocolSchedule::enforce_v13_no_downgrade(12, 12).is_ok());
+
+        let mut hdr = BlockHeader {
+            chain_id: 4314,
+            protocol_version: 12, // attempted downgrade at height 301!
+            upgrade_signal: None,
+            height: 301,
+            timestamp_ms: 1,
+            parent_hash: [0; 32],
+            state_root: [0; 32],
+            accounts_root: [0; 32],
+            note_root: [0; 32],
+            nullifier_root: [0; 32],
+            txs_root: [0; 32],
+            witness_root: [0; 32],
+            receipts_root: [0; 32],
+            base_fee_burned: 0,
+            priority_tips: 0,
+            proposer: Address::ZERO,
+            proposer_sig_alg: SigAlg::MlDsa65,
+            proposer_pubkey: vec![],
+            proposer_sig: vec![],
+            round: 0,
+            parent_qc_hash: None,
+            evidence_root: None,
+            committee_root: None,
+            supply_root: None,
+            batch_seal_root: None,
+            beacon_root: None,
+            storage_root: None,
+            archive_manifest_root: None,
+        };
+        let err = sched.validate_header_version(&hdr, &activated).unwrap_err();
+        assert!(err.to_string().contains("protocol downgrade rejected"));
+        hdr.protocol_version = 13;
+        assert!(sched.validate_header_version(&hdr, &activated).is_ok());
     }
 }

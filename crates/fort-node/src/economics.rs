@@ -642,6 +642,48 @@ impl SupplySnapshot {
         Ok(next)
     }
 
+    /// Protocol V13: applies deterministic `FIP-110` / `FIP-112` epoch emission accrual,
+    /// `FIP-111` equivocation/fault pending-liability cancellation, and `MATURITY_EPOCHS` (168-epoch)
+    /// shielded reward maturity minting while strictly enforcing `REWARDS_POOL_CAP` and `MAX_SUPPLY_CAP`.
+    pub fn apply_epoch_rewards_transition(
+        &self,
+        chain_id: u64,
+        newly_accrued_pending: u128,
+        newly_matured: u128,
+        cancelled_pending: u128,
+    ) -> Result<Self> {
+        let mut next = self.clone();
+        next.validator_pending_liabilities = next
+            .validator_pending_liabilities
+            .checked_add(newly_accrued_pending)
+            .context("validator_pending_liabilities accrual overflow")?
+            .checked_sub(newly_matured)
+            .context("matured rewards exceed validator_pending_liabilities")?
+            .checked_sub(cancelled_pending)
+            .context("cancelled liabilities exceed validator_pending_liabilities")?;
+        next.validator_rewards_emitted = next
+            .validator_rewards_emitted
+            .checked_add(newly_matured)
+            .context("validator_rewards_emitted overflow")?;
+        next.total_emitted = next
+            .genesis_initial_minted
+            .checked_add(next.validator_rewards_emitted)
+            .context("total_emitted overflow")?;
+        let total_burns = next
+            .total_base_fee_burned
+            .checked_add(next.total_contract_burned)
+            .context("total_burns overflow")?;
+        next.issued_net_of_burns = if chain_id == MAINNET_CHAIN_ID {
+            next.total_emitted
+                .checked_sub(total_burns)
+                .context("total burns exceed total_emitted on mainnet")?
+        } else {
+            next.total_emitted.saturating_sub(total_burns)
+        };
+        next.verify_invariants_for_chain(chain_id)?;
+        Ok(next)
+    }
+
     pub fn to_json_strings(&self) -> Value {
         json!({
             "genesis_initial_minted": self.genesis_initial_minted.to_string(),

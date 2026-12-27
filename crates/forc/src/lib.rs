@@ -14,6 +14,8 @@ pub mod circuit;
 pub mod codegen;
 pub mod layout;
 pub mod lexer;
+pub mod preprocess;
+pub mod v080_wat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum StorageTarget {
@@ -25,8 +27,9 @@ pub enum StorageTarget {
 pub mod parser;
 
 use abi::{build_contract_abi, ContractAbi};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use solid_pkg::SolidArtifact;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct CompileOutput {
@@ -54,33 +57,35 @@ pub fn compile_for(
     contract_name: Option<&str>,
     target: StorageTarget,
 ) -> Result<CompileOutput> {
-    let unit = parser::parse(src)?;
-    let contract = match contract_name {
-        Some(name) => unit
-            .contracts
-            .iter()
-            .find(|c| c.name == name)
-            .ok_or_else(|| anyhow!("contract `{name}` not found in source"))?,
-        None => unit
-            .contracts
-            .last()
-            .ok_or_else(|| anyhow!("no concrete `contract` declaration found in .for source"))?,
-    };
+    compile_for_with_imports(src, None, &[], contract_name, target)
+}
 
-    abi::verify_interface_conformance(&unit, contract)?;
-    let circuits = circuit::compile_contract_circuits(contract)?;
-    let mut abi = build_contract_abi(&unit, contract);
+/// Compile a Forlica (`.for`) source string with multi-file `import` resolution relative to
+/// `source_path` and optional `-I` `include_dirs`.
+pub fn compile_for_with_imports(
+    src: &str,
+    source_path: Option<&Path>,
+    include_dirs: &[PathBuf],
+    contract_name: Option<&str>,
+    target: StorageTarget,
+) -> Result<CompileOutput> {
+    let mut unit = preprocess::load_with_imports(src, source_path, include_dirs)?;
+    let contract = preprocess::resolve_and_lower(&mut unit, contract_name)?;
+
+    abi::verify_interface_conformance(&unit, &contract)?;
+    let circuits = circuit::compile_contract_circuits(&contract)?;
+    let mut abi = build_contract_abi(&unit, &contract);
     for c in &circuits {
         if let Some(f) = contract.functions.iter().find(|f| f.sig.name == c.function_name) {
             abi.circuits.push(c.to_abi(f));
         }
     }
     let layout = if target == StorageTarget::Slots {
-        layout::words(contract)?
+        layout::words(&contract)?
     } else {
         vec![]
     };
-    let gen = codegen::generate_for(&unit, contract, target, &layout, &circuits)?;
+    let gen = codegen::generate_for(&unit, &contract, target, &layout, &circuits)?;
     let solid_bytes =
         SolidArtifact::build_from_bytes(&gen.component_wasm, &contract.name, None, None)?
             .to_bytes()?;

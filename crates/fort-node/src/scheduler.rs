@@ -36,6 +36,7 @@ enum ResourceKey {
     Account(Address),
     ContractStorage(Address, Vec<u8>),
     ContractWhole(Address),
+    ContractWholeRead(Address),
     Nullifier([u8; 32]),
     /// Serializes concurrent FIP-103 transactions sharing the same sponsor across waves (`[NODE-C02]`).
     Sponsor([u8; 32]),
@@ -53,10 +54,22 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
     let mut writes = HashSet::new();
 
     for rk in &tx.body.read_set {
-        reads.insert(ResourceKey::ContractStorage(rk.contract, rk.key.clone()));
+        if rk.key.is_empty() {
+            reads.insert(ResourceKey::ContractWholeRead(rk.contract));
+        } else {
+            reads.insert(ResourceKey::ContractStorage(rk.contract, rk.key.clone()));
+        }
     }
     for wk in &tx.body.write_set {
-        writes.insert(ResourceKey::ContractStorage(wk.contract, wk.key.clone()));
+        if wk.key.is_empty() || wk.key == fort_state::custody_state_key(&wk.contract) {
+            writes.insert(ResourceKey::ContractWhole(wk.contract));
+            writes.insert(ResourceKey::Account(wk.contract));
+        } else {
+            writes.insert(ResourceKey::ContractStorage(wk.contract, wk.key.clone()));
+            reads.insert(ResourceKey::Account(wk.contract));
+            let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&wk.contract);
+            reads.insert(ResourceKey::ContractStorage(sys_addr, sys_key));
+        }
     }
 
     match &tx.body.kind {
@@ -135,11 +148,13 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                         && tx.body.read_set.is_empty()
                         && tx.body.write_set.is_empty()
                     {
-                        // `[WAVE-M01]` Unrestricted value-bearing contract calls also lock storage.
+                        // `[WAVE-M01]` `[HIGH-05]` Unrestricted value-bearing contract calls lock storage + barrier.
+                        writes.insert(ResourceKey::DeploymentBarrier);
                         writes.insert(ResourceKey::ContractWhole(to));
                     }
                 } else if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
-                    // Unrestricted contract call locks target storage & account conservatively.
+                    // Unrestricted contract call locks target storage, account & barrier conservatively (`[HIGH-05]`).
+                    writes.insert(ResourceKey::DeploymentBarrier);
                     writes.insert(ResourceKey::ContractWhole(to));
                     writes.insert(ResourceKey::Account(to));
                 } else {
@@ -150,6 +165,12 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 // Public contract deployment serializes cleanly against any delegate-call / contract call (`[VM-01]`).
                 writes.insert(ResourceKey::DeploymentBarrier);
             }
+        }
+        TxKind::System(sys) => {
+            // Protocol V13 fee-free consensus maintenance txs serialize deterministically behind DeploymentBarrier
+            // and lock the sender's system-tx rate-limit slot.
+            writes.insert(ResourceKey::DeploymentBarrier);
+            writes.insert(ResourceKey::Account(sys.sender));
         }
     }
 
@@ -168,6 +189,7 @@ pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
     let mut last_write: HashMap<ResourceKey, usize> = HashMap::new();
     let mut last_read: HashMap<ResourceKey, usize> = HashMap::new();
     let mut contract_last_whole_write: HashMap<Address, usize> = HashMap::new();
+    let mut contract_last_whole_read: HashMap<Address, usize> = HashMap::new();
     let mut contract_last_key_write: HashMap<Address, usize> = HashMap::new();
     let mut contract_last_key_read: HashMap<Address, usize> = HashMap::new();
 
@@ -179,10 +201,21 @@ pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
             if let Some(&w) = last_write.get(r) {
                 earliest_wave_1based = earliest_wave_1based.max(w + 1);
             }
-            if let ResourceKey::ContractStorage(c, _) = r {
-                if let Some(&w) = contract_last_whole_write.get(c) {
-                    earliest_wave_1based = earliest_wave_1based.max(w + 1);
+            match r {
+                ResourceKey::ContractStorage(c, _) => {
+                    if let Some(&w) = contract_last_whole_write.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(w + 1);
+                    }
                 }
+                ResourceKey::ContractWholeRead(c) => {
+                    if let Some(&w) = contract_last_whole_write.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(w + 1);
+                    }
+                    if let Some(&w) = contract_last_key_write.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(w + 1);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -201,6 +234,9 @@ pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
                     if let Some(&r) = contract_last_key_read.get(c) {
                         earliest_wave_1based = earliest_wave_1based.max(r + 1);
                     }
+                    if let Some(&r) = contract_last_whole_read.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(r + 1);
+                    }
                     if let Some(&w) = contract_last_whole_write.get(c) {
                         earliest_wave_1based = earliest_wave_1based.max(w + 1);
                     }
@@ -208,6 +244,9 @@ pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
                 ResourceKey::ContractStorage(c, _) => {
                     if let Some(&w) = contract_last_whole_write.get(c) {
                         earliest_wave_1based = earliest_wave_1based.max(w + 1);
+                    }
+                    if let Some(&r) = contract_last_whole_read.get(c) {
+                        earliest_wave_1based = earliest_wave_1based.max(r + 1);
                     }
                 }
                 _ => {}
@@ -222,9 +261,16 @@ pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
 
         // Update watermarks in O(K) — each transaction is visited EXACTLY ONCE!
         for r in fp.reads {
-            if let ResourceKey::ContractStorage(c, _) = &r {
-                let e = contract_last_key_read.entry(*c).or_insert(0);
-                *e = (*e).max(earliest_wave_1based);
+            match &r {
+                ResourceKey::ContractStorage(c, _) => {
+                    let e = contract_last_key_read.entry(*c).or_insert(0);
+                    *e = (*e).max(earliest_wave_1based);
+                }
+                ResourceKey::ContractWholeRead(c) => {
+                    let e = contract_last_whole_read.entry(*c).or_insert(0);
+                    *e = (*e).max(earliest_wave_1based);
+                }
+                _ => {}
             }
             let e = last_read.entry(r).or_insert(0);
             *e = (*e).max(earliest_wave_1based);
@@ -252,6 +298,56 @@ pub fn partition_parallel_waves(txs: &[TxEnvelope]) -> Vec<Vec<usize>> {
 pub(crate) fn build_access_scope(env: &TxEnvelope, contract_addr: Address) -> AccessScope {
     if env.body.read_set.is_empty() && env.body.write_set.is_empty() {
         return AccessScope::Unrestricted;
+    }
+    let has_cross_write = env
+        .body
+        .write_set
+        .iter()
+        .any(|sk| sk.contract != contract_addr);
+    let has_wildcard = env
+        .body
+        .read_set
+        .iter()
+        .chain(env.body.write_set.iter())
+        .any(|sk| sk.key.is_empty());
+    let has_cross_read_keys = env
+        .body
+        .read_set
+        .iter()
+        .any(|sk| sk.contract != contract_addr && !sk.key.is_empty());
+    if has_cross_write || has_wildcard || has_cross_read_keys {
+        let mut reads_by_contract: BTreeMap<Address, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        let mut writes_by_contract: BTreeMap<Address, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        let mut delegate_targets = BTreeSet::new();
+        let mut static_call_targets = BTreeSet::new();
+        let mut call_targets = BTreeSet::new();
+        for sk in &env.body.read_set {
+            reads_by_contract
+                .entry(sk.contract)
+                .or_default()
+                .insert(sk.key.clone());
+            if sk.contract != contract_addr {
+                delegate_targets.insert(sk.contract);
+                static_call_targets.insert(sk.contract);
+            }
+        }
+        for sk in &env.body.write_set {
+            writes_by_contract
+                .entry(sk.contract)
+                .or_default()
+                .insert(sk.key.clone());
+            if sk.contract != contract_addr {
+                call_targets.insert(sk.contract);
+                static_call_targets.insert(sk.contract);
+            }
+        }
+        return AccessScope::RestrictedMulti {
+            reads_by_contract,
+            writes_by_contract,
+            delegate_targets,
+            static_call_targets,
+            call_targets,
+        };
     }
     let reads: BTreeSet<Vec<u8>> = env
         .body
@@ -763,6 +859,61 @@ pub fn parallel_pre_verify_full(
                         public_sender: Some(derived_sender),
                     }
                 }
+                (
+                    TxKind::System(sys),
+                    TxWitness::PqSig {
+                        sig_alg,
+                        pubkey,
+                        signature,
+                    },
+                ) => {
+                    if *sig_alg != SigAlg::MlDsa65 {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some("TxKind::System requires ML-DSA-65 signature".into()),
+                            pq_fuel: 0,
+                            public_sender: None,
+                        };
+                    }
+                    if env.body.gas_price != 0 {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some("TxKind::System must have gas_price == 0 (fee-free)".into()),
+                            pq_fuel: 0,
+                            public_sender: None,
+                        };
+                    }
+                    let derived_sender = Address::from_pubkey(pubkey);
+                    if sys.sender != derived_sender {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some("TxKind::System sender does not match ML-DSA-65 pubkey".into()),
+                            pq_fuel: 0,
+                            public_sender: Some(derived_sender),
+                        };
+                    }
+                    let cost = pq_fuel.ml_dsa_65_verify;
+                    if env.body.gas_limit < cost {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some("TxKind::System gas_limit below ML-DSA-65 verification fuel".into()),
+                            pq_fuel: cost,
+                            public_sender: Some(derived_sender),
+                        };
+                    }
+                    let hash = env.body.tx_hash();
+                    let ok = verify_signature(*sig_alg, pubkey, &hash, signature);
+                    PreVerifyOutcome {
+                        valid: ok,
+                        reason: if ok {
+                            None
+                        } else {
+                            Some("invalid ML-DSA-65 TxKind::System signature".into())
+                        },
+                        pq_fuel: cost,
+                        public_sender: Some(derived_sender),
+                    }
+                }
                 _ => PreVerifyOutcome {
                     valid: false,
                     reason: Some("transaction body / witness kind mismatch".into()),
@@ -1023,8 +1174,34 @@ pub async fn execute_block_staged_with_policy(
                     );
                 }
                 TxKind::Shielded(_) => {}
+                TxKind::System(_) => {
+                    if !vm.v13_l3_composability() {
+                        anyhow::bail!(
+                            "block {block_height} tx #{idx} uses TxKind::System before Protocol V13 activation"
+                        );
+                    }
+                }
             }
         }
+    } else {
+        for (idx, env) in txs.iter().enumerate() {
+            if matches!(env.body.kind, TxKind::System(_)) && !vm.v13_l3_composability() {
+                anyhow::bail!(
+                    "block {block_height} tx #{idx} uses TxKind::System before Protocol V13 activation"
+                );
+            }
+        }
+    }
+    // `[AUD-SCHED-01]` Enforce hard per-block cap on fee-free `TxKind::System` transactions so
+    // system maintenance txs can never censor user shielded traffic!
+    let system_tx_count = txs
+        .iter()
+        .filter(|e| matches!(e.body.kind, TxKind::System(_)))
+        .count();
+    if system_tx_count > MAX_SYSTEM_TXS_PER_BLOCK {
+        anyhow::bail!(
+            "block {block_height} contains {system_tx_count} TxKind::System txs exceeding cap {MAX_SYSTEM_TXS_PER_BLOCK}"
+        );
     }
 
     // Stage 1: Parallel PQ signature & KoalaBear FRI STARK proof pre-verification on host threads.
@@ -1072,6 +1249,7 @@ pub async fn execute_block_staged_with_policy(
                         *wave_target_counts.entry(to).or_insert(0) += 1;
                     }
                 }
+                TxKind::System(_) => {}
             }
         }
 
@@ -1141,6 +1319,7 @@ pub async fn execute_block_staged_with_policy(
                     .to
                     .map(|c| wave_target_counts.get(&c).copied().unwrap_or(0) <= 1)
                     .unwrap_or(true),
+                TxKind::System(_) => true,
             };
 
             futs.push(execute_single_tx(
@@ -1394,6 +1573,125 @@ async fn execute_single_tx(
             .await
             .into()
         }
+        TxKind::System(sys) => execute_system_tx(tx_index, tx_hash, block_height, sys, snapshot).into(),
+    }
+}
+
+/// Durable rate-limit & sequence namespace for Protocol V13 fee-free `TxKind::System`.
+pub fn system_tx_registry_address() -> Address {
+    Address(fort_crypto::sha3_256(b"fort:v13:system-tx:registry:v1"))
+}
+
+/// Maximum fee-free `TxKind::System` transactions admitted per `(sender, epoch)` (`FIP-100`).
+pub const MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER: u64 = 64;
+/// Maximum `TxKind::System` transactions permitted in a single block (prevents block censorship!).
+pub const MAX_SYSTEM_TXS_PER_BLOCK: usize = 16;
+
+fn execute_system_tx(
+    tx_index: usize,
+    tx_hash: [u8; 32],
+    block_height: u64,
+    sys: &crate::types::SystemTxBody,
+    snapshot: StateSnapshot,
+) -> SingleTxOutcome {
+    let reg = system_tx_registry_address();
+    let mut seq_key = Vec::with_capacity(36);
+    seq_key.extend_from_slice(b"seq:");
+    seq_key.extend_from_slice(sys.sender.as_bytes());
+
+    let mut epoch_cnt_key = Vec::with_capacity(44);
+    epoch_cnt_key.extend_from_slice(b"cnt:");
+    epoch_cnt_key.extend_from_slice(sys.sender.as_bytes());
+    epoch_cnt_key.extend_from_slice(&sys.epoch.to_le_bytes());
+
+    let prev_seq = snapshot
+        .get_storage(&reg, &seq_key)
+        .ok()
+        .flatten()
+        .and_then(|v| v.try_into().ok().map(u64::from_le_bytes));
+    if let Some(prev) = prev_seq {
+        if sys.seq <= prev {
+            return SingleTxOutcome {
+                tx_index,
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: false,
+                    status: format!(
+                        "rejected: system tx seq {} must be > previous seq {prev}",
+                        sys.seq
+                    ),
+                    fuel_consumed: 0,
+                    gas_paid: 0,
+                    base_fee_burned: 0,
+                    priority_tip: 0,
+                    deployed_contract: None,
+                    events: vec![],
+                    output: Vec::new(),
+                },
+                write_batch: None,
+                hotspot_target: None,
+            };
+        }
+    }
+
+    let epoch_cnt = snapshot
+        .get_storage(&reg, &epoch_cnt_key)
+        .ok()
+        .flatten()
+        .and_then(|v| v.try_into().ok().map(u64::from_le_bytes))
+        .unwrap_or(0);
+    if epoch_cnt >= MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER {
+        return SingleTxOutcome {
+            tx_index,
+            receipt: TxReceipt {
+                tx_hash,
+                block_height,
+                tx_index: tx_index as u32,
+                success: false,
+                status: format!(
+                    "rejected: system tx epoch rate limit exceeded ({MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER})"
+                ),
+                fuel_consumed: 0,
+                gas_paid: 0,
+                base_fee_burned: 0,
+                priority_tip: 0,
+                deployed_contract: None,
+                events: vec![],
+                output: Vec::new(),
+            },
+            write_batch: None,
+            hotspot_target: None,
+        };
+    }
+
+    let mut batch = StateWriteBatch::default();
+    batch
+        .storage
+        .insert((reg, seq_key), Some(sys.seq.to_le_bytes().to_vec()));
+    batch.storage.insert(
+        (reg, epoch_cnt_key),
+        Some(epoch_cnt.saturating_add(1).to_le_bytes().to_vec()),
+    );
+    SingleTxOutcome {
+        tx_index,
+        receipt: TxReceipt {
+            tx_hash,
+            block_height,
+            tx_index: tx_index as u32,
+            success: true,
+            status: "ok:system".into(),
+            fuel_consumed: 0,
+            gas_paid: 0,
+            base_fee_burned: 0,
+            priority_tip: 0,
+            deployed_contract: None,
+            events: vec![],
+            output: Vec::new(),
+        },
+        write_batch: Some(batch),
+        hotspot_target: None,
     }
 }
 
@@ -1994,7 +2292,7 @@ async fn execute_shielded_tx(
             ctx,
             s.payload.clone(),
             vm_gas_limit,
-            snapshot,
+            snapshot.clone(),
             access_scope,
             payout_budget,
         )
@@ -2016,13 +2314,41 @@ async fn execute_shielded_tx(
                     {
                         batch.new_notes.push((*cm, enc.clone()));
                     }
-                    // Apply verified contract balance delta (`[C-02]`, `FIP-115`, `[VM-AUD-02]`):
-                    // When FIP-115 host custody was mutated, verify exact per-tx balance conservation
-                    // and sync Account.balance directly from host-verified `custody_final_balance`.
-                    if let Some(final_custody_bal) = res.custody_final_balance {
-                        let lhs = contract_acct.balance.checked_add(res.custody_accepted_amount);
-                        let rhs = final_custody_bal
-                            .checked_add(res.emitted_value_total)
+                    // Apply verified contract balance delta (`[C-02]`, `FIP-115`, `[VM-AUD-02]`, V13 multi-contract):
+                    // When FIP-115 host custody was mutated (across 1 or multiple contracts via V13
+                    // cross-contract custody forwarding), verify exact global conservation:
+                    //   sum(prev_bal_c) + accepted == sum(final_bal_c) + emitted + burned
+                    // and sync Account.balance for every mutated contract directly from host state.
+                    if !res.custody_final_balances.is_empty() {
+                        let mut sum_prev: Option<u128> = Some(0);
+                        let mut sum_final: Option<u128> = Some(0);
+                        let mut accts_to_update = Vec::with_capacity(res.custody_final_balances.len());
+                        for (&c_addr, &final_bal) in &res.custody_final_balances {
+                            let pre_acct = if c_addr == contract_addr {
+                                contract_acct.clone()
+                            } else if let Some(cloned) = batch.accounts.get(&c_addr) {
+                                cloned.clone()
+                            } else {
+                                match snapshot.get_account(&c_addr) {
+                                    Ok(a) => a,
+                                    Err(e) => {
+                                        return failed_sponsored_or_shielded(
+                                            format!("FIP-115 multi-contract account lookup failed: {e}"),
+                                            total_fuel,
+                                        )
+                                        .into();
+                                    }
+                                }
+                            };
+                            sum_prev = sum_prev.and_then(|s| s.checked_add(pre_acct.balance));
+                            sum_final = sum_final.and_then(|s| s.checked_add(final_bal));
+                            let mut updated = pre_acct;
+                            updated.balance = final_bal;
+                            accts_to_update.push((c_addr, updated));
+                        }
+                        let lhs = sum_prev.and_then(|s| s.checked_add(res.custody_accepted_amount));
+                        let rhs = sum_final
+                            .and_then(|s| s.checked_add(res.emitted_value_total))
                             .and_then(|v| v.checked_add(res.custody_burned));
                         if lhs != rhs || lhs.is_none() {
                             return failed_sponsored_or_shielded(
@@ -2031,9 +2357,9 @@ async fn execute_shielded_tx(
                             )
                             .into();
                         }
-                        let mut updated_contract = contract_acct;
-                        updated_contract.balance = final_custody_bal;
-                        batch.accounts.insert(contract_addr, updated_contract);
+                        for (c_addr, updated) in accts_to_update {
+                            batch.accounts.insert(c_addr, updated);
+                        }
                     } else if attached_value > 0 || res.emitted_value_total > 0 {
                         let mut updated_contract = contract_acct;
                         updated_contract.balance = updated_contract
@@ -2043,7 +2369,11 @@ async fn execute_shielded_tx(
                         batch.accounts.insert(contract_addr, updated_contract);
                     }
                     let is_vesting = fort_state::is_fip101_vesting_contract(&contract_addr);
-                    let contract_burned = res.custody_burned;
+                    // `[CRIT-01]` Mode A burn debits Mode A `total_contract_custody`; Mode B burn
+                    // ONLY increments `total_contract_burned` (hidden Mode B deposits never increment Mode A custody!).
+                    let contract_burned = res
+                        .custody_burned
+                        .saturating_add(res.mode_b_custody_burned);
                     let custody_credit = if !is_vesting {
                         res.custody_accepted_amount
                     } else {
@@ -2488,7 +2818,7 @@ async fn execute_public_tx(
             ctx,
             p.data.clone(),
             vm_gas_limit,
-            snapshot,
+            snapshot.clone(),
             access_scope,
             payout_budget,
         )
@@ -2681,6 +3011,12 @@ mod vm01_scheduler_tests {
             } => {
                 assert!(reads.contains(&vec![1]));
                 assert!(writes.contains(&vec![2]));
+                assert!(delegate_targets.contains(&impl_addr));
+                assert!(!delegate_targets.contains(&proxy_addr));
+            }
+            AccessScope::RestrictedMulti {
+                delegate_targets, ..
+            } => {
                 assert!(delegate_targets.contains(&impl_addr));
                 assert!(!delegate_targets.contains(&proxy_addr));
             }

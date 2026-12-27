@@ -219,9 +219,9 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
             mutability: "mutable".into(),
         });
     } else if contract.state_vars.iter().any(|sv| sv.init.is_some()) {
-        // Synthesized default constructor `init()` for state-var initializers (`[FORC-H04]`).
+        // Synthesized default constructor `init()` for state-var initializers (`[FORC-H04]`, Protocol V12).
         let sig = "init()".to_string();
-        let sel = fip4_selector(&sig);
+        let sel = fort_crypto::INIT_SELECTOR;
         entries.push(AbiEntry {
             kind: "constructor".into(),
             name: "init".into(),

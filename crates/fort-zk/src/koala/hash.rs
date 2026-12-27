@@ -3,8 +3,15 @@
 //! depth-20 note commitment trees, and `FIP-114` Level 1 VM host primitives.
 
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
-use p3_koala_bear::{default_koalabear_poseidon2_16, KoalaBear};
+use p3_koala_bear::{default_koalabear_poseidon2_16, KoalaBear, Poseidon2KoalaBear};
 use p3_symmetric::Permutation;
+use std::sync::OnceLock;
+
+#[inline]
+fn cached_poseidon2_16() -> &'static Poseidon2KoalaBear<16> {
+    static PERM: OnceLock<Poseidon2KoalaBear<16>> = OnceLock::new();
+    PERM.get_or_init(default_koalabear_poseidon2_16)
+}
 
 /// KoalaBear prime modulus `p = 2^31 - 2^24 + 1 = 2_130_706_433`.
 pub const KOALABEAR_MODULUS: u32 = 2_130_706_433;
@@ -25,6 +32,12 @@ pub const DOM_VAL_CM: u32 = 0x4654_0105;
 pub const DOM_TAG_CTX: u32 = 0x4654_0106;
 pub const DOM_CALLER_TAG: u32 = 0x4654_0107;
 pub const DOM_BYTES_HASH: u32 = 0x4654_0108;
+/// Protocol V13 (`FIP-115` Mode B): hidden-amount `CustodyNote` commitment domain separator.
+pub const DOM_CUSTODY_NOTE: u32 = 0x4654_0109;
+/// Protocol V13 (`FIP-106` KoalaBear `StorageSealAir`): PoRep label, column, and encoding domain separators.
+pub const DOM_SEAL_LABEL: u32 = 0x4654_0301;
+pub const DOM_SEAL_COLUMN: u32 = 0x4654_0302;
+pub const DOM_SEAL_ENCODE: u32 = 0x4654_0303;
 
 /// Canonical domain separators for `FIP-114` Level 2 Private Contract Standards
 /// (`FRC-34`, `FRC-734`, `FRC-3455`, `FRC-2634`, `FRC-4634`), all strictly `< KOALABEAR_MODULUS`.
@@ -83,8 +96,7 @@ pub fn bytes32_to_koala_strict(b: &[u8; 32]) -> Result<KoalaDigest, String> {
 /// Applies the canonical KoalaBear width-16 Poseidon2 permutation in place.
 #[inline]
 pub fn poseidon2_16_permute(state: &mut [KoalaBear; 16]) {
-    let perm = default_koalabear_poseidon2_16();
-    perm.permute_mut(state);
+    cached_poseidon2_16().permute_mut(state);
 }
 
 /// Domain-separated Poseidon2-16 overwrite sponge over 8-felt rate blocks.
@@ -97,7 +109,7 @@ pub fn p2_sponge(dom: u32, blocks: &[KoalaDigest]) -> KoalaDigest {
         dom < KOALABEAR_MODULUS,
         "p2_sponge domain {dom:#x} >= KOALABEAR_MODULUS"
     );
-    let perm = default_koalabear_poseidon2_16();
+    let perm = cached_poseidon2_16();
     let mut st = [KoalaBear::ZERO; 16];
     st[8] = KoalaBear::from_u32(dom);
     if blocks.is_empty() {
@@ -114,7 +126,7 @@ pub fn p2_sponge(dom: u32, blocks: &[KoalaDigest]) -> KoalaDigest {
 /// Canonical 2-to-1 Poseidon2-16 Merkle compression `P2(left[0..8] || right[0..8])[0..8]`.
 #[inline]
 pub fn p2_merkle(left: KoalaDigest, right: KoalaDigest) -> KoalaDigest {
-    let perm = default_koalabear_poseidon2_16();
+    let perm = cached_poseidon2_16();
     let mut st = [KoalaBear::ZERO; 16];
     st[0..8].copy_from_slice(&left);
     st[8..16].copy_from_slice(&right);
@@ -126,7 +138,7 @@ pub fn p2_merkle(left: KoalaDigest, right: KoalaDigest) -> KoalaDigest {
 /// via injective 3-byte (24-bit < 31-bit) packing plus byte length prefix through Poseidon2-16.
 #[inline]
 pub fn hash_bytes_to_koala(bytes: &[u8]) -> KoalaDigest {
-    let perm = default_koalabear_poseidon2_16();
+    let perm = cached_poseidon2_16();
     let mut st = [KoalaBear::ZERO; 16];
     st[8] = KoalaBear::from_u32(DOM_BYTES_HASH);
     // Pack byte length into low 24-bit chunks so lengths up to 2^48 are injective.
@@ -468,4 +480,28 @@ pub fn koala_derive_caller_tag_bytes(
     let tc = koala_target_contract_to_digest(target_contract_bytes);
     let salt = koala_tag_salt_to_digest(ephemeral_salt);
     koala_digest_to_bytes32(&koala_derive_caller_tag(&sk, &tc, &salt).1)
+}
+
+/// Computes canonical `FIP-115` Mode B hidden-amount `CustodyNote` commitment:
+/// `P2Sponge(DOM_CUSTODY_NOTE, [contract_digest, val_cm])`.
+#[inline]
+pub fn koala_compute_custody_note_commitment(
+    contract_digest: &KoalaDigest,
+    val_cm: &KoalaDigest,
+) -> KoalaDigest {
+    p2_sponge(DOM_CUSTODY_NOTE, &[*contract_digest, *val_cm])
+}
+
+/// Strictly computes canonical 32-byte `FIP-115` Mode B `CustodyNote` commitment,
+/// rejecting non-canonical `val_cm_bytes`.
+#[inline]
+pub fn try_koala_compute_custody_note_commitment_bytes(
+    contract_bytes: &[u8; 32],
+    val_cm_bytes: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let contract_digest = koala_target_contract_to_digest(contract_bytes);
+    let val_cm = bytes32_to_koala_strict(val_cm_bytes)?;
+    Ok(koala_digest_to_bytes32(
+        &koala_compute_custody_note_commitment(&contract_digest, &val_cm),
+    ))
 }

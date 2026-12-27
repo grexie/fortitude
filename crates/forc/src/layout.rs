@@ -67,13 +67,10 @@ pub fn check_upgrade_layout(old: &[Field], new: &[Field]) -> Vec<LayoutConflict>
         }
     }
     if let Some(last_old) = old.last() {
-        // `[FORC-L01]` Account for multi-slot `shielded mapping` (9 slots) so appended fields
-        // cannot collide with slots `last_old.slot + 1 .. last_old.slot + 8`!
-        let mut prev_pos = if last_old.ty.starts_with("shielded mapping") {
-            (last_old.slot.saturating_add(8), 31)
-        } else {
-            (last_old.slot, last_old.offset)
-        };
+        // `[FORC-L01]` / `[COMP-M08]` Account for full byte span of `last_old` (including
+        // multi-slot `shielded mapping` = 9 slots, or scalar byte width) so appended fields
+        // cannot overlap previously occupied bytes.
+        let mut prev_pos = field_end_pos(last_old);
         for extra in new.iter().skip(old.len()) {
             let cur_pos = (extra.slot, extra.offset);
             if cur_pos <= prev_pos {
@@ -85,14 +82,30 @@ pub fn check_upgrade_layout(old: &[Field], new: &[Field]) -> Vec<LayoutConflict>
                     ),
                 });
             }
-            prev_pos = if extra.ty.starts_with("shielded mapping") {
-                (extra.slot.saturating_add(8), 31)
-            } else {
-                cur_pos
-            };
+            prev_pos = field_end_pos(extra);
         }
     }
     conflicts
+}
+
+fn field_end_pos(f: &Field) -> (u64, usize) {
+    if f.ty.starts_with("shielded mapping") {
+        return (f.slot.saturating_add(8), 31);
+    }
+    let byte_len: usize = match f.ty.as_str() {
+        "bool" | "uint8" | "int8" | "bytes1" => 1,
+        "uint16" | "int16" | "bytes2" => 2,
+        "bytes3" => 3,
+        "uint32" | "int32" | "bytes4" => 4,
+        "bytes5" => 5,
+        "bytes6" => 6,
+        "bytes7" => 7,
+        "uint64" | "int64" | "bytes8" => 8,
+        "uint128" | "int128" => 16,
+        _ => 32,
+    };
+    let end_off = f.offset.saturating_add(byte_len.saturating_sub(1)).min(31);
+    (f.slot, end_off)
 }
 
 pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
@@ -133,7 +146,9 @@ pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
         let mut ty = &sv.ty;
         let mut depth = 0;
         while let Type::Mapping(k, v) = ty {
-            width(k)?;
+            if !matches!(k.as_ref(), Type::String | Type::Bytes) {
+                width(k)?;
+            }
             ty = v;
             depth += 1;
         }
@@ -165,8 +180,13 @@ pub(super) fn width(ty: &Type) -> Result<usize> {
             (*n / 8) as usize
         }
         Type::Bytes4 => 4,
+        // `[COMP-C02]` `FixedBytes(1..=8)` are scalar `i64` packed fields; `FixedBytes(9..=32)` are
+        // 32-byte `$get_word`/`$put_word` heap words and MUST occupy a full 32-byte slot so they
+        // never clobber adjacent packed fields in the same slot.
+        Type::FixedBytes(n) if (1..=8).contains(n) => *n as usize,
+        Type::FixedBytes(n) if (9..=32).contains(n) => 32,
         Type::Bool => 1,
-        Type::Bytes32 | Type::Tag32 => 32,
+        Type::Bytes32 | Type::Tag32 | Type::ContractRef(_) => 32,
         _ => bail!("unsupported slot field or mapping key: {:?}", ty),
     })
 }

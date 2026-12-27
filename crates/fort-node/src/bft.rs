@@ -102,7 +102,11 @@ impl BftVote {
         high_qc_round: Option<u32>,
     ) -> [u8; 32] {
         let mut buf = Vec::with_capacity(288);
-        buf.extend_from_slice(b"fort:bft:vote:v1:");
+        if protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            buf.extend_from_slice(b"fort:bft:vote:v2:");
+        } else {
+            buf.extend_from_slice(b"fort:bft:vote:v1:");
+        }
         buf.extend_from_slice(&chain_id.to_le_bytes());
         buf.extend_from_slice(genesis_hash);
         buf.extend_from_slice(&protocol_version.to_le_bytes());
@@ -559,6 +563,123 @@ impl QuorumCertificate {
         Ok(())
     }
 
+    /// Protocol V13 (`FIP-109`): verifies exact integer storage-weighted supermajority
+    /// `signed_weight * 3 > total_weight * 2` over a 100-seat `WeightedSeat` committee
+    /// using domain `b"fort:bft:vote:v2:"` (when `protocol_version >= 13`).
+    pub fn verify_weighted(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis: [u8; 32],
+        seats: &[crate::committee::WeightedSeat],
+    ) -> Result<()> {
+        ensure!(self.chain_id == expected_chain_id, "QC chain_id mismatch");
+        ensure!(
+            self.genesis_hash == expected_genesis,
+            "QC genesis_hash mismatch"
+        );
+        ensure!(
+            self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080,
+            "weighted QC requires Protocol V13+, got V{}",
+            self.protocol_version
+        );
+        ensure!(
+            self.vote_type != BftVoteType::Timeout,
+            "QC cannot carry Timeout vote_type"
+        );
+        ensure!(!seats.is_empty(), "weighted committee cannot be empty");
+        ensure!(
+            self.signatures.len() <= seats.len(),
+            "weighted QC carries {} signatures exceeding committee size {}",
+            self.signatures.len(),
+            seats.len()
+        );
+        let mut weight_by_val: std::collections::HashMap<Address, u64> =
+            std::collections::HashMap::with_capacity(seats.len());
+        let mut total_weight: u128 = 0;
+        for s in seats {
+            ensure!(s.weight > 0, "weighted committee seat must have positive weight");
+            ensure!(
+                weight_by_val.insert(s.validator, s.weight).is_none(),
+                "weighted committee contains duplicate validator {}",
+                s.validator.to_bech32m()
+            );
+            total_weight = total_weight.saturating_add(u128::from(s.weight));
+        }
+        ensure!(total_weight > 0, "weighted committee total_weight must be > 0");
+
+        let digest = BftVote::signing_digest_parts(
+            self.chain_id,
+            &self.genesis_hash,
+            self.protocol_version,
+            self.height,
+            self.round,
+            self.vote_type,
+            &self.block_hash,
+            self.timestamp_ms,
+            &self.roots,
+            &self.manifest_hash,
+            None,
+        );
+        let mut seen_signers = HashSet::new();
+        let mut signed_weight: u128 = 0;
+        for s in &self.signatures {
+            let Some(&seat_weight) = weight_by_val.get(&s.validator) else {
+                bail!(
+                    "weighted QC signer {} is not in active weighted committee",
+                    s.validator.to_bech32m()
+                );
+            };
+            if !seen_signers.insert(s.validator) {
+                bail!(
+                    "weighted QC contains duplicate signature from validator {}",
+                    s.validator.to_bech32m()
+                );
+            }
+            if Address::from_pubkey(&s.pubkey) != s.validator {
+                bail!("weighted QC signer pubkey does not derive validator address");
+            }
+            if !verify_signature(s.sig_alg, &s.pubkey, &digest, &s.signature) {
+                bail!(
+                    "weighted QC PQ signature invalid for validator {}",
+                    s.validator.to_bech32m()
+                );
+            }
+            if self.vote_type == BftVoteType::Commit {
+                ensure!(
+                    !s.checkpoint_sig.is_empty(),
+                    "Commit QC signer {} missing paired checkpoint_sig",
+                    s.validator.to_bech32m()
+                );
+                let ckpt = StateCheckpoint {
+                    chain_id: self.chain_id,
+                    genesis_hash: self.genesis_hash,
+                    protocol_version: self.protocol_version,
+                    height: self.height,
+                    timestamp_ms: self.timestamp_ms,
+                    block_hash: self.block_hash,
+                    roots: self.roots,
+                    manifest_hash: self.manifest_hash,
+                    validator: s.validator,
+                    sig_alg: s.sig_alg,
+                    pubkey: s.pubkey.clone(),
+                    signature: s.checkpoint_sig.clone(),
+                };
+                if !ckpt.verify(expected_chain_id, expected_genesis) {
+                    bail!(
+                        "weighted QC paired checkpoint_sig invalid for validator {}",
+                        s.validator.to_bech32m()
+                    );
+                }
+            }
+            signed_weight = signed_weight.saturating_add(u128::from(seat_weight));
+        }
+        ensure!(
+            crate::committee::has_weighted_supermajority(signed_weight, total_weight),
+            "weighted QC signed_weight {signed_weight} / {total_weight} does not meet strict > 2/3 supermajority"
+        );
+        Ok(())
+    }
+
     /// Converts a Commit QC carrying paired `checkpoint_sig`s into a standard `FinalityCertificate`
     /// accepted by all legacy/existing `/finality/*`, `libfortitude`, and explorer verifiers.
     pub fn to_finality_certificate(&self) -> Result<FinalityCertificate> {
@@ -676,6 +797,79 @@ impl TimeoutCertificate {
             "TC has {} distinct valid timeout votes, need strict BFT quorum {}",
             valid_signers.len(),
             threshold
+        );
+        Ok(())
+    }
+
+    /// Protocol V13 (`FIP-109`): verifies exact integer storage-weighted supermajority
+    /// `signed_weight * 3 > total_weight * 2` on a `TimeoutCertificate` over a `WeightedSeat` committee.
+    pub fn verify_weighted(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis: [u8; 32],
+        seats: &[crate::committee::WeightedSeat],
+    ) -> Result<()> {
+        ensure!(self.chain_id == expected_chain_id, "TC chain_id mismatch");
+        ensure!(
+            self.genesis_hash == expected_genesis,
+            "TC genesis_hash mismatch"
+        );
+        ensure!(
+            self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080,
+            "weighted TC requires Protocol V13+, got V{}",
+            self.protocol_version
+        );
+        ensure!(!seats.is_empty(), "weighted committee cannot be empty");
+        ensure!(
+            self.votes.len() <= seats.len(),
+            "weighted TC carries {} votes exceeding committee size {}",
+            self.votes.len(),
+            seats.len()
+        );
+        let mut weight_by_val: std::collections::HashMap<Address, u64> =
+            std::collections::HashMap::with_capacity(seats.len());
+        let mut total_weight: u128 = 0;
+        for s in seats {
+            ensure!(s.weight > 0, "weighted committee seat must have positive weight");
+            ensure!(
+                weight_by_val.insert(s.validator, s.weight).is_none(),
+                "weighted committee contains duplicate validator {}",
+                s.validator.to_bech32m()
+            );
+            total_weight = total_weight.saturating_add(u128::from(s.weight));
+        }
+        ensure!(total_weight > 0, "weighted committee total_weight must be > 0");
+
+        let mut seen_signers = HashSet::new();
+        let mut signed_weight: u128 = 0;
+        for v in &self.votes {
+            ensure!(
+                v.vote_type == BftVoteType::Timeout
+                    && v.height == self.height
+                    && v.round == self.round
+                    && v.protocol_version == self.protocol_version,
+                "weighted TC contains mismatched vote entry"
+            );
+            let Some(&seat_weight) = weight_by_val.get(&v.sig.validator) else {
+                bail!(
+                    "weighted TC voter {} is not in active weighted committee",
+                    v.sig.validator.to_bech32m()
+                );
+            };
+            ensure!(
+                seen_signers.insert(v.sig.validator),
+                "weighted TC contains duplicate timeout vote from validator {}",
+                v.sig.validator.to_bech32m()
+            );
+            ensure!(
+                v.verify(expected_chain_id, expected_genesis),
+                "weighted TC contains invalid PQ vote signature"
+            );
+            signed_weight = signed_weight.saturating_add(u128::from(seat_weight));
+        }
+        ensure!(
+            crate::committee::has_weighted_supermajority(signed_weight, total_weight),
+            "weighted TC signed_weight {signed_weight} / {total_weight} does not meet strict > 2/3 supermajority"
         );
         Ok(())
     }

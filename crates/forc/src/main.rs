@@ -43,6 +43,9 @@ enum Commands {
         /// Optional output path for compiled FIP-114 Level 2 KoalaBear STARK circuit artifacts (`.zkcirc.json`).
         #[arg(long)]
         circuits: Option<PathBuf>,
+        /// Additional include directories for multi-file `import` resolution (repeatable).
+        #[arg(short = 'I', long = "include")]
+        include: Vec<PathBuf>,
     },
     /// Parse & validate a `.for` file and print its FIP-4 selectors & FRC-165 interface IDs.
     Selectors {
@@ -84,13 +87,20 @@ fn main() -> Result<()> {
             circuits,
             storage,
             layout,
+            include,
         } => {
             let src = std::fs::read_to_string(&input)?;
             anyhow::ensure!(
                 layout.is_none() || storage == forc::StorageTarget::Slots,
                 "--layout requires --storage slots"
             );
-            let compiled = forc::compile_for(&src, contract.as_deref(), storage)?;
+            let compiled = forc::compile_for_with_imports(
+                &src,
+                Some(&input),
+                &include,
+                contract.as_deref(),
+                storage,
+            )?;
             if storage == forc::StorageTarget::Slots
                 && compiled.wat.contains("\"delegate-call\"")
                 && !compiled.layout.is_empty()

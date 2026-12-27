@@ -207,11 +207,18 @@ async fn packed_fields_nested_keys_and_long_tail_cleanup() {
 #[test]
 fn reject_unsupported_or_ambiguous_storage() {
     for s in [
-        "mapping(string => uint256) m;",
         "uint256 a; bool a;",
-        "uint256[] a;",
+        "mapping(uint256[] => uint256) m;",
+        "f64 a;",
     ] {
         assert!(compile_for(&format!("contract C {{ {s} }}"), None, StorageTarget::Slots).is_err());
+    }
+    // v0.8.0: dynamic mapping keys and storage dynamic arrays are now supported cleanly in Slots mode!
+    for ok_s in [
+        "mapping(string => uint256) m;",
+        "uint256[] a;",
+    ] {
+        assert!(compile_for(&format!("contract C {{ {ok_s} }}"), None, StorageTarget::Slots).is_ok());
     }
 }
 

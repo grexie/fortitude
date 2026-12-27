@@ -1,4 +1,4 @@
-//! Rate-Limited Fortitude v0.1.2 Testnet Faucet (`FORT` + `FIR1` Token Drips).
+//! Rate-Limited Fortitude Maranaia Testnet Faucet (`FORT` + `FIR1` Token Drips).
 //!
 //! Mounted ONLY on the public rate-limited RPC node when `--enable-faucet` is configured
 //! (NEVER on root consensus validators or mainnet!).

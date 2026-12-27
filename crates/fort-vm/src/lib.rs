@@ -29,7 +29,7 @@ use fort_state::{AccessScope, StateFuelSchedule, StateSnapshot, StateWriteBatch,
 use serde::{Deserialize, Serialize};
 use solid_core::{ChainConfig, SolidEngine, Supervisor, WorkerState};
 use solid_pkg::{SolidArtifact, SOLID_MAGIC};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Semaphore;
 use wasmtime::component::{Component, InstancePre};
@@ -125,8 +125,8 @@ struct CachedContract {
     storage_mode: StorageMode,
 }
 
-// A compiled V7/V8/V9/V11/V12 component must never make a new import linkable in older protocol replay.
-type CacheKey = ([u8; 32], bool, bool, bool, bool, bool);
+// A compiled V7/V8/V9/V11/V12/V13 component must never make a new import linkable in older protocol replay.
+type CacheKey = ([u8; 32], bool, bool, bool, bool, bool, bool);
 
 #[derive(Default)]
 struct BoundedContractCache {
@@ -190,10 +190,14 @@ pub struct VmExecutionResult {
     pub emitted_value_total: u128,
     /// Total shielded `attached_value` accepted into `FIP-115` custody during this call (`v0.7.0`).
     pub custody_accepted_amount: u128,
-    /// Total native FORT permanently burned via `FIP-115` `burn-custody`/`burn-from-bucket` (`v0.7.0`).
+    /// Total native FORT permanently burned via `FIP-115` Mode A `burn-custody`/`burn-from-bucket` (`v0.7.0`).
     pub custody_burned: u128,
+    /// Total native FORT permanently burned via `FIP-115` Mode B `transform-custody-notes` (`v0.8.0`, `[CRIT-01]`).
+    pub mode_b_custody_burned: u128,
     /// Updated `ContractCustodyState.custody_balance` when `FIP-115` custody state was mutated (`v0.7.0`).
     pub custody_final_balance: Option<u128>,
+    /// All contracts whose Mode A `custody_balance` was modified in this transaction (`v0.8.0`, V13 multi-contract).
+    pub custody_final_balances: BTreeMap<fort_crypto::Address, u128>,
 }
 
 /// Deterministic integer-only smart-contract VM wrapping `solid-core`'s Chain Mode.
@@ -207,6 +211,7 @@ pub struct FortVm {
     v9_fip114_l2: bool,
     v11_fip115: bool,
     v12_clone_init: bool,
+    v13_l3_composability: bool,
     max_bytecode_bytes: usize,
     slot_semaphore: Arc<Semaphore>,
     cache: Arc<RwLock<BoundedContractCache>>,
@@ -267,6 +272,7 @@ impl FortVm {
             v9_fip114_l2: false,
             v11_fip115: false,
             v12_clone_init: false,
+            v13_l3_composability: false,
             max_bytecode_bytes,
             slot_semaphore: Arc::new(Semaphore::new(top_level_permits)),
             cache: Arc::new(RwLock::new(BoundedContractCache::default())),
@@ -307,6 +313,11 @@ impl FortVm {
         Ok(Self::with_defaults()?.for_protocol(12))
     }
 
+    /// Convenience constructor with Protocol V13 (`v0.8.0`: FIP-114 L3 cross-contract calls & FIP-115 Mode B) enabled.
+    pub fn with_v13_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(13))
+    }
+
     /// Node callers derive the version from the consensus schedule for this block.
     /// A cheap view shares the engine, bounded cache and concurrency semaphore.
     pub fn for_protocol(&self, version: u32) -> Self {
@@ -316,6 +327,7 @@ impl FortVm {
         vm.v9_fip114_l2 = version >= 9;
         vm.v11_fip115 = version >= 11;
         vm.v12_clone_init = version >= 12;
+        vm.v13_l3_composability = version >= 13;
         vm
     }
 
@@ -326,6 +338,10 @@ impl FortVm {
 
     pub fn v12_clone_init(&self) -> bool {
         self.v12_clone_init
+    }
+
+    pub fn v13_l3_composability(&self) -> bool {
+        self.v13_l3_composability
     }
 
     pub fn engine(&self) -> &SolidEngine {
@@ -415,6 +431,7 @@ impl FortVm {
             self.v9_fip114_l2,
             self.v11_fip115,
             self.v12_clone_init,
+            self.v13_l3_composability,
         );
         if let Some(existing) = self.cache.read().unwrap().get(&key) {
             return Ok(existing);
@@ -445,6 +462,7 @@ impl FortVm {
         let uses_slots = imports().any(|name| name == slots::INTERFACE);
         let uses_kv = imports().any(|name| name.split('@').next() == Some("solid:chain-state/kv"));
         let uses_custody = imports().any(|name| name == custody::INTERFACE);
+        let uses_custody_notes = imports().any(|name| name == custody::NOTES_INTERFACE);
         if self.slot_storage && uses_slots {
             if uses_kv {
                 bail!("a slot contract cannot also import legacy key-value storage");
@@ -453,6 +471,9 @@ impl FortVm {
         }
         if self.v11_fip115 && uses_custody {
             custody::link(&mut linker)?;
+        }
+        if self.v13_l3_composability && uses_custody_notes {
+            custody::link_custody_notes(&mut linker)?;
         }
         let storage_mode = if uses_slots {
             StorageMode::Slots
@@ -482,6 +503,7 @@ impl FortVm {
             self.v9_fip114_l2,
             self.v11_fip115,
             self.v12_clone_init,
+            self.v13_l3_composability,
         ))
     }
 
@@ -573,6 +595,7 @@ impl FortVm {
             v9_fip114_l2: self.v9_fip114_l2,
             v11_fip115: self.v11_fip115,
             v12_clone_init: self.v12_clone_init,
+            v13_l3_composability: self.v13_l3_composability,
             is_init_frame,
             vm_handle: Some(vm_clone),
             storage_mode: child_storage_mode,
@@ -677,6 +700,195 @@ impl FortVm {
         })
     }
 
+    /// Executes a Protocol V13 (`FIP-114` Level 3) cross-contract call (`call-contract` or `static-call`)
+    /// in the target contract's own storage namespace with atomic child savepoint & custody frame tracking.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_call_frame(
+        &self,
+        code_hash: [u8; 32],
+        component_bytes: &[u8],
+        child_ctx: ChainCallContext,
+        payload: Vec<u8>,
+        gas_limit: u64,
+        mut overlay: TxOverlay,
+        journal: Option<slots::Journal>,
+        delegate_depth: u8,
+        forwarded_value: u128,
+        forwarded_val_cm: Option<[u8; 32]>,
+        read_only: bool,
+    ) -> Result<(
+        std::result::Result<Vec<u8>, String>,
+        TxOverlay,
+        Option<slots::Journal>,
+        u64,
+        bool,
+    )> {
+        let cached = match self.compile_and_cache(code_hash, component_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok((
+                    Err(format!("call-contract target compilation failed: {e}")),
+                    overlay,
+                    journal,
+                    0,
+                    false,
+                ));
+            }
+        };
+
+        let target_addr = child_ctx.contract_address;
+        let snapshot_clone = overlay.snapshot().clone();
+        let vm_clone = self.clone();
+        let mut store = match self.supervisor.build_chain_store(gas_limit, |_| {}) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok((
+                    Err(format!("call-contract store init failed: {e}")),
+                    overlay,
+                    journal,
+                    0,
+                    false,
+                ));
+            }
+        };
+
+        let frame_save =
+            overlay.push_call_frame(target_addr, forwarded_value, forwarded_val_cm, read_only);
+        store.data_mut().insert_extension(ContractCallState {
+            ctx: child_ctx,
+            overlay,
+            delegate_depth,
+            v8_features: self.v8_features,
+            v9_fip114_l2: self.v9_fip114_l2,
+            v11_fip115: self.v11_fip115,
+            v12_clone_init: self.v12_clone_init,
+            v13_l3_composability: self.v13_l3_composability,
+            is_init_frame: false,
+            vm_handle: Some(vm_clone),
+            storage_mode: cached.storage_mode,
+        });
+        if let Some(j) = journal {
+            store.data_mut().insert_extension(j);
+        } else if self.slot_storage {
+            store.data_mut().insert_extension(slots::Journal::default());
+        }
+
+        let instance = match cached.instance_pre.instantiate_async(&mut store).await {
+            Ok(inst) => inst,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if msg.contains("maximum concurrent")
+                    || msg.contains("pooling")
+                    || msg.contains("allocation limit")
+                {
+                    bail!("internal VM pooling capacity exhausted during call-contract: {msg}");
+                }
+                let remaining = store.get_fuel().unwrap_or(0);
+                let fuel_used = gas_limit.saturating_sub(remaining);
+                let mut out_overlay = std::mem::replace(
+                    &mut store
+                        .data_mut()
+                        .get_extension_mut::<ContractCallState>()
+                        .expect("ContractCallState present")
+                        .overlay,
+                    TxOverlay::new(target_addr, snapshot_clone),
+                );
+                out_overlay.pop_call_frame(frame_save);
+                let out_journal = store.data().get_extension::<slots::Journal>().cloned();
+                let is_oof = store.data().out_of_fuel
+                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
+                    || msg.contains("all fuel consumed")
+                    || msg.contains("OutOfFuel");
+                return Ok((
+                    Err(format!("call-contract trapped: {err}")),
+                    out_overlay,
+                    out_journal,
+                    fuel_used,
+                    is_oof,
+                ));
+            }
+        };
+
+        let exec_res: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
+            if let Ok(func) = instance
+                .get_typed_func::<(Vec<u8>,), (std::result::Result<Vec<u8>, String>,)>(
+                    &mut store,
+                    "execute",
+                )
+            {
+                let (res,) = func.call_async(&mut store, (payload,)).await?;
+                Ok(res)
+            } else if let Ok(func) = instance.get_typed_func::<(), ()>(&mut store, "run") {
+                func.call_async(&mut store, ()).await?;
+                Ok(Ok(Vec::new()))
+            } else {
+                Err(wasmtime::Error::msg(
+                    "call-contract target exports neither `execute` nor `run`",
+                ))
+            }
+        }
+        .await;
+
+        let remaining = store.get_fuel().unwrap_or(0);
+        let fuel_used = gas_limit.saturating_sub(remaining);
+        let mut out_overlay = std::mem::replace(
+            &mut store
+                .data_mut()
+                .get_extension_mut::<ContractCallState>()
+                .expect("ContractCallState present")
+                .overlay,
+            TxOverlay::new(target_addr, snapshot_clone),
+        );
+        let child_accepted_mode_a = out_overlay.custody_accepted();
+        let child_consumed_mode_b = out_overlay.custody_note_consumed();
+        out_overlay.pop_call_frame(frame_save);
+        let out_journal = store.data().get_extension::<slots::Journal>().cloned();
+
+        Ok(match exec_res {
+            Ok(Ok(bytes)) => {
+                if forwarded_value > 0 && !child_accepted_mode_a {
+                    (
+                        Err(
+                            "call-contract child returned Ok without calling accept-custody() for forwarded value"
+                                .to_string(),
+                        ),
+                        out_overlay,
+                        out_journal,
+                        fuel_used,
+                        false,
+                    )
+                } else if forwarded_val_cm.is_some() && !child_consumed_mode_b {
+                    (
+                        Err(
+                            "forward-custody-note child returned Ok without calling accept-custody-note()"
+                                .to_string(),
+                        ),
+                        out_overlay,
+                        out_journal,
+                        fuel_used,
+                        false,
+                    )
+                } else {
+                    (Ok(bytes), out_overlay, out_journal, fuel_used, false)
+                }
+            }
+            Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false),
+            Err(err) => {
+                let is_oof = store.data().out_of_fuel
+                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
+                    || err.to_string().contains("all fuel consumed")
+                    || err.to_string().contains("OutOfFuel");
+                (
+                    Err(format!("call-contract trapped: {err:#}")),
+                    out_overlay,
+                    out_journal,
+                    fuel_used,
+                    is_oof,
+                )
+            }
+        })
+    }
+
     /// Executes an isolated child `init(...)` frame on a newly copied contract (`Protocol V12`)
     /// with `ctx.caller_tag == copying_contract_address` and its own storage overlay.
     #[allow(clippy::too_many_arguments)]
@@ -698,11 +910,11 @@ impl FortVm {
     )> {
         let cached = self.compile_and_cache(code_hash, component_bytes)?;
         let child_addr = child_ctx.contract_address;
-        // Disable mutating FIP-115 custody/payout inside isolated cloned-init frames so child
-        // custody/notes can never be silently dropped on parent merge (`TxOverlay::new` already
-        // sets `payout_budget = 0`).
+        // Disable mutating FIP-115 custody/payout & cross-contract calls inside isolated cloned-init
+        // frames so child custody/notes can never be silently dropped on parent merge (`[CRIT-04]`).
         let child_overlay = TxOverlay::new(child_addr, snapshot.clone())
-            .with_fip115_context(0, false);
+            .with_fip115_context(0, false)
+            .with_cloned_init_isolation();
         let vm_clone = self.clone();
         let mut store = self
             .supervisor
@@ -715,6 +927,7 @@ impl FortVm {
                     v9_fip114_l2: self.v9_fip114_l2,
                     v11_fip115: self.v11_fip115,
                     v12_clone_init: self.v12_clone_init,
+                    v13_l3_composability: self.v13_l3_composability,
                     is_init_frame: true,
                     vm_handle: Some(vm_clone),
                     storage_mode: cached.storage_mode,
@@ -828,13 +1041,18 @@ impl FortVm {
 
         let contract_addr = ctx.contract_address;
         let attached_value = ctx.disclosed_value.unwrap_or(0);
-        let custody_key = fort_state::custody_state_key(&contract_addr);
-        let target_exclusive = match &access_scope {
-            AccessScope::Unrestricted => true,
-            AccessScope::Restricted { writes, .. } => writes.contains(custody_key.as_slice()),
+        let mode_b_val_cm = if self.v13_l3_composability
+            && ctx.disclosed_value.is_none()
+            && ctx.attached_value_commitment != [0u8; 32]
+        {
+            Some(ctx.attached_value_commitment)
+        } else {
+            None
         };
+        let target_exclusive = access_scope.is_contract_exclusive(&contract_addr);
         let overlay = TxOverlay::new_scoped(contract_addr, snapshot, access_scope, payout_budget)
             .with_fip115_context(attached_value, target_exclusive)
+            .with_mode_b_attached_val_cm(mode_b_val_cm)
             .with_fip115_active(self.v11_fip115);
 
         let vm_clone = self.clone();
@@ -850,6 +1068,7 @@ impl FortVm {
                     v9_fip114_l2: self.v9_fip114_l2,
                     v11_fip115: self.v11_fip115,
                     v12_clone_init: self.v12_clone_init,
+                    v13_l3_composability: self.v13_l3_composability,
                     is_init_frame: payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR,
                     vm_handle: Some(vm_clone),
                     storage_mode,
@@ -900,7 +1119,9 @@ impl FortVm {
                         emitted_value_total: 0,
                         custody_accepted_amount: 0,
                         custody_burned: 0,
+                        mode_b_custody_burned: 0,
                         custody_final_balance: None,
+                        custody_final_balances: BTreeMap::new(),
                     });
                 }
 
@@ -932,7 +1153,9 @@ impl FortVm {
                         emitted_value_total: 0,
                         custody_accepted_amount: 0,
                         custody_burned: 0,
+                        mode_b_custody_burned: 0,
                         custody_final_balance: None,
+                        custody_final_balances: BTreeMap::new(),
                     });
                 }
                 let commit = overlay.into_write_batch_with_custody();
@@ -948,25 +1171,42 @@ impl FortVm {
                     emitted_value_total: commit.emitted_value_total,
                     custody_accepted_amount: commit.custody_accepted_amount,
                     custody_burned: commit.custody_burned,
+                    mode_b_custody_burned: commit.mode_b_custody_burned,
                     custody_final_balance: commit.custody_final_balance,
+                    custody_final_balances: commit.custody_final_balances,
                 })
             }
-            Ok(Err(reason)) => Ok(VmExecutionResult {
-                status: VmStatus::Reverted(reason),
-                fuel_consumed,
-                events: vec![],
-                write_batch: None,
-                emitted_value_total: 0,
-                custody_accepted_amount: 0,
-                custody_burned: 0,
-                custody_final_balance: None,
-            }),
+            Ok(Err(mut reason)) => {
+                // `[HIGH-01]` Cap revert reason length so malicious contracts cannot bloat TxReceipt.status
+                const MAX_REVERT_REASON_BYTES: usize = 1_024;
+                if reason.len() > MAX_REVERT_REASON_BYTES {
+                    let mut end = MAX_REVERT_REASON_BYTES;
+                    while !reason.is_char_boundary(end) {
+                        end = end.saturating_sub(1);
+                    }
+                    reason.truncate(end);
+                }
+                Ok(VmExecutionResult {
+                    status: VmStatus::Reverted(reason),
+                    fuel_consumed,
+                    events: vec![],
+                    write_batch: None,
+                    emitted_value_total: 0,
+                    custody_accepted_amount: 0,
+                    custody_burned: 0,
+                    mode_b_custody_burned: 0,
+                    custody_final_balance: None,
+                    custody_final_balances: BTreeMap::new(),
+                })
+            }
             Err(err) => {
-                // `[VM-AUD-04]` Never convert Wasmtime pooling/allocator exhaustion into a guest
+                // `[VM-AUD-04]` `[MED-02]` Never convert Wasmtime pooling/allocator exhaustion into a guest
                 // `VmStatus::Trapped` (which would cause nondeterministic state-root divergence!).
                 let err_msg = format!("{err:#}");
                 if err_msg.contains("maximum concurrent")
                     || err_msg.contains("pooling allocator")
+                    || err_msg.contains("pooling capacity")
+                    || err_msg.contains("allocation limit")
                     || err_msg.contains("failed to allocate")
                 {
                     return Err(anyhow::anyhow!(
@@ -996,7 +1236,9 @@ impl FortVm {
                     emitted_value_total: 0,
                     custody_accepted_amount: 0,
                     custody_burned: 0,
+                    mode_b_custody_burned: 0,
                     custody_final_balance: None,
+                    custody_final_balances: BTreeMap::new(),
                 })
             }
         }

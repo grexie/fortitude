@@ -230,10 +230,304 @@ pub struct PublicTxBody {
     pub data: Vec<u8>,
 }
 
+/// Protocol V13 (`v0.8.0`) fee-free system maintenance action signed by a registered
+/// ML-DSA-65 validator or storage provider (`TxKind::System`). Strictly rejected on V1–V12.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemTxAction {
+    RegisterValidator {
+        operator_id: [u8; 32],
+        /// Canonical serialized `ShieldedPaymentAddress` bytes for matured shielded epoch rewards.
+        reward_payment_address: Vec<u8>,
+    },
+    PreCommitSector {
+        record: crate::porep::Fip106SectorRecord,
+        claimed_pc_id: [u8; 32],
+        openings: Vec<fort_crypto::KoalaStorageSealSampleOpening>,
+        proof_bytes: Vec<u8>,
+        porep_signature: Vec<u8>,
+    },
+    ProveCommitSector {
+        pc_id: [u8; 32],
+        beacon_1: [u8; 32],
+        openings: Vec<fort_crypto::KoalaStorageSealSampleOpening>,
+        proof_bytes: Vec<u8>,
+        porep_signature: Vec<u8>,
+    },
+    SubmitPoSt {
+        pc_id: [u8; 32],
+        epoch: u64,
+        cohort: u32,
+        response_bytes: Vec<u8>,
+    },
+    DeclareRecovery {
+        pc_id: [u8; 32],
+        epoch: u64,
+    },
+    SubmitRetrievalAudit {
+        receipt_bytes: Vec<u8>,
+    },
+    SubmitArchiveAppeal {
+        segment_id: [u8; 32],
+        shard_index: u8,
+        challenger: Address,
+        reason: String,
+    },
+    RegisterArchiveSegment {
+        segment_id: [u8; 32],
+        start_height: u64,
+        end_height: u64,
+        manifest_hash: [u8; 32],
+        shard_roots: [[u8; 32]; 10],
+    },
+    ConfirmShardRepair {
+        segment_id: [u8; 32],
+        shard_index: u8,
+        provider_id: [u8; 32],
+        shard_root: [u8; 32],
+    },
+    BeaconCommit {
+        epoch: u64,
+        commitment: [u8; 32],
+    },
+    BeaconReveal {
+        epoch: u64,
+        secret: [u8; 32],
+    },
+}
+
+impl SystemTxAction {
+    /// Deterministic canonical binary SHA3-256 digest (zero JSON dependence!).
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        use sha3::{Digest, Sha3_256};
+        let mut h = Sha3_256::new();
+        h.update(b"fort:systx:act:v1:");
+        let hash_mp = |h: &mut Sha3_256, mp: &fort_crypto::KoalaStorageMerkleProof| {
+            h.update(mp.leaf_index.to_le_bytes());
+            h.update((mp.siblings.len() as u32).to_le_bytes());
+            for sib in &mp.siblings {
+                h.update(sib);
+            }
+        };
+        let hash_opening = |h: &mut Sha3_256, o: &fort_crypto::KoalaStorageSealSampleOpening| {
+            h.update(o.index.to_le_bytes());
+            h.update(o.parent_index.to_le_bytes());
+            h.update(o.parent_col_digest);
+            h.update(o.data_digest);
+            h.update(o.col_leaf);
+            h.update(o.replica_leaf);
+            hash_mp(h, &o.col_merkle_proof);
+            hash_mp(h, &o.replica_merkle_proof);
+            hash_mp(h, &o.data_merkle_proof);
+            hash_mp(h, &o.parent_merkle_proof);
+        };
+        match self {
+            Self::RegisterValidator {
+                operator_id,
+                reward_payment_address,
+            } => {
+                h.update([1u8]);
+                h.update(operator_id);
+                h.update((reward_payment_address.len() as u32).to_le_bytes());
+                h.update(reward_payment_address);
+            }
+            Self::PreCommitSector {
+                record,
+                claimed_pc_id,
+                openings,
+                proof_bytes,
+                porep_signature,
+            } => {
+                h.update([2u8]);
+                h.update(record.chain_id.to_le_bytes());
+                h.update(record.genesis_hash);
+                h.update(record.profile);
+                h.update((record.provider_pubkey.len() as u32).to_le_bytes());
+                h.update(&record.provider_pubkey);
+                h.update(record.sector_number.to_le_bytes());
+                h.update(record.reg_epoch.to_le_bytes());
+                h.update(record.reg_anchor);
+                h.update(record.beacon_0);
+                h.update([record.kind]);
+                h.update(record.assignment_id);
+                h.update(record.comm_d);
+                h.update(record.comm_c);
+                h.update(record.comm_r);
+                h.update(record.replaces_pc_id);
+                h.update(record.precommit_height.to_le_bytes());
+                h.update(record.min_delay.to_le_bytes());
+                h.update(claimed_pc_id);
+                h.update((openings.len() as u32).to_le_bytes());
+                for o in openings {
+                    hash_opening(&mut h, o);
+                }
+                h.update((proof_bytes.len() as u32).to_le_bytes());
+                h.update(proof_bytes);
+                h.update((porep_signature.len() as u32).to_le_bytes());
+                h.update(porep_signature);
+            }
+            Self::ProveCommitSector {
+                pc_id,
+                beacon_1,
+                openings,
+                proof_bytes,
+                porep_signature,
+            } => {
+                h.update([3u8]);
+                h.update(pc_id);
+                h.update(beacon_1);
+                h.update((openings.len() as u32).to_le_bytes());
+                for o in openings {
+                    hash_opening(&mut h, o);
+                }
+                h.update((proof_bytes.len() as u32).to_le_bytes());
+                h.update(proof_bytes);
+                h.update((porep_signature.len() as u32).to_le_bytes());
+                h.update(porep_signature);
+            }
+            Self::SubmitPoSt {
+                pc_id,
+                epoch,
+                cohort,
+                response_bytes,
+            } => {
+                h.update([4u8]);
+                h.update(pc_id);
+                h.update(epoch.to_le_bytes());
+                h.update(cohort.to_le_bytes());
+                h.update((response_bytes.len() as u32).to_le_bytes());
+                h.update(response_bytes);
+            }
+            Self::DeclareRecovery { pc_id, epoch } => {
+                h.update([5u8]);
+                h.update(pc_id);
+                h.update(epoch.to_le_bytes());
+            }
+            Self::SubmitRetrievalAudit { receipt_bytes } => {
+                h.update([6u8]);
+                h.update((receipt_bytes.len() as u32).to_le_bytes());
+                h.update(receipt_bytes);
+            }
+            Self::SubmitArchiveAppeal {
+                segment_id,
+                shard_index,
+                challenger,
+                reason,
+            } => {
+                h.update([7u8]);
+                h.update(segment_id);
+                h.update([*shard_index]);
+                h.update(challenger.as_bytes());
+                h.update((reason.len() as u32).to_le_bytes());
+                h.update(reason.as_bytes());
+            }
+            Self::RegisterArchiveSegment {
+                segment_id,
+                start_height,
+                end_height,
+                manifest_hash,
+                shard_roots,
+            } => {
+                h.update([8u8]);
+                h.update(segment_id);
+                h.update(start_height.to_le_bytes());
+                h.update(end_height.to_le_bytes());
+                h.update(manifest_hash);
+                for sr in shard_roots {
+                    h.update(sr);
+                }
+            }
+            Self::ConfirmShardRepair {
+                segment_id,
+                shard_index,
+                provider_id,
+                shard_root,
+            } => {
+                h.update([9u8]);
+                h.update(segment_id);
+                h.update([*shard_index]);
+                h.update(provider_id);
+                h.update(shard_root);
+            }
+            Self::BeaconCommit { epoch, commitment } => {
+                h.update([10u8]);
+                h.update(epoch.to_le_bytes());
+                h.update(commitment);
+            }
+            Self::BeaconReveal { epoch, secret } => {
+                h.update([11u8]);
+                h.update(epoch.to_le_bytes());
+                h.update(secret);
+            }
+        }
+        h.finalize().into()
+    }
+
+    /// Exact `O(1)` binary wire byte size estimate (zero heap allocation, zero JSON bloat).
+    pub fn estimated_wire_bytes(&self) -> usize {
+        let opening_bytes = |os: &[fort_crypto::KoalaStorageSealSampleOpening]| -> usize {
+            os.iter()
+                .map(|o| {
+                    160usize
+                        .saturating_add(o.col_merkle_proof.siblings.len().saturating_mul(32))
+                        .saturating_add(o.replica_merkle_proof.siblings.len().saturating_mul(32))
+                        .saturating_add(o.data_merkle_proof.siblings.len().saturating_mul(32))
+                        .saturating_add(o.parent_merkle_proof.siblings.len().saturating_mul(32))
+                })
+                .sum()
+        };
+        match self {
+            Self::RegisterValidator {
+                reward_payment_address,
+                ..
+            } => 40usize.saturating_add(reward_payment_address.len()),
+            Self::PreCommitSector {
+                record,
+                openings,
+                proof_bytes,
+                porep_signature,
+                ..
+            } => 256usize
+                .saturating_add(record.provider_pubkey.len())
+                .saturating_add(opening_bytes(openings))
+                .saturating_add(proof_bytes.len())
+                .saturating_add(porep_signature.len()),
+            Self::ProveCommitSector {
+                openings,
+                proof_bytes,
+                porep_signature,
+                ..
+            } => 96usize
+                .saturating_add(opening_bytes(openings))
+                .saturating_add(proof_bytes.len())
+                .saturating_add(porep_signature.len()),
+            Self::SubmitPoSt { response_bytes, .. } => 48usize.saturating_add(response_bytes.len()),
+            Self::DeclareRecovery { .. } => 48,
+            Self::SubmitRetrievalAudit { receipt_bytes } => {
+                16usize.saturating_add(receipt_bytes.len())
+            }
+            Self::SubmitArchiveAppeal { reason, .. } => 80usize.saturating_add(reason.len()),
+            Self::RegisterArchiveSegment { .. } => 416,
+            Self::ConfirmShardRepair { .. } => 104,
+            Self::BeaconCommit { .. } | Self::BeaconReveal { .. } => 48,
+        }
+    }
+}
+
+/// Protocol V13 fee-free consensus maintenance transaction body (`gas_price == 0`, zero user FORT fee,
+/// rate-limited per `(sender, epoch)` with strictly increasing `seq`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemTxBody {
+    pub sender: Address,
+    pub epoch: u64,
+    pub seq: u64,
+    pub action: SystemTxAction,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TxKind {
     Shielded(ShieldedTxBody),
     Public(PublicTxBody),
+    System(SystemTxBody),
 }
 
 /// Execution payload stored inside `Block.body` (separated from large PQ witnesses!).
@@ -320,7 +614,10 @@ impl TxBody {
         let mut buf = Vec::with_capacity(320);
         let is_v3_public = matches!(&self.kind, TxKind::Public(p) if p.sender.is_some());
         let is_v4_sponsored = matches!(&self.kind, TxKind::Shielded(s) if s.fee_sponsor.is_some());
-        if is_v3_public {
+        let is_v5_system = matches!(&self.kind, TxKind::System(_));
+        if is_v5_system {
+            buf.extend_from_slice(b"fort:tx:body:v5:system:");
+        } else if is_v3_public {
             buf.extend_from_slice(b"fort:tx:body:v3:");
         } else if is_v4_sponsored {
             buf.extend_from_slice(b"fort:tx:body:v4:sponsored:");
@@ -400,6 +697,13 @@ impl TxBody {
                 }
                 buf.extend_from_slice(&p.value.to_le_bytes());
                 push_bytes(&mut buf, &p.data);
+            }
+            TxKind::System(sys) => {
+                buf.push(3);
+                buf.extend_from_slice(sys.sender.as_bytes());
+                buf.extend_from_slice(&sys.epoch.to_le_bytes());
+                buf.extend_from_slice(&sys.seq.to_le_bytes());
+                buf.extend_from_slice(&sys.action.canonical_digest());
             }
         }
         sha3_256(&buf)
@@ -538,6 +842,13 @@ impl TxEnvelope {
             TxKind::Public(p) => {
                 sz = sz.saturating_add(64).saturating_add(p.data.len());
             }
+            TxKind::System(sys) => {
+                // O(1) exact binary size estimate without JSON inflation (`[AUD-TYPES-01]`):
+                // prevents valid ~48 KiB `SubmitPoSt` responses from inflating to >190 KiB JSON!
+                sz = sz
+                    .saturating_add(64)
+                    .saturating_add(sys.action.estimated_wire_bytes());
+            }
         }
         match &self.witness {
             TxWitness::Shielded(proof) => {
@@ -562,6 +873,23 @@ impl TxEnvelope {
             if p.sender.is_none() {
                 p.sender = Some(keypair.address());
             }
+        }
+        let hash = body.tx_hash();
+        let signature = keypair.sign(&hash)?;
+        Ok(Self {
+            body,
+            witness: TxWitness::PqSig {
+                sig_alg: keypair.alg,
+                pubkey: keypair.pubkey.clone(),
+                signature,
+            },
+        })
+    }
+
+    /// Signs a Protocol V13 fee-free `SystemTxBody` with the validator/provider's ML-DSA-65 keypair.
+    pub fn sign_system(mut body: TxBody, keypair: &PqKeypair) -> anyhow::Result<Self> {
+        if let TxKind::System(ref mut s) = body.kind {
+            s.sender = keypair.address();
         }
         let hash = body.tx_hash();
         let signature = keypair.sign(&hash)?;
@@ -665,6 +993,18 @@ pub struct BlockHeader {
     /// Canonical `FIP-104` aggregate `SupplySnapshot` commitment (`SHA3-256("fort:supply:v1:" || ...)`; V11+; `None` on V1–V10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supply_root: Option<[u8; 32]>,
+    /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to `Block.batch_seal` (`None` on V1–V12 or unsealed blocks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_seal_root: Option<[u8; 32]>,
+    /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to the PQ commit-reveal randomness beacon (`None` on V1–V12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_root: Option<[u8; 32]>,
+    /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to durable PoRep/PoSt epoch state (`None` on V1–V12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_root: Option<[u8; 32]>,
+    /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to the distributed `6`-of-`10` archive manifest registry (`None` on V1–V12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_manifest_root: Option<[u8; 32]>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -682,13 +1022,17 @@ impl BlockHeader {
     ///   Chain `4080` and `4314` replay hashes remain identical!
     /// - Protocol `V10` (`PROTOCOL_VERSION_V10_BFT`): uses `b"fort:blk:hdr:v4:"` committing to
     ///   `round`, `parent_qc_hash`, `evidence_root`, and `committee_root`.
-    /// - Protocol `V11+` (`PROTOCOL_VERSION_V11_GENESIS_ECON`): uses `b"fort:blk:hdr:v5:"` committing
-    ///   to all V4 fields plus `FIP-104` `supply_root`.
+    /// - Protocol `V11..=V12`: uses `b"fort:blk:hdr:v5:"` committing to all V4 fields plus `FIP-104` `supply_root`.
+    /// - Protocol `V13+` (`PROTOCOL_VERSION_V13_080`): uses `b"fort:blk:hdr:v6:"` committing to all V5 fields
+    ///   plus `batch_seal_root`, `beacon_root`, `storage_root`, and `archive_manifest_root`.
     pub fn signing_digest(&self) -> [u8; 32] {
+        let is_v6 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080;
         let is_v5 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V11_GENESIS_ECON;
         let is_v4 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V10_BFT;
-        let mut buf = Vec::with_capacity(560 + self.proposer_pubkey.len());
-        if is_v5 {
+        let mut buf = Vec::with_capacity(700 + self.proposer_pubkey.len());
+        if is_v6 {
+            buf.extend_from_slice(b"fort:blk:hdr:v6:");
+        } else if is_v5 {
             buf.extend_from_slice(b"fort:blk:hdr:v5:");
         } else if is_v4 {
             buf.extend_from_slice(b"fort:blk:hdr:v4:");
@@ -750,6 +1094,22 @@ impl BlockHeader {
                     buf.extend_from_slice(&h);
                 }
                 None => buf.push(0),
+            }
+        }
+        if is_v6 {
+            for opt in [
+                self.batch_seal_root,
+                self.beacon_root,
+                self.storage_root,
+                self.archive_manifest_root,
+            ] {
+                match opt {
+                    Some(h) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&h);
+                    }
+                    None => buf.push(0),
+                }
             }
         }
         sha3_256(&buf)

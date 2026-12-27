@@ -2991,7 +2991,9 @@ async fn dispatch_inbound_message(
                 let _ = tx.send(cert_json);
             }
         }
-        P2pMessage::RekeyInit(_)
+        P2pMessage::PorChallenge(_)
+        | P2pMessage::PorChunkResponse(_)
+        | P2pMessage::RekeyInit(_)
         | P2pMessage::RekeyAck(_)
         | P2pMessage::RekeyDone { .. }
         | P2pMessage::Chunk(_) => {}

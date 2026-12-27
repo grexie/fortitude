@@ -3,35 +3,55 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agg;
 pub mod air;
+pub mod custody_air;
 pub mod hash;
 pub mod l2;
 pub mod prover;
+pub mod storage_seal;
 
 pub use air::{
     build_main_trace_unchecked, build_prep_trace, derive_koala_public, validate_koala_witness,
     FortV05KoalaAir, KoalaOutputNote, KoalaPublic, KoalaSpendInput, KoalaWitness, ACTIVE_ROWS,
     LOG_ROWS, MAIN_W, PREP_W, PUB_N, ROWS,
 };
+pub use custody_air::{
+    custody_transform_verifier_id, decode_custody_transform_proof, derive_custody_transform_public,
+    encode_custody_transform_proof, prove_custody_transform, validate_custody_transform_witness,
+    verify_custody_transform, CustodyNoteWitness, CustodyTransformAir, CustodyTransformPublic,
+    CustodyTransformWitness, CustodyUserOutputWitness, CUSTODY_LOG_ROWS, CUSTODY_PROOF_MAGIC,
+    CUSTODY_PUB_N, CUSTODY_ROWS, MAX_CUSTODY_TRANSFORM_PROOF_BYTES,
+};
 pub use hash::{
     bytes32_to_koala_hashed, bytes32_to_koala_strict, hash_bytes_to_koala,
-    hash_bytes_to_koala_bytes32, koala_asset_id_to_digest, koala_compute_note_commitment,
-    koala_compute_note_commitment_bytes, koala_compute_nullifier, koala_compute_nullifier_bytes,
-    koala_compute_value_commitment, koala_compute_value_commitment_bytes,
-    koala_compute_value_commitment_for_asset_bytes, koala_derive_caller_tag,
-    koala_derive_caller_tag_bytes, koala_derive_spend_pk, koala_derive_spend_pk_bytes,
-    koala_derive_stealth_pk_hash, koala_derive_stealth_pk_hash_bytes, koala_derive_stealth_tweak,
-    koala_digest_to_bytes32, koala_empty_note_tree_root_bytes, koala_empty_subtree_hashes,
-    koala_merkle_hash_bytes32, koala_merkle_hash_bytes32_strict, koala_tag_salt_to_digest,
-    koala_target_contract_to_digest, limbs5_pad8, limbs5_to_u128, p2_merkle, p2_sponge,
-    poseidon2_16_permute, try_koala_compute_note_commitment_bytes,
-    try_koala_compute_nullifier_bytes, try_koala_derive_stealth_pk_hash_bytes, try_limbs5_to_u128,
-    u128_to_limbs5, KoalaDigest, DOM_BYTES_HASH, DOM_CALLER_TAG, DOM_FRC2634_CONSUME_NF,
+    hash_bytes_to_koala_bytes32, koala_asset_id_to_digest, koala_compute_custody_note_commitment,
+    koala_compute_note_commitment, koala_compute_note_commitment_bytes, koala_compute_nullifier,
+    koala_compute_nullifier_bytes, koala_compute_value_commitment,
+    koala_compute_value_commitment_bytes, koala_compute_value_commitment_for_asset_bytes,
+    koala_derive_caller_tag, koala_derive_caller_tag_bytes, koala_derive_spend_pk,
+    koala_derive_spend_pk_bytes, koala_derive_stealth_pk_hash, koala_derive_stealth_pk_hash_bytes,
+    koala_derive_stealth_tweak, koala_digest_to_bytes32, koala_empty_note_tree_root_bytes,
+    koala_empty_subtree_hashes, koala_merkle_hash_bytes32, koala_merkle_hash_bytes32_strict,
+    koala_tag_salt_to_digest, koala_target_contract_to_digest, limbs5_pad8, limbs5_to_u128,
+    p2_merkle, p2_sponge, poseidon2_16_permute, try_koala_compute_custody_note_commitment_bytes,
+    try_koala_compute_note_commitment_bytes, try_koala_compute_nullifier_bytes,
+    try_koala_derive_stealth_pk_hash_bytes, try_limbs5_to_u128, u128_to_limbs5, KoalaDigest,
+    DOM_BYTES_HASH, DOM_CALLER_TAG, DOM_CUSTODY_NOTE, DOM_FRC2634_CONSUME_NF,
     DOM_FRC2634_NF, DOM_FRC2634_PERMIT, DOM_FRC2634_SPEND, DOM_FRC2634_SPENDER, DOM_FRC3455_ENTRY,
     DOM_FRC3455_MINT_NF, DOM_FRC3455_NF, DOM_FRC34_CTX, DOM_FRC34_ENTRY, DOM_FRC34_KV,
     DOM_FRC34_KV_INIT, DOM_FRC34_MAP, DOM_FRC34_MINT_NF, DOM_FRC34_NF, DOM_FRC34_OWNER,
     DOM_FRC4634_CLAIM, DOM_FRC4634_CLAIM_NF, DOM_FRC4634_DEPOSIT_NF, DOM_FRC4634_NF,
-    DOM_FRC4634_SHARE, DOM_FRC4634_YIELD_NF, DOM_FRC734_NF, DOM_FRC734_NFT, DOM_NOTE_CM, DOM_NULLIFIER, DOM_SPEND_PK,
-    DOM_STEALTH_PK, DOM_TAG_CTX, DOM_VAL_CM, KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
+    DOM_FRC4634_SHARE, DOM_FRC4634_YIELD_NF, DOM_FRC734_NF, DOM_FRC734_NFT, DOM_NOTE_CM,
+    DOM_NULLIFIER, DOM_SEAL_COLUMN, DOM_SEAL_ENCODE, DOM_SEAL_LABEL, DOM_SPEND_PK, DOM_STEALTH_PK,
+    DOM_TAG_CTX, DOM_VAL_CM, KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
+};
+pub use storage_seal::{
+    compute_koala_storage_merkle_root, compute_koala_storage_seal_sample,
+    decode_koala_storage_seal_proof, encode_koala_storage_seal_proof,
+    koala_storage_seal_verifier_id, prove_koala_storage_seal, verify_koala_storage_merkle_proof,
+    verify_koala_storage_seal, verify_koala_storage_seal_openings, KoalaStorageMerkleProof,
+    KoalaStorageSealAir, KoalaStorageSealPublicInputs, KoalaStorageSealSampleOpening,
+    KoalaStorageSealSampleWitness, KOALA_SEAL_PROOF_MAGIC, KOALA_SEAL_SAMPLES,
+    MAX_KOALA_STORAGE_MERKLE_DEPTH, MAX_KOALA_STORAGE_SEAL_PROOF_BYTES,
 };
 pub use l2::{
     build_l2_main_trace, build_l2_prep_trace, compile_l2_program, decode_l2_descriptor,

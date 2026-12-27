@@ -1,6 +1,7 @@
 use crate::custody::{
-    is_fip101_vesting_contract, BucketState, ContractCustodyState, RebalanceOp, ReservedBucket,
-    MAX_BUCKETS_PER_CONTRACT, MAX_EXTENSION_WINDOW, MAX_REBALANCE_OPS, MIN_BUCKET_AMOUNT,
+    custody_state_key, is_fip101_vesting_contract, BucketState, ContractCustodyState,
+    CustodyNoteRecord, RebalanceOp, ReservedBucket, MAX_BUCKETS_PER_CONTRACT, MAX_EXTENSION_WINDOW,
+    MAX_REBALANCE_OPS, MIN_BUCKET_AMOUNT,
 };
 use crate::provider::{StateProvider, StateWriteBatch};
 use crate::trie::Account;
@@ -108,6 +109,24 @@ impl BlockOverlay {
         self.base.get_custody_bucket(contract, bucket_id)
     }
 
+    pub fn get_custody_note(
+        &self,
+        contract: &Address,
+        note_cm: &[u8; 32],
+    ) -> Result<Option<CustodyNoteRecord>> {
+        if let Some(entry) = self.pending.custody_note_updates.get(&(*contract, *note_cm)) {
+            return Ok(entry.clone());
+        }
+        self.base.get_custody_note(contract, note_cm)
+    }
+
+    pub fn has_spent_custody_note(&self, note_cm: &[u8; 32]) -> Result<bool> {
+        if self.pending.spent_custody_notes.contains(note_cm) {
+            return Ok(true);
+        }
+        self.base.has_spent_custody_note(note_cm)
+    }
+
     /// Creates an immutable zero-copy `Arc`-backed snapshot for concurrent parallel wave execution (`[P-03]`).
     pub fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
@@ -120,6 +139,8 @@ impl BlockOverlay {
                 sponsor_epochs: self.pending.sponsor_epoch_updates.clone(),
                 custody_states: self.pending.custody_updates.clone(),
                 custody_buckets: self.pending.bucket_updates.clone(),
+                custody_notes: self.pending.custody_note_updates.clone(),
+                spent_custody_notes: self.pending.spent_custody_notes.iter().copied().collect(),
             }),
         }
     }
@@ -152,6 +173,8 @@ struct SnapshotOverlay {
     sponsor_epochs: BTreeMap<[u8; 32], u64>,
     custody_states: BTreeMap<Address, ContractCustodyState>,
     custody_buckets: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
+    custody_notes: BTreeMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
+    spent_custody_notes: BTreeSet<[u8; 32]>,
 }
 
 /// Immutable read snapshot shared safely (`Send + Sync`) via `Arc` across concurrent pooled
@@ -225,6 +248,24 @@ impl StateSnapshot {
         }
         self.base.get_custody_bucket(contract, bucket_id)
     }
+
+    pub fn get_custody_note(
+        &self,
+        contract: &Address,
+        note_cm: &[u8; 32],
+    ) -> Result<Option<CustodyNoteRecord>> {
+        if let Some(entry) = self.overlay.custody_notes.get(&(*contract, *note_cm)) {
+            return Ok(entry.clone());
+        }
+        self.base.get_custody_note(contract, note_cm)
+    }
+
+    pub fn has_spent_custody_note(&self, note_cm: &[u8; 32]) -> Result<bool> {
+        if self.overlay.spent_custody_notes.contains(note_cm) {
+            return Ok(true);
+        }
+        self.base.has_spent_custody_note(note_cm)
+    }
 }
 
 /// Storage access policy enforced by `TxOverlay` during parallel wave execution (`[C-03]`).
@@ -240,50 +281,180 @@ pub enum AccessScope {
         writes: BTreeSet<Vec<u8>>,
         delegate_targets: BTreeSet<Address>,
     },
+    /// Protocol V13 multi-contract restricted scope supporting `FIP-114` Level 3 `call-contract`
+    /// and `static-call` with per-contract key sets (an empty `Vec::new()` key is a whole-contract wildcard).
+    RestrictedMulti {
+        reads_by_contract: BTreeMap<Address, BTreeSet<Vec<u8>>>,
+        writes_by_contract: BTreeMap<Address, BTreeSet<Vec<u8>>>,
+        delegate_targets: BTreeSet<Address>,
+        static_call_targets: BTreeSet<Address>,
+        call_targets: BTreeSet<Address>,
+    },
 }
 
-/// Per-transaction transactional KV, `FIP-115` custody/bucket, and shielded-output overlay with
-/// atomic revert-on-trap semantics, strict `AccessScope` enforcement (`[C-03]`), and contract
-/// payout value conservation (`[C-02]`).
+impl AccessScope {
+    pub fn allows_read(&self, root_contract: &Address, active: &Address, key: &[u8]) -> bool {
+        match self {
+            AccessScope::Unrestricted => true,
+            AccessScope::Restricted { reads, writes, .. } => {
+                active == root_contract && (reads.contains(key) || writes.contains(key))
+            }
+            AccessScope::RestrictedMulti {
+                reads_by_contract,
+                writes_by_contract,
+                ..
+            } => {
+                let in_reads = reads_by_contract
+                    .get(active)
+                    .is_some_and(|s| s.contains(&Vec::new()) || s.contains(key));
+                let in_writes = writes_by_contract
+                    .get(active)
+                    .is_some_and(|s| s.contains(&Vec::new()) || s.contains(key));
+                in_reads || in_writes
+            }
+        }
+    }
+
+    pub fn allows_write(&self, root_contract: &Address, active: &Address, key: &[u8]) -> bool {
+        match self {
+            AccessScope::Unrestricted => true,
+            AccessScope::Restricted { writes, .. } => {
+                active == root_contract && writes.contains(key)
+            }
+            AccessScope::RestrictedMulti {
+                writes_by_contract, ..
+            } => writes_by_contract
+                .get(active)
+                .is_some_and(|s| s.contains(&Vec::new()) || s.contains(key)),
+        }
+    }
+
+    pub fn allows_delegate(&self, impl_addr: &Address) -> bool {
+        match self {
+            AccessScope::Unrestricted => true,
+            AccessScope::Restricted {
+                delegate_targets, ..
+            }
+            | AccessScope::RestrictedMulti {
+                delegate_targets, ..
+            } => delegate_targets.contains(impl_addr),
+        }
+    }
+
+    pub fn allows_static_call(&self, target: &Address) -> bool {
+        match self {
+            AccessScope::Unrestricted => true,
+            AccessScope::Restricted {
+                delegate_targets, ..
+            } => delegate_targets.contains(target),
+            AccessScope::RestrictedMulti {
+                static_call_targets,
+                call_targets,
+                ..
+            } => static_call_targets.contains(target) || call_targets.contains(target),
+        }
+    }
+
+    pub fn allows_call(&self, target: &Address) -> bool {
+        match self {
+            AccessScope::Unrestricted => true,
+            AccessScope::Restricted { .. } => false,
+            AccessScope::RestrictedMulti { call_targets, .. } => call_targets.contains(target),
+        }
+    }
+
+    pub fn is_contract_exclusive(&self, contract: &Address) -> bool {
+        match self {
+            AccessScope::Unrestricted => true,
+            AccessScope::Restricted { writes, .. } => {
+                writes.contains(custody_state_key(contract).as_slice())
+            }
+            AccessScope::RestrictedMulti {
+                writes_by_contract, ..
+            } => writes_by_contract.get(contract).is_some_and(|s| {
+                s.contains(&Vec::new()) || s.contains(custody_state_key(contract).as_slice())
+            }),
+        }
+    }
+}
+
+/// Frame-local custody/context state saved before entering a nested V13 `call-contract` / `static-call`
+/// and restored upon returning to the caller frame.
+#[derive(Clone)]
+pub struct FrameCustodySavepoint {
+    contract: Address,
+    attached_value: u128,
+    custody_accepted: bool,
+    custody_accepted_amount: u128,
+    attached_custody_val_cm: Option<[u8; 32]>,
+    custody_note_consumed: bool,
+    read_only: bool,
+    is_top_level_frame: bool,
+    target_exclusive: bool,
+}
+
+/// Per-transaction transactional multi-contract KV, `FIP-115` Mode A & Mode B custody/bucket, and
+/// shielded-output overlay with atomic revert-on-trap semantics, strict `AccessScope` enforcement (`[C-03]`),
+/// and contract payout value conservation (`[C-02]`).
 pub struct TxOverlay {
+    root_contract: Address,
     contract: Address,
     snapshot: StateSnapshot,
     access_scope: AccessScope,
     payout_budget: u128,
     emitted_value_total: u128,
+    /// Legacy non-custody emissions from `root_contract` only (excludes child FIP-115 custody emissions — `[HIGH-03]`).
+    legacy_root_emitted_total: u128,
     emit_seq: u32,
-    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    storage_writes: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     emitted_notes: Vec<([u8; 32], EncryptedNote)>,
-    // FIP-115 host-enforced custody & bucket overlay (`v0.7.0`, Protocol V11)
+    // FIP-115 host-enforced Mode A custody & bucket overlay (`v0.7.0` V11 + V13 multi-contract)
     attached_value: u128,
     target_exclusive: bool,
     fip115_active: bool,
+    is_top_level_frame: bool,
+    read_only: bool,
+    /// Sticky isolation flag inside V12 cloned-init frames preventing custody/payout drops on merge (`[CRIT-04]`).
+    in_cloned_init: bool,
     custody_accepted: bool,
     custody_accepted_amount: u128,
+    top_level_custody_accepted_amount: u128,
+    /// Mode A explicit-amount custody burns (`burn-custody` / `burn-from-bucket`).
     custody_burned: u128,
-    custody_state: Option<ContractCustodyState>,
-    custody_dirty: bool,
-    bucket_writes: BTreeMap<[u8; 32], ReservedBucket>,
+    /// Mode B hidden-amount `CustodyNote` STARK burns (never debited from Mode A `total_contract_custody` — `[CRIT-01]`).
+    mode_b_custody_burned: u128,
+    custody_states: BTreeMap<Address, ContractCustodyState>,
+    custody_dirty: BTreeSet<Address>,
+    bucket_writes: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
+    // FIP-115 Mode B hidden-amount CustodyNote overlay (`v0.8.0`, Protocol V13)
+    attached_custody_val_cm: Option<[u8; 32]>,
+    custody_note_consumed: bool,
+    custody_note_updates: BTreeMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
+    spent_custody_notes: BTreeSet<[u8; 32]>,
     // Protocol V12: contract-to-contract code cloning & copier-only init state
     cloned_accounts: BTreeMap<Address, Account>,
-    extra_storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
 }
 
-/// Rollback checkpoint for nested `FIP-1967` `delegate-call` / V12 `clone-contract` frames inside a single transaction.
+/// Rollback checkpoint for nested `FIP-1967` `delegate-call`, V12 `clone-contract`, and V13 `call-contract` frames.
 #[derive(Clone)]
 pub struct TxOverlayCheckpoint {
     emitted_value_total: u128,
+    legacy_root_emitted_total: u128,
     emit_seq: u32,
-    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    storage_writes: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     emitted_notes_len: usize,
     custody_accepted: bool,
     custody_accepted_amount: u128,
+    top_level_custody_accepted_amount: u128,
     custody_burned: u128,
-    custody_state: Option<ContractCustodyState>,
-    custody_dirty: bool,
-    bucket_writes: BTreeMap<[u8; 32], ReservedBucket>,
+    mode_b_custody_burned: u128,
+    custody_states: BTreeMap<Address, ContractCustodyState>,
+    custody_dirty: BTreeSet<Address>,
+    bucket_writes: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
+    custody_note_consumed: bool,
+    custody_note_updates: BTreeMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
+    spent_custody_notes: BTreeSet<[u8; 32]>,
     cloned_accounts: BTreeMap<Address, Account>,
-    extra_storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
 }
 
 /// Summary returned by `TxOverlay::into_write_batch_with_custody`.
@@ -291,8 +462,13 @@ pub struct TxOverlayCommit {
     pub batch: StateWriteBatch,
     pub emitted_value_total: u128,
     pub custody_accepted_amount: u128,
+    /// Mode A explicit custody burn (debited from Mode A `total_contract_custody` and added to `total_contract_burned`).
     pub custody_burned: u128,
+    /// Mode B hidden-amount `CustodyNote` burn (added to `total_contract_burned` ONLY — `[CRIT-01]`).
+    pub mode_b_custody_burned: u128,
     pub custody_final_balance: Option<u128>,
+    /// All contracts whose Mode A `custody_balance` was modified in this transaction (`v0.8.0` V13 multi-contract).
+    pub custody_final_balances: BTreeMap<Address, u128>,
 }
 
 impl TxOverlay {
@@ -308,25 +484,35 @@ impl TxOverlay {
     ) -> Self {
         let target_exclusive = matches!(access_scope, AccessScope::Unrestricted);
         Self {
+            root_contract: contract,
             contract,
             snapshot,
             access_scope,
             payout_budget,
             emitted_value_total: 0,
+            legacy_root_emitted_total: 0,
             emit_seq: 0,
-            writes: BTreeMap::new(),
+            storage_writes: BTreeMap::new(),
             emitted_notes: Vec::new(),
             attached_value: 0,
             target_exclusive,
             fip115_active: false,
+            is_top_level_frame: true,
+            read_only: false,
+            in_cloned_init: false,
             custody_accepted: false,
             custody_accepted_amount: 0,
+            top_level_custody_accepted_amount: 0,
             custody_burned: 0,
-            custody_state: None,
-            custody_dirty: false,
+            mode_b_custody_burned: 0,
+            custody_states: BTreeMap::new(),
+            custody_dirty: BTreeSet::new(),
             bucket_writes: BTreeMap::new(),
+            attached_custody_val_cm: None,
+            custody_note_consumed: false,
+            custody_note_updates: BTreeMap::new(),
+            spent_custody_notes: BTreeSet::new(),
             cloned_accounts: BTreeMap::new(),
-            extra_storage: BTreeMap::new(),
         }
     }
 
@@ -337,45 +523,151 @@ impl TxOverlay {
         self
     }
 
+    /// Configures optional `FIP-115` Mode B hidden `attached_value_commitment` (when `disclosed_value == None`).
+    pub fn with_mode_b_attached_val_cm(mut self, val_cm: Option<[u8; 32]>) -> Self {
+        self.attached_custody_val_cm = val_cm;
+        self
+    }
+
     /// Marks whether Protocol V11+ (`FIP-115`) custody accounting is active on this call (`[VM-AUD-02]`).
     pub fn with_fip115_active(mut self, active: bool) -> Self {
         self.fip115_active = active;
         self
     }
 
-    /// Captures a deterministic savepoint before entering a nested `FIP-1967` `delegate-call` or V12 `clone-contract`.
+    /// Marks this overlay as an isolated V12 cloned-init subtree (`[CRIT-04]`): blocks `call-contract`,
+    /// `forward-custody-note`, and all custody/payout mutations across the entire subtree.
+    pub fn with_cloned_init_isolation(mut self) -> Self {
+        self.in_cloned_init = true;
+        self
+    }
+
+    pub fn is_in_cloned_init(&self) -> bool {
+        self.in_cloned_init
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn attached_custody_val_cm(&self) -> Option<[u8; 32]> {
+        self.attached_custody_val_cm
+    }
+
+    pub fn custody_note_consumed(&self) -> bool {
+        self.custody_note_consumed
+    }
+
+    /// Pushes a nested V13 `call-contract` / `static-call` frame, switching `active_contract`
+    /// and frame-local custody acceptance state while sharing uncommitted multi-contract state.
+    pub fn push_call_frame(
+        &mut self,
+        target: Address,
+        forwarded_mode_a_value: u128,
+        forwarded_mode_b_val_cm: Option<[u8; 32]>,
+        read_only: bool,
+    ) -> FrameCustodySavepoint {
+        let save = FrameCustodySavepoint {
+            contract: self.contract,
+            attached_value: self.attached_value,
+            custody_accepted: self.custody_accepted,
+            custody_accepted_amount: self.custody_accepted_amount,
+            attached_custody_val_cm: self.attached_custody_val_cm,
+            custody_note_consumed: self.custody_note_consumed,
+            read_only: self.read_only,
+            is_top_level_frame: self.is_top_level_frame,
+            target_exclusive: self.target_exclusive,
+        };
+        let child_exclusive = !self.in_cloned_init && self.access_scope.is_contract_exclusive(&target);
+        self.contract = target;
+        self.attached_value = forwarded_mode_a_value;
+        self.custody_accepted = false;
+        self.custody_accepted_amount = 0;
+        self.attached_custody_val_cm = forwarded_mode_b_val_cm;
+        self.custody_note_consumed = false;
+        self.read_only = self.read_only || read_only;
+        self.is_top_level_frame = false;
+        self.target_exclusive = child_exclusive;
+        save
+    }
+
+    /// Restores the caller's frame-local context after a nested V13 `call-contract` / `static-call` returns.
+    pub fn pop_call_frame(&mut self, save: FrameCustodySavepoint) {
+        self.contract = save.contract;
+        self.attached_value = save.attached_value;
+        self.custody_accepted = save.custody_accepted;
+        self.custody_accepted_amount = save.custody_accepted_amount;
+        self.attached_custody_val_cm = save.attached_custody_val_cm;
+        self.custody_note_consumed = save.custody_note_consumed;
+        self.read_only = save.read_only;
+        self.is_top_level_frame = save.is_top_level_frame;
+        self.target_exclusive = save.target_exclusive;
+    }
+
+    /// Debits `value` from the current contract's Mode A `free_balance` prior to forwarding it
+    /// to a callee via V13 `call-contract` (rolled back atomically if the callee reverts or fails
+    /// to call `accept-custody()`).
+    pub fn debit_for_forward(&mut self, value: u128) -> Result<()> {
+        ensure!(!self.read_only, "static-call: value forwarding forbidden in read-only context");
+        self.ensure_custody_allowed(true)?;
+        ensure!(value > 0, "forwarded custody value must be > 0");
+        let cs = self.load_custody_state_mut()?;
+        let free = cs.free_balance()?;
+        ensure!(
+            value <= free,
+            "insufficient free_balance for cross-contract forwarding: requested {value}, free {free}"
+        );
+        cs.custody_balance = cs
+            .custody_balance
+            .checked_sub(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_balance underflow"))?;
+        self.custody_dirty.insert(self.contract);
+        Ok(())
+    }
+
+    /// Captures a deterministic savepoint before entering a nested `delegate-call`, `clone-contract`, or `call-contract`.
     pub fn checkpoint(&self) -> TxOverlayCheckpoint {
         TxOverlayCheckpoint {
             emitted_value_total: self.emitted_value_total,
+            legacy_root_emitted_total: self.legacy_root_emitted_total,
             emit_seq: self.emit_seq,
-            writes: self.writes.clone(),
+            storage_writes: self.storage_writes.clone(),
             emitted_notes_len: self.emitted_notes.len(),
             custody_accepted: self.custody_accepted,
             custody_accepted_amount: self.custody_accepted_amount,
+            top_level_custody_accepted_amount: self.top_level_custody_accepted_amount,
             custody_burned: self.custody_burned,
-            custody_state: self.custody_state.clone(),
-            custody_dirty: self.custody_dirty,
+            mode_b_custody_burned: self.mode_b_custody_burned,
+            custody_states: self.custody_states.clone(),
+            custody_dirty: self.custody_dirty.clone(),
             bucket_writes: self.bucket_writes.clone(),
+            custody_note_consumed: self.custody_note_consumed,
+            custody_note_updates: self.custody_note_updates.clone(),
+            spent_custody_notes: self.spent_custody_notes.clone(),
             cloned_accounts: self.cloned_accounts.clone(),
-            extra_storage: self.extra_storage.clone(),
         }
     }
 
-    /// Atomically restores all storage writes, `FIP-115` custody/bucket state, V12 cloned contracts,
-    /// and emitted shielded notes to a prior savepoint if a nested frame reverts or traps.
+    /// Atomically restores all multi-contract storage writes, `FIP-115` Mode A & Mode B custody/bucket state,
+    /// V12 cloned contracts, and emitted shielded notes to a prior savepoint if a nested frame reverts or traps.
     pub fn rollback(&mut self, cp: TxOverlayCheckpoint) {
         self.emitted_value_total = cp.emitted_value_total;
+        self.legacy_root_emitted_total = cp.legacy_root_emitted_total;
         self.emit_seq = cp.emit_seq;
-        self.writes = cp.writes;
+        self.storage_writes = cp.storage_writes;
         self.emitted_notes.truncate(cp.emitted_notes_len);
         self.custody_accepted = cp.custody_accepted;
         self.custody_accepted_amount = cp.custody_accepted_amount;
+        self.top_level_custody_accepted_amount = cp.top_level_custody_accepted_amount;
         self.custody_burned = cp.custody_burned;
-        self.custody_state = cp.custody_state;
+        self.mode_b_custody_burned = cp.mode_b_custody_burned;
+        self.custody_states = cp.custody_states;
         self.custody_dirty = cp.custody_dirty;
         self.bucket_writes = cp.bucket_writes;
+        self.custody_note_consumed = cp.custody_note_consumed;
+        self.custody_note_updates = cp.custody_note_updates;
+        self.spent_custody_notes = cp.spent_custody_notes;
         self.cloned_accounts = cp.cloned_accounts;
-        self.extra_storage = cp.extra_storage;
     }
 
     /// Reads an account, checking in-tx V12 cloned contracts before falling back to the base snapshot.
@@ -389,7 +681,7 @@ impl TxOverlay {
     /// Reads a storage entry for an arbitrary `(addr, key)` (used by host for V12 system keys),
     /// checking in-tx overlay writes before falling back to the base snapshot.
     pub fn get_extra_storage(&self, addr: &Address, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(v) = self.extra_storage.get(&(*addr, key.to_vec())) {
+        if let Some(v) = self.storage_writes.get(&(*addr, key.to_vec())) {
             return Ok(v.clone());
         }
         self.snapshot.get_storage(addr, key)
@@ -402,7 +694,7 @@ impl TxOverlay {
 
     /// Records a host-owned or child-contract storage write in the current transaction overlay.
     pub fn insert_extra_storage(&mut self, addr: Address, key: Vec<u8>, val: Option<Vec<u8>>) {
-        self.extra_storage.insert((addr, key), val);
+        self.storage_writes.insert((addr, key), val);
     }
 
     /// Merges a successful child cloned-contract `init` batch into this parent overlay atomically.
@@ -411,7 +703,7 @@ impl TxOverlay {
             self.cloned_accounts.insert(addr, acct);
         }
         for (k, v) in child_batch.storage {
-            self.extra_storage.insert(k, v);
+            self.storage_writes.insert(k, v);
         }
     }
 
@@ -419,13 +711,16 @@ impl TxOverlay {
         &self.snapshot
     }
 
-    /// Returns a read-only `StateSnapshot` overlaid with this transaction's pending cloned accounts,
-    /// extra storage, and contract storage writes so child `clone-contract`/`init-cloned` frames
+    /// Returns a read-only `StateSnapshot` overlaid with this transaction's pending cloned accounts
+    /// and multi-contract storage/custody writes so child `clone-contract`/`init-cloned` frames
     /// can inspect contracts created earlier in the same transaction.
     pub fn snapshot_with_clones(&self) -> StateSnapshot {
         if self.cloned_accounts.is_empty()
-            && self.extra_storage.is_empty()
-            && self.writes.is_empty()
+            && self.storage_writes.is_empty()
+            && self.custody_states.is_empty()
+            && self.bucket_writes.is_empty()
+            && self.custody_note_updates.is_empty()
+            && self.spent_custody_notes.is_empty()
         {
             return self.snapshot.clone();
         }
@@ -433,11 +728,20 @@ impl TxOverlay {
         for (addr, acct) in &self.cloned_accounts {
             ov.accounts.insert(*addr, acct.clone());
         }
-        for (k, v) in &self.extra_storage {
+        for (k, v) in &self.storage_writes {
             ov.storage.insert(k.clone(), v.clone());
         }
-        for (k, v) in &self.writes {
-            ov.storage.insert((self.contract, k.clone()), v.clone());
+        for (addr, cs) in &self.custody_states {
+            ov.custody_states.insert(*addr, cs.clone());
+        }
+        for (k, b) in &self.bucket_writes {
+            ov.custody_buckets.insert(*k, b.clone());
+        }
+        for (k, v) in &self.custody_note_updates {
+            ov.custody_notes.insert(*k, v.clone());
+        }
+        for cm in &self.spent_custody_notes {
+            ov.spent_custody_notes.insert(*cm);
         }
         StateSnapshot {
             base: self.snapshot.base.clone(),
@@ -479,16 +783,43 @@ impl TxOverlay {
         self.custody_burned
     }
 
+    pub fn mode_b_custody_burned(&self) -> u128 {
+        self.mode_b_custody_burned
+    }
+
     pub fn payout_budget_remaining(&self) -> u128 {
+        if self.in_cloned_init {
+            return 0;
+        }
         if let Ok(Some(cs)) = self.peek_existing_custody_state() {
             return cs.free_balance().unwrap_or(0);
+        }
+        if self.fip115_active && !is_fip101_vesting_contract(&self.contract) {
+            return self
+                .get_account_with_overlay(&self.contract)
+                .map(|a| a.balance)
+                .unwrap_or(0);
+        }
+        if !self.is_top_level_frame {
+            return 0;
         }
         self.payout_budget.saturating_sub(self.emitted_value_total)
     }
 
     pub fn can_emit_value(&self, value: u128) -> bool {
+        if self.in_cloned_init {
+            return false;
+        }
         if let Ok(Some(cs)) = self.peek_existing_custody_state() {
             return cs.free_balance().is_ok_and(|free| value <= free);
+        }
+        if self.fip115_active && !is_fip101_vesting_contract(&self.contract) {
+            return self
+                .get_account_with_overlay(&self.contract)
+                .is_ok_and(|a| value <= a.balance);
+        }
+        if !self.is_top_level_frame {
+            return false;
         }
         self.emitted_value_total
             .checked_add(value)
@@ -504,33 +835,33 @@ impl TxOverlay {
     }
 
     fn check_read_allowed(&self, key: &[u8]) -> Result<()> {
-        if let AccessScope::Restricted { reads, writes, .. } = &self.access_scope {
-            if !reads.contains(key) && !writes.contains(key) {
-                bail!(
-                    "undeclared storage read on key 0x{} outside transaction read_set/write_set",
-                    hex::encode(key)
-                );
-            }
+        if !self.access_scope.allows_read(&self.root_contract, &self.contract, key) {
+            bail!(
+                "undeclared storage read on key 0x{} outside transaction read_set/write_set",
+                hex::encode(key)
+            );
         }
         Ok(())
     }
 
     /// Check even a no-op SSTORE against the scheduler's declared footprint.
     pub fn check_write_allowed(&self, key: &[u8]) -> Result<()> {
-        if let AccessScope::Restricted { writes, .. } = &self.access_scope {
-            if !writes.contains(key) {
-                bail!(
-                    "undeclared storage write on key 0x{} outside transaction write_set",
-                    hex::encode(key)
-                );
-            }
+        ensure!(
+            !self.read_only,
+            "static-call: storage write forbidden in read-only context"
+        );
+        if !self.access_scope.allows_write(&self.root_contract, &self.contract, key) {
+            bail!(
+                "undeclared storage write on key 0x{} outside transaction write_set",
+                hex::encode(key)
+            );
         }
         Ok(())
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.check_read_allowed(key)?;
-        if let Some(v) = self.writes.get(key) {
+        if let Some(v) = self.storage_writes.get(&(self.contract, key.to_vec())) {
             return Ok(v.clone());
         }
         self.snapshot.get_storage(&self.contract, key)
@@ -539,19 +870,19 @@ impl TxOverlay {
     /// A slot restored to its pre-call value no longer needs a persistent write.
     pub fn discard_write(&mut self, key: &[u8]) -> Result<()> {
         self.check_write_allowed(key)?;
-        self.writes.remove(key);
+        self.storage_writes.remove(&(self.contract, key.to_vec()));
         Ok(())
     }
 
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
         self.check_write_allowed(&key)?;
-        self.writes.insert(key, Some(value));
+        self.storage_writes.insert((self.contract, key), Some(value));
         Ok(())
     }
 
     pub fn delete(&mut self, key: Vec<u8>) -> Result<()> {
         self.check_write_allowed(&key)?;
-        self.writes.insert(key, None);
+        self.storage_writes.insert((self.contract, key), None);
         Ok(())
     }
 
@@ -566,6 +897,14 @@ impl TxOverlay {
         );
         if mutating {
             ensure!(
+                !self.in_cloned_init,
+                "FIP-115 custody mutation forbidden inside isolated cloned-init frame"
+            );
+            ensure!(
+                !self.read_only,
+                "static-call: FIP-115 custody mutation forbidden in read-only context"
+            );
+            ensure!(
                 self.target_exclusive,
                 "FIP-115 custody mutation requires an exclusive execution wave (target_exclusive)"
             );
@@ -574,27 +913,33 @@ impl TxOverlay {
     }
 
     fn peek_existing_custody_state(&self) -> Result<Option<ContractCustodyState>> {
-        if let Some(ref cs) = self.custody_state {
+        if let Some(cs) = self.custody_states.get(&self.contract) {
             return Ok(Some(cs.clone()));
         }
         self.snapshot.get_custody_state(&self.contract)
     }
 
     fn load_custody_state_mut(&mut self) -> Result<&mut ContractCustodyState> {
-        if self.custody_state.is_none() {
-            let cs = match self.snapshot.get_custody_state(&self.contract)? {
+        let addr = self.contract;
+        if !self.custody_states.contains_key(&addr) {
+            let cs = match self.snapshot.get_custody_state(&addr)? {
                 Some(existing) => existing,
                 None => {
-                    let acct = self.snapshot.get_account(&self.contract)?;
+                    let acct = self.get_account_with_overlay(&addr)?;
                     // `[VM-AUD-02]` Defense-in-depth: subtract any already-emitted shielded value
-                    // in this tx so lazy initialization can NEVER restore spent balance!
+                    // when lazily initializing the root contract so spent balance is never restored!
+                    let prior_emitted = if addr == self.root_contract {
+                        self.legacy_root_emitted_total
+                    } else {
+                        0
+                    };
                     let net_bal = acct
                         .balance
-                        .checked_sub(self.emitted_value_total)
+                        .checked_sub(prior_emitted)
                         .ok_or_else(|| {
                             anyhow::anyhow!(
                                 "FIP-115 custody conservation error: emitted {} exceeds initial balance {}",
-                                self.emitted_value_total,
+                                prior_emitted,
                                 acct.balance
                             )
                         })?;
@@ -606,9 +951,9 @@ impl TxOverlay {
                 }
             };
             cs.validate()?;
-            self.custody_state = Some(cs);
+            self.custody_states.insert(addr, cs);
         }
-        Ok(self.custody_state.as_mut().expect("loaded above"))
+        Ok(self.custody_states.get_mut(&addr).expect("loaded above"))
     }
 
     pub fn custody_balances(&self) -> Result<(u128, u128, u128)> {
@@ -616,7 +961,7 @@ impl TxOverlay {
         let cs = match self.peek_existing_custody_state()? {
             Some(c) => c,
             None => {
-                let acct = self.snapshot.get_account(&self.contract)?;
+                let acct = self.get_account_with_overlay(&self.contract)?;
                 ContractCustodyState {
                     custody_balance: acct.balance,
                     reserved_total: 0,
@@ -629,10 +974,14 @@ impl TxOverlay {
     }
 
     /// `FIP-115` `accept-custody()`: credits `attached_value` into `custody_balance` at most once
-    /// per top-level call tree (`FIP-115` §2.1).
+    /// per call frame (`FIP-115` §2.1, and mutually exclusive with Mode B `accept-custody-note`).
     pub fn accept_custody(&mut self) -> Result<u128> {
         self.ensure_custody_allowed(true)?;
         ensure!(!self.custody_accepted, "custody already accepted in this call");
+        ensure!(
+            !self.custody_note_consumed,
+            "attached value already consumed as FIP-115 Mode B CustodyNote"
+        );
         let amt = self.attached_value;
         let cs = self.load_custody_state_mut()?;
         cs.custody_balance = cs
@@ -641,7 +990,10 @@ impl TxOverlay {
             .ok_or_else(|| anyhow::anyhow!("custody_balance overflow"))?;
         self.custody_accepted = true;
         self.custody_accepted_amount = amt;
-        self.custody_dirty = true;
+        if self.is_top_level_frame {
+            self.top_level_custody_accepted_amount = amt;
+        }
+        self.custody_dirty.insert(self.contract);
         Ok(amt)
     }
 
@@ -663,7 +1015,7 @@ impl TxOverlay {
             .custody_burned
             .checked_add(value)
             .ok_or_else(|| anyhow::anyhow!("custody_burned overflow"))?;
-        self.custody_dirty = true;
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
@@ -691,13 +1043,13 @@ impl TxOverlay {
             .checked_add(value)
             .ok_or_else(|| anyhow::anyhow!("emitted_value_total overflow"))?;
         self.emitted_notes.push((commitment, encrypted_note));
-        self.custody_dirty = true;
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
     pub fn get_bucket(&self, bucket_id: &[u8; 32]) -> Result<Option<ReservedBucket>> {
         self.ensure_custody_allowed(false)?;
-        if let Some(b) = self.bucket_writes.get(bucket_id) {
+        if let Some(b) = self.bucket_writes.get(&(self.contract, *bucket_id)) {
             return Ok(Some(b.clone()));
         }
         self.snapshot.get_custody_bucket(&self.contract, bucket_id)
@@ -755,8 +1107,8 @@ impl TxOverlay {
             state: BucketState::Active,
         };
         bucket.validate()?;
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(1)
     }
 
@@ -815,8 +1167,8 @@ impl TxOverlay {
             bucket.balance = new_amount;
         }
         bucket.validate()?;
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
@@ -875,8 +1227,8 @@ impl TxOverlay {
         bucket.encumbered_balance = next_enc;
         bucket.final_reclaim_height = new_final_reclaim;
         bucket.validate()?;
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
@@ -898,8 +1250,8 @@ impl TxOverlay {
             .checked_sub(sub_encumbered)
             .ok_or_else(|| anyhow::anyhow!("sub_encumbered exceeds encumbered_balance"))?;
         bucket.validate()?;
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
@@ -927,8 +1279,8 @@ impl TxOverlay {
         bucket.encumbered_balance = 0;
         bucket.state = BucketState::Draining;
         bucket.validate()?;
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(cleared)
     }
 
@@ -986,8 +1338,8 @@ impl TxOverlay {
             .ok_or_else(|| anyhow::anyhow!("emitted_value_total overflow"))?;
         bucket.validate()?;
         self.emitted_notes.push((commitment, encrypted_note));
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
@@ -1040,8 +1392,8 @@ impl TxOverlay {
             .checked_add(value)
             .ok_or_else(|| anyhow::anyhow!("custody_burned overflow"))?;
         bucket.validate()?;
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
@@ -1071,8 +1423,8 @@ impl TxOverlay {
             .checked_sub(value)
             .ok_or_else(|| anyhow::anyhow!("reserved_total underflow"))?;
         bucket.validate()?;
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
@@ -1160,8 +1512,8 @@ impl TxOverlay {
             .ok_or_else(|| anyhow::anyhow!("active_bucket_count underflow"))?;
         bucket.state = BucketState::Closed;
         bucket.validate()?;
-        self.bucket_writes.insert(bucket_id, bucket);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), bucket);
+        self.custody_dirty.insert(self.contract);
         Ok(())
     }
 
@@ -1224,9 +1576,147 @@ impl TxOverlay {
             state: BucketState::Active,
         };
         recycled.validate()?;
-        self.bucket_writes.insert(bucket_id, recycled);
-        self.custody_dirty = true;
+        self.bucket_writes.insert((self.contract, bucket_id), recycled);
+        self.custody_dirty.insert(self.contract);
         Ok(next_epoch)
+    }
+
+    // -------------------------------------------------------------------------
+    // FIP-115 Mode B Hidden-Amount CustodyNote Operations (`v0.8.0`, Protocol V13)
+    // -------------------------------------------------------------------------
+
+    pub fn get_custody_note(&self, note_cm: &[u8; 32]) -> Result<Option<CustodyNoteRecord>> {
+        self.ensure_custody_allowed(false)?;
+        if let Some(entry) = self.custody_note_updates.get(&(self.contract, *note_cm)) {
+            return Ok(entry.clone());
+        }
+        self.snapshot.get_custody_note(&self.contract, note_cm)
+    }
+
+    pub fn has_spent_custody_note(&self, note_cm: &[u8; 32]) -> Result<bool> {
+        if self.spent_custody_notes.contains(note_cm) {
+            return Ok(true);
+        }
+        self.snapshot.has_spent_custody_note(note_cm)
+    }
+
+    /// Materializes the current frame's hidden `attached_custody_val_cm` into a live `CustodyNoteRecord`.
+    pub fn accept_custody_note(
+        &mut self,
+        note_cm: [u8; 32],
+        block_height: u64,
+    ) -> Result<CustodyNoteRecord> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(
+            !self.custody_accepted,
+            "attached value already accepted via Mode A accept-custody()"
+        );
+        ensure!(
+            !self.custody_note_consumed,
+            "attached value commitment already consumed in this call"
+        );
+        let val_cm = self
+            .attached_custody_val_cm
+            .ok_or_else(|| anyhow::anyhow!("no hidden Mode B attached_value_commitment on this frame"))?;
+        ensure!(
+            !self.has_spent_custody_note(&note_cm)?,
+            "Mode B CustodyNote commitment already spent"
+        );
+        ensure!(
+            self.get_custody_note(&note_cm)?.is_none(),
+            "Mode B CustodyNote commitment already exists"
+        );
+        let rec = CustodyNoteRecord {
+            note_cm,
+            contract: self.contract,
+            val_cm,
+            created_height: block_height,
+        };
+        self.custody_note_consumed = true;
+        self.custody_note_updates
+            .insert((self.contract, note_cm), Some(rec.clone()));
+        Ok(rec)
+    }
+
+    /// Consumes a live Mode B `CustodyNote` owned by `self.contract` (e.g., before `forward-custody-note`).
+    pub fn consume_custody_note(&mut self, note_cm: &[u8; 32]) -> Result<CustodyNoteRecord> {
+        self.ensure_custody_allowed(true)?;
+        let rec = self
+            .get_custody_note(note_cm)?
+            .ok_or_else(|| anyhow::anyhow!("Mode B CustodyNote not found for active contract"))?;
+        ensure!(
+            !self.has_spent_custody_note(note_cm)?,
+            "Mode B CustodyNote already spent"
+        );
+        self.custody_note_updates
+            .insert((self.contract, *note_cm), None);
+        self.spent_custody_notes.insert(*note_cm);
+        Ok(rec)
+    }
+
+    /// Atomically applies a STARK-verified Mode B `CustodyTransformAir` state transition:
+    /// spends `in_note_cms` (+ optional unaccepted frame `attached_custody_val_cm`), creates
+    /// `out_records`, appends hidden-value `out_user_notes` into `note_tree`, and adds `burn_amount`
+    /// to `FIP-104` `custody_burned`.
+    pub fn apply_custody_note_transform(
+        &mut self,
+        in_note_cms: &[[u8; 32]],
+        consume_attached: bool,
+        out_records: Vec<CustodyNoteRecord>,
+        out_user_notes: Vec<([u8; 32], EncryptedNote)>,
+        burn_amount: u128,
+    ) -> Result<()> {
+        self.ensure_custody_allowed(true)?;
+        if consume_attached {
+            ensure!(
+                !self.custody_accepted,
+                "attached value already accepted via Mode A accept-custody()"
+            );
+            ensure!(
+                !self.custody_note_consumed,
+                "attached value commitment already consumed in this call"
+            );
+            ensure!(
+                self.attached_custody_val_cm.is_some(),
+                "consume_attached=true but frame has no hidden Mode B attached_value_commitment"
+            );
+        }
+        let cp = self.checkpoint();
+        let res = (|| -> Result<()> {
+            for cm in in_note_cms {
+                self.consume_custody_note(cm)?;
+            }
+            if consume_attached {
+                self.custody_note_consumed = true;
+            }
+            for rec in out_records {
+                ensure!(rec.contract == self.contract, "out CustodyNote contract mismatch");
+                ensure!(
+                    !self.has_spent_custody_note(&rec.note_cm)?,
+                    "output CustodyNote commitment already spent"
+                );
+                ensure!(
+                    self.get_custody_note(&rec.note_cm)?.is_none(),
+                    "duplicate output CustodyNote commitment"
+                );
+                self.custody_note_updates
+                    .insert((self.contract, rec.note_cm), Some(rec));
+            }
+            for (cm, enc) in out_user_notes {
+                self.emitted_notes.push((cm, enc));
+            }
+            if burn_amount > 0 {
+                self.mode_b_custody_burned = self
+                    .mode_b_custody_burned
+                    .checked_add(burn_amount)
+                    .ok_or_else(|| anyhow::anyhow!("mode_b_custody_burned overflow"))?;
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            self.rollback(cp);
+        }
+        res
     }
 
     /// Number of contracts cloned within this transaction overlay (`[VM-AUD-07]`).
@@ -1245,11 +1735,19 @@ impl TxOverlay {
         // Under Protocol V11+ (`FIP-115`), ALWAYS route non-vesting contracts through `free_balance`
         // custody accounting so legacy `emit-shielded-output` can NEVER bypass `accept-custody()`
         // or spend `reserved_total` (`[VM-AUD-02]`)!
+        ensure!(
+            !self.in_cloned_init,
+            "shielded payout forbidden inside isolated cloned-init frame"
+        );
         if (self.fip115_active && !crate::is_fip101_vesting_contract(&self.contract))
             || self.peek_existing_custody_state()?.is_some()
         {
             return self.emit_from_free_custody(value, commitment, encrypted_note);
         }
+        ensure!(
+            self.is_top_level_frame,
+            "legacy payout_budget fallback forbidden in nested call-contract frame (CRIT-03)"
+        );
         let next_total = self
             .emitted_value_total
             .checked_add(value)
@@ -1261,44 +1759,50 @@ impl TxOverlay {
             );
         }
         self.emitted_value_total = next_total;
+        self.legacy_root_emitted_total = self
+            .legacy_root_emitted_total
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("legacy_root_emitted_total overflow"))?;
         self.emitted_notes.push((commitment, encrypted_note));
         Ok(())
     }
 
-    /// Converts all buffered writes, `FIP-115` custody/bucket updates, and emitted shielded notes
-    /// into a `StateWriteBatch` on success.
+    /// Converts all buffered multi-contract writes, `FIP-115` Mode A & Mode B custody/bucket updates,
+    /// and emitted shielded notes into a `StateWriteBatch` on success.
     pub fn into_write_batch_with_custody(self) -> TxOverlayCommit {
         let mut batch = StateWriteBatch::default();
-        for (k, v) in self.writes {
-            batch.storage.insert((self.contract, k), v);
-        }
-        for (k, v) in self.extra_storage {
+        for (k, v) in self.storage_writes {
             batch.storage.insert(k, v);
         }
         for (addr, acct) in self.cloned_accounts {
             batch.accounts.insert(addr, acct);
         }
         batch.new_notes = self.emitted_notes;
-        let custody_final_balance = if self.custody_dirty {
-            if let Some(cs) = self.custody_state {
-                let bal = cs.custody_balance;
-                batch.custody_updates.insert(self.contract, cs);
-                Some(bal)
-            } else {
-                None
+        let mut custody_final_balances = BTreeMap::new();
+        for addr in &self.custody_dirty {
+            if let Some(cs) = self.custody_states.get(addr) {
+                custody_final_balances.insert(*addr, cs.custody_balance);
+                batch.custody_updates.insert(*addr, cs.clone());
             }
-        } else {
-            None
-        };
-        for (bid, bucket) in self.bucket_writes {
-            batch.bucket_updates.insert((self.contract, bid), bucket);
         }
+        let custody_final_balance = custody_final_balances.get(&self.root_contract).copied();
+        for ((addr, bid), bucket) in self.bucket_writes {
+            batch.bucket_updates.insert((addr, bid), bucket);
+        }
+        for (k, v) in self.custody_note_updates {
+            batch.custody_note_updates.insert(k, v);
+        }
+        batch
+            .spent_custody_notes
+            .extend(self.spent_custody_notes.into_iter());
         TxOverlayCommit {
             batch,
             emitted_value_total: self.emitted_value_total,
-            custody_accepted_amount: self.custody_accepted_amount,
+            custody_accepted_amount: self.top_level_custody_accepted_amount,
             custody_burned: self.custody_burned,
+            mode_b_custody_burned: self.mode_b_custody_burned,
             custody_final_balance,
+            custody_final_balances,
         }
     }
 

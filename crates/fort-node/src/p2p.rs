@@ -886,6 +886,9 @@ pub enum P2pMessage {
         height: u64,
         cert_json: Option<Vec<u8>>,
     },
+    /// Protocol V13 (`FIP-113`) Proof-of-Retrievability (PoR) peer challenge & chunk proof response.
+    PorChallenge(crate::por::PorChallenge),
+    PorChunkResponse(crate::por::PorChunkResponse),
     /// Bounded stream chunk reassembled into an inner serialized `P2pMessage`.
     Chunk(P2pChunkFrame),
 }

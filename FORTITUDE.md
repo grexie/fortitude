@@ -3,7 +3,7 @@
 **Companion to:** `SPEC.md`, `HOSTED.md` (`https://github.com/grexie/solid`), `specs/FIP-114.md`, & `specs/FRC-34.md` (`FRC-34/734/3455/2634/4634` Private ZK Standards)  
 **Release:** `v0.7.2` runs live **Testnet (`Chain 4314`, Protocol V12 — upgraded in-place from V10 → V11 → V12 with zero chain reset)**: 4-validator multi-AZ BFT consensus (`3`-of-`4` strict `> 2N/3` quorum, `certificates_complete: true` from Block 1, live `ML-KEM-768` + `ML-DSA-65` encrypted TCP P2P mesh, `FIP-113` `FORTSS01` chunked Merkle snapshots + peer-served `FORTAR01` history, pure-Rust HTTPS SigV4 optional S3, internal Prometheus `/metrics`), **`FIP-115`** general shielded contract custody & exclusive reservation buckets (`GET /custody/{addr}`), **`FIP-104`** certified `/supply` & `BlockHeader.supply_root`, **`FIP-100`** fixed resource fees (`fixed-fort-v1`), **`FIP-103`** shielded fee sponsorship, **`FIP-114` Level 2** programmable `shielded external` circuits & 64-root ring-buffer rollover, special-cased **`0x00000000` `init` opcode** with host-enforced creator/copier initialization (`FORTDEP1`, `FORTCLN1`, `clone-contract` / `init-cloned`), and decoupled Protocol **V13** gating for future Proof Network `batch_seal` activation.
 **Testnet Network Identity:** `chain_id = 4314` (`genesis_hash = SHA3-256("fort:genesis:v1:" || 4314u64_le) = 79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`, handoff ref `FORT-4314-v0.7.2-R1`; upgraded in-place V10 → V11 at Block `14,815` → V12 on Chain `4314`; Mainnet `chain_id = 4134` remains scheduled for `v1.0.0`; disposable testnet balances are NOT carried across resets or converted to mainnet)
-**Public Testnet RPC:** `https://rpc.testnet.fortitude.grexie.com` (rate-limited ECS Fargate; root validators disable public RPC)
+**Public Testnet RPC:** `https://rpc.testnet-maranaia.fortitude.grexie.com` (rate-limited ECS Fargate; root validators disable public RPC)
 **Active Testnet Validator Roster (4-Validator Multi-AZ BFT · Strict 3-of-4 Quorum):**
 - `root-1` (`eu-west-2a`): `fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3`
 - `root-2` (`eu-west-2b`): `fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa`
@@ -221,10 +221,10 @@ crates/
 ```
 
 ### Hosted Testnet Infrastructure (`Chain 4314`)
-- **Public RPC Endpoint:** `https://rpc.testnet.fortitude.grexie.com` (rate-limited ECS Fargate tasks across three availability zones behind edge HAProxy/ALB rate limits; root validators disable public RPC).
+- **Public RPC Endpoint:** `https://rpc.testnet-maranaia.fortitude.grexie.com` (rate-limited ECS Fargate tasks across three availability zones behind edge HAProxy/ALB rate limits; root validators disable public RPC).
 - **Backpressure:** Public RPC enforces tiered per-IP (public) and per-API-key (authenticated partner) bounded concurrency & burst queues (`HTTP 429` with `Retry-After` on burst) and `/readyz` quorum-readiness checks.
 - **Contract / dApp Hosting:** Developers deploy frontend UIs and indexers as regular `.solid` apps on `solid-hosted` (`<app>.solid.grexie.com`).
-- **Archival:** Finalized blocks archive asynchronously to the public Requester-Pays S3 bucket under prefix `testnet-v0.6.0` (`archive.rs`, with packed-history `FORTAR01` / `FORTDL01` support).
+- **Archival:** Finalized blocks archive asynchronously to the public Requester-Pays S3 bucket under prefix `testnet-maranaia` (`archive.rs`, with packed-history `FORTAR01` / `FORTDL01` support).
 
 ### 6.1 Explorer JSON-RPC 2.0, REST, WebSocket Subscriptions & Dedicated API Key Tier (`v0.5.2`–`v0.7.2`)
 
@@ -265,7 +265,7 @@ crates/
 3. **Post-Quantum Auth & Shielded STARK Verification:** `fort-cli` and `libfortitude` (`fort_zk.wasm`) generate blinded `FTKOAL01` KoalaBear + Poseidon2-16 FRI ZK-STARK proofs (and `ML-DSA-65` validator finality votes), which `fort-node` batch-verifies in parallel while deducting calibrated fuel.
 4. **Parallelism & Speed:** Non-overlapping transactions execute concurrently across pooled `.cwasm` slots with 250ms–500ms block slots and witness-separated payloads.
 5. **Revert on Trap:** A contract call (including nested `FIP-1967` `delegate-call` frames) that runs out of fuel (`OutOfFuel`) or traps reverts all `solid:chain-state` writes, pending events, and emitted shielded notes atomically while still deducting gas paid.
-6. **Hosted Live:** `https://rpc.testnet.fortitude.grexie.com` serves shielded transaction submission, finality certificate verification, and state queries behind bounded queue protection and `/readyz` quorum checks.
+6. **Hosted Live:** `https://rpc.testnet-maranaia.fortitude.grexie.com` serves shielded transaction submission, finality certificate verification, and state queries behind bounded queue protection and `/readyz` quorum checks.
 
 ---
 
@@ -292,7 +292,7 @@ The following hard invariants are enforced across `solid-core`, `fort-zk`, `fort
   - `CompactBlockAnnouncement`, `GET /block/{h}?witnesses=false`, `GET /block-header/{h}`, `GET /notes?compact=1`, and packed history (`FORTDL01` / `FORTAR01`) reduce sync bandwidth; `P2pTransportChannel` adds replay-protected SHAKE256-CTR + SHA3-256 MAC framing capped at 4 MiB for Phase 2 mesh transport.
 - **Consensus Upgradeability & Testnet Deployment Profile (`Chain 4314`, `[U-01]`–`[U-04]`):**
   - `BlockHeader` commits to `protocol_version: u32`, `upgrade_signal: Option<u32>`, and `supply_root: Option<[u8; 32]>` inside canonical binary `signing_digest()` (`fort:blk:hdr:v5:` under V11/V12, `v4:` under V10, `v3:` pre-V10), paired with a height-gated `ProtocolSchedule` & 2/3 supermajority signaling checks (`upgrade.rs`).
-  - Root consensus validators run on ECS Fargate with **public RPC disabled**, exposing only internal `/sync/*` consensus endpoints, archiving finalized blocks asynchronously to S3 (`testnet-v0.6.0`), and isolating local signing watermarks in both `validator_signer_watermarks` and an EFS-backed fenced `<db>.signer.json` sidecar (`[P0-02]`).
+  - Root consensus validators run on ECS Fargate with **public RPC disabled**, exposing only internal `/sync/*` consensus endpoints, archiving finalized blocks asynchronously to S3 (`testnet-maranaia`), and isolating local signing watermarks in both `validator_signer_watermarks` and an EFS-backed fenced `<db>.signer.json` sidecar (`[P0-02]`).
   - The Chain `4314` public RPC deployment profile uses three rate-limited RPC tasks across three zones (only one task runs the faucet). One verified GitHub account can claim up to **0.5 shielded FORT** and **10 tFRC20** per rolling 24 hours on Chain `4314` (same policy carried forward from retired historical Chain `4080`). Each asset has its own clock. The writer keys the allowance to the numeric GitHub user ID and asset across all recipient addresses, tags and IPs. One submission uses the full allowance for that asset, even when the relay result is uncertain. Native `FORT` remains shielded-only. Origin `fort-node` tasks default to **`40 RPS`** per client IP (`--max-per-client 8` in the ECS task definition; `10/min` burst `6` for faucet claims) and **`500 RPS`** per authenticated partner API key (`FORT_RPC_API_KEY_RPS`, clamped `1..=5000`; `SHA3-256` hashes in `FORT_RPC_API_KEY_HASHES` via `X-API-Key` or `Authorization: Bearer`, with `?api_key=` restricted strictly to WebSocket upgrades), behind an optional HAProxy edge (`120 RPS` public / `600 RPS` partner via `SHA-256` `--partner-key-hashes-file`). Clients must respect HTTP 429 and `Retry-After` and check the receipt before resubmitting.
   - An RPC task accepts public traffic only after verified history and a matching quorum head (`/readyz`). Independent edge availability and producer takeover require separate tests; the deployment profile alone gives no uptime guarantee.
 

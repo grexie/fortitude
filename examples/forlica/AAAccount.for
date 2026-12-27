@@ -19,6 +19,8 @@ interface IFIP4337Account {
     function grantSessionKey(tag32 sessionKey, bytes32 allowedTarget, uint64 durationBlocks) external returns (bool);
     function revokeSessionKey(tag32 sessionKey) external returns (bool);
     function executeDelegate(bytes32 target, bytes memory payload, uint64 expectedNonce) external returns (bytes memory);
+    function executeCall(tag32 target, bytes memory payload, uint128 value, uint64 expectedNonce) external returns (bytes memory);
+    function validateUserOp(tag32 signer, tag32 target, uint64 expectedNonce) external returns (bool);
     function proposeRecovery(tag32 newOwner, uint64 delayBlocks) external returns (uint64);
     function finalizeRecovery() external returns (bool);
     function cancelRecovery() external returns (bool);
@@ -31,6 +33,7 @@ contract AAAccount is IFIP4337Account {
     tag32 public pendingOwner;
     uint64 public recoveryActivateBlock;
     uint64 public sessionEpoch;
+    tag32 public entryPoint;
 
     mapping(tag32 => uint64) public sessionExpiry;
     mapping(tag32 => bytes32) public sessionTarget;
@@ -48,6 +51,8 @@ contract AAAccount is IFIP4337Account {
         require(msg.sender == owner, "AA: only owner");
         require(sessionKey != tag32(0), "AA: zero session key");
         require(allowedTarget != bytes32(0), "AA: zero target");
+        // `[CONTRACT-H03]` Prevent session keys from self-targeting the account (which could call admin methods).
+        require(allowedTarget != bytes32(this.address), "AA: cannot target self");
         require(durationBlocks > 0, "AA: zero duration");
         uint64 expiry = block.number + durationBlocks;
         sessionExpiry[sessionKey] = expiry;
@@ -84,6 +89,65 @@ contract AAAccount is IFIP4337Account {
         return true;
     }
 
+    function setEntryPoint(tag32 ep) external returns (bool) {
+        require(msg.sender == owner, "AA: only owner");
+        entryPoint = ep;
+        return true;
+    }
+
+    /// `[CONTRACT-H03]` Allow funding the smart account via FIP-115 Mode A custody.
+    function receiveCustody() external payable returns (uint128) {
+        uint128 received = custody.accept();
+        require(received > 0, "AA: zero deposit");
+        return received;
+    }
+
+    /// `[CONTRACT-C01]` Checks owner or active target-scoped session key ONLY (never `entryPoint`).
+    function _isAuthorizedSigner(tag32 signer, tag32 target) internal view returns (bool) {
+        if (signer == owner) {
+            return true;
+        }
+        if (sessionKeyEpoch[signer] == sessionEpoch
+            && sessionExpiry[signer] >= block.number
+            && sessionTarget[signer] == bytes32(target))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    /// Protocol V13 (`FIP-114` Level 3): Scoped cross-contract `call-contract` execution for
+    /// `owner`, configured `FIP-4337` `entryPoint` (with pre-validated nonce), or an active
+    /// target-scoped session key!
+    function executeCall(tag32 target, bytes memory payload, uint128 value, uint64 expectedNonce) external returns (bytes memory) {
+        require(target != tag32(0), "AA: zero target");
+        if (entryPoint != tag32(0) && msg.sender == entryPoint) {
+            // `[CONTRACT-H01]` Nonce was already consumed in `validateUserOp` before `try/catch`.
+            require(expectedNonce + 1 == nonce, "AA: nonce not validated");
+        } else {
+            require(expectedNonce == nonce, "AA: invalid nonce");
+            require(_isAuthorizedSigner(msg.sender, target), "AA: unauthorized caller or target");
+            nonce = nonce + 1;
+        }
+        bytes memory res = callContract(target, payload, value);
+        emit Executed(bytes32(target), expectedNonce, sha3(payload));
+        return res;
+    }
+
+    /// `FIP-4337` EntryPoint validation hook: verifies signer (owner or active target-scoped session key)
+    /// and atomically consumes `nonce` BEFORE `EntryPoint` enters `try/catch` (`[CONTRACT-H01]`).
+    function validateUserOp(tag32 signer, tag32 target, uint64 expectedNonce) external returns (bool) {
+        require(entryPoint != tag32(0) && msg.sender == entryPoint, "AA: only entryPoint");
+        if (expectedNonce != nonce) {
+            return false;
+        }
+        if (!_isAuthorizedSigner(signer, target)) {
+            return false;
+        }
+        nonce = nonce + 1;
+        return true;
+    }
+
     /// `[AA-H01]` Enforce minimum 24h recovery timelock (288,000 blocks at 300ms/block).
     function proposeRecovery(tag32 newOwner, uint64 delayBlocks) external returns (uint64) {
         require(guardian != tag32(0) && msg.sender == guardian, "AA: only guardian");
@@ -112,6 +176,8 @@ contract AAAccount is IFIP4337Account {
         pendingOwner = tag32(0);
         recoveryActivateBlock = 0;
         sessionEpoch = sessionEpoch + 1;
+        // `[CONTRACT-H03]` Clear compromised/stale EntryPoint upon owner recovery.
+        entryPoint = tag32(0);
         emit OwnerRecovered(prev, next);
         return true;
     }

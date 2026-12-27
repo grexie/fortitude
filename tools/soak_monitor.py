@@ -12,11 +12,11 @@ Zero external dependencies (Python 3.9+ stdlib only).
 
 Examples:
   # Single health snapshot against public Chain 4314 testnet RPC:
-  python3 tools/soak_monitor.py --rpc https://rpc.testnet.fortitude.grexie.com --once
+  python3 tools/soak_monitor.py --rpc https://rpc.testnet-maranaia.fortitude.grexie.com --once
 
   # 72-hour soak against public RPC + local/tunneled Prometheus endpoints:
   python3 tools/soak_monitor.py \
-    --rpc https://rpc.testnet.fortitude.grexie.com \
+    --rpc https://rpc.testnet-maranaia.fortitude.grexie.com \
     --metrics http://127.0.0.1:9100/metrics \
     --interval 30 --duration 259200 --out soak-4314.jsonl
 """
@@ -227,7 +227,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if not args.rpc and not args.metrics:
-        args.rpc = ["https://rpc.testnet.fortitude.grexie.com"]
+        args.rpc = ["https://rpc.testnet-maranaia.fortitude.grexie.com"]
 
     rpc_urls = [normalize_rpc_status_url(u) for u in args.rpc]
     metrics_urls = list(args.metrics)

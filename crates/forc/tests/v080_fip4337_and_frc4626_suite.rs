@@ -1,0 +1,299 @@
+//! Protocol V13 (`v0.8.0`) E2E Tests for:
+//! 1. Composable `FRC20 + FRC4626Vault` (real nested `IFRC20(asset).transferFrom/transfer/balanceOf` via V13 `call-contract` / `static-call`)
+//! 2. `FIP-4337` `EntryPoint + AAAccount + Counter` (session-key scoping, `try`/`catch` inner revert handling, unauthorized rejection, replay protection)
+
+use forc::{compile_for, StorageTarget};
+use fort_crypto::{fip4_selector, Address};
+use fort_state::{AccessScope, Account, MemoryStateProvider, StateProvider, StateSnapshot, StateWriteBatch};
+use fort_vm::{ChainCallContext, FortVm, VmStatus};
+use std::sync::Arc;
+
+const FRC20_SRC: &str = include_str!("../../../examples/forlica/FRC20.for");
+const FRC4626_VAULT_SRC: &str = include_str!("../../../examples/forlica/FRC4626Vault.for");
+const AA_ACCOUNT_SRC: &str = include_str!("../../../examples/forlica/AAAccount.for");
+const ENTRYPOINT_SRC: &str = include_str!("../../../examples/forlica/EntryPoint.for");
+
+fn u256_le(v: u128) -> [u8; 32] {
+    let mut b = [0u8; 32];
+    b[..16].copy_from_slice(&v.to_le_bytes());
+    b
+}
+
+fn decode_u256(b: &[u8]) -> u128 {
+    u128::from_le_bytes(b[..16].try_into().unwrap())
+}
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    buf.extend_from_slice(data);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn vm_call(
+    vm: &FortVm,
+    provider: &Arc<MemoryStateProvider>,
+    contract: Address,
+    code_hash: [u8; 32],
+    comp: &[u8],
+    caller_tag: [u8; 32],
+    height: u64,
+    payload: Vec<u8>,
+) -> fort_vm::VmExecutionResult {
+    let ctx = ChainCallContext {
+        block_height: height,
+        block_timestamp: 1_800_000_000_000 + height * 300,
+        tx_hash: [height as u8; 32],
+        caller_tag,
+        contract_address: contract,
+        attached_value_commitment: [0u8; 32],
+        disclosed_value: None,
+    };
+    let res = vm
+        .execute_contract(
+            code_hash,
+            comp,
+            ctx,
+            payload,
+            10_000_000,
+            StateSnapshot::from_provider(provider.clone()),
+            AccessScope::Unrestricted,
+            0,
+        )
+        .await
+        .expect("vm execute");
+    if let VmStatus::Success(_) = &res.status {
+        if let Some(batch) = res.write_batch.clone() {
+            provider.commit_batch(batch).unwrap();
+        }
+    }
+    res
+}
+
+#[tokio::test]
+async fn v13_nested_frc20_and_frc4626_vault_composition() {
+    let c20 = compile_for(FRC20_SRC, Some("FRC20"), StorageTarget::Slots).expect("compile FRC20");
+    let c4626 = compile_for(FRC4626_VAULT_SRC, Some("FRC4626Vault"), StorageTarget::Slots)
+        .expect("compile FRC4626Vault");
+    assert!(c20.component_wasm.len() <= 65_536);
+    assert!(c4626.component_wasm.len() <= 65_536);
+
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let p20 = vm.prepare_contract_onchain(&c20.component_wasm).unwrap();
+    let p4626 = vm.prepare_contract_onchain(&c4626.component_wasm).unwrap();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let token_addr = Address([0x20u8; 32]);
+    let vault_addr = Address([0x46u8; 32]);
+    let alice = [0xA1u8; 32];
+    let bob = [0xB2u8; 32];
+
+    let mut seed = StateWriteBatch::default();
+    seed.code.insert(p20.code_hash, p20.component_bytes.clone());
+    seed.code.insert(p4626.code_hash, p4626.component_bytes.clone());
+    seed.accounts.insert(token_addr, Account { code_hash: Some(p20.code_hash), ..Default::default() });
+    seed.accounts.insert(vault_addr, Account { code_hash: Some(p4626.code_hash), ..Default::default() });
+    provider.commit_batch(seed).unwrap();
+
+    // 1. Init FRC20 with 10,000 tokens to Alice
+    let mut init20 = Vec::from(fort_crypto::INIT_SELECTOR);
+    push_str(&mut init20, "Underlying");
+    push_str(&mut init20, "UND");
+    init20.push(18);
+    push_str(&mut init20, "https://fortitude.grexie.com/und.svg");
+    init20.extend_from_slice(&u256_le(10_000));
+    init20.extend_from_slice(&alice);
+    assert!(vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice, 1, init20).await.status.is_success());
+
+    // 2. Init FRC4626Vault pointing at `token_addr`
+    let mut init_v = Vec::from(fort_crypto::INIT_SELECTOR);
+    push_str(&mut init_v, "Vault UND");
+    push_str(&mut init_v, "vUND");
+    init_v.push(18);
+    push_str(&mut init_v, "https://fortitude.grexie.com/vund.svg");
+    init_v.extend_from_slice(token_addr.as_bytes());
+    assert!(vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice, 2, init_v).await.status.is_success());
+
+    // 3. Alice approves vault_addr for 2,000 UND on FRC20
+    let mut app = Vec::from(fip4_selector("approve(tag32,uint256)"));
+    app.extend_from_slice(vault_addr.as_bytes());
+    app.extend_from_slice(&u256_le(2_000));
+    assert_eq!(
+        vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice, 3, app).await.status,
+        VmStatus::Success(vec![1])
+    );
+
+    // 4. Alice calls vault.deposit(1_000, alice) -> pulls 1,000 UND from Alice via nested IFRC20(asset).transferFrom!
+    let mut dep = Vec::from(fip4_selector("deposit(uint256,tag32)"));
+    dep.extend_from_slice(&u256_le(1_000));
+    dep.extend_from_slice(&alice);
+    let r_dep = vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice, 4, dep).await;
+    let shares = match r_dep.status {
+        VmStatus::Success(b) => decode_u256(&b),
+        other => panic!("vault deposit failed: {other:?}"),
+    };
+    assert_eq!(shares, 1_000_000, "1000 * (0 + 1000) / (0 + 1) = 1_000_000 shares");
+
+    // Verify live totalAssets() via static-call into FRC20.balanceOf(vault) == 1_000
+    let r_ta = vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice, 5, Vec::from(fip4_selector("totalAssets()"))).await;
+    assert_eq!(r_ta.status, VmStatus::Success(u256_le(1_000).to_vec()));
+
+    // 5. Alice donates 500 UND directly to vault (yield accrual!) -> totalAssets == 1_500
+    let mut xfer = Vec::from(fip4_selector("transfer(tag32,uint256)"));
+    xfer.extend_from_slice(vault_addr.as_bytes());
+    xfer.extend_from_slice(&u256_le(500));
+    assert!(vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice, 6, xfer).await.status.is_success());
+
+    // 6. Alice redeems half her shares (500_000) to Bob -> vault pushes ~749 UND to Bob via nested IFRC20(asset).transfer!
+    let mut red = Vec::from(fip4_selector("redeem(uint256,tag32,tag32)"));
+    red.extend_from_slice(&u256_le(500_000));
+    red.extend_from_slice(&bob);
+    red.extend_from_slice(&alice);
+    let r_red = vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice, 7, red).await;
+    let redeemed = match r_red.status {
+        VmStatus::Success(b) => decode_u256(&b),
+        other => panic!("vault redeem failed: {other:?}"),
+    };
+    // floor(500_000 * 1_501 / 1_001_000) = 749
+    assert_eq!(redeemed, 749);
+
+    let mut b_bal = Vec::from(fip4_selector("balanceOf(tag32)"));
+    b_bal.extend_from_slice(&bob);
+    let r_bob = vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, bob, 8, b_bal).await;
+    assert_eq!(r_bob.status, VmStatus::Success(u256_le(749).to_vec()));
+}
+
+#[tokio::test]
+async fn v13_fip4337_entrypoint_aa_account_session_keys_and_try_catch() {
+    let target_src = r#"
+pragma forlica ^0.8.0;
+contract TargetApp {
+    uint256 public total;
+    tag32 public lastCaller;
+
+    function add(uint256 x) external returns (uint256) {
+        require(x > 0, "Target: zero x");
+        total += x;
+        lastCaller = msg.sender;
+        return total;
+    }
+}
+"#;
+    let c_ep = compile_for(ENTRYPOINT_SRC, Some("EntryPoint"), StorageTarget::Slots).expect("compile EntryPoint");
+    let c_aa = compile_for(AA_ACCOUNT_SRC, Some("AAAccount"), StorageTarget::Slots).expect("compile AAAccount");
+    let c_tgt = compile_for(target_src, Some("TargetApp"), StorageTarget::Slots).expect("compile TargetApp");
+    assert!(c_ep.component_wasm.len() <= 65_536);
+    assert!(c_aa.component_wasm.len() <= 65_536);
+
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let p_ep = vm.prepare_contract_onchain(&c_ep.component_wasm).unwrap();
+    let p_aa = vm.prepare_contract_onchain(&c_aa.component_wasm).unwrap();
+    let p_tgt = vm.prepare_contract_onchain(&c_tgt.component_wasm).unwrap();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let ep_addr = Address([0xE1u8; 32]);
+    let aa_addr = Address([0xAAu8; 32]);
+    let tgt_addr = Address([0x77u8; 32]);
+    let owner = [0x01u8; 32];
+    let guardian = [0x02u8; 32];
+    let session_key = [0x03u8; 32];
+    let attacker = [0x09u8; 32];
+    let bundler = [0x0Bu8; 32];
+
+    let mut seed = StateWriteBatch::default();
+    seed.code.insert(p_ep.code_hash, p_ep.component_bytes.clone());
+    seed.code.insert(p_aa.code_hash, p_aa.component_bytes.clone());
+    seed.code.insert(p_tgt.code_hash, p_tgt.component_bytes.clone());
+    seed.accounts.insert(ep_addr, Account { code_hash: Some(p_ep.code_hash), ..Default::default() });
+    seed.accounts.insert(aa_addr, Account { code_hash: Some(p_aa.code_hash), ..Default::default() });
+    seed.accounts.insert(tgt_addr, Account { code_hash: Some(p_tgt.code_hash), ..Default::default() });
+    provider.commit_batch(seed).unwrap();
+
+    // 1. Init AAAccount(owner, guardian), setEntryPoint(ep_addr), grantSessionKey(session_key, tgt_addr, 50)
+    let mut init_aa = Vec::from(fort_crypto::INIT_SELECTOR);
+    init_aa.extend_from_slice(&owner);
+    init_aa.extend_from_slice(&guardian);
+    assert!(vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, owner, 1, init_aa).await.status.is_success());
+
+    let mut set_ep = Vec::from(fip4_selector("setEntryPoint(tag32)"));
+    set_ep.extend_from_slice(ep_addr.as_bytes());
+    assert!(vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, owner, 2, set_ep).await.status.is_success());
+
+    let mut grant = Vec::from(fip4_selector("grantSessionKey(tag32,bytes32,u64)"));
+    grant.extend_from_slice(&session_key);
+    grant.extend_from_slice(tgt_addr.as_bytes());
+    grant.extend_from_slice(&50u64.to_le_bytes());
+    assert!(vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, owner, 3, grant).await.status.is_success());
+
+    // 2. Spoofed bundler attempting to pass `session_key` without being `session_key` MUST revert (`[CONTRACT-C01]`)!
+    let mut inner_add = Vec::from(fip4_selector("add(uint256)"));
+    inner_add.extend_from_slice(&u256_le(25));
+    let mut hop = Vec::from(fip4_selector("handleOp(tag32,tag32,tag32,u64,uint128,bytes)"));
+    hop.extend_from_slice(aa_addr.as_bytes());
+    hop.extend_from_slice(&session_key);
+    hop.extend_from_slice(tgt_addr.as_bytes());
+    hop.extend_from_slice(&0u64.to_le_bytes());
+    hop.extend_from_slice(&0u128.to_le_bytes());
+    push_bytes(&mut hop, &inner_add);
+
+    assert!(
+        matches!(
+            vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, bundler, 10, hop.clone()).await.status,
+            VmStatus::Reverted(_)
+        ),
+        "unauthenticated bundler spoofing session_key must be rejected"
+    );
+
+    // 2b. Authenticated `session_key` calls EntryPoint.handleOp(aa_addr, session_key, tgt_addr, nonce=0, value=0, add(25)) -> succeeds!
+    let r_op1 = vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, session_key, 10, hop.clone()).await;
+    assert_eq!(r_op1.status, VmStatus::Success(vec![1]), "session-key UserOp via EntryPoint must succeed");
+
+    // Verify TargetApp.total == 25 and TargetApp.lastCaller == aa_addr!
+    let r_tot = vm_call(&vm, &provider, tgt_addr, p_tgt.code_hash, &p_tgt.component_bytes, bundler, 11, Vec::from(fip4_selector("total()"))).await;
+    assert_eq!(r_tot.status, VmStatus::Success(u256_le(25).to_vec()));
+    let r_lc = vm_call(&vm, &provider, tgt_addr, p_tgt.code_hash, &p_tgt.component_bytes, bundler, 11, Vec::from(fip4_selector("lastCaller()"))).await;
+    assert_eq!(r_lc.status, VmStatus::Success(aa_addr.as_bytes().to_vec()));
+
+    // 3. Replaying nonce=0 MUST fail validation!
+    let r_replay = vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, session_key, 12, hop).await;
+    assert!(matches!(r_replay.status, VmStatus::Reverted(_)), "replayed UserOp nonce must revert");
+
+    // 4. Unauthorized attacker signer MUST fail validation!
+    let mut hop_att = Vec::from(fip4_selector("handleOp(tag32,tag32,tag32,u64,uint128,bytes)"));
+    hop_att.extend_from_slice(aa_addr.as_bytes());
+    hop_att.extend_from_slice(&attacker);
+    hop_att.extend_from_slice(tgt_addr.as_bytes());
+    hop_att.extend_from_slice(&1u64.to_le_bytes());
+    hop_att.extend_from_slice(&0u128.to_le_bytes());
+    push_bytes(&mut hop_att, &inner_add);
+    assert!(matches!(
+        vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, attacker, 13, hop_att).await.status,
+        VmStatus::Reverted(_)
+    ));
+
+    // 5. Inner TargetApp revert (`add(0)`) is caught cleanly by EntryPoint's `try`/`catch`!
+    //    EntryPoint returns `false` (`Ok([0])`) without aborting the bundle, AND nonce=1 is
+    //    permanently consumed (`[CONTRACT-H01]`) so replaying the reverting UserOp fails!
+    let mut inner_zero = Vec::from(fip4_selector("add(uint256)"));
+    inner_zero.extend_from_slice(&u256_le(0));
+    let mut hop_rev = Vec::from(fip4_selector("handleOp(tag32,tag32,tag32,u64,uint128,bytes)"));
+    hop_rev.extend_from_slice(aa_addr.as_bytes());
+    hop_rev.extend_from_slice(&session_key);
+    hop_rev.extend_from_slice(tgt_addr.as_bytes());
+    hop_rev.extend_from_slice(&1u64.to_le_bytes());
+    hop_rev.extend_from_slice(&0u128.to_le_bytes());
+    push_bytes(&mut hop_rev, &inner_zero);
+    let r_rev = vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, session_key, 14, hop_rev.clone()).await;
+    assert_eq!(r_rev.status, VmStatus::Success(vec![0]), "EntryPoint must catch inner Target revert cleanly");
+    assert!(
+        matches!(
+            vm_call(&vm, &provider, ep_addr, p_ep.code_hash, &p_ep.component_bytes, session_key, 15, hop_rev).await.status,
+            VmStatus::Reverted(_)
+        ),
+        "reverting UserOp nonce must stay consumed and reject replay"
+    );
+}

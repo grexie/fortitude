@@ -7,14 +7,20 @@ use anyhow::{bail, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
-    // Keywords
+    // Keywords (unambiguous; contextual keywords like `from`, `as`, `using`, `abstract`,
+    // `virtual`, `override`, `super`, `error`, `type` remain `Ident` to prevent collisions!)
     Pragma,
     Forlica,
+    Import,
     Interface,
     Contract,
+    Library,
     Is,
     Function,
     Constructor,
+    Modifier,
+    Struct,
+    Enum,
     Event,
     Emit,
     Returns,
@@ -36,8 +42,16 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    Do,
     For,
+    Break,
+    Continue,
+    Delete,
+    Unchecked,
+    Try,
+    Catch,
     Require,
+    Assert,
     Revert,
     True,
     False,
@@ -46,6 +60,7 @@ pub enum TokenKind {
     Ident(String),
     IntLit(String), // Decimal or 0x hex integer (up to 256-bit)
     StrLit(String),
+    HexLit(Vec<u8>), // hex"deadbeef"
     // Punctuation
     LBrace,
     RBrace,
@@ -57,17 +72,29 @@ pub enum TokenKind {
     Comma,
     Dot,
     Colon,
+    Question, // ?
     FatArrow, // =>
     // Operators
     Plus,
     Minus,
     Star,
+    StarStar, // **
     Slash,
     Percent,
+    PlusPlus,   // ++
+    MinusMinus, // --
     PlusEq,
     MinusEq,
     StarEq,
     SlashEq,
+    PercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
+    Shl, // <<
+    Shr, // >>
     Eq,
     EqEq,
     BangEq,
@@ -78,6 +105,7 @@ pub enum TokenKind {
     AndAnd,
     OrOr,
     Bang,
+    Tilde, // ~
     Amp,
     Pipe,
     Caret,
@@ -150,6 +178,49 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
         }
 
         let start_col = col;
+
+        // Hex string literal: hex"dead_beef" or hex'deadbeef'
+        if i + 3 < n && &bytes[i..i + 3] == b"hex" && (bytes[i + 3] == b'"' || bytes[i + 3] == b'\'')
+        {
+            let quote = bytes[i + 3];
+            i += 4;
+            col += 4;
+            let mut hex_str = String::new();
+            let mut closed = false;
+            while i < n {
+                if bytes[i] == quote {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'_' {
+                    i += 1;
+                    col += 1;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    bail!("unterminated hex literal at line {line}");
+                }
+                hex_str.push(bytes[i] as char);
+                i += 1;
+                col += 1;
+            }
+            if !closed {
+                bail!("unterminated hex literal at line {line}");
+            }
+            if hex_str.len() % 2 != 0 {
+                bail!("line {line}:{start_col}: hex literal must have an even number of hex digits");
+            }
+            let decoded = hex::decode(&hex_str)
+                .map_err(|e| anyhow::anyhow!("line {line}:{start_col}: invalid hex literal: {e}"))?;
+            out.push(Token {
+                kind: TokenKind::HexLit(decoded),
+                line,
+                col: start_col,
+            });
+            continue;
+        }
 
         // String literal (UTF-8 aware via `char_indices()`, `[VM-L01]`)
         if c == '"' {
@@ -232,6 +303,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                         );
                     }
                 }
+                // Reject scientific notation floats like `1e3` (only integer decimal/hex allowed;
+                // use `10 ** 3` or `1_000` for clarity & determinism).
             }
             out.push(Token {
                 kind: TokenKind::IntLit(lit),
@@ -261,11 +334,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             let kind = match ident.as_str() {
                 "pragma" => TokenKind::Pragma,
                 "forlica" => TokenKind::Forlica,
+                "import" => TokenKind::Import,
                 "interface" => TokenKind::Interface,
                 "contract" => TokenKind::Contract,
+                "library" => TokenKind::Library,
                 "is" => TokenKind::Is,
                 "function" => TokenKind::Function,
                 "constructor" => TokenKind::Constructor,
+                "modifier" => TokenKind::Modifier,
+                "struct" => TokenKind::Struct,
+                "enum" => TokenKind::Enum,
                 "event" => TokenKind::Event,
                 "emit" => TokenKind::Emit,
                 "returns" => TokenKind::Returns,
@@ -287,8 +365,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
+                "do" => TokenKind::Do,
                 "for" => TokenKind::For,
+                "break" => TokenKind::Break,
+                "continue" => TokenKind::Continue,
+                "delete" => TokenKind::Delete,
+                "unchecked" => TokenKind::Unchecked,
+                "try" => TokenKind::Try,
+                "catch" => TokenKind::Catch,
                 "require" => TokenKind::Require,
+                "assert" => TokenKind::Assert,
                 "revert" => TokenKind::Revert,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
@@ -303,6 +389,25 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             continue;
         }
 
+        // Three-char operators: <<=, >>=
+        if i + 2 < n {
+            let three = match (bytes[i], bytes[i + 1], bytes[i + 2]) {
+                (b'<', b'<', b'=') => Some(TokenKind::ShlEq),
+                (b'>', b'>', b'=') => Some(TokenKind::ShrEq),
+                _ => None,
+            };
+            if let Some(kind) = three {
+                out.push(Token {
+                    kind,
+                    line,
+                    col: start_col,
+                });
+                i += 3;
+                col += 3;
+                continue;
+            }
+        }
+
         // Two-char operators
         let next = if i + 1 < n {
             Some(bytes[i + 1] as char)
@@ -315,12 +420,21 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             ('!', Some('=')) => Some(TokenKind::BangEq),
             ('<', Some('=')) => Some(TokenKind::LtEq),
             ('>', Some('=')) => Some(TokenKind::GtEq),
+            ('<', Some('<')) => Some(TokenKind::Shl),
+            ('>', Some('>')) => Some(TokenKind::Shr),
             ('&', Some('&')) => Some(TokenKind::AndAnd),
             ('|', Some('|')) => Some(TokenKind::OrOr),
+            ('*', Some('*')) => Some(TokenKind::StarStar),
+            ('+', Some('+')) => Some(TokenKind::PlusPlus),
+            ('-', Some('-')) => Some(TokenKind::MinusMinus),
             ('+', Some('=')) => Some(TokenKind::PlusEq),
             ('-', Some('=')) => Some(TokenKind::MinusEq),
             ('*', Some('=')) => Some(TokenKind::StarEq),
             ('/', Some('=')) => Some(TokenKind::SlashEq),
+            ('%', Some('=')) => Some(TokenKind::PercentEq),
+            ('&', Some('=')) => Some(TokenKind::AmpEq),
+            ('|', Some('=')) => Some(TokenKind::PipeEq),
+            ('^', Some('=')) => Some(TokenKind::CaretEq),
             _ => None,
         };
         if let Some(kind) = two {
@@ -346,6 +460,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             ',' => TokenKind::Comma,
             '.' => TokenKind::Dot,
             ':' => TokenKind::Colon,
+            '?' => TokenKind::Question,
             '+' => TokenKind::Plus,
             '-' => TokenKind::Minus,
             '*' => TokenKind::Star,
@@ -355,6 +470,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             '<' => TokenKind::Lt,
             '>' => TokenKind::Gt,
             '!' => TokenKind::Bang,
+            '~' => TokenKind::Tilde,
             '&' => TokenKind::Amp,
             '|' => TokenKind::Pipe,
             '^' => TokenKind::Caret,

@@ -1699,7 +1699,7 @@ mod tests {
         assert_eq!(node.mempool_len(), 0);
     }
 
-    /// Fortitude v0.1.2: FIR1 (ERC-20 Equivalent Private Token Standard) + Testnet Faucet +
+    /// Fortitude Maranaia: FIR1 (ERC-20 Equivalent Private Token Standard) + Testnet Faucet +
     /// Consensus Upgradeability (`[U-01]`..`[U-04]`) + Stateless Quorum State-Sync (`bootstrap_from_quorum`)
     /// + S3 Requester-Pays Gzip Archival.
     #[tokio::test]
@@ -1764,7 +1764,7 @@ mod tests {
             bucket: "fortitude-testnet-archive".into(),
             region: "eu-west-2".into(),
             endpoint_override: None,
-            prefix: "testnet-v0.1.2".into(),
+            prefix: "testnet-maranaia".into(),
             access_key_id: "AKIAEXAMPLE".into(),
             secret_access_key: "SECRETEXAMPLE".into(),
             session_token: None,

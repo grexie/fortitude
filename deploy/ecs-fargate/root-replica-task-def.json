@@ -1,5 +1,5 @@
 {
-  "family": "fortitude-testnet-v0-5-1-root-replica",
+  "family": "fortitude-testnet-maranaia-root-replica",
   "networkMode": "awsvpc",
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "256",
@@ -78,7 +78,7 @@
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
         { "name": "FORT_MIN_QUORUM", "value": "1" },
         { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
-        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-v0.5.1" },
+        { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-maranaia" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {
@@ -91,7 +91,7 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/fortitude-testnet-v0.5.1",
+          "awslogs-group": "/ecs/fortitude-testnet-maranaia",
           "awslogs-region": "eu-west-2",
           "awslogs-stream-prefix": "root-replica-v051"
         }

@@ -1,15 +1,103 @@
-//! Forlica (`.for`) Abstract Syntax Tree.
+//! Forlica (`.for`) Abstract Syntax Tree (`v0.8.0` Solidity `0.8.x` parity).
 
 #[derive(Debug, Clone)]
 pub struct SourceUnit {
     pub pragma: Option<String>,
+    pub imports: Vec<ImportDecl>,
+    pub libraries: Vec<LibraryDecl>,
     pub interfaces: Vec<InterfaceDecl>,
     pub contracts: Vec<ContractDecl>,
+    /// File-level declarations (`enum`, `struct`, `error`, `type X is Y`).
+    pub enums: Vec<EnumDecl>,
+    pub structs: Vec<StructDecl>,
+    pub errors: Vec<ErrorDecl>,
+    pub udvts: Vec<UserDefinedTypeDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub path: String,
+    /// Optional selective symbol imports `import {A, B} from "./foo.for";`
+    pub symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LibraryDecl {
+    pub name: String,
+    pub enums: Vec<EnumDecl>,
+    pub structs: Vec<StructDecl>,
+    pub errors: Vec<ErrorDecl>,
+    pub udvts: Vec<UserDefinedTypeDecl>,
+    pub constants: Vec<StateVarDecl>,
+    pub functions: Vec<FunctionDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsingDecl {
+    pub library: String,
+    /// Specific functions when written `using {f, g} for T;`, or empty for whole library.
+    pub functions: Vec<String>,
+    /// `None` means `using Lib for *;`
+    pub target_type: Option<Type>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructField {
+    pub ty: Type,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<StructField>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ErrorDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserDefinedTypeDecl {
+    pub name: String,
+    pub underlying: Type,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModifierDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModifierInvocation {
+    pub name: String,
+    pub args: Vec<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BaseCtorCall {
+    pub base_name: String,
+    pub args: Vec<Expr>,
 }
 
 #[derive(Debug, Clone)]
 pub struct InterfaceDecl {
     pub name: String,
+    pub bases: Vec<String>,
+    pub enums: Vec<EnumDecl>,
+    pub structs: Vec<StructDecl>,
+    pub errors: Vec<ErrorDecl>,
+    pub udvts: Vec<UserDefinedTypeDecl>,
     pub functions: Vec<FunctionSig>,
     pub events: Vec<EventDecl>,
 }
@@ -17,7 +105,14 @@ pub struct InterfaceDecl {
 #[derive(Debug, Clone)]
 pub struct ContractDecl {
     pub name: String,
+    pub is_abstract: bool,
     pub bases: Vec<String>,
+    pub usings: Vec<UsingDecl>,
+    pub enums: Vec<EnumDecl>,
+    pub structs: Vec<StructDecl>,
+    pub errors: Vec<ErrorDecl>,
+    pub udvts: Vec<UserDefinedTypeDecl>,
+    pub modifiers: Vec<ModifierDecl>,
     pub state_vars: Vec<StateVarDecl>,
     pub events: Vec<EventDecl>,
     pub constructor: Option<ConstructorDecl>,
@@ -33,13 +128,23 @@ pub enum Type {
     Int(u16),  // 8, 16, 32, 64, 128, 256
     Bytes4,
     Bytes32,
+    /// Fixed-size byte array `bytes1`..`bytes31` (stored right-aligned in i64 for <=8B or 32B heap word).
+    FixedBytes(u8),
     Tag32,
     String,
     Bytes,
     Array(Box<Type>),
+    /// Fixed-size array `T[N]`.
+    FixedArray(Box<Type>, u32),
     Mapping(Box<Type>, Box<Type>),
     /// Private circuit-only depth-`N` KoalaBear Poseidon2 Merkle authentication path (`merkle20`).
     MerklePath(u8),
+    /// User-defined type reference (`Enum`, `Struct`, `UDVT`, `Interface`, `Contract`) resolved in `preprocess`.
+    Named(String),
+    /// Resolved typed contract/interface handle backed by a 32-byte `tag32` contract address.
+    ContractRef(String),
+    /// Multiple return tuple `(T1, T2, ...)`.
+    Tuple(Vec<Type>),
 }
 
 impl Type {
@@ -64,12 +169,21 @@ impl Type {
             Type::Int(bits) => format!("int{bits}"),
             Type::Bytes4 => "bytes4".into(),
             Type::Bytes32 => "bytes32".into(),
-            Type::Tag32 => "tag32".into(),
+            Type::FixedBytes(n) => format!("bytes{n}"),
+            Type::Tag32 | Type::ContractRef(_) => "tag32".into(),
             Type::String => "string".into(),
             Type::Bytes => "bytes".into(),
             Type::Array(inner) => format!("{}[]", inner.canonical_fip4()),
-            Type::Mapping(k, v) => format!("mapping({}=>{})", k.canonical_fip4(), v.canonical_fip4()),
+            Type::FixedArray(inner, n) => format!("{}[{n}]", inner.canonical_fip4()),
+            Type::Mapping(k, v) => {
+                format!("mapping({}=>{})", k.canonical_fip4(), v.canonical_fip4())
+            }
             Type::MerklePath(d) => format!("merkle{d}"),
+            Type::Named(n) => n.clone(),
+            Type::Tuple(tys) => {
+                let parts: Vec<String> = tys.iter().map(|t| t.canonical_fip4()).collect();
+                format!("({})", parts.join(","))
+            }
         }
     }
 
@@ -82,6 +196,7 @@ impl Type {
             self,
             Type::Bool
                 | Type::Bytes4
+                | Type::FixedBytes(1..=8)
                 | Type::Uint(8 | 16 | 32 | 64)
                 | Type::Int(8 | 16 | 32 | 64)
         )
@@ -92,7 +207,10 @@ impl Type {
     }
 
     pub fn is_bytes32_like(&self) -> bool {
-        matches!(self, Type::Tag32 | Type::Bytes32)
+        matches!(
+            self,
+            Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) | Type::FixedBytes(9..=32)
+        )
     }
 
     pub fn is_dynamic(&self) -> bool {
@@ -103,8 +221,9 @@ impl Type {
     pub fn contains_merkle_path(&self) -> bool {
         match self {
             Type::MerklePath(_) => true,
-            Type::Array(inner) => inner.contains_merkle_path(),
+            Type::Array(inner) | Type::FixedArray(inner, _) => inner.contains_merkle_path(),
             Type::Mapping(k, v) => k.contains_merkle_path() || v.contains_merkle_path(),
+            Type::Tuple(ts) => ts.iter().any(Type::contains_merkle_path),
             _ => false,
         }
     }
@@ -140,6 +259,7 @@ pub struct StateVarDecl {
     pub ty: Type,
     pub visibility: Visibility,
     pub is_constant: bool,
+    pub is_immutable: bool,
     /// `FIP-114` Level 2: `shielded mapping(K => V)` lowers to a depth-20 KoalaBear Poseidon2
     /// commitment Merkle tree + historical valid-roots set + nullifier registry (never plaintext!).
     pub is_shielded: bool,
@@ -167,21 +287,37 @@ pub struct FunctionSig {
     pub visibility: Visibility,
     pub mutability: Mutability,
     pub returns: Option<Type>,
+    /// Named return parameter names (empty string if unnamed), parallel to single/tuple return.
+    pub return_names: Vec<String>,
     /// `FIP-114` Level 2: `shielded external` function split-compiled into a KoalaBear STARK
     /// circuit (`Fip114Program`) + WASI P2 public settlement wrapper with pinned `verifier_id`.
     pub is_shielded: bool,
+    pub is_virtual: bool,
+    pub is_override: bool,
+    pub modifiers: Vec<ModifierInvocation>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ConstructorDecl {
     pub params: Vec<Param>,
+    pub base_calls: Vec<BaseCtorCall>,
+    pub modifiers: Vec<ModifierInvocation>,
     pub body: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
     pub sig: FunctionSig,
-    pub body: Vec<Stmt>,
+    /// `None` only for unimplemented `virtual` functions inside an `abstract contract`.
+    pub body: Option<Vec<Stmt>>,
+}
+
+/// Target of a tuple destructuring assignment `(uint256 a, , bool ok) = foo();`.
+#[derive(Debug, Clone)]
+pub enum TupleTarget {
+    Ignore,
+    Decl { ty: Type, name: String },
+    Existing(LValue),
 }
 
 #[derive(Debug, Clone)]
@@ -196,12 +332,23 @@ pub enum Stmt {
         op: AssignOp,
         value: Expr,
     },
+    TupleAssign {
+        targets: Vec<TupleTarget>,
+        value: Expr,
+    },
     Require {
         cond: Expr,
         reason: String,
     },
+    Assert {
+        cond: Expr,
+    },
     Revert {
         reason: String,
+    },
+    RevertCustom {
+        name: String,
+        args: Vec<Expr>,
     },
     Emit {
         event: String,
@@ -216,6 +363,10 @@ pub enum Stmt {
         cond: Expr,
         body: Vec<Stmt>,
     },
+    DoWhile {
+        body: Vec<Stmt>,
+        cond: Expr,
+    },
     /// Bounded static loop (`for (uint32 i = start; i < end; i += 1)`) for circuit unrolling (`end - start <= 32`).
     For {
         var: String,
@@ -223,6 +374,29 @@ pub enum Stmt {
         end: u32,
         body: Vec<Stmt>,
     },
+    /// General Solidity `for (init; cond; post) { body }` loop (outside `circuit`).
+    GeneralFor {
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        post: Option<Box<Stmt>>,
+        body: Vec<Stmt>,
+    },
+    Break,
+    Continue,
+    Delete(LValue),
+    Unchecked(Vec<Stmt>),
+    Block(Vec<Stmt>),
+    /// Solidity `try IFRC20(addr).transfer(to, amt) returns (bool ok) { ... } catch Error(string memory r) { ... } catch { ... }`
+    TryCatch {
+        call: Expr,
+        returns: Vec<Param>,
+        then_body: Vec<Stmt>,
+        catch_err_var: Option<String>,
+        catch_err_body: Vec<Stmt>,
+        catch_any_body: Vec<Stmt>,
+    },
+    /// Modifier body placeholder `_;` (expanded in `preprocess`).
+    ModifierPlaceholder,
     /// `FIP-114` Level 2 private circuit block inside a `shielded external` function.
     CircuitBlock(Vec<Stmt>),
     Return(Option<Expr>),
@@ -233,6 +407,7 @@ pub enum Stmt {
 pub enum LValue {
     Var(String),
     Index { base: Box<LValue>, index: Expr },
+    Member { base: Box<LValue>, field: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +417,12 @@ pub enum AssignOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    ModAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +430,7 @@ pub enum Expr {
     IntLit(String),
     BoolLit(bool),
     StrLit(String),
+    HexLit(Vec<u8>),
     Ident(String),
     Member {
         object: Box<Expr>,
@@ -261,6 +443,37 @@ pub enum Expr {
     Call {
         callee: String,
         args: Vec<Expr>,
+    },
+    /// General receiver method call: `expr.method{value: v}(args...)` (typed contract calls, `using` libs, `arr.push`, etc.)
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        value_opt: Option<Box<Expr>>,
+        args: Vec<Expr>,
+    },
+    /// `type(T).min`, `type(T).max`, `type(IFRC20).interfaceId`
+    TypeMeta {
+        ty: Type,
+        member: String,
+    },
+    /// Struct literal `Order({maker: a, amount: b})`
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    /// Ternary `cond ? then_expr : else_expr`
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    /// Tuple expression `(a, b, c)`
+    Tuple(Vec<Expr>),
+    /// Prefix/postfix increment or decrement `++x`, `x++`, `--x`, `x--`
+    Update {
+        target: Box<LValue>,
+        inc: bool,
+        prefix: bool,
     },
     Unary {
         op: UnaryOp,
@@ -277,6 +490,7 @@ pub enum Expr {
 pub enum UnaryOp {
     Not,
     Neg,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +500,9 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    Exp,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,

@@ -253,6 +253,16 @@ enum Commands {
         /// height-0 BFT testnet genesis so validators never require the private faucet seed (`[D-CRIT-02]`).
         #[arg(long, env = "FORT_GENESIS_TREASURY_ADDRESS")]
         genesis_treasury_address: Option<String>,
+        /// Optional deterministic bulk genesis shielded account count for isolated stress/chaos testnets
+        /// (e.g. `250000` accounts × 10 FORT each; strictly prohibited on mainnet Chain 4134).
+        #[arg(long, env = "FORT_GENESIS_BULK_ACCOUNTS", default_value_t = 0)]
+        genesis_bulk_accounts: u32,
+        /// Per-account atomic FORT allocation when `--genesis-bulk-accounts > 0` (default: 10 FORT = 10^19 units).
+        #[arg(long, env = "FORT_GENESIS_BULK_AMOUNT", default_value_t = 10_000_000_000_000_000_000u128)]
+        genesis_bulk_amount: u128,
+        /// 64-char hex seed for deterministic `--genesis-bulk-accounts` derivation across all genesis validators.
+        #[arg(long, env = "FORT_GENESIS_BULK_SEED_HEX")]
+        genesis_bulk_seed_hex: Option<String>,
         /// Optional path to compiled FRC-20 / FIR1 `.wasm`/`.solid` contract to deploy & initialize at testnet genesis.
         #[arg(long, env = "FORT_FIR1_WASM")]
         fir1_wasm: Option<PathBuf>,
@@ -441,6 +451,101 @@ enum Commands {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         retrieval_active: bool,
     },
+    /// Protocol V13 Proof Network worker (`FIP-100` / `FIP-110`): query status or seal a block batch from JSON txs.
+    ProverWorker {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        /// Optional path to JSON file containing a `Block` whose shielded txs to aggregate into a `KoalaBatchSeal`.
+        #[arg(long)]
+        block_json: Option<PathBuf>,
+        /// Hex-encoded 32-byte shielded `prover_payout` commitment (anti-front-running).
+        #[arg(long, default_value = "0101010101010101010101010101010101010101010101010101010101010101")]
+        payout_hex: String,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
+    },
+    /// Protocol V13 Proof-of-Storage (`FIP-106` / `FIP-107` / `FIP-109`) status & sector inspector.
+    Storage {
+        #[command(subcommand)]
+        action: StorageAction,
+    },
+    /// Protocol V13 Distributed `6`-of-`10` Archive (`FIP-108` / `FIP-113`) status & cold shard reconstructor.
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveAction,
+    },
+    /// Native-speed KoalaBear ZK-STARK load & adversarial transaction generator for bulk-seeded stress testnets.
+    ChaosTx {
+        /// Target RPC base URL (e.g. `http://1.2.3.4:8545`).
+        #[arg(long)]
+        rpc: String,
+        #[arg(long)]
+        chain_id: u64,
+        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX`.
+        #[arg(long)]
+        bulk_seed_hex: String,
+        /// Starting bulk account index (`0..250_000`).
+        #[arg(long)]
+        account_index: u32,
+        /// Number of sequential accounts (`account_index..account_index+count`) to execute in parallel (`--mode transfer`).
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        /// Per-account genesis balance in atomic FORT (default: 10 FORT).
+        #[arg(long, default_value_t = 10_000_000_000_000_000_000u128)]
+        amount_per_account: u128,
+        /// Execution mode: `transfer`, `deploy`, `call`, `bad-proof`, `zero-gas`, `under-fee`, `oversized-deploy`, `double-spend`, `init-frontrun`.
+        #[arg(long, default_value = "transfer")]
+        mode: String,
+        /// Optional path to compiled `.wasm`/`.solid` contract bytes (for `--mode deploy`).
+        #[arg(long)]
+        contract: Option<PathBuf>,
+        /// Optional target contract `fort1...` address (for `--mode call` or `--mode init-frontrun`).
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional hex-encoded calldata payload (for `--mode call`).
+        #[arg(long, default_value = "")]
+        payload_hex: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageAction {
+    /// Query live `/storage/status`, beacon state, and active/faulty sector counts.
+    Status {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+    },
+    /// Query live `/storage/sectors` registry.
+    Sectors {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+    },
+    /// Query live `/committee` 100-seat storage-weighted BFT roster.
+    Committee {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ArchiveAction {
+    /// Query live `/archive/segments` manifests, shard confirmation counts, and PoR audit stats.
+    Status {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+    },
+    /// Cold-reconstruct finalized blocks from `>= 6` erasure-coded shard files and a segment manifest JSON.
+    Reconstruct {
+        /// Path to `ArchiveSegmentRecord` JSON file.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Directory containing `shard-<0..9>.bin` files (any 6 surviving shards suffice).
+        #[arg(long)]
+        shards_dir: PathBuf,
+        /// Output path for reconstructed finalized blocks JSON.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -486,8 +591,8 @@ enum SponsorCommands {
     },
     /// Query on-chain `FIP-103` sponsor budget via JSON-RPC `fort_getSponsorBudget`.
     Status {
-        /// RPC base URL (e.g. `https://rpc.testnet.fortitude.grexie.com`).
-        #[arg(long, default_value = "https://rpc.testnet.fortitude.grexie.com")]
+        /// RPC base URL (e.g. `https://rpc.testnet-maranaia.fortitude.grexie.com`).
+        #[arg(long, default_value = "https://rpc.testnet-maranaia.fortitude.grexie.com")]
         rpc: String,
         /// 64-char hex `sponsor_id` (mutually exclusive with `--key`).
         #[arg(long)]
@@ -1049,6 +1154,9 @@ async fn async_main() -> Result<()> {
             disable_legacy_mint_4080,
             faucet_seed_hex,
             genesis_treasury_address,
+            genesis_bulk_accounts,
+            genesis_bulk_amount,
+            genesis_bulk_seed_hex,
             fir1_wasm,
             trusted_validators,
             consensus,
@@ -1096,9 +1204,12 @@ async fn async_main() -> Result<()> {
             );
             let serve_history = serve_history.unwrap_or(role_norm != "rpc");
             if chain_id == fort_node::MAINNET_CHAIN_ID
-                && (enable_faucet || faucet_seed_hex.is_some() || genesis_treasury_address.is_some())
+                && (enable_faucet
+                    || faucet_seed_hex.is_some()
+                    || genesis_treasury_address.is_some()
+                    || genesis_bulk_accounts > 0)
             {
-                anyhow::bail!("Production chain 4134 prohibits testnet faucet keys and funding");
+                anyhow::bail!("Production chain 4134 prohibits testnet faucet keys and bulk funding");
             }
             let public_4080 = require_quorum_readiness && chain_id == 4080;
             // Extend public RPC role-isolation & fail-closed faucet guards to ANY chain when
@@ -1667,6 +1778,33 @@ async fn async_main() -> Result<()> {
 
             let mut bft_treasury_seeded = false;
             if is_bft_fresh_genesis {
+                if genesis_bulk_accounts > 0 {
+                    let seed_hex = genesis_bulk_seed_hex
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            anyhow!("--genesis-bulk-accounts requires --genesis-bulk-seed-hex / FORT_GENESIS_BULK_SEED_HEX")
+                        })?;
+                    let seed_raw = hex::decode(seed_hex).context("invalid --genesis-bulk-seed-hex")?;
+                    let bulk_seed: [u8; 32] = seed_raw
+                        .try_into()
+                        .map_err(|_| anyhow!("--genesis-bulk-seed-hex must be 32 bytes (64 hex chars)"))?;
+                    let t0 = std::time::Instant::now();
+                    let roots = node.seed_genesis_bulk_shielded_accounts(
+                        genesis_bulk_accounts,
+                        genesis_bulk_amount,
+                        bulk_seed,
+                    )?;
+                    tracing::info!(
+                        "Seeded {} deterministic bulk genesis shielded accounts ({} base units each) in {:.2}s (note_root={})",
+                        genesis_bulk_accounts,
+                        genesis_bulk_amount,
+                        t0.elapsed().as_secs_f64(),
+                        hex::encode(roots.note_root)
+                    );
+                    bft_treasury_seeded = true;
+                }
                 let target_pay_addr: Option<ShieldedPaymentAddress> =
                     if let Some(addr) = parsed_genesis_treasury {
                         Some(addr)
@@ -3379,6 +3517,314 @@ async fn async_main() -> Result<()> {
                 retrieval_active,
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::ProverWorker {
+            rpc,
+            block_json,
+            payout_hex,
+            chain_id,
+        } => {
+            if let Some(block_path) = block_json {
+                let raw = std::fs::read(&block_path)
+                    .with_context(|| format!("read block json {}", block_path.display()))?;
+                let block: fort_node::Block = serde_json::from_slice(&raw)?;
+                let payout_vec = hex::decode(payout_hex.trim_start_matches("0x"))?;
+                let prover_payout: [u8; 32] = payout_vec
+                    .try_into()
+                    .map_err(|_| anyhow!("--payout-hex must be exactly 32 bytes (64 hex chars)"))?;
+                let shielded_cnt = block
+                    .txs
+                    .iter()
+                    .filter(|t| matches!(t.kind, TxKind::Shielded(_)))
+                    .count();
+                let shape = fort_node::prover_network::shape_for_batch_size(shielded_cnt as u32)?;
+                let worker = fort_node::ProverWorker::new(fort_node::ProverWorkerConfig {
+                    chain_id,
+                    genesis_hash: default_genesis_hash(chain_id),
+                    shape,
+                    prover_payout,
+                });
+                let (desc_bytes, seal) = worker.seal_block_txs(
+                    block.header.height,
+                    block.header.parent_hash,
+                    &block.txs,
+                    &block.witnesses,
+                )?;
+                let seal_root = fort_node::compute_batch_seal_root(&seal);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "batch_seal_root": hex::encode(seal_root),
+                        "verifier_id": hex::encode(seal.verifier_id),
+                        "batch_size": seal.batch_size,
+                        "descriptor_bytes": desc_bytes.len(),
+                        "seal_bytes": seal.seal_bytes.len(),
+                        "seal": seal,
+                    }))?
+                );
+            } else {
+                let url = format!("{}/prover/status", rpc.trim_end_matches('/'));
+                let v = http_get_json(&url).await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+        }
+        Commands::Storage { action } => match action {
+            StorageAction::Status { rpc } => {
+                let url = format!("{}/storage/status", rpc.trim_end_matches('/'));
+                let v = http_get_json(&url).await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+            StorageAction::Sectors { rpc } => {
+                let url = format!("{}/storage/sectors", rpc.trim_end_matches('/'));
+                let v = http_get_json(&url).await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+            StorageAction::Committee { rpc } => {
+                let url = format!("{}/committee", rpc.trim_end_matches('/'));
+                let v = http_get_json(&url).await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+        },
+        Commands::Archive { action } => match action {
+            ArchiveAction::Status { rpc } => {
+                let url = format!("{}/archive/segments", rpc.trim_end_matches('/'));
+                let v = http_get_json(&url).await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+            ArchiveAction::Reconstruct {
+                manifest,
+                shards_dir,
+                out,
+            } => {
+                let rec: fort_node::ArchiveSegmentRecord =
+                    serde_json::from_slice(&std::fs::read(&manifest)?)?;
+                let mut shards = Vec::new();
+                for idx in 0..fort_node::ARCHIVE_TOTAL_SHARDS {
+                    let p = shards_dir.join(format!("shard-{idx}.bin"));
+                    if p.exists() {
+                        shards.push((idx, std::fs::read(&p)?));
+                    }
+                }
+                let blocks = fort_node::reconstruct_segment_from_shards(&rec, &shards)?;
+                std::fs::write(&out, serde_json::to_vec_pretty(&blocks)?)?;
+                println!(
+                    "Reconstructed {} blocks ({}..={}) from {} surviving shards -> {}",
+                    blocks.len(),
+                    rec.start_height,
+                    rec.end_height,
+                    shards.len(),
+                    out.display()
+                );
+            }
+        },
+        Commands::ChaosTx {
+            rpc,
+            chain_id,
+            bulk_seed_hex,
+            account_index,
+            count,
+            amount_per_account,
+            mode,
+            contract,
+            target,
+            payload_hex,
+        } => {
+            let rpc = rpc.trim_end_matches('/').to_string();
+            let seed_raw = hex::decode(bulk_seed_hex.trim()).context("invalid --bulk-seed-hex")?;
+            let bulk_seed: [u8; 32] = seed_raw
+                .try_into()
+                .map_err(|_| anyhow!("--bulk-seed-hex must be 32 bytes (64 hex chars)"))?;
+            let genesis_hash = default_genesis_hash(chain_id);
+            let mode_l = mode.to_ascii_lowercase();
+
+            let mut results = Vec::with_capacity(count as usize);
+            for offset in 0..count {
+                let idx = account_index.saturating_add(offset);
+                let (spend_note, master_seed, _cm) = fort_node::FortNode::derive_bulk_genesis_account(
+                    chain_id,
+                    &bulk_seed,
+                    idx,
+                    amount_per_account,
+                );
+                let w = ShieldedWallet::from_master_seed(&master_seed)?;
+
+                // Fetch Merkle path + anchor_root from target RPC
+                let path_val = http_get_json(&format!("{rpc}/note-path/{idx}")).await?;
+                let anchor_hex = path_val["note_root"]
+                    .as_str()
+                    .context("missing note_root in /note-path")?;
+                let anchor_root: [u8; 32] = hex::decode(anchor_hex)?
+                    .try_into()
+                    .map_err(|_| anyhow!("bad anchor_root len"))?;
+                let merkle_path: NoteMerklePath = serde_json::from_value(path_val["path"].clone())?;
+
+                let mut gas_limit: u64 = 200_000;
+                let mut gas_price: u128 = 100;
+                let mut fee: u128 = 50_000_000_000;
+                let mut send_amt: u128 = 1_000_000_000_000_000; // 0.001 FORT
+                let mut target_contract: Option<Address> = None;
+                let mut deploy_salt: Option<[u8; 32]> = None;
+                let mut payload: Vec<u8> = Vec::new();
+                let mut tamper_proof = false;
+                let mut do_double_spend = false;
+
+                match mode_l.as_str() {
+                    "transfer" => {}
+                    "bad-proof" => {
+                        tamper_proof = true;
+                    }
+                    "zero-gas" => {
+                        gas_price = 0;
+                    }
+                    "under-fee" => {
+                        fee = 10;
+                    }
+                    "double-spend" => {
+                        do_double_spend = true;
+                    }
+                    "oversized-deploy" => {
+                        gas_limit = 5_000_000;
+                        fee = 400_000_000_000;
+                        send_amt = 0;
+                        deploy_salt = Some(random_bytes::<32>()?);
+                        payload = vec![0x00u8; 70_000];
+                    }
+                    "deploy" => {
+                        let cpath = contract
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("--mode deploy requires --contract <path>"))?;
+                        let wasm = std::fs::read(cpath)?;
+                        gas_limit = 5_000_000;
+                        fee = 350_000_000_000u128.saturating_add((wasm.len() as u128) * 1_000_000);
+                        send_amt = 0;
+                        deploy_salt = Some(random_bytes::<32>()?);
+                        payload = wasm;
+                    }
+                    "call" => {
+                        let tstr = target
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("--mode call requires --target <fort1...>"))?;
+                        target_contract = Some(Address::from_bech32m(tstr)?);
+                        payload = hex::decode(payload_hex.trim().trim_start_matches("0x"))?;
+                        gas_limit = 2_000_000;
+                        fee = 800_000_000_000;
+                        send_amt = 0;
+                    }
+                    "init-frontrun" => {
+                        let tstr = target
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("--mode init-frontrun requires --target <fort1...>"))?;
+                        target_contract = Some(Address::from_bech32m(tstr)?);
+                        payload = fort_crypto::INIT_SELECTOR.to_vec();
+                        gas_limit = 1_000_000;
+                        fee = 800_000_000_000;
+                        send_amt = 0;
+                    }
+                    other => anyhow::bail!("unknown --mode `{other}`"),
+                }
+
+                let (out_recip, enc_recip) = if send_amt > 0 {
+                    let (_, dst_seed, _) = fort_node::FortNode::derive_bulk_genesis_account(
+                        chain_id,
+                        &bulk_seed,
+                        idx.wrapping_add(1) % 250_000,
+                        amount_per_account,
+                    );
+                    let dst_w = ShieldedWallet::from_master_seed(&dst_seed)?;
+                    EncryptedNote::seal(
+                        &dst_w.payment_address(),
+                        send_amt,
+                        NATIVE_FORT_ASSET_ID,
+                        b"chaos",
+                    )?
+                } else {
+                    EncryptedNote::seal_decoy()?
+                };
+                let change = amount_per_account
+                    .checked_sub(send_amt.saturating_add(fee))
+                    .ok_or_else(|| anyhow!("insufficient genesis balance"))?;
+                let (out_change, enc_change) = if change > 0 {
+                    EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"chg")?
+                } else {
+                    EncryptedNote::seal_decoy()?
+                };
+
+                let (dummy_sw, nf1) = w.dummy_spend()?;
+                let nf = w.nullifier_for(&spend_note);
+                let val_blinding = random_bytes::<32>()?;
+                let val_cm = compute_value_commitment(0, &val_blinding);
+                let tag_salt = random_bytes::<32>()?;
+                let caller_tag = match target_contract {
+                    Some(addr) => w.derive_caller_tag(&addr, None),
+                    None => w.derive_caller_tag(&Address::ZERO, Some(tag_salt)),
+                };
+                let derived_deploy_addr = deploy_salt.map(|salt| {
+                    let mut pre = Vec::with_capacity(80);
+                    pre.extend_from_slice(b"fort:contract:addr:v1:");
+                    pre.extend_from_slice(&caller_tag);
+                    pre.extend_from_slice(&salt);
+                    Address(sha3_256(&pre))
+                });
+
+                let body = TxBody {
+                    chain_id,
+                    gas_limit,
+                    gas_price,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Shielded(ShieldedTxBody {
+                        anchor_root,
+                        nullifiers: vec![nf, nf1],
+                        output_commitments: vec![out_recip.commitment(), out_change.commitment()],
+                        encrypted_notes: vec![enc_recip, enc_change],
+                        attached_value_commitment: val_cm,
+                        disclosed_value: None,
+                        fee,
+                        caller_tag,
+                        target_contract,
+                        deploy_salt,
+                        payload,
+                        fee_sponsor: None,
+                    }),
+                };
+                let pub_inputs = body.shielded_public_inputs(genesis_hash).unwrap();
+                let mut proof = StarkShieldedEngine::prove(
+                    &w,
+                    &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                    &[out_recip, out_change],
+                    0,
+                    &val_blinding,
+                    if target_contract.is_some() { None } else { Some(tag_salt) },
+                    &pub_inputs,
+                )?;
+                if tamper_proof && !proof.stark_proof.is_empty() {
+                    let mid = proof.stark_proof.len() / 2;
+                    proof.stark_proof[mid] ^= 0xFF;
+                }
+                let env = TxEnvelope {
+                    body,
+                    witness: TxWitness::Shielded(proof),
+                };
+                let submit_res = http_post_json(&format!("{rpc}/tx"), &env).await;
+                let second_res = if do_double_spend {
+                    Some(http_post_json(&format!("{rpc}/tx"), &env).await)
+                } else {
+                    None
+                };
+                results.push(serde_json::json!({
+                    "account_index": idx,
+                    "mode": mode_l,
+                    "rpc": rpc,
+                    "deployed_address": derived_deploy_addr.map(|a| a.to_bech32m()),
+                    "ok": submit_res.is_ok(),
+                    "response": match submit_res {
+                        Ok(v) => v,
+                        Err(e) => serde_json::json!({ "error": e.to_string() }),
+                    },
+                    "second_double_spend_rejected": second_res.map(|r| r.is_err()),
+                }));
+            }
+            println!("{}", serde_json::to_string_pretty(&results)?);
         }
     }
 

@@ -1,6 +1,7 @@
 //! V7 word storage for Wasm. EIP-2200 original/current/new accounting,
 //! EIP-2929 transaction-local warm slots and EIP-3529 refund limits.
 use crate::ContractCallState;
+use fort_crypto::Address;
 use sha3::{Digest, Keccak256};
 use solid_core::{consume_host_fuel, WorkerState};
 use std::collections::BTreeMap;
@@ -27,8 +28,9 @@ pub fn mapping_slot(key: Word, parent: Word) -> Word {
 
 #[derive(Clone, Default)]
 pub(crate) struct Journal {
-    // Shared across nested FIP-1967 delegate-call frames with atomic savepoint rollback on child revert.
-    original: BTreeMap<Word, Word>,
+    // Shared across nested delegate-call & V13 call-contract frames keyed by `(Address, Word)`
+    // with atomic savepoint rollback on child revert.
+    original: BTreeMap<(Address, Word), Word>,
     credits: i64,
     pub(crate) events: Vec<Vec<u8>>,
     event_bytes: usize,
@@ -96,7 +98,9 @@ fn call<'a>(store: &'a mut Store<'_>) -> wasmtime::Result<&'a mut ContractCallSt
         .ok_or_else(|| wasmtime::Error::msg("missing call frame"))
 }
 fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<(Word, Word)> {
-    let cold = !journal(store)?.original.contains_key(&key);
+    let contract = call(store)?.overlay.contract();
+    let slot_key = (contract, key);
+    let cold = !journal(store)?.original.contains_key(&slot_key);
     consume_host_fuel(
         store,
         if cold {
@@ -120,15 +124,12 @@ fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<
         Some(data) => word(data)?,
         None => ZERO,
     };
-    let original = if let Some(&orig) = journal(store)?.original.get(&key) {
+    let original = if let Some(&orig) = journal(store)?.original.get(&slot_key) {
         orig
     } else {
         // Initialize EIP-2200 `original` strictly from the pre-transaction committed snapshot
         // (`[VM-C02]`), never from dirty writes in `overlay.get()`.
-        let (contract, snapshot) = {
-            let ov = &call(store)?.overlay;
-            (ov.contract(), ov.snapshot().clone())
-        };
+        let snapshot = call(store)?.overlay.snapshot().clone();
         let snap_val = match snapshot
             .get_storage(&contract, &key)
             .map_err(|e| wasmtime::Error::msg(e.to_string()))?
@@ -136,7 +137,7 @@ fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<
             Some(data) => word(data)?,
             None => ZERO,
         };
-        journal(store)?.original.insert(key, snap_val);
+        journal(store)?.original.insert(slot_key, snap_val);
         snap_val
     };
     Ok((original, current))
@@ -144,6 +145,9 @@ fn read_slot(store: &mut Store<'_>, key: Word, write: bool) -> wasmtime::Result<
 
 fn write_slot(store: &mut Store<'_>, key: Word, new: Word) -> wasmtime::Result<()> {
     consume_host_fuel(store, 0)?;
+    if call(store)?.overlay.is_read_only() {
+        return Err(wasmtime::Error::msg("static-call: storage write forbidden in read-only context"));
+    }
     if store.get_fuel()? <= 2300 {
         return consume_host_fuel(store, 2301);
     }
@@ -203,6 +207,9 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         "emit-event",
         |mut store, (record,): (Vec<u8>,)| -> wasmtime::Result<()> {
             consume_host_fuel(&mut store, 375 + 8 * record.len() as u64)?;
+            if call(&mut store)?.overlay.is_read_only() {
+                return Err(wasmtime::Error::msg("static-call: emit-event forbidden in read-only context"));
+            }
             let j = journal(&mut store)?;
             if record.is_empty() || j.events.len() >= 64 || record.len() > 4096 - j.event_bytes {
                 return Err(wasmtime::Error::msg("receipt event limit"));

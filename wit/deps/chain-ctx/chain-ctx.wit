@@ -41,6 +41,19 @@ interface context {
     /// Protocol V12: Initializes a previously copied contract (`cloned-addr`, 32 bytes) whose
     /// `pending_creator_init` matches `this.address` (strictly blocking all other callers).
     init-cloned: func(cloned-addr: list<u8>, init-payload: list<u8>) -> result<list<u8>, string>;
+    /// Protocol V13 (FIP-114 Level 3): Mutable cross-contract call into `target-addr` (32 bytes)
+    /// inside `target-addr`'s own storage and custody namespace, with `caller-tag == this.address`,
+    /// optional Mode A forwarded custody value (`value-le`: empty or 16-byte u128 LE), and atomic
+    /// revert isolation on error/trap or unaccepted forwarded value.
+    call-contract: func(
+        target-addr: list<u8>,
+        payload: list<u8>,
+        value-le: list<u8>,
+    ) -> result<list<u8>, string>;
+    /// Protocol V13 (FIP-114 Level 3): Read-only cross-contract call into `target-addr` (32 bytes).
+    /// Enforces `read_only = true` monotonically across the entire callee subtree (any storage,
+    /// event, custody, clone, or value mutation fails immediately).
+    static-call: func(target-addr: list<u8>, payload: list<u8>) -> result<list<u8>, string>;
 }
 
 /// FIP-115: General shielded contract custody & exclusive reservation buckets (`v0.7.0`, Protocol V11).
@@ -136,4 +149,35 @@ interface custody {
         amount-le: list<u8>,
         acceptance-expiry: u64,
     ) -> result<u64, string>;
+}
+
+/// FIP-115 Mode B / Level 3: Hidden-amount `CustodyNote` STARKs & cross-contract forwarding (`v0.8.0`, Protocol V13).
+interface custody-notes {
+    record sealed-hidden-output {
+        note-commitment: list<u8>,
+        kem-ciphertext: list<u8>,
+        aead-ciphertext: list<u8>,
+    }
+
+    record custody-note-info {
+        note-cm: list<u8>,
+        val-cm: list<u8>,
+        created-height: u64,
+    }
+
+    accept-custody-note: func() -> result<list<u8>, string>;
+    get-custody-note: func(note-cm: list<u8>) -> option<custody-note-info>;
+    transform-custody-notes: func(
+        in-note-cms: list<list<u8>>,
+        consume-attached: bool,
+        out-val-cms: list<list<u8>>,
+        out-user-notes: list<sealed-hidden-output>,
+        burn-amount-le: list<u8>,
+        stark-proof: list<u8>,
+    ) -> result<list<list<u8>>, string>;
+    forward-custody-note: func(
+        note-cm: list<u8>,
+        target-addr: list<u8>,
+        payload: list<u8>,
+    ) -> result<list<u8>, string>;
 }

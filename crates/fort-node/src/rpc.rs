@@ -1,4 +1,4 @@
-//! HTTP JSON-RPC 2.0 / REST / WebSocket API server for `fort-node` (`rpc.testnet.fortitude.grexie.com`),
+//! HTTP JSON-RPC 2.0 / REST / WebSocket API server for `fort-node` (`rpc.testnet-maranaia.fortitude.grexie.com`),
 //! protected by tiered per-IP (public) and dedicated constant-time authenticated per-API-key (partner)
 //! bounded concurrency queues returning HTTP `429` on burst.
 
@@ -522,10 +522,14 @@ fn rest_route_permit_cost(method: &Method, path: &str) -> usize {
         && (path == "/blocks"
             || path.starts_with("/block/hash/")
             || path == "/logs"
-            || path.starts_with("/proof/"))
+            || path.starts_with("/proof/")
+            || path == "/storage/sectors"
+            || path == "/archive/segments"
+            || path == "/prover/status"
+            || path == "/committee")
     {
         4
-    } else if *method == Method::POST && (path == "/call" || path == "/tx") {
+    } else if *method == Method::POST && (path == "/call" || path == "/tx" || path == "/system-tx") {
         4
     } else {
         1
@@ -1032,6 +1036,7 @@ fn emitting_address_for_tx(block: &Block, tx_index: usize, receipt: &TxReceipt) 
         match &tx.kind {
             TxKind::Shielded(s) => s.target_contract.or(receipt.deployed_contract),
             TxKind::Public(p) => p.to.or(receipt.deployed_contract),
+            TxKind::System(sys) => Some(sys.sender),
         }
     } else {
         receipt.deployed_contract
@@ -2061,6 +2066,241 @@ async fn handle_http_route(
 
     if method == Method::GET && path == "/protocol-params" {
         return json_response(StatusCode::OK, build_protocol_params_value(&node));
+    }
+
+    if method == Method::GET && path == "/committee" {
+        let node_c = node.clone();
+        return match run_blocking_rpc(&policy, move || {
+            let height = node_c.latest_height();
+            let params = node_c.active_protocol_params(height);
+            let active = node_c.active_committee();
+            let provider = node_c.provider().clone();
+            let epoch_eng = crate::epoch::EpochEngine::new(
+                provider,
+                crate::epoch::EpochConfig {
+                    chain_id: node_c.chain_id(),
+                    ..Default::default()
+                },
+            );
+            let epoch_st = epoch_eng.load_state().unwrap_or_default();
+            let counts = epoch_st.active_sector_counts_by_provider();
+            let candidates: Vec<crate::committee::StorageCandidate> = epoch_st
+                .providers
+                .values()
+                .map(|p| crate::committee::StorageCandidate {
+                    validator: p.address,
+                    operator_id: p.operator_id,
+                    verified_active_sectors: counts.get(&p.provider_id).copied().unwrap_or(0),
+                    equivocated: p.equivocated,
+                })
+                .collect();
+            let selected = crate::committee::select_weighted_committee(
+                epoch_st.last_settled_epoch,
+                &candidates,
+                &[],
+                &active,
+            );
+            Ok(json!({
+                "chain_id": node_c.chain_id(),
+                "height": height,
+                "protocol_version": params.protocol_version,
+                "allow_weighted_bft_committee": params.allow_weighted_bft_committee,
+                "frozen_fallback": selected.frozen_fallback,
+                "epoch": selected.epoch,
+                "seat_count": selected.seats.len(),
+                "total_weight": selected.total_weight.to_string(),
+                "committee_root": hex::encode(selected.committee_root),
+                "seats": selected.seats.iter().map(|s| json!({
+                    "validator": s.validator.to_bech32m(),
+                    "operator_id": hex::encode(s.operator_id),
+                    "weight": s.weight,
+                })).collect::<Vec<_>>(),
+            }))
+        })
+        .await
+        {
+            Ok(v) => json_response(StatusCode::OK, v),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
+    }
+
+    if method == Method::GET && (path == "/storage/status" || path == "/storage/sectors") {
+        let node_c = node.clone();
+        let want_sectors = path == "/storage/sectors";
+        let q_offset: usize = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("offset=").and_then(|v| v.parse().ok()))
+            .unwrap_or(0);
+        let q_limit: usize = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("limit=").and_then(|v| v.parse().ok()))
+            .unwrap_or(100)
+            .clamp(1, 200);
+        return match run_blocking_rpc(&policy, move || {
+            let provider = node_c.provider().clone();
+            let beacon_eng = crate::beacon::BeaconEngine::new(provider.clone(), node_c.genesis_hash());
+            let beacon_sum = beacon_eng
+                .load_summary()
+                .map_err(|e| (-32603, format!("beacon load failed: {e}")))?;
+            let epoch_eng = crate::epoch::EpochEngine::new(
+                provider,
+                crate::epoch::EpochConfig {
+                    chain_id: node_c.chain_id(),
+                    ..Default::default()
+                },
+            );
+            let st = epoch_eng
+                .load_state()
+                .map_err(|e| (-32603, format!("storage state load failed: {e}")))?;
+            if want_sectors {
+                let page: Vec<_> = st
+                    .sectors
+                    .values()
+                    .skip(q_offset)
+                    .take(q_limit)
+                    .map(|s| json!({
+                        "pc_id": hex::encode(s.pc_id),
+                        "provider_id": hex::encode(s.provider_id),
+                        "comm_r": hex::encode(s.comm_r),
+                        "kind": s.kind,
+                        "cohort": s.cohort,
+                        "status": format!("{:?}", s.status),
+                        "consecutive_faults": s.consecutive_faults,
+                        "last_verified_post_epoch": s.last_verified_post_epoch,
+                    }))
+                    .collect();
+                return Ok(json!({
+                    "last_settled_epoch": st.last_settled_epoch,
+                    "storage_root": hex::encode(st.storage_root()),
+                    "provider_count": st.providers.len(),
+                    "sector_count": st.sectors.len(),
+                    "offset": q_offset,
+                    "limit": q_limit,
+                    "sectors": page,
+                }));
+            }
+            let active_sectors = st
+                .sectors
+                .values()
+                .filter(|s| s.status == crate::epoch::SectorPostStatus::Active)
+                .count();
+            let faulty_sectors = st
+                .sectors
+                .values()
+                .filter(|s| s.status == crate::epoch::SectorPostStatus::Faulty)
+                .count();
+            let terminated_sectors = st
+                .sectors
+                .values()
+                .filter(|s| s.status == crate::epoch::SectorPostStatus::Terminated)
+                .count();
+            Ok(json!({
+                "chain_id": node_c.chain_id(),
+                "last_settled_epoch": st.last_settled_epoch,
+                "storage_root": hex::encode(st.storage_root()),
+                "beacon_root": hex::encode(beacon_sum.beacon_root()),
+                "beacon_epoch": beacon_sum.latest_epoch,
+                "beacon_stalled": beacon_sum.latest_stalled,
+                "providers": st.providers.len(),
+                "active_sectors": active_sectors,
+                "faulty_sectors": faulty_sectors,
+                "terminated_sectors": terminated_sectors,
+                "pending_liabilities_count": st.pending_liabilities.len(),
+                "total_rewards_matured": st.total_rewards_matured.to_string(),
+                "total_liabilities_cancelled": st.total_liabilities_cancelled.to_string(),
+            }))
+        })
+        .await
+        {
+            Ok(v) => json_response(StatusCode::OK, v),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
+    }
+
+    if method == Method::GET && path == "/archive/segments" {
+        let node_c = node.clone();
+        let q_offset: usize = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("offset=").and_then(|v| v.parse().ok()))
+            .unwrap_or(0);
+        let q_limit: usize = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("limit=").and_then(|v| v.parse().ok()))
+            .unwrap_or(100)
+            .clamp(1, 200);
+        return match run_blocking_rpc(&policy, move || {
+            let provider = node_c.provider().clone();
+            let arch = crate::archive_service::ArchiveService::new(provider.clone())
+                .load_state()
+                .map_err(|e| (-32603, format!("archive state load failed: {e}")))?;
+            let por = crate::por::PorAuditEngine::new(provider)
+                .load_state()
+                .map_err(|e| (-32603, format!("por state load failed: {e}")))?;
+            Ok(json!({
+                "archive_manifest_root": hex::encode(arch.archive_manifest_root()),
+                "highest_packaged_height": arch.highest_packaged_height,
+                "highest_prunable_height": arch.highest_prunable_height,
+                "segment_count": arch.segments.len(),
+                "offset": q_offset,
+                "limit": q_limit,
+                "por_passed_audits": por.verified_passed_audits,
+                "por_failed_audits": por.verified_failed_audits,
+                "por_open_appeals": por.appeals.len(),
+                "segments": arch.segments.values().skip(q_offset).take(q_limit).map(|s| json!({
+                    "segment_id": hex::encode(s.segment_id),
+                    "start_height": s.start_height,
+                    "end_height": s.end_height,
+                    "compressed_len": s.compressed_len,
+                    "confirmed_shards": s.confirmed_shard_count(),
+                    "safe_to_prune": s.is_safe_to_prune(),
+                    "pruned_local": s.pruned_local,
+                    "manifest_hash": hex::encode(s.manifest_hash),
+                })).collect::<Vec<_>>(),
+            }))
+        })
+        .await
+        {
+            Ok(v) => json_response(StatusCode::OK, v),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
+    }
+
+    if method == Method::GET && path == "/prover/status" {
+        let node_c = node.clone();
+        let q_offset: usize = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("offset=").and_then(|v| v.parse().ok()))
+            .unwrap_or(0);
+        let q_limit: usize = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("limit=").and_then(|v| v.parse().ok()))
+            .unwrap_or(100)
+            .clamp(1, 200);
+        return match run_blocking_rpc(&policy, move || {
+            let st = crate::prover_network::ProverNetworkEngine::new(node_c.provider().clone())
+                .load_state()
+                .map_err(|e| (-32603, format!("prover state load failed: {e}")))?;
+            Ok(json!({
+                "current_epoch": st.current_epoch,
+                "escrow_balance": st.escrow_balance.to_string(),
+                "total_seals_verified": st.total_seals_verified,
+                "total_proof_weight_verified": st.total_proof_weight_verified,
+                "total_escrow_paid": st.total_escrow_paid.to_string(),
+                "epoch_seals_count": st.epoch_seals.len(),
+                "offset": q_offset,
+                "limit": q_limit,
+                "escrow_credits_by_payout": st.escrow_credits_by_payout.iter()
+                    .skip(q_offset)
+                    .take(q_limit)
+                    .map(|(k, v)| (k.clone(), v.to_string()))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            }))
+        })
+        .await
+        {
+            Ok(v) => json_response(StatusCode::OK, v),
+            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+        };
     }
 
     if method == Method::GET && path.starts_with("/custody/") {
@@ -3290,6 +3530,41 @@ async fn handle_http_route(
                 StatusCode::GATEWAY_TIMEOUT,
                 json!({ "error": "contract read-only call timed out" }),
             ),
+        };
+    }
+
+    if method == Method::POST && path == "/system-tx" {
+        let collected = match collect_body_bounded(
+            req.into_body(),
+            policy.max_body_bytes,
+            "request body exceeds max_body_bytes",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let env: TxEnvelope = match serde_json::from_slice(&collected) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("invalid system tx json: {e}") }),
+                );
+            }
+        };
+        if !matches!(env.body.kind, TxKind::System(_)) {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "POST /system-tx requires a TxKind::System envelope" }),
+            );
+        }
+        return match submit_or_relay_tx(&node, &policy, env).await {
+            Ok((hash, relayed)) => json_response(
+                StatusCode::ACCEPTED,
+                json!({ "tx_hash": hex::encode(hash), "relayed": relayed, "status": "pending", "kind": "system" }),
+            ),
+            Err((status, msg)) => json_response(status, json!({ "error": msg })),
         };
     }
 

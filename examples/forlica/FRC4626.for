@@ -142,7 +142,7 @@ contract FRC4626 is IFRC4626, IFRC20, IFRC165 {
     function redeem(uint256 shares, tag32 receiver, tag32 owner) external returns (uint256) {
         require(receiver != tag32(0), "FRC4626: zero receiver");
         require(shares > 0 && balanceOf[owner] >= shares, "FRC4626: insufficient shares");
-        uint256 assets = (shares * (totalAssets + 1)) / (totalSupply + 1);
+        uint256 assets = (shares * (totalAssets + 1)) / (totalSupply + 1000);
         require(assets > 0, "FRC4626: zero assets");
         require(assets <= totalAssets, "FRC4626: insufficient liquidity");
         if (msg.sender != owner) {

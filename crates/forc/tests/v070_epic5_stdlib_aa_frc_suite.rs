@@ -336,7 +336,7 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
     let dep_res = exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, alice, 2, dep)
         .await
         .expect("deposit");
-    assert_eq!(decode_u256(&dep_res), 1_000);
+    assert_eq!(decode_u256(&dep_res), 1_000_000);
 
     let mut yld = Vec::from(fip4_selector("accrueYield(uint256)"));
     yld.extend_from_slice(&u256_le(500));
@@ -344,18 +344,18 @@ async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
         .await
         .expect("accrueYield");
 
-    // Bob calls mint(1, bob): ceil(1 * 1501 / 1001) = 2 assets (rounded UP favoring vault!)
+    // Custodian mints 1000 shares for Bob: ceil(1000 * 1501 / 1001000) = 2 assets (rounded UP favoring vault!)
     let mut mnt = Vec::from(fip4_selector("mint(uint256,tag32)"));
-    mnt.extend_from_slice(&u256_le(1));
+    mnt.extend_from_slice(&u256_le(1_000));
     mnt.extend_from_slice(&bob);
-    let mnt_res = exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, bob, 4, mnt)
+    let mnt_res = exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, alice, 4, mnt)
         .await
         .expect("mint4626");
     assert_eq!(decode_u256(&mnt_res), 2);
 
-    // Bob redeems 1 share -> floor(1 * 1503 / 1002) = 1 asset (rounded DOWN favoring vault!)
+    // Bob redeems 1000 shares -> floor(1000 * 1503 / 1002000) = 1 asset (rounded DOWN favoring vault!)
     let mut red = Vec::from(fip4_selector("redeem(uint256,tag32,tag32)"));
-    red.extend_from_slice(&u256_le(1));
+    red.extend_from_slice(&u256_le(1_000));
     red.extend_from_slice(&bob);
     red.extend_from_slice(&bob);
     let red_res = exec_call(&provider, &vm, addr4626, p4626.code_hash, &p4626.component_bytes, bob, 5, red)
@@ -482,9 +482,10 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
         "disabled Initializable must reject initialize()"
     );
 
-    // Deploy AAAccount and test session key scoping + expiry + guardian recovery + [AUDIT-H04] sessionEpoch invalidation
+    // Deploy AAAccount (V13 contract with FIP-114 L3 call-contract & FIP-115 custody.accept)
+    let vm_v13 = FortVm::with_v13_defaults().unwrap();
     let c_aa = compile_for(AA_ACCOUNT_FOR, Some("AAAccount"), StorageTarget::Slots).unwrap();
-    let p_aa = vm.prepare_contract(&c_aa.solid_bytes).unwrap();
+    let p_aa = vm_v13.prepare_contract(&c_aa.solid_bytes).unwrap();
     let aa_addr = Address([0xAA; 32]);
     let mut b = StateWriteBatch::default();
     b.code.insert(p_aa.code_hash, p_aa.component_bytes.clone());
@@ -494,7 +495,7 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     let mut init_aa = Vec::from(fip4_selector("init(tag32,tag32)"));
     init_aa.extend_from_slice(&admin);
     init_aa.extend_from_slice(&guardian);
-    exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 20, init_aa)
+    exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 20, init_aa)
         .await
         .expect("init AA");
 
@@ -502,70 +503,85 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     grant.extend_from_slice(&session);
     grant.extend_from_slice(uups_addr.as_bytes());
     grant.extend_from_slice(&10u64.to_le_bytes());
-    exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 20, grant)
+    exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 20, grant)
         .await
         .expect("grantSessionKey");
 
-    let mut ex_ok = Vec::from(fip4_selector("executeDelegate(bytes32,bytes,u64)"));
+    // V13 security hardening: session keys CANNOT call executeDelegate (owner-only!),
+    // they MUST use isolated V13 `executeCall(target, data, nonce)`.
+    let mut ex_del_denied = Vec::from(fip4_selector("executeDelegate(bytes32,bytes,u64)"));
+    ex_del_denied.extend_from_slice(uups_addr.as_bytes());
+    push_bytes(&mut ex_del_denied, &fip4_selector("isFrozen()"));
+    ex_del_denied.extend_from_slice(&0u64.to_le_bytes());
+    assert!(
+        exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 25, ex_del_denied)
+            .await
+            .is_err()
+    );
+
+    let mut ex_ok = Vec::from(fip4_selector("executeCall(tag32,bytes,uint128,u64)"));
     ex_ok.extend_from_slice(uups_addr.as_bytes());
     push_bytes(&mut ex_ok, &fip4_selector("isFrozen()"));
+    ex_ok.extend_from_slice(&0u128.to_le_bytes());
     ex_ok.extend_from_slice(&0u64.to_le_bytes());
-    exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 25, ex_ok.clone())
+    exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 25, ex_ok.clone())
         .await
-        .expect("executeDelegate");
+        .expect("executeCall");
     // Replay nonce 0 MUST fail
     assert!(
-        exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 26, ex_ok)
+        exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 26, ex_ok)
             .await
             .is_err()
     );
     // Expired at block 31 MUST fail
-    let mut ex_late = Vec::from(fip4_selector("executeDelegate(bytes32,bytes,u64)"));
+    let mut ex_late = Vec::from(fip4_selector("executeCall(tag32,bytes,uint128,u64)"));
     ex_late.extend_from_slice(uups_addr.as_bytes());
     push_bytes(&mut ex_late, &fip4_selector("isFrozen()"));
+    ex_late.extend_from_slice(&0u128.to_le_bytes());
     ex_late.extend_from_slice(&1u64.to_le_bytes());
     assert!(
-        exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 31, ex_late)
+        exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 31, ex_late)
             .await
             .is_err()
     );
 
-    // [AUDIT-H04] Grant a long-lived session key (expires at block 1035), then execute guardian recovery:
+    // [AUDIT-H04] Grant a long-lived session key (expires at block 500035), then execute guardian recovery:
     // the pre-recovery session key MUST be invalidated immediately when sessionEpoch increments!
     let mut grant_long = Vec::from(fip4_selector("grantSessionKey(tag32,bytes32,u64)"));
     grant_long.extend_from_slice(&session);
     grant_long.extend_from_slice(uups_addr.as_bytes());
-    grant_long.extend_from_slice(&1000u64.to_le_bytes());
-    exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 35, grant_long)
+    grant_long.extend_from_slice(&500_000u64.to_le_bytes());
+    exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 35, grant_long)
         .await
         .expect("grant long-lived session key");
 
     let mut rec = Vec::from(fip4_selector("proposeRecovery(tag32,u64)"));
     rec.extend_from_slice(&new_owner);
-    rec.extend_from_slice(&5u64.to_le_bytes());
-    exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 40, rec)
+    rec.extend_from_slice(&288_000u64.to_le_bytes());
+    exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 40, rec)
         .await
         .expect("proposeRecovery");
     let fin = Vec::from(fip4_selector("finalizeRecovery()"));
     assert!(
-        exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 44, fin.clone())
+        exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 288_039, fin.clone())
             .await
             .is_err()
     );
-    exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 45, fin)
+    exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, guardian, 288_040, fin)
         .await
         .expect("finalizeRecovery");
-    let own = exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, new_owner, 46, Vec::from(fip4_selector("owner()")))
+    let own = exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, new_owner, 288_041, Vec::from(fip4_selector("owner()")))
         .await
         .expect("owner");
     assert_eq!(own, new_owner);
 
-    let mut ex_stale = Vec::from(fip4_selector("executeDelegate(bytes32,bytes,u64)"));
+    let mut ex_stale = Vec::from(fip4_selector("executeCall(tag32,bytes,uint128,u64)"));
     ex_stale.extend_from_slice(uups_addr.as_bytes());
     push_bytes(&mut ex_stale, &fip4_selector("isFrozen()"));
+    ex_stale.extend_from_slice(&0u128.to_le_bytes());
     ex_stale.extend_from_slice(&1u64.to_le_bytes());
     assert!(
-        exec_call(&provider, &vm, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 47, ex_stale)
+        exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, session, 288_042, ex_stale)
             .await
             .is_err(),
         "pre-recovery session key must be revoked after finalizeRecovery()"

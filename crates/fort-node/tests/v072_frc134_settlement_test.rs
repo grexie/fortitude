@@ -384,7 +384,7 @@ async fn live_probe_seed1_p2p_sync() {
     let p2p = P2pHandle::start(node.clone(), p_cfg).await.unwrap();
     let p2p_c = p2p.clone();
     tokio::spawn(async move {
-        let _ = p2p_c.connect_peer("seed1.fortitude.grexie.com:9665".to_string()).await;
+        let _ = p2p_c.connect_peer("seed1.testnet-maranaia.fortitude.grexie.com:9665".to_string()).await;
     });
     for _ in 0..40 {
         if p2p.peer_count() > 0 {
@@ -422,7 +422,7 @@ async fn live_deploy_frc134_testnet() {
     use fort_state::NoteCommitmentTree;
     use std::process::Command;
 
-    let rpc = "https://rpc.testnet.fortitude.grexie.com";
+    let rpc = "https://rpc.testnet-maranaia.fortitude.grexie.com";
     let seed_hex = std::env::var("FORT_DEPLOY_SEED_HEX").expect("set FORT_DEPLOY_SEED_HEX");
     let seed32: [u8; 32] = hex::decode(seed_hex.trim())
         .unwrap()

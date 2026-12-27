@@ -72,6 +72,8 @@ pub struct ContractCallState {
     pub v11_fip115: bool,
     /// Whether Protocol V12 (`v0.7.1`: contract code-copying & creator/copier-only init) is active.
     pub v12_clone_init: bool,
+    /// Whether Protocol V13 (`v0.8.0`: FIP-114 L3 cross-contract calls & FIP-115 Mode B) is active.
+    pub v13_l3_composability: bool,
     /// `true` only when the active execution frame is an authorized `0x00000000` (`init`) call
     /// (top-level creator init or `clone-contract` / `init-cloned` copier init).
     pub is_init_frame: bool,
@@ -600,7 +602,7 @@ impl HostExtension for FortHostExtension {
                     if value == 0 {
                         return Ok((Err("shielded payout value must be > 0".to_string()),));
                     }
-                    let (tx_hash, contract_addr, seq, can_emit, remaining_budget) = {
+                    let (tx_hash, contract_addr, seq, can_emit, remaining_budget, is_ro) = {
                         let st = store
                             .data()
                             .get_extension::<ContractCallState>()
@@ -611,8 +613,14 @@ impl HostExtension for FortHostExtension {
                             st.overlay.peek_emit_seq(),
                             st.overlay.can_emit_value(value),
                             st.overlay.payout_budget_remaining(),
+                            st.overlay.is_read_only(),
                         )
                     };
+                    if is_ro {
+                        return Ok((Err(
+                            "static-call: emit-shielded-output forbidden in read-only context".to_string(),
+                        ),));
+                    }
                     // Verify payout budget BEFORE running expensive ML-KEM-768 encapsulation (`[VM-L01]`),
                     // and only advance `emit_seq` on successful emission!
                     if !can_emit {
@@ -754,18 +762,13 @@ impl HostExtension for FortHostExtension {
                                 .data()
                                 .get_extension::<ContractCallState>()
                                 .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
-                            if let AccessScope::Restricted {
-                                delegate_targets, ..
-                            } = st.overlay.access_scope()
+                            if impl_addr != ctx.contract_address
+                                && !st.overlay.access_scope().allows_delegate(&impl_addr)
                             {
-                                if impl_addr != ctx.contract_address
-                                    && !delegate_targets.contains(&impl_addr)
-                                {
-                                    return Ok((Err(
-                                        "delegate-call target impl_addr not declared in restricted AccessScope"
-                                            .to_string(),
-                                    ),));
-                                }
+                                return Ok((Err(
+                                    "delegate-call target impl_addr not declared in restricted AccessScope"
+                                        .to_string(),
+                                ),));
                             }
                             let acct = match st.overlay.get_account_with_overlay(&impl_addr) {
                                 Ok(a) => a,
@@ -940,6 +943,12 @@ impl HostExtension for FortHostExtension {
                                 .data()
                                 .get_extension::<ContractCallState>()
                                 .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            if st.overlay.is_read_only() {
+                                return Ok((Err(
+                                    "static-call: clone-contract forbidden in read-only context"
+                                        .to_string(),
+                                ),));
+                            }
                             if !matches!(st.overlay.access_scope(), AccessScope::Unrestricted) {
                                 return Ok((Err(
                                     "clone-contract requires unrestricted execution scope"
@@ -1122,6 +1131,12 @@ impl HostExtension for FortHostExtension {
                                 .data()
                                 .get_extension::<ContractCallState>()
                                 .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            if st.overlay.is_read_only() {
+                                return Ok((Err(
+                                    "static-call: init-cloned forbidden in read-only context"
+                                        .to_string(),
+                                ),));
+                            }
                             if !matches!(st.overlay.access_scope(), AccessScope::Unrestricted) {
                                 return Ok((Err(
                                     "init-cloned requires unrestricted execution scope".to_string(),
@@ -1205,6 +1220,434 @@ impl HostExtension for FortHostExtension {
                             (Err(msg), _) => Ok((Err(msg),)),
                             (Ok(_), None) => Ok((Err("init-cloned produced no state batch".to_string()),)),
                         }
+                    })
+                },
+            )?;
+
+            // Protocol V13 (FIP-114 Level 3): Mutable cross-contract call with optional Mode A value forwarding.
+            let pf = self.pq_fuel.clone();
+            inst.func_wrap_async(
+                "call-contract",
+                move |mut store,
+                      (target_bytes, payload, value_le): (Vec<u8>, Vec<u8>, Vec<u8>)| {
+                    let pf = pf.clone();
+                    Box::new(async move {
+                        let base_fuel = pf
+                            .delegate_call_base
+                            .saturating_add(host_copy_fuel(payload.len()));
+                        consume_host_fuel(&mut store, base_fuel)?;
+
+                        let (v13_active, depth, ctx, vm_opt, is_ro, in_cloned_init) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            (
+                                st.v13_l3_composability,
+                                st.delegate_depth,
+                                st.ctx.clone(),
+                                st.vm_handle.clone(),
+                                st.overlay.is_read_only(),
+                                st.overlay.is_in_cloned_init(),
+                            )
+                        };
+                        if !v13_active {
+                            return Err(wasmtime::Error::msg(
+                                "call-contract requires Protocol V13 (FIP-114 Level 3)",
+                            ));
+                        }
+                        let arg_copy_fuel = host_copy_fuel(
+                            target_bytes
+                                .len()
+                                .saturating_add(value_le.len()),
+                        );
+                        consume_host_fuel(&mut store, arg_copy_fuel)?;
+                        if is_ro {
+                            return Ok((Err(
+                                "static-call: call-contract forbidden in read-only context".to_string(),
+                            ),));
+                        }
+                        if in_cloned_init {
+                            return Ok((Err(
+                                "call-contract forbidden inside isolated cloned-init frame".to_string(),
+                            ),));
+                        }
+                        let Some(vm) = vm_opt else {
+                            return Ok((Err("VM handle unavailable for call-contract".to_string()),));
+                        };
+                        if depth >= MAX_DELEGATE_DEPTH {
+                            return Ok((Err(format!(
+                                "call-contract nesting depth exceeds MAX_DELEGATE_DEPTH ({MAX_DELEGATE_DEPTH})"
+                            )),));
+                        }
+                        if payload.len() > MAX_DELEGATE_PAYLOAD_BYTES {
+                            return Ok((Err(format!(
+                                "call-contract payload {} exceeds limit {}",
+                                payload.len(),
+                                MAX_DELEGATE_PAYLOAD_BYTES
+                            )),));
+                        }
+                        if payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR {
+                            return Ok((Err(
+                                "call-contract cannot invoke reserved init opcode 0x00000000".to_string(),
+                            ),));
+                        }
+                        let Ok(target_arr) = <[u8; 32]>::try_from(target_bytes) else {
+                            return Ok((Err("call-contract target_addr must be 32 bytes".to_string()),));
+                        };
+                        let target_addr = Address(target_arr);
+                        let forwarded_value: u128 = if value_le.is_empty() {
+                            0
+                        } else if let Ok(v_arr) = <[u8; 16]>::try_from(value_le) {
+                            u128::from_le_bytes(v_arr)
+                        } else {
+                            return Ok((Err(
+                                "call-contract value_le must be empty or 16 bytes (u128 LE)".to_string(),
+                            ),));
+                        };
+                        // `[CRIT-03]` Unconditionally forbid FIP-101 vesting contracts as call-contract targets
+                        if fort_state::is_fip101_vesting_contract(&target_addr) {
+                            return Ok((Err(
+                                "FIP-101 vesting contracts are forbidden as call-contract targets"
+                                    .to_string(),
+                            ),));
+                        }
+
+                        let (target_code_hash, target_component, pre_debit_cp) = {
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            if !st.overlay.access_scope().allows_call(&target_addr) {
+                                return Ok((Err(
+                                    "call-contract target not declared in restricted AccessScope".to_string(),
+                                ),));
+                            }
+                            let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&target_addr);
+                            if st
+                                .overlay
+                                .get_extra_storage(&sys_addr, &sys_key)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                            {
+                                return Ok((Err(
+                                    "call-contract target is awaiting creator initialization".to_string(),
+                                ),));
+                            }
+                            let acct = match st.overlay.get_account_with_overlay(&target_addr) {
+                                Ok(a) => a,
+                                Err(e) => return Ok((Err(format!("target account lookup failed: {e}")),)),
+                            };
+                            let Some(code_hash) = acct.code_hash else {
+                                return Ok((Err("call-contract target has no deployed code".to_string()),));
+                            };
+                            let Some(code) = st.overlay.snapshot().get_code(&code_hash).ok().flatten() else {
+                                return Ok((Err("call-contract target code bytes missing".to_string()),));
+                            };
+                            let cp = st.overlay.checkpoint();
+                            if forwarded_value > 0 {
+                                if let Err(e) = st.overlay.debit_for_forward(forwarded_value) {
+                                    st.overlay.rollback(cp);
+                                    return Ok((Err(e.to_string()),));
+                                }
+                            }
+                            (code_hash, code, cp)
+                        };
+
+                        let dummy_snap = fort_state::StateSnapshot::from_provider(
+                            std::sync::Arc::new(fort_state::MemoryStateProvider::new()),
+                        );
+                        let parent_overlay = {
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            std::mem::replace(
+                                &mut st.overlay,
+                                TxOverlay::new(ctx.contract_address, dummy_snap),
+                            )
+                        };
+                        let journal_cp = store.data().get_extension::<crate::slots::Journal>().cloned();
+                        let parent_journal = journal_cp.clone();
+                        let remaining_fuel = store.get_fuel().unwrap_or(0);
+
+                        let child_ctx = ChainCallContext {
+                            block_height: ctx.block_height,
+                            block_timestamp: ctx.block_timestamp,
+                            tx_hash: ctx.tx_hash,
+                            caller_tag: ctx.contract_address.0,
+                            contract_address: target_addr,
+                            attached_value_commitment: [0u8; 32],
+                            disclosed_value: if forwarded_value > 0 {
+                                Some(forwarded_value)
+                            } else {
+                                None
+                            },
+                        };
+
+                        let (res, mut returned_overlay, returned_journal, child_fuel_used, child_oof) = vm
+                            .execute_call_frame(
+                                target_code_hash,
+                                &target_component,
+                                child_ctx,
+                                payload,
+                                remaining_fuel,
+                                parent_overlay,
+                                parent_journal,
+                                depth + 1,
+                                forwarded_value,
+                                None,
+                                false,
+                            )
+                            .await
+                            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+
+                        let ret_bytes_len = match &res {
+                            Ok(out) => out.len(),
+                            Err(reason) => reason.len(),
+                        };
+                        let succeeded = matches!(res, Ok(ref out) if out.len() <= MAX_RETURN_DATA_BYTES);
+                        let final_res = match res {
+                            Ok(out) if out.len() > MAX_RETURN_DATA_BYTES => Err(format!(
+                                "call-contract return data {} exceeds limit {}",
+                                out.len(),
+                                MAX_RETURN_DATA_BYTES
+                            )),
+                            Err(mut reason) => {
+                                if reason.len() > 1_024 {
+                                    let mut end = 1_024;
+                                    while !reason.is_char_boundary(end) {
+                                        end = end.saturating_sub(1);
+                                    }
+                                    reason.truncate(end);
+                                }
+                                Err(reason)
+                            }
+                            other => other,
+                        };
+                        if !succeeded {
+                            returned_overlay.rollback(pre_debit_cp);
+                        }
+                        {
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            st.overlay = returned_overlay;
+                        }
+                        if succeeded {
+                            if let Some(j) = returned_journal {
+                                if let Some(slot_j) =
+                                    store.data_mut().get_extension_mut::<crate::slots::Journal>()
+                                {
+                                    *slot_j = j;
+                                }
+                            }
+                        } else if let Some(orig_j) = journal_cp {
+                            if let Some(slot_j) =
+                                store.data_mut().get_extension_mut::<crate::slots::Journal>()
+                            {
+                                *slot_j = orig_j;
+                            }
+                        }
+
+                        if child_oof {
+                            let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
+                            store.data_mut().out_of_fuel = true;
+                            return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+                        }
+                        consume_host_fuel(
+                            &mut store,
+                            child_fuel_used.saturating_add(host_copy_fuel(ret_bytes_len)),
+                        )?;
+                        Ok((final_res,))
+                    })
+                },
+            )?;
+
+            // Protocol V13 (FIP-114 Level 3): Read-only cross-contract call (`static-call`).
+            let pf = self.pq_fuel.clone();
+            inst.func_wrap_async(
+                "static-call",
+                move |mut store, (target_bytes, payload): (Vec<u8>, Vec<u8>)| {
+                    let pf = pf.clone();
+                    Box::new(async move {
+                        let (v13_active, depth, ctx, vm_opt) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            (
+                                st.v13_l3_composability,
+                                st.delegate_depth,
+                                st.ctx.clone(),
+                                st.vm_handle.clone(),
+                            )
+                        };
+                        if !v13_active {
+                            return Err(wasmtime::Error::msg(
+                                "static-call requires Protocol V13 (FIP-114 Level 3)",
+                            ));
+                        }
+                        let base_fuel = pf
+                            .delegate_call_base
+                            .saturating_add(host_copy_fuel(
+                                payload.len().saturating_add(target_bytes.len()),
+                            ));
+                        consume_host_fuel(&mut store, base_fuel)?;
+                        let Some(vm) = vm_opt else {
+                            return Ok((Err("VM handle unavailable for static-call".to_string()),));
+                        };
+                        if depth >= MAX_DELEGATE_DEPTH {
+                            return Ok((Err(format!(
+                                "static-call nesting depth exceeds MAX_DELEGATE_DEPTH ({MAX_DELEGATE_DEPTH})"
+                            )),));
+                        }
+                        if payload.len() > MAX_DELEGATE_PAYLOAD_BYTES {
+                            return Ok((Err(format!(
+                                "static-call payload {} exceeds limit {}",
+                                payload.len(),
+                                MAX_DELEGATE_PAYLOAD_BYTES
+                            )),));
+                        }
+                        if payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR {
+                            return Ok((Err(
+                                "static-call cannot invoke reserved init opcode 0x00000000".to_string(),
+                            ),));
+                        }
+                        let Ok(target_arr) = <[u8; 32]>::try_from(target_bytes) else {
+                            return Ok((Err("static-call target_addr must be 32 bytes".to_string()),));
+                        };
+                        let target_addr = Address(target_arr);
+
+                        let (target_code_hash, target_component) = {
+                            let st = store
+                                .data()
+                                .get_extension::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            if !st.overlay.access_scope().allows_static_call(&target_addr) {
+                                return Ok((Err(
+                                    "static-call target not declared in restricted AccessScope".to_string(),
+                                ),));
+                            }
+                            let (sys_addr, sys_key) = fort_state::pending_creator_init_key(&target_addr);
+                            if st
+                                .overlay
+                                .get_extra_storage(&sys_addr, &sys_key)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                            {
+                                return Ok((Err(
+                                    "static-call target is awaiting creator initialization".to_string(),
+                                ),));
+                            }
+                            let acct = match st.overlay.get_account_with_overlay(&target_addr) {
+                                Ok(a) => a,
+                                Err(e) => return Ok((Err(format!("target account lookup failed: {e}")),)),
+                            };
+                            let Some(code_hash) = acct.code_hash else {
+                                return Ok((Err("static-call target has no deployed code".to_string()),));
+                            };
+                            let Some(code) = st.overlay.snapshot().get_code(&code_hash).ok().flatten() else {
+                                return Ok((Err("static-call target code bytes missing".to_string()),));
+                            };
+                            (code_hash, code)
+                        };
+
+                        let dummy_snap = fort_state::StateSnapshot::from_provider(
+                            std::sync::Arc::new(fort_state::MemoryStateProvider::new()),
+                        );
+                        // `[HIGH-02]` static-call is strictly read-only: skip deep-cloning TxOverlay checkpoint!
+                        let parent_overlay = {
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            std::mem::replace(
+                                &mut st.overlay,
+                                TxOverlay::new(ctx.contract_address, dummy_snap),
+                            )
+                        };
+                        let journal_cp = store.data().get_extension::<crate::slots::Journal>().cloned();
+                        let parent_journal = journal_cp.clone();
+                        let remaining_fuel = store.get_fuel().unwrap_or(0);
+
+                        let child_ctx = ChainCallContext {
+                            block_height: ctx.block_height,
+                            block_timestamp: ctx.block_timestamp,
+                            tx_hash: ctx.tx_hash,
+                            caller_tag: ctx.contract_address.0,
+                            contract_address: target_addr,
+                            attached_value_commitment: [0u8; 32],
+                            disclosed_value: None,
+                        };
+
+                        let (res, returned_overlay, _returned_journal, child_fuel_used, child_oof) = vm
+                            .execute_call_frame(
+                                target_code_hash,
+                                &target_component,
+                                child_ctx,
+                                payload,
+                                remaining_fuel,
+                                parent_overlay,
+                                parent_journal,
+                                depth + 1,
+                                0,
+                                None,
+                                true,
+                            )
+                            .await
+                            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+
+                        let ret_bytes_len = match &res {
+                            Ok(out) => out.len(),
+                            Err(reason) => reason.len(),
+                        };
+                        let final_res = match res {
+                            Ok(out) if out.len() > MAX_RETURN_DATA_BYTES => Err(format!(
+                                "static-call return data {} exceeds limit {}",
+                                out.len(),
+                                MAX_RETURN_DATA_BYTES
+                            )),
+                            Err(mut reason) => {
+                                if reason.len() > 1_024 {
+                                    let mut end = 1_024;
+                                    while !reason.is_char_boundary(end) {
+                                        end = end.saturating_sub(1);
+                                    }
+                                    reason.truncate(end);
+                                }
+                                Err(reason)
+                            }
+                            other => other,
+                        };
+                        {
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            st.overlay = returned_overlay;
+                        }
+                        if let Some(orig_j) = journal_cp {
+                            if let Some(slot_j) =
+                                store.data_mut().get_extension_mut::<crate::slots::Journal>()
+                            {
+                                *slot_j = orig_j;
+                            }
+                        }
+
+                        if child_oof {
+                            let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
+                            store.data_mut().out_of_fuel = true;
+                            return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+                        }
+                        consume_host_fuel(
+                            &mut store,
+                            child_fuel_used.saturating_add(host_copy_fuel(ret_bytes_len)),
+                        )?;
+                        Ok((final_res,))
                     })
                 },
             )?;

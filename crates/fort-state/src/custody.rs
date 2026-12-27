@@ -7,7 +7,7 @@
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{sha3_256, Address};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Hard ceiling on `final_reclaim_height - acceptance_expiry` (~7 days at 300ms slots).
 pub const MAX_EXTENSION_WINDOW: u64 = 2_016_000;
@@ -31,6 +31,76 @@ pub const FUEL_CUSTODY_REBALANCE_BASE: u64 = 5_000;
 pub const FUEL_CUSTODY_REBALANCE_PER_OP: u64 = 8_000;
 pub const FUEL_CUSTODY_SEALED_PAYOUT: u64 = 15_000;
 pub const FUEL_CUSTODY_PUSH_PAYOUT: u64 = 50_000;
+
+/// Deterministic fuel weights & bounds for `FIP-115` Mode B hidden-amount `CustodyNote` operations (`v0.8.0`, Protocol V13).
+pub const FUEL_CUSTODY_NOTE_READ: u64 = 2_000;
+pub const FUEL_CUSTODY_NOTE_ACCEPT: u64 = 5_000;
+pub const FUEL_CUSTODY_TRANSFORM_BASE: u64 = 75_000;
+pub const FUEL_CUSTODY_TRANSFORM_PER_KIB: u64 = 500;
+pub const MAX_CUSTODY_PROOF_BYTES: usize = 131_072;
+
+/// Canonical `FIP-2930` access-list key for a Mode B `CustodyNote` (`v0.8.0`, Protocol V13).
+pub fn custody_note_state_key(contract: &Address, note_cm: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(21 + 64);
+    buf.extend_from_slice(b"fort:fip115:cnote:v1:");
+    buf.extend_from_slice(contract.as_bytes());
+    buf.extend_from_slice(note_cm);
+    sha3_256(&buf)
+}
+
+/// Host-owned hidden-amount `FIP-115` Mode B `CustodyNote` record (`v0.8.0`, Protocol V13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyNoteRecord {
+    /// `P2Sponge(DOM_CUSTODY_NOTE, [koala_target_contract_to_digest(contract), val_cm])`
+    pub note_cm: [u8; 32],
+    pub contract: Address,
+    /// `P2Sponge(DOM_VAL_CM, [NATIVE_FORT_ASSET_ID, limbs5_pad8(value), blinding])`
+    pub val_cm: [u8; 32],
+    pub created_height: u64,
+}
+
+/// Deterministic cryptographic commitment over all live Mode B `CustodyNote`s and spent note commitments.
+/// Returns `None` when both collections are empty so V1–V12 historical roots remain bit-for-bit identical.
+pub fn compute_custody_notes_commitment(
+    notes: &BTreeMap<(Address, [u8; 32]), CustodyNoteRecord>,
+    spent: &BTreeSet<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    if notes.is_empty() && spent.is_empty() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(32 + notes.len() * 104 + spent.len() * 32);
+    buf.extend_from_slice(b"fort:fip115:modeb:root:v1:");
+    buf.extend_from_slice(&(notes.len() as u32).to_le_bytes());
+    for ((addr, cm), rec) in notes {
+        buf.extend_from_slice(addr.as_bytes());
+        buf.extend_from_slice(cm);
+        buf.extend_from_slice(&rec.val_cm);
+        buf.extend_from_slice(&rec.created_height.to_le_bytes());
+    }
+    buf.extend_from_slice(&(spent.len() as u32).to_le_bytes());
+    for s in spent {
+        buf.extend_from_slice(s);
+    }
+    Some(sha3_256(&buf))
+}
+
+/// Folds Mode B `custody_notes_root` into `state_root` when non-empty.
+/// Identity function when `None` (preserving V1–V12 roots verbatim).
+pub fn fold_custody_notes_into_state_root(
+    state_root: [u8; 32],
+    mode_b_root: Option<[u8; 32]>,
+) -> [u8; 32] {
+    match mode_b_root {
+        None => state_root,
+        Some(mr) => {
+            let mut buf = Vec::with_capacity(20 + 64);
+            buf.extend_from_slice(b"fort:state:v3:modeb:");
+            buf.extend_from_slice(&state_root);
+            buf.extend_from_slice(&mr);
+            sha3_256(&buf)
+        }
+    }
+}
 
 /// Canonical `FIP-2930` access-list key for a contract's host custody record (`FIP-115` §3.3).
 pub fn custody_state_key(contract: &Address) -> [u8; 32] {
@@ -246,6 +316,40 @@ pub fn fold_custody_into_state_root(
             sha3_256(&buf)
         }
     }
+}
+
+/// Validates global cross-record consistency for `FIP-115` Mode B `CustodyNoteRecord`s
+/// on portable snapshot import and SQLite startup load (`[MED-01]`).
+pub fn validate_custody_notes_snapshot_invariants(
+    custody_notes: &BTreeMap<(Address, [u8; 32]), CustodyNoteRecord>,
+    spent_custody_notes: &std::collections::BTreeSet<[u8; 32]>,
+) -> Result<()> {
+    for ((addr, cm), rec) in custody_notes {
+        if is_fip101_vesting_contract(addr) {
+            bail!("FIP-101 vesting contract cannot hold Mode B CustodyNotes");
+        }
+        ensure!(
+            &rec.contract == addr && &rec.note_cm == cm,
+            "CustodyNoteRecord key mismatch for {}",
+            addr.to_bech32m()
+        );
+        ensure!(
+            !spent_custody_notes.contains(cm),
+            "CustodyNote {} cannot be both live and spent",
+            hex::encode(cm)
+        );
+        let expected_cm = fort_crypto::try_koala_compute_custody_note_commitment_bytes(
+            addr.as_bytes(),
+            &rec.val_cm,
+        )
+        .map_err(|e| anyhow::anyhow!("non-canonical Mode B CustodyNote val_cm: {e}"))?;
+        ensure!(
+            expected_cm == *cm,
+            "CustodyNote {} commitment does not match (contract, val_cm)",
+            hex::encode(cm)
+        );
+    }
+    Ok(())
 }
 
 /// Validates global cross-record consistency between `custody_states` and `custody_buckets`

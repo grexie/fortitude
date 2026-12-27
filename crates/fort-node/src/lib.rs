@@ -1,10 +1,14 @@
-//! Fortitude (`FORT`) v0.1.2 node: parallel transaction scheduler, witness-separated PoA block producer,
+//! Fortitude (`FORT`) v0.8.0 node: parallel transaction scheduler, witness-separated PoA block producer,
 //! consensus upgradeability, stateless S3 Requester-Pays block archival, quorum state-sync,
 //! local fee market, ML-KEM-768 P2P transport, rate-limited JSON-RPC, and testnet faucet.
 
 pub mod archive;
+pub mod archive_service;
+pub mod beacon;
 pub mod bft;
 pub mod bft_engine;
+pub mod committee;
+pub mod epoch;
 pub mod faucet;
 pub use fort_state::treasury::MAINNET_CHAIN_ID;
 pub mod economics;
@@ -15,9 +19,11 @@ pub mod p2p;
 pub mod p2p_net;
 pub mod packed;
 pub mod history;
+pub mod por;
 pub mod porep;
 pub mod post_pipeline;
 pub mod post_window;
+pub mod prover_network;
 pub mod reference_data;
 pub mod rpc;
 pub mod scheduler;
@@ -38,11 +44,39 @@ pub use archive::{
     S3ArchiveConfig, S3RequesterPaysArchiver, ShardRepairJob, ShardSealConfirmation,
     VerifiedShardPlacement,
 };
+pub use archive_service::{
+    archive_service_registry_address, compute_segment_id, package_blocks_to_erasure_segment,
+    reconstruct_segment_from_shards, ArchiveRegistryState, ArchiveSegmentRecord, ArchiveService,
+    PackagedArchiveSegment, ARCHIVE_DATA_SHARDS, ARCHIVE_TOTAL_SHARDS, DEFAULT_ARCHIVE_CHUNK_BYTES,
+};
+pub use beacon::{
+    beacon_registry_address, compute_beacon_commitment, derive_epoch_beacon, BeaconEngine,
+    BeaconEpochRecord, BeaconStateSummary, BeaconStatus,
+};
+pub use committee::{
+    compute_weighted_committee_root, has_weighted_supermajority, select_weighted_committee,
+    weighted_deterministic_proposer, SelectedCommittee, StorageCandidate, WeightedSeat,
+    MAX_COMMITTEE_SEATS, MAX_OPERATOR_WEIGHT_BPS, MIN_OPERATORS_FOR_WEIGHTED_CAP,
+};
+pub use epoch::{
+    epoch_registry_address, sector_cohort, EpochConfig, EpochConsensusState, EpochEngine,
+    EpochSettlementReceipt, MintedRewardNote, PendingRewardLiability, ProviderConsensusRecord,
+    RewardPillar, SectorPostRecord, SectorPostStatus,
+};
+pub use por::{
+    derive_por_challenge, por_registry_address, PorArchiveAppeal, PorAuditEngine, PorChallenge,
+    PorChunkResponse, PorRegistryState, RetrievalAuditReceipt,
+};
 pub use porep::{
     derive_fip106_challenge_indices, derive_fip106_challenge_indices_masked, derive_provider_id,
-    encode_precommit_unsigned_body, encode_provecommit_unsigned_body, fip106_registry_address,
-    fip106_storage_seal_profile_v2, porep_hash, Fip106AdmissionEngine, Fip106SectorEntry,
-    Fip106SectorRecord, Fip106SectorStatus,
+    encode_precommit_unsigned_body, encode_provecommit_unsigned_body,
+    fip106_koala_storage_seal_profile_v2, fip106_registry_address, fip106_storage_seal_profile_v2,
+    porep_hash, Fip106AdmissionEngine, Fip106SectorEntry, Fip106SectorRecord, Fip106SectorStatus,
+};
+pub use prover_network::{
+    compute_batch_seal_root, compute_block_batch_id, compute_block_seal_context,
+    extract_shielded_koala_publics, prover_registry_address, ProverNetworkEngine,
+    ProverNetworkState, ProverWorker, ProverWorkerConfig,
 };
 pub use post_pipeline::{
     classify_post_audit_window, derive_fip107_region_indices, octary_hash8,
@@ -102,10 +136,10 @@ pub use sync::{
 };
 pub use types::{
     compute_list_root, default_genesis_hash, Block, BlockHeader, FeeSponsorAuth, ProposerTipNote,
-    PublicTxBody, ShieldedTxBody, StateKey, TxBody, TxEnvelope, TxKind, TxReceipt, TxWitness,
-    CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID, FINAL_TESTNET_CHAIN_ID,
-    LEGACY_TESTNET_4080_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES, NATIVE_TRANSFER_FLAT_GAS,
-    SHIELDED_TRANSFER_FLAT_GAS,
+    PublicTxBody, ShieldedTxBody, StateKey, SystemTxAction, SystemTxBody, TxBody, TxEnvelope,
+    TxKind, TxReceipt, TxWitness, CONTRACT_DEPLOY_BASE_GAS, DEFAULT_CHAIN_ID,
+    FINAL_TESTNET_CHAIN_ID, LEGACY_TESTNET_4080_CHAIN_ID, MAX_TX_GAS, MAX_TX_SERIALIZED_BYTES,
+    NATIVE_TRANSFER_FLAT_GAS, SHIELDED_TRANSFER_FLAT_GAS,
 };
 pub use upgrade::{
     effective_quorum_threshold, strict_bft_quorum, ProtocolParams, ProtocolSchedule,
@@ -114,5 +148,5 @@ pub use upgrade::{
     PROTOCOL_VERSION_V6_042, PROTOCOL_VERSION_V7_DRAFT_SPONSORED, PROTOCOL_VERSION_V8_050_KOALA,
     PROTOCOL_VERSION_V9_FIP114_L2, PROTOCOL_VERSION_V10_BFT, PROTOCOL_VERSION_V10_PROOF_NETWORK,
     PROTOCOL_VERSION_V11_GENESIS_ECON, PROTOCOL_VERSION_V12_CLONE_INIT,
-    PROTOCOL_VERSION_V12_PROOF_NETWORK,
+    PROTOCOL_VERSION_V12_PROOF_NETWORK, PROTOCOL_VERSION_V13_080,
 };

@@ -1,16 +1,18 @@
 {
-  "version": "0.7.2",
+  "version": "0.8.0",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
-    "active_protocol_version": 12,
-    "protocol_version": 12,
+    "network_name": "Maranaia",
+    "network_slug": "testnet-maranaia",
+    "active_protocol_version": 13,
+    "protocol_version": 13,
     "consensus_mode": "bft",
     "validator_count": 4,
     "quorum_threshold": 3,
     "p2p_dns_seeds": [
-      "seed1.fortitude.grexie.com:9665",
-      "seed.testnet.fortitude.grexie.com:9665"
+      "seed1.testnet-maranaia.fortitude.grexie.com:9665",
+      "seed.testnet-maranaia.fortitude.grexie.com:9665"
     ],
     "trusted_validators": [
       "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
@@ -24,6 +26,11 @@
     "fixed_resource_fees": true,
     "allow_fip115_custody": true,
     "allow_clone_and_creator_init": true,
+    "allow_cross_contract_calls": true,
+    "allow_fip115_mode_b": true,
+    "allow_storage_consensus": true,
+    "allow_weighted_bft_committee": true,
+    "min_protocol_version_once_v13_achieved": 13,
     "shielded_verifier": "plonky3-koalabear-poseidon2-v3",
     "koala_leaf_verifier_id": "c24a1dc53c90171b53a7dfda5cb673c5db23f89e286c4f493924f17b5beafae9",
     "koala_batch1024_seal_verifier_id": "52064301025ba6624a0bea07b675e15071c5de24756958d8dd92df7d47777b51",
@@ -39,7 +46,7 @@
     "fip114_l2_verify_per_weight_fuel": 15000,
     "fip114_l2_vk_cache_cap": 64,
     "proof_network_target_protocol_version": 13,
-    "archive_prefix": "testnet-v0.6.0",
+    "archive_prefix": "testnet-maranaia",
     "live_tfrc20": {
       "address": "fort1fa6hrevkgns0cdpfhy9jq8saw66wve3mhyncqlwcfler39r38rjsmv87q0",
       "interface_id": "0xb03c3088",
@@ -137,7 +144,7 @@
       "clone_init_block_height": 19392,
       "clone_domain_separator": "0x839a6a509a994d1a2b9e716420d0a637b4523c319604341f8805aa3fd95fc52c"
     },
-    "note": "Live Chain 4314 runs Protocol V12 Multi-Operator BFT (v0.7.6, upgraded in-place V10 -> V11 at 14,815 -> V12 at 18,502 with zero chain reset; 4-validator multi-AZ committee across eu-west-2a/b/c, strict 3-of-4 quorum, certificates_complete: true from Block 1 with O(1) certificate_index_meta, live ML-KEM-768 + ML-DSA-65 encrypted TCP P2P mesh with DoS-isolated public sentry DNS seeds seed1.fortitude.grexie.com:9665 and seed.testnet.fortitude.grexie.com:9665, non-voting --role observer standby mode, pure-Rust HTTPS bootstrap sync, FIP-113 FORTSS01 chunked Merkle snapshots & peer-served FORTAR01 history, pure-Rust SigV4 optional S3, Prometheus /metrics + /readyz): native KoalaBear + Poseidon2-16 FRI ZK-STARKs, FIP-115 shielded contract custody & custody/bucket RPCs, live reference FRC-134 settlement contract (0x235169ae), Protocol V12 reserved 0x00000000 creator/copier-only init & FORTCLN1/clone-contract code-copying, FIP-104 certified BlockHeader.supply_root & /supply, FIP-100 fixed resource fees, FIP-103 paymasters & fort sponsor CLI, FIP-106/110/112 offline fort emission-sim, shielded proposer tips, FIP-114 Level 1 & Level 2 (Fip114L2Air programmable circuits, 64-root ring-buffer rollover, initialized live FRC-34/734/3455/2634/4634 contracts), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. v0.8.0 (Protocol V13) targets Proof Network batch_seal, FIP-108/113 distributed archive & PoR, Proof-of-Storage (FIP-102/105-112), 100-seat storage-weighted BFT, FIP-114 Level 3 cross-contract calls (including FIP-4337 EntryPoint.for and full nested FRC-4626 vault composition), FIP-115 Mode B / Level 3 (hidden-amount CustodyNote STARKs & cross-contract custody forwarding), and a full Forlica vs. Solidity 0.8.x feature-for-feature comparison & compiler parity pass (libraries, typed address/key-to-contract casting, checked vs. unchecked blocks, structs/arrays/custom errors/inheritance). v0.9.0 is strictly reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis."
+    "note": "Live Chain 4314 runs Protocol V12 Multi-Operator BFT (v0.7.6, upgraded in-place V10 -> V11 at 14,815 -> V12 at 18,502 with zero chain reset; 4-validator multi-AZ committee across eu-west-2a/b/c, strict 3-of-4 quorum, certificates_complete: true from Block 1 with O(1) certificate_index_meta, live ML-KEM-768 + ML-DSA-65 encrypted TCP P2P mesh with DoS-isolated public sentry DNS seeds seed1.testnet-maranaia.fortitude.grexie.com:9665 and seed.testnet-maranaia.fortitude.grexie.com:9665, non-voting --role observer standby mode, pure-Rust HTTPS bootstrap sync, FIP-113 FORTSS01 chunked Merkle snapshots & peer-served FORTAR01 history, pure-Rust SigV4 optional S3, Prometheus /metrics + /readyz): native KoalaBear + Poseidon2-16 FRI ZK-STARKs, FIP-115 shielded contract custody & custody/bucket RPCs, live reference FRC-134 settlement contract (0x235169ae), Protocol V12 reserved 0x00000000 creator/copier-only init & FORTCLN1/clone-contract code-copying, FIP-104 certified BlockHeader.supply_root & /supply, FIP-100 fixed resource fees, FIP-103 paymasters & fort sponsor CLI, FIP-106/110/112 offline fort emission-sim, shielded proposer tips, FIP-114 Level 1 & Level 2 (Fip114L2Air programmable circuits, 64-root ring-buffer rollover, initialized live FRC-34/734/3455/2634/4634 contracts), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. v0.8.0 (Protocol V13) targets Proof Network batch_seal, FIP-108/113 distributed archive & PoR, Proof-of-Storage (FIP-102/105-112), 100-seat storage-weighted BFT, FIP-114 Level 3 cross-contract calls (including FIP-4337 EntryPoint.for and full nested FRC-4626 vault composition), FIP-115 Mode B / Level 3 (hidden-amount CustodyNote STARKs & cross-contract custody forwarding), and a full Forlica vs. Solidity 0.8.x feature-for-feature comparison & compiler parity pass (libraries, typed address/key-to-contract casting, checked vs. unchecked blocks, structs/arrays/custom errors/inheritance). v0.9.0 is strictly reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis."
   },
   "v6_chain_4080_vectors": {
     "chain_id": 4080,

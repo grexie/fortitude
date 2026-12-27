@@ -1,6 +1,7 @@
 use crate::custody::{
-    compute_custody_commitment, fold_custody_into_state_root, validate_custody_snapshot_invariants,
-    ContractCustodyState, ReservedBucket,
+    compute_custody_commitment, compute_custody_notes_commitment, fold_custody_into_state_root,
+    fold_custody_notes_into_state_root, validate_custody_notes_snapshot_invariants,
+    validate_custody_snapshot_invariants, ContractCustodyState, CustodyNoteRecord, ReservedBucket,
 };
 use crate::trie::{
     compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
@@ -405,6 +406,12 @@ pub struct FullStateSnapshot {
     /// Authenticated `FIP-115` exclusive reservation buckets (`v0.7.0`, Protocol V11+).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custody_buckets: Vec<(Address, ReservedBucket)>,
+    /// Authenticated `FIP-115` Mode B live hidden-amount `CustodyNote`s (`v0.8.0`, Protocol V13+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custody_notes: Vec<CustodyNoteRecord>,
+    /// Authenticated `FIP-115` Mode B spent `CustodyNote` commitments (`v0.8.0`, Protocol V13+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spent_custody_notes: Vec<[u8; 32]>,
 }
 
 impl FullStateSnapshot {
@@ -513,6 +520,18 @@ impl FullStateSnapshot {
                 buf.extend_from_slice(&cr);
             }
         }
+        if !self.custody_notes.is_empty() || !self.spent_custody_notes.is_empty() {
+            let cn_map: BTreeMap<(Address, [u8; 32]), CustodyNoteRecord> = self
+                .custody_notes
+                .iter()
+                .map(|r| ((r.contract, r.note_cm), r.clone()))
+                .collect();
+            let spent_set: BTreeSet<[u8; 32]> = self.spent_custody_notes.iter().copied().collect();
+            if let Some(mr) = compute_custody_notes_commitment(&cn_map, &spent_set) {
+                buf.extend_from_slice(b"fort:snap:modeb:v1:");
+                buf.extend_from_slice(&mr);
+            }
+        }
         sha3_256(&buf)
     }
 }
@@ -585,6 +604,12 @@ pub struct StateWriteBatch {
     /// Optional `FIP-115` exclusive `ReservedBucket` updates committed atomically (`v0.7.0`).
     #[serde(default)]
     pub bucket_updates: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
+    /// Optional `FIP-115` Mode B hidden-amount `CustodyNote` inserts (`Some`) / spends (`None`) (`v0.8.0`).
+    #[serde(default)]
+    pub custody_note_updates: BTreeMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
+    /// Newly spent `FIP-115` Mode B `CustodyNote` commitments committed atomically (`v0.8.0`).
+    #[serde(default)]
+    pub spent_custody_notes: Vec<[u8; 32]>,
     /// Optional updated durable chain metadata committed in the SAME atomic transaction (`[P0-03]`).
     pub meta: Option<ChainMeta>,
     /// Optional serialized `(height, block_json, Vec<(tx_hash, receipt_json)>)` committed in the
@@ -623,6 +648,10 @@ impl StateWriteBatch {
         for (k, b) in other.bucket_updates {
             self.bucket_updates.insert(k, b);
         }
+        for (k, v) in other.custody_note_updates {
+            self.custody_note_updates.insert(k, v);
+        }
+        self.spent_custody_notes.extend(other.spent_custody_notes);
         if let Some(m) = other.meta {
             self.meta = Some(m);
         }
@@ -935,6 +964,18 @@ pub trait StateProvider: Send + Sync {
     ) -> Result<Option<ReservedBucket>> {
         Ok(None)
     }
+    /// Returns a live `FIP-115` Mode B `CustodyNoteRecord` for `(contract, note_cm)`, if present (`v0.8.0`).
+    fn get_custody_note(
+        &self,
+        _contract: &Address,
+        _note_cm: &[u8; 32],
+    ) -> Result<Option<CustodyNoteRecord>> {
+        Ok(None)
+    }
+    /// Returns `true` iff Mode B `note_cm` has already been spent (`v0.8.0`).
+    fn has_spent_custody_note(&self, _note_cm: &[u8; 32]) -> Result<bool> {
+        Ok(false)
+    }
     /// Returns a live bottom-up SMT inclusion proof for `addr` inside `accounts_root` (`[A11]`).
     fn prove_account_smt(&self, _addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
         Ok(None)
@@ -1020,6 +1061,10 @@ struct MemoryStateInner {
     custody_states: BTreeMap<Address, ContractCustodyState>,
     /// Host-owned `FIP-115` exclusive reservation buckets (`v0.7.0`).
     custody_buckets: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
+    /// Host-owned `FIP-115` Mode B live hidden-amount `CustodyNote`s (`v0.8.0`).
+    custody_notes: BTreeMap<(Address, [u8; 32]), CustodyNoteRecord>,
+    /// Host-owned `FIP-115` Mode B spent `CustodyNote` commitments (`v0.8.0`).
+    spent_custody_notes: BTreeSet<[u8; 32]>,
     /// Deterministic note-tree capacity per epoch (`DEFAULT_NOTE_TREE_EPOCH_CAPACITY = 2^20`, `[A07]`).
     note_tree_epoch_capacity: u64,
     known_note_roots: BTreeSet<[u8; 32]>,
@@ -1063,6 +1108,8 @@ impl Default for MemoryStateInner {
             sponsor_budget_epochs: BTreeMap::new(),
             custody_states: BTreeMap::new(),
             custody_buckets: BTreeMap::new(),
+            custody_notes: BTreeMap::new(),
+            spent_custody_notes: BTreeSet::new(),
             note_tree_epoch_capacity: DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -1149,6 +1196,8 @@ impl MemoryStateInner {
             .iter()
             .map(|((a, _), b)| (*a, b.clone()))
             .collect();
+        let custody_notes: Vec<CustodyNoteRecord> = self.custody_notes.values().cloned().collect();
+        let spent_custody_notes: Vec<[u8; 32]> = self.spent_custody_notes.iter().copied().collect();
         FullStateSnapshot {
             accounts,
             storage,
@@ -1163,6 +1212,8 @@ impl MemoryStateInner {
             historical_epochs,
             custody_states,
             custody_buckets,
+            custody_notes,
+            spent_custody_notes,
         }
     }
 
@@ -1233,6 +1284,12 @@ impl MemoryStateInner {
         if let Some(cr) = compute_custody_commitment(&self.custody_states, &self.custody_buckets) {
             buf.extend_from_slice(b"fort:snap:custody:v1:");
             buf.extend_from_slice(&cr);
+        }
+        if let Some(mr) =
+            compute_custody_notes_commitment(&self.custody_notes, &self.spent_custody_notes)
+        {
+            buf.extend_from_slice(b"fort:snap:modeb:v1:");
+            buf.extend_from_slice(&mr);
         }
         sha3_256(&buf)
     }
@@ -1439,6 +1496,31 @@ impl MemoryStateInner {
                 buf.extend_from_slice(&cr);
             }
         }
+        let has_mode_b = !self.custody_notes.is_empty()
+            || !self.spent_custody_notes.is_empty()
+            || !batch.custody_note_updates.is_empty()
+            || !batch.spent_custody_notes.is_empty();
+        if has_mode_b {
+            let mut cn = self.custody_notes.clone();
+            for (k, v) in &batch.custody_note_updates {
+                match v {
+                    Some(rec) => {
+                        cn.insert(*k, rec.clone());
+                    }
+                    None => {
+                        cn.remove(k);
+                    }
+                }
+            }
+            let mut sp = self.spent_custody_notes.clone();
+            for cm in &batch.spent_custody_notes {
+                sp.insert(*cm);
+            }
+            if let Some(mr) = compute_custody_notes_commitment(&cn, &sp) {
+                buf.extend_from_slice(b"fort:snap:modeb:v1:");
+                buf.extend_from_slice(&mr);
+            }
+        }
         sha3_256(&buf)
     }
 
@@ -1517,51 +1599,82 @@ impl MemoryStateInner {
         for (k, b) in &batch.bucket_updates {
             self.custody_buckets.insert(*k, b.clone());
         }
+        for (k, v) in &batch.custody_note_updates {
+            match v {
+                Some(rec) => {
+                    self.custody_notes.insert(*k, rec.clone());
+                }
+                None => {
+                    self.custody_notes.remove(k);
+                }
+            }
+        }
+        for cm in &batch.spent_custody_notes {
+            self.spent_custody_notes.insert(*cm);
+        }
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
-        for (cm, enc) in &batch.new_notes {
-            // Deterministic automatic note-tree epoch rollover when active tree reaches capacity (`[A07]`)!
-            if (self.note_tree.len() as u64) >= cap {
-                let archived_epoch = self.meta.note_tree_epoch;
-                let archived_root = self.note_tree.root();
-                let leaf_count = self.note_tree.len() as u64;
-                let internal_levels = self.note_tree.levels()[1..].to_vec();
-                if !self.meta.retained_epoch_note_roots.contains(&archived_root) {
-                    self.meta.retained_epoch_note_roots.push(archived_root);
-                }
-                self.record_note_root(archived_root);
-                let archived_notes = std::mem::take(&mut self.notes);
-                let archived_tree = std::mem::replace(&mut self.note_tree, NoteCommitmentTree::default());
-                let epoch_digest =
-                    compute_archived_epoch_digest(archived_epoch, &archived_root, &archived_notes);
-                self.cached_historical_epoch_digests
-                    .insert(archived_epoch, (archived_root, epoch_digest));
-                if retain_historical_in_ram {
-                    self.historical_epoch_notes
-                        .insert(archived_epoch, archived_notes.clone());
-                    self.historical_epoch_trees
-                        .insert(archived_epoch, archived_tree);
-                }
-                rollovers.push(ArchivedEpochRollover {
-                    epoch: archived_epoch,
-                    root: archived_root,
-                    leaf_count,
-                    notes: archived_notes,
-                    internal_levels,
-                });
-                self.meta.note_tree_epoch = self.meta.note_tree_epoch.saturating_add(1);
-                let fresh_root = self.note_tree.root();
-                self.record_note_root(fresh_root);
-                appended_active_notes.clear();
+        if batch.new_notes.len() >= 64
+            && (self.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) <= cap
+        {
+            let cms: Vec<[u8; 32]> = batch.new_notes.iter().map(|(cm, _)| *cm).collect();
+            let start_leaf = self.note_tree.append_bulk(&cms);
+            self.notes.reserve(batch.new_notes.len());
+            appended_active_notes.reserve(batch.new_notes.len());
+            for (offset, (cm, enc)) in batch.new_notes.iter().enumerate() {
+                let rec = ShieldedNoteRecord {
+                    leaf_index: start_leaf + offset as u64,
+                    commitment: *cm,
+                    encrypted_note: enc.clone(),
+                };
+                self.notes.push(rec.clone());
+                appended_active_notes.push(rec);
             }
-            let leaf_index = self.note_tree.append(*cm);
-            let rec = ShieldedNoteRecord {
-                leaf_index,
-                commitment: *cm,
-                encrypted_note: enc.clone(),
-            };
-            self.notes.push(rec.clone());
-            appended_active_notes.push(rec);
+        } else {
+            for (cm, enc) in &batch.new_notes {
+                // Deterministic automatic note-tree epoch rollover when active tree reaches capacity (`[A07]`)!
+                if (self.note_tree.len() as u64) >= cap {
+                    let archived_epoch = self.meta.note_tree_epoch;
+                    let archived_root = self.note_tree.root();
+                    let leaf_count = self.note_tree.len() as u64;
+                    let internal_levels = self.note_tree.levels()[1..].to_vec();
+                    if !self.meta.retained_epoch_note_roots.contains(&archived_root) {
+                        self.meta.retained_epoch_note_roots.push(archived_root);
+                    }
+                    self.record_note_root(archived_root);
+                    let archived_notes = std::mem::take(&mut self.notes);
+                    let archived_tree = std::mem::replace(&mut self.note_tree, NoteCommitmentTree::default());
+                    let epoch_digest =
+                        compute_archived_epoch_digest(archived_epoch, &archived_root, &archived_notes);
+                    self.cached_historical_epoch_digests
+                        .insert(archived_epoch, (archived_root, epoch_digest));
+                    if retain_historical_in_ram {
+                        self.historical_epoch_notes
+                            .insert(archived_epoch, archived_notes.clone());
+                        self.historical_epoch_trees
+                            .insert(archived_epoch, archived_tree);
+                    }
+                    rollovers.push(ArchivedEpochRollover {
+                        epoch: archived_epoch,
+                        root: archived_root,
+                        leaf_count,
+                        notes: archived_notes,
+                        internal_levels,
+                    });
+                    self.meta.note_tree_epoch = self.meta.note_tree_epoch.saturating_add(1);
+                    let fresh_root = self.note_tree.root();
+                    self.record_note_root(fresh_root);
+                    appended_active_notes.clear();
+                }
+                let leaf_index = self.note_tree.append(*cm);
+                let rec = ShieldedNoteRecord {
+                    leaf_index,
+                    commitment: *cm,
+                    encrypted_note: enc.clone(),
+                };
+                self.notes.push(rec.clone());
+                appended_active_notes.push(rec);
+            }
         }
 
         let mut updated_accounts = Vec::with_capacity(dirty_accounts.len());
@@ -1584,9 +1697,12 @@ impl MemoryStateInner {
         self.record_note_root(note_root);
         let nullifier_root = self.nullifier_trie.root();
         let base_state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
-        let state_root = fold_custody_into_state_root(
-            base_state_root,
-            compute_custody_commitment(&self.custody_states, &self.custody_buckets),
+        let state_root = fold_custody_notes_into_state_root(
+            fold_custody_into_state_root(
+                base_state_root,
+                compute_custody_commitment(&self.custody_states, &self.custody_buckets),
+            ),
+            compute_custody_notes_commitment(&self.custody_notes, &self.spent_custody_notes),
         );
 
         self.roots = StateRoots {
@@ -1777,10 +1893,32 @@ impl MemoryStateInner {
                 );
             }
         }
+        for rec in &snapshot.custody_notes {
+            if next
+                .custody_notes
+                .insert((rec.contract, rec.note_cm), rec.clone())
+                .is_some()
+            {
+                bail!(
+                    "duplicate custody_note ({}, {}) in snapshot",
+                    rec.contract.to_bech32m(),
+                    hex::encode(rec.note_cm)
+                );
+            }
+        }
+        for cm in &snapshot.spent_custody_notes {
+            if !next.spent_custody_notes.insert(*cm) {
+                bail!("duplicate spent_custody_note {} in snapshot", hex::encode(cm));
+            }
+        }
+        validate_custody_notes_snapshot_invariants(&next.custody_notes, &next.spent_custody_notes)?;
         let base_state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
-        let state_root = fold_custody_into_state_root(
-            base_state_root,
-            compute_custody_commitment(&next.custody_states, &next.custody_buckets),
+        let state_root = fold_custody_notes_into_state_root(
+            fold_custody_into_state_root(
+                base_state_root,
+                compute_custody_commitment(&next.custody_states, &next.custody_buckets),
+            ),
+            compute_custody_notes_commitment(&next.custody_notes, &next.spent_custody_notes),
         );
         let computed = StateRoots {
             state_root,
@@ -1821,6 +1959,8 @@ impl MemoryStateInner {
                 || !snapshot.sponsor_budget_epochs.is_empty()
                 || !snapshot.custody_states.is_empty()
                 || !snapshot.custody_buckets.is_empty()
+                || !snapshot.custody_notes.is_empty()
+                || !snapshot.spent_custody_notes.is_empty()
             {
                 bail!(
                     "snapshot containing V7+/V10+ extension state requires verified expected_manifest_hash"
@@ -2490,6 +2630,24 @@ impl StateProvider for MemoryStateProvider {
             .cloned())
     }
 
+    fn get_custody_note(
+        &self,
+        contract: &Address,
+        note_cm: &[u8; 32],
+    ) -> Result<Option<CustodyNoteRecord>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .custody_notes
+            .get(&(*contract, *note_cm))
+            .cloned())
+    }
+
+    fn has_spent_custody_note(&self, note_cm: &[u8; 32]) -> Result<bool> {
+        Ok(self.inner.read().unwrap().spent_custody_notes.contains(note_cm))
+    }
+
     fn prove_account_smt(&self, addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
         let guard = self.inner.read().unwrap();
         if !guard.accounts.contains_key(addr) {
@@ -2531,6 +2689,8 @@ impl StateProvider for MemoryStateProvider {
             sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
             custody_states: guard.custody_states.clone(),
             custody_buckets: guard.custody_buckets.clone(),
+            custody_notes: guard.custody_notes.clone(),
+            spent_custody_notes: guard.spent_custody_notes.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: BTreeSet::new(),
             note_root_history: VecDeque::new(),
@@ -2639,13 +2799,16 @@ impl StateProvider for MemoryStateProvider {
         guard.record_note_root(archived_root);
         guard.record_note_root(new_root);
         guard.roots.note_root = new_root;
-        guard.roots.state_root = fold_custody_into_state_root(
-            compute_unified_state_root(
-                &guard.roots.accounts_root,
-                &guard.roots.note_root,
-                &guard.roots.nullifier_root,
+        guard.roots.state_root = fold_custody_notes_into_state_root(
+            fold_custody_into_state_root(
+                compute_unified_state_root(
+                    &guard.roots.accounts_root,
+                    &guard.roots.note_root,
+                    &guard.roots.nullifier_root,
+                ),
+                compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
             ),
-            compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
+            compute_custody_notes_commitment(&guard.custody_notes, &guard.spent_custody_notes),
         );
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
@@ -3757,13 +3920,16 @@ impl SqliteStateProvider {
         guard.known_note_roots = next_known;
         guard.note_root_history = next_history;
         guard.roots.note_root = new_root;
-        guard.roots.state_root = fold_custody_into_state_root(
-            compute_unified_state_root(
-                &guard.roots.accounts_root,
-                &guard.roots.note_root,
-                &guard.roots.nullifier_root,
+        guard.roots.state_root = fold_custody_notes_into_state_root(
+            fold_custody_into_state_root(
+                compute_unified_state_root(
+                    &guard.roots.accounts_root,
+                    &guard.roots.note_root,
+                    &guard.roots.nullifier_root,
+                ),
+                compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
             ),
-            compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
+            compute_custody_notes_commitment(&guard.custody_notes, &guard.spent_custody_notes),
         );
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
@@ -3922,6 +4088,15 @@ impl SqliteStateProvider {
                 bucket_id BLOB NOT NULL,
                 bucket_json TEXT NOT NULL,
                 PRIMARY KEY (contract, bucket_id)
+            );
+            CREATE TABLE IF NOT EXISTS custody_notes (
+                contract BLOB NOT NULL,
+                note_cm BLOB NOT NULL,
+                note_json TEXT NOT NULL,
+                PRIMARY KEY (contract, note_cm)
+            );
+            CREATE TABLE IF NOT EXISTS custody_note_spent (
+                note_cm BLOB PRIMARY KEY
             );
             "#,
         )
@@ -4437,6 +4612,50 @@ impl SqliteStateProvider {
                 }
             }
             validate_custody_snapshot_invariants(&inner.custody_states, &inner.custody_buckets)?;
+            {
+                let mut stmt =
+                    conn.prepare("SELECT contract, note_cm, note_json FROM custody_notes")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (addr_b, cm_b, njson) = row?;
+                    let addr_arr: [u8; 32] = addr_b
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt contract length in custody_notes"))?;
+                    let cm_arr: [u8; 32] = cm_b
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt note_cm length in custody_notes"))?;
+                    let rec: CustodyNoteRecord = serde_json::from_str(&njson).with_context(|| {
+                        format!("corrupt CustodyNoteRecord JSON in SQLite for {}", hex::encode(cm_arr))
+                    })?;
+                    anyhow::ensure!(
+                        rec.contract == Address(addr_arr) && rec.note_cm == cm_arr,
+                        "SQLite custody_notes PK mismatch for {}",
+                        hex::encode(cm_arr)
+                    );
+                    inner.custody_notes.insert((Address(addr_arr), cm_arr), rec);
+                }
+            }
+            {
+                let mut stmt = conn.prepare("SELECT note_cm FROM custody_note_spent")?;
+                let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+                for row in rows {
+                    let cm_b = row?;
+                    let cm_arr: [u8; 32] = cm_b
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt note_cm length in custody_note_spent"))?;
+                    inner.spent_custody_notes.insert(cm_arr);
+                }
+            }
+            validate_custody_notes_snapshot_invariants(
+                &inner.custody_notes,
+                &inner.spent_custody_notes,
+            )?;
 
             let mut all_addrs: BTreeSet<Address> = inner.accounts.keys().copied().collect();
             for addr in inner.storage_tries.keys() {
@@ -4460,9 +4679,12 @@ impl SqliteStateProvider {
             let note_root = inner.note_tree.root();
             inner.record_note_root(note_root);
             let nullifier_root = inner.nullifier_trie.root();
-            let state_root = fold_custody_into_state_root(
-                compute_unified_state_root(&accounts_root, &note_root, &nullifier_root),
-                compute_custody_commitment(&inner.custody_states, &inner.custody_buckets),
+            let state_root = fold_custody_notes_into_state_root(
+                fold_custody_into_state_root(
+                    compute_unified_state_root(&accounts_root, &note_root, &nullifier_root),
+                    compute_custody_commitment(&inner.custody_states, &inner.custody_buckets),
+                ),
+                compute_custody_notes_commitment(&inner.custody_notes, &inner.spent_custody_notes),
             );
             inner.roots = StateRoots {
                 state_root,
@@ -5236,6 +5458,18 @@ impl StateProvider for SqliteStateProvider {
         self.cache.get_custody_bucket(contract, bucket_id)
     }
 
+    fn get_custody_note(
+        &self,
+        contract: &Address,
+        note_cm: &[u8; 32],
+    ) -> Result<Option<CustodyNoteRecord>> {
+        self.cache.get_custody_note(contract, note_cm)
+    }
+
+    fn has_spent_custody_note(&self, note_cm: &[u8; 32]) -> Result<bool> {
+        self.cache.has_spent_custody_note(note_cm)
+    }
+
     fn set_note_tree_epoch_capacity(&self, capacity: u64) {
         self.cache.set_note_tree_epoch_capacity(capacity);
     }
@@ -5464,13 +5698,16 @@ impl StateProvider for SqliteStateProvider {
         guard.known_note_roots = next_known;
         guard.note_root_history = next_history;
         guard.roots.note_root = new_root;
-        guard.roots.state_root = fold_custody_into_state_root(
-            compute_unified_state_root(
-                &guard.roots.accounts_root,
-                &guard.roots.note_root,
-                &guard.roots.nullifier_root,
+        guard.roots.state_root = fold_custody_notes_into_state_root(
+            fold_custody_into_state_root(
+                compute_unified_state_root(
+                    &guard.roots.accounts_root,
+                    &guard.roots.note_root,
+                    &guard.roots.nullifier_root,
+                ),
+                compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
             ),
-            compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
+            compute_custody_notes_commitment(&guard.custody_notes, &guard.spent_custody_notes),
         );
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
@@ -5674,6 +5911,8 @@ impl StateProvider for SqliteStateProvider {
             sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
             custody_states: guard.custody_states.clone(),
             custody_buckets: guard.custody_buckets.clone(),
+            custody_notes: guard.custody_notes.clone(),
+            spent_custody_notes: guard.spent_custody_notes.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
             known_note_roots: guard.known_note_roots.clone(),
             note_root_history: guard.note_root_history.clone(),
@@ -5839,6 +6078,33 @@ impl StateProvider for SqliteStateProvider {
                 stmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), bjson])?;
             }
         }
+        if !batch.custody_note_updates.is_empty() {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO custody_notes (contract, note_cm, note_json) VALUES (?1, ?2, ?3)",
+            )?;
+            let mut del = tx.prepare_cached(
+                "DELETE FROM custody_notes WHERE contract = ?1 AND note_cm = ?2",
+            )?;
+            for ((addr, cm), rec_opt) in &batch.custody_note_updates {
+                match rec_opt {
+                    Some(rec) => {
+                        let njson = serde_json::to_string(rec)?;
+                        ins.execute(params![addr.as_bytes().as_slice(), cm.as_slice(), njson])?;
+                    }
+                    None => {
+                        del.execute(params![addr.as_bytes().as_slice(), cm.as_slice()])?;
+                    }
+                }
+            }
+        }
+        if !batch.spent_custody_notes.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO custody_note_spent (note_cm) VALUES (?1)",
+            )?;
+            for cm in &batch.spent_custody_notes {
+                stmt.execute(params![cm.as_slice()])?;
+            }
+        }
         let mut committed_block_hash: Option<(u64, [u8; 32])> = None;
         if let Some((height, ref block_json, ref receipts)) = batch.block_record {
             let height_i64 = i64::try_from(height)?;
@@ -5984,7 +6250,7 @@ impl StateProvider for SqliteStateProvider {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets;",
+                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent;",
             )?;
             {
                 let mut stmt = tx.prepare_cached(
@@ -6091,6 +6357,23 @@ impl StateProvider for SqliteStateProvider {
                 for ((addr, bid), bucket) in &next_inner.custody_buckets {
                     let bjson = serde_json::to_string(bucket)?;
                     stmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), bjson])?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO custody_notes (contract, note_cm, note_json) VALUES (?1, ?2, ?3)",
+                )?;
+                for ((addr, cm), rec) in &next_inner.custody_notes {
+                    let njson = serde_json::to_string(rec)?;
+                    stmt.execute(params![addr.as_bytes().as_slice(), cm.as_slice(), njson])?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO custody_note_spent (note_cm) VALUES (?1)",
+                )?;
+                for cm in &next_inner.spent_custody_notes {
+                    stmt.execute(params![cm.as_slice()])?;
                 }
             }
             // [C-H9] Replace historical epoch tables atomically when the snapshot carries verified

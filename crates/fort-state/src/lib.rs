@@ -9,16 +9,21 @@ pub mod vesting;
 pub mod trie;
 
 pub use custody::{
-    bucket_state_key, compute_custody_commitment, custody_state_key, fold_custody_into_state_root,
-    is_fip101_vesting_contract, pending_creator_init_key, validate_custody_snapshot_invariants,
-    BucketState,
-    ContractCustodyState, RebalanceOp, ReservedBucket, FUEL_CUSTODY_MUTATE, FUEL_CUSTODY_PUSH_PAYOUT,
-    FUEL_CUSTODY_READ, FUEL_CUSTODY_REBALANCE_BASE, FUEL_CUSTODY_REBALANCE_PER_OP,
-    FUEL_CUSTODY_RESERVE_NEW, FUEL_CUSTODY_RESIZE_RECYCLE, FUEL_CUSTODY_SEALED_PAYOUT,
-    MAX_BUCKETS_PER_CONTRACT, MAX_EXTENSION_WINDOW, MAX_REBALANCE_OPS, MAX_SEALED_AEAD_BYTES,
-    MIN_BUCKET_AMOUNT, ML_KEM_768_CT_BYTES,
+    bucket_state_key, compute_custody_commitment, compute_custody_notes_commitment,
+    custody_note_state_key, custody_state_key, fold_custody_into_state_root,
+    fold_custody_notes_into_state_root, is_fip101_vesting_contract, pending_creator_init_key,
+    validate_custody_snapshot_invariants, BucketState, ContractCustodyState, CustodyNoteRecord,
+    RebalanceOp, ReservedBucket, FUEL_CUSTODY_MUTATE, FUEL_CUSTODY_NOTE_ACCEPT,
+    FUEL_CUSTODY_NOTE_READ, FUEL_CUSTODY_PUSH_PAYOUT, FUEL_CUSTODY_READ,
+    FUEL_CUSTODY_REBALANCE_BASE, FUEL_CUSTODY_REBALANCE_PER_OP, FUEL_CUSTODY_RESERVE_NEW,
+    FUEL_CUSTODY_RESIZE_RECYCLE, FUEL_CUSTODY_SEALED_PAYOUT, FUEL_CUSTODY_TRANSFORM_BASE,
+    FUEL_CUSTODY_TRANSFORM_PER_KIB, MAX_BUCKETS_PER_CONTRACT, MAX_CUSTODY_PROOF_BYTES,
+    MAX_EXTENSION_WINDOW, MAX_REBALANCE_OPS, MAX_SEALED_AEAD_BYTES, MIN_BUCKET_AMOUNT,
+    ML_KEM_768_CT_BYTES,
 };
-pub use overlay::{AccessScope, BlockOverlay, StateSnapshot, TxOverlay};
+pub use overlay::{
+    AccessScope, BlockOverlay, FrameCustodySavepoint, StateSnapshot, TxOverlay, TxOverlayCommit,
+};
 pub use provider::{
     ArchivedEpochSnapshot, BftLockState, ChainMeta, FullStateSnapshot, MemoryStateProvider,
     SponsorBudget, SqliteStateProvider, StateFuelSchedule, StateProvider, StateRoots,

@@ -800,7 +800,11 @@ async fn frc34_end_to_end_shielded_maps_privacy_theft_prevention_and_audit_fixes
     // `[CRIT-01]` REPLAY AUDIT: replaying the EXACT valid shieldedMint tx MUST REVERT!
     let r_mint_replay = h.call(mint_pl.clone(), [0x04; 32]).await;
     assert!(
-        matches!(r_mint_replay.status, VmStatus::Reverted(ref s) if s.contains("nullifier already spent")),
+        matches!(
+            r_mint_replay.status,
+            VmStatus::Reverted(ref s)
+                if s.contains("nullifier already spent") || s.contains("commitment already exists")
+        ),
         "shieldedMint replay MUST revert, got {:?}",
         r_mint_replay.status
     );
@@ -1064,7 +1068,8 @@ async fn frc34_end_to_end_shielded_maps_privacy_theft_prevention_and_audit_fixes
     // Double-create / fork same slot MUST revert!
     assert!(matches!(
         h.call(kvc_pl, [0x08; 32]).await.status,
-        VmStatus::Reverted(ref s) if s.contains("nullifier already spent")
+        VmStatus::Reverted(ref s)
+            if s.contains("nullifier already spent") || s.contains("commitment already exists")
     ));
 
     // Update existing KV slot (unconditional Merkle proof + prevNf nullified!)
@@ -1399,7 +1404,8 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         // `[CRIT-02]` replay MUST revert!
         assert!(matches!(
             h.call(pl_a, [0x22; 32]).await.status,
-            VmStatus::Reverted(ref s) if s.contains("nullifier already spent")
+            VmStatus::Reverted(ref s)
+                if s.contains("nullifier already spent") || s.contains("commitment already exists")
         ));
 
         let tb = d_hash(b"3455-tb");
@@ -1673,7 +1679,8 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         // Replay consumption MUST revert!
         assert!(matches!(
             h.call(pl_c, [0x33; 32]).await.status,
-            VmStatus::Reverted(ref s) if s.contains("nullifier already spent")
+            VmStatus::Reverted(ref s)
+                if s.contains("nullifier already spent") || s.contains("commitment already exists")
         ));
     }
 
@@ -1802,7 +1809,8 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         // `[CRIT-04]` deposit replay MUST revert!
         assert!(matches!(
             h.call(pl_d, [0x42; 32]).await.status,
-            VmStatus::Reverted(ref s) if s.contains("nullifier already spent")
+            VmStatus::Reverted(ref s)
+                if s.contains("nullifier already spent") || s.contains("commitment already exists")
         ));
 
         // Accrue 3,000 yield with unique `yieldNf` (totalAssets = 13,000)
@@ -1844,7 +1852,8 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         // `[CRIT-03]` yield replay MUST revert!
         assert!(matches!(
             h.call(pl_y, [0x44; 32]).await.status,
-            VmStatus::Reverted(ref s) if s.contains("nullifier already spent")
+            VmStatus::Reverted(ref s)
+                if s.contains("nullifier already spent") || s.contains("commitment already exists")
         ));
 
         // Redeem 4,000,000 shares (40% of Alice's shares) -> floor(4_000_000 * 13_001 / 10_001_000) = 5,199 assets!

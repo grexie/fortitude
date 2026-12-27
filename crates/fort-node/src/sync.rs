@@ -2025,12 +2025,12 @@ mod sync_tls_tests {
     #[test]
     fn parse_sync_peer_uri_supports_http_and_https() {
         let (tls, host, port, hdr, pq) =
-            parse_sync_peer_uri("https://rpc.testnet.fortitude.grexie.com/sync/checkpoint?x=1")
+            parse_sync_peer_uri("https://rpc.testnet-maranaia.fortitude.grexie.com/sync/checkpoint?x=1")
                 .unwrap();
         assert!(tls);
-        assert_eq!(host, "rpc.testnet.fortitude.grexie.com");
+        assert_eq!(host, "rpc.testnet-maranaia.fortitude.grexie.com");
         assert_eq!(port, 443);
-        assert_eq!(hdr, "rpc.testnet.fortitude.grexie.com");
+        assert_eq!(hdr, "rpc.testnet-maranaia.fortitude.grexie.com");
         assert_eq!(pq, "/sync/checkpoint?x=1");
 
         let (tls2, host2, port2, hdr2, pq2) =
