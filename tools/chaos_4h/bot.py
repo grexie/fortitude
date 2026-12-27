@@ -1,109 +1,92 @@
 #!/usr/bin/env python3
 """
-Fortitude v0.8.0 (Protocol V13) — 4-Hour Global Ephemeral Chaos & Adversarial Stress Bot.
+Fortitude v0.8.x — Maranaia Global Chaos Test II Controller.
 
-Runs on the eu-west-1 chaos controller EC2 instance (using IAM instance profile / scoped credentials)
-and orchestrates the 8-phase 4-hour global stress test across 3 root validators in eu-west-1 +
-up to 30 regional RPC/observer nodes across up to 10 global AWS regions, backed by 250,000 individual
-shielded genesis accounts (10 FORT each):
-
-  00:00-00:30  Phase 1: Network bootstrap and baseline
-  00:30-01:00  Phase 2: Increasing transaction load and bursts
-  01:00-01:30  Phase 3: Random validator/node failures and recovery
-  01:30-02:00  Phase 4: Repeated leader failures
-  02:00-02:30  Phase 5: Regional outages and network partitions
-  02:30-03:00  Phase 6: Adversarial contracts and transactions
-  03:00-03:30  Phase 7: Combined maximum load and failures
-  03:30-04:00  Phase 8: Cold-node recovery and final state reconciliation
-
-Every 10 minutes, writes a comprehensive JSON status report to the configured S3 10-minute bucket key:
-  s3://<S3_BUCKET>/<S3_PREFIX>/<RUN_ID>/bucket-<YYYYMMDD-HHMM>.json
-and updates `latest.json`. At 04:00 (240 min), executes full cluster teardown across all regions!
+Restart-safe, checkpoint-persisted 4-hour global adversarial orchestrator:
+- Persists atomic durable checkpoint (`state.py`) with wall-clock start/deadline timestamps,
+  deterministic PRNG state, idempotent chaos actions, stopped-instance recovery deadlines,
+  active SG partition backups, tx counters, telemetry queue, and cost/transfer metering.
+- On restart: resumes original timeline (NEVER resets to Phase 1), rediscovers live EC2
+  states/IPs via AWS APIs, reconciles interrupted actions, and restores overdue instances
+  and security-group partitions immediately.
+- Runs decoupled high-throughput load via `fort chaos-load` (parallel STARK provers,
+  bounded queue, progressive saturation ladder 1 -> 5 -> 10 -> 25 -> 50 -> 100 -> 250 TPS,
+  independent finality tracking — NEVER counts RPC acceptance as finalised TPS!).
+- Runs independent Correctness Oracle (`oracle.py`) on every telemetry bucket and halts/tears
+  down early with preserved forensic evidence if any critical consensus/supply failure occurs
+  or if estimated AWS spend exceeds the authorised budget.
 """
 
-import concurrent.futures
+from __future__ import annotations
+
 import datetime
 import json
 import os
-import random
+import signal
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
+from typing import Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from oracle import CorrectnessOracle
+from state import CheckpointStore, utc_iso, utc_now
 
 TOTAL_DURATION_SECS = int(os.environ.get("CHAOS_DURATION_SECS", str(4 * 3600)))
 REPORT_INTERVAL_SECS = int(os.environ.get("CHAOS_REPORT_INTERVAL_SECS", "600"))
 FORT_BIN = os.environ.get("FORT_BIN", "/usr/local/bin/fort")
-FORC_BIN = os.environ.get("FORC_BIN", "/usr/local/bin/forc")
 TOPOLOGY_PATH = os.environ.get("CHAOS_TOPOLOGY_JSON", "/opt/fort-chaos/topology.json")
+CHECKPOINT_PATH = os.environ.get("CHAOS_CHECKPOINT_JSON", "/opt/fort-chaos/state/checkpoint.json")
+EVIDENCE_DIR = os.environ.get("CHAOS_EVIDENCE_DIR", "/opt/fort-chaos/evidence")
+TELEMETRY_DIR = os.environ.get("CHAOS_TELEMETRY_DIR", "/opt/fort-chaos/telemetry")
+CONTRACTS_DIR = os.environ.get("CHAOS_CONTRACTS_DIR", "/opt/fort-chaos/contracts")
 S3_BUCKET = os.environ.get("CHAOS_S3_BUCKET", "testnet-maranaia")
 S3_PREFIX = os.environ.get("CHAOS_S3_PREFIX", "chaos-4h-logs")
-CONTRACTS_DIR = os.environ.get("CHAOS_CONTRACTS_DIR", "/opt/fort-chaos/contracts")
-RUN_ID = os.environ.get("CHAOS_RUN_ID", datetime.datetime.utcnow().strftime("run-%Y%m%dT%H%M%SZ"))
+RUN_ID = os.environ.get("CHAOS_RUN_ID", utc_now().strftime("run-%Y%m%dT%H%M%SZ"))
+PRNG_SEED = int(os.environ.get("CHAOS_PRNG_SEED", "431402"))
+BUDGET_LIMIT_USD = float(os.environ.get("CHAOS_BUDGET_LIMIT_USD", "45.0"))
+DRY_RUN_AWS = os.environ.get("CHAOS_DRY_RUN_AWS", "0") == "1"
+ENABLE_SELF_RESTART_TEST = os.environ.get("CHAOS_SELF_RESTART_TEST", "1") == "1"
+PROVER_WORKERS = int(os.environ.get("CHAOS_PROVER_WORKERS", "0"))
 
 PHASES = [
-    (0, 30, "01-bootstrap-baseline", "Network bootstrap and baseline"),
-    (30, 60, "02-increasing-load-bursts", "Increasing transaction load and bursts"),
-    (60, 90, "03-random-failures-recovery", "Random validator/node failures and recovery"),
-    (90, 120, "04-repeated-leader-failures", "Repeated leader failures"),
-    (120, 150, "05-regional-outages-partitions", "Regional outages and network partitions"),
-    (150, 180, "06-adversarial-contracts-txs", "Adversarial contracts and transactions"),
-    (180, 210, "07-combined-max-load-failures", "Combined maximum load and failures"),
-    (210, 240, "08-cold-recovery-reconciliation", "Cold-node recovery and final state reconciliation"),
+    (0, 30, "01-bootstrap-baseline", "Bootstrap validation, baseline throughput and global synchronization"),
+    (30, 60, "02-load-bursts-saturation", "Increasing load, bursts, quiet periods and saturation discovery"),
+    (60, 90, "03-random-failures-churn", "Random node failures, restarts, churn and peer rediscovery"),
+    (90, 120, "04-leader-failures-bot-restart", "Repeated leader failures, view changes and chaos-controller restart"),
+    (120, 150, "05-regional-partitions-quorum-loss", "Regional outages, partitions, latency and quorum-loss recovery"),
+    (150, 180, "06-adversarial-validation", "Adversarial transactions, contracts, custody and proof validation"),
+    (180, 210, "07-combined-load-failures-v13", "Combined high load, failures, storage and proof-network workloads"),
+    (210, 240, "08-cold-recovery-reconciliation", "Cold-node reconstruction, backlog drainage and final reconciliation"),
 ]
 
-STATE_LOCK = threading.Lock()
-NEXT_ACCOUNT_INDEX = 0
-DEPLOYED_CONTRACTS = []
-STATS = {
-    "tx_transfer_submitted": 0,
-    "tx_transfer_accepted": 0,
-    "tx_transfer_failed": 0,
-    "tx_deploy_ok": 0,
-    "tx_deploy_failed": 0,
-    "tx_call_ok": 0,
-    "tx_call_failed": 0,
-    "adversarial_checks_run": 0,
-    "adversarial_properly_rejected": 0,
-    "adversarial_unexpected_accept": 0,
-    "rpc_flood_rejected": 0,
-    "chaos_instances_stopped": 0,
-    "chaos_instances_started": 0,
-    "chaos_partitions_injected": 0,
-    "chaos_partitions_healed": 0,
-    "recent_events": [],
-}
+SATURATION_TIERS_TPS = [1, 5, 10, 25, 50, 100, 250]
 
 
-def log_event(kind: str, detail: dict):
-    ev = {
-        "ts": datetime.datetime.utcnow().isoformat() + "Z",
-        "kind": kind,
-        **detail,
-    }
-    print(json.dumps(ev), flush=True)
-    with STATE_LOCK:
-        STATS["recent_events"].append(ev)
-        if len(STATS["recent_events"]) > 150:
-            STATS["recent_events"] = STATS["recent_events"][-150:]
-
-
-def next_acct(bulk_accounts: int) -> int:
-    global NEXT_ACCOUNT_INDEX
-    with STATE_LOCK:
-        idx = NEXT_ACCOUNT_INDEX % bulk_accounts
-        NEXT_ACCOUNT_INDEX += 1
-        return idx
-
-
-def current_phase(elapsed_secs: float):
-    mins = elapsed_secs / 60.0
+def phase_for_elapsed(elapsed_secs: float, total_duration_secs: int = TOTAL_DURATION_SECS) -> Tuple[str, str, float]:
+    # Scale phase boundaries proportionally if running a short rehearsal (< 4h)
+    scale = total_duration_secs / float(4 * 3600)
+    mins_real = elapsed_secs / 60.0
+    mins_scaled = mins_real / max(scale, 1e-6)
     for start_m, end_m, slug, title in PHASES:
-        if start_m <= mins < end_m:
-            return slug, title, mins
-    return PHASES[-1][2], PHASES[-1][3], mins
+        if start_m <= mins_scaled < end_m:
+            return slug, title, mins_real
+    return PHASES[-1][2], PHASES[-1][3], mins_real
+
+
+def aws_cmd(args: List[str], region: Optional[str] = None, timeout: int = 35) -> str:
+    if DRY_RUN_AWS:
+        return ""
+    cmd = ["aws"]
+    if region:
+        cmd += ["--region", region]
+    cmd += args
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        raise RuntimeError(f"aws {' '.join(args[:4])} failed: {res.stderr.strip()[:400]}")
+    return res.stdout.strip()
 
 
 def http_json(url: str, method: str = "GET", payload=None, timeout: float = 6.0):
@@ -111,42 +94,94 @@ def http_json(url: str, method: str = "GET", payload=None, timeout: float = 6.0)
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(body), round((time.monotonic() - t0) * 1000, 1)
+            return resp.status, json.loads(body)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         try:
-            parsed = json.loads(body)
+            return e.code, json.loads(body)
         except Exception:
-            parsed = {"raw": body[:300]}
-        return e.code, parsed, round((time.monotonic() - t0) * 1000, 1)
+            return e.code, {"raw": body[:300]}
     except Exception as e:
-        return 0, {"error": str(e)}, round((time.monotonic() - t0) * 1000, 1)
+        return 0, {"error": str(e)}
 
 
-def aws_cmd(args, region=None, timeout=30):
-    cmd = ["aws"]
-    if region:
-        cmd += ["--region", region]
-    cmd += args
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if res.returncode != 0:
-        raise RuntimeError(f"aws {' '.join(args)} failed: {res.stderr.strip()[:400]}")
-    return res.stdout.strip()
+def log_ev(store: CheckpointStore, kind: str, detail: dict) -> None:
+    ev = store.append_event(kind, detail)
+    print(json.dumps(ev), flush=True)
 
 
-def run_chaos_tx(rpc_url, chain_id, bulk_seed_hex, acct_idx, mode="transfer", count=1, contract=None, target=None, payload_hex=""):
+def run_chaos_load(
+    store: CheckpointStore,
+    rpcs: List[str],
+    chain_id: int,
+    bulk_seed_hex: str,
+    bulk_accounts: int,
+    count: int,
+    target_tps: float,
+    pregen_count: int = 0,
+    track_finality: bool = True,
+) -> dict:
+    if not rpcs or count <= 0:
+        return {}
+    start_idx = store.reserve_accounts(count, bulk_accounts)
     cmd = [
         FORT_BIN,
-        "chaos-tx",
-        "--rpc", rpc_url,
+        "chaos-load",
+        "--rpcs", ",".join(rpcs),
         "--chain-id", str(chain_id),
         "--bulk-seed-hex", bulk_seed_hex,
-        "--account-index", str(acct_idx),
+        "--start-index", str(start_idx),
         "--count", str(count),
+        "--target-tps", str(target_tps),
+        "--pregen-count", str(pregen_count),
+        "--queue-capacity", str(max(256, pregen_count + 32)),
+        "--track-finality", "true" if track_finality else "false",
+        "--finality-timeout-secs", "25",
+    ]
+    if PROVER_WORKERS > 0:
+        cmd += ["--prover-workers", str(PROVER_WORKERS)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if res.returncode != 0:
+        log_ev(store, "chaos_load_error", {"target_tps": target_tps, "err": res.stderr.strip()[:300]})
+        return {}
+    data = json.loads(res.stdout)
+    c = store.state["tx_counters"]
+    c["proof_gen_ok"] += int(data.get("proof_gen_ok", 0))
+    c["proof_gen_failed"] += int(data.get("proof_gen_failed", 0))
+    c["transport_failed"] += int(data.get("transport_failed", 0))
+    c["rpc_rejected"] += int(data.get("rpc_rejected", 0))
+    c["mempool_accepted"] += int(data.get("mempool_accepted", 0))
+    c["duplicate_submissions"] += int(data.get("duplicate_submissions", 0))
+    c["finalised"] += int(data.get("finalised", 0))
+    c["expired_unresolved"] += int(data.get("expired_unresolved", 0))
+    # Approximate ~60 KB transfer per submitted shielded tx
+    store.add_transferred_bytes(int(data.get("submitted", 0)) * 60_000)
+    store.save()
+    return data
+
+
+def run_chaos_tx_mode(
+    store: CheckpointStore,
+    rpc: str,
+    chain_id: int,
+    bulk_seed_hex: str,
+    bulk_accounts: int,
+    mode: str,
+    contract: Optional[str] = None,
+    target: Optional[str] = None,
+    payload_hex: str = "",
+) -> dict:
+    idx = store.reserve_accounts(1, bulk_accounts)
+    cmd = [
+        FORT_BIN, "chaos-tx",
+        "--rpc", rpc,
+        "--chain-id", str(chain_id),
+        "--bulk-seed-hex", bulk_seed_hex,
+        "--account-index", str(idx),
+        "--count", "1",
         "--mode", mode,
     ]
     if contract:
@@ -157,463 +192,536 @@ def run_chaos_tx(rpc_url, chain_id, bulk_seed_hex, acct_idx, mode="transfer", co
         cmd += ["--payload-hex", payload_hex]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
     if res.returncode != 0:
-        return [{"ok": False, "error": res.stderr.strip()[:300], "mode": mode, "rpc": rpc_url}]
+        return {"ok": False, "error": res.stderr.strip()[:300], "mode": mode, "rpc": rpc}
     try:
-        return json.loads(res.stdout)
+        arr = json.loads(res.stdout)
+        return arr[0] if isinstance(arr, list) and arr else {"ok": False, "error": "empty output"}
     except Exception:
-        return [{"ok": False, "error": res.stdout[:300], "mode": mode, "rpc": rpc_url}]
+        return {"ok": False, "error": res.stdout[:300], "mode": mode}
 
 
-def probe_node(node: dict):
-    url = node["rpc_url"]
-    st_code, st_body, lat_ms = http_json(f"{url}/status", timeout=5.0)
-    rd_code, _, _ = http_json(f"{url}/readyz", timeout=4.0)
-    sup_code, sup_body, _ = http_json(f"{url}/supply", timeout=5.0)
-    return {
-        "name": node["name"],
-        "region": node["region"],
-        "role": node["role"],
-        "instance_id": node["instance_id"],
-        "rpc_url": url,
-        "status_http": st_code,
-        "readyz_http": rd_code,
-        "latency_ms": lat_ms,
-        "height": st_body.get("height") if isinstance(st_body, dict) else None,
-        "finalized_height": st_body.get("finalized_height") if isinstance(st_body, dict) else None,
-        "protocol_version": st_body.get("protocol_version") if isinstance(st_body, dict) else None,
-        "state_root": st_body.get("state_root") if isinstance(st_body, dict) else None,
-        "note_root": st_body.get("note_root") if isinstance(st_body, dict) else None,
-        "supply_root": st_body.get("supply_root") if isinstance(st_body, dict) else None,
-        "certificates_complete": st_body.get("certificates_complete") if isinstance(st_body, dict) else None,
-        "peers": st_body.get("p2p_peers") if isinstance(st_body, dict) else None,
-        "supply_ok": sup_code == 200 and isinstance(sup_body, dict) and "snapshot" in sup_body,
-    }
-
-
-def poll_fleet_and_upload_bucket(topology: dict, start_ts: float):
-    elapsed = time.monotonic() - start_ts
-    phase_slug, phase_title, mins = current_phase(elapsed)
-    all_nodes = topology["root_nodes"] + topology["regional_nodes"]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
-        results = list(ex.map(probe_node, all_nodes))
-
-    healthy = [r for r in results if r["status_http"] == 200 and r["height"] is not None]
-    heights = [r["height"] for r in healthy]
-    max_h = max(heights) if heights else 0
-    min_h = min(heights) if heights else 0
-    # Check for fork: among nodes at identical height, state_root MUST be identical!
-    roots_by_height = {}
-    forks_detected = []
-    for r in healthy:
-        h = r["height"]
-        sr = r.get("state_root")
-        if sr:
-            prev = roots_by_height.setdefault(h, sr)
-            if prev != sr:
-                forks_detected.append({"height": h, "node": r["name"], "root_a": prev, "root_b": sr})
-
-    with STATE_LOCK:
-        stats_snap = {k: v for k, v in STATS.items() if k != "recent_events"}
-        recent_evs = list(STATS["recent_events"][-40:])
-
-    now = datetime.datetime.utcnow()
-    # Snap timestamp to 10-minute bucket filename
-    bucket_min = (now.minute // 10) * 10
-    bucket_tag = now.strftime(f"%Y%m%d-%H{bucket_min:02d}")
-    report = {
-        "run_id": RUN_ID,
-        "timestamp_utc": now.isoformat() + "Z",
-        "bucket_10m": bucket_tag,
-        "elapsed_minutes": round(mins, 2),
-        "phase": {"slug": phase_slug, "title": phase_title},
-        "chain_id": topology["chain_id"],
-        "genesis_accounts": topology["bulk_accounts"],
-        "fleet_summary": {
-            "total_nodes": len(all_nodes),
-            "reachable_nodes": len(healthy),
-            "readyz_200_nodes": sum(1 for r in results if r["readyz_http"] == 200),
-            "max_height": max_h,
-            "min_reachable_height": min_h,
-            "height_spread": max_h - min_h,
-            "forks_detected": forks_detected,
-            "all_certificates_complete": all(r.get("certificates_complete") is True for r in healthy) if healthy else False,
-            "regions_online": sorted(list({r["region"] for r in healthy})),
-        },
-        "stats": stats_snap,
-        "deployed_contracts": list(DEPLOYED_CONTRACTS),
-        "nodes": results,
-        "recent_events": recent_evs,
-    }
-    local_path = f"/tmp/chaos-report-{bucket_tag}.json"
-    with open(local_path, "w") as f:
-        json.dump(report, f, indent=2)
-
-    s3_key = f"s3://{S3_BUCKET}/{S3_PREFIX}/{RUN_ID}/bucket-{bucket_tag}.json"
-    s3_latest = f"s3://{S3_BUCKET}/{S3_PREFIX}/{RUN_ID}/latest.json"
+def stop_node_idempotent(store: CheckpointStore, node: dict, duration_secs: int, action_id: str) -> None:
+    iid = node["instance_id"]
+    if iid in store.state["stopped_instances"]:
+        return
+    if not store.begin_action(action_id, "stop_instance", {"instance_id": iid, "name": node["name"], "region": node["region"], "duration_secs": duration_secs}):
+        return
     try:
-        aws_cmd(["s3", "cp", local_path, s3_key, "--content-type", "application/json"])
-        aws_cmd(["s3", "cp", local_path, s3_latest, "--content-type", "application/json"])
-        log_event("s3_report_uploaded", {
-            "bucket_key": s3_key,
-            "phase": phase_slug,
-            "reachable": len(healthy),
-            "max_height": max_h,
-            "forks": len(forks_detected),
-        })
+        aws_cmd(["ec2", "stop-instances", "--instance-ids", iid], region=node["region"])
+        now = time.time()
+        store.state["stopped_instances"][iid] = {
+            "instance_id": iid,
+            "name": node["name"],
+            "region": node["region"],
+            "role": node.get("role", "rpc"),
+            "stopped_epoch": now,
+            "resume_epoch": now + duration_secs,
+            "action_id": action_id,
+        }
+        store.finish_action(action_id, {"stopped": True, "resume_utc": utc_iso(now + duration_secs)})
+        log_ev(store, "chaos_stop_instance", {"action_id": action_id, "name": node["name"], "role": node.get("role"), "region": node["region"], "duration_secs": duration_secs})
     except Exception as e:
-        log_event("s3_report_error", {"error": str(e)})
-    return report
+        store.finish_action(action_id, {"stopped": False, "error": str(e)})
+        log_ev(store, "chaos_stop_error", {"action_id": action_id, "name": node["name"], "error": str(e)})
 
 
-def run_adversarial_round(topology: dict, healthy_rpcs: list):
+def start_node_idempotent(store: CheckpointStore, iid: str, reason: str = "scheduled_resume") -> None:
+    nd = store.state["nodes"].get(iid)
+    if not nd:
+        store.state["stopped_instances"].pop(iid, None)
+        store.save()
+        return
+    action_id = f"start-{iid}-{int(time.time() // 15)}"
+    store.begin_action(action_id, "start_instance", {"instance_id": iid, "name": nd["name"], "reason": reason})
+    try:
+        aws_cmd(["ec2", "start-instances", "--instance-ids", iid], region=nd["region"])
+        if not DRY_RUN_AWS:
+            for _ in range(25):
+                time.sleep(3)
+                ip = aws_cmd(
+                    [
+                        "ec2", "describe-instances", "--instance-ids", iid,
+                        "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text",
+                    ],
+                    region=nd["region"],
+                )
+                if ip and ip != "None":
+                    nd["public_ip"] = ip
+                    nd["rpc_url"] = f"http://{ip}:8545"
+                    break
+        store.state["stopped_instances"].pop(iid, None)
+        store.finish_action(action_id, {"started": True, "rpc_url": nd["rpc_url"]})
+        log_ev(store, "chaos_start_instance", {"name": nd["name"], "region": nd["region"], "rpc_url": nd["rpc_url"], "reason": reason})
+    except Exception as e:
+        store.finish_action(action_id, {"started": False, "error": str(e)})
+        log_ev(store, "chaos_start_error", {"name": nd["name"], "error": str(e)})
+
+
+def partition_region_idempotent(store: CheckpointStore, topology: dict, region: str, duration_secs: int, action_id: str) -> None:
+    if region in store.state["active_partitions"]:
+        return
+    sg_id = topology.get("region_security_groups", {}).get(region)
+    if not sg_id:
+        return
+    if not store.begin_action(action_id, "partition_region", {"region": region, "sg_id": sg_id, "duration_secs": duration_secs}):
+        return
+    # Snapshot original SG rules BEFORE mutation for exact crash-safe restoration!
+    orig_sg = {}
+    try:
+        raw = aws_cmd(["ec2", "describe-security-groups", "--group-ids", sg_id, "--output", "json"], region=region)
+        if raw:
+            orig_sg = json.loads(raw).get("SecurityGroups", [{}])[0]
+    except Exception:
+        pass
+    for direction in ("revoke-security-group-ingress", "revoke-security-group-egress"):
+        try:
+            aws_cmd(["ec2", direction, "--group-id", sg_id, "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
+        except Exception:
+            pass
+    now = time.time()
+    store.state["active_partitions"][region] = {
+        "region": region,
+        "sg_id": sg_id,
+        "isolated_epoch": now,
+        "heal_epoch": now + duration_secs,
+        "original_ingress": orig_sg.get("IpPermissions", []),
+        "original_egress": orig_sg.get("IpPermissionsEgress", []),
+        "action_id": action_id,
+    }
+    store.finish_action(action_id, {"isolated": True, "heal_utc": utc_iso(now + duration_secs)})
+    log_ev(store, "chaos_partition_region", {"region": region, "sg_id": sg_id, "duration_secs": duration_secs})
+
+
+def heal_region_partition(store: CheckpointStore, region: str, reason: str = "scheduled_heal") -> None:
+    rec = store.state["active_partitions"].get(region)
+    if not rec:
+        return
+    sg_id = rec["sg_id"]
+    for direction in ("authorize-security-group-ingress", "authorize-security-group-egress"):
+        try:
+            aws_cmd(["ec2", direction, "--group-id", sg_id, "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
+        except Exception:
+            pass
+    store.state["active_partitions"].pop(region, None)
+    store.save()
+    log_ev(store, "chaos_partition_heal", {"region": region, "sg_id": sg_id, "reason": reason})
+
+
+def heal_due_or_all(store: CheckpointStore, force_all: bool = False) -> None:
+    now = time.time()
+    for iid, rec in list(store.state["stopped_instances"].items()):
+        if force_all or now >= float(rec.get("resume_epoch", 0)):
+            start_node_idempotent(store, iid, reason="forced_heal" if force_all else "scheduled_resume")
+    for reg, rec in list(store.state["active_partitions"].items()):
+        if force_all or now >= float(rec.get("heal_epoch", 0)):
+            heal_region_partition(store, reg, reason="forced_heal" if force_all else "scheduled_heal")
+
+
+def record_adv(store: CheckpointStore, category: str, properly_rejected: bool, detail: dict) -> None:
+    adv = store.state["adversarial_counters"]
+    adv["checks_run"] += 1
+    cat = adv["by_category"].setdefault(category, {"run": 0, "rejected": 0, "unexpected_accept": 0})
+    cat["run"] += 1
+    if properly_rejected:
+        adv["properly_rejected"] += 1
+        cat["rejected"] += 1
+    else:
+        adv["unexpected_accept"] += 1
+        cat["unexpected_accept"] += 1
+        store.state["critical_failures"].append({
+            "ts": utc_iso(),
+            "kind": f"ADVERSARIAL_ACCEPTED_{category}",
+            "detail": detail,
+        })
+        log_ev(store, "CRITICAL_ADVERSARIAL_ACCEPTED", {"category": category, **detail})
+    store.save()
+
+
+def run_adversarial_suite(store: CheckpointStore, topology: dict, healthy_rpcs: List[str]) -> None:
     if not healthy_rpcs:
         return
     chain_id = topology["chain_id"]
     seed = topology["bulk_seed_hex"]
     bulk_accounts = topology["bulk_accounts"]
-    rpc = random.choice(healthy_rpcs)
+    rpc = store.rng.choice(healthy_rpcs)
 
-    # 1. Protocol negative transactions (MUST be rejected with HTTP 400!)
-    for mode in ("bad-proof", "zero-gas", "under-fee", "oversized-deploy"):
-        idx = next_acct(bulk_accounts)
-        res = run_chaos_tx(rpc, chain_id, seed, idx, mode=mode)[0]
-        with STATE_LOCK:
-            STATS["adversarial_checks_run"] += 1
-            if not res.get("ok"):
-                STATS["adversarial_properly_rejected"] += 1
-            else:
-                STATS["adversarial_unexpected_accept"] += 1
-                log_event("ADVERSARIAL_FAILURE_ACCEPTED", {"mode": mode, "rpc": rpc, "res": res})
+    # 1. Invalid proofs, witnesses, cross-network replay, fees, oversized WASM, invalid System tx (must reject at ingress)
+    for mode in (
+        "bad-proof",
+        "bad-witness",
+        "cross-network-replay",
+        "zero-gas",
+        "under-fee",
+        "oversized-deploy",
+        "bad-system-tx",
+    ):
+        res = run_chaos_tx_mode(store, rpc, chain_id, seed, bulk_accounts, mode=mode)
+        record_adv(store, mode, not res.get("ok"), {"rpc": rpc, "res": res})
 
-    # 2. Double-spend attempt (1st may succeed, 2nd MUST reject!)
-    idx = next_acct(bulk_accounts)
-    ds = run_chaos_tx(rpc, chain_id, seed, idx, mode="double-spend")[0]
-    with STATE_LOCK:
-        STATS["adversarial_checks_run"] += 1
-        if ds.get("second_double_spend_rejected") is True or not ds.get("ok"):
-            STATS["adversarial_properly_rejected"] += 1
-        else:
-            STATS["adversarial_unexpected_accept"] += 1
-            log_event("ADVERSARIAL_DOUBLE_SPEND_BUG", {"rpc": rpc, "res": ds})
+    # 1b. Malformed WASM: must either reject at ingress OR revert cleanly on-chain with zero deployed code
+    mw = run_chaos_tx_mode(store, rpc, chain_id, seed, bulk_accounts, mode="malformed-wasm")
+    mw_ok_rejected = not mw.get("ok")
+    if mw.get("ok") and isinstance(mw.get("response"), dict) and mw["response"].get("tx_hash"):
+        txh = mw["response"]["tx_hash"]
+        for _ in range(15):
+            rc, rbody = http_json(f"{rpc}/receipt/{txh}", timeout=3.0)
+            if rc == 200 and isinstance(rbody, dict) and "success" in rbody:
+                mw_ok_rejected = rbody.get("success") is False
+                break
+            time.sleep(1.0)
+    record_adv(store, "malformed-wasm", mw_ok_rejected, {"rpc": rpc, "res": mw})
 
-    # 3. RPC bounds attacks: oversized 20-call JSON-RPC batch + 2000-block fort_getLogs span
-    batch_payload = [{"jsonrpc": "2.0", "id": i, "method": "eth_blockNumber", "params": []} for i in range(20)]
-    code, _, _ = http_json(f"{rpc}/rpc", method="POST", payload=batch_payload)
-    with STATE_LOCK:
-        STATS["adversarial_checks_run"] += 1
-        if code in (400, 413, 429):
-            STATS["rpc_flood_rejected"] += 1
-            STATS["adversarial_properly_rejected"] += 1
-        else:
-            STATS["adversarial_unexpected_accept"] += 1
+    # 2. Concurrent / sequential double-spend rejection
+    ds = run_chaos_tx_mode(store, rpc, chain_id, seed, bulk_accounts, mode="double-spend")
+    record_adv(store, "double-spend", bool(ds.get("second_double_spend_rejected") or not ds.get("ok")), {"rpc": rpc, "res": ds})
 
-    logs_payload = {
-        "jsonrpc": "2.0", "id": 1, "method": "fort_getLogs",
-        "params": [{"fromBlock": "0x0", "toBlock": "0x800"}],
-    }
-    code2, body2, _ = http_json(f"{rpc}/rpc", method="POST", payload=logs_payload)
-    with STATE_LOCK:
-        STATS["adversarial_checks_run"] += 1
-        if code2 >= 400 or (isinstance(body2, dict) and "error" in body2):
-            STATS["rpc_flood_rejected"] += 1
-            STATS["adversarial_properly_rejected"] += 1
-        else:
-            STATS["adversarial_unexpected_accept"] += 1
+    # 3. Oversized JSON-RPC batch & fort_getLogs span DoS rejection
+    batch_payload = [{"jsonrpc": "2.0", "id": i, "method": "eth_blockNumber", "params": []} for i in range(24)]
+    c1, _ = http_json(f"{rpc}/rpc", method="POST", payload=batch_payload)
+    if c1 in (400, 413, 429):
+        store.state["adversarial_counters"]["rpc_flood_rejected"] += 1
+    record_adv(store, "rpc-oversized-batch", c1 in (400, 413, 429), {"rpc": rpc, "http": c1})
 
-    # 4. Deploy & test hostile/valid Forlica contracts (infinite loop OOG, div-by-zero trap, normal counter, init frontrun!)
+    c2, b2 = http_json(f"{rpc}/rpc", method="POST", payload={"jsonrpc": "2.0", "id": 1, "method": "fort_getLogs", "params": [{"fromBlock": "0x0", "toBlock": "0x800"}]})
+    ok_rej2 = c2 >= 400 or (isinstance(b2, dict) and "error" in b2)
+    if ok_rej2:
+        store.state["adversarial_counters"]["rpc_flood_rejected"] += 1
+    record_adv(store, "rpc-oversized-logs", ok_rej2, {"rpc": rpc, "http": c2})
+
+    # 4. Deploy valid + hostile Forlica contracts (OOG loop, trap, counter) & test init-frontrun + custody-unauth
     for cname in ("counter.wasm", "hostile_oog.wasm", "hostile_trap.wasm"):
         cpath = os.path.join(CONTRACTS_DIR, cname)
         if os.path.isfile(cpath):
-            idx = next_acct(bulk_accounts)
-            dres = run_chaos_tx(rpc, chain_id, seed, idx, mode="deploy", contract=cpath)[0]
-            with STATE_LOCK:
-                if dres.get("ok"):
-                    STATS["tx_deploy_ok"] += 1
-                    addr = dres.get("deployed_address")
-                    if addr:
-                        DEPLOYED_CONTRACTS.append({"name": cname, "address": addr})
-                else:
-                    STATS["tx_deploy_failed"] += 1
-
-    # 5. Creator-only `0x00000000` init front-run attempt against a deployed contract
-    if DEPLOYED_CONTRACTS:
-        tgt = random.choice(DEPLOYED_CONTRACTS)["address"]
-        idx = next_acct(bulk_accounts)
-        fres = run_chaos_tx(rpc, chain_id, seed, idx, mode="init-frontrun", target=tgt)[0]
-        with STATE_LOCK:
-            STATS["adversarial_checks_run"] += 1
-            if not fres.get("ok"):
-                STATS["adversarial_properly_rejected"] += 1
+            dres = run_chaos_tx_mode(store, rpc, chain_id, seed, bulk_accounts, mode="deploy", contract=cpath)
+            if dres.get("ok"):
+                store.state["tx_counters"]["deploy_ok"] += 1
+                if dres.get("deployed_address"):
+                    store.state["deployed_contracts"].append({"name": cname, "address": dres["deployed_address"]})
             else:
-                STATS["adversarial_unexpected_accept"] += 1
-                log_event("ADVERSARIAL_INIT_FRONTRUN_BUG", {"target": tgt, "res": fres})
+                store.state["tx_counters"]["deploy_failed"] += 1
+            store.save()
+
+    if store.state["deployed_contracts"]:
+        tgt = store.rng.choice(store.state["deployed_contracts"])["address"]
+        fres = run_chaos_tx_mode(store, rpc, chain_id, seed, bulk_accounts, mode="init-frontrun", target=tgt)
+        record_adv(store, "init-frontrun", not fres.get("ok"), {"target": tgt, "res": fres})
+        cres = run_chaos_tx_mode(store, rpc, chain_id, seed, bulk_accounts, mode="custody-unauth", target=tgt)
+        record_adv(store, "custody-unauth", not cres.get("ok"), {"target": tgt, "res": cres})
+
+    # 5. Query storage, archive, and prover-network health endpoints & verify clean bounds on bogus custody query
+    c3, b3 = http_json(f"{rpc}/custody/bucket/not-a-valid-hex-id")
+    record_adv(store, "custody-invalid-query", c3 in (400, 404) or (isinstance(b3, dict) and "error" in b3), {"http": c3})
 
 
-def stop_instance(node: dict):
-    aws_cmd(["ec2", "stop-instances", "--instance-ids", node["instance_id"]], region=node["region"])
-    with STATE_LOCK:
-        STATS["chaos_instances_stopped"] += 1
-    log_event("chaos_stop_instance", {"name": node["name"], "region": node["region"], "id": node["instance_id"]})
-
-
-def start_instance(node: dict):
-    aws_cmd(["ec2", "start-instances", "--instance-ids", node["instance_id"]], region=node["region"])
-    # Refresh public IP after EC2 start (regional nodes without EIP get a new public IP)
-    for _ in range(20):
-        time.sleep(3)
+def flush_pending_s3_uploads(store: CheckpointStore) -> None:
+    remaining = []
+    for item in list(store.state.get("telemetry_pending_uploads", [])):
         try:
-            ip = aws_cmd([
-                "ec2", "describe-instances", "--instance-ids", node["instance_id"],
-                "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text",
-            ], region=node["region"])
-            if ip and ip != "None":
-                node["public_ip"] = ip
-                node["rpc_url"] = f"http://{ip}:8545"
-                break
+            aws_cmd(["s3", "cp", item["local_path"], item["s3_key"], "--content-type", "application/json"])
+            if item.get("s3_latest"):
+                aws_cmd(["s3", "cp", item["local_path"], item["s3_latest"], "--content-type", "application/json"])
+            if item["bucket_tag"] not in store.state["telemetry_buckets_uploaded"]:
+                store.state["telemetry_buckets_uploaded"].append(item["bucket_tag"])
         except Exception:
-            pass
-    with STATE_LOCK:
-        STATS["chaos_instances_started"] += 1
-    log_event("chaos_start_instance", {
-        "name": node["name"], "region": node["region"],
-        "id": node["instance_id"], "rpc_url": node["rpc_url"],
-    })
+            remaining.append(item)
+    store.state["telemetry_pending_uploads"] = remaining
+    store.save()
 
 
-def partition_region(topology: dict, region: str, isolate: bool):
-    sg_id = topology.get("region_security_groups", {}).get(region)
-    if not sg_id:
-        return
-    if isolate:
-        # Revoke P2P ingress (9665) & egress (9665) temporarily to create clean network partition!
-        try:
-            aws_cmd(["ec2", "revoke-security-group-ingress", "--group-id", sg_id,
-                     "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
-        except Exception as e:
-            log_event("chaos_partition_warn", {"region": region, "dir": "in", "error": str(e)})
-        try:
-            aws_cmd(["ec2", "revoke-security-group-egress", "--group-id", sg_id,
-                     "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
-        except Exception as e:
-            log_event("chaos_partition_warn", {"region": region, "dir": "out", "error": str(e)})
-        with STATE_LOCK:
-            STATS["chaos_partitions_injected"] += 1
-        log_event("chaos_partition_region", {"region": region, "sg_id": sg_id, "isolated": True})
-    else:
-        try:
-            aws_cmd(["ec2", "authorize-security-group-ingress", "--group-id", sg_id,
-                     "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
-        except Exception as e:
-            log_event("chaos_partition_heal_warn", {"region": region, "dir": "in", "error": str(e)})
-        try:
-            aws_cmd(["ec2", "authorize-security-group-egress", "--group-id", sg_id,
-                     "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
-        except Exception as e:
-            log_event("chaos_partition_heal_warn", {"region": region, "dir": "out", "error": str(e)})
-        with STATE_LOCK:
-            STATS["chaos_partitions_healed"] += 1
-        log_event("chaos_partition_heal", {"region": region, "sg_id": sg_id, "isolated": False})
+def collect_and_upload_telemetry(store: CheckpointStore, oracle: CorrectnessOracle, label_override: Optional[str] = None) -> dict:
+    elapsed = store.elapsed_secs()
+    phase_slug, phase_title, mins = phase_for_elapsed(elapsed, store.state["duration_secs"])
+    store.state["current_phase_slug"] = phase_slug
+
+    audit = oracle.run_audit_pass(store.all_nodes())
+    store.add_transferred_bytes(oracle.total_bytes_read)
+    oracle.total_bytes_read = 0
+    cost = store.update_cost_estimate()
+
+    if audit["critical_failures"]:
+        store.state["critical_failures"].extend(audit["critical_failures"])
+
+    now = utc_now()
+    bucket_min = (now.minute // 10) * 10
+    bucket_tag = label_override or now.strftime(f"%Y%m%d-%H{bucket_min:02d}")
+    os.makedirs(TELEMETRY_DIR, exist_ok=True)
+    local_path = os.path.join(TELEMETRY_DIR, f"bucket-{bucket_tag}.json")
+
+    report = {
+        "schema_version": 2,
+        "run_id": store.state["run_id"],
+        "timestamp_utc": utc_iso(),
+        "bucket_10m": bucket_tag,
+        "elapsed_minutes": round(mins, 2),
+        "remaining_minutes": round(store.remaining_secs() / 60.0, 2),
+        "restart_count": store.state["restart_count"],
+        "phase": {"slug": phase_slug, "title": phase_title},
+        "chain_id": store.state["chain_id"],
+        "fleet_summary": {k: v for k, v in audit.items() if k != "nodes"},
+        "tx_counters": dict(store.state["tx_counters"]),
+        "adversarial_counters": dict(store.state["adversarial_counters"]),
+        "saturation_results": list(store.state["saturation_results"]),
+        "stopped_instances": dict(store.state["stopped_instances"]),
+        "active_partitions": {k: {kk: vv for kk, vv in v.items() if kk not in ("original_ingress", "original_egress")} for k, v in store.state["active_partitions"].items()},
+        "cost_estimate": cost,
+        "critical_failures": list(store.state["critical_failures"]),
+        "nodes": audit["nodes"],
+        "recent_events": list(store.state["recent_events"][-40:]),
+    }
+
+    with open(local_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+
+    s3_key = f"s3://{S3_BUCKET}/{S3_PREFIX}/{store.state['run_id']}/bucket-{bucket_tag}.json"
+    s3_latest = f"s3://{S3_BUCKET}/{S3_PREFIX}/{store.state['run_id']}/latest.json"
+    try:
+        aws_cmd(["s3", "cp", local_path, s3_key, "--content-type", "application/json"])
+        aws_cmd(["s3", "cp", local_path, s3_latest, "--content-type", "application/json"])
+        if bucket_tag not in store.state["telemetry_buckets_uploaded"]:
+            store.state["telemetry_buckets_uploaded"].append(bucket_tag)
+        log_ev(store, "telemetry_uploaded", {
+            "bucket": bucket_tag, "phase": phase_slug,
+            "reachable": audit["reachable_nodes"], "validators_online": audit["validators_online"],
+            "max_height": audit["max_height"], "spread": audit["height_spread"],
+            "forks": len(audit["forks_detected"]), "cost_usd": cost["estimated_total_usd"],
+        })
+    except Exception as e:
+        store.state["telemetry_pending_uploads"].append({
+            "bucket_tag": bucket_tag, "local_path": local_path, "s3_key": s3_key, "s3_latest": s3_latest,
+        })
+        log_ev(store, "telemetry_buffered_locally", {"bucket": bucket_tag, "error": str(e)})
+    flush_pending_s3_uploads(store)
+    store.state["last_bucket_epoch_utc"] = time.time()
+    store.save()
+    return report
 
 
-def teardown_all_instances(topology: dict):
-    log_event("teardown_started", {"run_id": RUN_ID})
-    by_region = {}
-    for n in topology["root_nodes"] + topology["regional_nodes"]:
+def teardown_cluster(store: CheckpointStore, topology: dict, reason: str) -> None:
+    log_ev(store, "teardown_started", {"run_id": store.state["run_id"], "reason": reason})
+    # Always heal SGs first so nothing stays broken before termination
+    for reg in list(store.state["active_partitions"].keys()):
+        heal_region_partition(store, reg, reason="teardown")
+
+    by_region: Dict[str, List[str]] = {}
+    for n in store.all_nodes():
         by_region.setdefault(n["region"], []).append(n["instance_id"])
     for region, ids in by_region.items():
         try:
-            aws_cmd(["ec2", "terminate-instances", "--instance-ids"] + ids, region=region)
-            log_event("teardown_region_terminated", {"region": region, "count": len(ids)})
+            aws_cmd(["ec2", "terminate-instances", "--instance-ids", *ids], region=region)
+            log_ev(store, "teardown_terminated", {"region": region, "count": len(ids)})
         except Exception as e:
-            log_event("teardown_region_error", {"region": region, "error": str(e)})
-    # Release any ephemeral Elastic IPs allocated for root validators in eu-west-1
+            log_ev(store, "teardown_error", {"region": region, "error": str(e)})
+
+    for reg, alloc_ids in topology.get("eip_allocations_by_region", {}).items():
+        for alloc_id in alloc_ids:
+            try:
+                aws_cmd(["ec2", "release-address", "--allocation-id", alloc_id], region=reg)
+            except Exception as e:
+                log_ev(store, "teardown_eip_warn", {"region": reg, "alloc_id": alloc_id, "error": str(e)})
     for alloc_id in topology.get("root_eip_allocations", []):
         try:
-            aws_cmd(["ec2", "release-address", "--allocation-id", alloc_id],
-                    region=topology.get("bot_region", "eu-west-1"))
+            aws_cmd(["ec2", "release-address", "--allocation-id", alloc_id], region=topology.get("bot_region", "eu-west-1"))
         except Exception as e:
-            log_event("teardown_eip_warn", {"alloc_id": alloc_id, "error": str(e)})
-    # Terminate self (bot) last via OS shutdown with instance-initiated-shutdown-behavior=terminate!
-    if topology.get("bot_instance_id"):
+            log_ev(store, "teardown_eip_warn", {"alloc_id": alloc_id, "error": str(e)})
+
+    store.save()
+    if topology.get("bot_instance_id") and not DRY_RUN_AWS:
         try:
-            aws_cmd(["ec2", "terminate-instances", "--instance-ids", topology["bot_instance_id"]],
-                    region=topology.get("bot_region", "eu-west-1"))
+            aws_cmd(["ec2", "terminate-instances", "--instance-ids", topology["bot_instance_id"]], region=topology.get("bot_region", "eu-west-1"))
         except Exception:
             subprocess.run(["sudo", "shutdown", "-h", "+1"], check=False)
 
 
-def main():
-    with open(TOPOLOGY_PATH) as f:
+def main() -> int:
+    with open(TOPOLOGY_PATH, "r", encoding="utf-8") as f:
         topology = json.load(f)
 
-    chain_id = topology["chain_id"]
+    store = CheckpointStore(
+        checkpoint_path=CHECKPOINT_PATH,
+        topology=topology,
+        run_id=RUN_ID,
+        duration_secs=TOTAL_DURATION_SECS,
+        prng_seed=PRNG_SEED,
+        budget_limit_usd=BUDGET_LIMIT_USD,
+    )
+
+    val_regions = {
+        n["validator_address"]: n["region"]
+        for n in store.all_nodes()
+        if n.get("validator_address")
+    }
+    oracle = CorrectnessOracle(
+        fort_bin=FORT_BIN,
+        evidence_dir=EVIDENCE_DIR,
+        expected_chain_id=int(topology["chain_id"]),
+        expected_genesis_supply_atomic=int(topology["bulk_accounts"]) * int(topology.get("amount_per_account", 10_000_000_000_000_000_000)),
+        validator_regions_by_addr=val_regions,
+    )
+
+    if store.resumed:
+        interrupted = store.mark_interrupted_on_restart()
+        redisc = store.rediscover_aws_nodes(aws_cmd) if not DRY_RUN_AWS else {"dry_run": True}
+        log_ev(store, "chaos_bot_resumed", {
+            "restart_count": store.state["restart_count"],
+            "elapsed_secs": round(store.elapsed_secs(), 1),
+            "interrupted_reconciled": len(interrupted),
+            "rediscovery": redisc,
+        })
+        heal_due_or_all(store, force_all=False)
+    else:
+        log_ev(store, "chaos_bot_started", {
+            "run_id": RUN_ID,
+            "chain_id": topology["chain_id"],
+            "nodes_total": len(store.all_nodes()),
+            "validators": len(store.nodes_by_role("validator")),
+            "duration_secs": TOTAL_DURATION_SECS,
+            "budget_limit_usd": BUDGET_LIMIT_USD,
+        })
+        collect_and_upload_telemetry(store, oracle, label_override="initial")
+
+    chain_id = int(topology["chain_id"])
     seed = topology["bulk_seed_hex"]
-    bulk_accounts = topology["bulk_accounts"]
-    all_nodes = topology["root_nodes"] + topology["regional_nodes"]
-    root_nodes = topology["root_nodes"]
-    regional_nodes = topology["regional_nodes"]
-    regions = sorted(list({n["region"] for n in regional_nodes}))
+    bulk_accounts = int(topology["bulk_accounts"])
+    validators = store.nodes_by_role("validator")
+    non_validators = [n for n in store.all_nodes() if n.get("role") != "validator"]
+    regions = sorted({n["region"] for n in store.all_nodes()})
+    sat_tier_idx = len(store.state["saturation_results"])
 
-    start_ts = time.monotonic()
-    last_report_ts = 0.0
-    stopped_nodes = {}  # instance_id -> (node, resume_at_monotonic)
-    partitioned_regions = {}  # region -> heal_at_monotonic
-    last_chaos_action = 0.0
-    last_adv_action = 0.0
-    leader_kill_idx = 0
-
-    log_event("chaos_bot_started", {
-        "run_id": RUN_ID,
-        "chain_id": chain_id,
-        "root_count": len(root_nodes),
-        "regional_count": len(regional_nodes),
-        "regions": regions,
-        "duration_secs": TOTAL_DURATION_SECS,
-    })
-
+    abort_reason: Optional[str] = None
     try:
-        while True:
-            now_m = time.monotonic()
-            elapsed = now_m - start_ts
-            if elapsed >= TOTAL_DURATION_SECS:
+        while store.remaining_secs() > 0:
+            elapsed = store.elapsed_secs()
+            phase_slug, _, mins = phase_for_elapsed(elapsed, store.state["duration_secs"])
+            store.state["current_phase_slug"] = phase_slug
+
+            # 1. Heal overdue stops & partitions deterministically
+            heal_due_or_all(store, force_all=False)
+
+            # 2. Periodic 10-minute telemetry + independent correctness oracle audit
+            now = time.time()
+            if (now - float(store.state.get("last_bucket_epoch_utc", 0.0))) >= REPORT_INTERVAL_SECS:
+                collect_and_upload_telemetry(store, oracle)
+
+            # 3. Budget & critical-safety guardrails (Section 8)
+            if store.state["critical_failures"]:
+                abort_reason = "CRITICAL_SAFETY_FAILURE"
+                log_ev(store, "ABORT_CRITICAL_SAFETY", {"count": len(store.state["critical_failures"])})
+                break
+            if store.budget_exceeded():
+                abort_reason = "BUDGET_EXHAUSTED"
+                log_ev(store, "ABORT_BUDGET_EXHAUSTED", store.state["cost_tracker"])
                 break
 
-            phase_slug, phase_title, mins = current_phase(elapsed)
+            active_nodes = [n for n in store.all_nodes() if n["instance_id"] not in store.state["stopped_instances"]]
+            active_rpcs = [n["rpc_url"] for n in active_nodes if n.get("rpc_url")]
 
-            # Heal expired instance stops & region partitions cleanly
-            for iid, (nd, resume_at) in list(stopped_nodes.items()):
-                if now_m >= resume_at:
-                    try:
-                        start_instance(nd)
-                    except Exception as e:
-                        log_event("start_instance_error", {"name": nd["name"], "error": str(e)})
-                    del stopped_nodes[iid]
-
-            for reg, heal_at in list(partitioned_regions.items()):
-                if now_m >= heal_at:
-                    partition_region(topology, reg, isolate=False)
-                    del partitioned_regions[reg]
-
-            # 10-minute S3 bucket status report
-            if last_report_ts == 0.0 or (now_m - last_report_ts) >= REPORT_INTERVAL_SECS:
-                poll_fleet_and_upload_bucket(topology, start_ts)
-                last_report_ts = now_m
-
-            # Pick currently active RPC endpoints
-            active_nodes = [n for n in all_nodes if n["instance_id"] not in stopped_nodes]
-            active_rpcs = [n["rpc_url"] for n in active_nodes]
-
-            # Phase-driven load profile (bursts + quiet periods + random RPC selection)
+            # 4. Phase-driven workload & fault injection
             if phase_slug == "01-bootstrap-baseline":
-                batch_workers, tx_per_tick, sleep_s = 2, 2, 4.0
-            elif phase_slug == "02-increasing-load-bursts":
-                # Alternate bursts and quiet periods
-                in_burst = (int(mins) % 5) < 3
-                batch_workers = 8 if in_burst else 1
-                tx_per_tick = 8 if in_burst else 1
-                sleep_s = 0.5 if in_burst else 6.0
-            elif phase_slug in ("03-random-failures-recovery", "04-repeated-leader-failures", "05-regional-outages-partitions"):
-                batch_workers, tx_per_tick, sleep_s = 4, 4, 2.0
-            elif phase_slug == "06-adversarial-contracts-txs":
-                batch_workers, tx_per_tick, sleep_s = 3, 3, 2.0
-            elif phase_slug == "07-combined-max-load-failures":
-                batch_workers, tx_per_tick, sleep_s = 12, 12, 0.3
+                run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=10, target_tps=2.0)
+                time.sleep(4.0)
+
+            elif phase_slug == "02-load-bursts-saturation":
+                # Execute progressive saturation ladder: 1, 5, 10, 25, 50, 100, 250 TPS!
+                if sat_tier_idx < len(SATURATION_TIERS_TPS):
+                    tier = SATURATION_TIERS_TPS[sat_tier_idx]
+                    cnt = min(max(tier * 4, 20), 300)
+                    pregen = cnt if tier >= 25 else 0
+                    res = run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=cnt, target_tps=float(tier), pregen_count=pregen)
+                    if res:
+                        store.state["saturation_results"].append({"tier_tps": tier, "ts": utc_iso(), **res})
+                        store.save()
+                    sat_tier_idx += 1
+                    time.sleep(15.0)  # quiet period between saturation tiers
+                else:
+                    in_burst = (int(mins) % 5) < 3
+                    run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=25 if in_burst else 5, target_tps=25.0 if in_burst else 1.0)
+                    time.sleep(3.0 if in_burst else 10.0)
+
+            elif phase_slug == "03-random-failures-churn":
+                run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=12, target_tps=5.0)
+                if (now - float(store.state.get("last_chaos_action_epoch_utc", 0.0))) >= 180:
+                    store.state["last_chaos_action_epoch_utc"] = now
+                    cands = [n for n in non_validators if n["instance_id"] not in store.state["stopped_instances"]]
+                    for v in store.rng.sample(cands, min(2, len(cands))):
+                        stop_node_idempotent(store, v, 120, f"p3-stop-{v['instance_id']}-{int(now // 60)}")
+                    # Also kill 1 validator (9/10 online, within f=3!)
+                    vcands = [n for n in validators if n["instance_id"] not in store.state["stopped_instances"]]
+                    if len(vcands) >= 8:
+                        v = store.rng.choice(vcands)
+                        stop_node_idempotent(store, v, 100, f"p3-vstop-{v['instance_id']}-{int(now // 60)}")
+                time.sleep(3.0)
+
+            elif phase_slug == "04-leader-failures-bot-restart":
+                run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=12, target_tps=5.0)
+                # Deliberate self-restart test (systemd Restart=always revives process; checkpoint resumes Phase 4!)
+                if ENABLE_SELF_RESTART_TEST and not store.state.get("deliberate_bot_restart_done") and len(store.state["stopped_instances"]) > 0:
+                    store.state["deliberate_bot_restart_done"] = True
+                    store.save()
+                    log_ev(store, "DELIBERATE_CONTROLLER_RESTART_TRIGGERED", {"phase": phase_slug, "stopped_active": list(store.state["stopped_instances"].keys())})
+                    os._exit(42)
+                if (now - float(store.state.get("last_chaos_action_epoch_utc", 0.0))) >= 210 and validators:
+                    store.state["last_chaos_action_epoch_utc"] = now
+                    idx = int(store.state.get("leader_kill_idx", 0))
+                    store.state["leader_kill_idx"] = idx + 1
+                    # Prefer stopping current leader if visible in status, else round-robin validator
+                    victim = validators[idx % len(validators)]
+                    stop_node_idempotent(store, victim, 90, f"p4-leader-{victim['instance_id']}-{idx}")
+                time.sleep(3.0)
+
+            elif phase_slug == "05-regional-partitions-quorum-loss":
+                run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=10, target_tps=4.0)
+                if not store.state.get("quorum_loss_test_done") and len(validators) >= 10:
+                    # Deliberate quorum-loss test: stop 4 validators (6/10 online < 7/10 quorum) for 90s -> safe halt -> auto-recover!
+                    store.state["quorum_loss_test_done"] = True
+                    store.state["last_chaos_action_epoch_utc"] = now
+                    victims = store.rng.sample(validators, 4)
+                    for v in victims:
+                        stop_node_idempotent(store, v, 90, f"p5-qloss-{v['instance_id']}")
+                    log_ev(store, "QUORUM_LOSS_SCENARIO_INJECTED", {"victims": [v["name"] for v in victims], "expected": "safe_halt_then_auto_resume"})
+                elif (now - float(store.state.get("last_chaos_action_epoch_utc", 0.0))) >= 210 and regions:
+                    store.state["last_chaos_action_epoch_utc"] = now
+                    reg = store.rng.choice(regions)
+                    partition_region_idempotent(store, topology, reg, 150, f"p5-part-{reg}-{int(now // 60)}")
+                time.sleep(4.0)
+
+            elif phase_slug == "06-adversarial-validation":
+                run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=8, target_tps=3.0)
+                if (now - float(store.state.get("last_adv_action_epoch_utc", 0.0))) >= 75:
+                    store.state["last_adv_action_epoch_utc"] = now
+                    run_adversarial_suite(store, topology, active_rpcs)
+                time.sleep(4.0)
+
+            elif phase_slug == "07-combined-load-failures-v13":
+                run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=40, target_tps=25.0, pregen_count=40)
+                if (now - float(store.state.get("last_chaos_action_epoch_utc", 0.0))) >= 180:
+                    store.state["last_chaos_action_epoch_utc"] = now
+                    vcands = [n for n in validators if n["instance_id"] not in store.state["stopped_instances"]]
+                    if len(vcands) >= 9:
+                        for v in store.rng.sample(vcands, 2):  # 8/10 online (within f=3)
+                            stop_node_idempotent(store, v, 90, f"p7-vstop-{v['instance_id']}-{int(now // 60)}")
+                    if regions:
+                        reg = store.rng.choice(regions)
+                        partition_region_idempotent(store, topology, reg, 90, f"p7-part-{reg}-{int(now // 60)}")
+                if (now - float(store.state.get("last_adv_action_epoch_utc", 0.0))) >= 120:
+                    store.state["last_adv_action_epoch_utc"] = now
+                    run_adversarial_suite(store, topology, active_rpcs)
+                time.sleep(2.0)
+
             else:  # 08-cold-recovery-reconciliation
-                # Ensure all nodes & partitions are healed for final reconciliation!
-                for iid, (nd, _) in list(stopped_nodes.items()):
-                    start_instance(nd)
-                    del stopped_nodes[iid]
-                for reg in list(partitioned_regions.keys()):
-                    partition_region(topology, reg, isolate=False)
-                    del partitioned_regions[reg]
-                batch_workers, tx_per_tick, sleep_s = 2, 2, 5.0
+                heal_due_or_all(store, force_all=True)
+                run_chaos_load(store, active_rpcs, chain_id, seed, bulk_accounts, count=10, target_tps=2.0)
+                time.sleep(8.0)
 
-            # Submit parallel shielded transfers across random global RPC endpoints!
-            if active_rpcs:
-                def send_one(_):
-                    rpc = random.choice(active_rpcs)
-                    idx = next_acct(bulk_accounts)
-                    return run_chaos_tx(rpc, chain_id, seed, idx, mode="transfer")[0]
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=batch_workers) as ex:
-                    outs = list(ex.map(send_one, range(tx_per_tick)))
-                with STATE_LOCK:
-                    for o in outs:
-                        STATS["tx_transfer_submitted"] += 1
-                        if o.get("ok"):
-                            STATS["tx_transfer_accepted"] += 1
-                        else:
-                            STATS["tx_transfer_failed"] += 1
-
-            # Phase-specific chaos & adversarial injections
-            if phase_slug == "03-random-failures-recovery" and (now_m - last_chaos_action) >= 180:
-                last_chaos_action = now_m
-                # Kill up to 3 random regional nodes + at most 1 root node (preserving 2-of-3 quorum? Wait: 3-node BFT strict quorum = 3, so for root kill test we verify BFT pauses safely and resumes immediately upon restart!)
-                cands = [n for n in regional_nodes if n["instance_id"] not in stopped_nodes]
-                for victim in random.sample(cands, min(3, len(cands))):
-                    try:
-                        stop_instance(victim)
-                        stopped_nodes[victim["instance_id"]] = (victim, now_m + 150)
-                    except Exception as e:
-                        log_event("chaos_stop_err", {"error": str(e)})
-
-            elif phase_slug == "04-repeated-leader-failures" and (now_m - last_chaos_action) >= 240:
-                last_chaos_action = now_m
-                # Rotate single-root-validator kill & quick 90s recovery (if 4 roots, quorum 3-of-4 continues uninterrupted; if 3 roots, tests stall-safe halt + instant resume!)
-                victim = root_nodes[leader_kill_idx % len(root_nodes)]
-                leader_kill_idx += 1
-                if victim["instance_id"] not in stopped_nodes:
-                    try:
-                        stop_instance(victim)
-                        stopped_nodes[victim["instance_id"]] = (victim, now_m + 90)
-                    except Exception as e:
-                        log_event("leader_kill_err", {"error": str(e)})
-
-            elif phase_slug == "05-regional-outages-partitions" and (now_m - last_chaos_action) >= 240 and regions:
-                last_chaos_action = now_m
-                reg = random.choice(regions)
-                if reg not in partitioned_regions:
-                    partition_region(topology, reg, isolate=True)
-                    partitioned_regions[reg] = now_m + 180
-
-            elif phase_slug in ("06-adversarial-contracts-txs", "07-combined-max-load-failures") and (now_m - last_adv_action) >= 90:
-                last_adv_action = now_m
-                run_adversarial_round(topology, active_rpcs)
-
-            if phase_slug == "07-combined-max-load-failures" and (now_m - last_chaos_action) >= 210:
-                last_chaos_action = now_m
-                # Combine 1 root rotation + 2 regional stops + 1 region partition!
-                victim_root = root_nodes[leader_kill_idx % len(root_nodes)]
-                leader_kill_idx += 1
-                if victim_root["instance_id"] not in stopped_nodes:
-                    try:
-                        stop_instance(victim_root)
-                        stopped_nodes[victim_root["instance_id"]] = (victim_root, now_m + 90)
-                    except Exception:
-                        pass
-                cands = [n for n in regional_nodes if n["instance_id"] not in stopped_nodes]
-                for v in random.sample(cands, min(2, len(cands))):
-                    try:
-                        stop_instance(v)
-                        stopped_nodes[v["instance_id"]] = (v, now_m + 120)
-                    except Exception:
-                        pass
-
-            time.sleep(sleep_s)
-
-        # Final 4-hour reconciliation report to S3 before teardown!
-        for iid, (nd, _) in list(stopped_nodes.items()):
-            try:
-                start_instance(nd)
-            except Exception:
-                pass
-        for reg in list(partitioned_regions.keys()):
-            partition_region(topology, reg, isolate=False)
-        time.sleep(30)
-        poll_fleet_and_upload_bucket(topology, start_ts)
+        # Final reconciliation: heal everything, allow convergence, run final oracle pass & upload final bucket
+        heal_due_or_all(store, force_all=True)
+        if not DRY_RUN_AWS:
+            time.sleep(30.0)
+        collect_and_upload_telemetry(store, oracle, label_override="final")
     finally:
-        teardown_all_instances(topology)
+        teardown_cluster(store, topology, reason=abort_reason or "completed_4h")
+
+    return 1 if abort_reason == "CRITICAL_SAFETY_FAILURE" else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

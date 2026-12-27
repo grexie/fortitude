@@ -60,6 +60,9 @@ enum Commands {
         alg: String,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Optional hex seed for deterministic keypair derivation matching `FORT_VALIDATOR_SEED_HEX`.
+        #[arg(long)]
+        seed_hex: Option<String>,
     },
     /// Generate a full privacy-preserving ShieldedWallet (spend key + ML-KEM-768 viewing key).
     WalletInit {
@@ -506,6 +509,57 @@ enum Commands {
         #[arg(long, default_value = "")]
         payload_hex: String,
     },
+    /// Decoupled high-throughput parallel KoalaBear STARK prover + bounded-queue multi-RPC load generator
+    /// with adaptive pacing, healthy-endpoint failover, and independent finality confirmation tracking.
+    ChaosLoad {
+        /// Comma-separated RPC base URLs (e.g. `http://1.2.3.4:8545,http://5.6.7.8:8545`).
+        #[arg(long)]
+        rpcs: String,
+        #[arg(long)]
+        chain_id: u64,
+        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX`.
+        #[arg(long)]
+        bulk_seed_hex: String,
+        /// Starting bulk account index (`0..250_000`).
+        #[arg(long)]
+        start_index: u32,
+        /// Total conflict-free shielded transfers to generate and submit.
+        #[arg(long)]
+        count: u32,
+        /// Per-account genesis balance in atomic FORT (default: 10 FORT).
+        #[arg(long, default_value_t = 10_000_000_000_000_000_000u128)]
+        amount_per_account: u128,
+        /// Number of parallel OS prover worker threads (defaults to available CPUs).
+        #[arg(long, default_value_t = 0)]
+        prover_workers: usize,
+        /// Bounded in-memory queue capacity decoupling provers from RPC submission.
+        #[arg(long, default_value_t = 256)]
+        queue_capacity: usize,
+        /// Offered submission rate in transactions per second (`0.0` = unthrottled max throughput).
+        #[arg(long, default_value_t = 10.0)]
+        target_tps: f64,
+        /// Optional pre-generation buffer size before opening the submission gate (for high-TPS burst tiers).
+        #[arg(long, default_value_t = 0)]
+        pregen_count: u32,
+        /// Max retries across healthy RPC endpoints on transport failure (preserves exact tx identity).
+        #[arg(long, default_value_t = 2)]
+        max_retries: usize,
+        /// Track independent finality confirmation via `/tx-status/{hash}` and report p50/p95/p99 latency.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        track_finality: bool,
+        /// Max seconds to wait after last submission for finality confirmation drainage.
+        #[arg(long, default_value_t = 30)]
+        finality_timeout_secs: u64,
+    },
+    /// Independently verifies a node's FinalityCertificate (ML-DSA-65 signatures + V13 weighted supermajority).
+    VerifyCert {
+        /// Target RPC base URL (e.g. `http://1.2.3.4:8545`).
+        #[arg(long)]
+        rpc: String,
+        /// Height to verify (`0` = latest finalized certificate).
+        #[arg(long, default_value_t = 0)]
+        height: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -739,9 +793,14 @@ async fn async_main() -> Result<()> {
                 "total_units": q.total.to_string(), "maximum_units": max_total.to_string()
             }));
         }
-        Commands::Keygen { alg, out } => {
+        Commands::Keygen { alg, out, seed_hex } => {
             let sig_alg = SigAlg::parse(&alg)?;
-            let kp = PqKeypair::generate(sig_alg)?;
+            let kp = if let Some(sh) = seed_hex {
+                let seed = hex::decode(sh.trim()).context("invalid --seed-hex")?;
+                PqKeypair::from_seed(sig_alg, &seed)?
+            } else {
+                PqKeypair::generate(sig_alg)?
+            };
             let addr = kp.address();
             if let Some(path) = out {
                 write_secret_file(&path, &serde_json::to_string_pretty(&kp)?).await?;
@@ -2465,6 +2524,7 @@ async fn async_main() -> Result<()> {
                         produce_empty_blocks: bft_produce_empty,
                     },
                 )?;
+                node.attach_bft_stats(r.stats.clone());
                 if let Some(ref m) = metrics_srv {
                     m.attach_bft_stats(r.stats.clone());
                 }
@@ -3698,11 +3758,20 @@ async fn async_main() -> Result<()> {
                 let mut payload: Vec<u8> = Vec::new();
                 let mut tamper_proof = false;
                 let mut do_double_spend = false;
+                let mut wrong_chain_id = false;
+                let mut tamper_output_cm = false;
+                let mut force_attached_value = false;
 
                 match mode_l.as_str() {
                     "transfer" => {}
                     "bad-proof" => {
                         tamper_proof = true;
+                    }
+                    "bad-witness" => {
+                        tamper_output_cm = true;
+                    }
+                    "cross-network-replay" => {
+                        wrong_chain_id = true;
                     }
                     "zero-gas" => {
                         gas_price = 0;
@@ -3719,6 +3788,65 @@ async fn async_main() -> Result<()> {
                         send_amt = 0;
                         deploy_salt = Some(random_bytes::<32>()?);
                         payload = vec![0x00u8; 70_000];
+                    }
+                    "malformed-wasm" => {
+                        gas_limit = 5_000_000;
+                        fee = 400_000_000_000;
+                        send_amt = 0;
+                        deploy_salt = Some(random_bytes::<32>()?);
+                        payload = b"\x00asm\xde\xad\xbe\xefINVALID_WASM_PAYLOAD".to_vec();
+                    }
+                    "custody-unauth" => {
+                        let tstr = target
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("--mode custody-unauth requires --target <fort1...>"))?;
+                        target_contract = Some(Address::from_bech32m(tstr)?);
+                        // Bogus selector with non-zero attachedValue -> FIP-115 must reject reverting attachedValue > 0!
+                        payload = vec![0xde, 0xad, 0xbe, 0xef];
+                        gas_limit = 1_500_000;
+                        fee = 800_000_000_000;
+                        send_amt = 0;
+                        force_attached_value = true;
+                    }
+                    "bad-system-tx" => {
+                        // Send an invalid TxKind::System (non-zero gas_price + bad sig) to POST /system-tx
+                        let kp = PqKeypair::generate(SigAlg::MlDsa65)?;
+                        let sys_body = fort_node::types::SystemTxBody {
+                            sender: kp.address(),
+                            epoch: 1,
+                            seq: 1,
+                            action: fort_node::types::SystemTxAction::DeclareRecovery {
+                                pc_id: [0xAB; 32],
+                                epoch: 1,
+                            },
+                        };
+                        let env = TxEnvelope {
+                            body: TxBody {
+                                chain_id,
+                                gas_limit: 500_000,
+                                gas_price: 100, // illegal: TxKind::System must have gas_price == 0
+                                read_set: vec![],
+                                write_set: vec![],
+                                kind: TxKind::System(sys_body),
+                            },
+                            witness: TxWitness::PqSig {
+                                sig_alg: SigAlg::MlDsa65,
+                                pubkey: kp.pubkey.clone(),
+                                signature: vec![0u8; 64],
+                            },
+                        };
+                        let submit_res = http_post_json(&format!("{rpc}/system-tx"), &env).await;
+                        results.push(serde_json::json!({
+                            "account_index": idx,
+                            "mode": mode_l,
+                            "rpc": rpc,
+                            "ok": submit_res.is_ok(),
+                            "response": match submit_res {
+                                Ok(v) => v,
+                                Err(e) => serde_json::json!({ "error": e.to_string() }),
+                            },
+                        }));
+                        continue;
                     }
                     "deploy" => {
                         let cpath = contract
@@ -3754,6 +3882,7 @@ async fn async_main() -> Result<()> {
                     other => anyhow::bail!("unknown --mode `{other}`"),
                 }
 
+                let attached_val: u128 = if force_attached_value { 1_000_000_000_000 } else { 0 };
                 let (out_recip, enc_recip) = if send_amt > 0 {
                     let (_, dst_seed, _) = fort_node::FortNode::derive_bulk_genesis_account(
                         chain_id,
@@ -3772,7 +3901,7 @@ async fn async_main() -> Result<()> {
                     EncryptedNote::seal_decoy()?
                 };
                 let change = amount_per_account
-                    .checked_sub(send_amt.saturating_add(fee))
+                    .checked_sub(send_amt.saturating_add(fee).saturating_add(attached_val))
                     .ok_or_else(|| anyhow!("insufficient genesis balance"))?;
                 let (out_change, enc_change) = if change > 0 {
                     EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"chg")?
@@ -3783,7 +3912,7 @@ async fn async_main() -> Result<()> {
                 let (dummy_sw, nf1) = w.dummy_spend()?;
                 let nf = w.nullifier_for(&spend_note);
                 let val_blinding = random_bytes::<32>()?;
-                let val_cm = compute_value_commitment(0, &val_blinding);
+                let val_cm = compute_value_commitment(attached_val, &val_blinding);
                 let tag_salt = random_bytes::<32>()?;
                 let caller_tag = match target_contract {
                     Some(addr) => w.derive_caller_tag(&addr, None),
@@ -3797,8 +3926,10 @@ async fn async_main() -> Result<()> {
                     Address(sha3_256(&pre))
                 });
 
-                let body = TxBody {
-                    chain_id,
+                let prove_chain_id = if wrong_chain_id { chain_id.wrapping_add(777) } else { chain_id };
+                let prove_genesis = if wrong_chain_id { default_genesis_hash(prove_chain_id) } else { genesis_hash };
+                let mut body = TxBody {
+                    chain_id: prove_chain_id,
                     gas_limit,
                     gas_price,
                     read_set: vec![],
@@ -3809,7 +3940,7 @@ async fn async_main() -> Result<()> {
                         output_commitments: vec![out_recip.commitment(), out_change.commitment()],
                         encrypted_notes: vec![enc_recip, enc_change],
                         attached_value_commitment: val_cm,
-                        disclosed_value: None,
+                        disclosed_value: if force_attached_value { Some(attached_val) } else { None },
                         fee,
                         caller_tag,
                         target_contract,
@@ -3818,12 +3949,12 @@ async fn async_main() -> Result<()> {
                         fee_sponsor: None,
                     }),
                 };
-                let pub_inputs = body.shielded_public_inputs(genesis_hash).unwrap();
+                let pub_inputs = body.shielded_public_inputs(prove_genesis).unwrap();
                 let mut proof = StarkShieldedEngine::prove(
                     &w,
                     &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
                     &[out_recip, out_change],
-                    0,
+                    attached_val,
                     &val_blinding,
                     if target_contract.is_some() { None } else { Some(tag_salt) },
                     &pub_inputs,
@@ -3831,6 +3962,15 @@ async fn async_main() -> Result<()> {
                 if tamper_proof && !proof.stark_proof.is_empty() {
                     let mid = proof.stark_proof.len() / 2;
                     proof.stark_proof[mid] ^= 0xFF;
+                }
+                if tamper_output_cm {
+                    if let TxKind::Shielded(ref mut s) = body.kind {
+                        s.output_commitments[0][0] ^= 0x01;
+                    }
+                }
+                if wrong_chain_id {
+                    // Also test rewritten chain_id replay against target chain!
+                    body.chain_id = chain_id;
                 }
                 let env = TxEnvelope {
                     body,
@@ -3856,6 +3996,472 @@ async fn async_main() -> Result<()> {
                 }));
             }
             println!("{}", serde_json::to_string_pretty(&results)?);
+        }
+        Commands::ChaosLoad {
+            rpcs,
+            chain_id,
+            bulk_seed_hex,
+            start_index,
+            count,
+            amount_per_account,
+            prover_workers,
+            queue_capacity,
+            target_tps,
+            pregen_count,
+            max_retries,
+            track_finality,
+            finality_timeout_secs,
+        } => {
+            let rpc_list: Vec<String> = rpcs
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if rpc_list.is_empty() {
+                anyhow::bail!("--rpcs must list at least one RPC URL");
+            }
+            let seed_raw = hex::decode(bulk_seed_hex.trim()).context("invalid --bulk-seed-hex")?;
+            let bulk_seed: [u8; 32] = seed_raw
+                .try_into()
+                .map_err(|_| anyhow!("--bulk-seed-hex must be 32 bytes (64 hex chars)"))?;
+            let genesis_hash = default_genesis_hash(chain_id);
+            let workers = if prover_workers == 0 {
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+            } else {
+                prover_workers
+            };
+            let q_cap = queue_capacity.max(16).max(pregen_count as usize + 16);
+
+            // Step 1: Fetch Merkle paths concurrently across healthy RPCs before proving
+            let mut path_items: Vec<(u32, [u8; 32], NoteMerklePath)> = Vec::with_capacity(count as usize);
+            let mut proof_gen_failed: u64 = 0;
+            let mut fetch_futs = Vec::new();
+            let sem = Arc::new(tokio::sync::Semaphore::new(32));
+            for offset in 0..count {
+                let idx = start_index.saturating_add(offset);
+                let rpcs_c = rpc_list.clone();
+                let sem_c = sem.clone();
+                fetch_futs.push(tokio::spawn(async move {
+                    let _permit = sem_c.acquire().await.ok()?;
+                    for attempt in 0..rpcs_c.len().min(3) {
+                        let rpc = &rpcs_c[(idx as usize + attempt) % rpcs_c.len()];
+                        if let Ok(val) = http_get_json(&format!("{rpc}/note-path/{idx}")).await {
+                            if let (Some(a_hex), Ok(mp)) = (
+                                val["note_root"].as_str(),
+                                serde_json::from_value::<NoteMerklePath>(val["path"].clone()),
+                            ) {
+                                if let Ok(raw) = hex::decode(a_hex) {
+                                    if let Ok(anchor) = <[u8; 32]>::try_from(raw) {
+                                        return Some((idx, anchor, mp));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
+                }));
+            }
+            for f in fetch_futs {
+                match f.await {
+                    Ok(Some(item)) => path_items.push(item),
+                    _ => proof_gen_failed += 1,
+                }
+            }
+
+            // Step 2: Decoupled parallel OS prover worker pool -> bounded channel
+            let (tx_ch, mut rx_ch) =
+                tokio::sync::mpsc::channel::<(u32, TxEnvelope, String)>(q_cap);
+            let next_pos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let proof_ok_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let proof_err_cnt = Arc::new(std::sync::atomic::AtomicU64::new(proof_gen_failed));
+            let max_q_depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let items_arc = Arc::new(path_items);
+            let prove_started = std::time::Instant::now();
+
+            let mut prover_handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let items_c = items_arc.clone();
+                let pos_c = next_pos.clone();
+                let ok_c = proof_ok_cnt.clone();
+                let err_c = proof_err_cnt.clone();
+                let tx_c = tx_ch.clone();
+                prover_handles.push(std::thread::spawn(move || {
+                    let fee: u128 = 50_000_000_000;
+                    let send_amt: u128 = 1_000_000_000_000_000;
+                    loop {
+                        let i = pos_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= items_c.len() {
+                            break;
+                        }
+                        let (idx, anchor_root, ref merkle_path) = items_c[i];
+                        let res = (|| -> Result<(TxEnvelope, String)> {
+                            let (spend_note, master_seed, _) =
+                                fort_node::FortNode::derive_bulk_genesis_account(
+                                    chain_id,
+                                    &bulk_seed,
+                                    idx,
+                                    amount_per_account,
+                                );
+                            let w = ShieldedWallet::from_master_seed(&master_seed)?;
+                            let (_, dst_seed, _) =
+                                fort_node::FortNode::derive_bulk_genesis_account(
+                                    chain_id,
+                                    &bulk_seed,
+                                    idx.wrapping_add(1) % 250_000,
+                                    amount_per_account,
+                                );
+                            let dst_w = ShieldedWallet::from_master_seed(&dst_seed)?;
+                            let (out_recip, enc_recip) = EncryptedNote::seal(
+                                &dst_w.payment_address(),
+                                send_amt,
+                                NATIVE_FORT_ASSET_ID,
+                                b"chaos2",
+                            )?;
+                            let change = amount_per_account
+                                .checked_sub(send_amt.saturating_add(fee))
+                                .ok_or_else(|| anyhow!("insufficient balance"))?;
+                            let (out_change, enc_change) = EncryptedNote::seal(
+                                &w.payment_address(),
+                                change,
+                                NATIVE_FORT_ASSET_ID,
+                                b"chg",
+                            )?;
+                            let (dummy_sw, nf1) = w.dummy_spend()?;
+                            let nf = w.nullifier_for(&spend_note);
+                            let val_blinding = random_bytes::<32>()?;
+                            let val_cm = compute_value_commitment(0, &val_blinding);
+                            let tag_salt = random_bytes::<32>()?;
+                            let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
+                            let body = TxBody {
+                                chain_id,
+                                gas_limit: 200_000,
+                                gas_price: 100,
+                                read_set: vec![],
+                                write_set: vec![],
+                                kind: TxKind::Shielded(ShieldedTxBody {
+                                    anchor_root,
+                                    nullifiers: vec![nf, nf1],
+                                    output_commitments: vec![
+                                        out_recip.commitment(),
+                                        out_change.commitment(),
+                                    ],
+                                    encrypted_notes: vec![enc_recip, enc_change],
+                                    attached_value_commitment: val_cm,
+                                    disclosed_value: None,
+                                    fee,
+                                    caller_tag,
+                                    target_contract: None,
+                                    deploy_salt: None,
+                                    payload: Vec::new(),
+                                    fee_sponsor: None,
+                                }),
+                            };
+                            let pub_inputs = body.shielded_public_inputs(genesis_hash).unwrap();
+                            let proof = StarkShieldedEngine::prove(
+                                &w,
+                                &[SpendWitness::real(spend_note, merkle_path.clone()), dummy_sw],
+                                &[out_recip, out_change],
+                                0,
+                                &val_blinding,
+                                Some(tag_salt),
+                                &pub_inputs,
+                            )?;
+                            let env = TxEnvelope {
+                                body,
+                                witness: TxWitness::Shielded(proof),
+                            };
+                            let tx_hash = hex::encode(env.tx_hash());
+                            Ok((env, tx_hash))
+                        })();
+                        match res {
+                            Ok((env, tx_hash)) => {
+                                ok_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if tx_c.blocking_send((idx, env, tx_hash)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                err_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }));
+            }
+            drop(tx_ch);
+
+            // Optional pre-generation buffer so high-TPS tiers (50/100/250 TPS) burst cleanly!
+            let target_pregen = (pregen_count as usize).min(items_arc.len());
+            let mut pregen_buf = Vec::with_capacity(target_pregen);
+            while pregen_buf.len() < target_pregen {
+                match rx_ch.recv().await {
+                    Some(item) => pregen_buf.push(item),
+                    None => break,
+                }
+            }
+            let prove_pregen_secs = prove_started.elapsed().as_secs_f64();
+
+            // Step 3: Adaptive token-bucket multi-RPC submitter with bounded retries & tx identity tracking
+            let submit_started = std::time::Instant::now();
+            let submitted_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let transport_fail_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let rpc_reject_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mempool_ok_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let dup_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let accepted_records: Arc<tokio::sync::Mutex<Vec<(String, std::time::Instant)>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let submit_sem = Arc::new(tokio::sync::Semaphore::new(64));
+            let mut submit_futs = Vec::new();
+            let mut dispatched: u64 = 0;
+
+            let mut pregen_iter = pregen_buf.into_iter();
+            loop {
+                let next_item = if let Some(item) = pregen_iter.next() {
+                    Some(item)
+                } else {
+                    let qd = rx_ch.len();
+                    max_q_depth.fetch_max(qd, std::sync::atomic::Ordering::Relaxed);
+                    rx_ch.recv().await
+                };
+                let Some((idx, env, tx_hash)) = next_item else {
+                    break;
+                };
+                if target_tps > 0.0 {
+                    let expected_elapsed = (dispatched as f64) / target_tps;
+                    let actual_elapsed = submit_started.elapsed().as_secs_f64();
+                    if expected_elapsed > actual_elapsed {
+                        tokio::time::sleep(Duration::from_secs_f64(
+                            expected_elapsed - actual_elapsed,
+                        ))
+                        .await;
+                    }
+                }
+                dispatched += 1;
+                let rpcs_c = rpc_list.clone();
+                let sem_c = submit_sem.clone();
+                let sub_c = submitted_cnt.clone();
+                let tr_c = transport_fail_cnt.clone();
+                let rej_c = rpc_reject_cnt.clone();
+                let ok_c = mempool_ok_cnt.clone();
+                let d_c = dup_cnt.clone();
+                let acc_c = accepted_records.clone();
+                submit_futs.push(tokio::spawn(async move {
+                    let _permit = sem_c.acquire().await.ok();
+                    sub_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let t_sub = std::time::Instant::now();
+                    let tries = max_retries.saturating_add(1).min(rpcs_c.len().max(1) * 2);
+                    for attempt in 0..tries {
+                        let rpc = &rpcs_c[(idx as usize + attempt) % rpcs_c.len()];
+                        match http_post_json(&format!("{rpc}/tx"), &env).await {
+                            Ok(_) => {
+                                ok_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                acc_c.lock().await.push((tx_hash, t_sub));
+                                return;
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if msg.contains("duplicate") || msg.contains("already in mempool") {
+                                    d_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                                let is_transport = msg.contains("connect")
+                                    || msg.contains("Connection")
+                                    || msg.contains("timed out")
+                                    || msg.contains("HTTP 502")
+                                    || msg.contains("HTTP 503")
+                                    || msg.contains("HTTP 504")
+                                    || msg.contains("HTTP 429");
+                                if is_transport && attempt + 1 < tries {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        80 * (attempt as u64 + 1),
+                                    ))
+                                    .await;
+                                    continue;
+                                }
+                                if is_transport {
+                                    tr_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    rej_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }));
+            }
+            for f in submit_futs {
+                let _ = f.await;
+            }
+            let submit_elapsed_secs = submit_started.elapsed().as_secs_f64().max(0.001);
+            for h in prover_handles {
+                let _ = h.join();
+            }
+            let prove_total_secs = prove_started.elapsed().as_secs_f64().max(0.001);
+
+            // Step 4: Independent finality confirmation tracking (NEVER count RPC accept as finalised!)
+            let accepted_list = accepted_records.lock().await.clone();
+            let mut finalised: u64 = 0;
+            let mut expired_unresolved: u64 = 0;
+            let mut latencies_ms: Vec<u64> = Vec::new();
+            let fin_started = std::time::Instant::now();
+            if track_finality && !accepted_list.is_empty() {
+                let mut pending: Vec<(String, std::time::Instant)> = accepted_list;
+                let deadline = std::time::Instant::now() + Duration::from_secs(finality_timeout_secs);
+                let mut poll_round: usize = 0;
+                while !pending.is_empty() && std::time::Instant::now() < deadline {
+                    let mut still_pending = Vec::new();
+                    let check_sem = Arc::new(tokio::sync::Semaphore::new(32));
+                    let mut check_futs = Vec::new();
+                    for (i, (txh, t_sub)) in pending.into_iter().enumerate() {
+                        let rpc = rpc_list[(i + poll_round) % rpc_list.len()].clone();
+                        let s = check_sem.clone();
+                        check_futs.push(tokio::spawn(async move {
+                            let _p = s.acquire().await.ok();
+                            let ok = http_get_json(&format!("{rpc}/tx-status/{txh}"))
+                                .await
+                                .map(|v| {
+                                    v["status"].as_str() == Some("finalized")
+                                        || v["finalized"].as_bool() == Some(true)
+                                        || v["block_height"].as_u64().is_some()
+                                })
+                                .unwrap_or(false);
+                            (txh, t_sub, ok)
+                        }));
+                    }
+                    for f in check_futs {
+                        if let Ok((txh, t_sub, ok)) = f.await {
+                            if ok {
+                                finalised += 1;
+                                latencies_ms.push(t_sub.elapsed().as_millis() as u64);
+                            } else {
+                                still_pending.push((txh, t_sub));
+                            }
+                        }
+                    }
+                    pending = still_pending;
+                    poll_round += 1;
+                    if !pending.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                expired_unresolved = pending.len() as u64;
+            }
+            let total_fin_secs = submit_started.elapsed().as_secs_f64().max(0.001);
+            latencies_ms.sort_unstable();
+            let pct = |p: f64| -> u64 {
+                if latencies_ms.is_empty() {
+                    0
+                } else {
+                    let idx = (((latencies_ms.len() - 1) as f64) * p).round() as usize;
+                    latencies_ms[idx.min(latencies_ms.len() - 1)]
+                }
+            };
+            let p_ok = proof_ok_cnt.load(std::sync::atomic::Ordering::Relaxed);
+            let p_err = proof_err_cnt.load(std::sync::atomic::Ordering::Relaxed);
+            let s_cnt = submitted_cnt.load(std::sync::atomic::Ordering::Relaxed);
+            let m_ok = mempool_ok_cnt.load(std::sync::atomic::Ordering::Relaxed);
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "target_tps": target_tps,
+                    "prover_workers": workers,
+                    "queue_capacity": q_cap,
+                    "max_queue_depth": max_q_depth.load(std::sync::atomic::Ordering::Relaxed),
+                    "pregen_count": target_pregen,
+                    "pregen_secs": (prove_pregen_secs * 100.0).round() / 100.0,
+                    "proof_gen_ok": p_ok,
+                    "proof_gen_failed": p_err,
+                    "proof_gen_tps": ((p_ok as f64 / prove_total_secs) * 100.0).round() / 100.0,
+                    "submitted": s_cnt,
+                    "submitted_tps": ((s_cnt as f64 / submit_elapsed_secs) * 100.0).round() / 100.0,
+                    "transport_failed": transport_fail_cnt.load(std::sync::atomic::Ordering::Relaxed),
+                    "rpc_rejected": rpc_reject_cnt.load(std::sync::atomic::Ordering::Relaxed),
+                    "mempool_accepted": m_ok,
+                    "mempool_accepted_tps": ((m_ok as f64 / submit_elapsed_secs) * 100.0).round() / 100.0,
+                    "duplicate_submissions": dup_cnt.load(std::sync::atomic::Ordering::Relaxed),
+                    "finalised": finalised,
+                    "finalised_tps": ((finalised as f64 / total_fin_secs) * 100.0).round() / 100.0,
+                    "expired_unresolved": expired_unresolved,
+                    "finality_poll_secs": (fin_started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                    "finality_latency_ms": {
+                        "p50": pct(0.50),
+                        "p95": pct(0.95),
+                        "p99": pct(0.99),
+                        "max": latencies_ms.last().copied().unwrap_or(0),
+                    },
+                }))?
+            );
+        }
+        Commands::VerifyCert { rpc, height } => {
+            let rpc = rpc.trim_end_matches('/');
+            let status = http_get_json(&format!("{rpc}/status")).await?;
+            let chain_id = status["chain_id"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("missing chain_id in /status"))?;
+            let genesis_hex = status["genesis_hash"]
+                .as_str()
+                .ok_or_else(|| anyhow!("missing genesis_hash in /status"))?;
+            let genesis_hash: [u8; 32] = hex::decode(genesis_hex)?
+                .try_into()
+                .map_err(|_| anyhow!("bad genesis_hash len"))?;
+            let comm_val = http_get_json(&format!("{rpc}/committee")).await?;
+            let mut weights_by_val = std::collections::HashMap::<Address, u64>::new();
+            let mut total_weight: u128 = 0;
+            if let Some(seats) = comm_val["seats"].as_array() {
+                for s in seats {
+                    if let (Some(addr_s), Some(w)) = (s["validator"].as_str(), s["weight"].as_u64()) {
+                        let a = Address::from_bech32m(addr_s)?;
+                        weights_by_val.insert(a, w);
+                        total_weight = total_weight.saturating_add(u128::from(w));
+                    }
+                }
+            }
+            let cert_url = if height == 0 {
+                format!("{rpc}/finality/latest")
+            } else {
+                format!("{rpc}/finality/at/{height}")
+            };
+            let cert_val = http_get_json(&cert_url).await?;
+            let cert: FinalityCertificate = serde_json::from_value(
+                cert_val.get("certificate").cloned().unwrap_or(cert_val),
+            )?;
+            let trusted: Vec<Address> = weights_by_val.keys().copied().collect();
+            let quorum_needed = if total_weight == 0 {
+                1usize
+            } else {
+                ((total_weight * 2) / 3 + 1) as usize
+            };
+            let crypto_ok = cert.verify(chain_id, genesis_hash, Some(&trusted), 1);
+            let mut signed_weight: u128 = 0;
+            let mut seen = std::collections::HashSet::new();
+            for att in &cert.attestations {
+                if seen.insert(att.validator) {
+                    if let Some(&w) = weights_by_val.get(&att.validator) {
+                        signed_weight = signed_weight.saturating_add(u128::from(w));
+                    }
+                }
+            }
+            let weighted_ok =
+                fort_node::committee::has_weighted_supermajority(signed_weight, total_weight);
+            let ok = crypto_ok && weighted_ok;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": ok,
+                    "crypto_verified": crypto_ok,
+                    "weighted_supermajority": weighted_ok,
+                    "height": cert.height,
+                    "block_hash": hex::encode(cert.block_hash),
+                    "protocol_version": cert.attestations.first().map(|a| a.protocol_version),
+                    "signatures_count": cert.attestations.len(),
+                    "signed_weight": signed_weight.to_string(),
+                    "total_weight": total_weight.to_string(),
+                    "quorum_weight": quorum_needed,
+                }))?
+            );
+            if !ok {
+                std::process::exit(1);
+            }
         }
     }
 

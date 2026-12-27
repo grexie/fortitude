@@ -746,6 +746,13 @@ struct StatusResponse {
     accounts_root: String,
     note_root: String,
     nullifier_root: String,
+    bft_round: u64,
+    bft_view_changes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_leader: Option<String>,
+    committee_max_seats: usize,
+    committee_total_weight: u64,
+    committee_quorum_weight: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1093,6 +1100,31 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
         || (earliest_cert_h == Some(1)
             && latest_cert_h == Some(cert_count)
             && cert_count >= finalized_h);
+    let active_comm = node.active_committee();
+    let (bft_round, bft_view_changes) = node
+        .bft_stats()
+        .map(|s| {
+            let (_, r, vc, _, _, _, _) = s.snapshot();
+            (r, vc)
+        })
+        .unwrap_or((0, 0));
+    let selected_comm = node.selected_weighted_committee();
+    let (quorum_w, total_w) = node.weighted_quorum_threshold();
+    let next_h = height.saturating_add(1);
+    let current_leader = if next_params.enable_weighted_bft_committee() && !selected_comm.frozen_fallback {
+        crate::committee::weighted_deterministic_proposer(
+            &selected_comm.seats,
+            next_h,
+            bft_round.min(u32::MAX as u64) as u32,
+        )
+    } else {
+        crate::bft::deterministic_proposer(
+            &active_comm,
+            next_h,
+            bft_round.min(u32::MAX as u64) as u32,
+        )
+    }
+    .map(|a| a.to_bech32m());
     serde_json::to_value(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         chain_id: node.chain_id(),
@@ -1103,8 +1135,8 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
         } else {
             "poa"
         },
-        quorum_threshold: node.quorum_threshold_for_height(height.saturating_add(1)),
-        active_validators: node.active_committee().len(),
+        quorum_threshold: node.quorum_threshold_for_height(next_h),
+        active_validators: active_comm.len(),
         excluded_validators: node
             .excluded_validators()
             .iter()
@@ -1138,6 +1170,12 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
         accounts_root: hex::encode(roots.accounts_root),
         note_root: hex::encode(roots.note_root),
         nullifier_root: hex::encode(roots.nullifier_root),
+        bft_round,
+        bft_view_changes,
+        current_leader,
+        committee_max_seats: crate::committee::MAX_COMMITTEE_SEATS,
+        committee_total_weight: total_w.min(u64::MAX as u128) as u64,
+        committee_quorum_weight: quorum_w.min(u64::MAX as u128) as u64,
     })
     .map_err(|e| e.to_string())
 }
@@ -2075,49 +2113,63 @@ async fn handle_http_route(
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
             let height = node_c.latest_height();
-            let params = node_c.active_protocol_params(height);
+            let params = node_c.active_protocol_params(height.saturating_add(1));
             let active = node_c.active_committee();
-            let provider = node_c.provider().clone();
-            let epoch_eng = crate::epoch::EpochEngine::new(
-                provider,
-                crate::epoch::EpochConfig {
-                    chain_id: node_c.chain_id(),
-                    ..Default::default()
-                },
-            );
-            let epoch_st = epoch_eng.load_state().unwrap_or_default();
-            let counts = epoch_st.active_sector_counts_by_provider();
-            let candidates: Vec<crate::committee::StorageCandidate> = epoch_st
-                .providers
-                .values()
-                .map(|p| crate::committee::StorageCandidate {
-                    validator: p.address,
-                    operator_id: p.operator_id,
-                    verified_active_sectors: counts.get(&p.provider_id).copied().unwrap_or(0),
-                    equivocated: p.equivocated,
-                })
-                .collect();
-            let selected = crate::committee::select_weighted_committee(
-                epoch_st.last_settled_epoch,
-                &candidates,
-                &[],
-                &active,
-            );
+            let selected = node_c.selected_weighted_committee();
+            let total_w = selected.total_weight;
+            let quorum_w = if total_w == 0 {
+                0
+            } else {
+                (total_w.saturating_mul(2) / 3).saturating_add(1)
+            };
+            let max_validator_weight_bps: u128 = if total_w == 0 {
+                0
+            } else {
+                selected
+                    .seats
+                    .iter()
+                    .map(|s| (u128::from(s.weight).saturating_mul(10_000)) / total_w)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let next_proposer = if params.enable_weighted_bft_committee() && !selected.frozen_fallback {
+                crate::committee::weighted_deterministic_proposer(
+                    &selected.seats,
+                    height.saturating_add(1),
+                    0,
+                )
+            } else {
+                crate::bft::deterministic_proposer(&active, height.saturating_add(1), 0)
+            }
+            .map(|a| a.to_bech32m());
             Ok(json!({
                 "chain_id": node_c.chain_id(),
                 "height": height,
                 "protocol_version": params.protocol_version,
-                "allow_weighted_bft_committee": params.allow_weighted_bft_committee,
+                "allow_weighted_bft_committee": params.enable_weighted_bft_committee(),
                 "frozen_fallback": selected.frozen_fallback,
                 "epoch": selected.epoch,
+                "max_seats": crate::committee::MAX_COMMITTEE_SEATS,
                 "seat_count": selected.seats.len(),
-                "total_weight": selected.total_weight.to_string(),
+                "total_weight": total_w.to_string(),
+                "quorum_weight": quorum_w.to_string(),
+                "quorum_rule": "signed_weight * 3 > total_weight * 2",
+                "max_validator_weight_bps": max_validator_weight_bps as u64,
+                "next_proposer": next_proposer,
                 "committee_root": hex::encode(selected.committee_root),
-                "seats": selected.seats.iter().map(|s| json!({
-                    "validator": s.validator.to_bech32m(),
-                    "operator_id": hex::encode(s.operator_id),
-                    "weight": s.weight,
-                })).collect::<Vec<_>>(),
+                "seats": selected.seats.iter().map(|s| {
+                    let bps = if total_w == 0 {
+                        0
+                    } else {
+                        ((u128::from(s.weight).saturating_mul(10_000)) / total_w) as u64
+                    };
+                    json!({
+                        "validator": s.validator.to_bech32m(),
+                        "operator_id": hex::encode(s.operator_id),
+                        "weight": s.weight,
+                        "weight_bps": bps,
+                    })
+                }).collect::<Vec<_>>(),
             }))
         })
         .await

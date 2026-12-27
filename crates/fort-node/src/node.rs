@@ -257,6 +257,7 @@ pub struct FortNode {
     events_tx: tokio::sync::broadcast::Sender<BlockEvent>,
     finality_tx: tokio::sync::broadcast::Sender<FinalityCertificate>,
     pending_tx_tx: tokio::sync::broadcast::Sender<[u8; 32]>,
+    bft_stats: Arc<std::sync::OnceLock<Arc<crate::bft_engine::BftRuntimeStats>>>,
 }
 
 impl FortNode {
@@ -366,7 +367,60 @@ impl FortNode {
             events_tx: tokio::sync::broadcast::channel(128).0,
             finality_tx: tokio::sync::broadcast::channel(128).0,
             pending_tx_tx: tokio::sync::broadcast::channel(512).0,
+            bft_stats: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    pub fn attach_bft_stats(&self, stats: Arc<crate::bft_engine::BftRuntimeStats>) {
+        let _ = self.bft_stats.set(stats);
+    }
+
+    pub fn bft_stats(&self) -> Option<&Arc<crate::bft_engine::BftRuntimeStats>> {
+        self.bft_stats.get()
+    }
+
+    /// Evaluates the deterministic V13 `FIP-109` 100-seat weighted BFT committee from durable
+    /// `EpochEngine` state, falling back cleanly to the equal-weight active bootstrap roster
+    /// whenever fewer than `MIN_OPERATORS_FOR_WEIGHTED_CAP` (`10`) storage operators are active.
+    pub fn selected_weighted_committee(&self) -> crate::committee::SelectedCommittee {
+        let active = self.active_committee();
+        let epoch_eng = crate::epoch::EpochEngine::new(
+            self.provider.clone(),
+            crate::epoch::EpochConfig {
+                chain_id: self.config.chain_id,
+                ..Default::default()
+            },
+        );
+        let epoch_st = epoch_eng.load_state().unwrap_or_default();
+        let counts = epoch_st.active_sector_counts_by_provider();
+        let candidates: Vec<crate::committee::StorageCandidate> = epoch_st
+            .providers
+            .values()
+            .map(|p| crate::committee::StorageCandidate {
+                validator: p.address,
+                operator_id: p.operator_id,
+                verified_active_sectors: counts.get(&p.provider_id).copied().unwrap_or(0),
+                equivocated: p.equivocated,
+            })
+            .collect();
+        crate::committee::select_weighted_committee(
+            epoch_st.last_settled_epoch,
+            &candidates,
+            &[],
+            &active,
+        )
+    }
+
+    /// Returns `(quorum_weight, total_weight)` satisfying exact integer `signed_weight * 3 > total_weight * 2`.
+    pub fn weighted_quorum_threshold(&self) -> (u128, u128) {
+        let sel = self.selected_weighted_committee();
+        let total = sel.total_weight;
+        let quorum = if total == 0 {
+            0
+        } else {
+            (total.saturating_mul(2) / 3).saturating_add(1)
+        };
+        (quorum, total)
     }
 
     pub fn allow_shielded(&self) -> bool {

@@ -1347,6 +1347,36 @@ impl BftEngine {
         Ok(())
     }
 
+    fn verify_qc_for_height(&self, qc: &QuorumCertificate, committee: &[Address]) -> bool {
+        if self
+            .node
+            .active_protocol_params(self.height)
+            .enable_weighted_bft_committee()
+        {
+            let seats = self.node.selected_weighted_committee().seats;
+            qc.verify_weighted(self.node.chain_id(), self.node.genesis_hash(), &seats)
+                .is_ok()
+        } else {
+            qc.verify(self.node.chain_id(), self.node.genesis_hash(), committee)
+                .is_ok()
+        }
+    }
+
+    fn verify_tc_for_height(&self, tc: &TimeoutCertificate, committee: &[Address]) -> bool {
+        if self
+            .node
+            .active_protocol_params(self.height)
+            .enable_weighted_bft_committee()
+        {
+            let seats = self.node.selected_weighted_committee().seats;
+            tc.verify_weighted(self.node.chain_id(), self.node.genesis_hash(), &seats)
+                .is_ok()
+        } else {
+            tc.verify(self.node.chain_id(), self.node.genesis_hash(), committee)
+                .is_ok()
+        }
+    }
+
     fn handle_vote(&mut self, vote: BftVote, out: &mut Vec<BftOutboundMsg>) -> Result<()> {
         if vote.height != self.height {
             return Ok(());
@@ -1418,10 +1448,7 @@ impl BftEngine {
                     round: r,
                     votes,
                 };
-                if tc
-                    .verify(self.node.chain_id(), self.node.genesis_hash(), &committee)
-                    .is_ok()
-                {
+                if self.verify_tc_for_height(&tc, &committee) {
                     self.pool.emitted_tcs.insert(r);
                     out.push(BftOutboundMsg::TimeoutCert(tc.clone()));
                     if let Some(next_r) = r.checked_add(1) {
@@ -1474,10 +1501,7 @@ impl BftEngine {
         if bucket.len() >= threshold && !self.pool.emitted_qcs.contains(&bucket_key) {
             let votes: Vec<BftVote> = bucket.values().cloned().collect();
             if let Ok(qc) = QuorumCertificate::from_votes(&votes) {
-                if qc
-                    .verify(self.node.chain_id(), self.node.genesis_hash(), &committee)
-                    .is_ok()
-                {
+                if self.verify_qc_for_height(&qc, &committee) {
                     self.pool.emitted_qcs.insert(bucket_key);
                     out.push(BftOutboundMsg::Qc(qc.clone()));
                     self.process_verified_qc_sync(qc, out)?;
@@ -1643,10 +1667,7 @@ impl BftEngine {
             return Ok(());
         }
         let committee = self.node.active_committee();
-        if qc
-            .verify(self.node.chain_id(), self.node.genesis_hash(), &committee)
-            .is_err()
-        {
+        if !self.verify_qc_for_height(&qc, &committee) {
             return Ok(());
         }
         if qc.vote_type == BftVoteType::Commit {
@@ -1676,10 +1697,7 @@ impl BftEngine {
             return Ok(());
         }
         let committee = self.node.active_committee();
-        if tc
-            .verify(self.node.chain_id(), self.node.genesis_hash(), &committee)
-            .is_ok()
-        {
+        if self.verify_tc_for_height(&tc, &committee) {
             if let Some(next_r) = tc.round.checked_add(1) {
                 if next_r > self.round {
                     self.advance_round(next_r, Some(tc))?;
@@ -1702,10 +1720,7 @@ impl BftEngine {
                     if *vt == BftVoteType::Commit && map.len() >= threshold {
                         let votes: Vec<BftVote> = map.values().cloned().collect();
                         if let Ok(qc) = QuorumCertificate::from_votes(&votes) {
-                            if qc
-                                .verify(self.node.chain_id(), self.node.genesis_hash(), &committee)
-                                .is_ok()
-                            {
+                            if self.verify_qc_for_height(&qc, &committee) {
                                 return Some(qc);
                             }
                         }
