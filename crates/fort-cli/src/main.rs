@@ -925,8 +925,8 @@ async fn async_main() -> Result<()> {
         } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
             let raw = std::fs::read(&contract)?;
-            // Pre-validate locally via FortVm integer-only gate before paying gas!
-            let vm = FortVm::with_defaults()?;
+            // Pre-validate locally via FortVm integer-only gate (Protocol V13 feature set) before paying gas!
+            let vm = FortVm::with_v13_defaults()?;
             let prepared = vm.prepare_contract(&raw)?;
             println!(
                 "Validated integer-only contract (code_hash={})",

@@ -1669,10 +1669,11 @@ fn lower_custom_errors_in_stmts(
                         args.len()
                     );
                 }
-                for a in args {
-                    out.push(Stmt::ExprStmt(a));
+                if args.is_empty() {
+                    out.push(Stmt::Revert { reason: name });
+                } else {
+                    out.push(Stmt::RevertCustom { name, args });
                 }
-                out.push(Stmt::Revert { reason: name });
             }
             Stmt::If {
                 cond,
@@ -2403,6 +2404,10 @@ fn lower_struct_and_array_stmts(
                 let LValue::Var(arr_name) = *base else { unreachable!() };
                 rewrite_struct_array_expr(&mut index, specials, structs, local_structs)?;
                 rewrite_struct_array_expr(&mut value, specials, structs, local_structs)?;
+                let index = Expr::Call {
+                    callee: "uint256".into(),
+                    args: vec![index],
+                };
                 let (data_id, bound_expr) = match specials.get(&arr_name).unwrap() {
                     StorageSpecial::DynArray => (
                         format!("__arrdata_{arr_name}"),
@@ -2743,9 +2748,19 @@ fn rewrite_lvalue(
                 match specials.get(name) {
                     Some(StorageSpecial::DynArray) => {
                         *base = Box::new(LValue::Var(format!("__arrdata_{name}")));
+                        let prev = std::mem::replace(index, Expr::IntLit("0".into()));
+                        *index = Expr::Call {
+                            callee: "uint256".into(),
+                            args: vec![prev],
+                        };
                     }
                     Some(StorageSpecial::FixedArray(_)) => {
                         *base = Box::new(LValue::Var(format!("__farr_{name}")));
+                        let prev = std::mem::replace(index, Expr::IntLit("0".into()));
+                        *index = Expr::Call {
+                            callee: "uint256".into(),
+                            args: vec![prev],
+                        };
                     }
                     _ => {}
                 }
@@ -2822,7 +2837,10 @@ fn rewrite_struct_array_expr(
                 // `[COMP-H03]` Route storage `T[]`/`T[N]` reads through bounds-checked internal helpers!
                 match specials.get(name) {
                     Some(StorageSpecial::DynArray) => {
-                        let idx = (**index).clone();
+                        let idx = Expr::Call {
+                            callee: "uint256".into(),
+                            args: vec![(**index).clone()],
+                        };
                         *e = Expr::Call {
                             callee: format!("__arr_get_{name}"),
                             args: vec![idx],
@@ -2830,7 +2848,10 @@ fn rewrite_struct_array_expr(
                         return Ok(());
                     }
                     Some(StorageSpecial::FixedArray(_)) => {
-                        let idx = (**index).clone();
+                        let idx = Expr::Call {
+                            callee: "uint256".into(),
+                            args: vec![(**index).clone()],
+                        };
                         *e = Expr::Call {
                             callee: format!("__farr_get_{name}"),
                             args: vec![idx],

@@ -802,6 +802,22 @@ impl<'a> Codegen<'a> {
     (local.get $p)
   )
 
+  ;; Reverse 32 bytes (big-endian bytes32 <-> little-endian uint256/int256 limbs)
+  (func $b32_rev (param $src i32) (result i32)
+    (local $dst i32) (local $i i32)
+    (local.set $dst (call $alloc (i32.const 32)))
+    (block $brk
+      (loop $lp
+        (br_if $brk (i32.ge_u (local.get $i) (i32.const 32)))
+        (i32.store8 (i32.add (local.get $dst) (local.get $i))
+          (i32.load8_u (i32.add (local.get $src) (i32.sub (i32.const 31) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $lp)
+      )
+    )
+    (local.get $dst)
+  )
+
   (func $u256_from_u64 (param $v i64) (result i32)
     (local $p i32)
     (local.set $p (call $b32_zero))
@@ -1366,6 +1382,87 @@ impl<'a> Codegen<'a> {
     (call $memcpy (i32.add (local.get $buf) (i32.const 4)) (local.get $p1) (local.get $l1))
     (call $memcpy (i32.add (i32.add (local.get $buf) (i32.const 4)) (local.get $l1)) (local.get $p2) (local.get $l2))
     (local.get $buf)
+  )
+
+  ;; Format unsigned i64 as ASCII decimal string [u32 len, digits...]
+  (func $fmt_u64_dec (param $v i64) (result i32)
+    (local $tmp i32) (local $n i32) (local $i i32) (local $out i32)
+    (local.set $tmp (call $alloc (i32.const 24)))
+    (if (i64.eqz (local.get $v))
+      (then
+        (i32.store8 (local.get $tmp) (i32.const 48))
+        (local.set $n (i32.const 1))
+      )
+      (else
+        (block $brk
+          (loop $lp
+            (br_if $brk (i64.eqz (local.get $v)))
+            (i32.store8 (i32.add (local.get $tmp) (local.get $n))
+              (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $v) (i64.const 10)))))
+            (local.set $v (i64.div_u (local.get $v) (i64.const 10)))
+            (local.set $n (i32.add (local.get $n) (i32.const 1)))
+            (br $lp)
+          )
+        )
+      )
+    )
+    (local.set $out (call $alloc (i32.add (i32.const 4) (local.get $n))))
+    (i32.store (local.get $out) (local.get $n))
+    (block $brk2
+      (loop $lp2
+        (br_if $brk2 (i32.ge_u (local.get $i) (local.get $n)))
+        (i32.store8 (i32.add (i32.add (local.get $out) (i32.const 4)) (local.get $i))
+          (i32.load8_u (i32.add (local.get $tmp) (i32.sub (i32.sub (local.get $n) (i32.const 1)) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $lp2)
+      )
+    )
+    (local.get $out)
+  )
+
+  ;; Format signed i64 as ASCII decimal string [u32 len, '-'?, digits...]
+  (func $fmt_i64_dec (param $v i64) (result i32)
+    (local $mag i64) (local $d i32) (local $dl i32) (local $out i32)
+    (if (i64.ge_s (local.get $v) (i64.const 0))
+      (then (return (call $fmt_u64_dec (local.get $v)))))
+    (local.set $mag (i64.sub (i64.const 0) (local.get $v)))
+    (local.set $d (call $fmt_u64_dec (local.get $mag)))
+    (local.set $dl (i32.load (local.get $d)))
+    (local.set $out (call $alloc (i32.add (i32.const 5) (local.get $dl))))
+    (i32.store (local.get $out) (i32.add (i32.const 1) (local.get $dl)))
+    (i32.store8 (i32.add (local.get $out) (i32.const 4)) (i32.const 45))
+    (call $memcpy (i32.add (local.get $out) (i32.const 5)) (i32.add (local.get $d) (i32.const 4)) (local.get $dl))
+    (local.get $out)
+  )
+
+  ;; Format raw bytes (p, l) as "0x..." lowercase hex string [u32 len, ascii...]
+  (func $fmt_hex (param $p i32) (param $l i32) (result i32)
+    (local $out i32) (local $i i32) (local $b i32) (local $hi i32) (local $lo i32) (local $dst i32)
+    (local.set $out (call $alloc (i32.add (i32.const 6) (i32.mul (local.get $l) (i32.const 2)))))
+    (i32.store (local.get $out) (i32.add (i32.const 2) (i32.mul (local.get $l) (i32.const 2))))
+    (i32.store8 (i32.add (local.get $out) (i32.const 4)) (i32.const 48))
+    (i32.store8 (i32.add (local.get $out) (i32.const 5)) (i32.const 120))
+    (block $brk
+      (loop $lp
+        (br_if $brk (i32.ge_u (local.get $i) (local.get $l)))
+        (local.set $b (i32.load8_u (i32.add (local.get $p) (local.get $i))))
+        (local.set $hi (i32.shr_u (local.get $b) (i32.const 4)))
+        (local.set $lo (i32.and (local.get $b) (i32.const 15)))
+        (local.set $dst (i32.add (i32.add (local.get $out) (i32.const 6)) (i32.mul (local.get $i) (i32.const 2))))
+        (i32.store8 (local.get $dst) (select (i32.add (i32.const 48) (local.get $hi)) (i32.add (i32.const 87) (local.get $hi)) (i32.lt_u (local.get $hi) (i32.const 10))))
+        (i32.store8 offset=1 (local.get $dst) (select (i32.add (i32.const 48) (local.get $lo)) (i32.add (i32.const 87) (local.get $lo)) (i32.lt_u (local.get $lo) (i32.const 10))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $lp)
+      )
+    )
+    (local.get $out)
+  )
+
+  ;; Format little-endian 256-bit unsigned integer: decimal if < 2^64, else 0x big-endian hex
+  (func $fmt_u256 (param $p i32) (result i32)
+    (if (i64.eqz (i64.or (i64.load offset=8 (local.get $p)) (i64.or (i64.load offset=16 (local.get $p)) (i64.load offset=24 (local.get $p)))))
+      (then (return (call $fmt_u64_dec (i64.load (local.get $p))))))
+    (call $fmt_hex (call $b32_rev (local.get $p)) (i32.const 32))
   )
 
 {storage_helpers}  ;; SHA3-256 helper over raw (ptr, len) -> 32-byte heap ptr
@@ -2630,10 +2727,110 @@ impl<'a> Codegen<'a> {
                 out.push_str("      )\n    )\n");
                 Ok(())
             }
-            Stmt::RevertCustom { name, .. } => {
-                // Fallback if not lowered by preprocess
-                let (rp, rl) = self.intern_str(name);
-                let _ = writeln!(out, "    (call $set_revert (i32.const {rp}) (i32.const {rl}))");
+            Stmt::RevertCustom { name, args } => {
+                if args.is_empty() {
+                    let (rp, rl) = self.intern_str(name);
+                    let _ = writeln!(out, "    (call $set_revert (i32.const {rp}) (i32.const {rl}))");
+                } else {
+                    let open_s = format!("{name}(");
+                    let (op_p, op_l) = self.intern_str(&open_s);
+                    let (sep_p, sep_l) = self.intern_str(", ");
+                    let (cl_p, cl_l) = self.intern_str(")");
+                    let (tr_p, tr_l) = self.intern_str("true");
+                    let (fa_p, fa_l) = self.intern_str("false");
+                    let rbuf = self.alloc_extra_local("rcbuf", "i32");
+                    let rarg = self.alloc_extra_local("rcarg", "i32");
+                    let _ = writeln!(
+                        out,
+                        "    (local.set {rbuf} (call $str_from_raw (i32.const {op_p}) (i32.const {op_l})))"
+                    );
+                    for (idx, arg) in args.iter().enumerate() {
+                        if idx > 0 {
+                            let _ = writeln!(
+                                out,
+                                "    (local.set {rbuf} (call $key_concat (i32.add (local.get {rbuf}) (i32.const 4)) (i32.load (local.get {rbuf})) (i32.const {sep_p}) (i32.const {sep_l})))"
+                            );
+                        }
+                        let aty = self.emit_expr(out, arg, locals, None)?;
+                        self.emit_revert_guard(out, ret_ty);
+                        match aty {
+                            Type::Bool => {
+                                let _ = writeln!(
+                                    out,
+                                    "    (if (result i32) (i64.ne (i64.const 0))\n      (then (call $str_from_raw (i32.const {tr_p}) (i32.const {tr_l})))\n      (else (call $str_from_raw (i32.const {fa_p}) (i32.const {fa_l}))))\n    (local.set {rarg})"
+                                );
+                            }
+                            Type::Uint(8 | 16 | 32 | 64) => {
+                                let _ = writeln!(out, "    (local.set {rarg} (call $fmt_u64_dec))");
+                            }
+                            Type::Int(8 | 16 | 32 | 64) => {
+                                let _ = writeln!(out, "    (local.set {rarg} (call $fmt_i64_dec))");
+                            }
+                            Type::Bytes4 | Type::FixedBytes(1..=8) => {
+                                let n = match aty {
+                                    Type::Bytes4 => 4usize,
+                                    Type::FixedBytes(k) => k as usize,
+                                    _ => unreachable!(),
+                                };
+                                let vloc = self.alloc_extra_local("rcfb", "i64");
+                                let ploc = self.alloc_extra_local("rcfp", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {vloc})\n    (local.set {ploc} (call $alloc (i32.const {n})))"
+                                );
+                                for bi in 0..n {
+                                    let sh = (n - 1 - bi) * 8;
+                                    let _ = writeln!(
+                                        out,
+                                        "    (i32.store8 offset={bi} (local.get {ploc}) (i32.wrap_i64 (i64.shr_u (local.get {vloc}) (i64.const {sh}))))"
+                                    );
+                                }
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {rarg} (call $fmt_hex (local.get {ploc}) (i32.const {n})))"
+                                );
+                            }
+                            Type::Uint(128 | 256) | Type::Int(128 | 256) => {
+                                let _ = writeln!(out, "    (local.set {rarg} (call $fmt_u256))");
+                            }
+                            Type::Bytes32 | Type::Tag32 | Type::ContractRef(_) => {
+                                let ploc = self.alloc_extra_local("rcb32", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {ploc})\n    (local.set {rarg} (call $fmt_hex (local.get {ploc}) (i32.const 32)))"
+                                );
+                            }
+                            Type::FixedBytes(n) => {
+                                let ploc = self.alloc_extra_local("rcfbn", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {ploc})\n    (local.set {rarg} (call $fmt_hex (local.get {ploc}) (i32.const {n})))"
+                                );
+                            }
+                            Type::String => {
+                                let _ = writeln!(out, "    (local.set {rarg})");
+                            }
+                            Type::Bytes => {
+                                let ploc = self.alloc_extra_local("rcby", "i32");
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {ploc})\n    (local.set {rarg} (call $fmt_hex (i32.add (local.get {ploc}) (i32.const 4)) (i32.load (local.get {ploc}))))"
+                                );
+                            }
+                            _ => {
+                                let _ = writeln!(out, "    (drop)\n    (local.set {rarg} (call $str_from_raw (i32.const 0) (i32.const 0)))");
+                            }
+                        }
+                        let _ = writeln!(
+                            out,
+                            "    (local.set {rbuf} (call $key_concat (i32.add (local.get {rbuf}) (i32.const 4)) (i32.load (local.get {rbuf})) (i32.add (local.get {rarg}) (i32.const 4)) (i32.load (local.get {rarg}))))"
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "    (local.set {rbuf} (call $key_concat (i32.add (local.get {rbuf}) (i32.const 4)) (i32.load (local.get {rbuf})) (i32.const {cl_p}) (i32.const {cl_l})))\n    (call $set_revert (i32.add (local.get {rbuf}) (i32.const 4)) (i32.load (local.get {rbuf})))"
+                    );
+                }
                 if let Some(rt) = ret_ty {
                     self.emit_default_val(out, rt);
                     out.push_str("\n    (return)\n");
@@ -3117,6 +3314,89 @@ impl<'a> Codegen<'a> {
         if from == to {
             return Ok(());
         }
+        // Helper for fixed-bytes byte width (`bytes1`..`bytes32`).
+        let fixed_bytes_len = |t: &Type| -> Option<u8> {
+            match t {
+                Type::Bytes4 => Some(4),
+                Type::Bytes32 => Some(32),
+                Type::FixedBytes(n) => Some(*n),
+                _ => None,
+            }
+        };
+        // `[F2]` Solidity-compatible fixed-bytes conversions (big-endian, left-aligned):
+        // 1. `bytesN(bytesM)` between scalar fixed-bytes (`1..=8`): left-aligned truncate (`shr_u`) or right-zero-pad (`shl`).
+        if let (Some(fn_), Some(tn)) = (fixed_bytes_len(from), fixed_bytes_len(to)) {
+            if fn_ <= 8 && tn <= 8 {
+                if tn < fn_ {
+                    let sh = (fn_ - tn) as u32 * 8;
+                    let _ = writeln!(out, "    (i64.const {sh})\n    (i64.shr_u)");
+                } else if tn > fn_ {
+                    let sh = (tn - fn_) as u32 * 8;
+                    let _ = writeln!(out, "    (i64.const {sh})\n    (i64.shl)");
+                }
+                return Ok(());
+            }
+            // 2. Wide fixed-bytes (`bytes9..bytes32`) -> scalar fixed-bytes (`bytes1..bytes8`):
+            //    left-truncate top `tn` bytes in big-endian byte order!
+            if fn_ > 8 && tn <= 8 {
+                let p = self.alloc_extra_local("fbp", "i32");
+                let acc = self.alloc_extra_local("fba", "i64");
+                let _ = writeln!(out, "    (local.set {p})\n    (local.set {acc} (i64.const 0))");
+                for i in 0..(tn as usize) {
+                    let sh = ((tn as usize) - 1 - i) * 8;
+                    let _ = writeln!(
+                        out,
+                        "    (local.set {acc} (i64.or (local.get {acc}) (i64.shl (i64.load8_u offset={i} (local.get {p})) (i64.const {sh}))))"
+                    );
+                }
+                let _ = writeln!(out, "    (local.get {acc})");
+                return Ok(());
+            }
+            // 3. Scalar fixed-bytes (`bytes1..bytes8`) -> wide fixed-bytes (`bytes9..bytes32`):
+            //    store `fn_` big-endian bytes at offsets `0..fn_` of a zeroed 32-byte buffer (right-zero-padded).
+            if fn_ <= 8 && tn > 8 {
+                let v = self.alloc_extra_local("fbv", "i64");
+                let dst = self.alloc_extra_local("fbd", "i32");
+                let _ = writeln!(out, "    (local.set {v})\n    (local.set {dst} (call $b32_zero))");
+                for i in 0..(fn_ as usize) {
+                    let sh = ((fn_ as usize) - 1 - i) * 8;
+                    let _ = writeln!(
+                        out,
+                        "    (i32.store8 offset={i} (local.get {dst}) (i32.wrap_i64 (i64.shr_u (local.get {v}) (i64.const {sh}))))"
+                    );
+                }
+                let _ = writeln!(out, "    (local.get {dst})");
+                return Ok(());
+            }
+            // 4. Wide fixed-bytes -> wide fixed-bytes (`bytes9..bytes32`): copy `min(fn_, tn)` prefix bytes, zero-pad tail.
+            let src = self.alloc_extra_local("fbs", "i32");
+            let dst = self.alloc_extra_local("fbd", "i32");
+            let copy_len = fn_.min(tn);
+            let _ = writeln!(
+                out,
+                "    (local.set {src})\n    (local.set {dst} (call $b32_zero))\n    (call $memcpy (local.get {dst}) (local.get {src}) (i32.const {copy_len}))\n    (local.get {dst})"
+            );
+            return Ok(());
+        }
+        // `[F2]` `bytes32` / `tag32` -> `bytes1..bytes8` / `bytes4` when `from` is `Tag32` / `ContractRef`:
+        if matches!(from, Type::Tag32 | Type::ContractRef(_)) {
+            if let Some(tn) = fixed_bytes_len(to) {
+                if tn <= 8 {
+                    let p = self.alloc_extra_local("fbp", "i32");
+                    let acc = self.alloc_extra_local("fba", "i64");
+                    let _ = writeln!(out, "    (local.set {p})\n    (local.set {acc} (i64.const 0))");
+                    for i in 0..(tn as usize) {
+                        let sh = ((tn as usize) - 1 - i) * 8;
+                        let _ = writeln!(
+                            out,
+                            "    (local.set {acc} (i64.or (local.get {acc}) (i64.shl (i64.load8_u offset={i} (local.get {p})) (i64.const {sh}))))"
+                        );
+                    }
+                    let _ = writeln!(out, "    (local.get {acc})");
+                    return Ok(());
+                }
+            }
+        }
         // [FORC-01] Checked range & sign bounds on ALL narrowing / sign-changing scalar coercions!
         if from.is_scalar_int() && to.is_scalar_int() {
             match (from.is_signed(), to.is_signed()) {
@@ -3393,12 +3673,10 @@ impl<'a> Codegen<'a> {
                             return Ok(Type::Bool);
                         }
                         ("msg", "data") => {
-                            self.check_can_read_state("msg.data")?;
                             out.push_str("    (call $str_from_raw (global.get $call_ptr) (global.get $call_len))\n");
                             return Ok(Type::Bytes);
                         }
                         ("msg", "sig") => {
-                            self.check_can_read_state("msg.sig")?;
                             out.push_str("    (if (result i64) (i32.ge_u (global.get $call_len) (i32.const 4))\n      (then (i64.extend_i32_u (i32.or (i32.shl (i32.load8_u (global.get $call_ptr)) (i32.const 24)) (i32.or (i32.shl (i32.load8_u offset=1 (global.get $call_ptr)) (i32.const 16)) (i32.or (i32.shl (i32.load8_u offset=2 (global.get $call_ptr)) (i32.const 8)) (i32.load8_u offset=3 (global.get $call_ptr)))))))\n      (else (i64.const 0)))\n");
                             return Ok(Type::Bytes4);
                         }
@@ -3556,6 +3834,10 @@ impl<'a> Codegen<'a> {
                             return Ok(ret_ty);
                         }
                         let ety = self.emit_expr(out, &args[0], locals, None)?;
+                        if callee == "bytes32" && matches!(ety, Type::FixedBytes(_) | Type::Bytes4) {
+                            self.emit_coerce(out, &ety, &Type::Bytes32)?;
+                            return Ok(ret_ty);
+                        }
                         match ety {
                             Type::Tag32
                             | Type::Bytes32

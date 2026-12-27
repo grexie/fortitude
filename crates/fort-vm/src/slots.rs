@@ -8,7 +8,34 @@ use std::collections::BTreeMap;
 use wasmtime::{component::Linker, StoreContextMut};
 
 pub const INTERFACE: &str = "solid:chain-state/slots@0.1.0";
+/// Two-byte zero prefix identifying a child-contract event envelope `[0x00, 0x00] || emitter[32] || record`.
+/// Backwards-compatible with all legacy/top-level Forlica events, whose `u16_le(name_len)` is always `1..=128`.
+pub const CHILD_EVENT_MAGIC: [u8; 2] = [0x00, 0x00];
 pub type Word = [u8; 32];
+
+/// Unwraps a child-contract event envelope if present, returning `(Some(emitter), inner_record)`,
+/// or `(None, raw)` for top-level / delegate-call events emitted by the transaction target itself.
+pub fn unwrap_event_emitter(raw: &[u8]) -> (Option<Address>, &[u8]) {
+    if raw.len() >= 34 && raw[0] == CHILD_EVENT_MAGIC[0] && raw[1] == CHILD_EVENT_MAGIC[1] {
+        let mut addr = [0u8; 32];
+        addr.copy_from_slice(&raw[2..34]);
+        (Some(Address(addr)), &raw[34..])
+    } else {
+        (None, raw)
+    }
+}
+
+/// Wraps `record` with `[0x00, 0x00] || emitter[32]` unless already wrapped by a deeper child frame.
+pub fn wrap_child_event(emitter: Address, record: Vec<u8>) -> Vec<u8> {
+    if record.len() >= 34 && record[0] == CHILD_EVENT_MAGIC[0] && record[1] == CHILD_EVENT_MAGIC[1] {
+        return record;
+    }
+    let mut wrapped = Vec::with_capacity(2 + 32 + record.len());
+    wrapped.extend_from_slice(&CHILD_EVENT_MAGIC);
+    wrapped.extend_from_slice(emitter.as_bytes());
+    wrapped.extend_from_slice(&record);
+    wrapped
+}
 const ZERO: Word = [0; 32];
 const COLD: u64 = 2100;
 const WARM: u64 = 100;
@@ -32,22 +59,35 @@ pub(crate) struct Journal {
     // with atomic savepoint rollback on child revert.
     original: BTreeMap<(Address, Word), Word>,
     credits: i64,
+    root_contract: Option<Address>,
     pub(crate) events: Vec<Vec<u8>>,
     event_bytes: usize,
 }
 
 impl Journal {
+    pub(crate) fn with_root(root: Address) -> Self {
+        Self {
+            root_contract: Some(root),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn refund(&self, gross: u64) -> u64 {
         (self.credits.max(0) as u64).min(gross / 5)
     }
 
-    pub(crate) fn merge_child_events(&mut self, child_events: Vec<Vec<u8>>) {
+    pub(crate) fn merge_child_events_from(&mut self, child_addr: Address, child_events: Vec<Vec<u8>>) {
         for ev in child_events {
-            if self.events.len() >= 64 || self.event_bytes.saturating_add(ev.len()) > 4096 {
+            let stored = if self.root_contract.is_some_and(|root| root != child_addr) {
+                wrap_child_event(child_addr, ev)
+            } else {
+                ev
+            };
+            if self.events.len() >= 64 || self.event_bytes.saturating_add(stored.len()) > 4096 {
                 break;
             }
-            self.event_bytes += ev.len();
-            self.events.push(ev);
+            self.event_bytes += stored.len();
+            self.events.push(stored);
         }
     }
 }
@@ -207,15 +247,29 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
         "emit-event",
         |mut store, (record,): (Vec<u8>,)| -> wasmtime::Result<()> {
             consume_host_fuel(&mut store, 375 + 8 * record.len() as u64)?;
-            if call(&mut store)?.overlay.is_read_only() {
-                return Err(wasmtime::Error::msg("static-call: emit-event forbidden in read-only context"));
-            }
-            let j = journal(&mut store)?;
-            if record.is_empty() || j.events.len() >= 64 || record.len() > 4096 - j.event_bytes {
+            let emitter = {
+                let c = call(&mut store)?;
+                if c.overlay.is_read_only() {
+                    return Err(wasmtime::Error::msg(
+                        "static-call: emit-event forbidden in read-only context",
+                    ));
+                }
+                c.overlay.contract()
+            };
+            if record.is_empty() {
                 return Err(wasmtime::Error::msg("receipt event limit"));
             }
-            j.event_bytes += record.len();
-            j.events.push(record);
+            let j = journal(&mut store)?;
+            let stored = if j.root_contract.is_some_and(|root| root != emitter) {
+                wrap_child_event(emitter, record)
+            } else {
+                record
+            };
+            if j.events.len() >= 64 || stored.len() > 4096 - j.event_bytes {
+                return Err(wasmtime::Error::msg("receipt event limit"));
+            }
+            j.event_bytes += stored.len();
+            j.events.push(stored);
             Ok(())
         },
     )?;

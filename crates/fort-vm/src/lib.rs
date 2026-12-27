@@ -814,8 +814,9 @@ impl FortVm {
                     || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
                     || msg.contains("all fuel consumed")
                     || msg.contains("OutOfFuel");
+                let call_kind = if read_only { "static-call" } else { "call-contract" };
                 return Ok((
-                    Err(format!("call-contract trapped: {err}")),
+                    Err(format!("{call_kind} trapped: {err}")),
                     out_overlay,
                     out_journal,
                     fuel_used,
@@ -893,8 +894,9 @@ impl FortVm {
                     || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
                     || err.to_string().contains("all fuel consumed")
                     || err.to_string().contains("OutOfFuel");
+                let call_kind = if read_only { "static-call" } else { "call-contract" };
                 (
-                    Err(format!("call-contract trapped: {err:#}")),
+                    Err(format!("{call_kind} trapped: {err:#}")),
                     out_overlay,
                     out_journal,
                     fuel_used,
@@ -948,7 +950,7 @@ impl FortVm {
                     storage_mode: cached.storage_mode,
                 });
                 if self.slot_storage {
-                    state.insert_extension(slots::Journal::default());
+                    state.insert_extension(slots::Journal::with_root(child_addr));
                 }
             })
             .context("cloned init store init failed")?;
@@ -1089,7 +1091,7 @@ impl FortVm {
                     storage_mode,
                 });
                 if self.slot_storage {
-                    state.insert_extension(slots::Journal::default());
+                    state.insert_extension(slots::Journal::with_root(contract_addr));
                 }
             })
             .context("failed to build isolated chain store")?;

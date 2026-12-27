@@ -1067,7 +1067,7 @@ impl HostExtension for FortHostExtension {
                                 }
                                 if !child_events.is_empty() {
                                     if let Some(j) = store.data_mut().get_extension_mut::<slots::Journal>() {
-                                        j.merge_child_events(child_events);
+                                        j.merge_child_events_from(new_addr, child_events);
                                     }
                                 }
                                 Ok((Ok(new_addr.0.to_vec()),))
@@ -1217,7 +1217,7 @@ impl HostExtension for FortHostExtension {
                                 }
                                 if !child_events.is_empty() {
                                     if let Some(j) = store.data_mut().get_extension_mut::<slots::Journal>() {
-                                        j.merge_child_events(child_events);
+                                        j.merge_child_events_from(cloned_addr, child_events);
                                     }
                                 }
                                 Ok((Ok(out),))

@@ -991,23 +991,25 @@ fn decode_receipt_event(
     emitting_addr: Option<Address>,
     raw: &[u8],
 ) -> DecodedLog {
+    let (child_emitter, payload) = fort_vm::slots::unwrap_event_emitter(raw);
+    let effective_addr = child_emitter.or(emitting_addr);
     let mut event_name = None;
     let mut topic0 = None;
     let mut argc = None;
     let mut args_hex = None;
 
-    if raw.len() >= 3 {
-        let name_len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
-        if name_len >= 1 && name_len <= 128 && 3 + name_len <= raw.len() {
-            if let Ok(name) = std::str::from_utf8(&raw[2..2 + name_len]) {
+    if payload.len() >= 3 {
+        let name_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+        if name_len >= 1 && name_len <= 128 && 3 + name_len <= payload.len() {
+            if let Ok(name) = std::str::from_utf8(&payload[2..2 + name_len]) {
                 if name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.')
                 {
                     event_name = Some(name.to_string());
                     topic0 = Some(hex::encode(sha3_256(name.as_bytes())));
-                    argc = Some(raw[2 + name_len]);
-                    args_hex = Some(hex::encode(&raw[3 + name_len..]));
+                    argc = Some(payload[2 + name_len]);
+                    args_hex = Some(hex::encode(&payload[3 + name_len..]));
                 }
             }
         }
@@ -1020,13 +1022,13 @@ fn decode_receipt_event(
         tx_hash: tx_hash.to_string(),
         tx_index,
         log_index,
-        address: emitting_addr.map(|a| a.to_bech32m()),
-        address_hex: emitting_addr.map(|a| hex::encode(a.as_bytes())),
+        address: effective_addr.map(|a| a.to_bech32m()),
+        address_hex: effective_addr.map(|a| hex::encode(a.as_bytes())),
         event_name,
         topic0,
         argc,
         args_hex,
-        data_hex: hex::encode(raw),
+        data_hex: hex::encode(payload),
         removed: false,
     }
 }
@@ -1055,6 +1057,7 @@ fn collect_block_logs(block: &Block, filter: &LogFilter) -> Vec<DecodedLog> {
         let addr = emitting_address_for_tx(block, tx_idx, receipt);
         let tx_hash = hex::encode(receipt.tx_hash);
         for raw in &receipt.events {
+            let effective_addr = fort_vm::slots::unwrap_event_emitter(raw).0.or(addr);
             let decoded = decode_receipt_event(
                 block.header.height,
                 &block_hash,
@@ -1066,7 +1069,7 @@ fn collect_block_logs(block: &Block, filter: &LogFilter) -> Vec<DecodedLog> {
                 raw,
             );
             log_index = log_index.saturating_add(1);
-            if filter.matches(addr, &decoded) {
+            if filter.matches(effective_addr, &decoded) {
                 out.push(decoded);
             }
         }
@@ -5017,6 +5020,7 @@ async fn get_or_build_ws_block_fanout(
             let addr = emitting_address_for_tx(&blk, tx_idx, receipt);
             let tx_hash = hex::encode(receipt.tx_hash);
             for raw in &receipt.events {
+                let effective_addr = fort_vm::slots::unwrap_event_emitter(raw).0.or(addr);
                 let decoded = decode_receipt_event(
                     blk.header.height,
                     &block_hash,
@@ -5031,7 +5035,7 @@ async fn get_or_build_ws_block_fanout(
                 let log_json: Arc<str> = Arc::from(
                     serde_json::to_string(&decoded).unwrap_or_else(|_| "{}".to_string()),
                 );
-                logs.push((addr, decoded, log_json));
+                logs.push((effective_addr, decoded, log_json));
             }
         }
         Ok(Some(Arc::new(CachedBlockFanout {
