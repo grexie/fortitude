@@ -1873,6 +1873,23 @@ impl FortNode {
         Some((lowest, lowest_parent))
     }
 
+    /// Lowers `history_synced_floor` once reverse hash-chain verification has linked down to `floor`
+    /// (e.g. `0` after confirming existing local blocks link continuously to Block 1 -> genesis).
+    pub fn mark_history_synced_floor(&self, floor: u64) {
+        {
+            let mut hist = self.history.write().unwrap();
+            if hist.history_synced_floor == 0 || floor < hist.history_synced_floor {
+                hist.history_synced_floor = floor;
+            }
+        }
+        if let Ok(mut meta) = self.provider.get_chain_meta() {
+            if meta.history_synced_floor == 0 || floor < meta.history_synced_floor {
+                meta.history_synced_floor = floor;
+                let _ = self.provider.commit_chain_meta(meta);
+            }
+        }
+    }
+
     /// Cold-restores and verifies an entire contiguous chain of archived blocks (`1..=N`)
     /// from genesis, checking every proposer sig, parent link, protocol version, receipts root,
     /// and deterministic re-executed state root (`[P1-13]`).
@@ -2606,13 +2623,16 @@ impl FortNode {
         b_in.extend_from_slice(&index.to_le_bytes());
         let blinding = fort_crypto::sha3_256(&b_in);
 
+        let shared_secret = [0u8; 32];
+        let stealth_pk_hash =
+            fort_crypto::derive_stealth_pk_hash(&owner_spend_pk, &shared_secret, &blinding);
         let note = ShieldedNote {
             value: amount,
-            stealth_pk_hash: owner_spend_pk,
+            stealth_pk_hash,
             asset_id: NATIVE_FORT_ASSET_ID,
             blinding,
             memo: Vec::new(),
-            shared_secret: [0u8; 32],
+            shared_secret,
         };
         let cm = note.commitment();
         (note, master_seed, cm)

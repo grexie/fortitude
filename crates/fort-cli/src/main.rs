@@ -2319,7 +2319,7 @@ async fn async_main() -> Result<()> {
                                     .max()
                                     .unwrap_or(0);
                                 if peer_ahead >= local_h.saturating_add(64) {
-                                    if let Ok(m) = fort_node::sync_chunked_snapshot_from_p2p(
+                                    match fort_node::sync_chunked_snapshot_from_p2p(
                                         &n_c,
                                         &p_c,
                                         tv_snap,
@@ -2328,13 +2328,22 @@ async fn async_main() -> Result<()> {
                                     )
                                     .await
                                     {
-                                        tracing::info!(
-                                            height = m.height,
-                                            "Recovered lagged P2P follower via FORTSS01 snapshot"
-                                        );
-                                        n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
-                                        last_observed_cert_height = m.height;
-                                        stalled_ticks = 0;
+                                        Ok(m) => {
+                                            tracing::info!(
+                                                height = m.height,
+                                                "Recovered lagged P2P follower via FORTSS01 snapshot"
+                                            );
+                                            n_c.observe_bft_quorum(m.height, m.block_hash, m.roots, started);
+                                            last_observed_cert_height = m.height;
+                                            stalled_ticks = 0;
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                local_height = local_h,
+                                                peer_ahead = peer_ahead,
+                                                "Lagged P2P follower FORTSS01 recovery failed: {e}"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2344,7 +2353,8 @@ async fn async_main() -> Result<()> {
                                 && (tick_count % 20 == 0)
                                 && !backfill_in_flight.load(std::sync::atomic::Ordering::Acquire)
                             {
-                                if let Some(blk) = n_c.get_block(tip_h) {
+                                let bh_bf = n_c.last_block_hash();
+                                if bh_bf != [0u8; 32] {
                                     if backfill_in_flight
                                         .compare_exchange(
                                             false,
@@ -2357,12 +2367,33 @@ async fn async_main() -> Result<()> {
                                         let n_bf = n_c.clone();
                                         let p_bf = p_c.clone();
                                         let bf_flag = backfill_in_flight.clone();
-                                        let bh_bf = blk.header.block_hash();
+                                        tracing::info!(
+                                            tip = tip_h,
+                                            history_floor = n_bf.history_synced_floor(),
+                                            "Starting async P2P FORTAR01 history & certificate backfill to Block 1"
+                                        );
                                         tokio::spawn(async move {
-                                            let _ = fort_node::backfill_history_and_certs_from_p2p(
+                                            match fort_node::backfill_history_and_certs_from_p2p(
                                                 &n_bf, &p_bf, tip_h, bh_bf,
                                             )
-                                            .await;
+                                            .await
+                                            {
+                                                Ok((blks, certs)) => {
+                                                    tracing::info!(
+                                                        tip = tip_h,
+                                                        blocks_fetched = blks,
+                                                        certs_fetched = certs,
+                                                        history_complete = n_bf.is_history_complete(),
+                                                        "Resumed P2P FORTAR01 history & certificate backfill to Block 1"
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(
+                                                        tip = tip_h,
+                                                        "Resumed P2P FORTAR01 history backfill incomplete: {e}"
+                                                    );
+                                                }
+                                            }
                                             bf_flag.store(false, std::sync::atomic::Ordering::Release);
                                         });
                                     }

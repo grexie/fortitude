@@ -64,7 +64,7 @@ pub use pq::{
     BatchVerifyItem, ExpandedKemDecapsulator, KemKeypair, PqKeypair, SigAlg, FORT_SIG_CONTEXT,
 };
 pub use privacy::{
-    compute_note_commitment, compute_value_commitment, derive_spend_pk, hash_encrypted_notes,
+    compute_note_commitment, compute_value_commitment, derive_spend_pk, derive_stealth_pk_hash, hash_encrypted_notes,
     EncryptedNote, NoteMerklePath, NoteScanner, ShieldedNote, ShieldedPaymentAddress,
     ShieldedProof, ShieldedProofVerifier, ShieldedPublicInputs, ShieldedWallet, SpendWitness,
     StarkShieldedEngine, CANONICAL_MIN_OUTPUTS, CANONICAL_SHIELDED_INPUTS,

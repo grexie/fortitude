@@ -76,6 +76,14 @@ pub fn derive_spend_pk(spend_key: &[u8; 32]) -> [u8; 32] {
     derive_spend_pk_bytes(spend_key)
 }
 
+pub fn derive_stealth_pk_hash(
+    spend_pk: &[u8; 32],
+    shared_secret: &[u8; 32],
+    blinding: &[u8; 32],
+) -> [u8; 32] {
+    derive_stealth_pk_hash_bytes(spend_pk, shared_secret, blinding)
+}
+
 /// Complete post-quantum shielded wallet key material (kept strictly private on the user's device;
 /// zeroized automatically on drop).
 #[derive(Clone, Serialize, Deserialize)]

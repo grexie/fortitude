@@ -1056,13 +1056,52 @@ pub async fn backfill_history_and_certs_from_p2p(
     const BACKFILL_WAVE_SIZE: usize = 32;
     let mut cursor_h = tip_height;
     let mut expected_hash = tip_block_hash;
+    let mut fetched_blocks = 0usize;
 
     while cursor_h >= 1 {
+        // Fast-path: if `cursor_h` is already persisted locally and matches the verified reverse
+        // hash-chain link `expected_hash`, walk local history directly without redundant P2P
+        // requests or EFS SQLite re-writes!
+        let mut skipped_local = false;
+        while cursor_h >= 1 {
+            let Some(local_blk) = node.get_block(cursor_h) else {
+                break;
+            };
+            if local_blk.header.block_hash() != expected_hash {
+                break;
+            }
+            let parent = local_blk.header.parent_hash;
+            if cursor_h == 1 {
+                ensure!(
+                    parent == [0u8; 32] || parent == node.genesis_hash(),
+                    "height-1 local block parent_hash does not link to genesis"
+                );
+                node.mark_history_synced_floor(0);
+            }
+            expected_hash = parent;
+            cursor_h -= 1;
+            skipped_local = true;
+            if cursor_h % 256 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        if cursor_h == 0 {
+            break;
+        }
+        if skipped_local {
+            node.mark_history_synced_floor(cursor_h + 1);
+        }
+
         let wave_tip_hash = expected_hash;
         let mut wave: Vec<crate::types::Block> = Vec::with_capacity(BACKFILL_WAVE_SIZE);
         for _ in 0..BACKFILL_WAVE_SIZE {
             if cursor_h == 0 {
                 break;
+            }
+            if let Some(local_blk) = node.get_block(cursor_h) {
+                if local_blk.header.block_hash() == expected_hash {
+                    break;
+                }
             }
             let blk = p2p
                 .request_block_matching(cursor_h, Some(expected_hash))
@@ -1078,10 +1117,11 @@ pub async fn backfill_history_and_certs_from_p2p(
             cursor_h -= 1;
         }
         if wave.is_empty() {
-            break;
+            continue;
         }
         wave.reverse();
         let expected_lowest = wave.first().unwrap().header.height;
+        let wave_len = wave.len();
         let (lowest, lowest_parent) = node
             .import_verified_history_blocks(wave, wave_tip_hash)
             .ok_or_else(|| {
@@ -1091,6 +1131,7 @@ pub async fn backfill_history_and_certs_from_p2p(
             lowest == expected_lowest,
             "P2P backfilled wave truncated: imported down to {lowest}, expected {expected_lowest}"
         );
+        fetched_blocks += wave_len;
         if lowest == 1 {
             ensure!(
                 lowest_parent == [0u8; 32] || lowest_parent == node.genesis_hash(),
@@ -1098,7 +1139,7 @@ pub async fn backfill_history_and_certs_from_p2p(
             );
         }
     }
-    let imported_blocks = tip_height as usize;
+    let imported_blocks = fetched_blocks;
 
     let mut imported_certs = 0usize;
     for h in 1..=tip_height {
