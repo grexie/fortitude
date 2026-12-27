@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.7.6 Operator Image
+# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.0 Operator Image
 # Zero AWS/S3 dependency required (pure-Rust SigV4 built in for optional S3 archival; no awscli).
 
 ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm
@@ -31,6 +31,6 @@ USER 65532:65532
 VOLUME ["/data"]
 EXPOSE 8545 9090 9665 9100
 STOPSIGNAL SIGTERM
-HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=5 \
     CMD curl -fsS http://127.0.0.1:8545/healthz || curl -fsS http://127.0.0.1:9090/sync/healthz || curl -fsS http://127.0.0.1:9100/healthz || exit 1
 ENTRYPOINT ["/usr/local/bin/fort"]

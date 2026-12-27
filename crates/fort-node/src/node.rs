@@ -887,7 +887,22 @@ impl FortNode {
     }
 
     pub fn active_protocol_params(&self, height: u64) -> ProtocolParams {
-        let act = self.history.read().unwrap().activated_upgrades.clone();
+        let (latest_height, mut act, recent, votes) = {
+            let h = self.history.read().unwrap();
+            (
+                h.latest_height,
+                h.activated_upgrades.clone(),
+                h.recent_headers.iter().cloned().collect::<Vec<_>>(),
+                h.readiness_votes.clone(),
+            )
+        };
+        // Resolve pending signaling activations for upcoming block heights (`height > latest_height`)
+        // so BFT vote/timeout protocol-version filters (`bft_engine.rs`) agree 100% with
+        // `build_block_proposal`, `validate_block_proposal`, and `apply_delta_block` on the
+        // exact upgrade activation block!
+        if height > latest_height {
+            self.resolve_signaling_activations(height, &recent, &votes, &mut act);
+        }
         self.config
             .protocol_schedule
             .params_for_height_with_activations(height, &act)

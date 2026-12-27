@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Ultra-slim multi-stage build for Fortitude v0.7.0 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
+# Ultra-slim multi-stage build for Fortitude v0.8.0 ECS Fargate & standalone nodes (BFT validator & public RPC/faucet)
 # Pure-Rust HTTPS SigV4 replaces `awscli` completely (zero Python/CLI subprocess bloat).
 # Release CI MUST pass pinned immutable digests via --build-arg RUST_BUILDER_IMAGE=... and RUNTIME_BASE_IMAGE=... (`[NODE-M08]`).
 

@@ -358,9 +358,26 @@ def stop_instance(node: dict):
 
 def start_instance(node: dict):
     aws_cmd(["ec2", "start-instances", "--instance-ids", node["instance_id"]], region=node["region"])
+    # Refresh public IP after EC2 start (regional nodes without EIP get a new public IP)
+    for _ in range(20):
+        time.sleep(3)
+        try:
+            ip = aws_cmd([
+                "ec2", "describe-instances", "--instance-ids", node["instance_id"],
+                "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text",
+            ], region=node["region"])
+            if ip and ip != "None":
+                node["public_ip"] = ip
+                node["rpc_url"] = f"http://{ip}:8545"
+                break
+        except Exception:
+            pass
     with STATE_LOCK:
         STATS["chaos_instances_started"] += 1
-    log_event("chaos_start_instance", {"name": node["name"], "region": node["region"], "id": node["instance_id"]})
+    log_event("chaos_start_instance", {
+        "name": node["name"], "region": node["region"],
+        "id": node["instance_id"], "rpc_url": node["rpc_url"],
+    })
 
 
 def partition_region(topology: dict, region: str, isolate: bool):
@@ -368,24 +385,34 @@ def partition_region(topology: dict, region: str, isolate: bool):
     if not sg_id:
         return
     if isolate:
-        # Revoke P2P ingress (9665) temporarily to create clean network partition!
+        # Revoke P2P ingress (9665) & egress (9665) temporarily to create clean network partition!
         try:
             aws_cmd(["ec2", "revoke-security-group-ingress", "--group-id", sg_id,
                      "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
-            with STATE_LOCK:
-                STATS["chaos_partitions_injected"] += 1
-            log_event("chaos_partition_region", {"region": region, "sg_id": sg_id, "isolated": True})
         except Exception as e:
-            log_event("chaos_partition_warn", {"region": region, "error": str(e)})
+            log_event("chaos_partition_warn", {"region": region, "dir": "in", "error": str(e)})
+        try:
+            aws_cmd(["ec2", "revoke-security-group-egress", "--group-id", sg_id,
+                     "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
+        except Exception as e:
+            log_event("chaos_partition_warn", {"region": region, "dir": "out", "error": str(e)})
+        with STATE_LOCK:
+            STATS["chaos_partitions_injected"] += 1
+        log_event("chaos_partition_region", {"region": region, "sg_id": sg_id, "isolated": True})
     else:
         try:
             aws_cmd(["ec2", "authorize-security-group-ingress", "--group-id", sg_id,
                      "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
-            with STATE_LOCK:
-                STATS["chaos_partitions_healed"] += 1
-            log_event("chaos_partition_heal", {"region": region, "sg_id": sg_id, "isolated": False})
         except Exception as e:
-            log_event("chaos_partition_heal_warn", {"region": region, "error": str(e)})
+            log_event("chaos_partition_heal_warn", {"region": region, "dir": "in", "error": str(e)})
+        try:
+            aws_cmd(["ec2", "authorize-security-group-egress", "--group-id", sg_id,
+                     "--protocol", "tcp", "--port", "9665", "--cidr", "0.0.0.0/0"], region=region)
+        except Exception as e:
+            log_event("chaos_partition_heal_warn", {"region": region, "dir": "out", "error": str(e)})
+        with STATE_LOCK:
+            STATS["chaos_partitions_healed"] += 1
+        log_event("chaos_partition_heal", {"region": region, "sg_id": sg_id, "isolated": False})
 
 
 def teardown_all_instances(topology: dict):
@@ -399,6 +426,13 @@ def teardown_all_instances(topology: dict):
             log_event("teardown_region_terminated", {"region": region, "count": len(ids)})
         except Exception as e:
             log_event("teardown_region_error", {"region": region, "error": str(e)})
+    # Release any ephemeral Elastic IPs allocated for root validators in eu-west-1
+    for alloc_id in topology.get("root_eip_allocations", []):
+        try:
+            aws_cmd(["ec2", "release-address", "--allocation-id", alloc_id],
+                    region=topology.get("bot_region", "eu-west-1"))
+        except Exception as e:
+            log_event("teardown_eip_warn", {"alloc_id": alloc_id, "error": str(e)})
     # Terminate self (bot) last via OS shutdown with instance-initiated-shutdown-behavior=terminate!
     if topology.get("bot_instance_id"):
         try:
