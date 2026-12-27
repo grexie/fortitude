@@ -1893,7 +1893,7 @@ pub async fn bootstrap_from_quorum_with_archive(
     // Fetches `<= 8 MiB` pages sequentially, verifying & persisting each page cursor until
     // `node.latest_height() == winning_height` (never overflows the 16 MiB transport bound even
     // across 64+ blocks of 128 signed transfers!).
-    if local_height > 0 && winning_height - local_height <= 256 {
+    if local_height > 0 && winning_height - local_height <= 50_000 {
         for (peer_url, ckpt) in &agreeing_peers {
             let mut cursor = node.latest_height() + 1;
             let mut caught_up = false;

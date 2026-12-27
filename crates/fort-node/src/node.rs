@@ -725,7 +725,7 @@ impl FortNode {
                 && h.finalized_height.saturating_sub(*height) <= 2
                 && h.latest_height == h.finalized_height
                 && h.last_block_hash == h.finalized_block_hash);
-        if !(fresh_enough && tip_aligned && h.history_synced_floor <= 1) {
+        if !(fresh_enough && tip_aligned) {
             return None;
         }
         let tip_roots = if h.finalized_height == *height {
