@@ -3907,6 +3907,12 @@ fn write_chunked_epoch_levels(
 
 pub struct SqliteStateProvider {
     history_tier: Option<Arc<dyn HistoryTier>>,
+    /// Serializes all SQLite + RAM cache mutators so `commit_batch` can stage under a shared
+    /// `cache.inner.read()` lock and execute SQLite I/O + `fsync()` without holding
+    /// `cache.inner.write()` — keeping `/status`, `/prover/status`, `/supply`, and `fort_call`
+    /// sub-millisecond even during max-capacity block commits.
+    /// Strict lock hierarchy: `writer_lock` -> `cache.inner` -> `conn` (never reversed).
+    writer_lock: Mutex<()>,
     conn: Mutex<Connection>,
     cache: MemoryStateProvider,
     /// Bounded hot RAM cache of recent `block_hash -> height` mappings (`[RPC-02]`),
@@ -4267,6 +4273,7 @@ impl SqliteStateProvider {
         let leaf_count = leaves.len() as u64;
         let tree = NoteCommitmentTree::from_leaves_fast(leaves);
         let archived_root = tree.root();
+        let _writer = self.writer_lock.lock().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         let archived_epoch = guard.meta.note_tree_epoch;
         let mut next_meta = guard.meta.clone();
@@ -5342,6 +5349,7 @@ impl SqliteStateProvider {
 
         Ok(Self {
             history_tier: None,
+            writer_lock: Mutex::new(()),
             conn: Mutex::new(conn),
             cache,
             block_hash_cache: RwLock::new(BlockHashIndexCache::bounded(MAX_RAM_BLOCK_HASH_CACHE)),
@@ -5466,8 +5474,7 @@ impl StateProvider for SqliteStateProvider {
 
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
         let json = serde_json::to_string(&meta)?;
-        // `[VM-AUD-11]` Hold RAM cache write lock across SQLite commit (matching `commit_batch`).
-        let mut guard = self.cache.inner.write().unwrap();
+        let _writer = self.writer_lock.lock().unwrap();
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
@@ -5475,6 +5482,7 @@ impl StateProvider for SqliteStateProvider {
                 params![json],
             )?;
         }
+        let mut guard = self.cache.inner.write().unwrap();
         guard.meta = meta;
         Ok(())
     }
@@ -5610,6 +5618,7 @@ impl StateProvider for SqliteStateProvider {
 
     fn persist_finality_certificate(&self, height: u64, cert_json: &str) -> Result<()> {
         let height_i64 = i64::try_from(height)?;
+        let _writer = self.writer_lock.lock().unwrap();
         let inserted_new = {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
@@ -5657,6 +5666,7 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn repair_finality_row(&self, height: u64, old: &str, new: &str) -> Result<bool> {
+        let _writer = self.writer_lock.lock().unwrap();
         {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
@@ -5816,6 +5826,7 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn mark_signer_initialized(&self, chain_id: u64, validator: &Address) -> Result<()> {
+        let _writer = self.writer_lock.lock().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         if guard.initialized_signers.contains(&(chain_id, *validator)) {
             return Ok(());
@@ -5846,6 +5857,7 @@ impl StateProvider for SqliteStateProvider {
     ) -> Result<()> {
         let chain_id_i64 = i64::try_from(chain_id)?;
         let height_i64 = i64::try_from(height)?;
+        let _writer = self.writer_lock.lock().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         // Check existing local watermark BEFORE mutating disk or RAM (`[P0-02]`)!
         if let Some(existing_map) = guard.local_signer_watermarks.get(&(chain_id, *validator)) {
@@ -5949,8 +5961,7 @@ impl StateProvider for SqliteStateProvider {
 
     fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
         let json = serde_json::to_string(&budget)?;
-        // `[VM-AUD-11]` Hold RAM cache write lock across SQLite commit (matching `commit_batch`).
-        let mut guard = self.cache.inner.write().unwrap();
+        let _writer = self.writer_lock.lock().unwrap();
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
@@ -5958,6 +5969,7 @@ impl StateProvider for SqliteStateProvider {
                 params![budget.sponsor_id.as_slice(), json],
             )?;
         }
+        let mut guard = self.cache.inner.write().unwrap();
         guard.sponsor_budgets.insert(budget.sponsor_id, budget);
         Ok(())
     }
@@ -6137,6 +6149,7 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
+        let _writer = self.writer_lock.lock().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         let archived_epoch = guard.meta.note_tree_epoch;
         let archived_root = guard.note_tree.root();
@@ -6248,6 +6261,7 @@ impl StateProvider for SqliteStateProvider {
         let chain_id_i64 = i64::try_from(chain_id)?;
         let height_i64 = i64::try_from(height)?;
         let round_i64 = i64::from(round);
+        let _writer = self.writer_lock.lock().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         let key = (height, round, vote_type.to_string());
         if let Some(existing_map) = guard.local_bft_votes.get(&(chain_id, *validator)) {
@@ -6342,6 +6356,7 @@ impl StateProvider for SqliteStateProvider {
         lock: &BftLockState,
     ) -> Result<()> {
         let chain_id_i64 = i64::try_from(chain_id)?;
+        let _writer = self.writer_lock.lock().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         // [A-C02] Enforce monotonic lock transition at the storage layer BEFORE touching WAL or SQLite!
         validate_bft_lock_transition(guard.local_bft_locks.get(&(chain_id, *validator)), lock)?;
@@ -6405,76 +6420,88 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
-        // Hold write lock across SQLite durable commit, stage into candidate first so SQLite
-        // commits durably BEFORE mutating live RAM cache (`[P0-03]` crash-safe single transaction)!
-        // In the 99.99% non-rollover fast path we NEVER clone `notes` (250k+ structs), `note_tree`
-        // (16+ MiB), `nullifiers`, `code`, or `finality_certs`—updating them in place only after
-        // `tx.commit()?` succeeds.
-        let mut guard = self.cache.inner.write().unwrap();
-        let cap = guard
-            .note_tree_epoch_capacity
-            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
-        let will_rollover = !batch.new_notes.is_empty()
-            && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
-                || (guard.note_tree.len() as u64) >= cap);
-        let mut staged = MemoryStateInner {
-            accounts: guard.accounts.clone(),
-            // Roots depend on the tries. No staging pass reads the raw value map.
-            storage: BTreeMap::new(),
-            storage_tries: guard.storage_tries.clone(),
-            accounts_trie: guard.accounts_trie.clone(),
-            code: BTreeMap::new(),
-            nullifiers: BTreeSet::new(),
-            nullifier_trie: guard.nullifier_trie.clone(),
-            note_tree: if will_rollover {
-                guard.note_tree.clone()
-            } else {
-                NoteCommitmentTree::default()
-            },
-            notes: if will_rollover {
-                guard.notes.clone()
-            } else {
-                Vec::new()
-            },
-            historical_epoch_notes: BTreeMap::new(),
-            historical_epoch_trees: BTreeMap::new(),
-            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
-            sponsor_budgets: guard.sponsor_budgets.clone(),
-            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
-            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
-            custody_states: guard.custody_states.clone(),
-            custody_buckets: guard.custody_buckets.clone(),
-            custody_notes: guard.custody_notes.clone(),
-            spent_custody_notes: guard.spent_custody_notes.clone(),
-            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
-            known_note_roots: guard.known_note_roots.clone(),
-            note_root_history: guard.note_root_history.clone(),
-            roots: guard.roots,
-            meta: guard.meta.clone(),
-            finality_certs: BTreeMap::new(),
-            local_signer_watermarks: BTreeMap::new(),
-            signer_watermark_floors: BTreeMap::new(),
-            initialized_signers: BTreeSet::new(),
-            local_bft_votes: BTreeMap::new(),
-            local_bft_locks: BTreeMap::new(),
-            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
-            earliest_historical_state_height: guard.earliest_historical_state_height,
-            account_history: BTreeMap::new(),
-            storage_history: BTreeMap::new(),
-            custody_history: BTreeMap::new(),
-            custody_bucket_history: BTreeMap::new(),
+        // Serialize all mutators via `writer_lock` FIRST, then stage under a SHARED
+        // `cache.inner.read()` lock and drop it completely BEFORE SQLite I/O + `fsync()`!
+        // Crash-safety (`[P0-03]`) is strictly preserved because SQLite `tx.commit()?` completes
+        // before acquiring the brief `cache.inner.write()` lock for the fast in-memory swap, while
+        // concurrent RPC readers (`/status`, `/prover/status`, `/supply`, `fort_call`) NEVER stall
+        // behind multi-megabyte SQLite commits.
+        let _writer = self.writer_lock.lock().unwrap();
+        let (will_rollover, mut staged, applied, note_root_history_changed) = {
+            let guard = self.cache.inner.read().unwrap();
+            let cap = guard
+                .note_tree_epoch_capacity
+                .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+            let will_rollover = !batch.new_notes.is_empty()
+                && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64)
+                    > cap
+                    || (guard.note_tree.len() as u64) >= cap);
+            let mut staged = MemoryStateInner {
+                accounts: guard.accounts.clone(),
+                // Roots depend on the tries. No staging pass reads the raw value map.
+                storage: BTreeMap::new(),
+                storage_tries: guard.storage_tries.clone(),
+                accounts_trie: guard.accounts_trie.clone(),
+                code: BTreeMap::new(),
+                nullifiers: BTreeSet::new(),
+                nullifier_trie: guard.nullifier_trie.clone(),
+                note_tree: if will_rollover {
+                    guard.note_tree.clone()
+                } else {
+                    NoteCommitmentTree::default()
+                },
+                notes: if will_rollover {
+                    guard.notes.clone()
+                } else {
+                    Vec::new()
+                },
+                historical_epoch_notes: BTreeMap::new(),
+                historical_epoch_trees: BTreeMap::new(),
+                cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
+                sponsor_budgets: guard.sponsor_budgets.clone(),
+                sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+                sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
+                custody_states: guard.custody_states.clone(),
+                custody_buckets: guard.custody_buckets.clone(),
+                custody_notes: guard.custody_notes.clone(),
+                spent_custody_notes: guard.spent_custody_notes.clone(),
+                note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
+                known_note_roots: guard.known_note_roots.clone(),
+                note_root_history: guard.note_root_history.clone(),
+                roots: guard.roots,
+                meta: guard.meta.clone(),
+                finality_certs: BTreeMap::new(),
+                local_signer_watermarks: BTreeMap::new(),
+                signer_watermark_floors: BTreeMap::new(),
+                initialized_signers: BTreeSet::new(),
+                local_bft_votes: BTreeMap::new(),
+                local_bft_locks: BTreeMap::new(),
+                cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+                earliest_historical_state_height: guard.earliest_historical_state_height,
+                account_history: BTreeMap::new(),
+                storage_history: BTreeMap::new(),
+                custody_history: BTreeMap::new(),
+                custody_bucket_history: BTreeMap::new(),
+            };
+            let applied = staged.apply_batch_incremental_with_base(
+                &batch,
+                false,
+                if will_rollover {
+                    None
+                } else {
+                    Some(&guard.note_tree)
+                },
+                Some(&guard.nullifiers),
+            );
+            let note_root_history_changed = staged.note_root_history != guard.note_root_history;
+            (will_rollover, staged, applied, note_root_history_changed)
         };
-        let applied = staged.apply_batch_incremental_with_base(
-            &batch,
-            false,
-            if will_rollover { None } else { Some(&guard.note_tree) },
-            Some(&guard.nullifiers),
-        );
         let roots = applied.roots;
         let hist_h_i64 = i64::try_from(staged.meta.height)?;
 
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let (committed_block_hash, inserted_cert_height) = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
 
         {
             let mut acct_stmt = tx.prepare_cached(
@@ -6585,7 +6612,7 @@ impl StateProvider for SqliteStateProvider {
         }
         // Persist the EXACT bounded FIFO `staged.note_root_history` window atomically (`[VM-H01]`)
         // so RAM and SQLite match bit-for-bit across rollovers, evictions, and cold restarts.
-        if staged.note_root_history != guard.note_root_history {
+        if note_root_history_changed {
             tx.execute("DELETE FROM note_roots", [])?;
             let mut root_stmt = tx.prepare_cached("INSERT INTO note_roots (root) VALUES (?1)")?;
             for r in &staged.note_root_history {
@@ -6732,6 +6759,8 @@ impl StateProvider for SqliteStateProvider {
         }
 
         tx.commit()?;
+        (committed_block_hash, inserted_cert_height)
+        };
         if let Some(ch) = inserted_cert_height {
             let mut idx = self.cert_index_cache.write().unwrap();
             idx.first = Some(idx.first.map_or(ch, |f| f.min(ch)));
@@ -6741,8 +6770,9 @@ impl StateProvider for SqliteStateProvider {
         if let Some((height, bh)) = committed_block_hash {
             self.block_hash_cache.write().unwrap().insert(bh, height);
         }
-        // The transaction succeeded. Reuse the live large maps/trees and apply just
-        // this write set while the guard still excludes readers.
+        // The SQLite transaction committed durably on disk. Acquire `cache.inner.write()`
+        // ONLY for the fast O(batch) pointer-swap & in-memory update!
+        let mut guard = self.cache.inner.write().unwrap();
         staged.storage = std::mem::take(&mut guard.storage);
         for ((contract, key), value) in batch.storage {
             let entries = staged.storage.entry(contract).or_default();
@@ -6822,9 +6852,10 @@ impl StateProvider for SqliteStateProvider {
             expected_manifest_hash,
         )?;
 
-        // Hold write lock across watermark preservation, SQLite durable commit, and atomic RAM swap
-        // (`[VM-H02]`) so concurrent `record_signed_checkpoint` / `persist_finality_certificate` writes
-        // can NEVER be erased during snapshot import!
+        // Hold `writer_lock` across watermark preservation, SQLite durable commit, and atomic RAM
+        // swap (`[VM-H02]`) so concurrent `record_signed_checkpoint` / `persist_finality_certificate`
+        // writes can NEVER be erased during snapshot import!
+        let _writer = self.writer_lock.lock().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
 
         // Preserve local validator signing history & locally verified finality certificates INDEPENDENTLY
@@ -8208,6 +8239,99 @@ mod storage_staging_tests {
                 }
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_batch_never_blocks_concurrent_readers_during_sqlite_io() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort-commit-read-concurrency-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let db = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+
+        // Seed initial storage key representing `/prover/status` or `/status` RAM read path.
+        let contract = Address::from_pubkey(b"prover-status-contract");
+        let mut init_batch = StateWriteBatch::default();
+        init_batch
+            .storage
+            .insert((contract, b"prover_state".to_vec()), Some(vec![1u8; 256]));
+        let mut meta = db.get_chain_meta().unwrap();
+        meta.height = 1;
+        init_batch.meta = Some(meta);
+        db.commit_batch(init_batch).unwrap();
+
+        // Build a heavy 4,096-nullifier + 4,096-note batch (equivalent to a full V14 Tier-4 block).
+        let mut heavy = StateWriteBatch::default();
+        for i in 0u32..4_096 {
+            let mut nf = [0u8; 32];
+            nf[0..4].copy_from_slice(&i.to_le_bytes());
+            nf[31] = 0xAA;
+            heavy.nullifiers.push(nf);
+
+            let mut cm = [0u8; 32];
+            cm[0..4].copy_from_slice(&i.to_le_bytes());
+            cm[31] = 0x55;
+            heavy.new_notes.push((cm, dummy_encrypted_note()));
+        }
+        let mut meta2 = db.get_chain_meta().unwrap();
+        meta2.height = 2;
+        heavy.meta = Some(meta2);
+
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reader_db = db.clone();
+        let reader_running = running.clone();
+        let reader = std::thread::spawn(move || {
+            let mut latencies_us = Vec::new();
+            while reader_running.load(std::sync::atomic::Ordering::Relaxed) {
+                let t0 = std::time::Instant::now();
+                let _ = reader_db.get_chain_meta().unwrap();
+                let _ = reader_db.state_roots().unwrap();
+                let _ = reader_db.get_storage(&contract, b"prover_state").unwrap();
+                latencies_us.push(t0.elapsed().as_micros() as u64);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            latencies_us
+        });
+
+        // Give reader thread a brief head start, then execute heavy durable SQLite commit.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let commit_t0 = std::time::Instant::now();
+        let committed_roots = db.commit_batch(heavy).unwrap();
+        let commit_ms = commit_t0.elapsed().as_millis();
+        running.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut latencies_us = reader.join().unwrap();
+        assert!(!latencies_us.is_empty(), "reader must observe samples during commit");
+        latencies_us.sort_unstable();
+        let p95_us = latencies_us[(latencies_us.len() * 95 / 100).min(latencies_us.len() - 1)];
+        let max_us = *latencies_us.last().unwrap();
+        eprintln!(
+            "heavy 4,096-tx SQLite commit={}ms, concurrent reader samples={}, p95={}us, max={}us",
+            commit_ms,
+            latencies_us.len(),
+            p95_us,
+            max_us
+        );
+        // Readers must remain responsive (p95 well under 50ms) even while SQLite commits 4,096 txs!
+        assert!(
+            p95_us < 50_000,
+            "concurrent reader p95 {}us exceeded 50ms during {}ms SQLite commit (max={}us)",
+            p95_us,
+            commit_ms,
+            max_us
+        );
+
+        // Verify crash-safe durability parity on reopen.
+        drop(db);
+        let reopened = SqliteStateProvider::open(&db_path).unwrap();
+        assert_eq!(reopened.state_roots().unwrap(), committed_roots);
+        assert_eq!(reopened.get_chain_meta().unwrap().height, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

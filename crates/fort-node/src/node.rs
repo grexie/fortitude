@@ -5274,21 +5274,31 @@ impl FortNode {
             .as_ref()
             .map(|m| m.excluded_validators.clone())
             .unwrap_or_default();
-        if self.config.max_retained_blocks > 0 {
-            if let Ok(blk_json) = crate::packed::encode_block_storage(&staged.block) {
-                let rcpt_pairs: Vec<([u8; 32], String)> = staged
-                    .block
-                    .receipts
-                    .iter()
-                    .filter_map(|r| serde_json::to_string(r).ok().map(|j| (r.tx_hash, j)))
-                    .collect();
-                staged.batch.block_record = Some((height, blk_json, rcpt_pairs));
-            }
-        }
         staged.batch.finality_cert_record = Some((height, cert_json));
 
-        // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts + finality_certificate!
-        self.provider.commit_batch(staged.batch)?;
+        // Offload block/receipt serialization AND durable SQLite `commit_batch` onto the blocking
+        // thread pool so Tokio async worker threads driving HTTP RPC (`/status`, `/prover/status`,
+        // `/healthz`) and BFT timers never stall during large block commits.
+        let provider_for_commit = self.provider.clone();
+        let retain_blocks = self.config.max_retained_blocks > 0;
+        let staged = tokio::task::spawn_blocking(move || -> Result<StagedBlockProposal> {
+            if retain_blocks {
+                if let Ok(blk_json) = crate::packed::encode_block_storage(&staged.block) {
+                    let rcpt_pairs: Vec<([u8; 32], String)> = staged
+                        .block
+                        .receipts
+                        .iter()
+                        .filter_map(|r| serde_json::to_string(r).ok().map(|j| (r.tx_hash, j)))
+                        .collect();
+                    staged.batch.block_record = Some((height, blk_json, rcpt_pairs));
+                }
+            }
+            // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts + finality_certificate!
+            provider_for_commit.commit_batch(std::mem::take(&mut staged.batch))?;
+            Ok(staged)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("commit_finalized_block worker panicked: {e}"))??;
         *self.fee_market.write().unwrap() = staged.fee_market_after;
         *self.last_wave_stats.write().unwrap() = (staged.parallel_waves, staged.max_wave_width);
         self.archiver.enqueue_block(staged.block.clone());

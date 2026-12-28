@@ -1484,6 +1484,14 @@ async fn async_main() -> Result<()> {
             } else {
                 fort_node::ProtocolSchedule::for_chain(chain_id)
             };
+            // Ensure local node config limits never silently clamp consensus-governed V14 capacity tiers
+            // (e.g., Tier 8/16/32/64 = up to 65,536 txs/block & 8B block gas).
+            cfg.max_txs_per_block = cfg
+                .max_txs_per_block
+                .max(cfg.protocol_schedule.base.max_txs_per_block);
+            cfg.max_block_gas = cfg
+                .max_block_gas
+                .max(cfg.protocol_schedule.base.max_block_gas);
             cfg.slot_interval = Duration::from_millis(slot_ms);
             if enabled { cfg.max_retained_blocks = 16; }
             else if stateless || (role_norm == "validator" && !serve_history) {
