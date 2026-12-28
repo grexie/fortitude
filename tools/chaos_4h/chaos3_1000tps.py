@@ -52,11 +52,15 @@ FORT_ATOMIC = 10**18
 BUDGET_SOFT_CAP_USD = 25.0
 BUDGET_HARD_CAP_USD = 50.0
 
+PROVER_INSTANCE_TYPE = "c7a.12xlarge"
+
 # Approximate hourly rates (USD/hr) for live spend metering (incl. EBS/IPv4/transfer overhead)
 RATES_USD_HR = {
     "c7g.xlarge": 0.145,
     "c7g.large": 0.0725,
     "t4g.medium": 0.0336,
+    "c7a.12xlarge_spot": 1.10,
+    "c7a.12xlarge_od": 2.46,
     "c7a.16xlarge_spot": 1.45,
     "c7a.16xlarge_od": 3.28,
 }
@@ -872,15 +876,15 @@ def main():
             for r in paw.ALL_REGIONS:
                 sgs[r] = sg_futs[r].result()
                 amis_arm[r] = ami_futs[r].result()
-        ami_x86_eu = get_ami("eu-west-1", "x86_64")
-        ami_x86_us = get_ami("us-east-1", "x86_64")
+        prover_regions = ["eu-west-1", "eu-central-1", "us-east-1", "us-west-2"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            x86_futs = {r: ex.submit(get_ami, r, "x86_64") for r in prover_regions}
+            prover_amis = [x86_futs[r].result() for r in prover_regions]
 
-        # 2. Launch 4x c7a.16xlarge On-Demand Prover Workers IMMEDIATELY (only ~$2.80 total for 13 min,
-        #    eliminating AWS Spot evictions mid-sealing; exact On-Demand rate is tracked in prover_markets!).
+        # 2. Launch 4x c7a.12xlarge On-Demand Prover Workers across 4 separate regions (48 vCPUs + 4 vCPUs = 52 <= 64
+        #    regional On-Demand vCPU quota; 192 dedicated AVX-512 Genoa cores, zero Spot evictions, ~$2.50 total for 15m!).
         total_preseal_txs = 4 * args.batches_per_worker * args.batch_size
-        print(f"[2/7] Launching 4x c7a.16xlarge On-Demand Prover Workers ({args.batches_per_worker}x Batch{args.batch_size} each = {total_preseal_txs:,} real STARK txs)...", flush=True)
-        prover_regions = ["eu-west-1", "eu-west-1", "us-east-1", "us-east-1"]
-        prover_amis = [ami_x86_eu, ami_x86_eu, ami_x86_us, ami_x86_us]
+        print(f"[2/7] Launching 4x {PROVER_INSTANCE_TYPE} On-Demand Prover Workers across {prover_regions} ({args.batches_per_worker}x Batch{args.batch_size} each = {total_preseal_txs:,} real STARK txs)...", flush=True)
         for i in range(4):
             pr = prover_regions[i]
             ud = build_prover_userdata(
@@ -894,7 +898,7 @@ def main():
                 payout_hex=prover_payouts[i],
                 ctrl_token=prover_ctrl_token,
             )
-            iid, market = launch_instance(pr, prover_amis[i], "c7a.16xlarge", sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=False)
+            iid, market = launch_instance(pr, prover_amis[i], PROVER_INSTANCE_TYPE, sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=False)
             prover_instances.append((pr, iid, f"prover-{i}"))
             prover_markets.append(market)
         print(f"  Prover fleet markets: {prover_markets}", flush=True)
@@ -978,7 +982,7 @@ def main():
         timeseries: List[Dict[str, Any]] = []
         stop_sampler = [False]
         prover_hourly_total = sum(
-            RATES_USD_HR["c7a.16xlarge_spot"] if m == "spot" else RATES_USD_HR["c7a.16xlarge_od"]
+            RATES_USD_HR[f"{PROVER_INSTANCE_TYPE}_spot"] if m == "spot" else RATES_USD_HR[f"{PROVER_INSTANCE_TYPE}_od"]
             for m in prover_markets
         )
         all_node_ips = [v["ip"] for v in val_nodes] + list(rpc_ips)
