@@ -1004,6 +1004,11 @@ def main():
             for m in prover_markets
         )
         all_node_ips = [v["ip"] for v in val_nodes] + list(rpc_ips)
+        lag_lock = threading.Lock()
+        # Each entry: (fin_ts_epoch, lag_s, tx_count, tier_name)
+        fin_lag_events: List[tuple] = []
+        # FIFO queue of pending batch submit timestamps (epoch secs) for live queue_drain_lag_s
+        pending_submit_ts: List[float] = []
         sampler_state = {
             "phase": "bootstrap_and_proving",
             "provers_alive": True,
@@ -1017,7 +1022,15 @@ def main():
             "last_accepted": 0,
             "base_weight": None,
             "base_burned": None,
+            "base_tips": None,
         }
+
+        def pct(vals: List[float], q: float) -> Optional[float]:
+            if not vals:
+                return None
+            s = sorted(vals)
+            idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
+            return round(s[idx], 3)
 
         def estimate_spend_usd(now_ts: float) -> float:
             hrs_total = max(now_ts - t_campaign_start, 0.0) / 3600.0
@@ -1087,9 +1100,11 @@ def main():
                         continue
 
                 if st and pr and sup:
+                    sup_snap = sup.get("snapshot") or sup
                     if sampler_state["base_weight"] is None:
                         sampler_state["base_weight"] = int(pr.get("total_proof_weight_verified", 0))
-                        sampler_state["base_burned"] = int(sup.get("total_base_fee_burned", "0") or "0")
+                        sampler_state["base_burned"] = int(sup_snap.get("total_base_fee_burned", "0") or "0")
+                        sampler_state["base_tips"] = int(sup_snap.get("total_priority_tips_paid", "0") or "0")
                     w_now = int(pr.get("total_proof_weight_verified", 0)) - sampler_state["base_weight"]
                     mempool_single = int(st.get("mempool_len", 0) or 0)
                     sealed_q_batches = int(pr.get("sealed_batch_queue_len", 0) or 0)
@@ -1099,17 +1114,29 @@ def main():
                     cum_proved = max(sampler_state["last_proved"], cum_submitted)
 
                     prover_paid = int(pr.get("total_escrow_paid", "0") or "0")
-                    burned_now = int(sup.get("total_base_fee_burned", "0") or "0") - sampler_state["base_burned"]
-                    est_val_tips = (burned_now * 15) // 50
-                    val_emitted = int(sup.get("validator_rewards_emitted", "0") or "0")
-                    val_pending = int(sup.get("validator_pending_liabilities", "0") or "0")
+                    tips_now = int(sup_snap.get("total_priority_tips_paid", "0") or "0") - (sampler_state["base_tips"] or 0)
+                    burned_now = int(sup_snap.get("total_base_fee_burned", "0") or "0") - sampler_state["base_burned"]
+                    val_tips = tips_now if tips_now > 0 else (burned_now * 15) // 50
+                    val_emitted = int(sup_snap.get("validator_rewards_emitted", "0") or "0")
+                    val_pending = int(sup_snap.get("validator_pending_liabilities", "0") or "0")
                     archive_storage = val_emitted + val_pending
-                    agg_rewards = prover_paid + est_val_tips + archive_storage
+                    agg_rewards = prover_paid + val_tips + archive_storage
 
                     dt = max(t_rel - prev_t, 1e-6)
                     interval_tps = round((w_now - prev_fin) / dt, 2) if t_rel > 0 else 0.0
                     prev_fin = w_now
                     prev_t = t_rel
+
+                    # 10s-by-10s transaction finalization lag metrics
+                    win_start_ts = now_ts - 10.0
+                    with lag_lock:
+                        win_lags = [ev[1] for ev in fin_lag_events if ev[0] > win_start_ts and ev[0] <= now_ts]
+                        oldest_pending = pending_submit_ts[0] if pending_submit_ts else None
+                    queue_drain_lag_s = round(max(0.0, now_ts - oldest_pending), 3) if oldest_pending is not None else 0.0
+                    lag_avg_s = round(sum(win_lags) / len(win_lags), 3) if win_lags else None
+                    lag_p50_s = pct(win_lags, 0.50)
+                    lag_p95_s = pct(win_lags, 0.95)
+                    lag_max_s = round(max(win_lags), 3) if win_lags else None
 
                     timeseries.append({
                         "elapsed_s": t_rel,
@@ -1122,8 +1149,14 @@ def main():
                         "inflight_mempool_txs": inflight_mempool,
                         "cumulative_finalised_txs": w_now,
                         "interval_finalised_tps": interval_tps,
-                        "rewards_validator_atomic": est_val_tips,
-                        "rewards_validator_fort": est_val_tips / FORT_ATOMIC,
+                        "finalized_batches_in_window": len(win_lags),
+                        "finalization_lag_avg_s": lag_avg_s,
+                        "finalization_lag_p50_s": lag_p50_s,
+                        "finalization_lag_p95_s": lag_p95_s,
+                        "finalization_lag_max_s": lag_max_s,
+                        "queue_drain_lag_s": queue_drain_lag_s,
+                        "rewards_validator_atomic": val_tips,
+                        "rewards_validator_fort": val_tips / FORT_ATOMIC,
                         "rewards_prover_atomic": prover_paid,
                         "rewards_prover_fort": prover_paid / FORT_ATOMIC,
                         "rewards_archive_storage_atomic": archive_storage,
@@ -1238,34 +1271,76 @@ def main():
             pre_w = int(pre_pr.get("total_proof_weight_verified", 0))
             pre_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
             t0 = time.time()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(active_prover_urls)) as ex:
-                wfuts = []
-                for wi, pu in enumerate(active_prover_urls):
-                    rotated_rpcs = val_rpcs[wi:] + val_rpcs[:wi]
-                    payload = json.dumps({
-                        "start_batch": start_b,
-                        "count": per_w,
-                        "target_tps": tps_per_w,
-                        "rpcs": rotated_rpcs,
-                        "track_finality": False,
-                    }).encode()
-                    wfuts.append(ex.submit(http_json, f"{pu}/stream", payload, "POST", 180.0, "application/json", prover_auth_hdrs))
-                w_outs = [f.result() for f in wfuts]
-            submit_s = time.time() - t0
-            expected_seals = sum(o["accepted_batches"] for o in w_outs)
-            expected_txs = sum(o["accepted_txs"] for o in w_outs)
-            fin_deadline = time.time() + 120
-            fin_seals = 0
-            fin_txs = 0
-            fin_s = submit_s
-            while time.time() < fin_deadline:
-                pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
-                fin_seals = int(pr.get("total_seals_verified", 0)) - pre_seals
-                fin_txs = int(pr.get("total_proof_weight_verified", 0)) - pre_w
-                fin_s = time.time() - t0
-                if fin_seals >= expected_seals:
-                    break
-                time.sleep(0.25)
+
+            # Schedule exact paced submission timestamps for every batch across active workers
+            # and observe on-chain seal finalisation concurrently at 0.25s resolution for true finality lag!
+            scheduled_subs = sorted(
+                t0 + (bi * args.batch_size) / max(tps_per_w, 1e-6)
+                for _wi in range(len(active_prover_urls))
+                for bi in range(per_w)
+            )
+            with lag_lock:
+                pending_submit_ts.extend(scheduled_subs)
+            tier_lags: List[float] = []
+            stop_tier_obs = [False]
+            obs_state = {"seen_seals": pre_seals}
+
+            def tier_finality_observer():
+                while not stop_tier_obs[0]:
+                    try:
+                        pnow = http_json(f"{val_rpcs[0]}/prover/status", timeout=3)
+                        cur_s = int(pnow.get("total_seals_verified", 0))
+                        now_f = time.time()
+                        delta = cur_s - obs_state["seen_seals"]
+                        if delta > 0:
+                            obs_state["seen_seals"] = cur_s
+                            with lag_lock:
+                                for _ in range(delta):
+                                    sub_t = pending_submit_ts.pop(0) if pending_submit_ts else t0
+                                    lag_val = max(0.0, now_f - sub_t)
+                                    fin_lag_events.append((now_f, lag_val, args.batch_size, tname))
+                                    tier_lags.append(lag_val)
+                    except Exception:
+                        pass
+                    time.sleep(0.25)
+
+            obs_t = threading.Thread(target=tier_finality_observer, daemon=True)
+            obs_t.start()
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(active_prover_urls)) as ex:
+                    wfuts = []
+                    for wi, pu in enumerate(active_prover_urls):
+                        rotated_rpcs = val_rpcs[wi:] + val_rpcs[:wi]
+                        payload = json.dumps({
+                            "start_batch": start_b,
+                            "count": per_w,
+                            "target_tps": tps_per_w,
+                            "rpcs": rotated_rpcs,
+                            "track_finality": False,
+                        }).encode()
+                        wfuts.append(ex.submit(http_json, f"{pu}/stream", payload, "POST", 180.0, "application/json", prover_auth_hdrs))
+                    w_outs = [f.result() for f in wfuts]
+                submit_s = time.time() - t0
+                expected_seals = sum(o["accepted_batches"] for o in w_outs)
+                expected_txs = sum(o["accepted_txs"] for o in w_outs)
+                fin_deadline = time.time() + 120
+                fin_seals = 0
+                fin_txs = 0
+                fin_s = submit_s
+                while time.time() < fin_deadline:
+                    pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
+                    fin_seals = int(pr.get("total_seals_verified", 0)) - pre_seals
+                    fin_txs = int(pr.get("total_proof_weight_verified", 0)) - pre_w
+                    fin_s = time.time() - t0
+                    if fin_seals >= expected_seals:
+                        break
+                    time.sleep(0.25)
+            finally:
+                time.sleep(0.3)
+                stop_tier_obs[0] = True
+                obs_t.join(timeout=3)
+                with lag_lock:
+                    pending_submit_ts.clear()
             post_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
             tier_row = {
                 "tier": tname,
@@ -1278,12 +1353,16 @@ def main():
                 "finalised_secs": round(fin_s, 3),
                 "accepted_tps": round(expected_txs / max(submit_s, 1e-6), 2),
                 "finalised_tps": round(fin_txs / max(fin_s, 1e-6), 2),
+                "finalization_lag_avg_s": round(sum(tier_lags) / len(tier_lags), 3) if tier_lags else None,
+                "finalization_lag_p50_s": pct(tier_lags, 0.50),
+                "finalization_lag_p95_s": pct(tier_lags, 0.95),
+                "finalization_lag_max_s": round(max(tier_lags), 3) if tier_lags else None,
                 "start_height": pre_h,
                 "end_height": post_h,
                 "blocks_spanned": post_h - pre_h,
             }
             tier_results.append(tier_row)
-            print(f"  {tname}: finalised {fin_txs:,}/{expected_txs:,} txs in {fin_s:.2f}s => {tier_row['finalised_tps']:.1f} finalised TPS ({post_h - pre_h} blocks)!", flush=True)
+            print(f"  {tname}: finalised {fin_txs:,}/{expected_txs:,} txs in {fin_s:.2f}s => {tier_row['finalised_tps']:.1f} finalised TPS ({post_h - pre_h} blocks; finality lag p50={tier_row['finalization_lag_p50_s']}s p95={tier_row['finalization_lag_p95_s']}s)!", flush=True)
             time.sleep(3)
 
         # 6. Live real-time prove+fold+submit while killing 1 global validator + Adversarial V14 Probes!
@@ -1435,6 +1514,18 @@ def main():
                                 "tps": round(tps, 2),
                             }
 
+        all_lags = [ev[1] for ev in fin_lag_events]
+        finalization_lag_summary = {
+            "samples_batches": len(all_lags),
+            "samples_txs": sum(ev[2] for ev in fin_lag_events),
+            "min_s": round(min(all_lags), 3) if all_lags else None,
+            "avg_s": round(sum(all_lags) / len(all_lags), 3) if all_lags else None,
+            "p50_s": pct(all_lags, 0.50),
+            "p95_s": pct(all_lags, 0.95),
+            "p99_s": pct(all_lags, 0.99),
+            "max_s": round(max(all_lags), 3) if all_lags else None,
+        }
+
         results = {
             "run_id": run_id,
             "chain_id": CHAIN_ID,
@@ -1452,6 +1543,7 @@ def main():
                 "aggregate_recursive_fold_tps": round(agg_fold_tps, 2),
             },
             "tiers": tier_results,
+            "finalization_lag_summary": finalization_lag_summary,
             "peak_sustained_block_window_tps": round(peak_window_tps, 2),
             "peak_window_detail": peak_window_detail,
             "peak_tier_finalised_tps": max((t["finalised_tps"] for t in tier_results), default=0.0),
