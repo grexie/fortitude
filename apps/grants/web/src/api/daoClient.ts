@@ -109,6 +109,22 @@ export async function callContractView(
   return new Uint8Array(0);
 }
 
+export function normalizeTag32Hex(tag: string | null | undefined): string | null {
+  if (typeof tag !== "string") return null;
+  const clean = tag.trim().toLowerCase().replace(/^0x/, "");
+  if (!/^[a-f0-9]{64}$/.test(clean) || /^0+$/.test(clean)) return null;
+  return `0x${clean}`;
+}
+
+export function isGrantAuthorityCaller(
+  callerTag: string | null | undefined,
+  grantAuthority: string | null | undefined
+): boolean {
+  const a = normalizeTag32Hex(callerTag);
+  const b = normalizeTag32Hex(grantAuthority);
+  return Boolean(a && b && a === b);
+}
+
 export async function lookupCallerTagByDisplayAddr(
   chainId: NetworkId,
   contract: string,

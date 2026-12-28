@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { sha3_256 } from "@noble/hashes/sha3";
+import { isGrantAuthorityCaller } from "../api/daoClient";
 import {
   ONE_FORT,
   computeClaimableAt,
@@ -94,5 +95,15 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
   it("formats and parses FORT units cleanly", () => {
     expect(parseFortToWei("1250.5")).toBe(1250n * ONE_FORT + 5n * 10n ** 17n);
     expect(formatFort(1250n * ONE_FORT + 5n * 10n ** 17n)).toBe("1,250.5");
+  });
+
+  it("authorizes Grant Authority console strictly for the matching connected caller tag", () => {
+    const auth = "0xc9db4d5605168a31b777b023695c733bfd76782e1139e1392c65073beccbb60d";
+    expect(isGrantAuthorityCaller(null, auth)).toBe(false);
+    expect(isGrantAuthorityCaller(undefined, auth)).toBe(false);
+    expect(isGrantAuthorityCaller("0x" + "00".repeat(32), "0x" + "00".repeat(32))).toBe(false);
+    expect(isGrantAuthorityCaller("0x" + "11".repeat(32), auth)).toBe(false);
+    expect(isGrantAuthorityCaller(auth, auth)).toBe(true);
+    expect(isGrantAuthorityCaller(auth.slice(2).toUpperCase(), auth)).toBe(true);
   });
 });

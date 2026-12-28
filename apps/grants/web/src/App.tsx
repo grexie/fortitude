@@ -5,6 +5,7 @@ import {
   fetchServerConfig,
   getSavedDaoContract,
   lookupCallerTagByDisplayAddr,
+  normalizeTag32Hex,
   setSavedDaoContract,
 } from "./api/daoClient";
 import { subscribeFortitudeHead, type WsStreamStatus } from "./api/wsClient";
@@ -92,14 +93,17 @@ export const App: React.FC = () => {
           }
           return snap;
         });
-        if (walletSession?.fortAddress && daoContract && snap.isLive) {
+        const directTag = normalizeTag32Hex(walletSession?.contractTags?.[daoContract]);
+        if (directTag) {
+          setMyCallerTag(directTag);
+        } else if (walletSession?.fortAddress && daoContract && snap.isLive) {
           const tag = await lookupCallerTagByDisplayAddr(
             chainId,
             daoContract,
             walletSession.fortAddress
           ).catch(() => null);
-          setMyCallerTag(tag);
-        } else if (!walletSession?.fortAddress || !daoContract) {
+          setMyCallerTag(normalizeTag32Hex(tag));
+        } else {
           setMyCallerTag(null);
         }
       } finally {
@@ -110,7 +114,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [chainId, daoContract, walletSession?.fortAddress]
+    [chainId, daoContract, walletSession?.fortAddress, walletSession?.contractTags]
   );
 
   // 1. Initial REST hydration whenever chain, contract, or wallet changes.
@@ -181,10 +185,16 @@ export const App: React.FC = () => {
     setPendingLink(null);
     setConnecting(true);
     try {
-      const sess = await honeypotWallet.connect(chainId, (uri, url) => {
-        setPendingLink({ uri, url });
-      });
+      const sess = await honeypotWallet.connect(
+        chainId,
+        (uri, url) => {
+          setPendingLink({ uri, url });
+        },
+        daoContract ? [daoContract] : undefined
+      );
       setWalletSession(sess);
+      const directTag = normalizeTag32Hex(sess.contractTags?.[daoContract]);
+      if (directTag) setMyCallerTag(directTag);
       setPendingLink(null);
     } catch (e: unknown) {
       setWalletError(e instanceof Error ? e.message : "Failed to connect Honeypot Wallet");
@@ -275,6 +285,7 @@ export const App: React.FC = () => {
               <ProposalsPage
                 snapshot={snapshot}
                 walletSession={walletSession}
+                myCallerTag={myCallerTag}
                 myParticipant={myParticipant}
                 onExecuteTx={handleExecuteTx}
               />
@@ -307,6 +318,7 @@ export const App: React.FC = () => {
               <ReputationPage
                 snapshot={snapshot}
                 walletSession={walletSession}
+                myCallerTag={myCallerTag}
                 myParticipant={myParticipant}
                 onExecuteTx={handleExecuteTx}
               />

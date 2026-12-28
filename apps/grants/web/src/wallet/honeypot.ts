@@ -32,6 +32,8 @@ export interface HoneypotSession {
   methods: string[];
   accounts: string[]; // e.g. ["fortitude:4314:fort1..."]
   fortAddress: string; // fort1...
+  shieldedDisplayId?: string;
+  contractTags?: Record<string, string>; // fort1... contract -> 0x<64-hex tag32>
   chainId: number;
   connectedAt: number;
 }
@@ -259,7 +261,8 @@ export class HoneypotGrantsWallet {
 
   async connect(
     chainId: number,
-    onPendingLink?: (uri: string, walletUrl: string) => void
+    onPendingLink?: (uri: string, walletUrl: string) => void,
+    contractTagTargets?: string[]
   ): Promise<HoneypotSession> {
     const symKey = randomHex(32);
     const pairingTopic = deriveTopic(symKey);
@@ -272,6 +275,10 @@ export class HoneypotGrantsWallet {
 
     const proposalId = csprngId("prop");
     const caipChain = `fortitude:${chainId}`;
+    const validTargets = (contractTagTargets ?? [])
+      .map((t) => t.trim())
+      .filter((t) => /^fort1[a-z0-9]{58}$/.test(t))
+      .slice(0, 4);
 
     await this.publish(pairingTopic, symKey, {
       type: "wc_session_propose",
@@ -284,6 +291,7 @@ export class HoneypotGrantsWallet {
       },
       requiredChains: [caipChain],
       methods: [...GRANTS_WC_METHODS],
+      ...(validTargets.length > 0 ? { contractTagTargets: validTargets } : {}),
       ts: Date.now(),
     });
 
@@ -322,6 +330,30 @@ export class HoneypotGrantsWallet {
                 `Honeypot approved session without a Fortitude (${caipChain}) account. Switch to a Fortitude account in Honeypot.`
               );
             }
+            const fortMeta =
+              dec.fortitudeMeta && typeof dec.fortitudeMeta === "object"
+                ? (dec.fortitudeMeta as Record<string, unknown>)
+                : null;
+            const shieldedDisplayId =
+              typeof fortMeta?.shieldedDisplayId === "string" &&
+              /^fort1[a-z0-9]{58}$/.test(fortMeta.shieldedDisplayId)
+                ? fortMeta.shieldedDisplayId
+                : undefined;
+            const contractTags: Record<string, string> = {};
+            if (fortMeta?.contractTags && typeof fortMeta.contractTags === "object") {
+              for (const [k, v] of Object.entries(
+                fortMeta.contractTags as Record<string, unknown>
+              )) {
+                if (
+                  /^fort1[a-z0-9]{58}$/.test(k) &&
+                  typeof v === "string" &&
+                  /^(?:0x)?[a-f0-9]{64}$/i.test(v)
+                ) {
+                  const clean = v.toLowerCase().replace(/^0x/, "");
+                  contractTags[k] = `0x${clean}`;
+                }
+              }
+            }
             const next: HoneypotSession = {
               sessionTopic,
               sessionKeyHex,
@@ -330,6 +362,8 @@ export class HoneypotGrantsWallet {
               methods: Array.isArray(dec.methods) ? (dec.methods as string[]) : [...GRANTS_WC_METHODS],
               accounts,
               fortAddress,
+              ...(shieldedDisplayId ? { shieldedDisplayId } : {}),
+              ...(Object.keys(contractTags).length > 0 ? { contractTags } : {}),
               chainId,
               connectedAt: Date.now(),
             };

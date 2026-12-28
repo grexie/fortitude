@@ -69,23 +69,39 @@
   }
 
   .fs-input {
-    @apply w-full rounded-lg border border-[#D4D4CE] bg-white px-3 py-2 text-[13px] text-[#111113] placeholder:text-[#A1A1AA] focus:border-[#111113] focus:outline-none dark:border-[#2E323D] dark:bg-[#0E0F12] dark:text-[#F4F4F5] dark:placeholder:text-[#71717A] dark:focus:border-[#A1A1AA];
+    @apply w-full rounded-lg border border-[#D4D4CE] bg-white px-3 py-2 text-[13px] text-[#111113] placeholder:text-[#A1A1AA] transition-colors hover:border-[#B8B8B0] focus:border-[#111113] focus:outline-none focus:ring-2 focus:ring-[#111113]/10 dark:border-[#2E323D] dark:bg-[#0E0F12] dark:text-[#F4F4F5] dark:placeholder:text-[#71717A] dark:hover:border-[#3F4554] dark:focus:border-[#A1A1AA] dark:focus:ring-white/10;
+  }
+
+  select.fs-input,
+  .fs-select {
+    @apply cursor-pointer appearance-none rounded-lg border border-[#D4D4CE] bg-white py-0 pl-3 pr-9 text-[13px] font-medium text-[#111113] transition-colors hover:border-[#B8B8B0] hover:bg-[#FAFAF8] focus:border-[#111113] focus:outline-none focus:ring-2 focus:ring-[#111113]/10 disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#2E323D] dark:bg-[#15171C] dark:text-[#F4F4F5] dark:hover:border-[#3F4554] dark:hover:bg-[#1C1F27] dark:focus:border-[#A1A1AA] dark:focus:ring-white/10;
+    height: 36px;
+    line-height: 34px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2371717A' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 14px 14px;
+  }
+
+  .dark select.fs-input,
+  .dark .fs-select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   }
 
   .fs-btn-primary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-2 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#27272A] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#F4F4F5] dark:text-[#111113] dark:hover:bg-[#E4E4E7];
+    @apply inline-flex h-[36px] items-center justify-center gap-1.5 rounded-lg bg-[#111113] px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#27272A] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#F4F4F5] dark:text-[#111113] dark:hover:bg-[#E4E4E7];
   }
 
   .fs-btn-secondary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#D4D4CE] bg-white px-3 py-1.5 text-[12.5px] font-medium text-[#111113] transition-colors hover:bg-[#F7F7F5] disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#2E323D] dark:bg-[#181A20] dark:text-[#E4E4E7] dark:hover:bg-[#22252E];
+    @apply inline-flex h-[36px] items-center justify-center gap-1.5 rounded-lg border border-[#D4D4CE] bg-white px-3 text-[12.5px] font-medium text-[#111113] transition-colors hover:bg-[#F7F7F5] disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#2E323D] dark:bg-[#181A20] dark:text-[#E4E4E7] dark:hover:bg-[#22252E];
   }
 
   .fs-btn-emerald {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#157347] px-3.5 py-2 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#115E3A] disabled:cursor-not-allowed disabled:opacity-45;
+    @apply inline-flex h-[36px] items-center justify-center gap-1.5 rounded-lg bg-[#157347] px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#115E3A] disabled:cursor-not-allowed disabled:opacity-45;
   }
 
   .fs-btn-danger {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-1.5 text-[12.5px] font-medium text-[#991B1B] transition-colors hover:bg-[#FEE2E2] disabled:cursor-not-allowed disabled:opacity-45 dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5];
+    @apply inline-flex h-[36px] items-center justify-center gap-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 text-[12.5px] font-medium text-[#991B1B] transition-colors hover:bg-[#FEE2E2] disabled:cursor-not-allowed disabled:opacity-45 dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5];
   }
 
   .fs-table {

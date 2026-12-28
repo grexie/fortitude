@@ -24,6 +24,7 @@ import { formatFort, shortHex } from "../codec/fip4";
 import {
   encodeCastVoteCalldata,
   encodeSimpleProposalActionCalldata,
+  isGrantAuthorityCaller,
 } from "../api/daoClient";
 import { PoolBadge, StatusPill } from "../components/StatusPill";
 import { VestingChart } from "../components/VestingChart";
@@ -32,6 +33,7 @@ import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
 interface ProposalsPageProps {
   snapshot: DaoStateSnapshot;
   walletSession: HoneypotSession | null;
+  myCallerTag: string | null;
   myParticipant: ParticipantRecord | null;
   onExecuteTx: (label: string, dataHex: string, valueWei?: bigint) => Promise<string | null>;
 }
@@ -39,6 +41,7 @@ interface ProposalsPageProps {
 export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   snapshot,
   walletSession,
+  myCallerTag,
   myParticipant,
   onExecuteTx,
 }) => {
@@ -68,8 +71,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
     snapshot.proposals.find((p) => p.id === selectedId) ?? filtered[0];
 
   const isAuthority = Boolean(
-    myParticipant &&
-      myParticipant.callerTag.toLowerCase() === snapshot.grantAuthority.toLowerCase()
+    walletSession &&
+      isGrantAuthorityCaller(myCallerTag ?? myParticipant?.callerTag, snapshot.grantAuthority)
   );
   const isReviewer = Boolean(myParticipant && myParticipant.reviewerBps >= 5000);
   const canVote = Boolean(myParticipant && myParticipant.votingPower > 0n);
@@ -113,12 +116,12 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
             value={textQuery}
             onChange={(e) => setTextQuery(e.target.value)}
             placeholder="Filter proposals…"
-            className="fs-input w-44 text-[12px]"
+            className="fs-input h-[36px] w-44 py-0 text-[12.5px]"
           />
           <select
             value={poolFilter}
             onChange={(e) => setPoolFilter(Number(e.target.value) as PoolId | 0)}
-            className="fs-input w-auto text-[12px]"
+            className="fs-select w-auto text-[12.5px]"
           >
             <option value={0}>All 4 Pools</option>
             {DAO_POOLS.map((p) => (
@@ -130,7 +133,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(Number(e.target.value))}
-            className="fs-input w-auto text-[12px]"
+            className="fs-select w-auto text-[12.5px]"
           >
             <option value={0}>All Statuses</option>
             <option value={1}>Voting Open</option>
@@ -534,7 +537,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                       </>
                     )}
 
-                    {snapshot.bootstrapMode &&
+                    {isAuthority &&
+                      snapshot.bootstrapMode &&
                       (selected.status === 1 || selected.status === 2) && (
                         <button
                           type="button"

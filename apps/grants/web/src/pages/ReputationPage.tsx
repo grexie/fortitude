@@ -29,6 +29,7 @@ import {
   encodeRegisterParticipantCalldata,
   encodeRevokeGrantCalldata,
   encodeSetReputationCalldata,
+  isGrantAuthorityCaller,
 } from "../api/daoClient";
 import { CopyButton } from "../components/StatusPill";
 import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
@@ -36,6 +37,7 @@ import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
 interface ReputationPageProps {
   snapshot: DaoStateSnapshot;
   walletSession: HoneypotSession | null;
+  myCallerTag: string | null;
   myParticipant: ParticipantRecord | null;
   onExecuteTx: (label: string, dataHex: string, attachedValueWei?: bigint) => Promise<string | null>;
 }
@@ -43,9 +45,14 @@ interface ReputationPageProps {
 export const ReputationPage: React.FC<ReputationPageProps> = ({
   snapshot,
   walletSession,
+  myCallerTag,
   myParticipant,
   onExecuteTx,
 }) => {
+  const isAuthority = Boolean(
+    walletSession &&
+      isGrantAuthorityCaller(myCallerTag ?? myParticipant?.callerTag, snapshot.grantAuthority)
+  );
   // Open Participant Registration state
   const [handle, setHandle] = useState(myParticipant?.handle || "");
   const [profileUri, setProfileUri] = useState(myParticipant?.profileUri || "");
@@ -368,9 +375,13 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                   return (
                     <tr
                       key={p.callerTag}
-                      onClick={() => setRepTarget(p.callerTag)}
-                      className="cursor-pointer"
-                      title="Click to load caller tag into Authority console"
+                      onClick={isAuthority ? () => setRepTarget(p.callerTag) : undefined}
+                      className={isAuthority ? "cursor-pointer" : undefined}
+                      title={
+                        isAuthority
+                          ? "Click to load caller tag into Authority console"
+                          : undefined
+                      }
                     >
                       <td>
                         <div className="flex items-center gap-2 font-medium text-[#111113] dark:text-white">
@@ -409,7 +420,8 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
         </div>
       </div>
 
-      {/* Grexie Initial Grant Authority Console */}
+      {/* Grexie Initial Grant Authority Console — visible strictly to the authorized connected Honeypot account */}
+      {isAuthority && (
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header bg-[#FAFAF8] dark:bg-[#171A21]">
           <div className="flex items-center gap-2">
@@ -508,7 +520,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
               <select
                 value={fundPoolId}
                 onChange={(e) => setFundPoolId(Number(e.target.value) as PoolId)}
-                className="fs-input"
+                className="fs-select w-full"
               >
                 {DAO_POOLS.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -576,6 +588,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };
