@@ -45,7 +45,7 @@ BUDGET_HARD_CAP_USD = 50.0
 
 VAL_REGION = "us-east-2"
 PROVER_REGIONS = [
-    "us-east-2",
+    "us-east-1",
     "eu-west-2", "eu-west-2",
     "eu-north-1", "eu-north-1",
     "ap-northeast-1", "ap-northeast-1",
@@ -54,6 +54,7 @@ PROVER_REGIONS = [
 PLANETARY_REGIONS = sorted(set([VAL_REGION] + PROVER_REGIONS))
 
 RATES_USD_HR = {
+    "c7g.4xlarge_od": 0.58,
     "c7g.8xlarge_od": 1.16,
     "c7g.8xlarge_spot": 0.45,
     "c7a.16xlarge_spot": 1.45,
@@ -649,14 +650,14 @@ def main():
             prover_markets.append(market)
         print(f"  Prover markets: {prover_markets}", flush=True)
 
-        # 3. Launch 4x c7g.8xlarge Tier-64 Validators in us-east-2 (2 OD + 2 Spot, 15 Gbps private VPC full clique!)
-        print(f"[3/6] Launching 4x c7g.8xlarge Tier-64 Validators in {VAL_REGION} (32 vCPU / 15 Gbps NIC / private VPC mesh)...", flush=True)
+        # 3. Launch 4x c7g.4xlarge Tier-64 Validators On-Demand in us-east-2 (4 x 16 = 64 OD vCPUs exact,
+        #    12.5 Gbps NIC / 32 GiB RAM each, private VPC full clique, zero Spot quota dependency!)
+        print(f"[3/6] Launching 4x c7g.4xlarge Tier-64 Validators in {VAL_REGION} (16 vCPU / 12.5 Gbps NIC / private VPC mesh)...", flush=True)
         val_nodes: List[Dict[str, Any]] = []
         seed_peers: List[str] = []
         for i in range(4):
-            use_spot = i >= 2  # 2 OD (64 vCPU) + 2 Spot (64 vCPU) -> stays cleanly within 64 OD quota!
             udi = build_validator_userdata(args.image, CHAIN_ID, bulk_seed_hex, val_addrs, list(seed_peers), val_seeds[i], val_shielded_seeds[i], slot_ms=300, seals_tier=64)
-            iidi, mi = launch_instance(VAL_REGION, ami_arm_val, "c7g.8xlarge", sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=use_spot)
+            iidi, mi = launch_instance(VAL_REGION, ami_arm_val, "c7g.4xlarge", sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False)
             val_markets.append(mi)
             time.sleep(6)
             di = json.loads(paw.aws(["ec2", "describe-instances", "--instance-ids", iidi, "--query", "Reservations[0].Instances[0].{pub:PublicIpAddress,priv:PrivateIpAddress}", "--output", "json"], region=VAL_REGION))
@@ -678,7 +679,7 @@ def main():
         fin_lag_events: List[tuple] = []
         pending_submit_ts: List[float] = []
 
-        val_hr = sum(RATES_USD_HR["c7g.8xlarge_spot"] if m == "spot" else RATES_USD_HR["c7g.8xlarge_od"] for m in val_markets)
+        val_hr = sum(RATES_USD_HR["c7g.4xlarge_od"] for _ in val_markets)
         prover_hr = sum(RATES_USD_HR["c7a.16xlarge_spot"] if m == "spot" else RATES_USD_HR["c7a.16xlarge_od"] for m in prover_markets)
         sampler_state = {
             "phase": "bootstrap_and_proving",
@@ -1104,7 +1105,7 @@ def main():
             "seals_tier": 64,
             "image": args.image,
             "validator_region": VAL_REGION,
-            "validator_type": "4x c7g.8xlarge (32 vCPU / 15 Gbps NIC)",
+            "validator_type": "4x c7g.4xlarge (16 vCPU / 12.5 Gbps NIC)",
             "validator_markets": val_markets,
             "prover_fleet": f"{len(active_provers)}x c7a.16xlarge Spot ({len(active_provers)*64} AVX-512 cores)",
             "duration_secs": round(time.time() - t_campaign_start, 2),
