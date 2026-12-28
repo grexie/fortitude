@@ -2812,6 +2812,28 @@ impl FortNode {
             .get_code(&code_hash)?
             .ok_or_else(|| anyhow!("contract bytecode missing for {}", hex::encode(code_hash)))?;
 
+        // Protocol V12+: mirror live creator-only `init` (`0x00000000`) enforcement in dry-runs
+        // so `POST /call` / `fort_call` matches live execution for uninitialized / non-creator calls.
+        let proto_ver = self.active_protocol_params(height).protocol_version;
+        if proto_ver >= 12 {
+            let is_init = payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR;
+            let (sys_init_addr, sys_init_key) = fort_state::pending_creator_init_key(&contract);
+            let pending_creator = view_provider.get_storage(&sys_init_addr, &sys_init_key)?;
+            if is_init {
+                match pending_creator {
+                    Some(expected) if expected.as_slice() == caller_tag.as_slice() => {}
+                    Some(_) => {
+                        bail!("contract call reverted: init (0x00000000) may only be called by the contract creator/copier");
+                    }
+                    None => {
+                        bail!("contract call reverted: init (0x00000000) is disabled or already initialized on this contract");
+                    }
+                }
+            } else if pending_creator.is_some() {
+                bail!("contract call reverted: contract is awaiting creator initialization (0x00000000)");
+            }
+        }
+
         let overlay = BlockOverlay::new(view_provider);
         let snap = overlay.snapshot();
         let call_ctx = ChainCallContext {
@@ -2825,7 +2847,7 @@ impl FortNode {
         };
         let res = self
             .vm
-            .for_protocol(self.active_protocol_params(height).protocol_version)
+            .for_protocol(proto_ver)
             .execute_contract(
                 code_hash,
                 &code_bytes,

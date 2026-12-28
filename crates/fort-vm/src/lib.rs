@@ -699,12 +699,18 @@ impl FortVm {
             Ok(Ok(bytes)) => (Ok(bytes), out_overlay, out_journal, fuel_used, false, effective_storage_mode),
             Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false, caller_storage_mode),
             Err(err) => {
+                let err_chain = format!("{err:#}");
                 let is_oof = store.data().out_of_fuel
                     || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
-                    || err.to_string().contains("all fuel consumed")
-                    || err.to_string().contains("OutOfFuel");
+                    || err_chain.contains("all fuel consumed")
+                    || err_chain.contains("OutOfFuel");
+                let reason = if err_chain.contains("static-call: storage write forbidden in read-only context") {
+                    "static-call: storage write forbidden in read-only context".to_string()
+                } else {
+                    format!("delegate-call trapped: {err_chain}")
+                };
                 (
-                    Err(format!("delegate-call trapped: {err}")),
+                    Err(reason),
                     out_overlay,
                     out_journal,
                     fuel_used,
@@ -890,13 +896,19 @@ impl FortVm {
             }
             Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false),
             Err(err) => {
+                let err_chain = format!("{err:#}");
                 let is_oof = store.data().out_of_fuel
                     || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
-                    || err.to_string().contains("all fuel consumed")
-                    || err.to_string().contains("OutOfFuel");
+                    || err_chain.contains("all fuel consumed")
+                    || err_chain.contains("OutOfFuel");
                 let call_kind = if read_only { "static-call" } else { "call-contract" };
+                let reason = if err_chain.contains("static-call: storage write forbidden in read-only context") {
+                    "static-call: storage write forbidden in read-only context".to_string()
+                } else {
+                    format!("{call_kind} trapped: {err_chain}")
+                };
                 (
-                    Err(format!("{call_kind} trapped: {err:#}")),
+                    Err(reason),
                     out_overlay,
                     out_journal,
                     fuel_used,
