@@ -345,6 +345,7 @@ def run_seal():
     try:
         STATE["status"] = "sealing"
         os.makedirs("/data/batches", exist_ok=True)
+        os.chmod("/data/batches", 0o777)
         cmd = [
             "docker", "run", "--rm", "--network", "host", "-v", "/data:/data", IMAGE,
             "chaos-batch", "--action", "seal-to-dir",
@@ -431,6 +432,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sub_dir = f"/data/sub_{start_b}_{cnt}"
             shutil.rmtree(sub_dir, ignore_errors=True)
             os.makedirs(sub_dir, exist_ok=True)
+            os.chmod(sub_dir, 0o777)
             actual_files = 0
             for i in range(start_b, start_b + cnt):
                 src = f"/data/batches/batch_{i:04d}.bin"
