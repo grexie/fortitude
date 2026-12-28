@@ -257,7 +257,6 @@ def build_node_userdata(
         extra_args += [
             "--role", "full",
             "--require-durable-signer",
-            "--p2p-peer-bytes-per-sec", "268435456",
             "--slot-ms", str(slot_ms),
             "--bft-base-timeout-ms", "6000",
             "--bft-max-timeout-ms", "20000",
@@ -271,7 +270,6 @@ def build_node_userdata(
     elif role == "full":
         extra_args += [
             "--role", "full",
-            "--p2p-peer-bytes-per-sec", "268435456",
             "--p2p-max-validator-peers", "16",
             "--serve-history", "true",
             "--sync-bind", "0.0.0.0:9090",
@@ -284,7 +282,6 @@ def build_node_userdata(
         # True zero-genesis `--role rpc` cold-joiner syncing via FORTSS02 P2P snapshot!
         extra_args += [
             "--role", "rpc",
-            "--p2p-peer-bytes-per-sec", "268435456",
             "--p2p-max-validator-peers", "4",
             "--require-quorum-readiness",
             "--min-quorum", "7",
@@ -329,7 +326,7 @@ ExecStart=/usr/bin/docker run --rm --name fort-node --network host \\
   --p2p-bind 0.0.0.0:9665 \\
   ${{ADV_ARG}} \\
   --metrics-bind 0.0.0.0:9100 \\
-  --p2p-peer-bytes-per-sec 67108864 \\
+  --p2p-peer-bytes-per-sec 268435456 \\
   {args_str}
 ExecStop=/usr/bin/docker stop -t 10 fort-node
 
