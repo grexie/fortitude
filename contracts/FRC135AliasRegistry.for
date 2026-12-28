@@ -6,13 +6,20 @@ pragma forlica ^0.8.0;
 ///         shielded `forts2` receiving addresses with zero L1 consensus changes.
 ///
 /// Ownership model:
-/// - Funded / FIP-103 Mode B calls (`msg.sender != bytes32(0)`): authenticated natively
-///   via Fortitude's STARK-proven, contract-scoped anonymous `caller_tag` (`ownerKind = 1`).
-/// - Zero-balance FIP-103 Mode A sponsored onboarding (`msg.sender == bytes32(0)`):
+/// - Funded / FIP-103 Mode B self-registration (`register`, `msg.sender != bytes32(0)`):
+///   authenticated natively via Fortitude's STARK-proven, contract-scoped anonymous `caller_tag`
+///   (`ownerKind = 1`).
+/// - Delegated / cross-network / first-send registration (`registerFor`, `msg.sender != bytes32(0)`):
+///   a funded caller (e.g. a first-time sender bundling the call atomically with an initial shielded
+///   FORT transfer, a cross-network bridge/relayer, or an external network sponsor) pays L1 gas
+///   directly on behalf of a recipient. Ownership is bound strictly to the recipient's
+///   `ownerPkHash = SHA3-256("fort:frc135:pk:v1:" || ownerPk)` after verifying an ML-DSA-65
+///   proof-of-possession signature (`ownerKind = 2`), so the sponsor gains zero control over the alias.
+/// - Zero-balance FIP-103 Mode A sponsored onboarding (`registerSponsored`, `msg.sender == bytes32(0)`):
 ///   because Mode A carries no user STARK proof, Fortitude L1 mandates `msg.sender == 0`.
-///   `registerSponsored` therefore requires an ML-DSA-65 proof-of-possession signature
-///   verified via `crypto.verifyMlDsa65` (`ownerKind = 2`), preventing zero-tag hijacking.
-///   Once the wallet later receives FORT, it may call `claimCallerTagOwnership` to migrate
+///   `registerSponsored` therefore requires an ML-DSA-65 proof-of-possession signature verified via
+///   `crypto.verifyMlDsa65` (`ownerKind = 2`) and enforces an on-chain per-epoch anti-spam quota.
+///   Once any `ownerKind = 2` wallet receives FORT, it may call `claimCallerTagOwnership` to migrate
 ///   management to its native contract-scoped `caller_tag`.
 contract FRC135AliasRegistry {
     uint8 public constant STATUS_NONE = 0;
@@ -87,19 +94,39 @@ contract FRC135AliasRegistry {
         return shortAddr;
     }
 
+    /// @notice Registers a deterministic `forta1` short alias on behalf of a recipient, paid for
+    ///         by a funded caller (`msg.sender != 0`) — e.g. a first-time sender bundling the call
+    ///         atomically with an initial shielded FORT transfer, a cross-network bridge/relayer,
+    ///         or an external network sponsor.
+    ///         Because the caller pays L1 gas directly, `registerFor` is NOT subject to the Mode A
+    ///         per-epoch free-sponsorship quota. Ownership is bound strictly to `ownerPkHash` via
+    ///         the recipient's ML-DSA-65 proof-of-possession signature (`ownerKind = 2`).
+    function registerFor(
+        bytes memory forts2Public,
+        bytes4 forts2Checksum,
+        bytes memory ownerPk,
+        bytes memory sig
+    ) external returns (bytes32) {
+        require(msg.sender != bytes32(0), "FRC135: funded caller required (use registerSponsored)");
+        return _registerPkOwned(
+            forts2Public,
+            forts2Checksum,
+            ownerPk,
+            sig,
+            "fort:frc135:register-for:v1:"
+        );
+    }
+
     /// @notice Zero-balance FIP-103 Mode A sponsored registration (`msg.sender == 0` permitted).
-    ///         Binds ownership to `ownerPkHash = SHA3-256("fort:frc135:pk:v1:" || ownerPk)` after
-    ///         verifying an ML-DSA-65 proof-of-possession signature over the registration digest.
+    ///         Enforces the optional on-chain per-epoch anti-spam quota and binds ownership to
+    ///         `ownerPkHash = SHA3-256("fort:frc135:pk:v1:" || ownerPk)` after verifying an
+    ///         ML-DSA-65 proof-of-possession signature over the registration digest.
     function registerSponsored(
         bytes memory forts2Public,
         bytes4 forts2Checksum,
         bytes memory ownerPk,
         bytes memory sig
     ) external returns (bytes32) {
-        _validateForts2(forts2Public, forts2Checksum);
-        require(ownerPk.length == MLDSA65_PK_LEN, "FRC135: invalid ML-DSA-65 pk");
-        require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
-
         // Enforce optional on-chain per-epoch sponsored registration cap (anti-spam expenditure bound).
         if (sponsorEpochBlocks > 0 && maxSponsoredPerEpoch > 0) {
             uint64 ep = block.number / sponsorEpochBlocks;
@@ -107,13 +134,32 @@ contract FRC135AliasRegistry {
             require(used < maxSponsoredPerEpoch, "FRC135: sponsor epoch quota exceeded");
             sponsoredCountInEpoch[ep] = used + 1;
         }
+        return _registerPkOwned(
+            forts2Public,
+            forts2Checksum,
+            ownerPk,
+            sig,
+            "fort:frc135:register-sponsored:v1:"
+        );
+    }
+
+    function _registerPkOwned(
+        bytes memory forts2Public,
+        bytes4 forts2Checksum,
+        bytes memory ownerPk,
+        bytes memory sig,
+        string memory domainSep
+    ) internal returns (bytes32) {
+        _validateForts2(forts2Public, forts2Checksum);
+        require(ownerPk.length == MLDSA65_PK_LEN, "FRC135: invalid ML-DSA-65 pk");
+        require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
 
         bytes memory fullForts2 = abi.encodePacked(forts2Public, forts2Checksum);
         bytes32 pkHash = sha3(abi.encodePacked("fort:frc135:pk:v1:", ownerPk));
         uint64 authNonce = _pkAuthNonce[pkHash];
         bytes32 signMsg = sha3(
             abi.encodePacked(
-                "fort:frc135:register-sponsored:v1:",
+                domainSep,
                 chainId,
                 this.address,
                 pkHash,
@@ -123,7 +169,7 @@ contract FRC135AliasRegistry {
         );
         require(
             crypto.verifyMlDsa65(ownerPk, abi.encodePacked(signMsg), sig),
-            "FRC135: invalid sponsor PoP signature"
+            "FRC135: invalid PoP signature"
         );
         _pkAuthNonce[pkHash] = authNonce + 1;
 
@@ -295,7 +341,7 @@ contract FRC135AliasRegistry {
     }
 
     function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
-        return interfaceId == 0x80ada41b || interfaceId == 0x85579c60;
+        return interfaceId == 0x80ada41b || interfaceId == 0xadb8965f;
     }
 
     /// @dev Validates canonical 1,216-byte raw `forts2` public material + 4-byte SHA3 checksum:
