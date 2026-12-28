@@ -636,21 +636,44 @@ impl BftEngine {
                     // to `h + 1` (preserving lock if the new front is already 2-chain locked!).
                     if self.is_active_validator() {
                         let next_h = self.node.latest_height() + 1;
+                        let prev_lock = self
+                            .node
+                            .load_bft_lock_state()
+                            .ok()
+                            .flatten()
+                            .filter(|l| l.height == next_h);
                         let lock_to_save = if let Some(front) = self.pending_chain.front().filter(|p| p.height == next_h) {
                             let is_locked = self.pending_chain.len() >= 2 || front.voted_commit;
+                            let mono_highest = prev_lock
+                                .as_ref()
+                                .map(|l| l.highest_round.max(front.round))
+                                .unwrap_or(front.round);
+                            let (locked_round, locked_block_hash) = if let Some(plr) =
+                                prev_lock.as_ref().and_then(|l| l.locked_round)
+                            {
+                                if plr > front.round {
+                                    (Some(plr), prev_lock.as_ref().and_then(|l| l.locked_block_hash))
+                                } else {
+                                    (Some(front.round), Some(front.block_hash))
+                                }
+                            } else if is_locked {
+                                (Some(front.round), Some(front.block_hash))
+                            } else {
+                                (None, None)
+                            };
                             BftLockState {
                                 height: front.height,
-                                highest_round: front.round,
-                                locked_round: if is_locked { Some(front.round) } else { None },
-                                locked_block_hash: if is_locked { Some(front.block_hash) } else { None },
+                                highest_round: mono_highest,
+                                locked_round,
+                                locked_block_hash,
                                 valid_round: Some(front.round),
                                 valid_block_hash: Some(front.block_hash),
                                 high_qc_json: serde_json::to_string(&front.prepare_qc).ok(),
                                 locked_block_json: serde_json::to_string(&front.staged.block).ok(),
-                                last_tc_json: None,
+                                last_tc_json: prev_lock.and_then(|l| l.last_tc_json),
                             }
                         } else {
-                            BftLockState {
+                            prev_lock.unwrap_or(BftLockState {
                                 height: next_h,
                                 highest_round: 0,
                                 locked_round: None,
@@ -660,7 +683,7 @@ impl BftEngine {
                                 high_qc_json: None,
                                 locked_block_json: None,
                                 last_tc_json: None,
-                            }
+                            })
                         };
                         let _ = self.node.save_bft_lock_state(&lock_to_save);
                     }
@@ -722,16 +745,41 @@ impl BftEngine {
                 continue;
             }
             if entry.height == next_commit_h {
+                // `[CHAOS7-C01]` Preserve persisted `highest_round` monotonically when a validator
+                // timed out to round `r > entry.round` before receiving `PrepareQC(entry.height, entry.round)`.
+                // Without `.max(entry.round)`, `validate_bft_lock_transition` rejects `save_bft_lock_state`
+                // and aborts `emit_chained_commit_votes` before signing `Commit`, deadlocking the pipeline!
+                let prev_lock = self
+                    .node
+                    .load_bft_lock_state()
+                    .ok()
+                    .flatten()
+                    .filter(|l| l.height == entry.height);
+                let mono_highest = prev_lock
+                    .as_ref()
+                    .map(|l| l.highest_round.max(entry.round))
+                    .unwrap_or(entry.round);
+                let (locked_round, locked_block_hash) = if let Some(plr) =
+                    prev_lock.as_ref().and_then(|l| l.locked_round)
+                {
+                    if plr > entry.round {
+                        (Some(plr), prev_lock.as_ref().and_then(|l| l.locked_block_hash))
+                    } else {
+                        (Some(entry.round), Some(entry.block_hash))
+                    }
+                } else {
+                    (Some(entry.round), Some(entry.block_hash))
+                };
                 let durable_lock = BftLockState {
                     height: entry.height,
-                    highest_round: entry.round,
-                    locked_round: Some(entry.round),
-                    locked_block_hash: Some(entry.block_hash),
+                    highest_round: mono_highest,
+                    locked_round,
+                    locked_block_hash,
                     valid_round: Some(entry.round),
                     valid_block_hash: Some(entry.block_hash),
                     high_qc_json: serde_json::to_string(&entry.prepare_qc).ok(),
                     locked_block_json: serde_json::to_string(&entry.staged.block).ok(),
-                    last_tc_json: None,
+                    last_tc_json: prev_lock.and_then(|l| l.last_tc_json),
                 };
                 self.node.save_bft_lock_state(&durable_lock)?;
             }
@@ -3278,6 +3326,26 @@ mod tests {
                     }
                 }
             }
+        }
+
+        // 0. `[CHAOS7-C01]` Regression guard: simulate validators 0 & 1 timing out to round 2 at
+        //    height 1 (persisting `highest_round = 2`) BEFORE receiving `PrepareQC(h=1, r=0)`.
+        //    `emit_chained_commit_votes` must preserve `highest_round` monotonically and never
+        //    abort `Commit(1)` signing or deadlock `pending_chain` at `cur_h = 4`.
+        for i in 0..2 {
+            nodes[i]
+                .save_bft_lock_state(&BftLockState {
+                    height: 1,
+                    highest_round: 2,
+                    locked_round: None,
+                    locked_block_hash: None,
+                    valid_round: None,
+                    valid_block_hash: None,
+                    high_qc_json: None,
+                    locked_block_json: None,
+                    last_tc_json: None,
+                })
+                .expect("seed pre-timeout highest_round=2");
         }
 
         // 1. Run Chained HotStuff across all 4 validators to finalize heights 1..=6!
