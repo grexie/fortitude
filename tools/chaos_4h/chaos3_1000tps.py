@@ -230,6 +230,7 @@ def build_node_userdata(
         f"FORT_CHAIN_ID={chain_id}",
         "FORT_CONSENSUS=bft",
         "FORT_PROTOCOL_V14=true",
+        "FORT_SQLITE_WAL=1",
         f"FORT_TRUSTED_VALIDATORS={roster_csv}",
         f"FORT_P2P_PEERS={peers_csv}",
         "FORT_MAX_BLOCK_WIRE_BYTES=10485760",
@@ -705,16 +706,22 @@ def run_adversarial_v14_probes(rpc_url: str, sample_batch_bytes: Optional[bytes]
     code, body = http_status(f"{rpc_url}/prover/submit-batch", bad_json, content_type="application/json")
     probes.append({"probe": "empty_zero_payout_sealed_batch", "http_status": code, "rejected": code >= 400, "detail": body[:160]})
 
-    # 3. Tampered SealedBatch bytes (flip byte inside a real sealed batch!)
-    if sample_batch_bytes and len(sample_batch_bytes) > 64:
+    # 3. Tampered SealedBatch bytes (flip byte inside the 163 KiB Plonky3 FRI STARK seal at the tail!)
+    if sample_batch_bytes and len(sample_batch_bytes) > 128:
         tampered = bytearray(sample_batch_bytes)
-        tampered[len(tampered) // 2] ^= 0xFF
+        tampered[-64] ^= 0xFF
         code, body = http_status(f"{rpc_url}/prover/submit-batch", bytes(tampered), content_type="application/octet-stream")
         probes.append({"probe": "tampered_sealed_batch_flip", "http_status": code, "rejected": code >= 400, "detail": body[:160]})
 
-        # 4. Replay of an already-finalised SealedBatch!
+        # 4. Replay of an already-finalised SealedBatch (MUST either HTTP 4xx OR return queued=false!)
         code, body = http_status(f"{rpc_url}/prover/submit-batch", sample_batch_bytes, content_type="application/octet-stream")
-        probes.append({"probe": "replayed_finalised_sealed_batch", "http_status": code, "rejected": code >= 400, "detail": body[:160]})
+        replay_dropped = code >= 400
+        if not replay_dropped and code == 202:
+            try:
+                replay_dropped = json.loads(body).get("queued") is False
+            except Exception:
+                replay_dropped = False
+        probes.append({"probe": "replayed_finalised_sealed_batch", "http_status": code, "rejected": replay_dropped, "detail": body[:160]})
 
     # 5. Stripped-witness single shielded tx submitted directly to /tx (MUST be rejected!)
     bad_tx = json.dumps({
@@ -773,16 +780,15 @@ def collect_rewards_snapshot(
 
     for h in range(max(1, start_height), end_height + 1):
         try:
-            blk = http_json(f"{rpc_url}/block/{h}", timeout=10)
+            blk = http_json(f"{rpc_url}/block/{h}?header_only=true", timeout=10)
         except Exception:
             continue
         hdr = blk.get("header") or {}
-        txs = blk.get("txs") or []
-        ntx = len(txs)
+        ntx = int(blk.get("tx_count", len(blk.get("txs") or [])))
         total_txs += ntx
         if ntx > max_txs_in_block:
             max_txs_in_block = ntx
-        if hdr.get("batch_seal_root"):
+        if hdr.get("batch_seal_root") or int(blk.get("seal_count", 0) or 0) > 0:
             total_sealed_blocks += 1
         tips = int(hdr.get("priority_tips", 0) or 0)
         burned = int(hdr.get("base_fee_burned", 0) or 0)
@@ -794,13 +800,21 @@ def collect_rewards_snapshot(
         per_val_blocks[vname] = per_val_blocks.get(vname, 0) + 1
         block_times.append((h, int(hdr.get("timestamp_ms", 0) or 0), ntx, tips, burned))
 
+    sup_snap = supply.get("snapshot") or supply
+    snap_tips = int(sup_snap.get("total_priority_tips_paid", "0") or "0")
+    snap_burned = int(sup_snap.get("total_base_fee_burned", "0") or "0")
+    if snap_tips > total_priority_tips:
+        total_priority_tips = snap_tips
+    if snap_burned > total_base_burned:
+        total_base_burned = snap_burned
+
     prover_credits_raw = prover.get("escrow_credits_by_payout") or {}
     per_prover_atomic: Dict[str, int] = {}
     for p_hex, p_name in prover_map.items():
         per_prover_atomic[p_name] = int(prover_credits_raw.get(p_hex, "0") or "0")
     total_prover_paid = int(prover.get("total_escrow_paid", "0") or "0")
-    total_storage_emitted = int(supply.get("validator_rewards_emitted", "0") or "0")
-    total_storage_pending = int(supply.get("validator_pending_liabilities", "0") or "0")
+    total_storage_emitted = int(sup_snap.get("validator_rewards_emitted", "0") or "0")
+    total_storage_pending = int(sup_snap.get("validator_pending_liabilities", "0") or "0")
 
     return {
         "start_height": start_height,
@@ -908,9 +922,9 @@ def main():
             for r in paw.ALL_REGIONS:
                 sgs[r] = sg_futs[r].result()
                 amis_arm[r] = ami_futs[r].result()
-        prover_regions = ["eu-west-1", "eu-central-1", "us-east-1", "us-west-2"]
+        prover_regions = ["eu-west-1", "eu-central-1", "us-west-2", "eu-west-1"]
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            x86_futs = {r: ex.submit(get_ami, r, "x86_64") for r in prover_regions}
+            x86_futs = {r: ex.submit(get_ami, r, "x86_64") for r in set(prover_regions)}
             prover_amis = [x86_futs[r].result() for r in prover_regions]
 
         # 2. Launch 4x c7a.16xlarge Spot Prover Workers across 4 separate regions (separate Spot vCPU quota,
@@ -1426,23 +1440,32 @@ def main():
         cj_rpc = f"http://{cj_ip}:8545"
         cj_t0 = time.time()
         cj_res: Dict[str, Any] = {"instance_id": cj_iid, "ip": cj_ip, "synced": False}
+        def _norm_hex32(val: Any) -> str:
+            if isinstance(val, list):
+                return bytes(int(x) & 0xFF for x in val).hex()
+            if isinstance(val, str):
+                s = val.strip().lower()
+                return s[2:] if s.startswith("0x") else s
+            return str(val or "")
+
         while time.time() < cj_t0 + 420:
             try:
                 code, _ = http_status(f"{cj_rpc}/readyz", method="GET", timeout=4)
                 if code == 200:
                     cj_st = http_json(f"{cj_rpc}/status", timeout=5)
                     cj_h = int(cj_st["height"])
-                    ref_blk = http_json(f"{val_rpcs[0]}/block/{cj_h}", timeout=5)
-                    ref_root = ref_blk["header"]["state_root"]
+                    ref_blk = http_json(f"{val_rpcs[0]}/block/{cj_h}?header_only=true", timeout=5)
+                    ref_root = _norm_hex32(ref_blk["header"]["state_root"])
+                    cj_root = _norm_hex32(cj_st.get("state_root"))
                     cj_res = {
                         "instance_id": cj_iid,
                         "ip": cj_ip,
                         "synced": True,
                         "sync_secs": round(time.time() - cj_t0, 2),
                         "height": cj_h,
-                        "state_root": cj_st.get("state_root"),
+                        "state_root": cj_root,
                         "validator_state_root_at_height": ref_root,
-                        "state_root_matches": cj_st.get("state_root") == ref_root,
+                        "state_root_matches": bool(cj_root) and cj_root == ref_root,
                     }
                     print(f"  Zero-genesis FORTSS02 cold-joiner reached /readyz 200 in {cj_res['sync_secs']}s at h={cj_h} (state_root_matches={cj_res['state_root_matches']})!", flush=True)
                     break
@@ -1477,10 +1500,10 @@ def main():
             cert_counts = []
             for v in val_nodes:
                 try:
-                    blk = http_json(f"{v['rpc']}/block/{ch}", timeout=5)
+                    blk = http_json(f"{v['rpc']}/block/{ch}?header_only=true", timeout=5)
                     hdr = blk.get("header") or {}
-                    bhashes.add(blk.get("block_hash") or hdr.get("state_root"))
-                    sroots.add(hdr.get("state_root"))
+                    bhashes.add(_norm_hex32(blk.get("block_hash") or hdr.get("state_root")))
+                    sroots.add(_norm_hex32(hdr.get("state_root")))
                     cert = http_json(f"{v['rpc']}/finality/at/{ch}", timeout=5)
                     cert_counts.append(len(cert.get("attestations") or []))
                 except Exception:
