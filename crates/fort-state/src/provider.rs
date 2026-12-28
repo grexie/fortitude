@@ -740,6 +740,20 @@ pub trait StateProvider: Send + Sync {
     fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
         self.preview_batch_roots(batch)
     }
+    /// Chained HotStuff (`v0.8.3`): computes exact `StateRoots` for `batch` layered on top of
+    /// 0..=K uncommitted ancestor `(StateWriteBatch, StateRoots)` frames WITHOUT mutating live
+    /// RAM or SQLite, automatically skipping any ancestor already committed (`anc_height <= committed_height`).
+    fn preview_chained_batch_roots_staged(
+        &self,
+        ancestors: &[(&StateWriteBatch, StateRoots)],
+        batch: &mut StateWriteBatch,
+    ) -> Result<StateRoots> {
+        if ancestors.is_empty() {
+            self.preview_batch_roots_staged(batch)
+        } else {
+            bail!("preview_chained_batch_roots_staged unsupported by this state provider")
+        }
+    }
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots>;
     /// Persists a serialized block JSON & receipt JSONs alongside the ledger (no-op if stateless).
     fn persist_block_and_receipts(
@@ -969,6 +983,20 @@ pub trait StateProvider: Send + Sync {
     ) -> Result<[u8; 32]> {
         let _ = (batch, preview_roots);
         self.compute_manifest_hash()
+    }
+    /// Chained HotStuff (`v0.8.3`): computes the exact post-commit `manifest_hash` for `batch`
+    /// layered on top of uncommitted `ancestors`, automatically skipping any ancestor already committed.
+    fn preview_chained_batch_manifest_hash(
+        &self,
+        ancestors: &[(&StateWriteBatch, StateRoots)],
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> Result<[u8; 32]> {
+        if ancestors.is_empty() {
+            self.preview_batch_manifest_hash(batch, preview_roots)
+        } else {
+            bail!("preview_chained_batch_manifest_hash unsupported by this state provider")
+        }
     }
     /// Returns `true` when this provider is backed by a durable on-disk fenced signer watermark store (`[A01]`).
     fn is_durable_signer(&self) -> bool {
@@ -1221,6 +1249,255 @@ impl StateProvider for HistoricalStateView {
         _expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots> {
         bail!("HistoricalStateView is strictly read-only")
+    }
+}
+
+/// Read-only speculative `StateProvider` layering 1..=K uncommitted QC-certified ancestor blocks
+/// on top of a committed `StateProvider` for Protocol V14 Chained HotStuff (`v0.8.3`).
+pub struct ChainedStateOverlay {
+    base: Arc<dyn StateProvider>,
+    ancestors: Vec<(Arc<StateWriteBatch>, StateRoots)>,
+    ancestor_nullifiers: std::collections::HashSet<[u8; 32]>,
+    ancestor_note_roots: std::collections::HashSet<[u8; 32]>,
+    ancestor_accounts: std::collections::HashMap<Address, Account>,
+    ancestor_storage: std::collections::HashMap<(Address, Vec<u8>), Option<Vec<u8>>>,
+    ancestor_code: std::collections::HashMap<[u8; 32], Vec<u8>>,
+    ancestor_sponsor_budgets: std::collections::HashMap<[u8; 32], SponsorBudget>,
+    ancestor_sponsor_nonces: std::collections::HashSet<([u8; 32], u64)>,
+    ancestor_sponsor_epochs: std::collections::HashMap<[u8; 32], u64>,
+    ancestor_custody_states: std::collections::HashMap<Address, ContractCustodyState>,
+    ancestor_custody_buckets: std::collections::HashMap<(Address, [u8; 32]), ReservedBucket>,
+    ancestor_custody_notes: std::collections::HashMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
+    ancestor_spent_custody_notes: std::collections::HashSet<[u8; 32]>,
+    top_roots: StateRoots,
+    top_meta: ChainMeta,
+}
+
+impl ChainedStateOverlay {
+    pub fn new(
+        base: Arc<dyn StateProvider>,
+        ancestors: Vec<(Arc<StateWriteBatch>, StateRoots)>,
+    ) -> Result<Self> {
+        let mut ancestor_nullifiers = std::collections::HashSet::new();
+        let mut ancestor_note_roots = std::collections::HashSet::new();
+        let mut ancestor_accounts = std::collections::HashMap::new();
+        let mut ancestor_storage = std::collections::HashMap::new();
+        let mut ancestor_code = std::collections::HashMap::new();
+        let mut ancestor_sponsor_budgets = std::collections::HashMap::new();
+        let mut ancestor_sponsor_nonces = std::collections::HashSet::new();
+        let mut ancestor_sponsor_epochs = std::collections::HashMap::new();
+        let mut ancestor_custody_states = std::collections::HashMap::new();
+        let mut ancestor_custody_buckets = std::collections::HashMap::new();
+        let mut ancestor_custody_notes = std::collections::HashMap::new();
+        let mut ancestor_spent_custody_notes = std::collections::HashSet::new();
+
+        for (batch, roots) in &ancestors {
+            ancestor_note_roots.insert(roots.note_root);
+            for nf in &batch.nullifiers {
+                ancestor_nullifiers.insert(*nf);
+            }
+            for (addr, acct) in &batch.accounts {
+                ancestor_accounts.insert(*addr, acct.clone());
+            }
+            for (k, v) in &batch.storage {
+                ancestor_storage.insert(k.clone(), v.clone());
+            }
+            for (h, code) in &batch.code {
+                ancestor_code.insert(*h, code.clone());
+            }
+            for (id, b) in &batch.sponsor_updates {
+                ancestor_sponsor_budgets.insert(*id, b.clone());
+            }
+            for &(id, n) in &batch.sponsor_nonces {
+                ancestor_sponsor_nonces.insert((id, n));
+            }
+            for (id, ep) in &batch.sponsor_epoch_updates {
+                ancestor_sponsor_epochs.insert(*id, *ep);
+            }
+            for (addr, cs) in &batch.custody_updates {
+                ancestor_custody_states.insert(*addr, cs.clone());
+            }
+            for (k, b) in &batch.bucket_updates {
+                ancestor_custody_buckets.insert(*k, b.clone());
+            }
+            for (k, v) in &batch.custody_note_updates {
+                ancestor_custody_notes.insert(*k, v.clone());
+            }
+            for cm in &batch.spent_custody_notes {
+                ancestor_spent_custody_notes.insert(*cm);
+            }
+        }
+
+        let top_roots = ancestors
+            .last()
+            .map(|(_, r)| *r)
+            .unwrap_or(base.state_roots()?);
+        let top_meta = ancestors
+            .iter()
+            .rev()
+            .find_map(|(b, _)| b.meta.clone())
+            .unwrap_or(base.get_chain_meta()?);
+
+        Ok(Self {
+            base,
+            ancestors,
+            ancestor_nullifiers,
+            ancestor_note_roots,
+            ancestor_accounts,
+            ancestor_storage,
+            ancestor_code,
+            ancestor_sponsor_budgets,
+            ancestor_sponsor_nonces,
+            ancestor_sponsor_epochs,
+            ancestor_custody_states,
+            ancestor_custody_buckets,
+            ancestor_custody_notes,
+            ancestor_spent_custody_notes,
+            top_roots,
+            top_meta,
+        })
+    }
+
+    fn ancestor_refs(&self) -> Vec<(&StateWriteBatch, StateRoots)> {
+        self.ancestors
+            .iter()
+            .map(|(b, r)| (b.as_ref(), *r))
+            .collect()
+    }
+}
+
+impl StateProvider for ChainedStateOverlay {
+    fn get_account(&self, addr: &Address) -> Result<Option<Account>> {
+        if let Some(acct) = self.ancestor_accounts.get(addr) {
+            return Ok(Some(acct.clone()));
+        }
+        self.base.get_account(addr)
+    }
+    fn get_storage(&self, contract: &Address, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(val) = self.ancestor_storage.get(&(*contract, key.to_vec())) {
+            return Ok(val.clone());
+        }
+        self.base.get_storage(contract, key)
+    }
+    fn get_code(&self, code_hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        if let Some(code) = self.ancestor_code.get(code_hash) {
+            return Ok(Some(code.clone()));
+        }
+        self.base.get_code(code_hash)
+    }
+    fn has_nullifier(&self, nullifier: &[u8; 32]) -> Result<bool> {
+        if self.ancestor_nullifiers.contains(nullifier) {
+            return Ok(true);
+        }
+        self.base.has_nullifier(nullifier)
+    }
+    fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
+        if self.ancestor_note_roots.contains(root) {
+            return Ok(true);
+        }
+        self.base.is_known_note_root(root)
+    }
+    fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>> {
+        self.base.note_merkle_path(leaf_index)
+    }
+    fn list_notes(&self, from_index: u64, limit: usize) -> Result<Vec<ShieldedNoteRecord>> {
+        self.base.list_notes(from_index, limit)
+    }
+    fn state_roots(&self) -> Result<StateRoots> {
+        Ok(self.top_roots)
+    }
+    fn get_chain_meta(&self) -> Result<ChainMeta> {
+        Ok(self.top_meta.clone())
+    }
+    fn commit_chain_meta(&self, _meta: ChainMeta) -> Result<()> {
+        bail!("ChainedStateOverlay is strictly read-only")
+    }
+    fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
+        let mut copy = batch.clone();
+        self.preview_batch_roots_staged(&mut copy)
+    }
+    fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
+        let refs = self.ancestor_refs();
+        self.base.preview_chained_batch_roots_staged(&refs, batch)
+    }
+    fn preview_batch_manifest_hash(
+        &self,
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> Result<[u8; 32]> {
+        let refs = self.ancestor_refs();
+        self.base
+            .preview_chained_batch_manifest_hash(&refs, batch, preview_roots)
+    }
+    fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
+        if let Some(b) = self.ancestor_sponsor_budgets.get(sponsor_id) {
+            return Ok(Some(b.clone()));
+        }
+        self.base.get_sponsor_budget(sponsor_id)
+    }
+    fn has_sponsor_nonce(&self, sponsor_id: &[u8; 32], nonce: u64) -> Result<bool> {
+        if self.ancestor_sponsor_nonces.contains(&(*sponsor_id, nonce)) {
+            return Ok(true);
+        }
+        self.base.has_sponsor_nonce(sponsor_id, nonce)
+    }
+    fn get_sponsor_epoch(&self, sponsor_id: &[u8; 32]) -> Result<u64> {
+        if let Some(&ep) = self.ancestor_sponsor_epochs.get(sponsor_id) {
+            return Ok(ep);
+        }
+        self.base.get_sponsor_epoch(sponsor_id)
+    }
+    fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
+        if let Some(cs) = self.ancestor_custody_states.get(contract) {
+            return Ok(Some(cs.clone()));
+        }
+        self.base.get_custody_state(contract)
+    }
+    fn get_custody_bucket(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+    ) -> Result<Option<ReservedBucket>> {
+        if let Some(b) = self.ancestor_custody_buckets.get(&(*contract, *bucket_id)) {
+            return Ok(Some(b.clone()));
+        }
+        self.base.get_custody_bucket(contract, bucket_id)
+    }
+    fn get_custody_note(
+        &self,
+        contract: &Address,
+        note_cm: &[u8; 32],
+    ) -> Result<Option<CustodyNoteRecord>> {
+        if let Some(opt) = self.ancestor_custody_notes.get(&(*contract, *note_cm)) {
+            return Ok(opt.clone());
+        }
+        self.base.get_custody_note(contract, note_cm)
+    }
+    fn has_spent_custody_note(&self, note_cm: &[u8; 32]) -> Result<bool> {
+        if self.ancestor_spent_custody_notes.contains(note_cm) {
+            return Ok(true);
+        }
+        self.base.has_spent_custody_note(note_cm)
+    }
+    fn certificate_index(&self) -> Result<CertificateIndex> {
+        self.base.certificate_index()
+    }
+    fn mark_reconciled(&self, _height: u64) -> Result<()> {
+        bail!("ChainedStateOverlay is strictly read-only")
+    }
+    fn commit_batch(&self, _batch: StateWriteBatch) -> Result<StateRoots> {
+        bail!("ChainedStateOverlay is strictly read-only")
+    }
+    fn export_snapshot(&self) -> Result<FullStateSnapshot> {
+        bail!("ChainedStateOverlay does not support export_snapshot")
+    }
+    fn import_snapshot_verified(
+        &self,
+        _snapshot: FullStateSnapshot,
+        _expected_roots: StateRoots,
+        _expected_manifest_hash: Option<[u8; 32]>,
+    ) -> Result<StateRoots> {
+        bail!("ChainedStateOverlay does not support import_snapshot_verified")
     }
 }
 
@@ -1755,6 +2032,293 @@ impl MemoryStateInner {
             }
         }
         sha3_256(&buf)
+    }
+
+    /// Chained HotStuff (`v0.8.3`): streaming `b"fort:snap:manifest:v2:"` computation for `batch`
+    /// layered on top of uncommitted `ancestors`, producing the exact bit-for-bit manifest hash
+    /// of committing `ancestors[0]..ancestors[k-1]` followed by `batch` sequentially.
+    fn preview_chained_batch_manifest_hash_in_place(
+        &self,
+        ancestors: &[(&StateWriteBatch, StateRoots)],
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> [u8; 32] {
+        if ancestors.is_empty() {
+            return self.preview_batch_manifest_hash_in_place(batch, preview_roots);
+        }
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(b"fort:snap:manifest:v2:");
+        hasher.update(preview_roots.state_root);
+        hasher.update(preview_roots.accounts_root);
+        hasher.update(preview_roots.note_root);
+        hasher.update(preview_roots.nullifier_root);
+
+        let any_code = ancestors.iter().any(|(b, _)| !b.code.is_empty()) || !batch.code.is_empty();
+        if !any_code {
+            hasher.update((self.code.len() as u32).to_le_bytes());
+            for (h, bytes) in &self.code {
+                hasher.update(h);
+                hasher.update(sha3_256(bytes));
+            }
+        } else {
+            let mut merged_code: BTreeMap<[u8; 32], &[u8]> = self
+                .code
+                .iter()
+                .map(|(h, b)| (*h, b.as_slice()))
+                .collect();
+            for (anc, _) in ancestors {
+                for (h, b) in &anc.code {
+                    merged_code.insert(*h, b.as_slice());
+                }
+            }
+            for (h, b) in &batch.code {
+                merged_code.insert(*h, b.as_slice());
+            }
+            hasher.update((merged_code.len() as u32).to_le_bytes());
+            for (h, bytes) in &merged_code {
+                hasher.update(h);
+                hasher.update(sha3_256(bytes));
+            }
+        }
+
+        let cap = self
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let total_added_notes: usize = ancestors
+            .iter()
+            .map(|(b, _)| b.new_notes.len())
+            .sum::<usize>()
+            + batch.new_notes.len();
+        let will_rollover = total_added_notes > 0
+            && ((self.note_tree.len() as u64).saturating_add(total_added_notes as u64) > cap
+                || (self.note_tree.len() as u64) >= cap);
+
+        let mut sim_meta = batch.meta.clone().unwrap_or_else(|| {
+            ancestors
+                .iter()
+                .rev()
+                .find_map(|(b, _)| b.meta.clone())
+                .unwrap_or_else(|| self.meta.clone())
+        });
+        if self.meta.note_tree_epoch > sim_meta.note_tree_epoch {
+            sim_meta.note_tree_epoch = self.meta.note_tree_epoch;
+        }
+        for r in &self.meta.retained_epoch_note_roots {
+            if !sim_meta.retained_epoch_note_roots.contains(r) {
+                sim_meta.retained_epoch_note_roots.push(*r);
+            }
+        }
+
+        let mut sim_root_history = self.note_root_history.clone();
+        let mut sim_known_roots = self.known_note_roots.clone();
+        let mut record_root = |r: [u8; 32]| {
+            if sim_known_roots.insert(r) {
+                sim_root_history.push_back(r);
+                while sim_root_history.len() > MAX_RETAINED_NOTE_ROOTS {
+                    if let Some(ev) = sim_root_history.pop_front() {
+                        sim_known_roots.remove(&ev);
+                    }
+                }
+            }
+        };
+
+        let mut new_rollover_epochs: Vec<ArchivedEpochSnapshot> = Vec::new();
+        if !will_rollover {
+            let total_notes = self.notes.len() + total_added_notes;
+            hasher.update((total_notes as u32).to_le_bytes());
+            {
+                let cache = self.sync_notes_manifest_cache();
+                hasher.update(&cache.2);
+            }
+            let mut cur_idx = self.note_tree.len() as u64;
+            for (anc, anc_roots) in ancestors {
+                for (cm, enc) in &anc.new_notes {
+                    hasher.update(cur_idx.to_le_bytes());
+                    hasher.update(cm);
+                    hasher.update(hash_encrypted_note(enc));
+                    cur_idx += 1;
+                }
+                record_root(anc_roots.note_root);
+            }
+            for (cm, enc) in &batch.new_notes {
+                hasher.update(cur_idx.to_le_bytes());
+                hasher.update(cm);
+                hasher.update(hash_encrypted_note(enc));
+                cur_idx += 1;
+            }
+        } else {
+            let mut sim_tree = self.note_tree.clone();
+            let mut sim_notes = self.notes.clone();
+            let mut sim_epoch = self.meta.note_tree_epoch;
+            let all_batches = ancestors
+                .iter()
+                .map(|(b, _)| *b)
+                .chain(std::iter::once(batch));
+            for b in all_batches {
+                for (cm, enc) in &b.new_notes {
+                    if (sim_tree.len() as u64) >= cap {
+                        let archived_root = sim_tree.root();
+                        if !sim_meta.retained_epoch_note_roots.contains(&archived_root) {
+                            sim_meta.retained_epoch_note_roots.push(archived_root);
+                        }
+                        record_root(archived_root);
+                        let archived_notes = std::mem::take(&mut sim_notes);
+                        sim_tree = NoteCommitmentTree::default();
+                        new_rollover_epochs.push(ArchivedEpochSnapshot {
+                            epoch: sim_epoch,
+                            root: archived_root,
+                            notes: archived_notes,
+                        });
+                        sim_epoch = sim_epoch.saturating_add(1);
+                        record_root(sim_tree.root());
+                    }
+                    let leaf_index = sim_tree.append(*cm);
+                    sim_notes.push(ShieldedNoteRecord {
+                        leaf_index,
+                        commitment: *cm,
+                        encrypted_note: enc.clone(),
+                    });
+                }
+                record_root(sim_tree.root());
+            }
+            if sim_epoch > sim_meta.note_tree_epoch {
+                sim_meta.note_tree_epoch = sim_epoch;
+            }
+            hasher.update((sim_notes.len() as u32).to_le_bytes());
+            for rec in &sim_notes {
+                hasher.update(rec.leaf_index.to_le_bytes());
+                hasher.update(rec.commitment);
+                hasher.update(hash_encrypted_note(&rec.encrypted_note));
+            }
+        }
+
+        record_root(preview_roots.note_root);
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(&(sim_root_history.len() as u32).to_le_bytes());
+        for r in &sim_root_history {
+            buf.extend_from_slice(r);
+        }
+        buf.extend_from_slice(&sim_meta.commitment());
+
+        let has_sponsors = !self.sponsor_budgets.is_empty()
+            || !self.sponsor_used_nonces.is_empty()
+            || !self.sponsor_budget_epochs.is_empty()
+            || ancestors.iter().any(|(b, _)| {
+                !b.sponsor_updates.is_empty()
+                    || !b.sponsor_nonces.is_empty()
+                    || !b.sponsor_epoch_updates.is_empty()
+            })
+            || !batch.sponsor_updates.is_empty()
+            || !batch.sponsor_nonces.is_empty()
+            || !batch.sponsor_epoch_updates.is_empty();
+        if has_sponsors {
+            let mut sb = self.sponsor_budgets.clone();
+            let mut sn = self.sponsor_used_nonces.clone();
+            let mut se = self.sponsor_budget_epochs.clone();
+            for b in ancestors.iter().map(|(b, _)| *b).chain(std::iter::once(batch)) {
+                for (id, bud) in &b.sponsor_updates {
+                    sb.insert(*id, bud.clone());
+                }
+                for &(id, nonce) in &b.sponsor_nonces {
+                    sn.insert((id, nonce));
+                }
+                for (id, ep) in &b.sponsor_epoch_updates {
+                    se.insert(*id, *ep);
+                }
+            }
+            buf.extend_from_slice(b"fort:snap:sponsors:v1:");
+            buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+            for b in sb.values() {
+                buf.extend_from_slice(&b.sponsor_id);
+                buf.extend_from_slice(&b.remaining_budget.to_le_bytes());
+                buf.extend_from_slice(&b.max_fee_per_tx.to_le_bytes());
+                buf.extend_from_slice(&b.max_spend_per_epoch.to_le_bytes());
+                buf.extend_from_slice(&b.epoch_spent.to_le_bytes());
+            }
+            buf.extend_from_slice(&(sn.len() as u32).to_le_bytes());
+            for (id, nonce) in &sn {
+                buf.extend_from_slice(id);
+                buf.extend_from_slice(&nonce.to_le_bytes());
+            }
+            buf.extend_from_slice(&(se.len() as u32).to_le_bytes());
+            for (id, ep) in &se {
+                buf.extend_from_slice(id);
+                buf.extend_from_slice(&ep.to_le_bytes());
+            }
+        }
+
+        if !self.cached_historical_epoch_digests.is_empty() || !new_rollover_epochs.is_empty() {
+            let mut merged_digests = self.cached_historical_epoch_digests.clone();
+            for ep in &new_rollover_epochs {
+                let item_digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+                merged_digests.insert(ep.epoch, (ep.root, item_digest));
+            }
+            buf.extend_from_slice(b"fort:snap:hist-epochs:v1:");
+            buf.extend_from_slice(&(merged_digests.len() as u32).to_le_bytes());
+            for (&epoch, &(root, item_digest)) in &merged_digests {
+                buf.extend_from_slice(&epoch.to_le_bytes());
+                buf.extend_from_slice(&root);
+                buf.extend_from_slice(&item_digest);
+            }
+        }
+
+        let has_custody = !self.custody_states.is_empty()
+            || !self.custody_buckets.is_empty()
+            || ancestors
+                .iter()
+                .any(|(b, _)| !b.custody_updates.is_empty() || !b.bucket_updates.is_empty())
+            || !batch.custody_updates.is_empty()
+            || !batch.bucket_updates.is_empty();
+        if has_custody {
+            let mut cs = self.custody_states.clone();
+            let mut cb = self.custody_buckets.clone();
+            for b in ancestors.iter().map(|(b, _)| *b).chain(std::iter::once(batch)) {
+                for (addr, st) in &b.custody_updates {
+                    cs.insert(*addr, st.clone());
+                }
+                for (k, bkt) in &b.bucket_updates {
+                    cb.insert(*k, bkt.clone());
+                }
+            }
+            if let Some(cr) = compute_custody_commitment(&cs, &cb) {
+                buf.extend_from_slice(b"fort:snap:custody:v1:");
+                buf.extend_from_slice(&cr);
+            }
+        }
+
+        let has_mode_b = !self.custody_notes.is_empty()
+            || !self.spent_custody_notes.is_empty()
+            || ancestors.iter().any(|(b, _)| {
+                !b.custody_note_updates.is_empty() || !b.spent_custody_notes.is_empty()
+            })
+            || !batch.custody_note_updates.is_empty()
+            || !batch.spent_custody_notes.is_empty();
+        if has_mode_b {
+            let mut cn = self.custody_notes.clone();
+            let mut sp = self.spent_custody_notes.clone();
+            for b in ancestors.iter().map(|(b, _)| *b).chain(std::iter::once(batch)) {
+                for (k, v) in &b.custody_note_updates {
+                    match v {
+                        Some(rec) => {
+                            cn.insert(*k, rec.clone());
+                        }
+                        None => {
+                            cn.remove(k);
+                        }
+                    }
+                }
+                for cm in &b.spent_custody_notes {
+                    sp.insert(*cm);
+                }
+            }
+            if let Some(mr) = compute_custody_notes_commitment(&cn, &sp) {
+                buf.extend_from_slice(b"fort:snap:modeb:v1:");
+                buf.extend_from_slice(&mr);
+            }
+        }
+        hasher.update(&buf);
+        hasher.finalize().into()
     }
 
     fn record_note_root(&mut self, root: [u8; 32]) {
@@ -3094,6 +3658,182 @@ impl StateProvider for MemoryStateProvider {
             });
         }
         Ok(out.roots)
+    }
+
+    fn preview_chained_batch_roots_staged(
+        &self,
+        ancestors: &[(&StateWriteBatch, StateRoots)],
+        batch: &mut StateWriteBatch,
+    ) -> Result<StateRoots> {
+        let guard = self.inner.read().unwrap();
+        let active: Vec<(&StateWriteBatch, StateRoots)> = ancestors
+            .iter()
+            .copied()
+            .filter(|(b, _)| {
+                b.meta
+                    .as_ref()
+                    .map(|m| m.height)
+                    .unwrap_or(u64::MAX)
+                    > guard.meta.height
+            })
+            .collect();
+        if active.is_empty() {
+            drop(guard);
+            return self.preview_batch_roots_staged(batch);
+        }
+
+        let cap = guard
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let anc_note_count: u64 = active.iter().map(|(b, _)| b.new_notes.len() as u64).sum();
+        let total_new_notes = anc_note_count.saturating_add(batch.new_notes.len() as u64);
+        let will_rollover = total_new_notes > 0
+            && ((guard.note_tree.len() as u64).saturating_add(total_new_notes) > cap
+                || (guard.note_tree.len() as u64) >= cap);
+
+        let mut cloned = MemoryStateInner {
+            accounts: guard.accounts.clone(),
+            storage: BTreeMap::new(),
+            storage_tries: guard.storage_tries.clone(),
+            accounts_trie: guard.accounts_trie.clone(),
+            code: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            nullifier_trie: guard.nullifier_trie.clone(),
+            note_tree: if will_rollover {
+                guard.note_tree.clone()
+            } else {
+                NoteCommitmentTree::default()
+            },
+            notes: Vec::new(),
+            historical_epoch_notes: BTreeMap::new(),
+            historical_epoch_trees: BTreeMap::new(),
+            cached_historical_epoch_digests: BTreeMap::new(),
+            sponsor_budgets: BTreeMap::new(),
+            sponsor_used_nonces: BTreeSet::new(),
+            sponsor_budget_epochs: BTreeMap::new(),
+            custody_states: guard.custody_states.clone(),
+            custody_buckets: guard.custody_buckets.clone(),
+            custody_notes: guard.custody_notes.clone(),
+            spent_custody_notes: guard.spent_custody_notes.clone(),
+            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
+            known_note_roots: BTreeSet::new(),
+            note_root_history: VecDeque::new(),
+            roots: guard.roots,
+            meta: guard.meta.clone(),
+            finality_certs: BTreeMap::new(),
+            local_signer_watermarks: BTreeMap::new(),
+            signer_watermark_floors: BTreeMap::new(),
+            initialized_signers: BTreeSet::new(),
+            local_bft_votes: BTreeMap::new(),
+            local_bft_locks: BTreeMap::new(),
+            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            earliest_historical_state_height: guard.earliest_historical_state_height,
+            account_history: BTreeMap::new(),
+            storage_history: BTreeMap::new(),
+            custody_history: BTreeMap::new(),
+            custody_bucket_history: BTreeMap::new(),
+        };
+
+        if will_rollover {
+            for (anc, _) in &active {
+                let _ = cloned.apply_batch_incremental_with_base(
+                    anc,
+                    false,
+                    None,
+                    Some(&guard.nullifiers),
+                );
+            }
+            let out = cloned.apply_batch_incremental_with_base(
+                batch,
+                false,
+                None,
+                Some(&guard.nullifiers),
+            );
+            return Ok(out.roots);
+        }
+
+        for (anc, _) in &active {
+            let _ = cloned.apply_batch_incremental_with_base(
+                anc,
+                false,
+                Some(&guard.note_tree),
+                Some(&guard.nullifiers),
+            );
+            for nf in &anc.nullifiers {
+                cloned.nullifiers.insert(*nf);
+            }
+        }
+        let base_nf_root = cloned.nullifier_trie.root();
+        let out = cloned.apply_batch_incremental_with_base(
+            batch,
+            false,
+            Some(&guard.note_tree),
+            Some(&guard.nullifiers),
+        );
+
+        let mut all_cms: Vec<[u8; 32]> = Vec::with_capacity(total_new_notes as usize);
+        for (anc, _) in &active {
+            all_cms.extend(anc.new_notes.iter().map(|(cm, _)| *cm));
+        }
+        let base_note_len = guard.note_tree.len() + all_cms.len();
+        let base_note_root = active
+            .last()
+            .map(|(_, r)| r.note_root)
+            .unwrap_or_else(|| guard.note_tree.root());
+        all_cms.extend(batch.new_notes.iter().map(|(cm, _)| *cm));
+        let updated_note_root = guard.note_tree.preview_root_with_appends(&all_cms);
+
+        let base_state_root = compute_unified_state_root(
+            &out.roots.accounts_root,
+            &updated_note_root,
+            &out.roots.nullifier_root,
+        );
+        let state_root = fold_custody_notes_into_state_root(
+            fold_custody_into_state_root(
+                base_state_root,
+                compute_custody_commitment(&cloned.custody_states, &cloned.custody_buckets),
+            ),
+            compute_custody_notes_commitment(&cloned.custody_notes, &cloned.spent_custody_notes),
+        );
+        let final_roots = StateRoots {
+            state_root,
+            accounts_root: out.roots.accounts_root,
+            note_root: updated_note_root,
+            nullifier_root: out.roots.nullifier_root,
+        };
+        if batch.nullifiers.len() >= 16 || batch.new_notes.len() >= 16 {
+            batch.precomputed_transition = Some(PrecomputedStateTransition {
+                base_nullifier_root: base_nf_root,
+                nullifiers_len: batch.nullifiers.len(),
+                updated_nullifier_trie: cloned.nullifier_trie,
+                base_note_root,
+                base_note_len,
+                new_notes_len: batch.new_notes.len(),
+                updated_note_root,
+            });
+        }
+        Ok(final_roots)
+    }
+
+    fn preview_chained_batch_manifest_hash(
+        &self,
+        ancestors: &[(&StateWriteBatch, StateRoots)],
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> Result<[u8; 32]> {
+        let guard = self.inner.read().unwrap();
+        let active: Vec<(&StateWriteBatch, StateRoots)> = ancestors
+            .iter()
+            .copied()
+            .filter(|(b, _)| {
+                b.meta
+                    .as_ref()
+                    .map(|m| m.height)
+                    .unwrap_or(u64::MAX)
+                    > guard.meta.height
+            })
+            .collect();
+        Ok(guard.preview_chained_batch_manifest_hash_in_place(&active, batch, preview_roots))
     }
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
@@ -6584,6 +7324,16 @@ impl StateProvider for SqliteStateProvider {
         self.cache.preview_batch_manifest_hash(batch, preview_roots)
     }
 
+    fn preview_chained_batch_manifest_hash(
+        &self,
+        ancestors: &[(&StateWriteBatch, StateRoots)],
+        batch: &StateWriteBatch,
+        preview_roots: &StateRoots,
+    ) -> Result<[u8; 32]> {
+        self.cache
+            .preview_chained_batch_manifest_hash(ancestors, batch, preview_roots)
+    }
+
     fn prove_account_smt(&self, addr: &Address) -> Result<Option<Vec<(bool, [u8; 32])>>> {
         self.cache.prove_account_smt(addr)
     }
@@ -6602,6 +7352,15 @@ impl StateProvider for SqliteStateProvider {
 
     fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
         self.cache.preview_batch_roots_staged(batch)
+    }
+
+    fn preview_chained_batch_roots_staged(
+        &self,
+        ancestors: &[(&StateWriteBatch, StateRoots)],
+        batch: &mut StateWriteBatch,
+    ) -> Result<StateRoots> {
+        self.cache
+            .preview_chained_batch_roots_staged(ancestors, batch)
     }
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
@@ -6759,7 +7518,7 @@ impl StateProvider for SqliteStateProvider {
             }
         }
         if !batch.nullifiers.is_empty() {
-            const NF_CHUNK: usize = 64;
+            const NF_CHUNK: usize = 256;
             let mut full_chunks = batch.nullifiers.chunks_exact(NF_CHUNK);
             if full_chunks.len() > 0 {
                 let mut sql = String::from("INSERT OR IGNORE INTO nullifiers (nullifier) VALUES ");
@@ -6815,7 +7574,7 @@ impl StateProvider for SqliteStateProvider {
             tx.execute("DELETE FROM shielded_notes", [])?;
         }
         if !encoded_active_notes.is_empty() {
-            const NOTE_CHUNK: usize = 64;
+            const NOTE_CHUNK: usize = 256;
             let mut full_chunks = encoded_active_notes.chunks_exact(NOTE_CHUNK);
             if full_chunks.len() > 0 {
                 let mut sql = String::from(
@@ -6964,7 +7723,7 @@ impl StateProvider for SqliteStateProvider {
                 committed_block_hash = Some((height, bh));
             }
             if !receipts.is_empty() {
-                const RCPT_CHUNK: usize = 64;
+                const RCPT_CHUNK: usize = 256;
                 let mut full_chunks = receipts.chunks_exact(RCPT_CHUNK);
                 if full_chunks.len() > 0 {
                     let mut sql = String::from(
@@ -7219,7 +7978,7 @@ impl StateProvider for SqliteStateProvider {
             }
             if !next_inner.nullifiers.is_empty() {
                 let nfs: Vec<[u8; 32]> = next_inner.nullifiers.iter().copied().collect();
-                const NF_CHUNK: usize = 64;
+                const NF_CHUNK: usize = 256;
                 let mut full_chunks = nfs.chunks_exact(NF_CHUNK);
                 if full_chunks.len() > 0 {
                     let mut sql = String::from("INSERT INTO nullifiers (nullifier) VALUES ");
@@ -7246,7 +8005,7 @@ impl StateProvider for SqliteStateProvider {
                 }
             }
             if !encoded_snap_notes.is_empty() {
-                const NOTE_CHUNK: usize = 64;
+                const NOTE_CHUNK: usize = 256;
                 let mut full_chunks = encoded_snap_notes.chunks_exact(NOTE_CHUNK);
                 if full_chunks.len() > 0 {
                     let mut sql = String::from(
@@ -8778,5 +9537,100 @@ mod storage_staging_tests {
             .starts_with("FORTRC01:"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chained_state_overlay_matches_sequential_commit_bit_for_bit() {
+        let base: Arc<dyn StateProvider> = Arc::new(MemoryStateProvider::new());
+        let ref_db: Arc<dyn StateProvider> = Arc::new(MemoryStateProvider::new());
+        let contract = Address([0x44; 32]);
+        let make_batch = |h: u64, count: u32| -> StateWriteBatch {
+            let mut b = StateWriteBatch::default();
+            for i in 0..count {
+                let mut nf = [0u8; 32];
+                nf[0..8].copy_from_slice(&h.to_le_bytes());
+                nf[8..12].copy_from_slice(&i.to_le_bytes());
+                b.nullifiers.push(nf);
+                let mut cm = [0u8; 32];
+                cm[0..8].copy_from_slice(&h.to_le_bytes());
+                cm[8..12].copy_from_slice(&i.to_le_bytes());
+                cm[31] = 0xAA;
+                b.new_notes.push((
+                    cm,
+                    EncryptedNote {
+                        ephemeral_tag: [(h as u8) ^ 1; 4],
+                        kem_ciphertext: vec![(h as u8) ^ 2; 64],
+                        ciphertext: vec![(i & 0xff) as u8; 48],
+                        mac: [(h as u8) ^ 3; 32],
+                    },
+                ));
+            }
+            b.storage.insert(
+                (contract, format!("seal:{h}").into_bytes()),
+                Some(vec![h as u8; 16]),
+            );
+            let mut meta = ChainMeta::default();
+            meta.height = h;
+            meta.last_block_hash = [h as u8; 32];
+            b.meta = Some(meta);
+            b
+        };
+
+        let mut b1 = make_batch(1, 32);
+        let mut b2 = make_batch(2, 32);
+        let mut b3 = make_batch(3, 32);
+
+        let r1 = base.preview_batch_roots_staged(&mut b1).unwrap();
+        let m1 = base.preview_batch_manifest_hash(&b1, &r1).unwrap();
+
+        let ov1 = Arc::new(
+            ChainedStateOverlay::new(base.clone(), vec![(Arc::new(b1.clone()), r1)]).unwrap(),
+        );
+        assert!(ov1.has_nullifier(&b1.nullifiers[0]).unwrap());
+        assert_eq!(
+            ov1.get_storage(&contract, b"seal:1").unwrap(),
+            Some(vec![1u8; 16])
+        );
+        let r2 = ov1.preview_batch_roots_staged(&mut b2).unwrap();
+        let m2 = ov1.preview_batch_manifest_hash(&b2, &r2).unwrap();
+
+        let ov2 = Arc::new(
+            ChainedStateOverlay::new(
+                base.clone(),
+                vec![(Arc::new(b1.clone()), r1), (Arc::new(b2.clone()), r2)],
+            )
+            .unwrap(),
+        );
+        let r3 = ov2.preview_batch_roots_staged(&mut b3).unwrap();
+        let m3 = ov2.preview_batch_manifest_hash(&b3, &r3).unwrap();
+
+        let ref_r1 = ref_db.commit_batch(b1.clone()).unwrap();
+        let ref_m1 = ref_db.compute_manifest_hash().unwrap();
+        assert_eq!(r1, ref_r1);
+        assert_eq!(m1, ref_m1);
+
+        let ref_r2 = ref_db.commit_batch(b2.clone()).unwrap();
+        let ref_m2 = ref_db.compute_manifest_hash().unwrap();
+        assert_eq!(r2, ref_r2);
+        assert_eq!(m2, ref_m2);
+
+        let ref_r3 = ref_db.commit_batch(b3.clone()).unwrap();
+        let ref_m3 = ref_db.compute_manifest_hash().unwrap();
+        assert_eq!(r3, ref_r3);
+        assert_eq!(m3, ref_m3);
+
+        // Now commit B1 on `base` WHILE `ov2` still carries `[B1, B2]` — verify race-free auto-skip!
+        let base_r1 = base.commit_batch(b1).unwrap();
+        assert_eq!(base_r1, ref_r1);
+        let mut b3_again = make_batch(3, 32);
+        let r3_after_b1_commit = ov2.preview_batch_roots_staged(&mut b3_again).unwrap();
+        let m3_after_b1_commit = ov2
+            .preview_batch_manifest_hash(&b3_again, &r3_after_b1_commit)
+            .unwrap();
+        assert_eq!(r3_after_b1_commit, ref_r3);
+        assert_eq!(m3_after_b1_commit, ref_m3);
+
+        assert_eq!(base.commit_batch(b2).unwrap(), ref_r2);
+        assert_eq!(base.commit_batch(b3).unwrap(), ref_r3);
     }
 }

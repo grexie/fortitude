@@ -19,10 +19,32 @@ use anyhow::{bail, Result};
 use fort_crypto::{sha3_256, verify_signature, Address, PqKeypair, SigAlg};
 use fort_state::{BftLockState, StateRoots};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Maximum uncommitted QC-certified blocks allowed in the V14 Chained HotStuff pipeline
+/// (2 active pipeline slots + up to 1 front block committing asynchronously to SQLite).
+const MAX_CHAINED_PIPELINE_DEPTH: usize = 3;
+
+/// One QC-certified uncommitted block in the Protocol V14 Chained HotStuff pipeline.
+struct PendingChainedBlock {
+    height: u64,
+    round: u32,
+    block_hash: [u8; 32],
+    staged: StagedBlockProposal,
+    prepare_qc: QuorumCertificate,
+    /// `true` once this validator has durably WAL-recorded & broadcast its `Commit` vote
+    /// after observing a 2-chain child QC (`QC(height + 1)`).
+    voted_commit: bool,
+    /// Cached signed `Commit` vote for periodic rebroadcast if Commit QC is delayed.
+    local_commit_vote: Option<BftVote>,
+    /// Verified `Commit` QC (`> 2N/3` genuine `Commit` + `StateCheckpoint` signatures) ready for SQLite commit.
+    commit_qc: Option<QuorumCertificate>,
+    /// Timestamp when this height entered consensus (for commit latency telemetry).
+    started_at: Instant,
+}
 
 /// Maximum future round delta accepted into vote/proposal pools for the active height (`[A-M01]`).
 const MAX_BFT_ROUND_AHEAD: u32 = 64;
@@ -274,6 +296,18 @@ pub struct BftEngine {
     last_need_block_at: Option<Instant>,
     /// Whether persisted restart state (`last_tc_for_height` / `high_qc_for_height`) has been broadcast once.
     startup_state_announced: bool,
+    /// Protocol V14 Chained HotStuff (`v0.8.3`): ordered consecutive QC-certified uncommitted blocks
+    /// extending `node.latest_height()`.
+    pending_chain: VecDeque<PendingChainedBlock>,
+    /// Accumulates genuine `Commit` votes for locked heights currently in `pending_chain`.
+    pending_commit_votes: HashMap<u64, HashMap<Address, BftVote>>,
+    /// At most one background atomic SQLite `commit_finalized_block` task overlapping `H+3` consensus.
+    pending_commit_task: Option<(
+        u64,
+        [u8; 32],
+        Instant,
+        tokio::task::JoinHandle<Result<crate::sync::FinalityCertificate>>,
+    )>,
 }
 
 impl BftEngine {
@@ -407,6 +441,9 @@ impl BftEngine {
             highest_observed_finalized_height: latest_h,
             last_need_block_at: None,
             startup_state_announced: false,
+            pending_chain: VecDeque::new(),
+            pending_commit_votes: HashMap::new(),
+            pending_commit_task: None,
         })
     }
 
@@ -440,12 +477,325 @@ impl BftEngine {
         Duration::from_millis(ms as u64)
     }
 
+    fn effective_excluded(&self) -> Vec<Address> {
+        let mut ex = self.node.excluded_validators();
+        if !self.pending_chain.is_empty() {
+            for p in &self.pending_chain {
+                for addr in &p.staged.newly_excluded {
+                    if !ex.contains(addr) {
+                        ex.push(*addr);
+                    }
+                }
+            }
+            ex.sort();
+            ex.dedup();
+        }
+        ex
+    }
+
+    fn effective_committee(&self) -> Vec<Address> {
+        if self.pending_chain.is_empty() {
+            self.node.active_committee()
+        } else {
+            self.node
+                .active_committee_with_excluded(&self.effective_excluded())
+        }
+    }
+
     fn is_active_validator(&self) -> bool {
         let me = self.node.validator_address();
-        self.node.active_committee().contains(&me)
+        self.effective_committee().contains(&me)
+    }
+
+    /// Returns `true` when Protocol V14 Chained HotStuff pipelining is active (1-RTT Prepare QC
+    /// pipelining, 2-chain lock, 3-chain piggybacked Commit QC + background NVMe SQLite commit).
+    fn is_chained_hotstuff_active(&self) -> bool {
+        if std::env::var("FORT_CHAINED_HOTSTUFF").ok().as_deref() == Some("0") {
+            return false;
+        }
+        self.effective_committee().len() > 1
+            && self
+                .node
+                .active_protocol_params(self.height)
+                .enable_multi_batch_seal()
+    }
+
+    fn ancestor_proposals(&self) -> Vec<StagedBlockProposal> {
+        self.pending_chain
+            .iter()
+            .map(|p| p.staged.clone())
+            .collect()
+    }
+
+    fn expected_chained_parent_qc_hash(&self) -> Option<[u8; 32]> {
+        if let Some(parent) = self.pending_chain.back() {
+            Some(parent.prepare_qc.commit_statement_hash())
+        } else {
+            self.node.expected_parent_qc_hash(self.height)
+        }
+    }
+
+    /// Non-blocking poll of any in-flight background SQLite commit; pops `pending_chain[0]` once done.
+    async fn poll_pending_commit(&mut self) -> Result<()> {
+        let finished = self
+            .pending_commit_task
+            .as_ref()
+            .is_some_and(|(_, _, _, h)| h.is_finished());
+        if finished {
+            self.await_pending_commit().await?;
+        }
+        self.maybe_spawn_front_commit();
+        Ok(())
+    }
+
+    /// Awaits any in-flight background SQLite commit and pops its completed front block cleanly.
+    async fn await_pending_commit(&mut self) -> Result<()> {
+        if let Some((h, bh, started_at, handle)) = self.pending_commit_task.take() {
+            let res = handle
+                .await
+                .map_err(|e| anyhow::anyhow!("chained commit task panicked at height {h}: {e}"))?;
+            res?;
+            let latency = started_at.elapsed().as_millis() as u64;
+            self.stats.commits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .last_commit_latency_ms
+                .store(latency, Ordering::Relaxed);
+            if self
+                .pending_chain
+                .front()
+                .is_some_and(|p| p.height == h && p.block_hash == bh)
+            {
+                self.pending_chain.pop_front();
+            }
+            self.pending_commit_votes.remove(&h);
+            self.highest_observed_finalized_height = self
+                .highest_observed_finalized_height
+                .max(self.node.latest_height());
+        }
+        Ok(())
+    }
+
+    /// Spawns at most one background atomic SQLite `commit_finalized_block` for `pending_chain[0]`
+    /// as soon as its verified `Commit` QC is ready and `height == node.latest_height() + 1`.
+    fn maybe_spawn_front_commit(&mut self) {
+        if self.pending_commit_task.is_some() {
+            return;
+        }
+        let next_expected = self.node.latest_height() + 1;
+        let ready = self
+            .pending_chain
+            .front()
+            .is_some_and(|p| p.height == next_expected && p.commit_qc.is_some());
+        if !ready {
+            return;
+        }
+        let front = self.pending_chain.front().unwrap();
+        let h = front.height;
+        let bh = front.block_hash;
+        let started_at = front.started_at;
+        let staged = front.staged.clone();
+        let qc = front.commit_qc.clone().unwrap();
+        let node_c = self.node.clone();
+        let handle = tokio::spawn(async move { node_c.commit_finalized_block(staged, qc).await });
+        self.pending_commit_task = Some((h, bh, started_at, handle));
+    }
+
+    /// Emits durable `Commit` votes (carrying genuine `StateCheckpoint` signatures) for every
+    /// 2-chain-locked block in `pending_chain[0..len-1]` that has not yet voted `Commit`.
+    fn emit_chained_commit_votes(&mut self, out: &mut Vec<BftOutboundMsg>) -> Result<()> {
+        if !self.is_active_validator() || self.pending_chain.len() < 2 {
+            return Ok(());
+        }
+        let locked_end = self.pending_chain.len() - 1;
+        let mut newly_signed: Vec<BftVote> = Vec::new();
+        for idx in 0..locked_end {
+            let entry = &mut self.pending_chain[idx];
+            if entry.voted_commit || entry.commit_qc.is_some() {
+                continue;
+            }
+            self.node.record_bft_vote_durably(
+                entry.height,
+                entry.round,
+                BftVoteType::Commit,
+                entry.block_hash,
+            )?;
+            let cv = BftVote::sign(
+                self.node.chain_id(),
+                self.node.genesis_hash(),
+                entry.staged.active_protocol_version,
+                entry.height,
+                entry.round,
+                BftVoteType::Commit,
+                entry.block_hash,
+                entry.staged.block.header.timestamp_ms,
+                entry.staged.roots,
+                entry.staged.manifest_hash,
+                None,
+                self.node.validator_key(),
+            )?;
+            entry.voted_commit = true;
+            entry.local_commit_vote = Some(cv.clone());
+            out.push(BftOutboundMsg::Vote(cv.clone()));
+            newly_signed.push(cv);
+        }
+        for cv in newly_signed {
+            self.handle_pending_commit_vote(cv, out)?;
+        }
+        Ok(())
+    }
+
+    /// Processes a `Commit` vote targeting a 2-chain-locked height in `pending_chain`.
+    fn handle_pending_commit_vote(
+        &mut self,
+        vote: BftVote,
+        out: &mut Vec<BftOutboundMsg>,
+    ) -> Result<()> {
+        if vote.vote_type != BftVoteType::Commit {
+            return Ok(());
+        }
+        let Some(pos) = self.pending_chain.iter().position(|p| p.height == vote.height) else {
+            return Ok(());
+        };
+        let (target_bh, target_roots, target_manifest, already_has_qc) = {
+            let p = &self.pending_chain[pos];
+            (
+                p.block_hash,
+                p.staged.roots,
+                p.staged.manifest_hash,
+                p.commit_qc.is_some(),
+            )
+        };
+        if already_has_qc
+            || vote.block_hash != target_bh
+            || vote.roots != target_roots
+            || vote.manifest_hash != target_manifest
+        {
+            return Ok(());
+        }
+        let committee = self.effective_committee();
+        if !committee.contains(&vote.sig.validator) {
+            return Ok(());
+        }
+        if !vote.verify(self.node.chain_id(), self.node.genesis_hash()) {
+            return Ok(());
+        }
+        let threshold = strict_bft_quorum(committee.len());
+        let bucket = self.pending_commit_votes.entry(vote.height).or_default();
+        bucket.insert(vote.sig.validator, vote);
+        if bucket.len() >= threshold {
+            let votes: Vec<BftVote> = bucket.values().cloned().collect();
+            if let Ok(qc) = QuorumCertificate::from_votes(&votes) {
+                if self.verify_qc_for_height_with_comm(&qc, &committee) {
+                    if let Some(p) = self.pending_chain.get_mut(pos) {
+                        p.commit_qc = Some(qc.clone());
+                    }
+                    let should_broadcast = if committee.len() <= 4 {
+                        true
+                    } else {
+                        let me = self.node.validator_address();
+                        let leader = deterministic_proposer(&committee, qc.height, qc.round);
+                        let is_leader = leader == Some(me);
+                        let is_backup = leader
+                            .and_then(|l| committee.iter().position(|a| *a == l))
+                            .map(|idx| committee[(idx + 1) % committee.len()] == me)
+                            .unwrap_or(false);
+                        is_leader || is_backup
+                    };
+                    if should_broadcast {
+                        out.push(BftOutboundMsg::Qc(qc));
+                    }
+                    self.maybe_spawn_front_commit();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Advances the Chained HotStuff pipeline from `self.height` to `self.height + 1` immediately
+    /// upon forming `Prepare` QC for `self.height` (1 RTT!), emitting `Commit` votes for any newly
+    /// 2-chain-locked ancestor in the same step.
+    fn advance_chained_height(
+        &mut self,
+        staged: StagedBlockProposal,
+        prepare_qc: QuorumCertificate,
+        out: &mut Vec<BftOutboundMsg>,
+    ) -> Result<()> {
+        let h = self.height;
+        let bh = prepare_qc.block_hash;
+        let r = prepare_qc.round;
+        let started_at = self.height_started_at;
+        self.pending_chain.push_back(PendingChainedBlock {
+            height: h,
+            round: r,
+            block_hash: bh,
+            staged,
+            prepare_qc,
+            voted_commit: false,
+            local_commit_vote: None,
+            commit_qc: None,
+            started_at,
+        });
+        self.height = h + 1;
+        self.round = 0;
+        let now = Instant::now();
+        self.height_started_at = now;
+        self.round_started_at = now;
+        self.last_timeout_rebroadcast_at = now;
+        self.proposed_in_round = false;
+        self.voted_prepare = false;
+        self.voted_precommit = false;
+        self.voted_commit = false;
+        self.voted_timeout = false;
+        self.staged_proposals.clear();
+        self.pending_locked_block = None;
+        self.high_qc_for_height = None;
+        self.pending_commit_qc = None;
+        self.last_tc_for_height = None;
+        self.pool = RoundVotePool::default();
+        self.future_round_proposals.clear();
+        self.lock_state = BftLockState {
+            height: self.height,
+            highest_round: 0,
+            locked_round: None,
+            locked_block_hash: None,
+            valid_round: None,
+            valid_block_hash: None,
+            high_qc_json: None,
+            locked_block_json: None,
+            last_tc_json: None,
+        };
+        if self.is_active_validator() {
+            self.node.save_bft_lock_state(&self.lock_state)?;
+        }
+        let excluded: HashSet<Address> = self.effective_excluded().into_iter().collect();
+        let cur_h = self.height;
+        self.evidence_pool.retain(|offender, ev| {
+            !excluded.contains(offender)
+                && ev.height() <= cur_h
+                && cur_h.saturating_sub(ev.height()) <= MAX_EVIDENCE_AGE_BLOCKS
+        });
+        self.future_proposals.retain(|&fh, _| fh >= cur_h && fh <= cur_h + 4);
+        self.future_votes.retain(|&fh, _| fh >= cur_h && fh <= cur_h + 4);
+        self.future_qcs.retain(|&fh, _| fh >= cur_h && fh <= cur_h + 4);
+        self.future_tcs.retain(|&fh, _| fh >= cur_h && fh <= cur_h + 4);
+        self.stats.current_height.store(self.height, Ordering::Relaxed);
+        self.stats.current_round.store(0, Ordering::Relaxed);
+
+        // Immediately cast genuine Commit votes for any 2-chain-locked ancestor!
+        self.emit_chained_commit_votes(out)?;
+        // Replay any Commit votes that arrived early for `h`
+        if let Some(early_map) = self.pending_commit_votes.remove(&h) {
+            for (_, v) in early_map {
+                self.handle_pending_commit_vote(v, out)?;
+            }
+        }
+        self.maybe_spawn_front_commit();
+        Ok(())
     }
 
     fn reset_for_next_height(&mut self) -> Result<()> {
+        self.pending_chain.clear();
+        self.pending_commit_votes.clear();
         self.height = self.node.latest_height() + 1;
         self.round = 0;
         let now = Instant::now();
@@ -542,8 +892,10 @@ impl BftEngine {
     /// round timeouts, and periodic Timeout/TC re-broadcasts (`[A-C06]`, `[A-C07]`, `[A-H02]`).
     pub async fn tick(&mut self) -> Result<Vec<BftOutboundMsg>> {
         let mut out = Vec::new();
-        // Catch up internal height if node advanced via external sync
+        self.poll_pending_commit().await?;
+        // Catch up internal height if node advanced past our entire pipeline via external sync
         if self.node.latest_height() + 1 > self.height {
+            self.await_pending_commit().await?;
             self.reset_for_next_height()?;
             self.drain_future_for_current_height(&mut out).await?;
         }
@@ -589,7 +941,9 @@ impl BftEngine {
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
         {
             self.last_need_block_at = Some(Instant::now());
-            out.push(BftOutboundMsg::NeedBlock { height: self.height });
+            out.push(BftOutboundMsg::NeedBlock {
+                height: self.node.latest_height() + 1,
+            });
         }
         // Replay any buffered proposals for our current round (`[A-H02]`)
         if let Some(buffered) = self.future_round_proposals.remove(&self.round) {
@@ -612,19 +966,42 @@ impl BftEngine {
         if !self.is_active_validator() {
             return Ok(out);
         }
-        let committee = self.node.active_committee();
+        let committee = self.effective_committee();
+        let chained = self.is_chained_hotstuff_active();
+
+        // Backpressure cap in Chained HotStuff: never exceed `MAX_CHAINED_PIPELINE_DEPTH` uncommitted blocks!
+        if chained && self.pending_chain.len() >= MAX_CHAINED_PIPELINE_DEPTH {
+            if self.pending_commit_task.is_some() {
+                self.await_pending_commit().await?;
+                self.maybe_spawn_front_commit();
+            }
+        }
 
         // Check if we are the deterministic proposer for `(self.height, self.round)`
         let expected_proposer = deterministic_proposer(&committee, self.height, self.round);
         let i_am_leader = expected_proposer == Some(self.node.validator_address());
 
-        if i_am_leader && !self.proposed_in_round {
-            let slot_elapsed = self.height_started_at.elapsed() >= self.config.slot_interval
+        if i_am_leader
+            && !self.proposed_in_round
+            && (!chained || self.pending_chain.len() < MAX_CHAINED_PIPELINE_DEPTH)
+        {
+            let has_pending_tx_block = self
+                .pending_chain
+                .iter()
+                .any(|p| !p.staged.block.txs.is_empty());
+            let effective_slot = if self.node.sealed_batch_queue_len() > 0 || has_pending_tx_block {
+                self.config.slot_interval.min(Duration::from_millis(20))
+            } else {
+                self.config.slot_interval
+            };
+            let slot_elapsed = self.height_started_at.elapsed() >= effective_slot
                 || self.height == 1
                 || self.round > 0;
             let has_work = self.config.produce_empty_blocks
                 || self.node.mempool_len() > 0
-                || !self.evidence_pool.is_empty();
+                || self.node.sealed_batch_queue_len() > 0
+                || !self.evidence_pool.is_empty()
+                || !self.pending_chain.is_empty();
 
             if slot_elapsed && has_work {
                 // N = 1 zero-hop fast-path (`1`-of-`1` QC from Block 1!)
@@ -770,6 +1147,14 @@ impl BftEngine {
                 if let Some(ref qc) = self.high_qc_for_height {
                     out.push(BftOutboundMsg::Qc(qc.clone()));
                 }
+                for p in &self.pending_chain {
+                    out.push(BftOutboundMsg::Qc(p.prepare_qc.clone()));
+                    if let Some(ref cv) = p.local_commit_vote {
+                        if p.commit_qc.is_none() {
+                            out.push(BftOutboundMsg::Vote(cv.clone()));
+                        }
+                    }
+                }
             } else if self.voted_timeout && self.last_timeout_rebroadcast_at.elapsed() >= timeout {
                 self.emit_timeout_vote(&mut out)?;
                 if let Some(ref tc) = self.last_tc_for_height {
@@ -778,6 +1163,14 @@ impl BftEngine {
                 if let Some(ref qc) = self.high_qc_for_height {
                     out.push(BftOutboundMsg::Qc(qc.clone()));
                 }
+                for p in &self.pending_chain {
+                    out.push(BftOutboundMsg::Qc(p.prepare_qc.clone()));
+                    if let Some(ref cv) = p.local_commit_vote {
+                        if p.commit_qc.is_none() {
+                            out.push(BftOutboundMsg::Vote(cv.clone()));
+                        }
+                    }
+                }
             }
         }
 
@@ -785,7 +1178,8 @@ impl BftEngine {
     }
 
     async fn build_fresh_proposal(&self) -> Result<(BftProposalEnvelope, Option<StagedBlockProposal>)> {
-        let parent_qc_hash = self.node.expected_parent_qc_hash(self.height);
+        let ancestors = self.ancestor_proposals();
+        let parent_qc_hash = self.expected_chained_parent_qc_hash();
         let evidence: Vec<EquivocationEvidence> = self
             .evidence_pool
             .values()
@@ -798,14 +1192,23 @@ impl BftEngine {
             .as_millis() as u64;
         let staged = self
             .node
-            .build_block_proposal(self.round, now_ms, parent_qc_hash, evidence)
+            .build_block_proposal_with_ancestors(
+                self.round,
+                now_ms,
+                parent_qc_hash,
+                evidence,
+                &ancestors,
+            )
             .await?;
-        // [A-C07] Fresh proposals MUST pass `justify_qc = None` (never attach a mismatched QC).
+        // In Chained HotStuff mode, attach the parent block's verified `Prepare` QC so any
+        // peer still at `height - 1` can immediately advance and validate this proposal.
+        // In non-chained mode (`pending_chain` empty), fresh proposals pass `justify_qc = None` (`[A-C07]`).
+        let justify_qc = self.pending_chain.back().map(|p| p.prepare_qc.clone());
         let env = BftProposalEnvelope::sign(
             self.height,
             self.round,
             staged.block.clone(),
-            None,
+            justify_qc,
             self.last_tc_for_height.clone(),
             self.node.validator_key(),
         )?;
@@ -872,13 +1275,30 @@ impl BftEngine {
     /// Processes a single inbound BFT message and returns all resulting outbound messages.
     pub async fn on_message(&mut self, msg: BftInboundMsg) -> Result<Vec<BftOutboundMsg>> {
         let mut out = Vec::new();
+        self.poll_pending_commit().await?;
         if self.node.latest_height() + 1 > self.height {
+            self.await_pending_commit().await?;
             self.reset_for_next_height()?;
         }
+        let prev_height = self.height;
         match msg {
             BftInboundMsg::Proposal(env) => {
                 if env.height < self.height {
                     return Ok(out);
+                }
+                // Chained HotStuff fast-advance: if `Proposal(H+1)` arrives carrying a valid
+                // `Prepare` QC for `H` and we already staged `B_H`, adopt `QC(H)` right now!
+                if self.is_chained_hotstuff_active() && env.height == self.height + 1 {
+                    if let Some(ref pqc) = env.justify_qc {
+                        if pqc.height == self.height && pqc.vote_type == BftVoteType::Prepare {
+                            let comm = self.effective_committee();
+                            if self.verify_qc_for_height_with_comm(pqc, &comm) {
+                                if let Some(staged_h) = self.staged_proposals.get(&pqc.block_hash).cloned() {
+                                    self.advance_chained_height(staged_h, pqc.clone(), &mut out)?;
+                                }
+                            }
+                        }
+                    }
                 }
                 if env.height > self.height {
                     // [A-M01] Verify sender signature & roster membership BEFORE buffering or emitting NeedBlock!
@@ -887,7 +1307,7 @@ impl BftEngine {
                     }
                     self.highest_observed_finalized_height = self
                         .highest_observed_finalized_height
-                        .max(env.height.saturating_sub(1));
+                        .max(env.height.saturating_sub(if self.is_chained_hotstuff_active() { 2 } else { 1 }));
                     if env.height <= self.height + 4 {
                         let q = self.future_proposals.entry(env.height).or_default();
                         if q.len() < 8 {
@@ -895,7 +1315,9 @@ impl BftEngine {
                         }
                     }
                     self.last_need_block_at = Some(Instant::now());
-                    out.push(BftOutboundMsg::NeedBlock { height: self.height });
+                    out.push(BftOutboundMsg::NeedBlock {
+                        height: self.node.latest_height() + 1,
+                    });
                     return Ok(out);
                 }
                 self.handle_proposal_inner(env, &mut out).await?;
@@ -903,6 +1325,9 @@ impl BftEngine {
             }
             BftInboundMsg::Vote(vote) => {
                 if vote.height < self.height {
+                    if vote.vote_type == BftVoteType::Commit && vote.height > self.node.latest_height() {
+                        self.handle_pending_commit_vote(vote, &mut out)?;
+                    }
                     return Ok(out);
                 }
                 if vote.height > self.height {
@@ -913,7 +1338,7 @@ impl BftEngine {
                     }
                     self.highest_observed_finalized_height = self
                         .highest_observed_finalized_height
-                        .max(vote.height.saturating_sub(1));
+                        .max(vote.height.saturating_sub(if self.is_chained_hotstuff_active() { 2 } else { 1 }));
                     if vote.height <= self.height + 4 {
                         let q = self.future_votes.entry(vote.height).or_default();
                         if q.len() < 128 {
@@ -921,30 +1346,57 @@ impl BftEngine {
                         }
                     }
                     self.last_need_block_at = Some(Instant::now());
-                    out.push(BftOutboundMsg::NeedBlock { height: self.height });
+                    out.push(BftOutboundMsg::NeedBlock {
+                        height: self.node.latest_height() + 1,
+                    });
                     return Ok(out);
                 }
                 let prev_round = self.round;
                 self.handle_vote(vote, &mut out)?;
-                if self.round > prev_round {
-                    if let Some(buffered) = self.future_round_proposals.remove(&self.round) {
-                        for env in buffered {
-                            let _ = self.handle_proposal_inner(env, &mut out).await;
+                if self.height > prev_height {
+                    self.drain_future_for_current_height(&mut out).await?;
+                } else {
+                    if self.round > prev_round {
+                        if let Some(buffered) = self.future_round_proposals.remove(&self.round) {
+                            for env in buffered {
+                                let _ = self.handle_proposal_inner(env, &mut out).await;
+                            }
                         }
                     }
-                }
-                if self.try_finalize_from_pool_inner(&mut out).await? {
-                    self.drain_future_for_current_height(&mut out).await?;
+                    if self.try_finalize_from_pool_inner(&mut out).await? {
+                        self.drain_future_for_current_height(&mut out).await?;
+                    }
                 }
             }
             BftInboundMsg::Qc(qc) => {
                 if qc.height < self.height {
+                    if qc.vote_type == BftVoteType::Commit && qc.height > self.node.latest_height() {
+                        let comm = self.effective_committee();
+                        if self.verify_qc_for_height_with_comm(&qc, &comm) {
+                            if let Some(p) = self
+                                .pending_chain
+                                .iter_mut()
+                                .find(|p| p.height == qc.height && p.block_hash == qc.block_hash)
+                            {
+                                p.commit_qc = Some(qc);
+                                self.maybe_spawn_front_commit();
+                            } else {
+                                // Witnessed a verified Commit QC for a height in our uncommitted window
+                                // whose block differs or was missed -> cleanly sync committed block.
+                                self.await_pending_commit().await?;
+                                self.reset_for_next_height()?;
+                                out.push(BftOutboundMsg::NeedBlock {
+                                    height: self.node.latest_height() + 1,
+                                });
+                            }
+                        }
+                    }
                     return Ok(out);
                 }
                 if qc.height > self.height {
                     // [A-M01] Verify QC against pinned roster BEFORE buffering or emitting NeedBlock!
                     let roster = if self.node.trusted_validators().is_empty() {
-                        self.node.active_committee()
+                        self.effective_committee()
                     } else {
                         self.node.trusted_validators().to_vec()
                     };
@@ -956,7 +1408,7 @@ impl BftEngine {
                     }
                     self.highest_observed_finalized_height = self
                         .highest_observed_finalized_height
-                        .max(qc.height.saturating_sub(1));
+                        .max(qc.height.saturating_sub(if self.is_chained_hotstuff_active() { 2 } else { 1 }));
                     if qc.height <= self.height + 4 {
                         let q = self.future_qcs.entry(qc.height).or_default();
                         if q.len() < 16 {
@@ -964,7 +1416,9 @@ impl BftEngine {
                         }
                     }
                     self.last_need_block_at = Some(Instant::now());
-                    out.push(BftOutboundMsg::NeedBlock { height: self.height });
+                    out.push(BftOutboundMsg::NeedBlock {
+                        height: self.node.latest_height() + 1,
+                    });
                     return Ok(out);
                 }
                 self.handle_qc_inner(qc, &mut out).await?;
@@ -976,7 +1430,7 @@ impl BftEngine {
                 }
                 if tc.height > self.height {
                     let roster = if self.node.trusted_validators().is_empty() {
-                        self.node.active_committee()
+                        self.effective_committee()
                     } else {
                         self.node.trusted_validators().to_vec()
                     };
@@ -988,7 +1442,7 @@ impl BftEngine {
                     }
                     self.highest_observed_finalized_height = self
                         .highest_observed_finalized_height
-                        .max(tc.height.saturating_sub(1));
+                        .max(tc.height.saturating_sub(if self.is_chained_hotstuff_active() { 2 } else { 1 }));
                     if tc.height <= self.height + 4 {
                         let q = self.future_tcs.entry(tc.height).or_default();
                         if q.len() < 8 {
@@ -996,7 +1450,9 @@ impl BftEngine {
                         }
                     }
                     self.last_need_block_at = Some(Instant::now());
-                    out.push(BftOutboundMsg::NeedBlock { height: self.height });
+                    out.push(BftOutboundMsg::NeedBlock {
+                        height: self.node.latest_height() + 1,
+                    });
                     return Ok(out);
                 }
                 let prev_round = self.round;
@@ -1014,16 +1470,31 @@ impl BftEngine {
                 self.record_external_equivocation(ev);
             }
             BftInboundMsg::SyncedBlock(blk) => {
+                self.await_pending_commit().await?;
                 if blk.header.height == self.node.latest_height() + 1 {
+                    let blk_h = blk.header.height;
+                    let blk_hash = blk.header.block_hash();
                     if let Err(e) = self.node.apply_verified_block(blk).await {
                         tracing::warn!("BFT catch-up apply_verified_block rejected: {e}");
                     } else {
-                        self.reset_for_next_height()?;
+                        if self
+                            .pending_chain
+                            .front()
+                            .is_some_and(|p| p.height == blk_h && p.block_hash == blk_hash)
+                        {
+                            self.pending_chain.pop_front();
+                            self.pending_commit_votes.remove(&blk_h);
+                            self.maybe_spawn_front_commit();
+                        } else {
+                            self.reset_for_next_height()?;
+                        }
                         self.drain_future_for_current_height(&mut out).await?;
                         // Pipeline next catch-up block immediately when peers are still ahead!
                         if self.node.latest_height() < self.highest_observed_finalized_height {
                             self.last_need_block_at = Some(Instant::now());
-                            out.push(BftOutboundMsg::NeedBlock { height: self.height });
+                            out.push(BftOutboundMsg::NeedBlock {
+                                height: self.node.latest_height() + 1,
+                            });
                         }
                     }
                 }
@@ -1034,7 +1505,42 @@ impl BftEngine {
                 }
                 if self.node.latest_height() < self.highest_observed_finalized_height {
                     self.last_need_block_at = Some(Instant::now());
-                    out.push(BftOutboundMsg::NeedBlock { height: self.height });
+                    out.push(BftOutboundMsg::NeedBlock {
+                        height: self.node.latest_height() + 1,
+                    });
+                }
+            }
+        }
+        // Chained HotStuff zero-wait leader launch: if we just advanced height and WE are the
+        // leader for `(self.height, 0)` with queued batches or active tx blocks in pipeline,
+        // emit the next proposal immediately without waiting for the 40ms ticker!
+        if self.height > prev_height
+            && self.is_chained_hotstuff_active()
+            && self.is_active_validator()
+            && !self.proposed_in_round
+            && self.pending_chain.len() < MAX_CHAINED_PIPELINE_DEPTH
+            && (self.node.sealed_batch_queue_len() > 0
+                || self.pending_chain.iter().any(|p| !p.staged.block.txs.is_empty()))
+        {
+            let comm = self.effective_committee();
+            if deterministic_proposer(&comm, self.height, self.round)
+                == Some(self.node.validator_address())
+            {
+                if let Ok((proposal_env, staged_opt)) = self.build_fresh_proposal().await {
+                    let bh = proposal_env.block.header.block_hash();
+                    if self
+                        .node
+                        .record_bft_proposal_durably(self.height, self.round, bh)
+                        .is_ok()
+                    {
+                        self.proposed_in_round = true;
+                        self.stats.proposals_built.fetch_add(1, Ordering::Relaxed);
+                        if let Some(staged) = staged_opt {
+                            self.staged_proposals.insert(bh, staged);
+                        }
+                        out.push(BftOutboundMsg::Proposal(proposal_env.clone()));
+                        let _ = self.handle_proposal_inner(proposal_env, &mut out).await;
+                    }
                 }
             }
         }
@@ -1114,7 +1620,7 @@ impl BftEngine {
         {
             return Ok(());
         }
-        let committee = self.node.active_committee();
+        let committee = self.effective_committee();
         let expected_sender = deterministic_proposer(&committee, env.height, env.round);
         if expected_sender != Some(env.sender) {
             return Ok(());
@@ -1262,9 +1768,20 @@ impl BftEngine {
             if env.block.header.round != env.round && valid_justify_qc.is_none() {
                 return Ok(());
             }
+            let ancestors = self.ancestor_proposals();
+            let pqc_override = if ancestors.is_empty() {
+                None
+            } else {
+                Some(self.expected_chained_parent_qc_hash())
+            };
             match self
                 .node
-                .validate_block_proposal(&env.block, self.config.max_clock_drift_ms)
+                .validate_block_proposal_with_ancestors(
+                    &env.block,
+                    self.config.max_clock_drift_ms,
+                    &ancestors,
+                    pqc_override,
+                )
                 .await
             {
                 Ok(s) => {
@@ -1297,12 +1814,16 @@ impl BftEngine {
 
         // If a Prepare/PreCommit QC for `(self.round, bh)` arrived BEFORE this proposal,
         // process it immediately now that `staged_proposals` has `bh`!
+        let height_before_early_qc = self.height;
         if let Some(qc) = self
             .high_qc_for_height
             .clone()
             .filter(|q| q.round == self.round && q.block_hash == bh)
         {
             self.process_verified_qc_sync(qc, out)?;
+        }
+        if self.height > height_before_early_qc {
+            return Ok(());
         }
 
         if !self.is_active_validator() || self.voted_prepare {
@@ -1348,9 +1869,13 @@ impl BftEngine {
     }
 
     fn verify_qc_for_height(&self, qc: &QuorumCertificate, committee: &[Address]) -> bool {
+        self.verify_qc_for_height_with_comm(qc, committee)
+    }
+
+    fn verify_qc_for_height_with_comm(&self, qc: &QuorumCertificate, committee: &[Address]) -> bool {
         if self
             .node
-            .active_protocol_params(self.height)
+            .active_protocol_params(qc.height)
             .enable_weighted_bft_committee()
         {
             let seats = self.node.selected_weighted_committee().seats;
@@ -1365,7 +1890,7 @@ impl BftEngine {
     fn verify_tc_for_height(&self, tc: &TimeoutCertificate, committee: &[Address]) -> bool {
         if self
             .node
-            .active_protocol_params(self.height)
+            .active_protocol_params(tc.height)
             .enable_weighted_bft_committee()
         {
             let seats = self.node.selected_weighted_committee().seats;
@@ -1381,7 +1906,7 @@ impl BftEngine {
         if vote.height != self.height {
             return Ok(());
         }
-        let committee = self.node.active_committee();
+        let committee = self.effective_committee();
         if !committee.contains(&vote.sig.validator) {
             return Ok(());
         }
@@ -1581,6 +2106,20 @@ impl BftEngine {
 
         match qc.vote_type {
             BftVoteType::Prepare => {
+                // Protocol V14 Chained HotStuff: 1-RTT Prepare QC immediately advances the
+                // pipeline to `height + 1` (and triggers genuine Commit votes on 2-chain locked
+                // ancestors!), eliminating the 2 sequential PreCommit/Commit RTTs per block!
+                if self.is_chained_hotstuff_active() {
+                    if let Some(staged) = self.staged_proposals.get(&qc.block_hash).cloned() {
+                        if staged.roots == qc.roots && staged.manifest_hash == qc.manifest_hash {
+                            self.advance_chained_height(staged, qc, out)?;
+                            return Ok(());
+                        }
+                    }
+                    // If we haven't received the block body for this Prepare QC yet, keep it in
+                    // `high_qc_for_height` so `handle_proposal_inner` immediately advances on arrival.
+                    return Ok(());
+                }
                 if qc.round == self.round && !self.voted_precommit {
                     if let Some(staged) = self.staged_proposals.get(&qc.block_hash) {
                         if staged.roots == qc.roots && staged.manifest_hash == qc.manifest_hash {
@@ -1689,7 +2228,7 @@ impl BftEngine {
         if qc.height != self.height {
             return Ok(());
         }
-        let committee = self.node.active_committee();
+        let committee = self.effective_committee();
         if !self.verify_qc_for_height(&qc, &committee) {
             return Ok(());
         }
@@ -1719,7 +2258,7 @@ impl BftEngine {
         if tc.height != self.height {
             return Ok(());
         }
-        let committee = self.node.active_committee();
+        let committee = self.effective_committee();
         if self.verify_tc_for_height(&tc, &committee) {
             if let Some(next_r) = tc.round.checked_add(1) {
                 if next_r > self.round {
@@ -1731,7 +2270,7 @@ impl BftEngine {
     }
 
     async fn try_finalize_from_pool_inner(&mut self, out: &mut Vec<BftOutboundMsg>) -> Result<bool> {
-        let committee = self.node.active_committee();
+        let committee = self.effective_committee();
         let commit_qc = self
             .pending_commit_qc
             .as_ref()
@@ -2364,5 +2903,215 @@ mod tests {
         for n in &nodes {
             assert_eq!(n.latest_height(), 7, "All 4 validators must converge and finalize height 7");
         }
+    }
+
+    #[tokio::test]
+    async fn bft_v14_chained_hotstuff_pipelining_failover_and_zero_forks() {
+        let kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let mut roster: Vec<Address> = kps.iter().map(|k| k.address()).collect();
+        roster.sort();
+
+        let mut nodes = Vec::new();
+        let mut engines = Vec::new();
+        for kp in &kps {
+            let mut cfg = NodeConfig::devnet_default().unwrap();
+            cfg.validator_key = kp.clone();
+            cfg.trusted_validators = roster.clone();
+            cfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
+            cfg.slot_interval = Duration::from_millis(0);
+            let n = FortNode::new(
+                cfg,
+                Arc::new(MemoryStateProvider::new()),
+                FortVm::with_v13_defaults().unwrap(),
+            );
+            let bcfg = BftEngineConfig {
+                slot_interval: Duration::from_millis(0),
+                base_round_timeout: Duration::from_secs(30),
+                max_round_timeout: Duration::from_secs(60),
+                ..Default::default()
+            };
+            let eng = BftEngine::new(n.clone(), bcfg, Arc::new(BftRuntimeStats::default())).unwrap();
+            assert!(eng.is_chained_hotstuff_active());
+            nodes.push(n);
+            engines.push(eng);
+        }
+
+        let mut online = [true; 4];
+        async fn pump_chained(
+            nodes: &[FortNode],
+            engines: &mut [BftEngine],
+            online: &[bool; 4],
+            initial: Vec<(usize, Vec<BftOutboundMsg>)>,
+        ) {
+            let mut q: VecDeque<(usize, BftOutboundMsg)> = VecDeque::new();
+            for (src, msgs) in initial {
+                for m in msgs {
+                    q.push_back((src, m));
+                }
+            }
+            while let Some((src, msg)) = q.pop_front() {
+                match msg {
+                    BftOutboundMsg::NeedBlock { height } => {
+                        if let Some(blk) = nodes.iter().enumerate().find_map(|(i, n)| {
+                            if online[i] { n.get_block(height) } else { None }
+                        }) {
+                            if online[src] {
+                                if let Ok(more) =
+                                    engines[src].on_message(BftInboundMsg::SyncedBlock(blk)).await
+                                {
+                                    for mm in more {
+                                        q.push_back((src, mm));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        let inbound = match other {
+                            BftOutboundMsg::Proposal(p) => BftInboundMsg::Proposal(p),
+                            BftOutboundMsg::Vote(v) => BftInboundMsg::Vote(v),
+                            BftOutboundMsg::Qc(qc) => BftInboundMsg::Qc(qc),
+                            BftOutboundMsg::TimeoutCert(tc) => BftInboundMsg::TimeoutCert(tc),
+                            BftOutboundMsg::Equivocation(e) => BftInboundMsg::Equivocation(e),
+                            BftOutboundMsg::NeedBlock { .. } => unreachable!(),
+                        };
+                        for dst in 0..4 {
+                            if dst == src || !online[dst] {
+                                continue;
+                            }
+                            if let Ok(more) = engines[dst].on_message(inbound.clone()).await {
+                                for mm in more {
+                                    q.push_back((dst, mm));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Run Chained HotStuff across all 4 validators to finalize heights 1..=6!
+        for _ in 0..40 {
+            let mut batch = Vec::new();
+            for i in 0..4 {
+                if online[i] {
+                    batch.push((i, engines[i].tick().await.unwrap()));
+                }
+            }
+            pump_chained(&nodes, &mut engines, &online, batch).await;
+            tokio::task::yield_now().await;
+            if nodes.iter().all(|n| n.latest_height() >= 6) {
+                break;
+            }
+        }
+        for n in &nodes {
+            assert!(
+                n.latest_height() >= 6,
+                "Chained HotStuff must finalize >= 6 blocks, got {}",
+                n.latest_height()
+            );
+            for h in 1..=6u64 {
+                let cert = n
+                    .get_finality_certificate(h)
+                    .expect("standard FinalityCertificate must exist at every height");
+                assert!(cert.attestations.len() >= 3);
+                let blk = n.get_block(h).unwrap();
+                assert_eq!(blk.header.block_hash(), nodes[0].get_block(h).unwrap().header.block_hash());
+                assert_eq!(blk.header.state_root, nodes[0].get_block(h).unwrap().header.state_root);
+            }
+        }
+
+        // 2. Kill the deterministic leader of the next active pipeline height -> verify TC view-change
+        //    and continuous Chained HotStuff finalization with 3 surviving validators!
+        let target_h = engines[0].height();
+        let next_leader = deterministic_proposer(&roster, target_h, 0).unwrap();
+        let killed_idx = kps.iter().position(|k| k.address() == next_leader).unwrap();
+        online[killed_idx] = false;
+        let goal_h = nodes.iter().map(|n| n.latest_height()).max().unwrap() + 4;
+
+        for step in 0..64 {
+            if step % 4 == 0 {
+                for i in 0..4 {
+                    if online[i] {
+                        engines[i].expire_round_timer_for_test();
+                    }
+                }
+            }
+            let mut batch = Vec::new();
+            for i in 0..4 {
+                if online[i] {
+                    batch.push((i, engines[i].tick().await.unwrap()));
+                }
+            }
+            pump_chained(&nodes, &mut engines, &online, batch).await;
+            tokio::task::yield_now().await;
+            if (0..4)
+                .filter(|&i| online[i])
+                .all(|i| nodes[i].latest_height() >= goal_h)
+            {
+                break;
+            }
+        }
+        for i in 0..4 {
+            if online[i] {
+                assert!(
+                    nodes[i].latest_height() >= goal_h,
+                    "Surviving validator {i} must reach height {goal_h}, got {}",
+                    nodes[i].latest_height()
+                );
+            }
+        }
+
+        // 3. Bring killed validator back online -> verify full NeedBlock/SyncedBlock catch-up via
+        //    unmodified `apply_verified_block` + bit-for-bit state_root parity!
+        online[killed_idx] = true;
+        let final_goal = goal_h + 3;
+        for step in 0..64 {
+            if step % 6 == 0 {
+                for i in 0..4 {
+                    engines[i].expire_round_timer_for_test();
+                }
+            }
+            let mut batch = Vec::new();
+            for i in 0..4 {
+                batch.push((i, engines[i].tick().await.unwrap()));
+            }
+            pump_chained(&nodes, &mut engines, &online, batch).await;
+            tokio::task::yield_now().await;
+            if nodes.iter().all(|n| n.latest_height() >= final_goal) {
+                break;
+            }
+        }
+        for h in 1..=final_goal {
+            let ref_blk = nodes[0].get_block(h).unwrap();
+            for i in 1..4 {
+                let blk = nodes[i].get_block(h).unwrap();
+                assert_eq!(blk.header.block_hash(), ref_blk.header.block_hash(), "fork at height {h}");
+                assert_eq!(blk.header.state_root, ref_blk.header.state_root, "state_root mismatch at height {h}");
+            }
+        }
+        // Verify a brand-new cold follower can replay EVERY Chained HotStuff block from Block 1 via `apply_verified_block`!
+        let mut fcfg = NodeConfig::devnet_default().unwrap();
+        fcfg.trusted_validators = roster.clone();
+        fcfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
+        let follower = FortNode::new(
+            fcfg,
+            Arc::new(MemoryStateProvider::new()),
+            FortVm::with_v13_defaults().unwrap(),
+        );
+        for h in 1..=final_goal {
+            let blk = nodes[0].get_block(h).unwrap();
+            follower
+                .apply_verified_block(blk)
+                .await
+                .expect("cold follower apply_verified_block must accept every Chained HotStuff block");
+        }
+        assert_eq!(follower.latest_height(), final_goal);
+        assert_eq!(
+            follower.get_block(final_goal).unwrap().header.state_root,
+            nodes[0].get_block(final_goal).unwrap().header.state_root
+        );
     }
 }

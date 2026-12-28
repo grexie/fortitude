@@ -1227,6 +1227,52 @@ pub async fn execute_block_staged_with_seals(
     tip_policy: ProposerTipPolicy<'_>,
     batch_sealed_shielded_count: usize,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    execute_block_staged_with_seals_and_hashes(
+        chain_id,
+        genesis_hash,
+        block_height,
+        block_timestamp_ms,
+        proposer,
+        txs,
+        provider,
+        vm,
+        fee_market,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        allow_fee_sponsorship,
+        sponsor_epoch_blocks,
+        fixed_resource_fees,
+        allow_fip115_custody,
+        tip_policy,
+        batch_sealed_shielded_count,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_block_staged_with_seals_and_hashes(
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    proposer: Address,
+    txs: &[TxEnvelope],
+    provider: Arc<dyn StateProvider>,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    sponsor_epoch_blocks: u64,
+    fixed_resource_fees: bool,
+    allow_fip115_custody: bool,
+    tip_policy: ProposerTipPolicy<'_>,
+    batch_sealed_shielded_count: usize,
+    precomputed_tx_hashes: Option<Vec<[u8; 32]>>,
+) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
     // Hard consensus gate (`[P0-14]` & `FIP-115` §2.1): when `shielded_only` is active (Protocol V5+),
     // ANY block containing a non-anonymous `TxKind::Public` transaction or unauthorized positive
     // `disclosed_value` MUST fail validation completely leaving ledger state 100% unchanged!
@@ -1341,7 +1387,10 @@ pub async fn execute_block_staged_with_seals(
                 allow_fip115_custody,
                 batch_sealed_shielded_count,
             );
-            let tx_hashes: Vec<[u8; 32]> = txs_owned.par_iter().map(|e| e.tx_hash()).collect();
+            let tx_hashes: Vec<[u8; 32]> = match precomputed_tx_hashes {
+                Some(h) if h.len() == txs_owned.len() => h,
+                _ => txs_owned.par_iter().map(|e| e.tx_hash()).collect(),
+            };
             let mut batch = StateWriteBatch::default();
             batch.nullifiers.reserve(txs_owned.len() * 2);
             batch.new_notes.reserve(txs_owned.len() * 2);

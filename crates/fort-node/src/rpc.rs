@@ -2559,6 +2559,7 @@ async fn handle_http_route(
                 "total_escrow_paid": st.total_escrow_paid.to_string(),
                 "epoch_seals_count": st.epoch_seals.len(),
                 "sealed_batch_queue_len": node_c.sealed_batch_queue_len(),
+                "recent_block_timings": node_c.recent_block_timings(),
                 "offset": q_offset,
                 "limit": q_limit,
                 "escrow_credits_by_payout": st.escrow_credits_by_payout.iter()

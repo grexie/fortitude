@@ -352,7 +352,53 @@ def build_prover_userdata(
     max_lifetime_min: int = 55,
 ) -> str:
     server_py = r'''
-import concurrent.futures, glob, hmac, http.server, json, os, shutil, subprocess, threading, time, urllib.error, urllib.request
+import concurrent.futures, glob, hmac, http.client, http.server, json, os, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request
+
+_TLS = threading.local()
+
+def _post_keepalive(rpc_base, raw_bytes):
+    conns = getattr(_TLS, "conns", None)
+    if conns is None:
+        conns = {}
+        _TLS.conns = conns
+    parsed = urllib.parse.urlparse(rpc_base)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = (parsed.path.rstrip("/") if parsed.path else "") + "/prover/submit-batch"
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(len(raw_bytes)),
+        "Connection": "keep-alive",
+    }
+    for _attempt in range(3):
+        conn = conns.get(rpc_base)
+        try:
+            if conn is None:
+                conn = http.client.HTTPConnection(host, port, timeout=45)
+                conns[rpc_base] = conn
+            conn.request("POST", path, body=raw_bytes, headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status in (200, 202):
+                return True
+            if resp.status >= 500:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(rpc_base, None)
+                time.sleep(0.15)
+                continue
+            return False
+        except Exception:
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+            conns.pop(rpc_base, None)
+            time.sleep(0.15)
+    return False
 
 STATE = {
     "status": "booting",
@@ -482,25 +528,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with LOCK:
                     STATE["submitted_txs"] += len(batch_files) * BATCH_SIZE
                 t_start = time.time()
-                def _post_one(rpc_base, raw_bytes):
-                    req = urllib.request.Request(
-                        f"{rpc_base}/prover/submit-batch",
-                        data=raw_bytes,
-                        method="POST",
-                        headers={"Content-Type": "application/octet-stream"},
-                    )
-                    for _attempt in range(3):
-                        try:
-                            with urllib.request.urlopen(req, timeout=45) as resp:
-                                return resp.status in (200, 202)
-                        except urllib.error.HTTPError as e:
-                            if e.code in (200, 202):
-                                return True
-                            time.sleep(0.2)
-                        except Exception:
-                            time.sleep(0.2)
-                    return False
-
                 accepted_batches = 0
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max(12, len(rpcs_list) * 2)) as ex:
                     all_futs = []
@@ -511,9 +538,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             if slp > 0:
                                 time.sleep(slp)
                         raw = open(bf, "rb").read()
-                        # Proactive global fanout: upload concurrently to validators so every region
-                        # holds pre-verified batches in RAM before BFT proposal construction!
-                        all_futs.append([ex.submit(_post_one, r, raw) for r in rpcs_list])
+                        # Proactive global Keep-Alive fanout: upload concurrently to validators over
+                        # persistent HTTP/1.1 sockets so every region holds pre-verified batches in RAM!
+                        all_futs.append([ex.submit(_post_keepalive, r, raw) for r in rpcs_list])
                     for fgroup in all_futs:
                         if any(f.result() for f in fgroup):
                             accepted_batches += 1
@@ -1650,11 +1677,20 @@ def main():
             "max_s": round(max(all_lags), 3) if all_lags else None,
         }
 
+        val_stage_timings: Dict[str, Any] = {}
+        for v in val_nodes:
+            try:
+                pst_v = http_json(f"{v['rpc']}/prover/status", timeout=8.0)
+                val_stage_timings[f"val-{v['idx']}-{v['region']}"] = pst_v.get("recent_block_timings") or []
+            except Exception:
+                pass
+
         results = {
             "run_id": run_id,
             "chain_id": CHAIN_ID,
             "protocol_version": 14,
             "image": args.image,
+            "validator_stage_timings": val_stage_timings,
             "duration_secs": round(time.time() - t_campaign_start, 2),
             "budget_soft_cap_usd": BUDGET_SOFT_CAP_USD,
             "budget_hard_cap_usd": BUDGET_HARD_CAP_USD,

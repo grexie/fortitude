@@ -3789,7 +3789,7 @@ pub fn spawn_bft_p2p_runner(
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     let join = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(40));
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_committed_h = node.latest_height();
         loop {

@@ -329,6 +329,25 @@ impl QuorumCertificate {
         )
     }
 
+    /// Returns the canonical `Commit` QC `statement_hash()` for this QC's statement fields.
+    /// Under Protocol V14 Chained HotStuff, `B_{H+1}` commits to `prepare_qc_h.commit_statement_hash()`
+    /// in `BlockHeader.parent_qc_hash` so once `B_H` finalizes with its genuine `Commit` QC,
+    /// `B_{H+1}.header.parent_qc_hash` matches `CommitQC(H).statement_hash()` bit-for-bit across
+    /// all followers, archive replays, and `FORTSS02` snapshots.
+    pub fn commit_statement_hash(&self) -> [u8; 32] {
+        Self::statement_hash_parts(
+            self.chain_id,
+            &self.genesis_hash,
+            self.protocol_version,
+            self.height,
+            BftVoteType::Commit,
+            &self.block_hash,
+            self.timestamp_ms,
+            &self.roots,
+            &self.manifest_hash,
+        )
+    }
+
     /// Computes the Commit QC `statement_hash` directly from a verified `StateCheckpoint`,
     /// enabling snapshot-hydrated V10+ nodes to recover the exact `parent_qc_hash` (`[A-H05]`).
     pub fn statement_hash_from_checkpoint(ckpt: &StateCheckpoint) -> [u8; 32] {

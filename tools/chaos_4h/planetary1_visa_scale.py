@@ -44,12 +44,17 @@ BUDGET_SOFT_CAP_USD = 25.0
 BUDGET_HARD_CAP_USD = 50.0
 
 VAL_REGION = "us-east-2"
+# Planetary V: co-locate all 8 Spot AVX-512 provers in US-East / North America (<1-19ms RTT to us-east-2!)
+# (Zero overlap with Chaos VII provers in eu-west-1 / eu-central-1 / us-west-2!)
 PROVER_REGIONS = [
-    "us-east-1",
-    "eu-west-2", "eu-west-2",
-    "eu-north-1", "eu-north-1",
-    "ap-northeast-1", "ap-northeast-1",
-    "ap-southeast-1",
+    "us-east-2", "us-east-2", "us-east-2", "us-east-2",
+    "us-east-1", "us-east-1",
+    "ca-central-1", "ca-central-1",
+]
+PROVER_PREFERRED_TYPES = [
+    "c7a.16xlarge", "c7a.16xlarge", "c7i.16xlarge", "c7i.16xlarge",
+    "c7a.16xlarge", "c7i.16xlarge",
+    "c7i.16xlarge", "c7i.16xlarge",
 ]
 PLANETARY_REGIONS = sorted(set([VAL_REGION] + PROVER_REGIONS))
 
@@ -58,8 +63,10 @@ RATES_USD_HR = {
     "c7gd.4xlarge_od": 0.69,
     "c7g.8xlarge_od": 1.16,
     "c7g.8xlarge_spot": 0.45,
-    "c7a.16xlarge_spot": 1.45,
+    "c7a.16xlarge_spot": 1.15,
     "c7a.16xlarge_od": 3.28,
+    "c7i.16xlarge_spot": 1.15,
+    "c7i.16xlarge_od": 2.86,
 }
 
 
@@ -293,7 +300,53 @@ def build_prover_userdata(
     max_lifetime_min: int = 55,
 ) -> str:
     server_py = r'''
-import concurrent.futures, glob, hmac, http.server, json, os, shutil, subprocess, threading, time, urllib.error, urllib.request
+import concurrent.futures, glob, hmac, http.client, http.server, json, os, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request
+
+_TLS = threading.local()
+
+def _post_keepalive(rpc_base, raw_bytes):
+    conns = getattr(_TLS, "conns", None)
+    if conns is None:
+        conns = {}
+        _TLS.conns = conns
+    parsed = urllib.parse.urlparse(rpc_base)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = (parsed.path.rstrip("/") if parsed.path else "") + "/prover/submit-batch"
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(len(raw_bytes)),
+        "Connection": "keep-alive",
+    }
+    for _attempt in range(3):
+        conn = conns.get(rpc_base)
+        try:
+            if conn is None:
+                conn = http.client.HTTPConnection(host, port, timeout=45)
+                conns[rpc_base] = conn
+            conn.request("POST", path, body=raw_bytes, headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status in (200, 202):
+                return True
+            if resp.status >= 500:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(rpc_base, None)
+                time.sleep(0.15)
+                continue
+            return False
+        except Exception:
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+            conns.pop(rpc_base, None)
+            time.sleep(0.15)
+    return False
 
 STATE = {
     "status": "booting",
@@ -409,27 +462,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with LOCK:
                     STATE["submitted_txs"] += len(batch_files) * BATCH_SIZE
                 t_start = time.time()
-                # Proactive parallel fanout: blast every SealedBatch concurrently to ALL validators
-                # so every validator holds 100% of batches in RAM before BFT proposal construction!
-                def _post_one(rpc_base, raw_bytes):
-                    req = urllib.request.Request(
-                        f"{rpc_base}/prover/submit-batch",
-                        data=raw_bytes,
-                        method="POST",
-                        headers={"Content-Type": "application/octet-stream"},
-                    )
-                    for _attempt in range(3):
-                        try:
-                            with urllib.request.urlopen(req, timeout=45) as resp:
-                                return resp.status in (200, 202)
-                        except urllib.error.HTTPError as e:
-                            if e.code in (200, 202):
-                                return True
-                            time.sleep(0.2)
-                        except Exception:
-                            time.sleep(0.2)
-                    return False
-
+                # Proactive parallel Keep-Alive fanout: blast every SealedBatch concurrently to ALL
+                # validators over pre-warmed persistent HTTP/1.1 sockets (zero TCP slow-start!).
                 accepted_batches = 0
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max(8, len(rpcs_list) * 4)) as ex:
                     all_futs = []
@@ -440,7 +474,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             if slp > 0:
                                 time.sleep(slp)
                         raw = open(bf, "rb").read()
-                        futs_for_batch = [ex.submit(_post_one, r, raw) for r in rpcs_list]
+                        futs_for_batch = [ex.submit(_post_keepalive, r, raw) for r in rpcs_list]
                         all_futs.append(futs_for_batch)
                     for fgroup in all_futs:
                         if any(f.result() for f in fgroup):
@@ -534,7 +568,8 @@ def launch_instance(
     ebs_gb: int = 35,
     spot: bool = False,
 ) -> tuple:
-    ud_b64 = base64.b64encode(userdata.encode("utf-8")).decode("ascii")
+    import gzip
+    ud_b64 = base64.b64encode(gzip.compress(userdata.encode("utf-8"))).decode("ascii")
     args = [
         "ec2", "run-instances",
         "--image-id", ami,
@@ -705,9 +740,9 @@ def main():
                 amis_x86[r] = f.result()
             ami_arm_val = arm_fut.result()
 
-        # 2. Launch 8x c7a.16xlarge Spot Prover Workers (512 AVX-512 cores -> 131,072 real STARKs!)
+        # 2. Launch 8x AVX-512 Spot Prover Workers co-located in US-East/CA (512 cores -> 131,072 real STARKs!)
         total_preseal = n_provers * args.batches_per_worker * args.batch_size
-        print(f"[2/6] Launching {n_provers}x c7a.16xlarge Spot Prover Workers ({total_preseal:,} 100% real KoalaBear STARKs)...", flush=True)
+        print(f"[2/6] Launching {n_provers}x AVX-512 Spot Prover Workers across {PROVER_REGIONS} ({total_preseal:,} 100% real KoalaBear STARKs)...", flush=True)
         for i, pr in enumerate(PROVER_REGIONS):
             ud = build_prover_userdata(
                 image=args.image,
@@ -720,12 +755,14 @@ def main():
                 payout_hex=prover_payouts[i],
                 ctrl_token=ctrl_token,
             )
+            pref_type = PROVER_PREFERRED_TYPES[i] if i < len(PROVER_PREFERRED_TYPES) else "c7a.16xlarge"
+            alt_type = "c7i.16xlarge" if pref_type == "c7a.16xlarge" else "c7a.16xlarge"
             try:
-                iid, market = launch_instance(pr, amis_x86[pr], "c7a.16xlarge", sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
+                iid, market = launch_instance(pr, amis_x86[pr], pref_type, sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
             except Exception as e:
-                if "InsufficientInstanceCapacity" in str(e):
-                    print(f"  [fallback] {pr} c7a.16xlarge Spot full -> falling back to c7i.16xlarge AVX-512 Spot", flush=True)
-                    iid, market = launch_instance(pr, amis_x86[pr], "c7i.16xlarge", sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
+                if "InsufficientInstanceCapacity" in str(e) or "Unsupported" in str(e) or "MaxSpotInstanceCountExceeded" in str(e):
+                    print(f"  [fallback] {pr} {pref_type} Spot full -> falling back to {alt_type} AVX-512 Spot", flush=True)
+                    iid, market = launch_instance(pr, amis_x86[pr], alt_type, sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
                 else:
                     raise
             prover_instances.append((pr, iid, f"prover-{i}"))
@@ -1193,6 +1230,15 @@ def main():
                         peak_5s_tps = tps
                         peak_5s_detail = {"from_h": sealed_bs[i][0], "to_h": sealed_bs[j][0], "elapsed_s": round(dt_s, 3), "txs": acc, "tps": round(tps, 2)}
 
+        # Collect per-validator mega-block stage timings (build / validate / encode / sqlite / commit)
+        val_stage_timings: Dict[str, Any] = {}
+        for v in val_nodes:
+            try:
+                pst_v = http_json(f"{v['rpc']}/prover/status", timeout=10.0)
+                val_stage_timings[f"val-{v['idx']}"] = pst_v.get("recent_block_timings") or []
+            except Exception:
+                pass
+
         prover_paid = int(prover_st.get("total_escrow_paid", "0") or "0")
         prover_credits = {prover_map.get(k, k[:12]): int(v or "0") for k, v in (prover_st.get("escrow_credits_by_payout") or {}).items()}
         arch_emitted = int(sup_snap.get("validator_rewards_emitted", "0") or "0")
@@ -1201,15 +1247,16 @@ def main():
 
         results = {
             "run_id": run_id,
-            "campaign": "Planetary I — Visa-Scale Tier-64 Real-STARK Burst",
+            "campaign": "Planetary V — Chained HotStuff Visa-Scale Tier-64 Real-STARK Burst",
             "chain_id": CHAIN_ID,
             "protocol_version": 14,
             "seals_tier": 64,
             "image": args.image,
             "validator_region": VAL_REGION,
-            "validator_type": "4x c7g.4xlarge (16 vCPU / 12.5 Gbps NIC)",
+            "validator_type": f"4x {val_itype} (16 vCPU / 950 GB NVMe / 12.5 Gbps NIC)",
             "validator_markets": val_markets,
-            "prover_fleet": f"{len(active_provers)}x c7a.16xlarge Spot ({len(active_provers)*64} AVX-512 cores)",
+            "prover_fleet": f"{len(active_provers)}x AVX-512 Spot in US-East/CA ({len(active_provers)*64} AVX-512 cores)",
+            "validator_stage_timings": val_stage_timings,
             "duration_secs": round(time.time() - t_campaign_start, 2),
             "estimated_spend_usd": estimate_spend_usd(time.time()),
             "p2p_total_egress_gb": round(sampler_state["p2p_bytes_tx_peak"] / 1_000_000_000.0, 4),
