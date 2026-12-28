@@ -2084,14 +2084,16 @@ impl MemoryStateInner {
             next.storage_tries.entry(*addr).or_default().insert_kv(k, v);
         }
 
-        // 4. Load nullifiers & rebuild nullifier SMT (reject duplicate nullifiers `[VM-H02]`).
+        // 4. Load nullifiers & rebuild nullifier SMT in parallel (reject duplicate nullifiers `[VM-H02]`).
         let present = smt_value_hash(&[1u8]);
+        let mut nf_entries: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(snapshot.nullifiers.len());
         for nf in &snapshot.nullifiers {
             if !next.nullifiers.insert(*nf) {
                 bail!("duplicate nullifier {} in snapshot", hex::encode(nf));
             }
-            next.nullifier_trie.insert_hashed(*nf, present);
+            nf_entries.push((*nf, present));
         }
+        next.nullifier_trie.insert_batch_hashed(nf_entries);
 
         // 5. Verify notes are strictly ordered `0..N`, bounded by depth-20 capacity, with zero gaps or duplicates!
         if snapshot.notes.len() > (1usize << NOTE_TREE_DEPTH) {
@@ -7118,6 +7120,19 @@ impl StateProvider for SqliteStateProvider {
             expected_manifest_hash,
         )?;
 
+        // Pre-encode all shielded notes in parallel as compact binary `FORTNT01` BLOBs BEFORE locking SQLite!
+        let encoded_snap_notes: Vec<(i64, [u8; 32], Vec<u8>)> = next_inner
+            .notes
+            .par_iter()
+            .map(|rec| -> Result<(i64, [u8; 32], Vec<u8>)> {
+                Ok((
+                    i64::try_from(rec.leaf_index)?,
+                    rec.commitment,
+                    encode_encrypted_note_storage(&rec.encrypted_note)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         // Hold `writer_lock` across watermark preservation, SQLite durable commit, and atomic RAM
         // swap (`[VM-H02]`) so concurrent `record_signed_checkpoint` / `persist_finality_certificate`
         // writes can NEVER be erased during snapshot import!
@@ -7202,24 +7217,68 @@ impl StateProvider for SqliteStateProvider {
                     stmt.execute(params![h.as_slice(), b.as_slice()])?;
                 }
             }
-            {
-                let mut stmt =
-                    tx.prepare_cached("INSERT INTO nullifiers (nullifier) VALUES (?1)")?;
-                for nf in &next_inner.nullifiers {
-                    stmt.execute(params![nf.as_slice()])?;
+            if !next_inner.nullifiers.is_empty() {
+                let nfs: Vec<[u8; 32]> = next_inner.nullifiers.iter().copied().collect();
+                const NF_CHUNK: usize = 64;
+                let mut full_chunks = nfs.chunks_exact(NF_CHUNK);
+                if full_chunks.len() > 0 {
+                    let mut sql = String::from("INSERT INTO nullifiers (nullifier) VALUES ");
+                    for i in 0..NF_CHUNK {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        sql.push_str(&format!("(?{})", i + 1));
+                    }
+                    let mut stmt = tx.prepare_cached(&sql)?;
+                    for chunk in &mut full_chunks {
+                        let params_vec: Vec<&dyn rusqlite::ToSql> =
+                            chunk.iter().map(|nf| nf as &dyn rusqlite::ToSql).collect();
+                        stmt.execute(params_vec.as_slice())?;
+                    }
+                }
+                let rem = full_chunks.remainder();
+                if !rem.is_empty() {
+                    let mut stmt =
+                        tx.prepare_cached("INSERT INTO nullifiers (nullifier) VALUES (?1)")?;
+                    for nf in rem {
+                        stmt.execute(params![nf.as_slice()])?;
+                    }
                 }
             }
-            {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES (?1, ?2, ?3)",
-                )?;
-                for rec in &next_inner.notes {
-                    let json = serde_json::to_string(&rec.encrypted_note)?;
-                    stmt.execute(params![
-                        i64::try_from(rec.leaf_index)?,
-                        rec.commitment.as_slice(),
-                        json
-                    ])?;
+            if !encoded_snap_notes.is_empty() {
+                const NOTE_CHUNK: usize = 64;
+                let mut full_chunks = encoded_snap_notes.chunks_exact(NOTE_CHUNK);
+                if full_chunks.len() > 0 {
+                    let mut sql = String::from(
+                        "INSERT INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES ",
+                    );
+                    for i in 0..NOTE_CHUNK {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let b = i * 3;
+                        sql.push_str(&format!("(?{}, ?{}, ?{})", b + 1, b + 2, b + 3));
+                    }
+                    let mut stmt = tx.prepare_cached(&sql)?;
+                    for chunk in &mut full_chunks {
+                        let mut params_vec: Vec<&dyn rusqlite::ToSql> =
+                            Vec::with_capacity(NOTE_CHUNK * 3);
+                        for (idx, cm, enc) in chunk {
+                            params_vec.push(idx);
+                            params_vec.push(cm);
+                            params_vec.push(enc);
+                        }
+                        stmt.execute(params_vec.as_slice())?;
+                    }
+                }
+                let rem = full_chunks.remainder();
+                if !rem.is_empty() {
+                    let mut stmt = tx.prepare_cached(
+                        "INSERT INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES (?1, ?2, ?3)",
+                    )?;
+                    for (idx, cm, enc) in rem {
+                        stmt.execute(params![idx, cm.as_slice(), enc.as_slice()])?;
+                    }
                 }
             }
             {

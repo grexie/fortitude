@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 pub const ARCHIVE_MAGIC: &[u8; 8] = b"FORTAR01";
 pub const DELTA_MAGIC: &[u8; 8] = b"FORTDL01";
 pub const DELTA_LIMIT: usize = 32 << 20;
-pub const ARCHIVE_LIMIT: usize = 128 << 20;
+pub const ARCHIVE_LIMIT: usize = 256 << 20;
 const META_LIMIT: usize = 96 << 20;
 
 trait Packet: Serialize + DeserializeOwned {

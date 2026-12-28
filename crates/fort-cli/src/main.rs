@@ -1871,7 +1871,7 @@ async fn async_main() -> Result<()> {
                 p_cfg.max_per_ip = p2p_max_per_ip.clamp(1, 64);
                 p_cfg.max_follower_peers = p2p_max_follower_peers.clamp(1, 512);
                 p_cfg.max_validator_peers = p2p_max_validator_peers.clamp(1, 256);
-                p_cfg.peer_bytes_per_sec = p2p_peer_bytes_per_sec.clamp(256 * 1024, 128 * 1024 * 1024);
+                p_cfg.peer_bytes_per_sec = p2p_peer_bytes_per_sec.clamp(256 * 1024, 512 * 1024 * 1024);
                 let h = fort_node::P2pHandle::start(node.clone(), p_cfg).await?;
                 if let Some(ref m) = metrics_srv {
                     m.attach_p2p_stats(h.stats());

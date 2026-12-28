@@ -54,7 +54,7 @@ const MAX_HANDSHAKES_PER_LOOPBACK_WINDOW: u32 = 64;
 const HANDSHAKE_FAILURES_BEFORE_BAN: u32 = 3;
 const MAX_FOLLOWER_MSGS_PER_SEC: u32 = 4_000;
 const MAX_INFLIGHT_CHUNKS_PER_PEER: usize = 4;
-const MAX_GLOBAL_REASSEMBLY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_GLOBAL_REASSEMBLY_BYTES: usize = 512 * 1024 * 1024;
 const MAX_BAN_MAP_ENTRIES: usize = 4_096;
 const MAX_COMPACT_BLOCK_SHORT_IDS: usize = 1_024;
 const MAX_CONCURRENT_HISTORY_SERVES: usize = 8;
@@ -2366,15 +2366,20 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
                         )
                     })
                     .collect();
-                let mut skel = p.block.clone();
-                skel.txs = p.block.txs[covered..].to_vec();
-                skel.witnesses = p.block.witnesses[covered..].to_vec();
+                let skel = crate::types::Block {
+                    header: p.block.header.clone(),
+                    txs: p.block.txs[covered..].to_vec(),
+                    witnesses: p.block.witnesses[covered..].to_vec(),
+                    receipts: Vec::new(),
+                    proposer_tip_note: p.block.proposer_tip_note.clone(),
+                    batch_seal: None,
+                    batch_seals: Vec::new(),
+                    bft_qc: p.block.bft_qc.clone(),
+                    equivocation_evidence: p.block.equivocation_evidence.clone(),
+                };
                 let compact_rcpts: Vec<CompactReceiptWire> =
                     p.block.receipts.iter().map(CompactReceiptWire::from).collect();
                 let rcpts_bytes = postcard::to_allocvec(&compact_rcpts)?;
-                skel.receipts = Vec::new();
-                skel.batch_seal = None;
-                skel.batch_seals = Vec::new();
                 let skel_json = serde_json::to_vec(&skel)?;
                 let mut out = Vec::with_capacity(
                     16 + meta_bytes.len() + batch_ids.len() * 32 + skel_json.len() + rcpts_bytes.len(),
@@ -3202,11 +3207,26 @@ async fn dispatch_inbound_message(
             if plane != PeerPlane::Validator {
                 return false;
             }
-            for bid in batch_ids.into_iter().take(crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING) {
-                if let Some(sb) = inner.node.get_cached_sealed_batch(&bid) {
-                    let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::SealedBatch(sb)));
+            let inner_c = inner.clone();
+            let tx_c = peer_tx.clone();
+            tokio::spawn(async move {
+                for bid in batch_ids
+                    .into_iter()
+                    .take(crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING)
+                {
+                    if let Some(sb) = inner_c.node.get_cached_sealed_batch(&bid) {
+                        if tokio::time::timeout(
+                            Duration::from_secs(5),
+                            tx_c.send(WriterCmd::Send(P2pMessage::SealedBatch(sb))),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
-            }
+            });
         }
         P2pMessage::BftCompactSealedProposal {
             proposal_meta_json,
@@ -3281,21 +3301,23 @@ async fn dispatch_inbound_message(
                 }));
                 let inner_c = inner.clone();
                 let trusted_c = trusted_roster.clone();
+                let retry_tx = peer_tx.clone();
                 tokio::spawn(async move {
                     let notify = inner_c.node.sealed_batch_notify();
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+                    let start = tokio::time::Instant::now();
+                    let deadline = start + Duration::from_millis(10_000);
+                    let mut retried = false;
                     loop {
                         let mut batches = Vec::with_capacity(batch_ids.len());
-                        let mut all_present = true;
+                        let mut still_missing: Vec<[u8; 32]> = Vec::new();
                         for bid in &batch_ids {
                             if let Some(sb) = inner_c.node.get_cached_sealed_batch(bid) {
                                 batches.push(sb);
                             } else {
-                                all_present = false;
-                                break;
+                                still_missing.push(*bid);
                             }
                         }
-                        if all_present {
+                        if still_missing.is_empty() {
                             if let Ok(p) = reconstruct_compact_sealed_proposal(
                                 &proposal_meta_json,
                                 &batch_ids,
@@ -3324,8 +3346,15 @@ async fn dispatch_inbound_message(
                             }
                             break;
                         }
-                        if tokio::time::Instant::now() >= deadline {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
                             break;
+                        }
+                        if !retried && now.duration_since(start) >= Duration::from_millis(3_000) {
+                            retried = true;
+                            let _ = retry_tx.try_send(WriterCmd::Send(P2pMessage::GetSealedBatches {
+                                batch_ids: still_missing,
+                            }));
                         }
                         let _ = tokio::time::timeout(Duration::from_millis(50), notify.notified()).await;
                     }

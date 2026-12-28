@@ -2470,21 +2470,34 @@ impl FortNode {
         )
         .await?;
 
-        let final_roots = if let Some(sbatch) = staged_seal_batch.take() {
-            for (k, v) in sbatch.storage {
-                batch.storage.insert(k, v);
-            }
-            self.provider.preview_batch_roots_staged(&mut batch)?
-        } else {
-            exec_out.roots
+        let (final_roots, mut batch, computed_receipts_root) = {
+            let provider_c = self.provider.clone();
+            let exec_roots = exec_out.roots;
+            let rcpts_c = exec_out.receipts.clone();
+            let sbatch_opt = staged_seal_batch.take();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                use rayon::prelude::*;
+                let final_roots = if let Some(sbatch) = sbatch_opt {
+                    for (k, v) in sbatch.storage {
+                        batch.storage.insert(k, v);
+                    }
+                    provider_c.preview_batch_roots_staged(&mut batch)?
+                } else {
+                    exec_roots
+                };
+                let receipt_hashes: Vec<[u8; 32]> =
+                    rcpts_c.par_iter().map(|r| r.digest()).collect();
+                let rroot = compute_list_root(&receipt_hashes);
+                Ok((final_roots, batch, rroot))
+            })
+            .await
+            .map_err(|e| anyhow!("validate_block_proposal root worker panicked: {e}"))??
         };
-
-        let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
         if final_roots.state_root != block.header.state_root
             || final_roots.accounts_root != block.header.accounts_root
             || final_roots.note_root != block.header.note_root
             || final_roots.nullifier_root != block.header.nullifier_root
-            || compute_list_root(&receipt_hashes) != block.header.receipts_root
+            || computed_receipts_root != block.header.receipts_root
             || exec_out.total_base_fee_burned != block.header.base_fee_burned
             || exec_out.total_priority_tips != block.header.priority_tips
         {
@@ -4381,8 +4394,20 @@ impl FortNode {
                 // Halve seals on recovery rounds (`round > 0`) for rapid view-change finality
                 (active_max_seals >> round.min(4)).max(1)
             };
+            const MAX_SEALED_BLOCK_WIRE_BYTES: usize = 224 * 1024 * 1024;
+            let mut sealed_wire_bytes: usize = 0;
             for (batch_id, sb) in candidates {
                 if included_seals.len() >= max_seals {
+                    break;
+                }
+                let est_sb_bytes = sb
+                    .seal
+                    .seal_bytes
+                    .len()
+                    .saturating_add(sb.txs.len().saturating_mul(2_800));
+                if !included_seals.is_empty()
+                    && sealed_wire_bytes.saturating_add(est_sb_bytes) > MAX_SEALED_BLOCK_WIRE_BYTES
+                {
                     break;
                 }
                 if selected.len().saturating_add(sb.txs.len()) > effective_max_txs {
@@ -4443,6 +4468,7 @@ impl FortNode {
                     });
                 }
                 block_gas_used = block_gas_used.saturating_add(sb_gas);
+                sealed_wire_bytes = sealed_wire_bytes.saturating_add(est_sb_bytes);
                 covered_shielded_count = covered_shielded_count.saturating_add(weight as usize);
                 included_seal_meta.push((batch_id, weight));
                 included_seals.push(sb.seal);
@@ -4601,45 +4627,80 @@ impl FortNode {
             batch = rerun_batch;
         }
 
-        // Stage ProverNetworkRegistry updates for included `KoalaBatchSeal`s and recompute final roots!
-        let (hdr_batch_seal_root, block_batch_seal, block_batch_seals, final_roots) =
-            if !included_seals.is_empty() {
-                let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> = included_seals.iter().collect();
-                let root = crate::prover_network::compute_batch_seals_root(&seal_refs);
-                let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
-                let (_, sbatch) =
-                    pne.stage_verified_seals_batch(&included_seal_meta, &seal_refs)?;
-                for (k, v) in sbatch.storage {
-                    batch.storage.insert(k, v);
-                }
-                let updated_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
-                if included_seals.len() == 1 {
-                    (
-                        Some(root),
-                        included_seals.into_iter().next(),
-                        Vec::new(),
-                        updated_roots,
-                    )
+        // Stage ProverNetworkRegistry updates & compute tx/witness/receipt roots off Tokio workers!
+        let provider_c = self.provider.clone();
+        let exec_roots_orig = exec_out.roots;
+        let receipts_for_hash = exec_out.receipts.clone();
+        let (
+            hdr_batch_seal_root,
+            block_batch_seal,
+            block_batch_seals,
+            final_roots,
+            mut batch,
+            tx_bodies,
+            witnesses,
+            txs_root,
+            witness_root,
+            receipts_root,
+        ) = tokio::task::spawn_blocking(move || -> Result<_> {
+            use rayon::prelude::*;
+            let (hdr_batch_seal_root, block_batch_seal, block_batch_seals, final_roots) =
+                if !included_seals.is_empty() {
+                    let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
+                        included_seals.iter().collect();
+                    let root = crate::prover_network::compute_batch_seals_root(&seal_refs);
+                    let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
+                    let (_, sbatch) =
+                        pne.stage_verified_seals_batch(&included_seal_meta, &seal_refs)?;
+                    for (k, v) in sbatch.storage {
+                        batch.storage.insert(k, v);
+                    }
+                    let updated_roots = provider_c.preview_batch_roots_staged(&mut batch)?;
+                    if included_seals.len() == 1 {
+                        (
+                            Some(root),
+                            included_seals.into_iter().next(),
+                            Vec::new(),
+                            updated_roots,
+                        )
+                    } else {
+                        (Some(root), None, included_seals, updated_roots)
+                    }
                 } else {
-                    (Some(root), None, included_seals, updated_roots)
-                }
-            } else {
-                (None, None, Vec::new(), exec_out.roots)
-            };
+                    (None, None, Vec::new(), exec_roots_orig)
+                };
+
+            let tx_hashes: Vec<[u8; 32]> = selected.par_iter().map(|e| e.tx_hash()).collect();
+            let wit_hashes: Vec<[u8; 32]> =
+                selected.par_iter().map(|e| e.witness.digest()).collect();
+            let receipt_hashes: Vec<[u8; 32]> =
+                receipts_for_hash.par_iter().map(|r| r.digest()).collect();
+            let txs_root = compute_list_root(&tx_hashes);
+            let witness_root = compute_list_root(&wit_hashes);
+            let receipts_root = compute_list_root(&receipt_hashes);
+            let mut tx_bodies = Vec::with_capacity(selected.len());
+            let mut witnesses = Vec::with_capacity(selected.len());
+            for env in selected {
+                tx_bodies.push(env.body);
+                witnesses.push(env.witness);
+            }
+            Ok((
+                hdr_batch_seal_root,
+                block_batch_seal,
+                block_batch_seals,
+                final_roots,
+                batch,
+                tx_bodies,
+                witnesses,
+                txs_root,
+                witness_root,
+                receipts_root,
+            ))
+        })
+        .await
+        .map_err(|e| anyhow!("build_block_proposal blocking stage failed: {e}"))??;
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
-
-        let mut tx_bodies = Vec::with_capacity(selected.len());
-        let mut witnesses = Vec::with_capacity(selected.len());
-        let mut tx_hashes = Vec::with_capacity(selected.len());
-        let mut wit_hashes = Vec::with_capacity(selected.len());
-        for env in selected {
-            tx_hashes.push(env.tx_hash());
-            wit_hashes.push(env.witness.digest());
-            tx_bodies.push(env.body);
-            witnesses.push(env.witness);
-        }
-        let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
 
         let (hdr_parent_qc, hdr_ev_root, hdr_comm_root) = if active_params.enable_bft_consensus() {
             (
@@ -4674,9 +4735,9 @@ impl FortNode {
             accounts_root: final_roots.accounts_root,
             note_root: final_roots.note_root,
             nullifier_root: final_roots.nullifier_root,
-            txs_root: compute_list_root(&tx_hashes),
-            witness_root: compute_list_root(&wit_hashes),
-            receipts_root: compute_list_root(&receipt_hashes),
+            txs_root,
+            witness_root,
+            receipts_root,
             base_fee_burned: exec_out.total_base_fee_burned,
             priority_tips: exec_out.total_priority_tips,
             proposer,
@@ -5028,59 +5089,73 @@ impl FortNode {
             total_declared_gas <= active_params.max_block_gas,
             "proposal declared gas exceeds max_block_gas"
         );
-        let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
-        let mut covered_shielded_count: usize = 0;
-        let attached_seals = block.all_batch_seals()?;
-        if !attached_seals.is_empty() {
-            ensure!(
-                active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080
-                    && active_params.allow_storage_consensus,
-                "proposal carries unverified batch_seal before V13 activation"
-            );
-            let expected_root = crate::prover_network::compute_batch_seals_root(&attached_seals);
-            ensure!(
-                block.header.batch_seal_root == Some(expected_root),
-                "proposal batch_seal_root mismatch at height {expected_height}"
-            );
-            let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
-            let (verified_seals, covered) = pne.verify_block_seals(
-                self.config.chain_id,
-                self.config.genesis_hash,
-                block.header.height,
-                block.header.parent_hash,
-                &block.txs,
-                &attached_seals,
-                active_params.enable_multi_batch_seal(),
-                active_params.effective_max_batch_seals(),
-            )?;
-            let (_, sbatch) = pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
-            staged_seal_batch = Some(sbatch);
-            covered_shielded_count = if active_params.enable_multi_batch_seal() {
-                covered
-            } else {
-                0
-            };
-        } else if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
-            ensure!(
-                block.header.batch_seal_root.is_none(),
-                "proposal sets batch_seal_root without attached batch_seal at height {expected_height}"
-            );
-        }
+        // Offload CPU-heavy seal verification & parallel tx/witness root hashing off Tokio workers!
+        let (mut staged_seal_batch, covered_shielded_count, envs) = {
+            let provider_c = self.provider.clone();
+            let chain_id = self.config.chain_id;
+            let genesis_hash = self.config.genesis_hash;
+            let block_c = block.clone();
+            let pv = active_params.protocol_version;
+            let allow_storage = active_params.allow_storage_consensus;
+            let enable_multi = active_params.enable_multi_batch_seal();
+            let max_seals = active_params.effective_max_batch_seals();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                use rayon::prelude::*;
+                let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
+                let mut covered_shielded_count: usize = 0;
+                let attached_seals = block_c.all_batch_seals()?;
+                if !attached_seals.is_empty() {
+                    ensure!(
+                        pv >= crate::upgrade::PROTOCOL_VERSION_V13_080 && allow_storage,
+                        "proposal carries unverified batch_seal before V13 activation"
+                    );
+                    let expected_root =
+                        crate::prover_network::compute_batch_seals_root(&attached_seals);
+                    ensure!(
+                        block_c.header.batch_seal_root == Some(expected_root),
+                        "proposal batch_seal_root mismatch at height {expected_height}"
+                    );
+                    let pne = crate::prover_network::ProverNetworkEngine::new(provider_c);
+                    let (verified_seals, covered) = pne.verify_block_seals(
+                        chain_id,
+                        genesis_hash,
+                        block_c.header.height,
+                        block_c.header.parent_hash,
+                        &block_c.txs,
+                        &attached_seals,
+                        enable_multi,
+                        max_seals,
+                    )?;
+                    let (_, sbatch) =
+                        pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
+                    staged_seal_batch = Some(sbatch);
+                    covered_shielded_count = if enable_multi { covered } else { 0 };
+                } else if pv >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+                    ensure!(
+                        block_c.header.batch_seal_root.is_none(),
+                        "proposal sets batch_seal_root without attached batch_seal at height {expected_height}"
+                    );
+                }
 
-        let envs: Vec<TxEnvelope> = block
-            .txs
-            .iter()
-            .cloned()
-            .zip(block.witnesses.iter().cloned())
-            .map(|(body, witness)| TxEnvelope { body, witness })
-            .collect();
-        let tx_hashes: Vec<[u8; 32]> = envs.iter().map(|e| e.tx_hash()).collect();
-        let wit_hashes: Vec<[u8; 32]> = block.witnesses.iter().map(|w| w.digest()).collect();
-        ensure!(
-            compute_list_root(&tx_hashes) == block.header.txs_root
-                && compute_list_root(&wit_hashes) == block.header.witness_root,
-            "proposal tx/witness root mismatch at height {expected_height}"
-        );
+                let envs: Vec<TxEnvelope> = block_c
+                    .txs
+                    .into_iter()
+                    .zip(block_c.witnesses.into_iter())
+                    .map(|(body, witness)| TxEnvelope { body, witness })
+                    .collect();
+                let tx_hashes: Vec<[u8; 32]> = envs.par_iter().map(|e| e.tx_hash()).collect();
+                let wit_hashes: Vec<[u8; 32]> =
+                    envs.par_iter().map(|e| e.witness.digest()).collect();
+                ensure!(
+                    compute_list_root(&tx_hashes) == block_c.header.txs_root
+                        && compute_list_root(&wit_hashes) == block_c.header.witness_root,
+                    "proposal tx/witness root mismatch at height {expected_height}"
+                );
+                Ok((staged_seal_batch, covered_shielded_count, envs))
+            })
+            .await
+            .map_err(|e| anyhow!("validate_block_proposal seal/hash worker panicked: {e}"))??
+        };
 
         let mut fm_snapshot = self.fee_market.read().unwrap().clone();
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
@@ -5116,16 +5191,29 @@ impl FortNode {
         )
         .await?;
 
-        let final_roots = if let Some(sbatch) = staged_seal_batch.take() {
-            for (k, v) in sbatch.storage {
-                batch.storage.insert(k, v);
-            }
-            self.provider.preview_batch_roots_staged(&mut batch)?
-        } else {
-            exec_out.roots
+        let (final_roots, mut batch, computed_receipts_root) = {
+            let provider_c = self.provider.clone();
+            let exec_roots = exec_out.roots;
+            let rcpts_c = exec_out.receipts.clone();
+            let sbatch_opt = staged_seal_batch.take();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                use rayon::prelude::*;
+                let final_roots = if let Some(sbatch) = sbatch_opt {
+                    for (k, v) in sbatch.storage {
+                        batch.storage.insert(k, v);
+                    }
+                    provider_c.preview_batch_roots_staged(&mut batch)?
+                } else {
+                    exec_roots
+                };
+                let receipt_hashes: Vec<[u8; 32]> =
+                    rcpts_c.par_iter().map(|r| r.digest()).collect();
+                let rroot = compute_list_root(&receipt_hashes);
+                Ok((final_roots, batch, rroot))
+            })
+            .await
+            .map_err(|e| anyhow!("validate_block_proposal root worker panicked: {e}"))??
         };
-
-        let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
         // `[VM-AUD-06]` Reject blocks packing zero-fee reverting `disclosed_value > 0` calls
         // (prevents Byzantine proposers from replaying 0-gas reverting txs in every block).
         for (env, rcpt) in envs.iter().zip(exec_out.receipts.iter()) {
@@ -5142,7 +5230,7 @@ impl FortNode {
                 && final_roots.accounts_root == block.header.accounts_root
                 && final_roots.note_root == block.header.note_root
                 && final_roots.nullifier_root == block.header.nullifier_root
-                && compute_list_root(&receipt_hashes) == block.header.receipts_root
+                && computed_receipts_root == block.header.receipts_root
                 && exec_out.total_base_fee_burned == block.header.base_fee_burned
                 && exec_out.total_priority_tips == block.header.priority_tips
                 && block.receipts == exec_out.receipts,

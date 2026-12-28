@@ -251,8 +251,8 @@ ExecStart=/usr/bin/docker run --rm --name fort-node --network host \\
   --role full \\
   --require-durable-signer \\
   --slot-ms {slot_ms} \\
-  --bft-base-timeout-ms 5000 \\
-  --bft-max-timeout-ms 20000 \\
+  --bft-base-timeout-ms 8000 \\
+  --bft-max-timeout-ms 25000 \\
   --serve-history true \\
   --sync-bind 0.0.0.0:9090 \\
   --min-quorum 3 \\
@@ -909,10 +909,10 @@ def main():
                 raise RuntimeError("Aborted cleanly at hard budget cap")
             sampler_state["phase"] = tname
             tps_per_w = (total_target_tps / len(active_provers)) if total_target_tps > 0 else 0.0
-            pre_pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
+            pre_pr = poll_any_rpc(val_rpcs, "/prover/status", timeout=15.0)
             pre_seals = int(pre_pr.get("total_seals_verified", 0))
             pre_w = int(pre_pr.get("total_proof_weight_verified", 0))
-            pre_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
+            pre_h = int(poll_any_rpc(val_rpcs, "/status", timeout=15.0)["height"])
             t0 = time.time()
             scheduled_subs = sorted(
                 t0 + ((bi * args.batch_size) / tps_per_w if tps_per_w > 0 else 0.0)
@@ -928,7 +928,7 @@ def main():
             def obs_loop():
                 while not stop_obs[0]:
                     try:
-                        pnow = http_json(f"{val_rpcs[0]}/prover/status", timeout=3)
+                        pnow = poll_any_rpc(val_rpcs, "/prover/status", timeout=5.0, retries=1)
                         cur_s = int(pnow.get("total_seals_verified", 0))
                         now_f = time.time()
                         delta = cur_s - obs_state["seen_seals"]
@@ -982,7 +982,7 @@ def main():
                 obs_t.join(timeout=3)
                 with lag_lock:
                     pending_submit_ts.clear()
-            post_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
+            post_h = int(poll_any_rpc(val_rpcs, "/status", timeout=15.0)["height"])
             row = {
                 "tier": tname,
                 "offered_tps": total_target_tps if total_target_tps > 0 else "unthrottled",
@@ -1052,7 +1052,7 @@ def main():
             common_checks[ch] = {"unique_block_hashes": len(bhashes), "unique_state_roots": len(sroots), "min_cert_attestations": min(certs) if certs else 0, "diverged": div}
 
         # Block-by-block metrics (lightweight <1 KiB ?header_only=true avoids 8 MiB cap on 65,536-tx blocks!)
-        prover_st = http_json(f"{val_rpcs[0]}/prover/status", timeout=15)
+        prover_st = poll_any_rpc(val_rpcs, "/prover/status", timeout=15.0)
         supply_st = http_json(f"{val_rpcs[0]}/supply", timeout=15)
         sup_snap = supply_st.get("snapshot") or supply_st
         block_series = []

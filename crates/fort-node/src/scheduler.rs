@@ -1296,6 +1296,288 @@ pub async fn execute_block_staged_with_seals(
         );
     }
 
+    // Planetary III fast path: for large pure-shielded payment blocks (zero Wasm / zero contracts /
+    // zero fee sponsors / zero disclosed custody), offload the entire pre-verify, conflict-free
+    // execution, receipt construction, proposer tip settlement, and SMT/note-tree staging onto a
+    // blocking worker thread so Tokio async HTTP acceptors & BFT timers NEVER starve during
+    // 16k–65k tx Tier-64 blocks! Bit-for-bit identical to the wave scheduler below.
+    let all_pure_shielded = txs.len() >= 64
+        && txs.iter().all(|env| {
+            matches!(
+                &env.body.kind,
+                TxKind::Shielded(s)
+                    if s.target_contract.is_none()
+                        && s.deploy_salt.is_none()
+                        && s.fee_sponsor.is_none()
+                        && s.disclosed_value.unwrap_or(0) == 0
+            )
+        });
+    if all_pure_shielded {
+        enum OwnedTipPolicy {
+            LegacyPublicAccount,
+            V6Produce(Option<fort_crypto::ShieldedPaymentAddress>),
+            V6Verify(Option<ProposerTipNote>),
+        }
+        let owned_tip = match tip_policy {
+            ProposerTipPolicy::LegacyPublicAccount => OwnedTipPolicy::LegacyPublicAccount,
+            ProposerTipPolicy::V6Produce(a) => OwnedTipPolicy::V6Produce(a.cloned()),
+            ProposerTipPolicy::V6Verify(n) => OwnedTipPolicy::V6Verify(n.cloned()),
+        };
+        let txs_owned = txs.to_vec();
+        let pq_fuel = vm.pq_fuel().clone();
+        let base_fee = fee_market.base_fee_for(None);
+        let provider_c = provider.clone();
+        return tokio::task::spawn_blocking(move || -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+            use rayon::prelude::*;
+            let pre_verified = parallel_pre_verify_with_seals(
+                &txs_owned,
+                chain_id,
+                genesis_hash,
+                &pq_fuel,
+                max_tx_gas,
+                allow_shielded,
+                shielded_only,
+                allow_fee_sponsorship,
+                allow_fip115_custody,
+                batch_sealed_shielded_count,
+            );
+            let tx_hashes: Vec<[u8; 32]> = txs_owned.par_iter().map(|e| e.tx_hash()).collect();
+            let mut batch = StateWriteBatch::default();
+            batch.nullifiers.reserve(txs_owned.len() * 2);
+            batch.new_notes.reserve(txs_owned.len() * 2);
+            let mut used_nfs: HashSet<[u8; 32]> = HashSet::with_capacity(txs_owned.len() * 2);
+            let mut known_roots_cache: HashMap<[u8; 32], bool> = HashMap::new();
+            let mut receipts: Vec<TxReceipt> = Vec::with_capacity(txs_owned.len());
+            let mut total_base_fee_burned: u128 = 0;
+            let mut total_priority_tips: u128 = 0;
+
+            for (tx_idx, (env, pre)) in txs_owned.iter().zip(pre_verified.iter()).enumerate() {
+                let tx_hash = tx_hashes[tx_idx];
+                if !pre.valid {
+                    receipts.push(TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_idx as u32,
+                        success: false,
+                        status: pre
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "invalid signature".into()),
+                        fuel_consumed: pre.pq_fuel,
+                        gas_paid: 0,
+                        base_fee_burned: 0,
+                        priority_tip: 0,
+                        deployed_contract: None,
+                        events: vec![],
+                        output: Vec::new(),
+                    });
+                    continue;
+                }
+                let TxKind::Shielded(s) = &env.body.kind else {
+                    unreachable!();
+                };
+                let anchor_ok = *known_roots_cache.entry(s.anchor_root).or_insert_with(|| {
+                    provider_c.is_known_note_root(&s.anchor_root).unwrap_or(false)
+                });
+                let mut stateful_err: Option<String> = None;
+                if !anchor_ok {
+                    stateful_err = Some("unknown shielded anchor_root".to_string());
+                } else {
+                    for nf in &s.nullifiers {
+                        if used_nfs.contains(nf) || provider_c.has_nullifier(nf)? {
+                            stateful_err = Some(
+                                "shielded note double-spend (nullifier already spent)".to_string(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                if let Some(err_msg) = stateful_err {
+                    receipts.push(TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_idx as u32,
+                        success: false,
+                        status: err_msg,
+                        fuel_consumed: pre.pq_fuel,
+                        gas_paid: 0,
+                        base_fee_burned: 0,
+                        priority_tip: 0,
+                        deployed_contract: None,
+                        events: vec![],
+                        output: Vec::new(),
+                    });
+                    continue;
+                }
+                let fuel = SHIELDED_TRANSFER_FLAT_GAS.saturating_add(pre.pq_fuel);
+                let min_fee_needed = match required_shielded_base_fee(
+                    fixed_resource_fees,
+                    base_fee,
+                    env.body.gas_limit,
+                    pre.pq_fuel,
+                    s,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let out = rejected_underfunded_shielded(
+                            tx_idx,
+                            tx_hash,
+                            block_height,
+                            fuel,
+                            s.fee,
+                            u128::MAX,
+                        );
+                        receipts.push(out.receipt);
+                        continue;
+                    }
+                };
+                if s.fee < min_fee_needed {
+                    let out = rejected_underfunded_shielded(
+                        tx_idx,
+                        tx_hash,
+                        block_height,
+                        fuel,
+                        s.fee,
+                        min_fee_needed,
+                    );
+                    receipts.push(out.receipt);
+                    continue;
+                }
+                if fuel > env.body.gas_limit {
+                    let burned_override = if fixed_resource_fees {
+                        Some(min_fee_needed)
+                    } else {
+                        None
+                    };
+                    let out = failed_shielded_with_burn(
+                        tx_idx,
+                        tx_hash,
+                        block_height,
+                        "OutOfFuel (below flat shielded transfer gas)",
+                        env.body.gas_limit,
+                        s.fee,
+                        base_fee,
+                        burned_override,
+                        s,
+                        None,
+                    );
+                    total_base_fee_burned =
+                        total_base_fee_burned.saturating_add(out.receipt.base_fee_burned);
+                    total_priority_tips =
+                        total_priority_tips.saturating_add(out.receipt.priority_tip);
+                    if let Some(wb) = out.write_batch {
+                        for nf in wb.nullifiers {
+                            used_nfs.insert(nf);
+                            batch.nullifiers.push(nf);
+                        }
+                        batch.new_notes.extend(wb.new_notes);
+                    }
+                    receipts.push(out.receipt);
+                    continue;
+                }
+                let burned = min_fee_needed.min(s.fee);
+                let tip = s.fee.saturating_sub(burned);
+                total_base_fee_burned = total_base_fee_burned.saturating_add(burned);
+                total_priority_tips = total_priority_tips.saturating_add(tip);
+                for nf in &s.nullifiers {
+                    used_nfs.insert(*nf);
+                    batch.nullifiers.push(*nf);
+                }
+                for (cm, enc) in s.output_commitments.iter().zip(s.encrypted_notes.iter()) {
+                    batch.new_notes.push((*cm, enc.clone()));
+                }
+                receipts.push(TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_idx as u32,
+                    success: true,
+                    status: "Success".into(),
+                    fuel_consumed: fuel,
+                    gas_paid: s.fee,
+                    base_fee_burned: burned,
+                    priority_tip: tip,
+                    deployed_contract: None,
+                    events: vec![],
+                    output: Vec::new(),
+                });
+            }
+
+            let mut settled_proposer_tip_note: Option<ProposerTipNote> = None;
+            match owned_tip {
+                OwnedTipPolicy::LegacyPublicAccount => {
+                    if total_priority_tips > 0 {
+                        let mut proposer_acct = provider_c
+                            .get_account(&proposer)?
+                            .unwrap_or_default();
+                        proposer_acct.balance =
+                            proposer_acct.balance.saturating_add(total_priority_tips);
+                        batch.accounts.insert(proposer, proposer_acct);
+                    }
+                }
+                OwnedTipPolicy::V6Produce(maybe_addr) => {
+                    if total_priority_tips > 0 {
+                        if let Some(addr) = maybe_addr {
+                            let tip_note = ProposerTipNote::seal(&addr, total_priority_tips)?;
+                            batch
+                                .new_notes
+                                .push((tip_note.commitment, tip_note.encrypted_note.clone()));
+                            settled_proposer_tip_note = Some(tip_note);
+                        } else {
+                            total_base_fee_burned =
+                                total_base_fee_burned.saturating_add(total_priority_tips);
+                            total_priority_tips = 0;
+                        }
+                    }
+                }
+                OwnedTipPolicy::V6Verify(maybe_tip_note) => {
+                    if total_priority_tips == 0 {
+                        if maybe_tip_note.is_some() {
+                            anyhow::bail!(
+                                "protocol v6 block {block_height} attached proposer_tip_note with zero priority tips"
+                            );
+                        }
+                    } else if let Some(tip_note) = maybe_tip_note {
+                        if !tip_note.verify_value(total_priority_tips) {
+                            anyhow::bail!(
+                                "protocol v6 block {block_height} proposer_tip_note commitment does not bind exact total_priority_tips ({total_priority_tips})"
+                            );
+                        }
+                        batch
+                            .new_notes
+                            .push((tip_note.commitment, tip_note.encrypted_note.clone()));
+                        settled_proposer_tip_note = Some(tip_note);
+                    } else {
+                        total_base_fee_burned =
+                            total_base_fee_burned.saturating_add(total_priority_tips);
+                        total_priority_tips = 0;
+                    }
+                }
+            }
+
+            let roots = provider_c.preview_batch_roots_staged(&mut batch)?;
+            let n = txs_owned.len();
+            Ok((
+                BlockExecutionOutput {
+                    roots,
+                    receipts,
+                    total_base_fee_burned,
+                    total_priority_tips,
+                    proposer_tip_note: settled_proposer_tip_note,
+                    parallel_waves: 1,
+                    max_wave_width: n,
+                    gas_by_target: BTreeMap::new(),
+                    vesting_releases: [0u128; 4],
+                    total_contract_burned: 0,
+                    total_custody_credit: 0,
+                    total_custody_debit: 0,
+                },
+                batch,
+            ))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("pure-shielded block execution worker panicked: {e}"))?;
+    }
+
     // Stage 1: Parallel PQ signature & KoalaBear FRI STARK proof pre-verification on host threads.
     let pre_verified = parallel_pre_verify_with_seals(
         txs,

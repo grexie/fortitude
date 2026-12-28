@@ -230,10 +230,11 @@ def build_node_userdata(
         f"FORT_CHAIN_ID={chain_id}",
         "FORT_CONSENSUS=bft",
         "FORT_PROTOCOL_V14=true",
+        "FORT_PROTOCOL_V14_SEALS_TIER=16",
         "FORT_SQLITE_WAL=1",
         f"FORT_TRUSTED_VALIDATORS={roster_csv}",
         f"FORT_P2P_PEERS={peers_csv}",
-        "FORT_MAX_BLOCK_WIRE_BYTES=10485760",
+        "FORT_MAX_BLOCK_WIRE_BYTES=104857600",
         "RUST_LOG=info",
     ]
     if bulk_accounts > 0:
@@ -256,9 +257,10 @@ def build_node_userdata(
         extra_args += [
             "--role", "full",
             "--require-durable-signer",
+            "--p2p-peer-bytes-per-sec", "268435456",
             "--slot-ms", str(slot_ms),
-            "--bft-base-timeout-ms", "4000",
-            "--bft-max-timeout-ms", "15000",
+            "--bft-base-timeout-ms", "6000",
+            "--bft-max-timeout-ms", "20000",
             "--serve-history", "true",
             "--sync-bind", "0.0.0.0:9090",
             "--min-quorum", "7",
@@ -269,6 +271,7 @@ def build_node_userdata(
     elif role == "full":
         extra_args += [
             "--role", "full",
+            "--p2p-peer-bytes-per-sec", "268435456",
             "--p2p-max-validator-peers", "16",
             "--serve-history", "true",
             "--sync-bind", "0.0.0.0:9090",
@@ -281,6 +284,7 @@ def build_node_userdata(
         # True zero-genesis `--role rpc` cold-joiner syncing via FORTSS02 P2P snapshot!
         extra_args += [
             "--role", "rpc",
+            "--p2p-peer-bytes-per-sec", "268435456",
             "--p2p-max-validator-peers", "4",
             "--require-quorum-readiness",
             "--min-quorum", "7",
@@ -706,9 +710,13 @@ def run_adversarial_v14_probes(rpc_url: str, sample_batch_bytes: Optional[bytes]
     code, body = http_status(f"{rpc_url}/prover/submit-batch", bad_json, content_type="application/json")
     probes.append({"probe": "empty_zero_payout_sealed_batch", "http_status": code, "rejected": code >= 400, "detail": body[:160]})
 
-    # 3. Tampered SealedBatch bytes (flip byte inside the 163 KiB Plonky3 FRI STARK seal at the tail!)
-    if sample_batch_bytes and len(sample_batch_bytes) > 128:
+    # 3. Tampered SealedBatch bytes: mutate `context_hash` (giving a fresh unseen `batch_id` so it
+    #    cannot hit the fast-path seen-batch dedup cache) AND flip a byte inside the tail FRI STARK seal!
+    if sample_batch_bytes and len(sample_batch_bytes) > 256:
         tampered = bytearray(sample_batch_bytes)
+        magic_pos = sample_batch_bytes.rfind(b"FTSEAL01")
+        if magic_pos > 120:
+            tampered[magic_pos - 80] ^= 0xFF  # dead-center inside `seal.context_hash` ([u8; 32])
         tampered[-64] ^= 0xFF
         code, body = http_status(f"{rpc_url}/prover/submit-batch", bytes(tampered), content_type="application/octet-stream")
         probes.append({"probe": "tampered_sealed_batch_flip", "http_status": code, "rejected": code >= 400, "detail": body[:160]})
