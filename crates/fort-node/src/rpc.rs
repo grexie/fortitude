@@ -1244,11 +1244,86 @@ fn is_rpc_byte_field(key: &str) -> bool {
             | "blinding"
             | "stealth_pk_hash"
             | "code_hash"
+            | "operator_id"
+            | "provider_id"
+            | "provider_pubkey"
+            | "provider_sig"
+            | "provider_signature"
+            | "challenger_id"
+            | "challenger_pubkey"
+            | "challenger_sig"
+            | "challenger_signature"
+            | "sender_pubkey"
+            | "sender_sig"
+            | "justify_qc_hash"
+            | "segment_id"
+            | "segment_root"
+            | "shard_root"
+            | "seal_confirm_sig"
+            | "challenge_id"
+            | "digest"
+            | "response_digest"
+            | "chunk_hash"
+            | "chunk_bytes"
+            | "prev_beacon"
+            | "beacon_value"
+            | "latest_beacon"
+            | "beacon"
+            | "beacon_0"
+            | "beacon_1"
+            | "stage_seed"
+            | "batch_id"
+            | "profile"
+            | "pc_id"
+            | "claimed_pc_id"
+            | "replaces_pc_id"
+            | "ticket"
+            | "replica_id"
+            | "lineage_id"
+            | "reg_anchor"
+            | "assignment_id"
+            | "comm_d"
+            | "comm_c"
+            | "comm_r"
+            | "proof_bytes"
+            | "porep_signature"
+            | "response_bytes"
+            | "receipt_bytes"
+            | "reward_payment_address"
+            | "secret"
+            | "note_cm"
+            | "val_cm"
+            | "bucket_id"
+            | "owner_id"
+            | "beneficiary_id"
+            | "data"
+            | "key"
+            | "memo"
+            | "asset_id"
+            | "spend_pk"
+            | "viewing_ek"
+            | "parent_col_digest"
+            | "data_digest"
+            | "col_leaf"
+            | "replica_leaf"
     )
 }
 
 fn is_rpc_nested_byte_array_field(key: &str) -> bool {
-    matches!(key, "nullifiers" | "output_commitments" | "events")
+    matches!(
+        key,
+        "nullifiers"
+            | "output_commitments"
+            | "events"
+            | "shard_roots"
+            | "roots"
+            | "siblings"
+            | "retained_epoch_note_roots"
+            | "newly_faulted_sectors"
+            | "newly_recovered_sectors"
+            | "newly_terminated_sectors"
+            | "proof_hashes"
+    )
 }
 
 fn array_to_0x_hex(arr: &[Value]) -> Option<String> {
@@ -1291,6 +1366,20 @@ fn hexify_rpc_bytes(v: Value) -> Value {
                                         Value::Array(ref arr) => {
                                             if let Some(h) = array_to_0x_hex(arr) {
                                                 Value::String(h)
+                                            } else if arr.len() == 2
+                                                && arr[0].is_boolean()
+                                                && arr[1].is_array()
+                                            {
+                                                if let Some(h) =
+                                                    arr[1].as_array().and_then(|a| array_to_0x_hex(a))
+                                                {
+                                                    Value::Array(vec![
+                                                        arr[0].clone(),
+                                                        Value::String(h),
+                                                    ])
+                                                } else {
+                                                    hexify_rpc_bytes(item)
+                                                }
                                             } else {
                                                 hexify_rpc_bytes(item)
                                             }
@@ -1899,6 +1988,7 @@ fn raw_json_response(status: StatusCode, bytes: Vec<u8>) -> Response<Full<Bytes>
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    let body = hexify_rpc_bytes(body);
     let serialized = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
     if serialized.len() > MAX_RPC_RESPONSE_BYTES {
         let is_jsonrpc = body.get("jsonrpc").is_some();

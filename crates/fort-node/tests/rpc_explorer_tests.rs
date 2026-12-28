@@ -1368,5 +1368,73 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
     assert_eq!(next_snap.total_base_fee_burned, CALL);
     next_snap.verify_invariants().unwrap();
 
+    // 6. Audit guarantee: ZERO raw byte integer arrays across ALL RPC JSON endpoints!
+    fn find_raw_byte_arrays(v: &Value, path: &str, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    let next = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    find_raw_byte_arrays(val, &next, out);
+                }
+            }
+            Value::Array(arr) => {
+                if arr.len() >= 4
+                    && arr
+                        .iter()
+                        .all(|x| x.as_u64().is_some_and(|n| n <= 255))
+                {
+                    out.push(format!("{path} (len={})", arr.len()));
+                } else {
+                    for (idx, item) in arr.iter().enumerate() {
+                        find_raw_byte_arrays(item, &format!("{path}[{idx}]"), out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for ep in [
+        "/status",
+        "/supply",
+        "/committee",
+        "/blocks?limit=2",
+        "/block/1",
+        "/block-header/1",
+        "/block/1/receipts",
+        "/finality/1",
+        "/notes?limit=10",
+    ] {
+        let (st, _, body) = http_req(Method::GET, &format!("{base}{ep}"), &[], None).await;
+        assert_eq!(st, StatusCode::OK, "endpoint {ep} failed");
+        let mut raw = Vec::new();
+        find_raw_byte_arrays(&body, "", &mut raw);
+        assert!(
+            raw.is_empty(),
+            "endpoint {ep} emitted raw integer byte arrays instead of 0x hex: {raw:?}"
+        );
+    }
+    // Verify bft_qc.block_hash and header.parent_hash are 0x-prefixed hex strings!
+    let (st, _, blk_json) = http_req(Method::GET, &format!("{base}/block/1"), &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        blk_json["header"]["parent_hash"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("0x") && s.len() == 66),
+        "block.header.parent_hash must be 0x-prefixed 32-byte hex: {}",
+        blk_json["header"]["parent_hash"]
+    );
+    assert!(
+        blk_json["bft_qc"]["block_hash"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("0x") && s.len() == 66),
+        "block.bft_qc.block_hash must be 0x-prefixed 32-byte hex: {}",
+        blk_json["bft_qc"]["block_hash"]
+    );
+
     srv.shutdown().await;
 }

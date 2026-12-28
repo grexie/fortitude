@@ -5,6 +5,7 @@ pub mod agg;
 pub mod air;
 pub mod custody_air;
 pub mod hash;
+pub mod hex_serde;
 pub mod l2;
 pub mod prover;
 pub mod storage_seal;

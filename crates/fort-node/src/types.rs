@@ -55,6 +55,7 @@ fn push_state_keys(buf: &mut Vec<u8>, keys: &[StateKey]) {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct StateKey {
     pub contract: Address,
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub key: Vec<u8>,
 }
 
@@ -62,7 +63,9 @@ pub struct StateKey {
 /// transaction body (strictly inactive unless `ProtocolParams.allow_fee_sponsorship == true`, `[A15]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeSponsorAuth {
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub sponsor_id: [u8; 32],
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub profile: [u8; 32],
     pub sponsor_nonce: u64,
     pub max_sponsored_fee: u128,
@@ -70,7 +73,9 @@ pub struct FeeSponsorAuth {
     #[serde(default)]
     pub target_scope: Option<Address>,
     pub sig_alg: SigAlg,
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub sponsor_pubkey: Vec<u8>,
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub sponsor_signature: Vec<u8>,
 }
 
@@ -192,11 +197,15 @@ impl FeeSponsorAuth {
 /// ZERO sequential account nonce, and ZERO plaintext transfer amount.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedTxBody {
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub anchor_root: [u8; 32],
+    #[serde(with = "fort_crypto::hex_serde::vec_bytes32")]
     pub nullifiers: Vec<[u8; 32]>,
+    #[serde(with = "fort_crypto::hex_serde::vec_bytes32")]
     pub output_commitments: Vec<[u8; 32]>,
     pub encrypted_notes: Vec<EncryptedNote>,
     /// Hiding commitment to shielded FORT attached to a contract call.
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub attached_value_commitment: [u8; 32],
     /// Optional value explicitly disclosed to a contract (otherwise `None`).
     pub disclosed_value: Option<u128>,
@@ -206,12 +215,15 @@ pub struct ShieldedTxBody {
     /// Explicit fee paid in base units (strictly `u128`; MUST be `0` when `fee_sponsor.is_some()`).
     pub fee: u128,
     /// Anonymous 32-byte caller tag (never reveals user's real address).
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub caller_tag: [u8; 32],
     /// Target contract address (`None` for pure shielded transfer or anonymous deploy).
     pub target_contract: Option<Address>,
     /// Optional anonymous deployment salt (when deploying a contract without revealing deployer).
+    #[serde(with = "fort_crypto::hex_serde::opt_bytes32")]
     pub deploy_salt: Option<[u8; 32]>,
     /// Contract calldata (or binary `.solid`/`.wasm` bytes when `deploy_salt.is_some()`).
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub payload: Vec<u8>,
     /// Optional FIP-103 independent fee-sponsor authorization (`[A15]`).
     /// Never use `skip_serializing_if` here because `SealedBatch` is encoded with positional `postcard`.
@@ -230,6 +242,7 @@ pub struct PublicTxBody {
     pub nonce: u64,
     pub to: Option<Address>,
     pub value: u128,
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub data: Vec<u8>,
 }
 
@@ -238,62 +251,84 @@ pub struct PublicTxBody {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SystemTxAction {
     RegisterValidator {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         operator_id: [u8; 32],
         /// Canonical serialized `ShieldedPaymentAddress` bytes for matured shielded epoch rewards.
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         reward_payment_address: Vec<u8>,
     },
     PreCommitSector {
         record: crate::porep::Fip106SectorRecord,
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         claimed_pc_id: [u8; 32],
         openings: Vec<fort_crypto::KoalaStorageSealSampleOpening>,
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         proof_bytes: Vec<u8>,
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         porep_signature: Vec<u8>,
     },
     ProveCommitSector {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         pc_id: [u8; 32],
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         beacon_1: [u8; 32],
         openings: Vec<fort_crypto::KoalaStorageSealSampleOpening>,
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         proof_bytes: Vec<u8>,
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         porep_signature: Vec<u8>,
     },
     SubmitPoSt {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         pc_id: [u8; 32],
         epoch: u64,
         cohort: u32,
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         response_bytes: Vec<u8>,
     },
     DeclareRecovery {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         pc_id: [u8; 32],
         epoch: u64,
     },
     SubmitRetrievalAudit {
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         receipt_bytes: Vec<u8>,
     },
     SubmitArchiveAppeal {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         segment_id: [u8; 32],
         shard_index: u8,
         challenger: Address,
         reason: String,
     },
     RegisterArchiveSegment {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         segment_id: [u8; 32],
         start_height: u64,
         end_height: u64,
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         manifest_hash: [u8; 32],
+        #[serde(with = "fort_crypto::hex_serde::array10_bytes32")]
         shard_roots: [[u8; 32]; 10],
     },
     ConfirmShardRepair {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         segment_id: [u8; 32],
         shard_index: u8,
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         provider_id: [u8; 32],
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         shard_root: [u8; 32],
     },
     BeaconCommit {
         epoch: u64,
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         commitment: [u8; 32],
     },
     BeaconReveal {
         epoch: u64,
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
         secret: [u8; 32],
     },
 }
@@ -756,7 +791,9 @@ pub enum TxWitness {
     /// Public account post-quantum signature (`ML-DSA-65`, `ML-DSA-87`, or `SLH-DSA`).
     PqSig {
         sig_alg: SigAlg,
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         pubkey: Vec<u8>,
+        #[serde(with = "fort_crypto::hex_serde::bytes")]
         signature: Vec<u8>,
     },
 }
@@ -914,7 +951,7 @@ impl TxEnvelope {
 /// Deterministic execution receipt for a single transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxReceipt {
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub tx_hash: [u8; 32],
     pub block_height: u64,
     pub tx_index: u32,
@@ -925,9 +962,9 @@ pub struct TxReceipt {
     pub base_fee_burned: u128,
     pub priority_tip: u128,
     pub deployed_contract: Option<Address>,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub output: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "fort_crypto::hex_serde::deserialize_vec_bytes")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "fort_crypto::hex_serde::vec_bytes")]
     pub events: Vec<Vec<u8>>,
 }
 
@@ -973,56 +1010,56 @@ pub struct BlockHeader {
     pub upgrade_signal: Option<u32>,
     pub height: u64,
     pub timestamp_ms: u64,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub parent_hash: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub state_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub accounts_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub note_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub nullifier_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub txs_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub witness_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub receipts_root: [u8; 32],
     pub base_fee_burned: u128,
     pub priority_tips: u128,
     pub proposer: Address,
     pub proposer_sig_alg: SigAlg,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub proposer_pubkey: Vec<u8>,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub proposer_sig: Vec<u8>,
     /// BFT consensus round (`0` for first-attempt slot proposals; omitted on V1–V9 wire).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub round: u32,
     /// SHA3-256 hash of the parent height's `QuorumCertificate` (V10+ BFT; `None` on V1–V9).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub parent_qc_hash: Option<[u8; 32]>,
     /// Canonical list root over `Block.equivocation_evidence` IDs (V10+ BFT; `None` on V1–V9).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub evidence_root: Option<[u8; 32]>,
     /// SHA3-256 commitment over the sorted active validator committee at this height (V10+ BFT; `None` on V1–V9).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub committee_root: Option<[u8; 32]>,
     /// Canonical `FIP-104` aggregate `SupplySnapshot` commitment (`SHA3-256("fort:supply:v1:" || ...)`; V11+; `None` on V1–V10).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub supply_root: Option<[u8; 32]>,
     /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to `Block.batch_seal` (`None` on V1–V12 or unsealed blocks).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub batch_seal_root: Option<[u8; 32]>,
     /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to the PQ commit-reveal randomness beacon (`None` on V1–V12).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub beacon_root: Option<[u8; 32]>,
     /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to durable PoRep/PoSt epoch state (`None` on V1–V12).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub storage_root: Option<[u8; 32]>,
     /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to the distributed `6`-of-`10` archive manifest registry (`None` on V1–V12).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub archive_manifest_root: Option<[u8; 32]>,
 }
 
@@ -1159,8 +1196,11 @@ impl BlockHeader {
 /// inside the V5+ shielded-only pool!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposerTipNote {
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub commitment: [u8; 32],
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub stealth_pk_hash: [u8; 32],
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub blinding: [u8; 32],
     pub encrypted_note: EncryptedNote,
 }

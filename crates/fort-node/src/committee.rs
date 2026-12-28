@@ -29,6 +29,7 @@ pub const COMMITTEE_BPS_DENOM: u128 = 10_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightedSeat {
     pub validator: Address,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub operator_id: [u8; 32],
     /// Strictly positive integer voting weight (`>= 1`).
     pub weight: u64,
@@ -49,6 +50,7 @@ pub struct SelectedCommittee {
     pub epoch: u64,
     pub seats: Vec<WeightedSeat>,
     pub total_weight: u128,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub committee_root: [u8; 32],
     /// True when `< 10` distinct eligible operators triggered the `FIP-109` bootstrap freeze rule.
     pub frozen_fallback: bool,

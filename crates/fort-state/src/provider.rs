@@ -100,13 +100,13 @@ impl StateFuelSchedule {
 /// Complete committed snapshot of state roots returned after committing a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StateRoots {
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub state_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub accounts_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub note_root: [u8; 32],
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub nullifier_root: [u8; 32],
 }
 
@@ -115,6 +115,7 @@ pub struct StateRoots {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainMeta {
     pub height: u64,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub last_block_hash: [u8; 32],
     pub last_timestamp_ms: Option<u64>,
     pub active_protocol_version: u32,
@@ -122,6 +123,7 @@ pub struct ChainMeta {
     pub hotspot_base_fees: BTreeMap<Address, u128>,
     pub activated_upgrades: BTreeMap<u32, u64>,
     pub finalized_height: u64,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub finalized_block_hash: [u8; 32],
     /// Serialized `SignedReadinessVote` JSON strings persisted durably across restarts (`[P1-10]`).
     #[serde(default)]
@@ -140,7 +142,7 @@ pub struct ChainMeta {
     pub note_tree_epoch: u64,
     /// Permanently retained finalized `note_root` anchors from filled prior note-tree epochs (`[A07]`),
     /// ensuring notes created in earlier epochs remain spendable after rollover.
-    #[serde(default)]
+    #[serde(default, with = "fort_crypto::hex_serde::vec_bytes32")]
     pub retained_epoch_note_roots: Vec<[u8; 32]>,
     /// Local-only durable historical certificate sync watermark (highest verified contiguous sweep height).
     /// Intentionally excluded from `ChainMeta::commitment()` so cross-validator `manifest_hash` is unchanged (`[A07]`).
@@ -162,7 +164,7 @@ pub struct ChainMeta {
     /// block (`[A-H05]`). Intentionally excluded from `ChainMeta::commitment()` (just like
     /// `finalized_height` / `finalized_block_hash`) so `manifest_hash` has zero circularity while
     /// zero-retention (`max_retained_blocks == 0`) nodes recover `parent_qc_hash` across restarts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub last_bft_qc_statement_hash: Option<[u8; 32]>,
     /// Persisted `FIP-104` aggregate supply state (`v0.7.0`, Protocol V11+).
     /// Committed in `ChainMeta::commitment()` ONLY when `Some(...)` so V1–V10 manifests stay identical.

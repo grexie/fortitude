@@ -187,14 +187,19 @@ pub struct KoalaBatchSeal {
     pub chain_id: u32,
     pub batch_size: u32,
     /// Ordered digest of all `batch_size` transaction public statements (`KoalaPublic`).
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub statements_root: [u8; 32],
     /// Archive / block context digest bound into the outer seal transcript.
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub context_hash: [u8; 32],
     /// Winning permissionless prover's shielded payout commitment (prevents front-running!).
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub prover_payout: [u8; 32],
     /// Deterministic verifier descriptor ID (`SHA3-256` of compact descriptor bytes).
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub verifier_id: [u8; 32],
     /// Non-malleable stripped `FTSEAL01 || postcard(BatchProof<OutConfig>)` bytes.
+    #[serde(with = "crate::koala::hex_serde::bytes")]
     pub seal_bytes: Vec<u8>,
 }
 

@@ -128,6 +128,7 @@ fn index_to_koala_digest(index: u32) -> KoalaDigest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KoalaStorageMerkleProof {
     pub leaf_index: u32,
+    #[serde(with = "crate::koala::hex_serde::vec_bytes32")]
     pub siblings: Vec<[u8; 32]>,
 }
 
@@ -178,7 +179,9 @@ pub fn verify_koala_storage_merkle_proof(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KoalaStorageSealSampleWitness {
     pub index: u32,
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub parent_col_digest: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub data_digest: [u8; 32],
 }
 
@@ -188,12 +191,16 @@ pub struct KoalaStorageSealSampleOpening {
     pub index: u32,
     pub parent_index: u32,
     /// Canonical 32-byte KoalaBear `col_leaf` of DRG parent at `parent_index`.
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub parent_col_digest: [u8; 32],
     /// Canonical 32-byte KoalaBear leaf digest of unsealed data node at `index`.
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub data_digest: [u8; 32],
     /// Canonical 32-byte KoalaBear column leaf (`col_leaf ∈ comm_c`).
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub col_leaf: [u8; 32],
     /// Canonical 32-byte KoalaBear encoded replica leaf (`replica_leaf ∈ comm_r`).
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub replica_leaf: [u8; 32],
     pub col_merkle_proof: KoalaStorageMerkleProof,
     pub replica_merkle_proof: KoalaStorageMerkleProof,
@@ -206,14 +213,23 @@ pub struct KoalaStorageSealSampleOpening {
 pub struct KoalaStorageSealPublicInputs {
     /// `0` = `PreCommitSector` screen, `1` = `ProveCommitSector` challenge.
     pub stage: u8,
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub profile: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub pc_id: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub ticket: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub replica_id: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub comm_d: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub comm_c: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub comm_r: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub stage_seed: [u8; 32],
+    #[serde(with = "crate::koala::hex_serde::bytes32")]
     pub beacon: [u8; 32],
     pub precommit_height: u64,
     pub challenge_height: u64,

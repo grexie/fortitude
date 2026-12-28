@@ -138,22 +138,22 @@ const MAX_CONCURRENT_SNAPSHOT_EXPORTS: usize = 2;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateCheckpoint {
     pub chain_id: u64,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub genesis_hash: [u8; 32],
     pub protocol_version: u32,
     pub height: u64,
     pub timestamp_ms: u64,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub block_hash: [u8; 32],
     pub roots: StateRoots,
     /// Immutable SHA3-256 commitment over complete snapshot contents + `ChainMeta` (`[P0-04]`).
-    #[serde(default, deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(default, with = "fort_crypto::hex_serde::bytes32")]
     pub manifest_hash: [u8; 32],
     pub validator: Address,
     pub sig_alg: SigAlg,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub pubkey: Vec<u8>,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub signature: Vec<u8>,
 }
 
@@ -202,13 +202,13 @@ impl StateCheckpoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalityCertificate {
     pub chain_id: u64,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub genesis_hash: [u8; 32],
     pub height: u64,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub block_hash: [u8; 32],
     pub roots: StateRoots,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub manifest_hash: [u8; 32],
     pub attestations: Vec<StateCheckpoint>,
 }
@@ -977,8 +977,11 @@ async fn handle_sync_req(
         };
         #[derive(serde::Deserialize)]
         struct PostObserveReq {
+            #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
             response_bytes: Vec<u8>,
+            #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
             provider_pubkey: Vec<u8>,
+            #[serde(default, deserialize_with = "fort_crypto::hex_serde::deserialize_opt_bytes32")]
             expected_comm_r: Option<[u8; 32]>,
             region_indices: Option<[u32; 32]>,
             arrived_slot: u64,

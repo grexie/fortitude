@@ -32,7 +32,9 @@ pub const MAX_NOTE_TREE_LEAVES: usize = 1usize << NOTE_TREE_DEPTH;
 pub struct Account {
     pub nonce: u64,
     pub balance: u128,
+    #[serde(with = "fort_crypto::hex_serde::opt_bytes32")]
     pub code_hash: Option<[u8; 32]>,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub storage_root: [u8; 32],
 }
 
@@ -1015,6 +1017,7 @@ pub fn compute_unified_state_root(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedNoteRecord {
     pub leaf_index: u64,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub commitment: [u8; 32],
     pub encrypted_note: EncryptedNote,
 }

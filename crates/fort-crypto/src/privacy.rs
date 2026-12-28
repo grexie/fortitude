@@ -66,8 +66,10 @@ pub struct ShieldedPaymentAddress {
     /// Human-readable Bech32m identifier derived from `(spend_pk || viewing_ek)` (never placed on-chain!).
     pub display_id: Address,
     /// Public spending commitment `P2Sponge(DOM_SPEND_PK, spend_key)` bound into stealth notes.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub spend_pk: [u8; 32],
     /// ML-KEM-768 encapsulation key used by senders to seal private notes.
+    #[serde(with = "crate::hex_serde::bytes")]
     pub viewing_ek: Vec<u8>,
 }
 
@@ -271,16 +273,20 @@ pub struct ShieldedNote {
     /// Amount in smallest indivisible base units (`u128`, integer-only).
     pub value: u128,
     /// Fresh one-time Poseidon2 stealth owner hash derived from `(spend_pk, shared_secret, blinding)`.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub stealth_pk_hash: [u8; 32],
     /// Asset identifier (`NATIVE_FORT_ASSET_ID` = all-zero for native `FORT`).
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub asset_id: [u8; 32],
     /// 32-byte hiding blinding factor.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub blinding: [u8; 32],
     /// Fixed 64-byte padded private memo.
+    #[serde(with = "crate::hex_serde::bytes")]
     pub memo: Vec<u8>,
     /// Private ML-KEM-768 shared secret (used locally by the recipient's STARK prover to prove
     /// `stealth_pk_hash` ownership; never placed on-chain!).
-    #[serde(default)]
+    #[serde(default, with = "crate::hex_serde::bytes32")]
     pub shared_secret: [u8; 32],
 }
 
@@ -359,12 +365,16 @@ fn compute_note_mac(shared_secret: &[u8; 32], kem_ct: &[u8], ciphertext: &[u8]) 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedNote {
     /// Fresh ML-KEM-768 ciphertext (1,088 bytes).
+    #[serde(with = "crate::hex_serde::bytes")]
     pub kem_ciphertext: Vec<u8>,
     /// Per-transaction uniformly random 4-byte tag derived from the fresh shared secret.
+    #[serde(with = "crate::hex_serde::bytes4")]
     pub ephemeral_tag: [u8; 4],
     /// Fixed 144-byte SHAKE256-CTR ciphertext of `(value_le || asset_id || blinding || memo_64)`.
+    #[serde(with = "crate::hex_serde::bytes")]
     pub ciphertext: Vec<u8>,
     /// 32-byte SHA3-256 authentication tag over `(shared_secret || kem_ciphertext || ciphertext)`.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub mac: [u8; 32],
 }
 
@@ -597,6 +607,7 @@ impl EncryptedNote {
 pub struct NoteMerklePath {
     pub leaf_index: u64,
     /// Sibling hashes from leaf level upward (`is_right_sibling`, `sibling_hash`).
+    #[serde(with = "crate::hex_serde::merkle_siblings")]
     pub siblings: Vec<(bool, [u8; 32])>,
 }
 
@@ -650,16 +661,22 @@ pub fn hash_encrypted_notes(notes: &[EncryptedNote]) -> [u8; 32] {
 pub struct ShieldedPublicInputs {
     pub chain_id: u64,
     /// Genesis block hash for cross-fork replay protection.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub genesis_hash: [u8; 32],
     /// Historical `note_root` against which all spent inputs are proven.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub anchor_root: [u8; 32],
     /// Exactly 2 unlinkable Poseidon2-16 nullifiers preventing double spends & arity fingerprinting.
+    #[serde(with = "crate::hex_serde::vec_bytes32")]
     pub nullifiers: Vec<[u8; 32]>,
     /// Exactly 2 newly created shielded note commitments.
+    #[serde(with = "crate::hex_serde::vec_bytes32")]
     pub output_commitments: Vec<[u8; 32]>,
     /// Canonical SHA3-256 commitment to all `EncryptedNote` envelopes (prevents note corruption malleability).
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub encrypted_notes_hash: [u8; 32],
     /// Hiding Poseidon2-16 commitment to any shielded FORT value attached to a contract invocation.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub attached_value_commitment: [u8; 32],
     /// Optional value explicitly disclosed to a contract (otherwise `None`).
     pub disclosed_value: Option<u128>,
@@ -673,14 +690,18 @@ pub struct ShieldedPublicInputs {
     /// Transaction gas price bound into proof digest.
     pub gas_price: u128,
     /// Canonical SHA3-256 digest of declared `(read_set, write_set)` access lists.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub access_list_hash: [u8; 32],
     /// STARK-proven anonymous 32-byte caller tag derived from `spend_key`.
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub caller_tag: [u8; 32],
     /// Target contract address (all-zero for pure shielded FORT transfers).
     pub target_contract: Address,
     /// Optional anonymous deployment salt bound into proof digest.
+    #[serde(with = "crate::hex_serde::opt_bytes32")]
     pub deploy_salt: Option<[u8; 32]>,
     /// SHA3-256 hash of contract call payload (all-zero for pure transfers).
+    #[serde(with = "crate::hex_serde::bytes32")]
     pub payload_hash: [u8; 32],
 }
 
@@ -784,6 +805,7 @@ impl ShieldedPublicInputs {
 pub struct ShieldedProof {
     pub version: u8,
     /// Canonical `FTKOAL01` Plonky3 FRI STARK proof bytes (~54 KB, 122-bit classical / 113-bit Grover-adjusted conjectured security, zero trusted setup).
+    #[serde(with = "crate::hex_serde::bytes")]
     pub stark_proof: Vec<u8>,
 }
 

@@ -53,15 +53,15 @@ impl BftVoteType {
 pub struct ValidatorSignature {
     pub validator: Address,
     pub sig_alg: SigAlg,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub pubkey: Vec<u8>,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub signature: Vec<u8>,
     /// On `BftVoteType::Commit` votes, carries the matching `b"fort:ckpt:v2:"` signature over
     /// the exact same `(chain_id, genesis_hash, protocol_version, height, timestamp_ms, block_hash, roots, manifest_hash)`
     /// so `QuorumCertificate::to_finality_certificate()` yields a 100% standard `FinalityCertificate`
     /// with zero extra round-trips.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "fort_crypto::hex_serde::bytes")]
     pub checkpoint_sig: Vec<u8>,
 }
 
@@ -69,17 +69,19 @@ pub struct ValidatorSignature {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BftVote {
     pub chain_id: u64,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub genesis_hash: [u8; 32],
     pub protocol_version: u32,
     pub height: u64,
     pub round: u32,
     pub vote_type: BftVoteType,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub block_hash: [u8; 32],
     #[serde(default)]
     pub timestamp_ms: u64,
     #[serde(default)]
     pub roots: StateRoots,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub manifest_hash: [u8; 32],
     /// On `Timeout` votes, optionally advertises the highest QC round observed by this validator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,17 +297,17 @@ impl BftVote {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuorumCertificate {
     pub chain_id: u64,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub genesis_hash: [u8; 32],
     pub protocol_version: u32,
     pub height: u64,
     pub round: u32,
     pub vote_type: BftVoteType,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub block_hash: [u8; 32],
     pub timestamp_ms: u64,
     pub roots: StateRoots,
-    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub manifest_hash: [u8; 32],
     pub signatures: Vec<ValidatorSignature>,
 }
@@ -764,6 +766,7 @@ impl QuorumCertificate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutCertificate {
     pub chain_id: u64,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub genesis_hash: [u8; 32],
     pub protocol_version: u32,
     pub height: u64,
@@ -922,12 +925,15 @@ pub struct ProposalEnvelopeAttestation {
     pub chain_id: u64,
     pub height: u64,
     pub round: u32,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub block_hash: [u8; 32],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub justify_qc_hash: Option<[u8; 32]>,
     pub sender: Address,
     pub sender_sig_alg: SigAlg,
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub sender_pubkey: Vec<u8>,
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub sender_sig: Vec<u8>,
 }
 

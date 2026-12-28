@@ -52,9 +52,11 @@ pub fn custody_note_state_key(contract: &Address, note_cm: &[u8; 32]) -> [u8; 32
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyNoteRecord {
     /// `P2Sponge(DOM_CUSTODY_NOTE, [koala_target_contract_to_digest(contract), val_cm])`
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub note_cm: [u8; 32],
     pub contract: Address,
     /// `P2Sponge(DOM_VAL_CM, [NATIVE_FORT_ASSET_ID, limbs5_pad8(value), blinding])`
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub val_cm: [u8; 32],
     pub created_height: u64,
 }
@@ -191,12 +193,15 @@ pub enum BucketState {
 /// Host-owned exclusive balance-reservation bucket (`FIP-115` §2.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservedBucket {
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub bucket_id: [u8; 32],
     /// Monotonic recycling epoch (starts at 1; incremented on `recycle-bucket`).
     pub epoch: u64,
     /// 32-byte blinded party commitment for the bucket owner (never raw `spend_pk`/`viewing_ek`/`fort1`).
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub owner_id: [u8; 32],
     /// 32-byte blinded party commitment for the exclusive beneficiary.
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub beneficiary_id: [u8; 32],
     /// Remaining exclusively allocated native FORT.
     pub balance: u128,

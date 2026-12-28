@@ -600,7 +600,9 @@ pub struct SignedReadinessVote {
     pub height: u64,
     pub validator: Address,
     pub sig_alg: SigAlg,
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub pubkey: Vec<u8>,
+    #[serde(with = "fort_crypto::hex_serde::bytes")]
     pub signature: Vec<u8>,
 }
 
