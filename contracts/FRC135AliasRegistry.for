@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+pragma forlica ^0.8.0;
+
+/// @title FRC-135: Fortitude Short Receiving Alias Registry (`forta1`)
+/// @notice Maps deterministic 32-byte checksummed aliases (`forta1...` Bech32m) to full
+///         shielded `forts2` receiving addresses with zero L1 consensus changes.
+///
+/// Ownership model:
+/// - Funded / FIP-103 Mode B calls (`msg.sender != bytes32(0)`): authenticated natively
+///   via Fortitude's STARK-proven, contract-scoped anonymous `caller_tag` (`ownerKind = 1`).
+/// - Zero-balance FIP-103 Mode A sponsored onboarding (`msg.sender == bytes32(0)`):
+///   because Mode A carries no user STARK proof, Fortitude L1 mandates `msg.sender == 0`.
+///   `registerSponsored` therefore requires an ML-DSA-65 proof-of-possession signature
+///   verified via `crypto.verifyMlDsa65` (`ownerKind = 2`), preventing zero-tag hijacking.
+///   Once the wallet later receives FORT, it may call `claimCallerTagOwnership` to migrate
+///   management to its native contract-scoped `caller_tag`.
+contract FRC135AliasRegistry {
+    uint8 public constant STATUS_NONE = 0;
+    uint8 public constant STATUS_ACTIVE = 1;
+    uint8 public constant STATUS_REVOKED = 2;
+
+    uint8 public constant OWNER_CALLER_TAG = 1;
+    uint8 public constant OWNER_MLDSA65_PKHASH = 2;
+
+    uint256 public constant MAX_FORTS2_LEN = 2048;
+    uint256 public constant MLDSA65_PK_LEN = 1952;
+    uint256 public constant MLDSA65_SIG_LEN = 3309;
+
+    uint64 public chainId;
+    uint64 public globalSponsoredNonce;
+
+    mapping(bytes32 => bytes) private _receivingAddress;
+    mapping(bytes32 => bytes32) private _owner;
+    mapping(bytes32 => uint8) private _ownerKind;
+    mapping(bytes32 => uint64) private _registrationNonce;
+    mapping(bytes32 => uint64) private _createdAt;
+    mapping(bytes32 => uint8) private _status;
+
+    mapping(bytes32 => uint64) private _callerNonce;
+    mapping(bytes32 => uint64) private _pkAuthNonce;
+
+    event AliasRegistered(
+        bytes32 indexed shortAddress,
+        bytes32 indexed owner,
+        uint8 ownerKind,
+        uint64 registrationNonce,
+        uint64 createdAt
+    );
+    event AliasRotated(bytes32 indexed shortAddress, bytes32 indexed owner);
+    event AliasRevoked(bytes32 indexed shortAddress, bytes32 indexed owner);
+    event AliasOwnershipClaimed(bytes32 indexed shortAddress, bytes32 indexed newCallerTag);
+
+    constructor(uint64 _chainId) {
+        require(_chainId != 0, "FRC135: zero chainId");
+        chainId = _chainId;
+    }
+
+    /// @notice Registers a new deterministic `forta1` short alias authenticated by `msg.sender`
+    ///         (standard shielded tx or FIP-103 Mode B sponsored tx with STARK-proven caller_tag).
+    function register(bytes memory forts2) external returns (bytes32) {
+        bytes32 caller = msg.sender;
+        require(caller != bytes32(0), "FRC135: zero caller_tag (use registerSponsored)");
+        _validateForts2(forts2);
+
+        uint64 nonce = _callerNonce[caller];
+        _callerNonce[caller] = nonce + 1;
+
+        bytes32 shortAddr = _deriveShortAddress(caller, block.timestamp, nonce);
+        require(_status[shortAddr] == STATUS_NONE, "FRC135: alias collision");
+
+        _receivingAddress[shortAddr] = forts2;
+        _owner[shortAddr] = caller;
+        _ownerKind[shortAddr] = OWNER_CALLER_TAG;
+        _registrationNonce[shortAddr] = nonce;
+        _createdAt[shortAddr] = block.timestamp;
+        _status[shortAddr] = STATUS_ACTIVE;
+
+        emit AliasRegistered(shortAddr, caller, OWNER_CALLER_TAG, nonce, block.timestamp);
+        return shortAddr;
+    }
+
+    /// @notice Zero-balance FIP-103 Mode A sponsored registration (`msg.sender == 0` permitted).
+    ///         Binds ownership to `ownerPkHash = SHA3-256("fort:frc135:pk:v1:" || ownerPk)` after
+    ///         verifying an ML-DSA-65 proof-of-possession signature over the registration digest.
+    function registerSponsored(
+        bytes memory forts2,
+        bytes memory ownerPk,
+        bytes memory sig
+    ) external returns (bytes32) {
+        _validateForts2(forts2);
+        require(ownerPk.length == MLDSA65_PK_LEN, "FRC135: invalid ML-DSA-65 pk");
+        require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
+
+        bytes32 pkHash = sha3(abi.encodePacked("fort:frc135:pk:v1:", ownerPk));
+        uint64 authNonce = _pkAuthNonce[pkHash];
+        bytes32 signMsg = sha3(
+            abi.encodePacked(
+                "fort:frc135:register-sponsored:v1:",
+                chainId,
+                this.address,
+                pkHash,
+                authNonce,
+                sha3(forts2)
+            )
+        );
+        require(
+            crypto.verifyMlDsa65(ownerPk, abi.encodePacked(signMsg), sig),
+            "FRC135: invalid sponsor PoP signature"
+        );
+        _pkAuthNonce[pkHash] = authNonce + 1;
+
+        uint64 regNonce = globalSponsoredNonce;
+        globalSponsoredNonce = regNonce + 1;
+
+        bytes32 shortAddr = _deriveShortAddress(pkHash, block.timestamp, regNonce);
+        require(_status[shortAddr] == STATUS_NONE, "FRC135: alias collision");
+
+        _receivingAddress[shortAddr] = forts2;
+        _owner[shortAddr] = pkHash;
+        _ownerKind[shortAddr] = OWNER_MLDSA65_PKHASH;
+        _registrationNonce[shortAddr] = regNonce;
+        _createdAt[shortAddr] = block.timestamp;
+        _status[shortAddr] = STATUS_ACTIVE;
+
+        emit AliasRegistered(shortAddr, pkHash, OWNER_MLDSA65_PKHASH, regNonce, block.timestamp);
+        return shortAddr;
+    }
+
+    /// @notice Resolves an active short alias to its full `forts2` receiving address.
+    ///         Reverts if the alias does not exist or has been permanently revoked.
+    function resolve(bytes32 shortAddress) external view returns (bytes memory) {
+        require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
+        return _receivingAddress[shortAddress];
+    }
+
+    /// @notice Rotates the receiving `forts2` address for a caller-tag-owned alias.
+    function rotate(bytes32 shortAddress, bytes memory newForts2) external {
+        require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
+        require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use rotateSigned");
+        require(msg.sender != bytes32(0) && msg.sender == _owner[shortAddress], "FRC135: not owner");
+        _validateForts2(newForts2);
+
+        _receivingAddress[shortAddress] = newForts2;
+        emit AliasRotated(shortAddress, msg.sender);
+    }
+
+    /// @notice Permanently revokes a caller-tag-owned alias. Revoked aliases can never be reused.
+    function revoke(bytes32 shortAddress) external {
+        require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
+        require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use revokeSigned");
+        require(msg.sender != bytes32(0) && msg.sender == _owner[shortAddress], "FRC135: not owner");
+
+        _status[shortAddress] = STATUS_REVOKED;
+        delete _receivingAddress[shortAddress];
+        emit AliasRevoked(shortAddress, msg.sender);
+    }
+
+    /// @notice Rotates an ML-DSA-65-owned (sponsored) alias via signed authorization.
+    function rotateSigned(
+        bytes32 shortAddress,
+        bytes memory newForts2,
+        uint64 expectedNonce,
+        bytes memory ownerPk,
+        bytes memory sig
+    ) external {
+        require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
+        require(_ownerKind[shortAddress] == OWNER_MLDSA65_PKHASH, "FRC135: not pk-owned");
+        _validateForts2(newForts2);
+        bytes32 pkHash = _verifyPkAuth(shortAddress, ownerPk, expectedNonce);
+
+        bytes32 signMsg = sha3(
+            abi.encodePacked(
+                "fort:frc135:rotate:v1:",
+                chainId,
+                this.address,
+                shortAddress,
+                expectedNonce,
+                sha3(newForts2)
+            )
+        );
+        require(
+            crypto.verifyMlDsa65(ownerPk, abi.encodePacked(signMsg), sig),
+            "FRC135: invalid rotate signature"
+        );
+        _pkAuthNonce[pkHash] = expectedNonce + 1;
+        _receivingAddress[shortAddress] = newForts2;
+        emit AliasRotated(shortAddress, pkHash);
+    }
+
+    /// @notice Permanently revokes an ML-DSA-65-owned (sponsored) alias via signed authorization.
+    function revokeSigned(
+        bytes32 shortAddress,
+        uint64 expectedNonce,
+        bytes memory ownerPk,
+        bytes memory sig
+    ) external {
+        require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
+        require(_ownerKind[shortAddress] == OWNER_MLDSA65_PKHASH, "FRC135: not pk-owned");
+        bytes32 pkHash = _verifyPkAuth(shortAddress, ownerPk, expectedNonce);
+
+        bytes32 signMsg = sha3(
+            abi.encodePacked(
+                "fort:frc135:revoke:v1:",
+                chainId,
+                this.address,
+                shortAddress,
+                expectedNonce
+            )
+        );
+        require(
+            crypto.verifyMlDsa65(ownerPk, abi.encodePacked(signMsg), sig),
+            "FRC135: invalid revoke signature"
+        );
+        _pkAuthNonce[pkHash] = expectedNonce + 1;
+        _status[shortAddress] = STATUS_REVOKED;
+        delete _receivingAddress[shortAddress];
+        emit AliasRevoked(shortAddress, pkHash);
+    }
+
+    /// @notice Upgrades an ML-DSA-65-owned sponsored alias to native `msg.sender` caller-tag ownership
+    ///         once the wallet holds a shielded note and can invoke with a non-zero `caller_tag`.
+    function claimCallerTagOwnership(
+        bytes32 shortAddress,
+        uint64 expectedNonce,
+        bytes memory ownerPk,
+        bytes memory sig
+    ) external {
+        bytes32 caller = msg.sender;
+        require(caller != bytes32(0), "FRC135: zero caller_tag");
+        require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
+        require(_ownerKind[shortAddress] == OWNER_MLDSA65_PKHASH, "FRC135: already caller-tag owned");
+        bytes32 pkHash = _verifyPkAuth(shortAddress, ownerPk, expectedNonce);
+
+        bytes32 signMsg = sha3(
+            abi.encodePacked(
+                "fort:frc135:claim-caller-tag:v1:",
+                chainId,
+                this.address,
+                shortAddress,
+                caller,
+                expectedNonce
+            )
+        );
+        require(
+            crypto.verifyMlDsa65(ownerPk, abi.encodePacked(signMsg), sig),
+            "FRC135: invalid claim signature"
+        );
+        _pkAuthNonce[pkHash] = expectedNonce + 1;
+        _owner[shortAddress] = caller;
+        _ownerKind[shortAddress] = OWNER_CALLER_TAG;
+        emit AliasOwnershipClaimed(shortAddress, caller);
+    }
+
+    function getAlias(bytes32 shortAddress)
+        external
+        view
+        returns (bytes32 owner, uint8 ownerKind, uint64 regNonce, uint64 createdAt, uint8 status)
+    {
+        return (
+            _owner[shortAddress],
+            _ownerKind[shortAddress],
+            _registrationNonce[shortAddress],
+            _createdAt[shortAddress],
+            _status[shortAddress]
+        );
+    }
+
+    function isActive(bytes32 shortAddress) external view returns (bool) {
+        return _status[shortAddress] == STATUS_ACTIVE;
+    }
+
+    function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
+        return interfaceId == 0x80ada41b || interfaceId == 0x9dbd8d07;
+    }
+
+    function _validateForts2(bytes memory forts2) internal pure {
+        require(forts2.length >= 16 && forts2.length <= MAX_FORTS2_LEN, "FRC135: invalid forts2 length");
+    }
+
+    function _verifyPkAuth(
+        bytes32 shortAddress,
+        bytes memory ownerPk,
+        uint64 expectedNonce
+    ) internal view returns (bytes32) {
+        require(ownerPk.length == MLDSA65_PK_LEN, "FRC135: invalid ML-DSA-65 pk");
+        bytes32 pkHash = sha3(abi.encodePacked("fort:frc135:pk:v1:", ownerPk));
+        require(pkHash == _owner[shortAddress], "FRC135: pk does not match owner");
+        require(expectedNonce == _pkAuthNonce[pkHash], "FRC135: bad auth nonce");
+        return pkHash;
+    }
+
+    /// @dev Deterministic 32-byte checksummed alias derivation:
+    ///      digest        = SHA3-256("fort:frc135:alias:v1:" || chain_id_le || contract_address || owner_id || timestamp_le || nonce_le)
+    ///      identifier    = digest[0..28]  (28 bytes)
+    ///      checksum      = SHA3-256(identifier)[0..4] (4 bytes)
+    ///      short_address = identifier || checksum (32 bytes)
+    function _deriveShortAddress(
+        bytes32 ownerId,
+        uint64 ts,
+        uint64 nonce
+    ) internal view returns (bytes32) {
+        bytes32 digest = sha3(
+            abi.encodePacked(
+                "fort:frc135:alias:v1:",
+                chainId,
+                this.address,
+                ownerId,
+                ts,
+                nonce
+            )
+        );
+        uint256 d = uint256(digest);
+        // Pack exact 28-byte identifier `digest[0..28]` (4 little-endian chunks: 8 + 8 + 8 + 4 = 28 bytes)
+        uint64 w0 = uint64(d & 0xFFFFFFFFFFFFFFFF);
+        uint64 w1 = uint64((d >> 64) & 0xFFFFFFFFFFFFFFFF);
+        uint64 w2 = uint64((d >> 128) & 0xFFFFFFFFFFFFFFFF);
+        uint32 w3 = uint32((d >> 192) & 0xFFFFFFFF);
+        bytes memory id28 = abi.encodePacked(w0, w1, w2, w3);
+        bytes32 csumHash = sha3(id28);
+        uint256 csum4 = uint256(csumHash) & 0xFFFFFFFF;
+        uint256 mask28 = (uint256(1) << 224) - 1;
+        uint256 low28 = d & mask28;
+        return bytes32(low28 | (csum4 << 224));
+    }
+}
