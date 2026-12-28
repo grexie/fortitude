@@ -45,10 +45,11 @@ BUDGET_HARD_CAP_USD = 50.0
 
 VAL_REGION = "us-east-2"
 PROVER_REGIONS = [
+    "us-east-2",
     "eu-west-2", "eu-west-2",
     "eu-north-1", "eu-north-1",
     "ap-northeast-1", "ap-northeast-1",
-    "ap-southeast-1", "ap-southeast-1",
+    "ap-southeast-1",
 ]
 PLANETARY_REGIONS = sorted(set([VAL_REGION] + PROVER_REGIONS))
 
@@ -636,7 +637,14 @@ def main():
                 payout_hex=prover_payouts[i],
                 ctrl_token=ctrl_token,
             )
-            iid, market = launch_instance(pr, amis_x86[pr], "c7a.16xlarge", sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
+            try:
+                iid, market = launch_instance(pr, amis_x86[pr], "c7a.16xlarge", sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
+            except Exception as e:
+                if "InsufficientInstanceCapacity" in str(e):
+                    print(f"  [fallback] {pr} c7a.16xlarge Spot full -> falling back to c7i.16xlarge AVX-512 Spot", flush=True)
+                    iid, market = launch_instance(pr, amis_x86[pr], "c7i.16xlarge", sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
+                else:
+                    raise
             prover_instances.append((pr, iid, f"prover-{i}"))
             prover_markets.append(market)
         print(f"  Prover markets: {prover_markets}", flush=True)
