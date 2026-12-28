@@ -611,7 +611,10 @@ function buildMaranaiaPreviewSnapshot(
   configuredContract = ""
 ): DaoStateSnapshot {
   const DAY = 86_400_000;
-  const grexieTag = "0xc9db4d5605168a31b777b023695c733bfd76782e1139e1392c65073beccbb60d";
+  const grexieTag =
+    chainId === 4134
+      ? "0x3262b727f46de60095b6a8408ac30d41134fe869aec877612d24e42357747854"
+      : "0xac544e65ad76ed6d448cb6112521c543225e42681e61152924964a27f738d847";
   const val1Tag = "0x2c8e91a453f0b7d14e6a32c81b9f05e27a4d81c36f90b2e45d1a7c83e9f01202";
   const val2Tag = "0x6f19d4b072a8e5c391b740f2d8e36a51c904b7e2f8a16d3c50e94b72a1c83303";
   const builderTag = "0x41b7e903c5d2a6f810e4c7b392d5f1a806e3b9c47d2a58f1c0e6b4d92a7f4404";

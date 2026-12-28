@@ -2155,9 +2155,12 @@ async fn async_main() -> Result<()> {
                             anyhow!("--grants-dao-authority-tag must be 32 bytes (64 hex chars)")
                         })?
                     }
-                    None => sha3_256(
-                        format!("fort:{chain_id}:fip116:default-authority:v1:").as_bytes(),
-                    ),
+                    None => fort_state::treasury::default_grants_dao_authority_tag_for_chain(chain_id)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "no default Grants DAO grantAuthority tag configured for chain {chain_id}"
+                            )
+                        })?,
                 };
                 let (dao_addr, v_addrs, roots) = node
                     .install_monetary_policy_genesis(

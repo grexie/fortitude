@@ -187,11 +187,64 @@ mod tests {
         assert_eq!(dao_at(g + TERM_MS_20Y / 4), 9_750_000 * FORT); // Year 5
         assert_eq!(dao_at(g + TERM_MS_20Y / 2), 16_500_000 * FORT); // Year 10
         assert_eq!(dao_at(g + TERM_MS_20Y), 30_000_000 * FORT); // Year 20
+
+        // 6. Verify pinned default Grexie Development Grants DAO authority tags are canonical KoalaBear digests
+        let mainnet_auth = default_grants_dao_authority_tag_for_chain(MAINNET_CHAIN_ID)
+            .expect("mainnet default authority tag");
+        let maranaia_auth = default_grants_dao_authority_tag_for_chain(MARANAIA_CHAIN_ID)
+            .expect("maranaia default authority tag");
+        assert_eq!(
+            hex::encode(mainnet_auth),
+            "3262b727f46de60095b6a8408ac30d41134fe869aec877612d24e42357747854"
+        );
+        assert_eq!(
+            hex::encode(maranaia_auth),
+            "ac544e65ad76ed6d448cb6112521c543225e42681e61152924964a27f738d847"
+        );
+        assert_ne!(mainnet_auth, maranaia_auth);
+        assert!(default_grants_dao_authority_tag_for_chain(4080).is_none());
+        const KOALABEAR_PRIME: u32 = 0x7f00_0001;
+        for tag in [mainnet_auth, maranaia_auth] {
+            assert_ne!(tag, [0u8; 32]);
+            for chunk in tag.chunks_exact(4) {
+                let limb = u32::from_le_bytes(chunk.try_into().unwrap());
+                assert!(limb < KOALABEAR_PRIME, "non-canonical KoalaBear limb {limb:#x}");
+            }
+        }
     }
 }
 
 pub const MAINNET_CHAIN_ID: u64 = 4134;
 pub const MARANAIA_CHAIN_ID: u64 = 4314;
+
+/// Default initial `FortitudeGrantsDAO` `grantAuthority` `tag32` for Mainnet (`Chain 4134`):
+/// Grexie Development (`fort-fip101-grexie-treasury`) scoped to `dao_treasury_address_for_chain(4134)`
+/// (`fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg`).
+pub const DEFAULT_MAINNET_GRANTS_DAO_AUTHORITY_TAG: [u8; 32] = [
+    0x32, 0x62, 0xb7, 0x27, 0xf4, 0x6d, 0xe6, 0x00,
+    0x95, 0xb6, 0xa8, 0x40, 0x8a, 0xc3, 0x0d, 0x41,
+    0x13, 0x4f, 0xe8, 0x69, 0xae, 0xc8, 0x77, 0x61,
+    0x2d, 0x24, 0xe4, 0x23, 0x57, 0x74, 0x78, 0x54,
+];
+
+/// Default initial `FortitudeGrantsDAO` `grantAuthority` `tag32` for Maranaia Testnet (`Chain 4314`):
+/// Grexie Development (`fort-fip101-grexie-treasury`) scoped to `dao_treasury_address_for_chain(4314)`
+/// (`fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h`).
+pub const DEFAULT_MARANAIA_GRANTS_DAO_AUTHORITY_TAG: [u8; 32] = [
+    0xac, 0x54, 0x4e, 0x65, 0xad, 0x76, 0xed, 0x6d,
+    0x44, 0x8c, 0xb6, 0x11, 0x25, 0x21, 0xc5, 0x43,
+    0x22, 0x5e, 0x42, 0x68, 0x1e, 0x61, 0x15, 0x29,
+    0x24, 0x96, 0x4a, 0x27, 0xf7, 0x38, 0xd8, 0x47,
+];
+
+/// Returns the default Grexie Development bootstrap `grantAuthority` `tag32` for monetary-policy chains.
+pub const fn default_grants_dao_authority_tag_for_chain(chain_id: u64) -> Option<[u8; 32]> {
+    match chain_id {
+        MAINNET_CHAIN_ID => Some(DEFAULT_MAINNET_GRANTS_DAO_AUTHORITY_TAG),
+        MARANAIA_CHAIN_ID => Some(DEFAULT_MARANAIA_GRANTS_DAO_AUTHORITY_TAG),
+        _ => None,
+    }
+}
 
 /// Returns `true` iff `chain_id` uses the active `60% / 30% (20y DAO) / 10% (10y Grexie)`
 /// monetary policy (`Mainnet 4134` and `Maranaia Testnet 4314`).
