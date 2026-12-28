@@ -2242,18 +2242,20 @@ async fn async_main() -> Result<()> {
                         }
                     } else {
                         // Synced from root validator: derive deterministic shielded genesis FRC-20 address!
+                        // Note: on cold-booting P2P RPC nodes using ephemeral storage, P2P FORTSS snapshot
+                        // sync completes right after RPC startup, so bind `derived` unconditionally whenever
+                        // `--fir1-wasm` is explicitly configured rather than requiring local pre-sync state.
                         let derived = Address::derive_contract(
                             &deploy_caller_tag,
                             &genesis_deploy_salt,
                             &prepared.code_hash,
                         );
-                        if node.get_account(&derived)?.code_hash.is_some() {
-                            tracing::info!(
-                                "Detected genesis shielded FRC-20 token contract from synced state at {}",
-                                derived.to_bech32m()
-                            );
-                            fir1_addr = Some(derived);
-                        }
+                        tracing::info!(
+                            "Configured deterministic genesis shielded FRC-20 token contract at {} (locally_synced={})",
+                            derived.to_bech32m(),
+                            node.get_account(&derived)?.code_hash.is_some()
+                        );
+                        fir1_addr = Some(derived);
                     }
                 }
                 if enable_faucet && role_norm != "validator" && role_norm != "observer" {

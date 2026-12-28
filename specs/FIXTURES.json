@@ -1,12 +1,12 @@
 {
-  "version": "0.8.0",
+  "version": "0.8.3",
   "active_network": {
     "chain_id": 4314,
     "genesis_hash": "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
     "network_name": "Maranaia",
     "network_slug": "testnet-maranaia",
-    "active_protocol_version": 13,
-    "protocol_version": 13,
+    "active_protocol_version": 14,
+    "protocol_version": 14,
     "consensus_mode": "bft",
     "validator_count": 4,
     "quorum_threshold": 3,
@@ -35,116 +35,93 @@
     "koala_leaf_verifier_id": "c24a1dc53c90171b53a7dfda5cb673c5db23f89e286c4f493924f17b5beafae9",
     "koala_batch1024_seal_verifier_id": "52064301025ba6624a0bea07b675e15071c5de24756958d8dd92df7d47777b51",
     "koala_compact2_seal_verifier_id": "e0f9382a262f21d8e633bb8761c42b5fa48b69ff3cccb8d13d05d433777d8586",
-    "fort_zk_wasm_sha256": "6f0ee89cf20bda1eeee5a9a0f363d67cedede4f4eeb02cf80f32fd39a9c24a51",
-    "fort_zk_wasm_bytes": 1922845,
-    "v10_bft_activated_at_height": 1,
-    "v11_genesis_econ_activated_at_height": 14815,
-    "v12_clone_init_activated_at_height": 18502,
+    "fort_zk_wasm_sha256": "571a42f072c5ffaf3dae1c9ad2118d2d467651121d75eaca3908fb322548bdda",
+    "fort_zk_wasm_bytes": 1980835,
+    "v14_genesis_activated_at_height": 1,
     "fip114_level2_active": true,
     "fip114_l2_descriptor_bytes": 556,
     "fip114_l2_max_proof_bytes": 196608,
     "fip114_l2_verify_per_weight_fuel": 15000,
     "fip114_l2_vk_cache_cap": 64,
-    "proof_network_target_protocol_version": 13,
+    "proof_network_target_protocol_version": 14,
     "archive_prefix": "testnet-maranaia",
     "live_tfrc20": {
-      "address": "fort1fa6hrevkgns0cdpfhy9jq8saw66wve3mhyncqlwcfler39r38rjsmv87q0",
+      "address": "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
       "interface_id": "0xb03c3088",
       "size_bytes": 18960,
-      "code_hash": "35c710215f6f55bf8573c1dec336fe3f24d333c2c765267edbc23c4c33132f66",
-      "deploy_tx": "3f53b3b9846f451c4d35f199008088cb4e5404b105376fa2c82f1f5975d3e2ba",
-      "init_tx": "a1b740d0513971a2412c46a1a4326137a45216dbd80bd49542e0c43e4ae3fbbe",
-      "configure_faucet_tx": "547b753b1d985028992a0bd79469461c7a58739a4b26af2004686352c006f1ac"
+      "code_hash": "dfc3bf1d1b932db972d2992e6213b52d82a82bb36515da0de449286fa57b7231",
+      "deploy_tx": "44b9b36b9de52b15",
+      "deploy_block_height": 302,
+      "init_tx": "e4021346aab8c200",
+      "init_block_height": 339,
+      "configure_faucet_tx": "cd33d45d19370d03",
+      "configure_faucet_block_height": 370
     },
     "live_private_frc_deployments": {
-      "minter_commitment": "0x9e513360d22853720e92646b82ce1d2ce80d6114657a273419392a77c94d6816",
       "FRC34": {
-        "address": "fort1fu3yqgffr2puun0emvrups8jmdj4fan9ratqg4vz6js3fgc0q65skg89ds",
+        "address": "fort1hj0u036hp3r8m4q42djfxfa2uxd3y4rl50wvp7v6l475t28kv7tqgjetrx",
         "interface_id": "0x8aca7b37",
-        "size_bytes": 28473,
-        "deploy_tx": "741b7653de0e8a62d74c9ca2183e4ee473c7ae8a5c0cd52cb0cc7571f467aba0",
-        "block_height": 292,
-        "init_tx": "aea4acd91b23db1752f4b8a8a2223a8e5e22f13a0a6618612f44584c6e70c7c5",
-        "init_block_height": 18905,
-        "domain_separator": "0x8b49654c65a81e7adda98c4432ae1011bec2071b6c13cf3fd3d0782f745ba660"
+        "size_bytes": 30256,
+        "block_height": 406,
+        "init_block_height": 442
       },
       "FRC734": {
-        "address": "fort16pdd4mgk9499httx9urzch7dujtf0l9n5w9h87e5td47efx4hzksytgmsm",
+        "address": "fort1lxvmqwa04n4h4l6uwm54kqxv83wvcje86043mz4tdr9pwpqemcrsx83u68",
         "interface_id": "0x08239655",
-        "size_bytes": 22970,
-        "deploy_tx": "93c0b8b049ed58c710a5f3ed5b7c2fbf6296a3b872f4fcb069c265d4f08f09d5",
-        "block_height": 325,
-        "init_tx": "5475ba6db4f2dbce96252d930ed778ff816c948f53048d4e98c8d40994032927",
-        "init_block_height": 19084,
-        "domain_separator": "0x2f74ee370e37ba33f3928c29807c69250d3b747978526e170d75332ff276b527"
+        "size_bytes": 24083,
+        "block_height": 473,
+        "init_block_height": 502
       },
       "FRC3455": {
-        "address": "fort15mz32jwh5kuserh3d5ulp7kna2c432au4y8wz7hwr933p7gg0xzstk9y34",
+        "address": "fort18rp9vwz2kvqxrcr2ts0lz2thlj9qgr8m325fa2aarjc2r5jq9k9qddnxsl",
         "interface_id": "0x3460c4e6",
-        "size_bytes": 27170,
-        "deploy_tx": "d4be7722c71a9b6f0da4dcd112c7fca4750f400bc6cfba3c38e94860f7831690",
-        "block_height": 357,
-        "init_tx": "7e4b4b9d013339b9dd9f8fef4b78e8c3b9e580fe2c1dad243c9960a6baf64204",
-        "init_block_height": 19120,
-        "domain_separator": "0xc96a383f54448d3c5b351d69e7871c6f543d7f258c9e7d5e93bb210143b1ba6d"
+        "size_bytes": 29114,
+        "block_height": 534,
+        "init_block_height": 562
       },
       "FRC2634": {
-        "address": "fort1de8j420pyy29hww5p4aexf4mamlqlmq79jps9rf6rm953w5en9gsl9tl68",
+        "address": "fort17c7yrtknfcwwarcs9xqcs4uqce2fr7fk9rrju0846ftz7w4g5r8q3yv4u2",
         "interface_id": "0xccd20671",
-        "size_bytes": 20082,
-        "deploy_tx": "b00dc111f9484de69ebf2d848dac5bf8bda1d26f5940f6d2cb6f5165803a9ad4",
-        "block_height": 389,
-        "init_tx": "a99d6341f1f7752b22be7e363689e9dcde862039e885166d01fcb84541ef5552",
-        "init_block_height": 19156,
-        "domain_separator": "0x105ef001bf12c66a3b0ca375f20c410b256c787bad75d62d9867d338b8fa221c"
+        "size_bytes": 20884,
+        "block_height": 593,
+        "init_block_height": 630
       },
       "FRC4634": {
-        "address": "fort1qztyvey4z00jn60wkqedx6503ghxfly2et06nunegr6ml474dknq59py7x",
+        "address": "fort1cmh2adakerjm9dtz8gppllc9kydcayldmgdf5dcn7q6wsgj637hsu8fwly",
         "interface_id": "0x9d48c77a",
-        "size_bytes": 30472,
-        "deploy_tx": "f9fad52199bed35bccef0e3519186b7ab8ed6e428fc950985180e3163d7d9043",
-        "block_height": 423,
-        "init_tx": "baa2ed96469a8f070fcf1e5af697267e4da050cbd0ff4a4a6061a1de96cb7981",
-        "init_block_height": 19192,
-        "domain_separator": "0x5b09dd123e9baf336220a975272f4b0a270da9375ac7197e2e3aa317624cb24a"
+        "size_bytes": 31942,
+        "block_height": 669,
+        "init_block_height": 706
       }
     },
     "live_fip115_custody_vault": {
-      "address": "fort15tallu4gst8fyhr4wj8ge6573uz78pcu0t4xegmggxtz73jwda6qkp7jat",
-      "deploy_tx": "ae57a6f30728e9752db7a28a8de807da85518b754a8a90b06adfb03b1338d75b",
-      "deploy_block_height": 19230,
-      "fund_bucket_tx": "895e1886432a903cdac3af27bd9c83396e241abe9cf326237acf5c4e401585b5",
-      "fund_bucket_block_height": 19268,
-      "sample_bucket_id": "0xd45af160461d01a6a0b0c39bacb4c5d6b308d230992fb5318a3003e6ae8594e0",
-      "custody_balance_base": "10000000000000",
-      "reserved_total_base": "5000000000000"
+      "address": "fort10r974ha5q907yassnjg7uqend2jyam8vrsxvcl297ryea4ysuwqqkffa4v",
+      "deploy_block_height": 884,
+      "fund_bucket_block_height": 925,
+      "custody_balance_base": "100000000000000000",
+      "reserved_total_base": "50000000000000000"
     },
     "live_frc134_settlement": {
-      "address": "fort17s3yvfv2yhv35aucfgesfmtk3xsvv0amqp0x6g0483q2qr03nr5snzz3c6",
+      "address": "fort1c029slclwp266qknuu8up0kgxvmw07phxucsxyx0vzvxvw6rrtpq9uq85h",
       "interface_id": "0x235169ae",
-      "size_bytes": 37127,
-      "deploy_tx": "d053f0a1a850617b1a2afd80c054c2ce57056507f93afe9f7aa1ee882f5de0dc",
-      "deploy_block_height": 24477,
-      "init_tx": "7653ccb556c0d8e47dfaca765dc732d6d585d1903c95c51661f912708f9146ef",
-      "init_block_height": 24478,
-      "open_bucket_tx": "88eea9a7c4052da5847f9d343c7725d553b6f86f370aecc2db42fa9b89b154b6",
-      "open_bucket_block_height": 25302,
-      "sample_bucket_id": "0xb1ffe47acadac4a080117db2d7e61e8531f0579091504983d3f723d6010dbc4b",
-      "custody_balance_base": "2000000000000",
-      "reserved_total_base": "2000000000000"
+      "size_bytes": 38148,
+      "deploy_block_height": 957,
+      "init_block_height": 988
+    },
+    "live_frc135_alias_registry": {
+      "address": "fort1hk35u2r62e8qpy8ah2mu0k8mctq4exrl20t84ndk3vkqev3kh8fqfvjs86",
+      "interface_id": "0xfcee43e3",
+      "size_bytes": 32989,
+      "deploy_block_height": 1021,
+      "init_block_height": 1055
     },
     "live_v12_clone_demo": {
-      "template_address": "fort1zcjt0c03v5ydy04k28h2lgvkxqsv5nndg9qpaa74nuqjt0968k5q3k4mka",
-      "template_deploy_tx": "4b2ceecd8f6f10001c93276fdc9129bc7887e27ba364f70b9fbdac741a977055",
-      "template_block_height": 19308,
-      "clone_address": "fort1k3m6lh8kz20vrllcszxe075mcstnlfx28wy72fzm9dd0vpzdplnqw30da6",
-      "clone_deploy_tx": "2e898cfcb9edd160ca87dd0e83926a9dc72cb929e5b52aaebee325666cab3669",
-      "clone_block_height": 19351,
-      "clone_init_tx": "cfe02b3f21fcce472ffa5f3dfaff6159c331667d00a1000180600e6b7ae0f697",
-      "clone_init_block_height": 19392,
-      "clone_domain_separator": "0x839a6a509a994d1a2b9e716420d0a637b4523c319604341f8805aa3fd95fc52c"
+      "template_address": "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+      "clone_address": "fort1n83tgdnml058y5u5qcm77z7s64apaycsdylerfw7enactxgegjpqmk3spy",
+      "clone_block_height": 1079,
+      "clone_init_block_height": 1099
     },
-    "note": "Live Chain 4314 runs Protocol V12 Multi-Operator BFT (v0.7.6, upgraded in-place V10 -> V11 at 14,815 -> V12 at 18,502 with zero chain reset; 4-validator multi-AZ committee across eu-west-2a/b/c, strict 3-of-4 quorum, certificates_complete: true from Block 1 with O(1) certificate_index_meta, live ML-KEM-768 + ML-DSA-65 encrypted TCP P2P mesh with DoS-isolated public sentry DNS seeds seed1.testnet-maranaia.fortitude.grexie.com:9665 and seed.testnet-maranaia.fortitude.grexie.com:9665, non-voting --role observer standby mode, pure-Rust HTTPS bootstrap sync, FIP-113 FORTSS01 chunked Merkle snapshots & peer-served FORTAR01 history, pure-Rust SigV4 optional S3, Prometheus /metrics + /readyz): native KoalaBear + Poseidon2-16 FRI ZK-STARKs, FIP-115 shielded contract custody & custody/bucket RPCs, live reference FRC-134 settlement contract (0x235169ae), Protocol V12 reserved 0x00000000 creator/copier-only init & FORTCLN1/clone-contract code-copying, FIP-104 certified BlockHeader.supply_root & /supply, FIP-100 fixed resource fees, FIP-103 paymasters & fort sponsor CLI, FIP-106/110/112 offline fort emission-sim, shielded proposer tips, FIP-114 Level 1 & Level 2 (Fip114L2Air programmable circuits, 64-root ring-buffer rollover, initialized live FRC-34/734/3455/2634/4634 contracts), FIP-1967 proxies, 64 KiB deploy cap, EVM-grade explorer JSON-RPC/REST/WS subscriptions, and constant-time SHA3-256 partner API keys. v0.8.0 (Protocol V13) targets Proof Network batch_seal, FIP-108/113 distributed archive & PoR, Proof-of-Storage (FIP-102/105-112), 100-seat storage-weighted BFT, FIP-114 Level 3 cross-contract calls (including FIP-4337 EntryPoint.for and full nested FRC-4626 vault composition), FIP-115 Mode B / Level 3 (hidden-amount CustodyNote STARKs & cross-contract custody forwarding), and a full Forlica vs. Solidity 0.8.x feature-for-feature comparison & compiler parity pass (libraries, typed address/key-to-contract casting, checked vs. unchecked blocks, structs/arrays/custom errors/inheritance). v0.9.0 is strictly reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis."
+    "note": "Live Maranaia Testnet (Chain 4314) runs Fortitude v0.8.3 (Protocol V14 Chained HotStuff BFT from Block 1; 4-validator multi-AZ committee across eu-west-2a/b/c, strict 3-of-4 quorum, 2 hot full-history RPC nodes behind ALB, certificates_complete: true from Block 1, live ML-KEM-768 + ML-DSA-65 encrypted TCP P2P mesh with public sentry DNS seeds seed1.testnet-maranaia.fortitude.grexie.com:9665 and seed.testnet-maranaia.fortitude.grexie.com:9665, arbitrary-height historical archive state queries, 0x-hex /supply, PUB_N=92 FortV05KoalaAir with explicit has_mode_b_deposit, FIP-115 shielded custody & custody/bucket RPCs, live FRC-134 settlement & FRC-135 alias registry, reserved 0x00000000 creator-only init & FORTCLN1 cloning, FIP-114 Levels 1-3, FIP-1967 proxies with fallback() passthrough, and Proof Network POST /prover/submit-batch). v0.9.0 is strictly reserved for independent external security audits, remediations, and Chain 4134 dress rehearsal ahead of v1.0.0 Mainnet Genesis."
   },
   "v6_chain_4080_vectors": {
     "chain_id": 4080,
@@ -182,7 +159,8 @@
     "IFRC3455": "0x3460c4e6",
     "IFRC2634": "0xccd20671",
     "IFRC4634": "0x9d48c77a",
-    "IFRC134Settlement": "0x235169ae"
+    "IFRC134Settlement": "0x235169ae",
+    "IFRC135AliasRegistry": "0xfcee43e3"
   },
   "fip4337_v1_vectors": {
     "prf_salt": "fortitude:webauthn:prf:v1",
