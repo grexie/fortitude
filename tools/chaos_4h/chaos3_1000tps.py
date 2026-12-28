@@ -875,9 +875,10 @@ def main():
         ami_x86_eu = get_ami("eu-west-1", "x86_64")
         ami_x86_us = get_ami("us-east-1", "x86_64")
 
-        # 2. Launch 4x c7a.16xlarge Spot Prover Workers IMMEDIATELY so AVX-512 batch folding runs while validators boot!
+        # 2. Launch 4x c7a.16xlarge On-Demand Prover Workers IMMEDIATELY (only ~$2.80 total for 13 min,
+        #    eliminating AWS Spot evictions mid-sealing; exact On-Demand rate is tracked in prover_markets!).
         total_preseal_txs = 4 * args.batches_per_worker * args.batch_size
-        print(f"[2/7] Launching 4x c7a.16xlarge Spot Prover Workers ({args.batches_per_worker}x Batch{args.batch_size} each = {total_preseal_txs:,} real STARK txs)...", flush=True)
+        print(f"[2/7] Launching 4x c7a.16xlarge On-Demand Prover Workers ({args.batches_per_worker}x Batch{args.batch_size} each = {total_preseal_txs:,} real STARK txs)...", flush=True)
         prover_regions = ["eu-west-1", "eu-west-1", "us-east-1", "us-east-1"]
         prover_amis = [ami_x86_eu, ami_x86_eu, ami_x86_us, ami_x86_us]
         for i in range(4):
@@ -893,7 +894,7 @@ def main():
                 payout_hex=prover_payouts[i],
                 ctrl_token=prover_ctrl_token,
             )
-            iid, market = launch_instance(pr, prover_amis[i], "c7a.16xlarge", sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=True)
+            iid, market = launch_instance(pr, prover_amis[i], "c7a.16xlarge", sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=False)
             prover_instances.append((pr, iid, f"prover-{i}"))
             prover_markets.append(market)
         print(f"  Prover fleet markets: {prover_markets}", flush=True)
@@ -1116,11 +1117,13 @@ def main():
         sampler_t = threading.Thread(target=sampler_loop, daemon=True)
         sampler_t.start()
 
-        # 4. Wait for all 10 global validators online at V14 + all 4 Prover Workers finished folding
+        # 4. Wait for all 10 global validators online at V14 + Prover Workers finished folding
         print("[4/7] Waiting for 10/10 global V14 validators & 4/4 AVX-512 Prover Workers...", flush=True)
         deadline = time.time() + 1200
         vals_ready = False
         provers_ready = False
+        dead_provers: set = set()
+        seen_provers: set = set()
         while time.time() < deadline and not (vals_ready and provers_ready):
             up_vals = 0
             heights = []
@@ -1136,37 +1139,55 @@ def main():
 
             ready_p = 0
             p_states = []
-            for pu in prover_urls:
+            for idx, pu in enumerate(prover_urls):
+                if idx in dead_provers:
+                    p_states.append("terminated")
+                    continue
                 try:
                     ps = http_json(f"{pu}/status", timeout=4, headers=prover_auth_hdrs)
+                    seen_provers.add(idx)
                     p_states.append(f"{ps.get('status')}({ps.get('batches_on_disk',0)}/{args.batches_per_worker})")
                     if ps.get("status") == "ready":
                         ready_p += 1
                     elif ps.get("status") == "error":
                         raise RuntimeError(f"Prover worker {pu} error: {ps.get('error')}")
                 except urllib.error.URLError:
+                    if idx in seen_provers:
+                        pr_r, pr_iid, _ = prover_instances[idx]
+                        try:
+                            ec2_st = paw.aws(["ec2", "describe-instances", "--instance-ids", pr_iid, "--query", "Reservations[0].Instances[0].State.Name", "--output", "text"], region=pr_r)
+                        except Exception:
+                            ec2_st = "unknown"
+                        if ec2_st in ("terminated", "shutting-down", "stopped", "stopping"):
+                            dead_provers.add(idx)
+                            p_states.append(f"ec2:{ec2_st}")
+                            continue
                     p_states.append("booting")
                 except RuntimeError:
                     raise
                 except Exception:
                     p_states.append("wait")
-            provers_ready = ready_p == 4
-            print(f"  validators={up_vals}/10 (h={heights[:3]})  provers={ready_p}/4 {p_states}  p2p_gb={sampler_state['p2p_bytes_tx_peak']/1e9:.2f}  est_usd=${estimate_spend_usd(time.time()):.2f}", flush=True)
+            alive_count = len(prover_urls) - len(dead_provers)
+            if alive_count < 3:
+                raise RuntimeError(f"Too many provers lost ({len(dead_provers)} dead): {p_states}")
+            provers_ready = ready_p == alive_count
+            print(f"  validators={up_vals}/10 (h={heights[:3]})  provers={ready_p}/{alive_count} {p_states}  p2p_gb={sampler_state['p2p_bytes_tx_peak']/1e9:.2f}  est_usd=${estimate_spend_usd(time.time()):.2f}", flush=True)
             if not (vals_ready and provers_ready):
                 time.sleep(10)
 
         if not vals_ready or not provers_ready:
             raise RuntimeError(f"Timeout waiting for readiness: vals_ready={vals_ready}, provers_ready={provers_ready}")
 
-        prover_bench_results = [http_json(f"{pu}/status", timeout=10, headers=prover_auth_hdrs)["seal_result"] for pu in prover_urls]
+        active_prover_urls = [pu for idx, pu in enumerate(prover_urls) if idx not in dead_provers]
+        prover_bench_results = [http_json(f"{pu}/status", timeout=10, headers=prover_auth_hdrs)["seal_result"] for pu in active_prover_urls]
         agg_leaf_tps = sum(r["leaf_prove_tps"] for r in prover_bench_results)
         agg_fold_tps = sum(r["fold_tps"] for r in prover_bench_results)
-        print(f"=== 4x c7a.16xlarge AVX-512 Prover Fleet Ready: aggregate leaf_prove={agg_leaf_tps:.1f} TPS, recursive fold={agg_fold_tps:.1f} TPS ===", flush=True)
+        print(f"=== {len(active_prover_urls)}x c7a.16xlarge AVX-512 Prover Fleet Ready: aggregate leaf_prove={agg_leaf_tps:.1f} TPS, recursive fold={agg_fold_tps:.1f} TPS ===", flush=True)
 
         # Grab one raw SealedBatch sample for post-finalisation adversarial tamper + replay checks!
         sample_batch_bytes = None
         try:
-            sreq = urllib.request.Request(f"{prover_urls[0]}/sample-batch", headers=prover_auth_hdrs)
+            sreq = urllib.request.Request(f"{active_prover_urls[0]}/sample-batch", headers=prover_auth_hdrs)
             with urllib.request.urlopen(sreq, timeout=15) as r:
                 sample_batch_bytes = r.read()
         except Exception:
@@ -1174,8 +1195,8 @@ def main():
 
         start_height = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
 
-        # 5. Escalating Global 5-Continent Saturation Tiers (250 -> 500 -> 1,000+ -> 1,500+ TPS!)
-        print("[5/7] Executing Global 5-Continent Saturation Ramp (250 -> 500 -> 1,000+ -> 1,500+ TPS)...", flush=True)
+        # 5. Escalating Global 5-Continent Saturation Tiers (250 -> 500 -> 1,200 -> 1,800 TPS!)
+        print("[5/7] Executing Global 5-Continent Saturation Ramp (250 -> 500 -> 1,200 -> 1,800 TPS)...", flush=True)
         tiers = [
             ("tier1_250tps", 0, 1, 65.0),
             ("tier2_500tps", 1, 2, 130.0),
@@ -1194,9 +1215,9 @@ def main():
             pre_w = int(pre_pr.get("total_proof_weight_verified", 0))
             pre_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
             t0 = time.time()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(active_prover_urls)) as ex:
                 wfuts = []
-                for wi, pu in enumerate(prover_urls):
+                for wi, pu in enumerate(active_prover_urls):
                     rotated_rpcs = val_rpcs[wi:] + val_rpcs[:wi]
                     payload = json.dumps({
                         "start_batch": start_b,
@@ -1225,7 +1246,7 @@ def main():
             post_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
             tier_row = {
                 "tier": tname,
-                "offered_tps": round(tps_per_w * 4, 1),
+                "offered_tps": round(tps_per_w * len(active_prover_urls), 1),
                 "accepted_batches": expected_seals,
                 "accepted_txs": expected_txs,
                 "finalised_seals": fin_seals,
@@ -1247,9 +1268,9 @@ def main():
         print("[6/7] Live real-time fold under validator kill + Adversarial V14 probes...", flush=True)
         victim = val_nodes[3]
         paw.aws(["ec2", "stop-instances", "--instance-ids", victim["instance_id"]], region=victim["region"])
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(active_prover_urls)) as ex:
             lfuts = []
-            for wi, pu in enumerate(prover_urls):
+            for wi, pu in enumerate(active_prover_urls):
                 payload = json.dumps({
                     "start_index": 200_000 + wi * 512,
                     "batches": 2,
@@ -1260,7 +1281,7 @@ def main():
             live_fold_results = [f.result() for f in lfuts]
         paw.aws(["ec2", "start-instances", "--instance-ids", victim["instance_id"]], region=victim["region"])
 
-        # Terminate the 4x c7a.16xlarge Spot Prover Workers IMMEDIATELY to minimize AWS spend!
+        # Terminate the 4x c7a.16xlarge Prover Workers IMMEDIATELY to minimize AWS spend!
         sampler_state["provers_alive"] = False
         sampler_state["provers_terminated_at"] = time.time()
         for pr, iid, pname in prover_instances:
@@ -1268,7 +1289,7 @@ def main():
                 paw.aws(["ec2", "terminate-instances", "--instance-ids", iid], region=pr)
             except Exception:
                 pass
-        print("  Terminated 4x c7a.16xlarge Spot Prover Workers early to minimize cost.", flush=True)
+        print("  Terminated 4x c7a.16xlarge Prover Workers early to minimize cost.", flush=True)
 
         # Run live Adversarial V14 Probes (tampered batch, replayed batch, zero payout, stripped tx, oversized)
         time.sleep(10)
