@@ -377,6 +377,17 @@ impl ProtocolParams {
         self.allow_multi_batch_seal || self.protocol_version >= PROTOCOL_VERSION_V14_083
     }
 
+    /// Consensus-governed maximum `KoalaBatchSeal` count per block for the active capacity tier
+    /// (`1` on V13; `4` by default on V14, scaling deterministically across `4/8/16/32/64` tiers
+    /// up to `MAX_BATCH_SEALS_PER_BLOCK_CEILING = 64`).
+    pub fn effective_max_batch_seals(&self) -> usize {
+        if !self.enable_multi_batch_seal() {
+            return 1;
+        }
+        let derived = (self.max_txs_per_block / 1024).max(1);
+        derived.min(crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING)
+    }
+
     /// Draft V7 parameters enabling canonical FIP-103 fee sponsorship in isolated testing only.
     pub fn v7_draft_sponsored() -> Self {
         Self {
@@ -546,14 +557,23 @@ impl ProtocolParams {
     }
 
     /// Fortitude v0.8.3 Protocol V14 parameters activating multi-batch Proof Network sealing
-    /// (up to 4× `Batch1024` = 4,096 shielded txs/block, stripped leaf proofs under verified
-    /// outer `KoalaBatchSeal`s, mempool-context seals, and 500M block gas ceiling for 1,000+ TPS).
+    /// at the default day-one tier (`4 × Batch1024 = 4,096` shielded txs/block).
     pub fn v14_083_batch_throughput() -> Self {
+        Self::v14_with_seals_tier(crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK)
+    }
+
+    /// Protocol V14 parameters for an explicit consensus-governed capacity tier
+    /// (`4`, `8`, `16`, `32`, or `64` `Batch1024` seals/block).
+    pub fn v14_with_seals_tier(seals_tier: usize) -> Self {
+        let tier = match seals_tier {
+            4 | 8 | 16 | 32 | 64 => seals_tier,
+            _ => crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK,
+        };
         Self {
             protocol_version: PROTOCOL_VERSION_V14_083,
             max_tx_gas: MAX_TX_GAS,
-            max_block_gas: 500_000_000,
-            max_txs_per_block: 4_096,
+            max_block_gas: (tier as u64).saturating_mul(125_000_000),
+            max_txs_per_block: tier.saturating_mul(1_024),
             min_base_fee: 10,
             require_stark_proofs: true,
             shielded_only: true,
@@ -837,12 +857,22 @@ impl ProtocolSchedule {
 
     /// Direct Protocol V14 (`v0.8.3` High-Throughput Multi-Batch Proof Network) schedule active from height 1.
     pub fn v14_083_genesis() -> Self {
+        Self::v14_with_seals_tier(crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK)
+    }
+
+    /// Direct Protocol V14 schedule active from height 1 at an explicit consensus-governed
+    /// capacity tier (`4`, `8`, `16`, `32`, or `64` `Batch1024` seals/block).
+    pub fn v14_with_seals_tier(seals_tier: usize) -> Self {
+        let params = ProtocolParams::v14_with_seals_tier(seals_tier);
         Self {
-            base: ProtocolParams::v14_083_batch_throughput(),
+            base: params.clone(),
             upgrades: vec![UpgradeActivation {
-                name: "fortitude-v0.8.3-batch-throughput-genesis".into(),
+                name: format!(
+                    "fortitude-v0.8.3-batch-throughput-tier{}-genesis",
+                    params.effective_max_batch_seals()
+                ),
                 activation_height: 1,
-                params: ProtocolParams::v14_083_batch_throughput(),
+                params,
                 quorum_num: 2,
                 quorum_den: 3,
                 require_signaling: false,

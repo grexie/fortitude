@@ -28,9 +28,11 @@ use std::sync::Arc;
 pub const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 /// Hard size cap on outer `KoalaBatchSeal.seal_bytes` (512 KiB).
 pub const MAX_OUTER_SEAL_BYTES: usize = 512 * 1024;
-/// Maximum number of `KoalaBatchSeal`s attached to a single Protocol V14+ block
-/// (`4 × Batch1024 = 4,096` shielded transactions per block).
+/// Default day-one active `KoalaBatchSeal` cap for Protocol V14 (`4 × Batch1024 = 4,096` txs/block).
 pub const MAX_BATCH_SEALS_PER_BLOCK: usize = 4;
+/// Hard Protocol V14 consensus ceiling for elastic capacity tiers (`4 / 8 / 16 / 32 / 64`;
+/// `64 × Batch1024 = 65,536` shielded transactions per block).
+pub const MAX_BATCH_SEALS_PER_BLOCK_CEILING: usize = 64;
 /// KoalaBear prime modulus (`2^31 - 2^24 + 1`).
 const KOALABEAR_MODULUS_U64: u64 = 2_130_706_433;
 
@@ -266,6 +268,7 @@ impl ProverNetworkEngine {
         txs: &[TxBody],
         seals: &[&KoalaBatchSeal],
         allow_multi_batch_seal: bool,
+        max_batch_seals: usize,
     ) -> Result<(Vec<([u8; 32], u64)>, usize)> {
         if seals.is_empty() {
             return Ok((Vec::new(), 0));
@@ -286,9 +289,10 @@ impl ProverNetworkEngine {
             )?;
             return Ok((vec![(bid, w)], w as usize));
         }
+        let active_cap = max_batch_seals.clamp(1, MAX_BATCH_SEALS_PER_BLOCK_CEILING);
         ensure!(
-            seals.len() <= MAX_BATCH_SEALS_PER_BLOCK,
-            "block carries {} batch_seals exceeding cap {MAX_BATCH_SEALS_PER_BLOCK}",
+            seals.len() <= active_cap,
+            "block carries {} batch_seals exceeding active consensus tier cap {active_cap}",
             seals.len()
         );
         ensure!(

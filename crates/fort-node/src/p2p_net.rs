@@ -2203,13 +2203,13 @@ fn reconstruct_compact_sealed_proposal(
     proposal_meta_json: &[u8],
     batch_ids: &[[u8; 32]],
     single_seal_mode: bool,
-    skeleton_block_packed: &[u8],
+    skeleton_block_json: &[u8],
     compact_receipts_postcard: &[u8],
     batches: &[crate::prover_network::SealedBatch],
 ) -> Result<crate::bft_engine::BftProposalEnvelope> {
     ensure!(batches.len() == batch_ids.len(), "sealed batch count mismatch");
     let meta: BftProposalMetaWire = serde_json::from_slice(proposal_meta_json)?;
-    let mut block = crate::packed::decode_archive(skeleton_block_packed)?;
+    let mut block: crate::types::Block = serde_json::from_slice(skeleton_block_json)?;
     let compact_rcpts: Vec<CompactReceiptWire> = postcard::from_bytes(compact_receipts_postcard)
         .map_err(|e| anyhow!("invalid compact receipts postcard: {e}"))?;
     let total_sealed_txs: usize = batches.iter().map(|sb| sb.txs.len()).sum();
@@ -2238,6 +2238,11 @@ fn reconstruct_compact_sealed_proposal(
         block.batch_seal = None;
         block.batch_seals = seals;
     }
+    let wit_hashes: Vec<[u8; 32]> = block.witnesses.iter().map(TxWitness::digest).collect();
+    ensure!(
+        crate::types::compute_list_root(&wit_hashes) == block.header.witness_root,
+        "reconstructed compact proposal witness root mismatch"
+    );
     Ok(crate::bft_engine::BftProposalEnvelope {
         height: meta.height,
         round: meta.round,
@@ -2349,7 +2354,7 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
             let meta_bytes = serde_json::to_vec(&meta)?;
             let seals = p.block.all_batch_seals().unwrap_or_default();
             let covered: usize = seals.iter().map(|s| s.batch_size as usize).sum();
-            if !seals.is_empty() && seals.len() <= 8 && covered > 0 && covered <= p.block.txs.len() && p.block.txs.len() == p.block.witnesses.len() {
+            if !seals.is_empty() && seals.len() <= crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING && covered > 0 && covered <= p.block.txs.len() && p.block.txs.len() == p.block.witnesses.len() {
                 let single_seal_mode = p.block.batch_seal.is_some();
                 let batch_ids: Vec<[u8; 32]> = seals
                     .iter()
@@ -2370,9 +2375,9 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
                 skel.receipts = Vec::new();
                 skel.batch_seal = None;
                 skel.batch_seals = Vec::new();
-                let skel_packed = crate::packed::encode_archive(skel)?;
+                let skel_json = serde_json::to_vec(&skel)?;
                 let mut out = Vec::with_capacity(
-                    16 + meta_bytes.len() + batch_ids.len() * 32 + skel_packed.len() + rcpts_bytes.len(),
+                    16 + meta_bytes.len() + batch_ids.len() * 32 + skel_json.len() + rcpts_bytes.len(),
                 );
                 out.push(PT_TAG_BFT_PROPOSAL_COMPACT);
                 out.push(batch_ids.len() as u8);
@@ -2381,7 +2386,7 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
                     out.extend_from_slice(bid);
                 }
                 push_len_bytes(&mut out, &meta_bytes)?;
-                push_len_bytes(&mut out, &skel_packed)?;
+                push_len_bytes(&mut out, &skel_json)?;
                 push_len_bytes(&mut out, &rcpts_bytes)?;
                 return Ok(out);
             }
@@ -2402,7 +2407,7 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
             skeleton_block_packed,
             compact_receipts_postcard,
         } if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
-            ensure!(!batch_ids.is_empty() && batch_ids.len() <= 8, "invalid compact batch_ids count");
+            ensure!(!batch_ids.is_empty() && batch_ids.len() <= crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING, "invalid compact batch_ids count");
             let mut out = Vec::with_capacity(
                 16 + proposal_meta_json.len()
                     + batch_ids.len() * 32
@@ -2421,7 +2426,7 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
             Ok(out)
         }
         P2pMessage::GetSealedBatches { batch_ids } if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
-            let cnt = batch_ids.len().min(8);
+            let cnt = batch_ids.len().min(crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING);
             let mut out = Vec::with_capacity(2 + cnt * 32);
             out.push(PT_TAG_GET_SEALED_BATCHES);
             out.push(cnt as u8);
@@ -2680,7 +2685,7 @@ fn decode_plaintext_inner(raw: &[u8]) -> Result<P2pMessage> {
         PT_TAG_BFT_PROPOSAL_COMPACT => {
             ensure!(raw.len() >= 3, "truncated compact BftProposal header");
             let count = raw[1] as usize;
-            ensure!(count >= 1 && count <= 8, "compact BftProposal batch count out of bounds");
+            ensure!(count >= 1 && count <= crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING, "compact BftProposal batch count out of bounds");
             let single_seal_mode = match raw[2] {
                 0 => false,
                 1 => true,
@@ -2710,7 +2715,7 @@ fn decode_plaintext_inner(raw: &[u8]) -> Result<P2pMessage> {
         PT_TAG_GET_SEALED_BATCHES => {
             ensure!(raw.len() >= 2, "truncated GetSealedBatches");
             let count = raw[1] as usize;
-            ensure!(count <= 8 && raw.len() == 2 + count * 32, "invalid GetSealedBatches length");
+            ensure!(count <= crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING && raw.len() == 2 + count * 32, "invalid GetSealedBatches length");
             let mut batch_ids = Vec::with_capacity(count);
             for i in 0..count {
                 let mut bid = [0u8; 32];
@@ -3197,7 +3202,7 @@ async fn dispatch_inbound_message(
             if plane != PeerPlane::Validator {
                 return false;
             }
-            for bid in batch_ids.into_iter().take(8) {
+            for bid in batch_ids.into_iter().take(crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING) {
                 if let Some(sb) = inner.node.get_cached_sealed_batch(&bid) {
                     let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::SealedBatch(sb)));
                 }
@@ -3213,7 +3218,7 @@ async fn dispatch_inbound_message(
             if plane != PeerPlane::Validator {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
-            if batch_ids.is_empty() || batch_ids.len() > 8 {
+            if batch_ids.is_empty() || batch_ids.len() > crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 25);
             }
             let Ok(meta_peek) = serde_json::from_slice::<BftProposalMetaWire>(&proposal_meta_json) else {
@@ -4296,6 +4301,183 @@ mod tests {
         match decode_plaintext_inner(&tc_bin).unwrap() {
             P2pMessage::BftTimeoutCert(got) => assert_eq!(got, tc),
             _ => panic!("expected BftTimeoutCert"),
+        }
+    }
+
+    #[test]
+    fn compact_sealed_batch_bft_proposal_and_binary_block_storage_roundtrip() {
+        let kp = PqKeypair::from_seed(SigAlg::MlDsa65, &[0x42u8; 32]).unwrap();
+        let make_body = |nonce_byte: u8| crate::types::TxBody {
+            chain_id: 431403,
+            gas_limit: 100_000,
+            gas_price: 1,
+            read_set: Vec::new(),
+            write_set: Vec::new(),
+            kind: crate::types::TxKind::Shielded(crate::types::ShieldedTxBody {
+                anchor_root: [0x11; 32],
+                nullifiers: vec![[nonce_byte; 32]],
+                output_commitments: vec![[nonce_byte.wrapping_add(1); 32], [nonce_byte.wrapping_add(2); 32]],
+                encrypted_notes: vec![
+                    fort_crypto::EncryptedNote {
+                        kem_ciphertext: vec![0xAA; 1088],
+                        ephemeral_tag: [1, 2, 3, 4],
+                        ciphertext: vec![0xBB; 144],
+                        mac: [0xCC; 32],
+                    },
+                    fort_crypto::EncryptedNote {
+                        kem_ciphertext: vec![0xDD; 1088],
+                        ephemeral_tag: [5, 6, 7, 8],
+                        ciphertext: vec![0xEE; 144],
+                        mac: [0xFF; 32],
+                    },
+                ],
+                attached_value_commitment: [0; 32],
+                disclosed_value: None,
+                fee: 65_000_000_000,
+                caller_tag: [0; 32],
+                target_contract: None,
+                deploy_salt: None,
+                payload: Vec::new(),
+                fee_sponsor: None,
+            }),
+        };
+
+        // Build 2 SealedBatches (64 txs each = 128 txs total)
+        let mut txs_all = Vec::new();
+        let mut wits_all = Vec::new();
+        let mut rcpts_all = Vec::new();
+        let mut batches = Vec::new();
+        let mut seals = Vec::new();
+        for b in 0..2u8 {
+            let mut b_txs = Vec::new();
+            for i in 0..64u8 {
+                let body = make_body(b * 64 + i + 1);
+                let wit = TxWitness::Shielded(fort_crypto::ShieldedProof {
+                    version: 3,
+                    stark_proof: Vec::new(),
+                });
+                let tx_hash = crate::types::TxEnvelope::tx_hash_parts(&body, &wit);
+                rcpts_all.push(crate::types::TxReceipt {
+                    tx_hash,
+                    block_height: 10,
+                    tx_index: (b as u32) * 64 + (i as u32),
+                    success: true,
+                    status: "ok".to_string(),
+                    fuel_consumed: 0,
+                    gas_paid: 65_000_000_000,
+                    base_fee_burned: 50_000_000_000,
+                    priority_tip: 15_000_000_000,
+                    deployed_contract: None,
+                    output: Vec::new(),
+                    events: Vec::new(),
+                });
+                b_txs.push(body.clone());
+                txs_all.push(body);
+                wits_all.push(wit);
+            }
+            let seal = fort_crypto::KoalaBatchSeal {
+                chain_id: 431403,
+                batch_size: 64,
+                statements_root: [0x50 + b; 32],
+                context_hash: [0x60 + b; 32],
+                prover_payout: [0x70 + b; 32],
+                verifier_id: [0x80; 32],
+                seal_bytes: vec![0x99; 163_840],
+            };
+            batches.push(crate::prover_network::SealedBatch {
+                txs: b_txs,
+                seal: seal.clone(),
+            });
+            seals.push(seal);
+        }
+
+        let wit_hashes: Vec<[u8; 32]> = wits_all.iter().map(TxWitness::digest).collect();
+        let header = crate::types::BlockHeader {
+            chain_id: 431403,
+            protocol_version: 14,
+            upgrade_signal: None,
+            height: 10,
+            timestamp_ms: 1_798_400_000_000,
+            parent_hash: [0x01; 32],
+            state_root: [0x02; 32],
+            accounts_root: [0x03; 32],
+            note_root: [0x04; 32],
+            nullifier_root: [0x05; 32],
+            txs_root: [0x06; 32],
+            witness_root: crate::types::compute_list_root(&wit_hashes),
+            receipts_root: [0x07; 32],
+            base_fee_burned: 128 * 50_000_000_000,
+            priority_tips: 128 * 15_000_000_000,
+            proposer: kp.address(),
+            proposer_sig_alg: SigAlg::MlDsa65,
+            proposer_pubkey: kp.pubkey.clone(),
+            proposer_sig: vec![0xAB; 64],
+            round: 0,
+            parent_qc_hash: Some([0x08; 32]),
+            evidence_root: Some([0x09; 32]),
+            committee_root: Some([0x0A; 32]),
+            supply_root: Some([0x0B; 32]),
+            batch_seal_root: Some([0x0C; 32]),
+            beacon_root: Some([0x0D; 32]),
+            storage_root: Some([0x0E; 32]),
+            archive_manifest_root: Some([0x0F; 32]),
+        };
+        let block = crate::types::Block {
+            header,
+            txs: txs_all,
+            witnesses: wits_all,
+            receipts: rcpts_all,
+            proposer_tip_note: None,
+            batch_seal: None,
+            batch_seals: seals,
+            bft_qc: None,
+            equivocation_evidence: Vec::new(),
+        };
+
+        // 1. Verify FORTBK01 binary SQLite block storage round-trip!
+        let stored = crate::packed::encode_block_storage(&block).expect("encode FORTBK01");
+        assert!(stored.starts_with("FORTBK01:"));
+        let restored_blk = crate::packed::decode_block_storage(&stored).expect("decode FORTBK01");
+        assert_eq!(restored_blk, block);
+
+        // 2. Verify PT_TAG_BFT_PROPOSAL_COMPACT encode -> decode -> reconstruct round-trip!
+        let prop = crate::bft_engine::BftProposalEnvelope::sign(
+            10,
+            0,
+            block,
+            None,
+            None,
+            &kp,
+        )
+        .unwrap();
+        let wire = encode_plaintext_message(&P2pMessage::BftProposal(prop.clone()), P2P_WIRE_CAP_BINARY_BFT_TX).unwrap();
+        assert_eq!(wire[0], PT_TAG_BFT_PROPOSAL_COMPACT);
+        assert!(
+            wire.len() < 40_000,
+            "compact 128-tx proposal should be tiny (<40 KiB), got {} bytes",
+            wire.len()
+        );
+        match decode_plaintext_inner(&wire).unwrap() {
+            P2pMessage::BftCompactSealedProposal {
+                proposal_meta_json,
+                batch_ids,
+                single_seal_mode,
+                skeleton_block_packed,
+                compact_receipts_postcard,
+            } => {
+                let got = reconstruct_compact_sealed_proposal(
+                    &proposal_meta_json,
+                    &batch_ids,
+                    single_seal_mode,
+                    &skeleton_block_packed,
+                    &compact_receipts_postcard,
+                    &batches,
+                )
+                .expect("reconstruct compact proposal");
+                assert_eq!(got, prop, "reconstructed BftProposalEnvelope must match bit-for-bit!");
+                assert!(got.verify_sender());
+            }
+            other => panic!("expected BftCompactSealedProposal, got {other:?}"),
         }
     }
 }

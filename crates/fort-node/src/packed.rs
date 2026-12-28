@@ -198,3 +198,120 @@ pub fn encode_delta(bundle: DeltaSyncBundle) -> Result<Vec<u8>> {
 pub fn decode_delta(bytes: &[u8]) -> Result<DeltaSyncBundle> {
     decode(bytes)
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StorageReceiptWire {
+    tx_hash: [u8; 32],
+    block_height: u64,
+    tx_index: u32,
+    success: bool,
+    status: String,
+    fuel_consumed: u64,
+    gas_paid: u128,
+    base_fee_burned: u128,
+    priority_tip: u128,
+    deployed_contract: Option<fort_crypto::Address>,
+    output: Vec<u8>,
+    events: Vec<Vec<u8>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BlockStorageEnvelope {
+    header_json: Vec<u8>,
+    txs: Vec<crate::types::TxBody>,
+    witnesses: Vec<TxWitness>,
+    receipts: Vec<StorageReceiptWire>,
+    tip_note_json: Vec<u8>,
+    batch_seal: Option<fort_crypto::KoalaBatchSeal>,
+    batch_seals: Vec<fort_crypto::KoalaBatchSeal>,
+    bft_qc_json: Vec<u8>,
+    equivocation_json: Vec<u8>,
+}
+
+const BLOCK_STORAGE_BIN_PREFIX: &str = "FORTBK01:";
+
+/// Encodes a committed `Block` for durable SQLite storage: uses compact binary `postcard`
+/// (`FORTBK01:` prefix) for multi-tx blocks (`>= 64` txs) to eliminate ~37–590 MiB JSON
+/// serialization overhead on the consensus commit hot path, while keeping small blocks JSON.
+pub fn encode_block_storage(block: &Block) -> Result<String> {
+    if block.txs.len() < 64 {
+        return Ok(serde_json::to_string(block)?);
+    }
+    let env = BlockStorageEnvelope {
+        header_json: serde_json::to_vec(&block.header)?,
+        txs: block.txs.clone(),
+        witnesses: block.witnesses.clone(),
+        receipts: block
+            .receipts
+            .iter()
+            .map(|r| StorageReceiptWire {
+                tx_hash: r.tx_hash,
+                block_height: r.block_height,
+                tx_index: r.tx_index,
+                success: r.success,
+                status: r.status.clone(),
+                fuel_consumed: r.fuel_consumed,
+                gas_paid: r.gas_paid,
+                base_fee_burned: r.base_fee_burned,
+                priority_tip: r.priority_tip,
+                deployed_contract: r.deployed_contract,
+                output: r.output.clone(),
+                events: r.events.clone(),
+            })
+            .collect(),
+        tip_note_json: serde_json::to_vec(&block.proposer_tip_note)?,
+        batch_seal: block.batch_seal.clone(),
+        batch_seals: block.batch_seals.clone(),
+        bft_qc_json: serde_json::to_vec(&block.bft_qc)?,
+        equivocation_json: serde_json::to_vec(&block.equivocation_evidence)?,
+    };
+    let bin = postcard::to_allocvec(&env)?;
+    let mut out = String::with_capacity(BLOCK_STORAGE_BIN_PREFIX.len() + bin.len() * 2);
+    out.push_str(BLOCK_STORAGE_BIN_PREFIX);
+    out.push_str(&hex::encode(bin));
+    Ok(out)
+}
+
+/// Decodes a persisted SQLite block record, transparently supporting both compact binary
+/// `FORTBK01:` records and legacy JSON block records.
+pub fn decode_block_storage(raw: &str) -> Result<Block> {
+    if let Some(hex_body) = raw.strip_prefix(BLOCK_STORAGE_BIN_PREFIX) {
+        let bin = hex::decode(hex_body)?;
+        let env: BlockStorageEnvelope = postcard::from_bytes(&bin)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK01 block storage postcard: {e}"))?;
+        let header: crate::types::BlockHeader = serde_json::from_slice(&env.header_json)?;
+        let proposer_tip_note = serde_json::from_slice(&env.tip_note_json)?;
+        let bft_qc = serde_json::from_slice(&env.bft_qc_json)?;
+        let equivocation_evidence = serde_json::from_slice(&env.equivocation_json)?;
+        let receipts = env
+            .receipts
+            .into_iter()
+            .map(|r| crate::types::TxReceipt {
+                tx_hash: r.tx_hash,
+                block_height: r.block_height,
+                tx_index: r.tx_index,
+                success: r.success,
+                status: r.status,
+                fuel_consumed: r.fuel_consumed,
+                gas_paid: r.gas_paid,
+                base_fee_burned: r.base_fee_burned,
+                priority_tip: r.priority_tip,
+                deployed_contract: r.deployed_contract,
+                output: r.output,
+                events: r.events,
+            })
+            .collect();
+        return Ok(Block {
+            header,
+            txs: env.txs,
+            witnesses: env.witnesses,
+            receipts,
+            proposer_tip_note,
+            batch_seal: env.batch_seal,
+            batch_seals: env.batch_seals,
+            bft_qc,
+            equivocation_evidence,
+        });
+    }
+    Ok(serde_json::from_str::<Block>(raw)?)
+}

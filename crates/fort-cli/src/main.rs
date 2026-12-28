@@ -1474,7 +1474,11 @@ async fn async_main() -> Result<()> {
             cfg.chain_id = chain_id;
             cfg.genesis_hash = default_genesis_hash(chain_id);
             cfg.protocol_schedule = if protocol_v14 {
-                fort_node::ProtocolSchedule::v14_083_genesis()
+                let tier = std::env::var("FORT_PROTOCOL_V14_SEALS_TIER")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK);
+                fort_node::ProtocolSchedule::v14_with_seals_tier(tier)
             } else if is_bft {
                 fort_node::ProtocolSchedule::v10_bft_genesis()
             } else {

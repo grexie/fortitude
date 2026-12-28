@@ -310,7 +310,7 @@ impl FortNode {
                 .load_persisted_block_json(persisted_meta.height)
                 .ok()
                 .flatten()
-                .and_then(|j| serde_json::from_str::<Block>(&j).ok())
+                .and_then(|j| crate::packed::decode_block_storage(&j).ok())
                 .and_then(|b| b.bft_qc)
         } else {
             None
@@ -325,7 +325,7 @@ impl FortNode {
             let start_h = persisted_meta.height.saturating_sub(255).max(1);
             for h in start_h..=persisted_meta.height {
                 if let Ok(Some(j)) = provider.load_persisted_block_json(h) {
-                    if let Ok(b) = serde_json::from_str::<Block>(&j) {
+                    if let Ok(b) = crate::packed::decode_block_storage(&j) {
                         recent_headers.push_back(b.header);
                     }
                 }
@@ -499,10 +499,23 @@ impl FortNode {
                 false
             } else {
                 let mut q = self.sealed_batches.lock().unwrap();
-                const MAX_QUEUED_SEALED_BATCHES: usize = 128;
-                if q.len() >= MAX_QUEUED_SEALED_BATCHES {
+                const MAX_QUEUED_SEALED_BATCHES: usize = 256;
+                const MAX_SEALED_BATCH_QUEUE_BYTES: usize = 512 * 1024 * 1024;
+                const MAX_SEALED_BATCH_CACHE_BYTES: usize = 768 * 1024 * 1024;
+                let approx_batch_bytes = |sb: &crate::prover_network::SealedBatch| -> usize {
+                    sb.seal.seal_bytes.len().saturating_add(sb.txs.len().saturating_mul(2_800))
+                };
+                let incoming_bytes = approx_batch_bytes(&batch);
+                let queued_bytes: usize = q.iter().map(|(_, sb)| approx_batch_bytes(sb)).sum();
+                if q.len() >= MAX_QUEUED_SEALED_BATCHES
+                    || queued_bytes.saturating_add(incoming_bytes) > MAX_SEALED_BATCH_QUEUE_BYTES
+                {
                     seen.remove(&batch_id);
-                    bail!("sealed batch queue full ({MAX_QUEUED_SEALED_BATCHES} batches)");
+                    bail!(
+                        "sealed batch queue full ({} batches, {} MiB)",
+                        q.len(),
+                        queued_bytes / (1024 * 1024)
+                    );
                 }
                 q.push_back((batch_id, batch.clone()));
                 {
@@ -510,9 +523,16 @@ impl FortNode {
                     if !cache.1.contains_key(&batch_id) {
                         cache.0.push_back(batch_id);
                         cache.1.insert(batch_id, batch.clone());
-                        while cache.0.len() > 160 {
+                        let mut cache_bytes: usize =
+                            cache.1.values().map(&approx_batch_bytes).sum();
+                        while cache.0.len() > 256 || cache_bytes > MAX_SEALED_BATCH_CACHE_BYTES {
                             if let Some(old) = cache.0.pop_front() {
-                                cache.1.remove(&old);
+                                if let Some(evicted) = cache.1.remove(&old) {
+                                    cache_bytes = cache_bytes
+                                        .saturating_sub(approx_batch_bytes(&evicted));
+                                }
+                            } else {
+                                break;
                             }
                         }
                     }
@@ -2399,6 +2419,7 @@ impl FortNode {
                 &block.txs,
                 &attached_seals,
                 active_params.enable_multi_batch_seal(),
+                active_params.effective_max_batch_seals(),
             )?;
             let (_, sbatch) = pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
             staged_seal_batch = Some(sbatch);
@@ -2587,7 +2608,7 @@ impl FortNode {
             }
         }
         if self.config.max_retained_blocks > 0 {
-            if let Ok(blk_json) = serde_json::to_string(&block) {
+            if let Ok(blk_json) = crate::packed::encode_block_storage(&block) {
                 let rcpt_pairs: Vec<([u8; 32], String)> = block
                     .receipts
                     .iter()
@@ -3559,7 +3580,7 @@ impl FortNode {
         }
         // Fallback to durable SQLite block store on restart (`[P0-03]`)!
         if let Ok(Some(json)) = self.provider.load_persisted_block_json(height) {
-            if let Ok(b) = serde_json::from_str::<Block>(&json) {
+            if let Ok(b) = crate::packed::decode_block_storage(&json) {
                 return Some(b);
             }
         }
@@ -4200,7 +4221,7 @@ impl FortNode {
         // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts (`[P0-03]`)!
         batch.meta = Some(next_meta);
         if self.config.max_retained_blocks > 0 {
-            if let Ok(blk_json) = serde_json::to_string(&block) {
+            if let Ok(blk_json) = crate::packed::encode_block_storage(&block) {
                 let rcpt_pairs: Vec<([u8; 32], String)> = block
                     .receipts
                     .iter()
@@ -4353,11 +4374,12 @@ impl FortNode {
                 let q = self.sealed_batches.lock().unwrap();
                 q.iter().cloned().collect()
             };
+            let active_max_seals = active_params.effective_max_batch_seals();
             let max_seals = if round == 0 {
-                crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK
+                active_max_seals
             } else {
                 // Halve seals on recovery rounds (`round > 0`) for rapid view-change finality
-                (crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK >> round.min(2)).max(1)
+                (active_max_seals >> round.min(4)).max(1)
             };
             for (batch_id, sb) in candidates {
                 if included_seals.len() >= max_seals {
@@ -5029,6 +5051,7 @@ impl FortNode {
                 &block.txs,
                 &attached_seals,
                 active_params.enable_multi_batch_seal(),
+                active_params.effective_max_batch_seals(),
             )?;
             let (_, sbatch) = pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
             staged_seal_batch = Some(sbatch);
@@ -5252,7 +5275,7 @@ impl FortNode {
             .map(|m| m.excluded_validators.clone())
             .unwrap_or_default();
         if self.config.max_retained_blocks > 0 {
-            if let Ok(blk_json) = serde_json::to_string(&staged.block) {
+            if let Ok(blk_json) = crate::packed::encode_block_storage(&staged.block) {
                 let rcpt_pairs: Vec<([u8; 32], String)> = staged
                     .block
                     .receipts
@@ -5511,6 +5534,7 @@ impl FortNode {
                 &block.txs,
                 &attached_seals,
                 active_params.enable_multi_batch_seal(),
+                active_params.effective_max_batch_seals(),
             )?;
             let (_, sbatch) = pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
             staged_seal_batch = Some(sbatch);
