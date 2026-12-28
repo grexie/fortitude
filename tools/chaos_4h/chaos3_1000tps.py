@@ -235,9 +235,9 @@ def build_node_userdata(
             "--serve-history", "true",
             "--sync-bind", "0.0.0.0:9090",
             "--min-quorum", "7",
-            "--rpc-requests-per-second", "500",
-            "--max-inflight", "256",
-            "--max-per-client", "128",
+            "--rpc-requests-per-second", "120",
+            "--max-inflight", "128",
+            "--max-per-client", "64",
         ]
     elif role == "full":
         extra_args += [
@@ -246,9 +246,9 @@ def build_node_userdata(
             "--serve-history", "true",
             "--sync-bind", "0.0.0.0:9090",
             "--min-quorum", "7",
-            "--rpc-requests-per-second", "500",
-            "--max-inflight", "256",
-            "--max-per-client", "128",
+            "--rpc-requests-per-second", "120",
+            "--max-inflight", "128",
+            "--max-per-client", "64",
         ]
     else:
         # True zero-genesis `--role rpc` cold-joiner syncing via FORTSS02 P2P snapshot!
@@ -257,7 +257,7 @@ def build_node_userdata(
             "--p2p-max-validator-peers", "4",
             "--require-quorum-readiness",
             "--min-quorum", "7",
-            "--rpc-requests-per-second", "500",
+            "--rpc-requests-per-second", "120",
         ]
 
     args_str = " ".join(extra_args)
@@ -272,7 +272,13 @@ cat >/etc/fortitude/node.env <<'ENVEOF'
 {env_content}
 ENVEOF
 chmod 600 /etc/fortitude/node.env
-PUB_IP=$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4 || true)
+IMDS_TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
+PUB_IP=$(curl -fsS -H "X-aws-ec2-metadata-token: ${{IMDS_TOKEN}}" http://169.254.169.254/latest/meta-data/public-ipv4 || curl -fsS https://checkip.amazonaws.com || true)
+PUB_IP=$(echo "$PUB_IP" | tr -d '[:space:]')
+ADV_ARG=""
+if [ -n "$PUB_IP" ]; then
+  ADV_ARG="--p2p-advertise ${{PUB_IP}}:9665"
+fi
 docker pull "{image}" >/dev/null 2>&1
 cat >/etc/systemd/system/fort-node.service <<SVCEOF
 [Unit]
@@ -290,7 +296,7 @@ ExecStart=/usr/bin/docker run --rm --name fort-node --network host \\
   --db /data/fort-chaos3.sqlite \\
   --bind 0.0.0.0:8545 \\
   --p2p-bind 0.0.0.0:9665 \\
-  --p2p-advertise ${{PUB_IP}}:9665 \\
+  ${{ADV_ARG}} \\
   --metrics-bind 0.0.0.0:9100 \\
   --p2p-peer-bytes-per-sec 67108864 \\
   {args_str}
