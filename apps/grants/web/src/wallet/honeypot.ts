@@ -392,13 +392,15 @@ export class HoneypotGrantsWallet {
     dataHex: string;
     attachedValueWei?: bigint;
     gasLimit?: number;
+    sponsored?: boolean;
+    sponsorUrl?: string;
   }): Promise<string> {
     if (!this.session) {
       throw new Error("Connect your Honeypot wallet before submitting transactions.");
     }
     const reqId = csprngId("req");
     const caipChain = `fortitude:${args.chainId}`;
-    const txObj = {
+    const txObj: Record<string, unknown> = {
       chain_id: args.chainId,
       genesis_hash: args.genesisHash.replace(/^0x/i, "").toLowerCase(),
       from: this.session.fortAddress,
@@ -407,6 +409,10 @@ export class HoneypotGrantsWallet {
       data: args.dataHex.startsWith("0x") ? args.dataHex : `0x${args.dataHex}`,
       gas_limit: args.gasLimit ?? 1_500_000,
     };
+    if (args.sponsored && args.sponsorUrl) {
+      txObj.sponsored = true;
+      txObj.sponsor_url = args.sponsorUrl;
+    }
 
     await this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
       type: "wc_session_request",

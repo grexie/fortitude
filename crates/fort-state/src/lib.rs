@@ -30,6 +30,11 @@ pub use provider::{
     StateFuelSchedule, StateProvider, StateRoots, StateWriteBatch, SupplyState,
     DEFAULT_NOTE_TREE_EPOCH_CAPACITY, MAX_RETAINED_NOTE_ROOTS,
 };
+pub use treasury::{
+    encode_fip103_sponsor_fund_payload, fip103_sponsor_registry_address,
+    is_fip103_sponsor_registry, parse_fip103_sponsor_fund_payload, ParsedSponsorFundPayload,
+    FIP103_SPONSOR_FUND_MAGIC, FIP103_SPONSOR_FUND_PAYLOAD_LEN,
+};
 pub use trie::{
     compute_accounts_root, compute_hash_set_root, compute_kv_merkle_root,
     compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,

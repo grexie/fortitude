@@ -323,59 +323,123 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                   </div>
                 )}
 
-                {/* Per-Grant Vesting Schedule Visualizer */}
-                <div className="space-y-3 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-3.5 dark:border-[#20242C] dark:bg-[#0E1015]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-[12.5px] font-semibold text-[#111113] dark:text-white">
-                      Per-Grant Vesting Terms &amp; Milestone Schedule
-                    </h3>
-                    <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                      {(selected.upfrontBps / 100).toFixed(0)}% Upfront ·{" "}
-                      {Math.round(selected.cliffDurationMs / 86_400_000)}d Cliff ·{" "}
-                      {Math.round(selected.vestingDurationMs / 86_400_000)}d Linear ·{" "}
-                      {selected.approvedMilestones}/{selected.milestoneCount} Milestones
-                    </span>
-                  </div>
+                {/* Per-Grant Vesting Schedule (Pools 1-3) OR Immediate Sponsorship Window (Pool 4) */}
+                {selected.poolId === 4 ? (
+                  (() => {
+                    const sc = snapshot.sponsoredContracts.find(
+                      (entry) =>
+                        entry.proposalId === selected.id ||
+                        (selected.sponsoredContract &&
+                          entry.targetContract.toLowerCase() ===
+                            selected.sponsoredContract.toLowerCase())
+                    );
+                    const validityDays = Math.max(
+                      1,
+                      Math.round(selected.vestingDurationMs / 86_400_000) || 90
+                    );
+                    const approvedCap = sc?.approvedAllocation ?? selected.requestedAmount;
+                    const spent = sc?.spentAmount ?? selected.claimedAmount;
+                    const remaining = approvedCap > spent ? approvedCap - spent : 0n;
+                    const expiresAt =
+                      sc?.expiresAt ??
+                      (selected.vestingStartAt > 0
+                        ? selected.vestingStartAt + validityDays * 86_400_000
+                        : 0);
+                    return (
+                      <div className="space-y-3 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-3.5 dark:border-[#20242C] dark:bg-[#0E1015]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-[12.5px] font-semibold text-[#111113] dark:text-white">
+                            Gas Sponsorship Allowance &amp; Validity Window
+                          </h3>
+                          <span className="font-mono text-[11px] text-[#198754] dark:text-[#56D39A]">
+                            Active Immediately (0d Cliff) · {validityDays}d Validity · Non-Extractable
+                          </span>
+                        </div>
+                        <p className="text-[12px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
+                          Pool 4 sponsorship grants activate immediately with no cliff or milestone
+                          payouts. Funds strictly cover Layer 1 <code className="font-mono">FIP-103</code>{" "}
+                          consensus fees for the registered contract; any unspent allowance is
+                          reclaimable back to Pool 4 after expiry.
+                        </p>
+                        <div className="grid grid-cols-3 gap-3 border-t border-[#E5E5E0] pt-3 text-[12px] dark:border-[#20242C]">
+                          <div>
+                            <div className="fs-label">Sponsored Fees Used</div>
+                            <div className="font-mono font-semibold tabular-nums">
+                              {formatFort(spent, 4)} FORT
+                            </div>
+                          </div>
+                          <div>
+                            <div className="fs-label">Remaining Cap</div>
+                            <div className="font-mono font-semibold text-[#198754] tabular-nums dark:text-[#56D39A]">
+                              {formatFort(remaining, 2)} FORT
+                            </div>
+                          </div>
+                          <div>
+                            <div className="fs-label">Validity Expires</div>
+                            <div className="font-mono font-semibold tabular-nums">
+                              {expiresAt > 0
+                                ? new Date(expiresAt).toLocaleDateString()
+                                : `${validityDays}d from award`}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="space-y-3 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-3.5 dark:border-[#20242C] dark:bg-[#0E1015]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-[12.5px] font-semibold text-[#111113] dark:text-white">
+                        Per-Grant Vesting Terms &amp; Milestone Schedule
+                      </h3>
+                      <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                        {(selected.upfrontBps / 100).toFixed(0)}% Upfront ·{" "}
+                        {Math.round(selected.cliffDurationMs / 86_400_000)}d Cliff ·{" "}
+                        {Math.round(selected.vestingDurationMs / 86_400_000)}d Linear ·{" "}
+                        {selected.approvedMilestones}/{selected.milestoneCount} Milestones
+                      </span>
+                    </div>
 
-                  <VestingChart
-                    totalAmountWei={selected.requestedAmount}
-                    upfrontBps={selected.upfrontBps}
-                    cliffDays={Math.round(selected.cliffDurationMs / 86_400_000)}
-                    vestingDays={Math.round(selected.vestingDurationMs / 86_400_000)}
-                    milestoneCount={selected.milestoneCount}
-                    approvedMilestones={selected.approvedMilestones}
-                    startTimeMs={selected.vestingStartAt || undefined}
-                    nowMs={snapshot.blockTimestampMs}
-                    claimedAmountWei={selected.claimedAmount}
-                  />
+                    <VestingChart
+                      totalAmountWei={selected.requestedAmount}
+                      upfrontBps={selected.upfrontBps}
+                      cliffDays={Math.round(selected.cliffDurationMs / 86_400_000)}
+                      vestingDays={Math.round(selected.vestingDurationMs / 86_400_000)}
+                      milestoneCount={selected.milestoneCount}
+                      approvedMilestones={selected.approvedMilestones}
+                      startTimeMs={selected.vestingStartAt || undefined}
+                      nowMs={snapshot.blockTimestampMs}
+                      claimedAmountWei={selected.claimedAmount}
+                    />
 
-                  <div className="grid grid-cols-3 gap-3 border-t border-[#E5E5E0] pt-3 text-[12px] dark:border-[#20242C]">
-                    <div>
-                      <div className="fs-label">Claimed to Honeypot</div>
-                      <div className="font-mono font-semibold tabular-nums">
-                        {formatFort(selected.claimedAmount, 2)} FORT
+                    <div className="grid grid-cols-3 gap-3 border-t border-[#E5E5E0] pt-3 text-[12px] dark:border-[#20242C]">
+                      <div>
+                        <div className="fs-label">Claimed to Honeypot</div>
+                        <div className="font-mono font-semibold tabular-nums">
+                          {formatFort(selected.claimedAmount, 2)} FORT
+                        </div>
                       </div>
-                    </div>
-                    <div>
-                      <div className="fs-label">Claimable Right Now</div>
-                      <div className="font-mono font-semibold text-[#198754] tabular-nums dark:text-[#56D39A]">
-                        {formatFort(selected.claimableNow, 2)} FORT
+                      <div>
+                        <div className="fs-label">Claimable Right Now</div>
+                        <div className="font-mono font-semibold text-[#198754] tabular-nums dark:text-[#56D39A]">
+                          {formatFort(selected.claimableNow, 2)} FORT
+                        </div>
                       </div>
-                    </div>
-                    <div>
-                      <div className="fs-label">Remaining Locked</div>
-                      <div className="font-mono font-semibold tabular-nums">
-                        {formatFort(
-                          selected.requestedAmount > selected.claimedAmount
-                            ? selected.requestedAmount - selected.claimedAmount
-                            : 0n,
-                          2
-                        )}{" "}
-                        FORT
+                      <div>
+                        <div className="fs-label">Remaining Locked</div>
+                        <div className="font-mono font-semibold tabular-nums">
+                          {formatFort(
+                            selected.requestedAmount > selected.claimedAmount
+                              ? selected.requestedAmount - selected.claimedAmount
+                              : 0n,
+                            2
+                          )}{" "}
+                          FORT
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
+                )}
 
                 {/* Reputation-Weighted Vote Tally & Veto Gauge */}
                 <div className="space-y-2">
@@ -594,7 +658,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             Claim {formatFort(selected.claimableNow, 2)} FORT to Honeypot
                           </button>
                         )}
-                        {selected.approvedMilestones < selected.milestoneCount && (
+                        {selected.poolId !== 4 &&
+                          selected.approvedMilestones < selected.milestoneCount && (
                           <button
                             type="button"
                             disabled={

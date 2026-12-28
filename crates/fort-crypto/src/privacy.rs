@@ -30,10 +30,10 @@ use fort_zk::koala::{
     koala_derive_stealth_pk_hash_bytes as derive_stealth_pk_hash_bytes,
     koala_derive_stealth_tweak, koala_digest_to_bytes32, koala_empty_subtree_hashes,
     koala_merkle_hash_bytes32 as merkle_hash_bytes32, koala_tag_salt_to_digest,
-    koala_target_contract_to_digest, prove_koala_shielded_leaf,
-    try_koala_derive_stealth_pk_hash_bytes, u128_to_limbs5, verify_koala_shielded_leaf,
-    KoalaDigest, KoalaOutputNote, KoalaPublic, KoalaSpendInput, KoalaWitness,
-    KOALA_TREE_DEPTH as SHIELDED_TREE_DEPTH,
+    koala_target_contract_to_digest, prove_koala_caller_tag_auth, prove_koala_shielded_leaf,
+    try_koala_derive_stealth_pk_hash_bytes, u128_to_limbs5, verify_koala_caller_tag_auth,
+    verify_koala_shielded_leaf, KoalaDigest, KoalaOutputNote, KoalaPublic, KoalaSpendInput,
+    KoalaWitness, KOALA_TREE_DEPTH as SHIELDED_TREE_DEPTH,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,9 @@ pub const CANONICAL_SHIELDED_INPUTS: usize = 2;
 pub const FIXED_NOTE_PLAINTEXT_LEN: usize = 16 + 32 + 32 + 64;
 /// Shielded proof wire version for Fortitude v0.5.1 KoalaBear + Poseidon2 Plonky3 FRI ZK-STARK.
 pub const SHIELDED_STARK_PROOF_VERSION: u8 = 3;
+/// Shielded proof wire version for `FIP-103` Mode B0 zero-note authenticated `caller_tag`
+/// KoalaBear Plonky3 FRI STARK (`FTL2PF01` 256-row ownership proof, zero input notes required).
+pub const SHIELDED_CALLER_TAG_PROOF_VERSION: u8 = 4;
 
 const ENC_NOTE_SINGLE_DOMAIN: &[u8] = b"fort:enc-note:v1:";
 const ENC_NOTES_HASH_DOMAIN: &[u8] = b"fort:enc-notes:v1:";
@@ -913,6 +916,88 @@ impl StarkShieldedEngine {
             version: SHIELDED_STARK_PROOF_VERSION,
             stark_proof,
         })
+    }
+
+    /// Generates a real 256-row blinded KoalaBear FRI STARK (`version: 4`, `FIP-103` Mode B0)
+    /// proving unforgeable `caller_tag` ownership for a zero-note gas-sponsored contract call.
+    pub fn prove_caller_tag(
+        wallet: &ShieldedWallet,
+        tag_salt: Option<[u8; 32]>,
+        public_inputs: &ShieldedPublicInputs,
+    ) -> Result<ShieldedProof> {
+        if !public_inputs.nullifiers.is_empty() || !public_inputs.output_commitments.is_empty() {
+            bail!("Mode B0 caller_tag proof requires zero nullifiers and zero output commitments");
+        }
+        if public_inputs.fee != 0 {
+            bail!("Mode B0 caller_tag proof requires user fee == 0");
+        }
+        if public_inputs.disclosed_value.is_some()
+            || public_inputs.has_mode_b_deposit
+            || public_inputs.attached_value_commitment != [0u8; 32]
+        {
+            bail!("Mode B0 caller_tag proof cannot attach native value");
+        }
+        if public_inputs.target_contract == Address::ZERO || public_inputs.deploy_salt.is_some() {
+            bail!("Mode B0 caller_tag proof requires an existing non-zero target_contract");
+        }
+        if public_inputs.caller_tag == [0u8; 32] {
+            bail!("Mode B0 caller_tag proof requires non-zero caller_tag");
+        }
+        let sk_digest = bytes32_to_koala_hashed(&wallet.spend_key);
+        let salt_digest = koala_tag_salt_to_digest(tag_salt.as_ref());
+        let target_digest = koala_target_contract_to_digest(public_inputs.target_contract.as_bytes());
+        let caller_digest =
+            bytes32_to_koala_strict(&public_inputs.caller_tag).map_err(|e| anyhow!(e))?;
+        let pub_digest = bytes32_to_koala_hashed(&public_inputs.digest());
+        let zk_seed = Zeroizing::new(random_bytes::<32>()?);
+        let stark_proof = prove_koala_caller_tag_auth(
+            sk_digest,
+            salt_digest,
+            target_digest,
+            caller_digest,
+            pub_digest,
+            *zk_seed,
+        )
+        .map_err(|e| anyhow!("KoalaBear Mode B0 caller_tag prove: {e}"))?;
+        Ok(ShieldedProof {
+            version: SHIELDED_CALLER_TAG_PROOF_VERSION,
+            stark_proof,
+        })
+    }
+
+    /// Cold-verifies a `FIP-103` Mode B0 zero-note authenticated `caller_tag` proof (`version: 4`).
+    pub fn verify_caller_tag(
+        &self,
+        public_inputs: &ShieldedPublicInputs,
+        proof: &ShieldedProof,
+    ) -> bool {
+        if proof.version != SHIELDED_CALLER_TAG_PROOF_VERSION {
+            return false;
+        }
+        if !public_inputs.nullifiers.is_empty()
+            || !public_inputs.output_commitments.is_empty()
+            || public_inputs.fee != 0
+            || public_inputs.disclosed_value.is_some()
+            || public_inputs.has_mode_b_deposit
+            || public_inputs.attached_value_commitment != [0u8; 32]
+            || public_inputs.target_contract == Address::ZERO
+            || public_inputs.deploy_salt.is_some()
+            || public_inputs.caller_tag == [0u8; 32]
+        {
+            return false;
+        }
+        let Ok(caller_digest) = bytes32_to_koala_strict(&public_inputs.caller_tag) else {
+            return false;
+        };
+        let target_digest = koala_target_contract_to_digest(public_inputs.target_contract.as_bytes());
+        let pub_digest = bytes32_to_koala_hashed(&public_inputs.digest());
+        verify_koala_caller_tag_auth(
+            &proof.stark_proof,
+            target_digest,
+            caller_digest,
+            pub_digest,
+        )
+        .is_ok()
     }
 }
 

@@ -2060,6 +2060,91 @@ pub fn verify_fip114_l2_cold(
     Ok(desc.proof_weight)
 }
 
+/// Canonical `FIP-103` Mode B0 zero-note authenticated `caller_tag` circuit name.
+pub const CALLER_TAG_AUTH_PROGRAM_NAME: &str = "fort:fip103:mode-b0:caller-tag:v1";
+
+/// Returns the deterministic 256-row `FIP-114` Level 2 circuit proving knowledge of `spend_key`
+/// and `tag_salt` producing `caller_tag = P2Sponge(DOM_CALLER_TAG, [sk, P2Sponge(DOM_TAG_CTX, [target_contract, tag_salt])])`
+/// bound to `pub_inputs_digest`, without requiring any unspent shielded note in the note Merkle tree.
+pub fn caller_tag_auth_l2_program() -> Fip114Program {
+    Fip114Program {
+        name: CALLER_TAG_AUTH_PROGRAM_NAME.to_string(),
+        log_rows: MIN_L2_LOG_ROWS as u8,
+        num_public_blocks: 3, // [target_contract, caller_tag, pub_inputs_digest]
+        num_witness_digests: 2, // [spend_key, tag_salt]
+        num_merkle_paths: 0,
+        ops: vec![
+            Fip114Op::Poseidon2Sponge {
+                dom: super::hash::DOM_TAG_CTX,
+                inputs: vec![DigestSrc::Pub(0), DigestSrc::Witness(1)],
+                out_reg: Some(0),
+                bind_pub: None,
+                bind_pub_if_active: None,
+            },
+            Fip114Op::Poseidon2Sponge {
+                dom: super::hash::DOM_CALLER_TAG,
+                inputs: vec![DigestSrc::Witness(0), DigestSrc::Reg(0)],
+                out_reg: None,
+                bind_pub: Some(1),
+                bind_pub_if_active: None,
+            },
+            // Explicitly bind `pub_inputs_digest` (`Pub(2)`) onto the AIR trace & Fiat-Shamir inputs.
+            Fip114Op::Move {
+                src: DigestSrc::Pub(2),
+                out_reg: None,
+                bind_pub: None,
+                bind_pub_if_active: None,
+            },
+        ],
+    }
+}
+
+static CALLER_TAG_AUTH_CIRCUIT: OnceLock<CompiledL2Circuit> = OnceLock::new();
+
+/// Returns the cached compiled `FIP-103` Mode B0 `caller_tag` ownership circuit (256 rows, weight 1).
+pub fn compiled_caller_tag_auth_circuit() -> &'static CompiledL2Circuit {
+    CALLER_TAG_AUTH_CIRCUIT.get_or_init(|| {
+        compile_l2_program(&caller_tag_auth_l2_program())
+            .expect("canonical FIP-103 Mode B0 caller_tag circuit must compile")
+    })
+}
+
+/// Generates a real blinded 256-row KoalaBear Plonky3 FRI STARK (`FTL2PF01`) proving ownership
+/// of `caller_tag` for `target_contract` bound to `pub_inputs_digest` with zero input notes.
+pub fn prove_koala_caller_tag_auth(
+    spend_key_digest: KoalaDigest,
+    tag_salt: KoalaDigest,
+    target_contract: KoalaDigest,
+    caller_tag: KoalaDigest,
+    pub_inputs_digest: KoalaDigest,
+    zk_seed: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let circuit = compiled_caller_tag_auth_circuit();
+    let witness = Fip114L2Witness {
+        init_regs: [[F::ZERO; 8]; MAX_L2_REGS],
+        digests: vec![spend_key_digest, tag_salt],
+        values: [0u128; MAX_L2_VALS],
+        active_flag: true,
+        merkle_paths: vec![],
+    };
+    let pub_blocks = [target_contract, caller_tag, pub_inputs_digest];
+    circuit.prove(&witness, &pub_blocks, zk_seed)
+}
+
+/// Cold-verifies a `FIP-103` Mode B0 `FTL2PF01` proof against the pinned canonical circuit
+/// descriptor and `[target_contract, caller_tag, pub_inputs_digest]`.
+pub fn verify_koala_caller_tag_auth(
+    proof_bytes: &[u8],
+    target_contract: KoalaDigest,
+    caller_tag: KoalaDigest,
+    pub_inputs_digest: KoalaDigest,
+) -> Result<(), String> {
+    let circuit = compiled_caller_tag_auth_circuit();
+    let stmt = circuit.statement_envelope(&[target_contract, caller_tag, pub_inputs_digest])?;
+    verify_fip114_l2_cold(&circuit.verifier_id, proof_bytes, &stmt)?;
+    Ok(())
+}
+
 /// Extracts `proof_weight` from an `FTL2ST01` statement envelope BEFORE verification
 /// so `fort-vm` can meter deterministic proof-weight fuel upfront (`FIP-114` L2 / `FIP-100`).
 pub fn peek_l2_proof_weight(public_inputs: &[u8]) -> Option<u16> {

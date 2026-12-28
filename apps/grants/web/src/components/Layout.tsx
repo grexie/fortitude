@@ -3,6 +3,7 @@ import { Link, NavLink, useLocation } from "react-router-dom";
 import {
   ChevronDown,
   ExternalLink,
+  Fuel,
   KeyRound,
   LogOut,
   Menu,
@@ -29,6 +30,7 @@ interface LayoutProps {
   onChangeDaoContract: (addr: string) => void;
   snapshot: DaoStateSnapshot;
   wsStatus?: WsStreamStatus;
+  gasSponsored?: boolean;
   walletSession: HoneypotSession | null;
   myParticipant: ParticipantRecord | null;
   connecting: boolean;
@@ -56,6 +58,7 @@ export const Layout: React.FC<LayoutProps> = ({
   onChangeDaoContract,
   snapshot,
   wsStatus,
+  gasSponsored,
   walletSession,
   myParticipant,
   connecting,
@@ -143,6 +146,15 @@ export const Layout: React.FC<LayoutProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            {gasSponsored && (
+              <span
+                className="hidden items-center gap-1 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-2.5 py-1 text-[11.5px] font-semibold text-[#0F5132] md:inline-flex dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#56D39A]"
+                title="Layer 1 FIP-103 Gas Sponsorship active via Pool 4 — 0 FORT network fees"
+              >
+                <Fuel className="h-3.5 w-3.5" />
+                Gas Sponsored · 0 FORT
+              </span>
+            )}
             {/* Network Switcher */}
             <div className="relative">
               <button

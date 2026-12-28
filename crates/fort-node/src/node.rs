@@ -3511,16 +3511,37 @@ impl FortNode {
                             "FIP-101 vesting contracts are forbidden as FIP-115 custody targets"
                         ));
                     }
-                    let has_code = self
-                        .provider
-                        .get_account(&target)?
-                        .and_then(|a| a.code_hash)
-                        .is_some();
-                    if !has_code {
-                        return Err(anyhow!(
-                            "FIP-115 target_contract {} has no deployed code",
-                            target.to_bech32m()
-                        ));
+                    if fort_state::is_fip103_sponsor_registry(&target) {
+                        if !active_params.allow_fee_sponsorship {
+                            return Err(anyhow!(
+                                "FIP-103 sponsor registry is disabled at protocol v{}",
+                                active_params.protocol_version
+                            ));
+                        }
+                        if s.fee_sponsor.is_some() {
+                            return Err(anyhow!(
+                                "FIP-103 sponsor budget funding cannot itself be gas-sponsored"
+                            ));
+                        }
+                        if s.has_mode_b_deposit {
+                            return Err(anyhow!(
+                                "FIP-103 sponsor budget funding requires disclosed_value (not Mode B)"
+                            ));
+                        }
+                        fort_state::parse_fip103_sponsor_fund_payload(&s.payload)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    } else {
+                        let has_code = self
+                            .provider
+                            .get_account(&target)?
+                            .and_then(|a| a.code_hash)
+                            .is_some();
+                        if !has_code {
+                            return Err(anyhow!(
+                                "FIP-115 target_contract {} has no deployed code",
+                                target.to_bech32m()
+                            ));
+                        }
                     }
                 }
                 TxKind::Shielded(_) => {}
@@ -3611,6 +3632,26 @@ impl FortNode {
                     ));
                 }
                 if let Some(target_addr) = s.target_contract {
+                    if fort_state::is_fip103_sponsor_registry(&target_addr) {
+                        if !active_params.allow_fee_sponsorship {
+                            return Err(anyhow!(
+                                "FIP-103 sponsor registry is disabled at protocol v{}",
+                                active_params.protocol_version
+                            ));
+                        }
+                        if s.fee_sponsor.is_some() {
+                            return Err(anyhow!(
+                                "FIP-103 sponsor budget funding cannot itself be gas-sponsored"
+                            ));
+                        }
+                        if s.disclosed_value.unwrap_or(0) == 0 || s.has_mode_b_deposit {
+                            return Err(anyhow!(
+                                "FIP-103 sponsor budget funding requires positive disclosed_value"
+                            ));
+                        }
+                        fort_state::parse_fip103_sponsor_fund_payload(&s.payload)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
                     if active_params.allow_clone_and_creator_init {
                         let is_init_opcode =
                             s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR;
@@ -3636,20 +3677,33 @@ impl FortNode {
                         }
                     }
                 }
-                let is_mode_a = s.fee_sponsor.is_some()
+                let is_zero_note_sponsored = s.fee_sponsor.is_some()
                     && s.nullifiers.is_empty()
                     && s.output_commitments.is_empty();
+                let is_mode_a = is_zero_note_sponsored && s.caller_tag == [0u8; 32];
+                let is_mode_b0 = is_zero_note_sponsored && s.caller_tag != [0u8; 32];
                 if is_mode_a {
                     // `[ZK-01 / VM-AUD-01]` Mode A zero-note sponsored call has no user STARK proof,
                     // so `caller_tag` MUST be zero and it MUST NOT invoke creator-only `init` (`0x00000000`)!
-                    if s.caller_tag != [0u8; 32] {
-                        return Err(anyhow!(
-                            "FIP-103 Mode A zero-note sponsored call must use zero caller_tag"
-                        ));
-                    }
                     if s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR {
                         return Err(anyhow!(
                             "FIP-103 Mode A zero-note sponsored call cannot invoke creator init (0x00000000)"
+                        ));
+                    }
+                } else if is_mode_b0 {
+                    // Mode B0 zero-note authenticated `caller_tag` call carries a real 256-row KoalaBear
+                    // FRI STARK (`version: 4`), proving `caller_tag` ownership without spending notes.
+                    if !s.encrypted_notes.is_empty() {
+                        return Err(anyhow!(
+                            "FIP-103 Mode B0 zero-note sponsored call cannot include encrypted_notes"
+                        ));
+                    }
+                    if s.disclosed_value.is_some()
+                        || s.has_mode_b_deposit
+                        || s.attached_value_commitment != [0u8; 32]
+                    {
+                        return Err(anyhow!(
+                            "FIP-103 Mode B0 zero-note sponsored call cannot attach native value"
                         ));
                     }
                 }
@@ -4136,6 +4190,36 @@ impl FortNode {
                 "FIP-115 positive attached_value is disabled at protocol v{}",
                 active_params.protocol_version
             ));
+        }
+        if fort_state::is_fip103_sponsor_registry(&target) {
+            if !active_params.allow_fee_sponsorship {
+                return Err(anyhow!(
+                    "FIP-103 sponsor registry is disabled at protocol v{}",
+                    active_params.protocol_version
+                ));
+            }
+            if s.fee_sponsor.is_some() {
+                return Err(anyhow!(
+                    "FIP-103 sponsor budget funding cannot itself be gas-sponsored"
+                ));
+            }
+            if s.has_mode_b_deposit {
+                return Err(anyhow!(
+                    "FIP-103 sponsor budget funding requires disclosed_value"
+                ));
+            }
+            let parsed = fort_state::parse_fip103_sponsor_fund_payload(&s.payload)
+                .map_err(|e| anyhow!("{e}"))?;
+            let pq_fuel = self.vm.pq_fuel().shielded_proof_verify;
+            if pq_fuel.saturating_add(50_000) > tx.body.gas_limit {
+                return Err(anyhow!("FIP-103 sponsor fund preflight rejected: OutOfFuel"));
+            }
+            if let Some(prev) = self.provider.get_sponsor_budget(&parsed.sponsor_id)? {
+                prev.remaining_budget
+                    .checked_add(attached_value)
+                    .ok_or_else(|| anyhow!("FIP-103 sponsor remaining_budget overflow"))?;
+            }
+            return Ok(());
         }
         let contract_acct = self.provider.get_account(&target)?.unwrap_or_default();
         let code_hash = contract_acct.code_hash.ok_or_else(|| {
@@ -7088,5 +7172,356 @@ mod v051_audit_tests {
             err.to_string().contains("signer continuity violation"),
             "gap >= 2 must fail closed, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn fip103_mode_b0_and_sponsor_registry_end_to_end() {
+        use fort_crypto::{
+            compute_value_commitment, fip4_selector, random_bytes, EncryptedNote, PqKeypair,
+            ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
+            SHIELDED_CALLER_TAG_PROOF_VERSION,
+        };
+        use fort_state::{
+            encode_fip103_sponsor_fund_payload, fip103_sponsor_registry_address,
+            MemoryStateProvider,
+        };
+
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut cfg = NodeConfig::devnet_default().unwrap();
+        cfg.chain_id = 4314;
+        cfg.genesis_hash = crate::default_genesis_hash(4314);
+        cfg.validator_key = kp.clone();
+        cfg.trusted_validators = vec![kp.address()];
+        cfg.allow_shielded = true;
+        cfg.protocol_schedule = ProtocolSchedule {
+            base: ProtocolParams::v14_083_batch_throughput(),
+            upgrades: vec![],
+            local_upgrade_signal: None,
+        };
+        let provider: Arc<dyn StateProvider> = Arc::new(MemoryStateProvider::new());
+        let node = FortNode::new(cfg, provider.clone(), FortVm::with_defaults().unwrap());
+
+        // Install deterministic Maranaia 5-pool vesting + FortitudeGrantsDAO at genesis
+        const VESTING_WASM: &[u8] = include_bytes!("../../../contracts/TreasuryVesting.wasm");
+        const DAO_WASM: &[u8] = include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+        let auth_wallet = ShieldedWallet::generate().unwrap();
+        let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(4314);
+        let auth_tag = auth_wallet.derive_caller_tag(&dao_addr, None);
+        node.install_monetary_policy_genesis(
+            fort_state::treasury::DEFAULT_MARANAIA_VESTING_GENESIS_MS,
+            VESTING_WASM,
+            DAO_WASM,
+            auth_tag,
+        )
+        .await
+        .unwrap();
+
+        // Fund a treasury wallet with 100 FORT (shielded note) to fund our FIP-103 paymaster
+        let funder = ShieldedWallet::generate().unwrap();
+        let hundred_fort: u128 = 100 * 1_000_000_000_000_000_000u128;
+        let (seed_note, seed_enc) = EncryptedNote::seal(
+            &funder.payment_address(),
+            hundred_fort,
+            NATIVE_FORT_ASSET_ID,
+            b"sponsor-seed",
+        )
+        .unwrap();
+        let mut init_batch = fort_state::StateWriteBatch::default();
+        init_batch
+            .new_notes
+            .push((seed_note.commitment(), seed_enc));
+        provider.commit_batch(init_batch).unwrap();
+
+        // Paymaster keypair (ML-DSA-65)
+        let sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let sponsor_id = FeeSponsorAuth::derive_sponsor_id(&sponsor_kp.pubkey);
+        let deposit: u128 = 10 * 1_000_000_000_000_000_000u128; // 10 FORT
+        let max_fee_per_tx: u128 = 50_000_000_000_000_000u128; // 0.05 FORT
+        let max_spend_per_epoch: u128 = 5 * 1_000_000_000_000_000_000u128; // 5 FORT
+
+        // 1. Fund sponsor budget on-chain via Layer 1 FIP-103 Sponsor Registry precompile
+        let registry_addr = fip103_sponsor_registry_address();
+        let leaf_idx = provider.list_notes(0, 100).unwrap().last().unwrap().leaf_index;
+        let path = provider.note_merkle_path(leaf_idx).unwrap().unwrap();
+        let anchor_root = path.compute_root(&seed_note.commitment());
+        let gas_limit = 1_500_000u64;
+        let fee: u128 = 50_000_000_000_000u128; // 0.00005 FORT (> 1.5M fuel fixed fee floor)
+        let change = hundred_fort - deposit - fee;
+        let (out_chg, enc_chg) = EncryptedNote::seal(
+            &funder.payment_address(),
+            change,
+            NATIVE_FORT_ASSET_ID,
+            b"chg",
+        )
+        .unwrap();
+        let (out_dec, enc_dec) = EncryptedNote::seal_decoy().unwrap();
+        let (dummy_sw, nf1) = funder.dummy_spend().unwrap();
+        let nf0 = funder.nullifier_for(&seed_note);
+        let val_blind = random_bytes::<32>().unwrap();
+        let val_cm = compute_value_commitment(deposit, &val_blind);
+        let funder_tag = funder.derive_caller_tag(&registry_addr, None);
+        let fund_payload =
+            encode_fip103_sponsor_fund_payload(&sponsor_id, max_fee_per_tx, max_spend_per_epoch);
+        let fund_body = TxBody {
+            chain_id: 4314,
+            gas_limit,
+            gas_price: 1_000_000,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root,
+                nullifiers: vec![nf0, nf1],
+                output_commitments: vec![out_chg.commitment(), out_dec.commitment()],
+                encrypted_notes: vec![enc_chg, enc_dec],
+                attached_value_commitment: val_cm,
+                disclosed_value: Some(deposit),
+                has_mode_b_deposit: false,
+                fee,
+                caller_tag: funder_tag,
+                target_contract: Some(registry_addr),
+                deploy_salt: None,
+                payload: fund_payload,
+                fee_sponsor: None,
+            }),
+        };
+        let fund_pi = fund_body.shielded_public_inputs(node.genesis_hash()).unwrap();
+        let fund_proof = StarkShieldedEngine::prove(
+            &funder,
+            &[SpendWitness::real(seed_note, path), dummy_sw],
+            &[out_chg, out_dec],
+            deposit,
+            &val_blind,
+            None,
+            &fund_pi,
+        )
+        .unwrap();
+        let fund_env = TxEnvelope {
+            body: fund_body,
+            witness: TxWitness::Shielded(fund_proof),
+        };
+        let commit_bft_block = |ts_ms: u64| {
+            let node = node.clone();
+            let kp = kp.clone();
+            async move {
+                let staged = node
+                    .build_block_proposal(0, ts_ms, None, vec![])
+                    .await
+                    .unwrap();
+                let h = staged.block.header.height;
+                let vote = crate::BftVote::sign(
+                    4314,
+                    node.genesis_hash(),
+                    staged.block.header.protocol_version,
+                    h,
+                    0,
+                    crate::BftVoteType::Commit,
+                    staged.block.header.block_hash(),
+                    staged.block.header.timestamp_ms,
+                    staged.roots,
+                    staged.manifest_hash,
+                    None,
+                    &kp,
+                )
+                .unwrap();
+                let qc = crate::QuorumCertificate::from_votes(&[vote]).unwrap();
+                let blk = staged.block.clone();
+                node.commit_finalized_block(staged, qc).await.unwrap();
+                blk
+            }
+        };
+        let base_ts = fort_state::treasury::DEFAULT_MARANAIA_VESTING_GENESIS_MS + 60_000;
+
+        node.preflight_attached_value_call(&fund_env).await.unwrap();
+        node.submit_tx(fund_env).unwrap();
+        let blk1 = commit_bft_block(base_ts).await;
+        assert!(blk1.receipts[0].success, "sponsor funding tx must succeed: {:?}", blk1.receipts[0]);
+        let budget = provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap();
+        assert_eq!(budget.remaining_budget, deposit);
+        assert_eq!(budget.max_fee_per_tx, max_fee_per_tx);
+        assert_eq!(budget.max_spend_per_epoch, max_spend_per_epoch);
+
+        // 2. Brand-new 0-FORT / 0-note wallet calls FortitudeGrantsDAO::registerParticipant via Mode B0 (v4)!
+        let zero_balance_user = ShieldedWallet::generate().unwrap();
+        let user_tag = zero_balance_user.derive_caller_tag(&dao_addr, None);
+        let user_pay = zero_balance_user.payment_address();
+        let forts2_str = user_pay.to_forts2().unwrap();
+        // Extract raw 4-byte checksum matching _validateForts2
+        let mut checksum_hash_in = Vec::with_capacity(15 + 32 + 1184);
+        checksum_hash_in.extend_from_slice(b"fort:forts2:v1:");
+        checksum_hash_in.extend_from_slice(&user_pay.spend_pk);
+        checksum_hash_in.extend_from_slice(&user_pay.viewing_ek);
+        let cksum = &fort_crypto::sha3_256(&checksum_hash_in)[0..4];
+        assert!(forts2_str.starts_with("forts2:"));
+
+        let mut reg_payload = Vec::new();
+        reg_payload.extend_from_slice(&fip4_selector(
+            "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
+        ));
+        let handle = b"zero_fort_builder";
+        reg_payload.extend_from_slice(&(handle.len() as u16).to_le_bytes());
+        reg_payload.extend_from_slice(handle);
+        let uri = b"https://fortitude.grexie.com";
+        reg_payload.extend_from_slice(&(uri.len() as u16).to_le_bytes());
+        reg_payload.extend_from_slice(uri);
+        reg_payload.extend_from_slice(user_pay.display_id.as_bytes());
+        reg_payload.extend_from_slice(&user_pay.spend_pk);
+        reg_payload.extend_from_slice(&(user_pay.viewing_ek.len() as u16).to_le_bytes());
+        reg_payload.extend_from_slice(&user_pay.viewing_ek);
+        reg_payload.extend_from_slice(cksum);
+
+        let build_mode_b0_tx = |wallet: &ShieldedWallet,
+                                claimed_tag: [u8; 32],
+                                payload: Vec<u8>,
+                                nonce: u64,
+                                target_scope: Option<Address>|
+         -> TxEnvelope {
+            let mut body = TxBody {
+                chain_id: 4314,
+                gas_limit: 1_500_000,
+                gas_price: 1_000_000,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Shielded(ShieldedTxBody {
+                    anchor_root: [0u8; 32],
+                    nullifiers: vec![],
+                    output_commitments: vec![],
+                    encrypted_notes: vec![],
+                    attached_value_commitment: [0u8; 32],
+                    disclosed_value: None,
+                    has_mode_b_deposit: false,
+                    fee: 0,
+                    caller_tag: claimed_tag,
+                    target_contract: Some(dao_addr),
+                    deploy_salt: None,
+                    payload,
+                    fee_sponsor: None,
+                }),
+            };
+            let pi = body.shielded_public_inputs(node.genesis_hash()).unwrap();
+            let proof = StarkShieldedEngine::prove_caller_tag(wallet, None, &pi).unwrap();
+            assert_eq!(proof.version, SHIELDED_CALLER_TAG_PROOF_VERSION);
+            let unsigned = body.unsigned_sponsored_body_digest().unwrap();
+            let auth = FeeSponsorAuth::sign(
+                4314,
+                node.genesis_hash(),
+                fort_crypto::sha3_256(b"fort:grants:sponsor:v1:"),
+                nonce,
+                max_fee_per_tx,
+                node.latest_height() + 32,
+                target_scope,
+                &unsigned,
+                &sponsor_kp,
+            )
+            .unwrap();
+            if let TxKind::Shielded(ref mut s) = body.kind {
+                s.fee_sponsor = Some(auth);
+            }
+            TxEnvelope {
+                body,
+                witness: TxWitness::Shielded(proof),
+            }
+        };
+
+        let tx_ok = build_mode_b0_tx(
+            &zero_balance_user,
+            user_tag,
+            reg_payload.clone(),
+            1,
+            Some(dao_addr),
+        );
+        // Adversarial A: tampering payload after proving MUST fail!
+        let mut tampered_payload = tx_ok.clone();
+        if let TxKind::Shielded(ref mut s) = tampered_payload.body.kind {
+            s.payload.push(0xFF);
+            s.fee_sponsor = None;
+        }
+        let d_tamper = tampered_payload.body.unsigned_sponsored_body_digest().unwrap();
+        let auth_tamper = FeeSponsorAuth::sign(
+            4314,
+            node.genesis_hash(),
+            fort_crypto::sha3_256(b"fort:grants:sponsor:v1:"),
+            2,
+            max_fee_per_tx,
+            node.latest_height() + 32,
+            Some(dao_addr),
+            &d_tamper,
+            &sponsor_kp,
+        )
+        .unwrap();
+        if let TxKind::Shielded(ref mut s) = tampered_payload.body.kind {
+            s.fee_sponsor = Some(auth_tamper);
+        }
+        assert!(
+            node.submit_tx(tampered_payload).is_err(),
+            "Mode B0 proof must reject tampered payload"
+        );
+
+        // Adversarial B: wrong target_scope MUST fail!
+        let bad_scope = build_mode_b0_tx(
+            &zero_balance_user,
+            user_tag,
+            reg_payload.clone(),
+            3,
+            Some(Address([0xCC; 32])),
+        );
+        assert!(
+            node.submit_tx(bad_scope).is_err(),
+            "Mode B0 with mismatched target_scope must be rejected"
+        );
+
+        // Submit valid 0-FORT / 0-note Mode B0 registration!
+        node.submit_tx(tx_ok.clone()).unwrap();
+        let blk2 = commit_bft_block(base_ts + 2_000).await;
+        assert!(
+            blk2.receipts[0].success,
+            "0-FORT Mode B0 registerParticipant must succeed: {:?}",
+            blk2.receipts[0]
+        );
+        assert!(blk2.receipts[0].base_fee_burned > 0);
+        assert_eq!(blk2.receipts[0].priority_tip, 0);
+
+        let budget_after = provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap();
+        assert_eq!(
+            budget_after.remaining_budget,
+            deposit - blk2.receipts[0].base_fee_burned
+        );
+        assert!(provider.has_sponsor_nonce(&sponsor_id, 1).unwrap());
+        // Replay of nonce 1 MUST fail!
+        assert!(node.submit_tx(tx_ok).is_err());
+
+        // Verify on-chain DAO state recorded the exact authenticated non-zero caller_tag!
+        let mut lookup_call = Vec::with_capacity(36);
+        lookup_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
+        lookup_call.extend_from_slice(user_pay.display_id.as_bytes());
+        let view_res = node
+            .call_contract_readonly(dao_addr, [0u8; 32], lookup_call)
+            .await
+            .unwrap();
+        assert_eq!(view_res.as_slice(), user_tag.as_slice());
+
+        // 3. Reverting Mode B0 call (e.g. non-authority calling setReputation) MUST still debit sponsor & consume nonce!
+        let mut bad_auth_call = Vec::new();
+        bad_auth_call.extend_from_slice(&fip4_selector("setReputation(tag32,u16,u64,u16)"));
+        bad_auth_call.extend_from_slice(&user_tag);
+        bad_auth_call.extend_from_slice(&10000u16.to_le_bytes());
+        bad_auth_call.extend_from_slice(&1u64.to_le_bytes());
+        bad_auth_call.extend_from_slice(&10000u16.to_le_bytes());
+        let tx_revert = build_mode_b0_tx(
+            &zero_balance_user,
+            user_tag,
+            bad_auth_call,
+            4,
+            Some(dao_addr),
+        );
+        node.submit_tx(tx_revert).unwrap();
+        let blk3 = commit_bft_block(base_ts + 4_000).await;
+        assert!(!blk3.receipts[0].success, "unauthorized setReputation must revert");
+        assert!(blk3.receipts[0].base_fee_burned > 0);
+        let budget_after_rev = provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap();
+        assert_eq!(
+            budget_after_rev.remaining_budget,
+            budget_after.remaining_budget - blk3.receipts[0].base_fee_burned
+        );
+        assert!(provider.has_sponsor_nonce(&sponsor_id, 4).unwrap());
     }
 }

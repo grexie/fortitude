@@ -35,6 +35,14 @@ export const App: React.FC = () => {
   const [walletSession, setWalletSession] = useState<HoneypotSession | null>(
     () => honeypotWallet.session
   );
+  const [sponsorStatus, setSponsorStatus] = useState<{
+    enabled: boolean;
+    active: boolean;
+    chain_id: number;
+    dao_contract?: string;
+    sign_url?: string;
+    remaining_budget?: string;
+  } | null>(null);
   const [myCallerTag, setMyCallerTag] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [pendingLink, setPendingLink] = useState<{ uri: string; url: string } | null>(null);
@@ -63,6 +71,10 @@ export const App: React.FC = () => {
         setDaoContract(daoContracts[chainId] || NETWORKS[chainId].defaultDaoContract || "");
       }
     });
+    void fetch(`/api/sponsor/status?chain=${chainId}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => setSponsorStatus(data))
+      .catch(() => setSponsorStatus(null));
   }, [chainId]);
 
   const reloadState = useCallback(
@@ -226,6 +238,13 @@ export const App: React.FC = () => {
     if (!snapshot?.genesisHash) {
       throw new Error("Waiting for live Fortitude genesis_hash from RPC.");
     }
+    const canSponsor = Boolean(
+      sponsorStatus?.active &&
+        sponsorStatus.chain_id === chainId &&
+        sponsorStatus.sign_url &&
+        sponsorStatus.dao_contract &&
+        sponsorStatus.dao_contract.toLowerCase() === daoContract.toLowerCase()
+    );
     const txHash = await honeypotWallet.signAndSendContractCall({
       chainId,
       genesisHash: snapshot.genesisHash,
@@ -233,6 +252,8 @@ export const App: React.FC = () => {
       dataHex,
       attachedValueWei,
       gasLimit: 2_500_000,
+      sponsored: canSponsor,
+      sponsorUrl: canSponsor ? sponsorStatus?.sign_url : undefined,
     });
     window.setTimeout(() => void reloadState(), 1800);
     return txHash;
@@ -267,6 +288,11 @@ export const App: React.FC = () => {
         onChangeDaoContract={handleChangeDaoContract}
         snapshot={snapshot}
         wsStatus={wsStatus}
+        gasSponsored={Boolean(
+          sponsorStatus?.active &&
+            sponsorStatus.chain_id === chainId &&
+            sponsorStatus.dao_contract?.toLowerCase() === daoContract.toLowerCase()
+        )}
         walletSession={walletSession}
         myParticipant={myParticipant}
         connecting={connecting}

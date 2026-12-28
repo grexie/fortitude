@@ -546,3 +546,77 @@ impl GenesisInventory {
             .ok_or_else(|| anyhow::anyhow!("private sale exceeds remaining inventory"))
     }
 }
+
+/// Canonical `FIP-103` native Layer 1 Sponsor Registry precompile funding magic (`FORT103F`).
+pub const FIP103_SPONSOR_FUND_MAGIC: &[u8; 8] = b"FORT103F";
+/// Exact payload length for `FIP-103` sponsor budget funding:
+/// `FORT103F (8B) || sponsor_id (32B) || max_fee_per_tx (u128 LE, 16B) || max_spend_per_epoch (u128 LE, 16B)`.
+pub const FIP103_SPONSOR_FUND_PAYLOAD_LEN: usize = 8 + 32 + 16 + 16;
+
+/// Deterministic Layer 1 `FIP-103` native Sponsor Registry precompile address.
+/// Accepts STARK-proven shielded FORT deposits (`disclosed_value > 0`) to register or top up
+/// non-extractable on-chain `SponsorBudget` entries with 1-for-1 `FIP-104` supply conservation.
+pub fn fip103_sponsor_registry_address() -> fort_crypto::Address {
+    fort_crypto::Address(sha3_256(b"fort:fip103:sponsor-registry:v1:"))
+}
+
+/// Returns `true` iff `addr` is the canonical Layer 1 `FIP-103` native Sponsor Registry precompile.
+pub fn is_fip103_sponsor_registry(addr: &fort_crypto::Address) -> bool {
+    *addr == fip103_sponsor_registry_address()
+}
+
+/// Parsed payload for funding/configuring an on-chain `FIP-103` `SponsorBudget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedSponsorFundPayload {
+    pub sponsor_id: [u8; 32],
+    pub max_fee_per_tx: u128,
+    pub max_spend_per_epoch: u128,
+}
+
+/// Encodes a canonical 72-byte `FORT103F` sponsor budget funding payload.
+pub fn encode_fip103_sponsor_fund_payload(
+    sponsor_id: &[u8; 32],
+    max_fee_per_tx: u128,
+    max_spend_per_epoch: u128,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FIP103_SPONSOR_FUND_PAYLOAD_LEN);
+    out.extend_from_slice(FIP103_SPONSOR_FUND_MAGIC);
+    out.extend_from_slice(sponsor_id);
+    out.extend_from_slice(&max_fee_per_tx.to_le_bytes());
+    out.extend_from_slice(&max_spend_per_epoch.to_le_bytes());
+    out
+}
+
+/// Strictly parses and validates a 72-byte `FORT103F` sponsor budget funding payload.
+pub fn parse_fip103_sponsor_fund_payload(
+    payload: &[u8],
+) -> std::result::Result<ParsedSponsorFundPayload, String> {
+    if payload.len() != FIP103_SPONSOR_FUND_PAYLOAD_LEN {
+        return Err(format!(
+            "FIP-103 sponsor fund payload must be {} bytes, got {}",
+            FIP103_SPONSOR_FUND_PAYLOAD_LEN,
+            payload.len()
+        ));
+    }
+    if &payload[0..8] != FIP103_SPONSOR_FUND_MAGIC {
+        return Err("FIP-103 sponsor fund payload missing FORT103F magic".into());
+    }
+    let mut sponsor_id = [0u8; 32];
+    sponsor_id.copy_from_slice(&payload[8..40]);
+    if sponsor_id == [0u8; 32] {
+        return Err("FIP-103 sponsor_id cannot be all-zero".into());
+    }
+    let max_fee_per_tx = u128::from_le_bytes(payload[40..56].try_into().unwrap());
+    let max_spend_per_epoch = u128::from_le_bytes(payload[56..72].try_into().unwrap());
+    if max_fee_per_tx == 0 {
+        return Err("FIP-103 max_fee_per_tx must be positive".into());
+    }
+    if max_spend_per_epoch < max_fee_per_tx {
+        return Err("FIP-103 max_spend_per_epoch must be >= max_fee_per_tx".into());
+    }
+    Ok(ParsedSponsorFundPayload {
+        sponsor_id,
+        max_fee_per_tx,
+        max_spend_per_epoch,
+    })
+}

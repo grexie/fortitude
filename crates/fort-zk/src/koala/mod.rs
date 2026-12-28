@@ -55,11 +55,13 @@ pub use storage_seal::{
     MAX_KOALA_STORAGE_MERKLE_DEPTH, MAX_KOALA_STORAGE_SEAL_PROOF_BYTES,
 };
 pub use l2::{
-    build_l2_main_trace, build_l2_prep_trace, compile_l2_program, decode_l2_descriptor,
-    decode_l2_proof, decode_l2_statement_envelope, encode_l2_descriptor, encode_l2_proof,
+    build_l2_main_trace, build_l2_prep_trace, caller_tag_auth_l2_program, compile_l2_program,
+    compiled_caller_tag_auth_circuit, decode_l2_descriptor, decode_l2_proof,
+    decode_l2_statement_envelope, encode_l2_descriptor, encode_l2_proof,
     encode_l2_statement_envelope, l2_descriptor_verifier_id, l2_proof_weight,
-    peek_l2_proof_weight, prove_fip114_l2, verify_fip114_l2_cold, CompiledL2Circuit, DigestSrc,
-    FieldAluOp, Fip114L2Air, Fip114L2Descriptor, Fip114L2Witness, Fip114Op, Fip114Program,
+    peek_l2_proof_weight, prove_fip114_l2, prove_koala_caller_tag_auth, verify_fip114_l2_cold,
+    verify_koala_caller_tag_auth, CompiledL2Circuit, DigestSrc, FieldAluOp, Fip114L2Air,
+    Fip114L2Descriptor, Fip114L2Witness, Fip114Op, Fip114Program, CALLER_TAG_AUTH_PROGRAM_NAME,
     L2_CAP_ROOTS, L2_DESCRIPTOR_BYTES, L2_DESC_MAGIC, L2_PROOF_MAGIC, L2_STMT_MAGIC,
     MAX_L2_LOG_ROWS, MAX_L2_OPS, MAX_L2_PROOF_BYTES, MAX_L2_PUBLIC_BLOCKS, MAX_L2_REGS,
     MAX_L2_SPONGE_INPUTS, MAX_L2_VALS, MIN_L2_LOG_ROWS,

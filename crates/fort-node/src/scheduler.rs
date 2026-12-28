@@ -86,6 +86,11 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             }
             if let Some(target) = s.target_contract {
                 reads.insert(ResourceKey::DeploymentBarrier);
+                if fort_state::is_fip103_sponsor_registry(&target) {
+                    if let Ok(parsed) = fort_state::parse_fip103_sponsor_fund_payload(&s.payload) {
+                        writes.insert(ResourceKey::Sponsor(parsed.sponsor_id));
+                    }
+                }
                 // Protocol V12 creator-only `init` (0x00000000): always serialize reads/writes on
                 // `(Address::ZERO, pending_creator_init_key(target))` so two `init` calls (or an
                 // `init` + post-init call) with disjoint FIP-2930 access lists never race in the same wave.
@@ -747,27 +752,13 @@ pub fn parallel_pre_verify_with_seals(
                                 public_sender: None,
                             };
                         }
-                        // Zero-balance sponsored onboarding calls carry no shielded spend notes or attached value,
-                        // authenticated strictly by the independent sponsor ML-DSA-65 signature (FIP-103 Mode A).
-                        // [ZK-01 / VM-AUD-01] Mode A has no user STARK proof, so `caller_tag` MUST be zero
-                        // and Mode A MUST NOT invoke reserved Protocol V12 creator-only `init` (`0x00000000`)!
+                        // Zero-note sponsored calls (`nullifiers.is_empty() && output_commitments.is_empty()`):
+                        // - **Mode A (`caller_tag == [0u8; 32]`):** Unauthenticated onboarding call without user STARK,
+                        //   strictly forbidden from invoking reserved Protocol V12 creator-only `init` (`0x00000000`).
+                        // - **Mode B0 (`caller_tag != [0u8; 32]`):** Authenticated zero-note call carrying a real 256-row
+                        //   KoalaBear FRI STARK (`version: 4`) proving knowledge of `spend_key` for `caller_tag`,
+                        //   enabling 0-FORT wallets to interact with caller-authenticated contracts (e.g. Grants DAO).
                         if s.nullifiers.is_empty() && s.output_commitments.is_empty() {
-                            if s.caller_tag != [0u8; 32] {
-                                return PreVerifyOutcome {
-                                    valid: false,
-                                    reason: Some("FIP-103 Mode A zero-note sponsored call must use zero caller_tag".into()),
-                                    pq_fuel: pq_fuel.ml_dsa_65_verify,
-                                    public_sender: None,
-                                };
-                            }
-                            if s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR {
-                                return PreVerifyOutcome {
-                                    valid: false,
-                                    reason: Some("FIP-103 Mode A zero-note sponsored call cannot invoke creator init (0x00000000)".into()),
-                                    pq_fuel: pq_fuel.ml_dsa_65_verify,
-                                    public_sender: None,
-                                };
-                            }
                             if !s.encrypted_notes.is_empty() {
                                 return PreVerifyOutcome {
                                     valid: false,
@@ -776,7 +767,10 @@ pub fn parallel_pre_verify_with_seals(
                                     public_sender: None,
                                 };
                             }
-                            if s.disclosed_value.is_some() || s.attached_value_commitment != [0u8; 32] {
+                            if s.disclosed_value.is_some()
+                                || s.has_mode_b_deposit
+                                || s.attached_value_commitment != [0u8; 32]
+                            {
                                 return PreVerifyOutcome {
                                     valid: false,
                                     reason: Some("zero-note sponsored onboarding must not attach value".into()),
@@ -784,23 +778,83 @@ pub fn parallel_pre_verify_with_seals(
                                     public_sender: None,
                                 };
                             }
-                            if env.body.gas_limit <= pq_fuel.ml_dsa_65_verify {
+                            if s.caller_tag == [0u8; 32] {
+                                if s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR {
+                                    return PreVerifyOutcome {
+                                        valid: false,
+                                        reason: Some("FIP-103 Mode A zero-note sponsored call cannot invoke creator init (0x00000000)".into()),
+                                        pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                        public_sender: None,
+                                    };
+                                }
+                                if env.body.gas_limit <= pq_fuel.ml_dsa_65_verify {
+                                    return PreVerifyOutcome {
+                                        valid: false,
+                                        reason: Some(format!(
+                                            "gas_limit {} must exceed PQ verification fuel {}",
+                                            env.body.gas_limit, pq_fuel.ml_dsa_65_verify
+                                        )),
+                                        pq_fuel: pq_fuel.ml_dsa_65_verify,
+                                        public_sender: None,
+                                    };
+                                }
                                 return PreVerifyOutcome {
-                                    valid: false,
-                                    reason: Some(format!(
-                                        "gas_limit {} must exceed PQ verification fuel {}",
-                                        env.body.gas_limit, pq_fuel.ml_dsa_65_verify
-                                    )),
+                                    valid: true,
+                                    reason: None,
                                     pq_fuel: pq_fuel.ml_dsa_65_verify,
                                     public_sender: None,
                                 };
+                            } else {
+                                let mode_b0_pq_cost = pq_fuel
+                                    .shielded_proof_verify
+                                    .saturating_add(pq_fuel.ml_dsa_65_verify);
+                                if env.body.gas_limit <= mode_b0_pq_cost {
+                                    return PreVerifyOutcome {
+                                        valid: false,
+                                        reason: Some(format!(
+                                            "gas_limit {} must exceed Mode B0 PQ verification fuel {}",
+                                            env.body.gas_limit, mode_b0_pq_cost
+                                        )),
+                                        pq_fuel: mode_b0_pq_cost,
+                                        public_sender: None,
+                                    };
+                                }
+                                if proof.version != fort_crypto::SHIELDED_CALLER_TAG_PROOF_VERSION {
+                                    return PreVerifyOutcome {
+                                        valid: false,
+                                        reason: Some(
+                                            "FIP-103 zero-note sponsored call with non-zero caller_tag requires Mode B0 STARK proof (version 4)"
+                                                .into(),
+                                        ),
+                                        pq_fuel: mode_b0_pq_cost,
+                                        public_sender: None,
+                                    };
+                                }
+                                let Some(pub_inputs) =
+                                    env.body.shielded_public_inputs(expected_genesis_hash)
+                                else {
+                                    return PreVerifyOutcome {
+                                        valid: false,
+                                        reason: Some("missing shielded public inputs".into()),
+                                        pq_fuel: mode_b0_pq_cost,
+                                        public_sender: None,
+                                    };
+                                };
+                                let ok = verifier.verify_caller_tag(&pub_inputs, proof);
+                                return PreVerifyOutcome {
+                                    valid: ok,
+                                    reason: if ok {
+                                        None
+                                    } else {
+                                        Some(
+                                            "invalid FIP-103 Mode B0 caller_tag KoalaBear STARK proof"
+                                                .into(),
+                                        )
+                                    },
+                                    pq_fuel: mode_b0_pq_cost,
+                                    public_sender: None,
+                                };
                             }
-                            return PreVerifyOutcome {
-                                valid: true,
-                                reason: None,
-                                pq_fuel: pq_fuel.ml_dsa_65_verify,
-                                public_sender: None,
-                            };
                         }
                     }
                     let shielded_pq_cost = if s.fee_sponsor.is_some() {
@@ -1777,6 +1831,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 tx_idx,
                 block_height,
                 block_timestamp_ms,
+                allow_fee_sponsorship,
                 sponsor_epoch_blocks,
                 fixed_resource_fees,
                 env,
@@ -1928,6 +1983,7 @@ async fn execute_single_tx(
     tx_index: usize,
     block_height: u64,
     block_timestamp_ms: u64,
+    allow_fee_sponsorship: bool,
     sponsor_epoch_blocks: u64,
     fixed_resource_fees: bool,
     env: &TxEnvelope,
@@ -1996,6 +2052,7 @@ async fn execute_single_tx(
                 tx_hash,
                 block_height,
                 block_timestamp_ms,
+                allow_fee_sponsorship,
                 sponsor_epoch_blocks,
                 fixed_resource_fees,
                 env,
@@ -2184,6 +2241,7 @@ async fn execute_shielded_tx(
     tx_hash: [u8; 32],
     block_height: u64,
     block_timestamp_ms: u64,
+    allow_fee_sponsorship: bool,
     sponsor_epoch_blocks: u64,
     fixed_resource_fees: bool,
     env: &TxEnvelope,
@@ -2645,6 +2703,115 @@ async fn execute_shielded_tx(
             )
         }
     };
+
+    // Case 3a: Native Layer 1 `FIP-103` Sponsor Registry Precompile (`FORT103F`)
+    // Deposits STARK-proven shielded FORT (`disclosed_value > 0`) into a non-extractable on-chain
+    // `SponsorBudget` with strict 1-for-1 `FIP-104` supply conservation.
+    if fort_state::is_fip103_sponsor_registry(&contract_addr) {
+        if !allow_fee_sponsorship {
+            return failed_sponsored_or_shielded("Fip103SponsorRegistryInactive".into(), pq_fuel).into();
+        }
+        if s.fee_sponsor.is_some() {
+            return failed_sponsored_or_shielded("SponsorFundCannotBeSponsored".into(), pq_fuel).into();
+        }
+        let deposit = s.disclosed_value.unwrap_or(0);
+        if deposit == 0 || s.has_mode_b_deposit {
+            return failed_sponsored_or_shielded("SponsorFundRequiresDisclosedValue".into(), pq_fuel).into();
+        }
+        let parsed = match fort_state::parse_fip103_sponsor_fund_payload(&s.payload) {
+            Ok(p) => p,
+            Err(e) => {
+                return failed_sponsored_or_shielded(format!("InvalidSponsorFundPayload: {e}"), pq_fuel).into();
+            }
+        };
+        let total_fuel = pq_fuel.saturating_add(50_000);
+        if total_fuel > env.body.gas_limit {
+            return failed_sponsored_or_shielded("OutOfFuel".into(), env.body.gas_limit).into();
+        }
+        let existing_budget = match snapshot.get_sponsor_budget(&parsed.sponsor_id) {
+            Ok(b) => b,
+            Err(e) => return failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel).into(),
+        };
+        let existing_admin = match snapshot.get_storage(&contract_addr, &parsed.sponsor_id) {
+            Ok(a) => a,
+            Err(e) => return failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel).into(),
+        };
+        let mut batch = StateWriteBatch::default();
+        let next_budget = match existing_budget {
+            Some(prev) => {
+                let Some(next_rem) = prev.remaining_budget.checked_add(deposit) else {
+                    return failed_sponsored_or_shielded("SponsorBudgetOverflow".into(), total_fuel).into();
+                };
+                let is_admin = existing_admin
+                    .as_deref()
+                    .map(|a| a == s.caller_tag.as_slice())
+                    .unwrap_or(false);
+                fort_state::SponsorBudget {
+                    sponsor_id: parsed.sponsor_id,
+                    remaining_budget: next_rem,
+                    max_fee_per_tx: if is_admin { parsed.max_fee_per_tx } else { prev.max_fee_per_tx },
+                    max_spend_per_epoch: if is_admin {
+                        parsed.max_spend_per_epoch
+                    } else {
+                        prev.max_spend_per_epoch
+                    },
+                    epoch_spent: prev.epoch_spent,
+                }
+            }
+            None => {
+                batch
+                    .storage
+                    .insert((contract_addr, parsed.sponsor_id.to_vec()), Some(s.caller_tag.to_vec()));
+                fort_state::SponsorBudget {
+                    sponsor_id: parsed.sponsor_id,
+                    remaining_budget: deposit,
+                    max_fee_per_tx: parsed.max_fee_per_tx,
+                    max_spend_per_epoch: parsed.max_spend_per_epoch,
+                    epoch_spent: 0,
+                }
+            }
+        };
+        batch.nullifiers.extend(s.nullifiers.iter().copied());
+        for (cm, enc) in s.output_commitments.iter().zip(s.encrypted_notes.iter()) {
+            batch.new_notes.push((*cm, enc.clone()));
+        }
+        batch.sponsor_updates.insert(parsed.sponsor_id, next_budget.clone());
+        let burned = if fixed_resource_fees {
+            min_fee_needed.min(s.fee)
+        } else {
+            base_fee.saturating_mul(total_fuel as u128).min(s.fee)
+        };
+        let tip = s.fee.saturating_sub(burned);
+        let mut ev = Vec::with_capacity(8 + 32 + 16 + 16);
+        ev.extend_from_slice(b"FORT103F");
+        ev.extend_from_slice(&parsed.sponsor_id);
+        ev.extend_from_slice(&deposit.to_le_bytes());
+        ev.extend_from_slice(&next_budget.remaining_budget.to_le_bytes());
+        return ExecutedTx {
+            outcome: SingleTxOutcome {
+                tx_index,
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: true,
+                    status: "Success".into(),
+                    fuel_consumed: total_fuel,
+                    gas_paid: s.fee,
+                    base_fee_burned: burned,
+                    priority_tip: tip,
+                    deployed_contract: None,
+                    events: vec![ev],
+                    output: next_budget.remaining_budget.to_le_bytes().to_vec(),
+                },
+                write_batch: Some(batch),
+                hotspot_target: Some(contract_addr),
+            },
+            contract_burned: 0,
+            custody_credit: 0,
+            custody_debit: 0,
+        };
+    }
 
     let contract_acct = match snapshot.get_account(&contract_addr) {
         Ok(a) => a,

@@ -11,7 +11,8 @@ pub mod webauthn_prf;
 mod payment_address;
 
 pub use fort_zk::koala::{
-    compile_l2_program, compute_koala_storage_merkle_root, compute_koala_storage_seal_sample,
+    caller_tag_auth_l2_program, compile_l2_program, compiled_caller_tag_auth_circuit,
+    compute_koala_storage_merkle_root, compute_koala_storage_seal_sample,
     custody_transform_verifier_id, decode_custody_transform_proof, decode_koala_storage_seal_proof,
     decode_l2_descriptor, decode_l2_proof, decode_l2_statement_envelope,
     derive_custody_transform_public, detect_cpu_simd, encode_custody_transform_proof,
@@ -21,14 +22,15 @@ pub use fort_zk::koala::{
     koala_empty_note_tree_root_bytes, koala_empty_subtree_hashes, koala_leaf_verifier_id,
     koala_merkle_hash_bytes32_strict, koala_storage_seal_verifier_id, l2_descriptor_verifier_id,
     l2_proof_weight, peek_l2_proof_weight, prove_custody_transform, prove_fip114_l2,
-    prove_koala_storage_seal, try_koala_compute_custody_note_commitment_bytes,
-    validate_custody_transform_witness, verify_custody_transform, verify_fip114_l2_cold,
-    verify_host_stark, verify_host_stark_with_l2, verify_koala_storage_merkle_proof,
-    verify_koala_storage_seal, verify_koala_storage_seal_openings, CompiledL2Circuit, CpuSimdInfo,
-    CustodyNoteWitness, CustodyTransformAir, CustodyTransformPublic, CustodyTransformWitness,
-    CustodyUserOutputWitness, DigestSrc, FieldAluOp, Fip114L2Descriptor, Fip114L2Witness,
-    Fip114Op, Fip114Program, KoalaPublic, KoalaStorageMerkleProof, KoalaStorageSealAir,
-    KoalaStorageSealPublicInputs, KoalaStorageSealSampleOpening, KoalaStorageSealSampleWitness,
+    prove_koala_caller_tag_auth, prove_koala_storage_seal,
+    try_koala_compute_custody_note_commitment_bytes, validate_custody_transform_witness,
+    verify_custody_transform, verify_fip114_l2_cold, verify_host_stark, verify_host_stark_with_l2,
+    verify_koala_caller_tag_auth, verify_koala_storage_merkle_proof, verify_koala_storage_seal,
+    verify_koala_storage_seal_openings, CompiledL2Circuit, CpuSimdInfo, CustodyNoteWitness,
+    CustodyTransformAir, CustodyTransformPublic, CustodyTransformWitness, CustodyUserOutputWitness,
+    DigestSrc, FieldAluOp, Fip114L2Descriptor, Fip114L2Witness, Fip114Op, Fip114Program,
+    KoalaPublic, KoalaStorageMerkleProof, KoalaStorageSealAir, KoalaStorageSealPublicInputs,
+    KoalaStorageSealSampleOpening, KoalaStorageSealSampleWitness, CALLER_TAG_AUTH_PROGRAM_NAME,
     CUSTODY_PROOF_MAGIC, CUSTODY_PUB_N, DOM_CUSTODY_NOTE, DOM_FRC2634_CONSUME_NF, DOM_FRC2634_NF,
     DOM_FRC2634_PERMIT, DOM_FRC2634_SPEND, DOM_FRC2634_SPENDER, DOM_FRC3455_ENTRY,
     DOM_FRC3455_MINT_NF, DOM_FRC3455_NF, DOM_FRC34_CTX, DOM_FRC34_ENTRY, DOM_FRC34_KV,
@@ -70,7 +72,8 @@ pub use privacy::{
     EncryptedNote, NoteMerklePath, NoteScanner, ShieldedNote, ShieldedPaymentAddress,
     ShieldedProof, ShieldedProofVerifier, ShieldedPublicInputs, ShieldedWallet, SpendWitness,
     StarkShieldedEngine, CANONICAL_MIN_OUTPUTS, CANONICAL_SHIELDED_INPUTS,
-    FIXED_NOTE_PLAINTEXT_LEN, NATIVE_FORT_ASSET_ID, SHIELDED_STARK_PROOF_VERSION,
+    FIXED_NOTE_PLAINTEXT_LEN, NATIVE_FORT_ASSET_ID, SHIELDED_CALLER_TAG_PROOF_VERSION,
+    SHIELDED_STARK_PROOF_VERSION,
 };
 
 /// Canonical FIP-1967 reserved proxy storage slot keys (NIST FIPS 202 `SHA3-256`,

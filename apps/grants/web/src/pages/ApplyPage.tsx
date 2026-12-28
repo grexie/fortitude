@@ -101,7 +101,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
         specHashHex: specDigest,
         requestedAmountWei: amountWei,
         upfrontBps: effectiveUpfrontBps,
-        cliffDurationMs: BigInt(Math.max(0, cliffDays)) * DAY_MS,
+        cliffDurationMs: poolId === 4 ? 0n : BigInt(Math.max(0, cliffDays)) * DAY_MS,
         vestingDurationMs: BigInt(Math.max(0, vestingDays)) * DAY_MS,
         milestoneCount: poolId === 4 ? 1 : milestoneCount,
         sponsoredContract: poolId === 4 ? sponsoredContract : undefined,
@@ -258,10 +258,10 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
             <div className="space-y-3 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-3.5 dark:border-[#20242C] dark:bg-[#0E1015]">
               <div className="flex items-center justify-between">
                 <h3 className="text-[12.5px] font-semibold text-[#111113] dark:text-white">
-                  4. {poolId === 4 ? "Sponsorship Validity Window" : "Per-Grant Vesting Terms"}
+                  4. {poolId === 4 ? "Sponsorship Cap & Validity Window" : "Per-Grant Vesting Terms"}
                 </h3>
                 <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                  claimGrantVested()
+                  {poolId === 4 ? "FIP-103 · 0d cliff" : "claimGrantVested()"}
                 </span>
               </div>
 
@@ -390,7 +390,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
           <div className="fs-card overflow-hidden">
             <div className="fs-card-header">
               <h3 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-                Live Grant Vesting Preview
+                {poolId === 4 ? "Sponsorship Allowance Preview" : "Live Grant Vesting Preview"}
               </h3>
               <span className="fs-badge-value tabular-nums">
                 {formatFort(amountWei, 2)} FORT
@@ -439,10 +439,11 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
               ) : (
                 <div className="space-y-2 text-[12.5px] leading-relaxed text-[#4B5563] dark:text-[#9CA3AF]">
                   <p>
-                    Pool 4 Sponsored Transaction grants do not pay transferable FORT to a wallet.
-                    Upon approval, <strong>{formatFort(amountWei, 2)} FORT</strong> is earmarked
-                    strictly from already-vested Pool 4 liquidity so Honeypot and community wallets
-                    can sponsor zero-FORT calls targeting your contract.
+                    Pool 4 Sponsored Transaction grants have <strong>0d cliff</strong> and activate
+                    immediately upon ratification. They do not pay transferable FORT to a wallet:
+                    <strong> {formatFort(amountWei, 2)} FORT</strong> is earmarked strictly from
+                    already-vested Pool 4 liquidity for <strong>{vestingDays} days</strong> so
+                    Honeypot and paymasters can sponsor zero-FORT calls targeting your contract.
                   </p>
                   <p className="font-mono text-[12px] text-[#198754] dark:text-[#56D39A]">
                     At FIP-100 fixed rates (0.0000001 FORT / simple call), {formatFort(amountWei, 0)}{" "}

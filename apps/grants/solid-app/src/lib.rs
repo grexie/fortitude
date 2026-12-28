@@ -10,6 +10,7 @@
 //!    directly by users inside Honeypot (`https://honeypot.grexie.com`).
 
 mod http_client;
+mod sponsor;
 
 use serde_json::{json, Value};
 use wasi::http::types::{
@@ -40,8 +41,20 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
             None => (raw_path.as_str(), ""),
         };
 
+        let origin_hdr = request
+            .headers()
+            .get(&"origin".to_string())
+            .first()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .map(|s| s.trim().to_string());
+        let cors_origin = allowed_sponsor_cors_origin(origin_hdr.as_deref());
+
         if matches!(method, Method::Options) {
-            send_bytes(response_out, 204, "text/plain", "no-store", b"", false);
+            if path.starts_with("/api/sponsor/") {
+                send_bytes_with_cors(response_out, 204, "text/plain", "no-store", b"", false, cors_origin);
+            } else {
+                send_bytes(response_out, 204, "text/plain", "no-store", b"", false);
+            }
             return;
         }
 
@@ -104,6 +117,57 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
             return;
         }
 
+        if path == "/api/sponsor/status" {
+            let is_head = matches!(method, Method::Head);
+            if !matches!(method, Method::Get | Method::Head) {
+                send_json_with_cors(
+                    response_out,
+                    405,
+                    "no-store",
+                    &json!({ "ok": false, "error": "method not allowed" }),
+                    false,
+                    cors_origin,
+                );
+                return;
+            }
+            let chain_id = resolve_chain_id(query);
+            let (st, val) = sponsor::handle_sponsor_status(chain_id);
+            send_json_with_cors(response_out, st, "no-store", &val, is_head, cors_origin);
+            return;
+        }
+
+        if path == "/api/sponsor/sign" {
+            if !matches!(method, Method::Post) {
+                send_json_with_cors(
+                    response_out,
+                    405,
+                    "no-store",
+                    &json!({ "ok": false, "error": "method not allowed" }),
+                    false,
+                    cors_origin,
+                );
+                return;
+            }
+            let req_body = match read_incoming_body(&request, MAX_REQ_BODY_BYTES) {
+                Ok(b) => b,
+                Err(e) => {
+                    send_json_with_cors(
+                        response_out,
+                        413,
+                        "no-store",
+                        &json!({ "ok": false, "error": e }),
+                        false,
+                        cors_origin,
+                    );
+                    return;
+                }
+            };
+            let client_ip = extract_client_ip(&request);
+            let (st, val) = sponsor::handle_sponsor_sign(&req_body, &client_ip);
+            send_json_with_cors(response_out, st, "no-store", &val, false, cors_origin);
+            return;
+        }
+
         if path.starts_with("/rpc/") || path == "/rpc" {
             handle_rpc_proxy(&method, path, query, &request, response_out);
             return;
@@ -131,7 +195,7 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
     }
 }
 
-fn env_contract(primary: &str, fallback: &str) -> String {
+pub(crate) fn env_contract(primary: &str, fallback: &str) -> String {
     std::env::var(primary)
         .ok()
         .or_else(|| std::env::var(fallback).ok())
@@ -158,7 +222,7 @@ fn resolve_chain_id(query: &str) -> u64 {
     }
 }
 
-fn rpc_upstreams_for_chain(chain_id: u64) -> Vec<String> {
+pub(crate) fn rpc_upstreams_for_chain(chain_id: u64) -> Vec<String> {
     let mut urls = Vec::new();
     let env_primary = if chain_id == 4134 {
         std::env::var("FORT_RPC_4134_URL").ok()
@@ -530,6 +594,78 @@ fn security_headers(headers: &Fields, content_type: &str, cache_control: &str, b
         &"permissions-policy".to_string(),
         &[b"camera=(), microphone=(), geolocation=()".to_vec()],
     );
+}
+
+fn allowed_sponsor_cors_origin(origin: Option<&str>) -> Option<&'static str> {
+    match origin {
+        Some("https://honeypot.grexie.com") => Some("https://honeypot.grexie.com"),
+        Some("https://grants.fortitude.grexie.com") => Some("https://grants.fortitude.grexie.com"),
+        _ => None,
+    }
+}
+
+fn extract_client_ip(request: &IncomingRequest) -> String {
+    let hdrs = request.headers();
+    for name in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+        if let Some(raw) = hdrs.get(&name.to_string()).first() {
+            if let Ok(s) = std::str::from_utf8(raw) {
+                let first = s.split(',').next().unwrap_or("").trim();
+                if !first.is_empty() {
+                    return first.to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+fn send_json_with_cors(
+    out: ResponseOutparam,
+    status: u16,
+    cache_control: &str,
+    value: &Value,
+    is_head: bool,
+    cors_origin: Option<&'static str>,
+) {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    send_bytes_with_cors(
+        out,
+        status,
+        "application/json; charset=utf-8",
+        cache_control,
+        &bytes,
+        is_head,
+        cors_origin,
+    );
+}
+
+fn send_bytes_with_cors(
+    out: ResponseOutparam,
+    status: u16,
+    content_type: &str,
+    cache_control: &str,
+    body: &[u8],
+    is_head: bool,
+    cors_origin: Option<&'static str>,
+) {
+    let headers = Fields::new();
+    security_headers(&headers, content_type, cache_control, body.len());
+    if let Some(origin) = cors_origin {
+        let _ = headers.set(
+            &"access-control-allow-origin".to_string(),
+            &[origin.as_bytes().to_vec()],
+        );
+        let _ = headers.set(
+            &"access-control-allow-methods".to_string(),
+            &[b"GET, POST, OPTIONS".to_vec()],
+        );
+        let _ = headers.set(
+            &"access-control-allow-headers".to_string(),
+            &[b"Content-Type".to_vec()],
+        );
+        let _ = headers.set(&"vary".to_string(), &[b"Origin".to_vec()]);
+    }
+    write_response(out, status, headers, body, is_head);
 }
 
 fn send_json(
