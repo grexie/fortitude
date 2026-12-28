@@ -92,6 +92,18 @@ def http_json(
         raise RuntimeError(f"HTTP {e.code} {method} {url}: {err_body}") from e
 
 
+def poll_any_rpc(rpcs: List[str], path: str, timeout: float = 10.0, retries: int = 3) -> Any:
+    last_err: Optional[Exception] = None
+    for _ in range(retries):
+        for base in rpcs:
+            try:
+                return http_json(f"{base}{path}", timeout=timeout)
+            except Exception as e:
+                last_err = e
+        time.sleep(0.5)
+    raise RuntimeError(f"All RPCs failed for {path}: {last_err}")
+
+
 def get_controller_cidr() -> str:
     try:
         with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=5) as resp:
@@ -1268,10 +1280,10 @@ def main():
             if sampler_state["hard_cap_triggered"] or estimate_spend_usd(time.time()) >= BUDGET_HARD_CAP_USD:
                 raise RuntimeError(f"Aborted cleanly at ${BUDGET_HARD_CAP_USD:.2f} hard budget cap")
             sampler_state["phase"] = tname
-            pre_pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
+            pre_pr = poll_any_rpc(val_rpcs, "/prover/status", timeout=10.0)
             pre_seals = int(pre_pr.get("total_seals_verified", 0))
             pre_w = int(pre_pr.get("total_proof_weight_verified", 0))
-            pre_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
+            pre_h = int(poll_any_rpc(val_rpcs, "/status", timeout=10.0)["height"])
             t0 = time.time()
 
             # Schedule exact paced submission timestamps for every batch across active workers
@@ -1290,7 +1302,7 @@ def main():
             def tier_finality_observer():
                 while not stop_tier_obs[0]:
                     try:
-                        pnow = http_json(f"{val_rpcs[0]}/prover/status", timeout=3)
+                        pnow = poll_any_rpc(val_rpcs[:4], "/prover/status", timeout=4.0, retries=1)
                         cur_s = int(pnow.get("total_seals_verified", 0))
                         now_f = time.time()
                         delta = cur_s - obs_state["seen_seals"]
@@ -1330,12 +1342,15 @@ def main():
                 fin_txs = 0
                 fin_s = submit_s
                 while time.time() < fin_deadline:
-                    pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
-                    fin_seals = int(pr.get("total_seals_verified", 0)) - pre_seals
-                    fin_txs = int(pr.get("total_proof_weight_verified", 0)) - pre_w
-                    fin_s = time.time() - t0
-                    if fin_seals >= expected_seals:
-                        break
+                    try:
+                        pr = poll_any_rpc(val_rpcs[:4], "/prover/status", timeout=8.0, retries=1)
+                        fin_seals = int(pr.get("total_seals_verified", 0)) - pre_seals
+                        fin_txs = int(pr.get("total_proof_weight_verified", 0)) - pre_w
+                        fin_s = time.time() - t0
+                        if fin_seals >= expected_seals:
+                            break
+                    except Exception:
+                        pass
                     time.sleep(0.25)
             finally:
                 time.sleep(0.3)
@@ -1343,7 +1358,7 @@ def main():
                 obs_t.join(timeout=3)
                 with lag_lock:
                     pending_submit_ts.clear()
-            post_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
+            post_h = int(poll_any_rpc(val_rpcs, "/status", timeout=10.0)["height"])
             tier_row = {
                 "tier": tname,
                 "offered_tps": round(tps_per_w * len(active_prover_urls), 1),

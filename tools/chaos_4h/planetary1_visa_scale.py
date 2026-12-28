@@ -88,6 +88,18 @@ def http_json(
         raise RuntimeError(f"HTTP {e.code} {method} {url}: {err_body}") from e
 
 
+def poll_any_rpc(rpcs: List[str], path: str, timeout: float = 10.0, retries: int = 3) -> Any:
+    last_err: Optional[Exception] = None
+    for _ in range(retries):
+        for base in rpcs:
+            try:
+                return http_json(f"{base}{path}", timeout=timeout)
+            except Exception as e:
+                last_err = e
+        time.sleep(0.5)
+    raise RuntimeError(f"All RPCs failed for {path}: {last_err}")
+
+
 def get_controller_cidr() -> str:
     try:
         with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=5) as resp:
@@ -953,12 +965,15 @@ def main():
                 fin_seals = fin_txs = 0
                 fin_s = submit_s
                 while time.time() < fin_deadline:
-                    pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
-                    fin_seals = int(pr.get("total_seals_verified", 0)) - pre_seals
-                    fin_txs = int(pr.get("total_proof_weight_verified", 0)) - pre_w
-                    fin_s = time.time() - t0
-                    if fin_seals >= expected_seals:
-                        break
+                    try:
+                        pr = poll_any_rpc(val_rpcs, "/prover/status", timeout=8.0, retries=1)
+                        fin_seals = int(pr.get("total_seals_verified", 0)) - pre_seals
+                        fin_txs = int(pr.get("total_proof_weight_verified", 0)) - pre_w
+                        fin_s = time.time() - t0
+                        if fin_seals >= expected_seals:
+                            break
+                    except Exception:
+                        pass
                     time.sleep(0.15)
             finally:
                 time.sleep(0.25)
