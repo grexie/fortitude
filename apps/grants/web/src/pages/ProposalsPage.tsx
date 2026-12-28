@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   Award,
+  Ban,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -11,6 +12,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Wallet,
+  X,
 } from "lucide-react";
 import {
   DAO_POOLS,
@@ -23,6 +25,7 @@ import {
 import { formatFort, shortHex } from "../codec/fip4";
 import {
   encodeCastVoteCalldata,
+  encodeRevokeGrantCalldata,
   encodeSimpleProposalActionCalldata,
   isGrantAuthorityCaller,
 } from "../api/daoClient";
@@ -52,6 +55,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [txResult, setTxResult] = useState<{ label: string; hash: string } | null>(null);
   const [txError, setTxError] = useState<string | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<GrantProposal | null>(null);
+  const [revokeAsFraud, setRevokeAsFraud] = useState<boolean>(false);
 
   const filtered = useMemo(() => {
     const q = textQuery.trim().toLowerCase();
@@ -683,6 +688,20 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             {selected.milestoneCount}
                           </button>
                         )}
+                        {isAuthority && (
+                          <button
+                            type="button"
+                            disabled={!walletSession || Boolean(busyAction)}
+                            onClick={() => {
+                              setRevokeAsFraud(false);
+                              setRevokeTarget(selected);
+                            }}
+                            className="fs-btn-danger"
+                          >
+                            <Ban className="h-3.5 w-3.5" />
+                            Revoke &amp; Clawback
+                          </button>
+                        )}
                       </>
                     )}
                   </div>
@@ -692,6 +711,145 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
           )}
         </div>
       </div>
+
+      {/* Admin Revoke & Clawback Confirmation Modal */}
+      {revokeTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="revoke-grant-title"
+          onClick={() => {
+            if (!busyAction) setRevokeTarget(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-[#E5E5E0] bg-white shadow-xl dark:border-[#262932] dark:bg-[#15171C]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 text-[#DC3545] dark:text-[#F87171]" />
+                <h2
+                  id="revoke-grant-title"
+                  className="text-[14.5px] font-semibold text-[#111113] dark:text-white"
+                >
+                  Revoke Grant &amp; Clawback
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRevokeTarget(null)}
+                disabled={Boolean(busyAction)}
+                className="rounded-md p-1 text-[#71717A] transition-colors hover:bg-[#F7F7F5] hover:text-[#111113] dark:hover:bg-[#1E2129] dark:hover:text-white"
+                aria-label="Close confirmation"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5">
+              <p className="text-[12.5px] leading-relaxed text-[#52525B] dark:text-[#A1A1AA]">
+                This will permanently revoke Proposal{" "}
+                <strong className="font-mono text-[#111113] dark:text-white">
+                  #{revokeTarget.id}
+                </strong>{" "}
+                and return all remaining unvested/unspent funds back to{" "}
+                <strong className="text-[#111113] dark:text-white">
+                  Pool {revokeTarget.poolId}
+                </strong>
+                .
+              </p>
+
+              <div className="space-y-2 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-3 text-[12px] dark:border-[#20242C] dark:bg-[#0E1015]">
+                <div className="font-semibold text-[#111113] dark:text-white">
+                  {revokeTarget.title}
+                </div>
+                <div className="flex items-center justify-between text-[#71717A] dark:text-[#8B949E]">
+                  <span>Recipient</span>
+                  <span className="font-mono text-[#111113] dark:text-[#EAECEF]">
+                    {revokeTarget.applicantHandle || shortHex(revokeTarget.recipient, 10, 6)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[#71717A] dark:text-[#8B949E]">
+                  <span>Remaining to claw back</span>
+                  <span className="font-mono font-semibold text-[#111113] dark:text-[#EAECEF]">
+                    {(() => {
+                      const sc =
+                        revokeTarget.poolId === 4
+                          ? snapshot.sponsoredContracts.find(
+                              (entry) =>
+                                entry.proposalId === revokeTarget.id ||
+                                (revokeTarget.sponsoredContract &&
+                                  entry.targetContract.toLowerCase() ===
+                                    revokeTarget.sponsoredContract.toLowerCase())
+                            )
+                          : undefined;
+                      const cap = sc?.approvedAllocation ?? revokeTarget.requestedAmount;
+                      const used = sc?.spentAmount ?? revokeTarget.claimedAmount;
+                      const rem = cap > used ? cap - used : 0n;
+                      return `${formatFort(rem, 2)} FORT`;
+                    })()}
+                  </span>
+                </div>
+              </div>
+
+              <label
+                className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 transition-colors ${
+                  revokeAsFraud
+                    ? "border-[#F5C2C7] bg-[#FEF2F2] dark:border-[#5C2029] dark:bg-[#2A1216]"
+                    : "border-[#E5E5E0] bg-white hover:bg-[#FAFAF8] dark:border-[#262932] dark:bg-[#15171C] dark:hover:bg-[#191C23]"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={revokeAsFraud}
+                  onChange={(e) => setRevokeAsFraud(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[#DC3545]"
+                />
+                <span className="space-y-0.5 text-[12px]">
+                  <span className="block font-semibold text-[#111113] dark:text-white">
+                    Specify as fraud (permanent fraud slash)
+                  </span>
+                  <span className="block leading-relaxed text-[#71717A] dark:text-[#9CA3AF]">
+                    Permanently zeroes the recipient&apos;s grant delivery reputation (
+                    <code className="font-mono">R_grant</code>) and voting standing on-chain.
+                    Leave unchecked for a standard non-fraud revocation and clawback.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
+              <button
+                type="button"
+                onClick={() => setRevokeTarget(null)}
+                disabled={Boolean(busyAction)}
+                className="fs-btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!walletSession || Boolean(busyAction)}
+                onClick={() => {
+                  const target = revokeTarget;
+                  const fraud = revokeAsFraud;
+                  setRevokeTarget(null);
+                  void runAction(
+                    fraud ? "Revoke Grant (Fraud Slash)" : "Revoke & Clawback Grant",
+                    encodeRevokeGrantCalldata(target.id, fraud)
+                  );
+                }}
+                className="fs-btn-danger"
+              >
+                <Ban className="h-3.5 w-3.5" />
+                {revokeAsFraud ? "Confirm Fraud Revoke & Slash" : "Confirm Revoke & Clawback"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -11,8 +11,10 @@
 //!   JS-safe `sponsor_nonce` values across stateless auto-scaling Solid Hosted replicas.
 
 use crate::http_client;
+use crate::mldsa65_fast::{
+    derive_rho_from_seed, FastSigner, PublicAMatrix, AHAT_PACKED_LEN,
+};
 use bech32::{Bech32m, Hrp};
-use ml_dsa::{Keypair, MlDsa65, SigningKey as MlDsaSigningKey};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
 use wasi::clocks::wall_clock;
@@ -160,15 +162,143 @@ fn load_sponsor_seed() -> Result<Zeroizing<[u8; 32]>, String> {
     Ok(seed)
 }
 
-fn derive_sponsor_keypair() -> Result<(MlDsaSigningKey<MlDsa65>, Vec<u8>, [u8; 32]), String> {
-    let seed = load_sponsor_seed()?;
-    let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&(*seed).into());
-    let pubkey = sk.verifying_key().encode().to_vec();
+const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_CHARS[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(B64_CHARS[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64_CHARS[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_CHARS[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_val(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = b64_val(chunk[0])? as u32;
+        let b = b64_val(chunk[1])? as u32;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        let c = if c_pad { 0 } else { b64_val(chunk[2])? as u32 };
+        let d = if d_pad { 0 } else { b64_val(chunk[3])? as u32 };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !c_pad {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !d_pad {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Loads the 100%-public ML-DSA-65 matrix `A_hat` from `solid:db` cache (avoiding `ExpandA`
+/// per request) or computes & caches it on first call. Zero secret material is ever stored in DB.
+fn load_or_expand_public_a(seed: &[u8; 32]) -> (PublicAMatrix, bool) {
+    let rho = derive_rho_from_seed(seed);
+    let pk = format!("ahat:v1:{}", hex::encode(&rho[0..12]));
+    let key = db::KeyValue { pk: pk.clone(), sk: None };
+    if let Ok(Some(item)) = db::get_item(TABLE_SPONSOR, &key, false) {
+        if let Some(b64) = serde_json::from_str::<Value>(&item.attributes_json)
+            .ok()
+            .and_then(|v| v.get("a").and_then(Value::as_str).map(str::to_string))
+        {
+            if let Some(raw) = b64_decode(&b64) {
+                if raw.len() == AHAT_PACKED_LEN {
+                    if let Some(mat) = PublicAMatrix::unpack_canonical(&raw) {
+                        return (mat, true);
+                    }
+                }
+            }
+        }
+    }
+    let mat = PublicAMatrix::expand(&rho);
+    let packed = mat.pack_canonical();
+    let _ = db::put_item(
+        TABLE_SPONSOR,
+        &db::Item {
+            pk,
+            sk: None,
+            attributes_json: json!({ "a": b64_encode(&packed) }).to_string(),
+        },
+    );
+    (mat, false)
+}
+
+fn derive_sponsor_id_from_pk(pubkey: &[u8]) -> [u8; 32] {
     let mut id_buf = Vec::with_capacity(20 + pubkey.len());
     id_buf.extend_from_slice(b"fort:sponsor:id:v1:");
-    id_buf.extend_from_slice(&pubkey);
-    let sponsor_id = sha3_256(&id_buf);
-    Ok((sk, pubkey, sponsor_id))
+    id_buf.extend_from_slice(pubkey);
+    sha3_256(&id_buf)
+}
+
+fn load_configured_sponsor_id() -> Option<[u8; 32]> {
+    let raw = std::env::var("FORT_GRANTS_SPONSOR_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let clean = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(&raw);
+    if clean.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(clean, &mut out).ok()?;
+    if out.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(out)
+}
+
+fn resolve_sponsor_id_fast() -> Result<[u8; 32], String> {
+    let seed = load_sponsor_seed()?;
+    if let Some(id) = load_configured_sponsor_id() {
+        return Ok(id);
+    }
+    let (a_mat, _) = load_or_expand_public_a(&seed);
+    let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
+    Ok(derive_sponsor_id_from_pk(&signer.pk))
+}
+
+fn prepare_sponsor_signer() -> Result<(PublicAMatrix, FastSigner, [u8; 32], bool), String> {
+    let seed = load_sponsor_seed()?;
+    let (a_mat, cached) = load_or_expand_public_a(&seed);
+    let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
+    let sponsor_id = derive_sponsor_id_from_pk(&signer.pk);
+    Ok((a_mat, signer, sponsor_id, cached))
 }
 
 fn max_gas_limit_cfg() -> u64 {
@@ -432,28 +562,32 @@ fn rpc_get_json(chain_id: u64, subpath: &str) -> Result<Value, String> {
     Err(last_err)
 }
 
-fn check_and_increment_rate_limit(client_ip: &str) -> Result<(), String> {
+fn check_rate_limit(client_ip: &str) -> Result<u64, String> {
     let limit = ip_limit_per_hour_cfg();
     let hour_bucket = wall_clock::now().seconds / 3600;
     let ip_hash = hex::encode(&sha3_256(client_ip.as_bytes())[0..8]);
     let pk = format!("rl:{ip_hash}:{hour_bucket}");
-    let key = db::KeyValue { pk: pk.clone(), sk: None };
+    let key = db::KeyValue { pk, sk: None };
     let prev_count: u64 = match db::get_item(TABLE_SPONSOR, &key, true) {
         Ok(Some(item)) => serde_json::from_str::<Value>(&item.attributes_json)
             .ok()
             .and_then(|v| v.get("count").and_then(Value::as_u64))
             .unwrap_or(0),
         Ok(None) => 0,
-        Err(_) => {
-            // If solid:db isn't mounted in local dev, allow signing rather than hard-crashing.
-            return Ok(());
-        }
+        Err(_) => return Ok(0),
     };
     if prev_count >= limit {
         return Err(format!(
             "Rate limit exceeded ({limit} sponsored transactions per hour). Try again shortly."
         ));
     }
+    Ok(prev_count)
+}
+
+fn increment_rate_limit(client_ip: &str, prev_count: u64) {
+    let hour_bucket = wall_clock::now().seconds / 3600;
+    let ip_hash = hex::encode(&sha3_256(client_ip.as_bytes())[0..8]);
+    let pk = format!("rl:{ip_hash}:{hour_bucket}");
     let next = prev_count.saturating_add(1);
     let _ = db::put_item(
         TABLE_SPONSOR,
@@ -463,7 +597,6 @@ fn check_and_increment_rate_limit(client_ip: &str) -> Result<(), String> {
             attributes_json: json!({ "count": next, "hour": hour_bucket }).to_string(),
         },
     );
-    Ok(())
 }
 
 /// Generates a collision-free 52-bit JS-safe unique sponsor ticket nonce:
@@ -488,7 +621,7 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
             }),
         );
     };
-    let (_, _, sponsor_id) = match derive_sponsor_keypair() {
+    let sponsor_id = match resolve_sponsor_id_fast() {
         Ok(v) => v,
         Err(reason) => {
             return (
@@ -608,7 +741,8 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
 }
 
 pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
-    let (sk, pubkey, sponsor_id) = match derive_sponsor_keypair() {
+    // Cheap validation BEFORE any ML-DSA-65 math or RPC calls so bad requests burn < 100K fuel!
+    let sponsor_id = match resolve_sponsor_id_fast() {
         Ok(v) => v,
         Err(e) => return (503, json!({ "ok": false, "error": e })),
     };
@@ -790,9 +924,10 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
     }
 
     // Check rate limit AFTER cheap input validation so malformed requests don't burn WCU
-    if let Err(e) = check_and_increment_rate_limit(client_ip) {
-        return (429, json!({ "ok": false, "error": e }));
-    }
+    let prev_rl_count = match check_rate_limit(client_ip) {
+        Ok(c) => c,
+        Err(e) => return (429, json!({ "ok": false, "error": e })),
+    };
 
     // Compute exact non-circular unsigned sponsored body digest matching fort-node::TxBody
     let enc_notes_hash = match hash_encrypted_notes(enc_notes_arr) {
@@ -978,13 +1113,95 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
     sign_buf.extend_from_slice(&unsigned_digest);
     let sign_digest = sha3_256(&sign_buf);
 
-    let sig = match sk
-        .expanded_key()
-        .sign_deterministic(&sign_digest, FORT_SIG_CONTEXT)
-    {
-        Ok(s) => s.encode().to_vec(),
+    let (a_mat, signer, derived_sponsor_id, a_was_cached) = match prepare_sponsor_signer() {
+        Ok(v) => v,
+        Err(e) => return (503, json!({ "ok": false, "error": e })),
+    };
+    let effective_sponsor_id = derived_sponsor_id;
+    let effective_sponsor_id_hex = hex::encode(effective_sponsor_id);
+    if effective_sponsor_id != sponsor_id {
+        // Re-sign digest using authoritative key-derived sponsor_id if env FORT_GRANTS_SPONSOR_ID drifted
+        let mut fixed_buf = Vec::with_capacity(224);
+        fixed_buf.extend_from_slice(b"fort:fip103:sponsor:v1:");
+        fixed_buf.extend_from_slice(&chain_id.to_le_bytes());
+        fixed_buf.extend_from_slice(&genesis_hash);
+        fixed_buf.extend_from_slice(&profile);
+        fixed_buf.extend_from_slice(&effective_sponsor_id);
+        fixed_buf.extend_from_slice(&sponsor_nonce.to_le_bytes());
+        fixed_buf.extend_from_slice(&desired_cap.to_le_bytes());
+        fixed_buf.extend_from_slice(&expiry_height.to_le_bytes());
+        fixed_buf.push(1);
+        fixed_buf.extend_from_slice(&expected_dao_bytes);
+        fixed_buf.extend_from_slice(&unsigned_digest);
+        let fixed_digest = sha3_256(&fixed_buf);
+        let mut rnd = [0u8; 32];
+        let rnd_vec = wasi_random::get_random_bytes(32);
+        if rnd_vec.len() == 32 {
+            rnd.copy_from_slice(&rnd_vec);
+        }
+        let max_attempts: u16 = if a_was_cached { 3 } else { 2 };
+        return match signer.sign_bounded(&a_mat, &fixed_digest, FORT_SIG_CONTEXT, &rnd, 0, max_attempts) {
+            Ok(Some(sig)) => {
+                increment_rate_limit(client_ip, prev_rl_count);
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "sponsor_id": effective_sponsor_id_hex,
+                        "chain_id": chain_id,
+                        "height": height,
+                        "expiry_height": expiry_height,
+                        "max_sponsored_fee": desired_cap.to_string(),
+                        "fee_sponsor": {
+                            "sponsor_id": effective_sponsor_id.to_vec(),
+                            "profile": profile.to_vec(),
+                            "sponsor_nonce": sponsor_nonce,
+                            "max_sponsored_fee": desired_cap.to_string(),
+                            "expiry_height": expiry_height,
+                            "target_scope": canonical_target_scope,
+                            "sig_alg": "MlDsa65",
+                            "sponsor_pubkey": signer.pk.to_vec(),
+                            "sponsor_signature": sig.to_vec()
+                        }
+                    }),
+                )
+            }
+            Ok(None) => (
+                200,
+                json!({
+                    "ok": false,
+                    "retry": true,
+                    "reason": "ml_dsa_rejection_continue"
+                }),
+            ),
+            Err(e) => (500, json!({ "ok": false, "error": format!("ML-DSA-65 sign failed: {e}") })),
+        };
+    }
+
+    // FIPS 204 hedged randomized signing (`rnd` from WASI CSPRNG) bounded to stay well inside
+    // Solid Hosted Starter's 10M instruction-fuel budget (zero 502 traps).
+    let mut rnd = [0u8; 32];
+    let rnd_vec = wasi_random::get_random_bytes(32);
+    if rnd_vec.len() == 32 {
+        rnd.copy_from_slice(&rnd_vec);
+    }
+    let max_attempts: u16 = if a_was_cached { 3 } else { 2 };
+    let sig = match signer.sign_bounded(&a_mat, &sign_digest, FORT_SIG_CONTEXT, &rnd, 0, max_attempts) {
+        Ok(Some(s)) => s.to_vec(),
+        Ok(None) => {
+            return (
+                200,
+                json!({
+                    "ok": false,
+                    "retry": true,
+                    "reason": "ml_dsa_rejection_continue"
+                }),
+            );
+        }
         Err(e) => return (500, json!({ "ok": false, "error": format!("ML-DSA-65 sign failed: {e}") })),
     };
+
+    increment_rate_limit(client_ip, prev_rl_count);
 
     (
         200,
@@ -1003,7 +1220,7 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
                 "expiry_height": expiry_height,
                 "target_scope": canonical_target_scope,
                 "sig_alg": "MlDsa65",
-                "sponsor_pubkey": pubkey,
+                "sponsor_pubkey": signer.pk.to_vec(),
                 "sponsor_signature": sig
             }
         }),

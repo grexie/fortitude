@@ -10,6 +10,7 @@
 //!    directly by users inside Honeypot (`https://honeypot.grexie.com`).
 
 mod http_client;
+mod mldsa65_fast;
 mod sponsor;
 
 use serde_json::{json, Value};
