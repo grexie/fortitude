@@ -1194,6 +1194,10 @@ pub struct Block {
     /// produced by a permissionless Proof Network worker (`FIP-100` / `FIP-110`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_seal: Option<fort_crypto::KoalaBatchSeal>,
+    /// Optional Protocol V14+ (`v0.8.3`) multiple compact `BLAKE3-256` KoalaBear recursive outer batch seals
+    /// (up to 4× `Batch1024` = 4,096 shielded transactions per block). Mutually exclusive with `batch_seal`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_seals: Vec<fort_crypto::KoalaBatchSeal>,
     /// Optional Protocol V10+ (`v0.6.0`) BFT Commit Quorum Certificate finalizing this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bft_qc: Option<crate::bft::QuorumCertificate>,
@@ -1201,6 +1205,21 @@ pub struct Block {
     /// by `header.evidence_root`, triggering deterministic validator exclusion at `height + 1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub equivocation_evidence: Vec<crate::bft::EquivocationEvidence>,
+}
+
+impl Block {
+    /// Returns all attached `KoalaBatchSeal`s in canonical order, rejecting non-canonical blocks
+    /// that populate both `batch_seal` and `batch_seals` simultaneously.
+    pub fn all_batch_seals(&self) -> anyhow::Result<Vec<&fort_crypto::KoalaBatchSeal>> {
+        if self.batch_seal.is_some() && !self.batch_seals.is_empty() {
+            anyhow::bail!("block cannot populate both batch_seal and batch_seals simultaneously");
+        }
+        if let Some(ref s) = self.batch_seal {
+            Ok(vec![s])
+        } else {
+            Ok(self.batch_seals.iter().collect())
+        }
+    }
 }
 
 pub fn compute_list_root(hashes: &[[u8; 32]]) -> [u8; 32] {

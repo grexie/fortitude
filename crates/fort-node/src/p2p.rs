@@ -837,6 +837,9 @@ pub enum P2pMessage {
     Tx {
         tx: crate::types::TxEnvelope,
     },
+    /// Protocol V14+ compact Proof Network `SealedBatch` (`N` stripped shielded `TxBody` payloads
+    /// covered by one `~163 KiB` cold-verifiable `KoalaBatchSeal`).
+    SealedBatch(crate::prover_network::SealedBatch),
     /// BIP-152-style compact block gossip & missing-tx pull.
     CompactBlock(CompactBlockAnnouncement),
     GetBlockTxn {

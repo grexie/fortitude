@@ -25,9 +25,10 @@ pub use overlay::{
     AccessScope, BlockOverlay, FrameCustodySavepoint, StateSnapshot, TxOverlay, TxOverlayCommit,
 };
 pub use provider::{
-    ArchivedEpochSnapshot, BftLockState, ChainMeta, FullStateSnapshot, MemoryStateProvider,
-    SponsorBudget, SqliteStateProvider, StateFuelSchedule, StateProvider, StateRoots,
-    StateWriteBatch, SupplyState, DEFAULT_NOTE_TREE_EPOCH_CAPACITY, MAX_RETAINED_NOTE_ROOTS,
+    ArchivedEpochSnapshot, BftLockState, ChainMeta, FullStateSnapshot, HistoricalStateView,
+    MemoryStateProvider, SponsorBudget, SqliteStateProvider, StateFuelSchedule, StateProvider,
+    StateRoots, StateWriteBatch, SupplyState, DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
+    MAX_RETAINED_NOTE_ROOTS,
 };
 pub use trie::{
     compute_accounts_root, compute_hash_set_root, compute_kv_merkle_root,

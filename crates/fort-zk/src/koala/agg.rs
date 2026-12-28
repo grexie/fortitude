@@ -1969,6 +1969,142 @@ fn prove_outer_seal(
 /// binding `context_hash` and the winning worker's `prover_payout` commitment inside the seal.
 ///
 /// The aggregator sees ONLY public wallet leaf proofs and public statements — zero private traces!
+enum CachedStages {
+    Small {
+        st1: PreparedL1Bin,
+        sto: PreparedOuterSeal,
+        descriptor_bytes: Vec<u8>,
+    },
+    Large {
+        st1: PreparedL1Quat,
+        st2: PreparedL2Quat,
+        st3: PreparedL3Bin,
+        sto: PreparedOuterSeal,
+        descriptor_bytes: Vec<u8>,
+    },
+}
+
+fn cached_stages_map() -> &'static Mutex<HashMap<(u32, u32), Arc<CachedStages>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u32, u32), Arc<CachedStages>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_or_build_stages(
+    chain_id: u32,
+    shape: BatchTreeShape,
+    sample_raw: Option<(&[u8], [F; PUB_N])>,
+) -> Result<Arc<CachedStages>> {
+    let key = (chain_id, shape.batch_size() as u32);
+    if let Some(cached) = cached_stages_map().lock().unwrap().get(&key).cloned() {
+        return Ok(cached);
+    }
+    let owned_sample: (Vec<u8>, [F; PUB_N]);
+    let (raw_leaf, pvs) = match sample_raw {
+        Some(s) => s,
+        None => {
+            let (raw, pub_in) = make_bench_leaf_pair(1, false)?;
+            owned_sample = (raw, pub_in.to_felts());
+            (owned_sample.0.as_slice(), owned_sample.1)
+        }
+    };
+    let decode_one = || -> Result<(LeafProof, [F; PUB_N])> {
+        let lp = decode_koala_leaf_proof(raw_leaf)
+            .map_err(|e| anyhow::anyhow!("decode sample leaf: {e}"))?;
+        Ok((lp, pvs))
+    };
+    let n = shape.batch_size();
+    let built = match shape {
+        BatchTreeShape::Compact2 | BatchTreeShape::Standard16 => {
+            let dummy_leaves: Vec<(LeafProof, [F; PUB_N])> = (0..n)
+                .map(|_| decode_one())
+                .collect::<Result<Vec<_>>>()?;
+            let st1 = prepare_l1_bin(chain_id, n, &dummy_leaves[0].0)?;
+            let (pf1, stmt1) = prove_l1_bin(&st1, chain_id, &dummy_leaves)?;
+            let sto = prepare_outer_seal(
+                chain_id,
+                n,
+                &st1.cfg,
+                &st1.verifier,
+                &pf1,
+                &stmt1,
+                1,
+                n,
+            )?;
+            let descriptor_bytes = encode_koala_descriptor(chain_id, n as u32, &sto.verifier)?;
+            Arc::new(CachedStages::Small {
+                st1,
+                sto,
+                descriptor_bytes,
+            })
+        }
+        BatchTreeShape::Batch256 | BatchTreeShape::Batch1024 => {
+            let dummy_l1: Vec<(LeafProof, [F; PUB_N])> = (0..16)
+                .map(|_| decode_one())
+                .collect::<Result<Vec<_>>>()?;
+            let st1 = prepare_l1_quat(chain_id, &dummy_l1[0].0)?;
+            let (pf1, stmt1) = prove_l1_quat(&st1, chain_id, &dummy_l1)?;
+            let st2 = prepare_l2_quat(&st1.cfg, &st1.verifier, &pf1, &stmt1)?;
+            let l1_p_refs = vec![&pf1; 8];
+            let l1_s_refs = vec![stmt1.as_slice(); 8];
+            let (pf2, stmt2) =
+                prove_l2_quat(&st2, &st1.cfg, &st1.verifier, &l1_p_refs, &l1_s_refs)?;
+            let (l3_arity, num_l3) = match shape {
+                BatchTreeShape::Batch256 => (2usize, 1usize),
+                BatchTreeShape::Batch1024 => (4usize, 2usize),
+                _ => unreachable!(),
+            };
+            let st3 = prepare_l3_bin(&st2.cfg, &st2.verifier, &pf2, &stmt2, l3_arity)?;
+            let l2_p_refs = vec![&pf2; l3_arity];
+            let l2_s_refs = vec![stmt2.as_slice(); l3_arity];
+            let (pf3, stmt3) =
+                prove_l3_bin(&st3, &st2.cfg, &st2.verifier, &l2_p_refs, &l2_s_refs)?;
+            let sto = prepare_outer_seal(
+                chain_id,
+                n,
+                &st3.cfg,
+                &st3.verifier,
+                &pf3,
+                &stmt3,
+                num_l3,
+                st3.span,
+            )?;
+            let descriptor_bytes = encode_koala_descriptor(chain_id, n as u32, &sto.verifier)?;
+            Arc::new(CachedStages::Large {
+                st1,
+                st2,
+                st3,
+                sto,
+                descriptor_bytes,
+            })
+        }
+    };
+    let mut map = cached_stages_map().lock().unwrap();
+    Ok(map.entry(key).or_insert_with(|| built.clone()).clone())
+}
+
+/// Returns the deterministic canonical `FTDESC01` verifier descriptor bytes for `(chain_id, shape)`,
+/// cached in RAM across all subsequent verifications and aggregations.
+pub fn canonical_koala_descriptor(chain_id: u32, shape: BatchTreeShape) -> Result<Vec<u8>> {
+    ensure!(
+        chain_id < KOALABEAR_MODULUS,
+        "chain_id {chain_id} >= KOALABEAR_MODULUS {KOALABEAR_MODULUS}"
+    );
+    let stages = get_or_build_stages(chain_id, shape, None)?;
+    Ok(match stages.as_ref() {
+        CachedStages::Small {
+            descriptor_bytes, ..
+        }
+        | CachedStages::Large {
+            descriptor_bytes, ..
+        } => descriptor_bytes.clone(),
+    })
+}
+
+/// Aggregates `shape.batch_size()` real shielded wallet leaf proofs into a single compact
+/// `BLAKE3-256` outer `KoalaBatchSeal` + canonical `FTDESC01` verifier descriptor (`<= 4,096 B`).
+///
+/// Uses cached stage provers and Rayon shard parallelism across leaf verification, L1, L2, and L3
+/// so multi-core AVX-512/NEON prover workers saturate every physical core cleanly.
 pub fn aggregate_koala_batch(
     chain_id: u32,
     shape: BatchTreeShape,
@@ -1976,6 +2112,8 @@ pub fn aggregate_koala_batch(
     context_hash: [u8; 32],
     prover_payout: [u8; 32],
 ) -> Result<(KoalaBatchSeal, Vec<u8>)> {
+    use rayon::prelude::*;
+
     ensure!(
         chain_id < KOALABEAR_MODULUS,
         "chain_id {chain_id} >= KOALABEAR_MODULUS {KOALABEAR_MODULUS}"
@@ -1987,92 +2125,104 @@ pub fn aggregate_koala_batch(
         leaves.len()
     );
 
-    let mut decoded_leaves: Vec<(LeafProof, [F; PUB_N])> = Vec::with_capacity(n);
-    let (leaf_cfg, _, _, _) = make_leaf_config([0u8; 32]);
     let air = FortV05KoalaAir;
     let prep_vk = koala_leaf_preprocessed_vk();
-    for (i, (raw, pub_in)) in leaves.iter().enumerate() {
-        ensure!(
-            pub_in.nf0 != pub_in.nf1,
-            "leaf {i} has duplicate nullifiers (nf0 == nf1)"
-        );
-        let lp = decode_koala_leaf_proof(raw)
-            .map_err(|e| anyhow::anyhow!("leaf {i} decode failed: {e}"))?;
-        let pvs = pub_in.to_felts();
-        p3_uni_stark::verify_with_preprocessed(&leaf_cfg, &air, &lp, &pvs, Some(prep_vk))
-            .map_err(|e| anyhow::anyhow!("leaf {i} verification failed: {e:?}"))?;
-        decoded_leaves.push((lp, pvs));
-    }
+    let decoded_leaves: Vec<(LeafProof, [F; PUB_N])> = leaves
+        .par_iter()
+        .enumerate()
+        .map(|(i, (raw, pub_in))| -> Result<(LeafProof, [F; PUB_N])> {
+            ensure!(
+                pub_in.nf0 != pub_in.nf1,
+                "leaf {i} has duplicate nullifiers (nf0 == nf1)"
+            );
+            let lp = decode_koala_leaf_proof(raw)
+                .map_err(|e| anyhow::anyhow!("leaf {i} decode failed: {e}"))?;
+            let pvs = pub_in.to_felts();
+            let (leaf_cfg, _, _, _) = make_leaf_config([0u8; 32]);
+            p3_uni_stark::verify_with_preprocessed(&leaf_cfg, &air, &lp, &pvs, Some(prep_vk))
+                .map_err(|e| anyhow::anyhow!("leaf {i} verification failed: {e:?}"))?;
+            Ok((lp, pvs))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-    let (bridge_cfg, bridge_verifier, bridge_proofs, bridge_stmts, bridge_span) = match shape {
-        BatchTreeShape::Compact2 | BatchTreeShape::Standard16 => {
-            let st1 = prepare_l1_bin(chain_id, n, &decoded_leaves[0].0)?;
-            let (pf1, stmt1) = prove_l1_bin(&st1, chain_id, &decoded_leaves)?;
-            (st1.cfg, st1.verifier, vec![pf1], vec![stmt1], n)
+    let stages = get_or_build_stages(chain_id, shape, Some((leaves[0].0, decoded_leaves[0].1)))?;
+
+    let (proofo, root_val, descriptor_bytes) = match stages.as_ref() {
+        CachedStages::Small {
+            st1,
+            sto,
+            descriptor_bytes,
+        } => {
+            let (pf1, stmt1) = prove_l1_bin(st1, chain_id, &decoded_leaves)?;
+            let bp_refs = vec![&pf1];
+            let bs_refs = vec![stmt1.as_slice()];
+            let (proofo, root_val) = prove_outer_seal(
+                sto,
+                &st1.cfg,
+                &st1.verifier,
+                &bp_refs,
+                &bs_refs,
+                context_hash,
+                prover_payout,
+            )?;
+            (proofo, root_val, descriptor_bytes.clone())
         }
-        BatchTreeShape::Batch256 | BatchTreeShape::Batch1024 => {
-            let st1 = prepare_l1_quat(chain_id, &decoded_leaves[0].0)?;
-            let mut l1_pfs = Vec::with_capacity(n / 16);
-            let mut l1_sts = Vec::with_capacity(n / 16);
-            for chunk in decoded_leaves.chunks_exact(16) {
-                let (pf, st) = prove_l1_quat(&st1, chain_id, chunk)?;
-                l1_pfs.push(pf);
-                l1_sts.push(st);
-            }
-            let st2 = prepare_l2_quat(&st1.cfg, &st1.verifier, &l1_pfs[0], &l1_sts[0])?;
+        CachedStages::Large {
+            st1,
+            st2,
+            st3,
+            sto,
+            descriptor_bytes,
+        } => {
+            let l1_results: Vec<_> = decoded_leaves
+                .par_chunks_exact(16)
+                .map(|chunk| prove_l1_quat(st1, chain_id, chunk))
+                .collect::<Result<Vec<_>>>()?;
+            let (l1_pfs, l1_sts): (Vec<_>, Vec<_>) = l1_results.into_iter().unzip();
+
             let num_l2 = l1_pfs.len() / 8;
-            let mut l2_pfs = Vec::with_capacity(num_l2);
-            let mut l2_sts = Vec::with_capacity(num_l2);
-            for g in 0..num_l2 {
-                let p_refs: Vec<_> = (0..8).map(|j| &l1_pfs[g * 8 + j]).collect();
-                let s_refs: Vec<_> = (0..8).map(|j| l1_sts[g * 8 + j].as_slice()).collect();
-                let (pf, st) = prove_l2_quat(&st2, &st1.cfg, &st1.verifier, &p_refs, &s_refs)?;
-                l2_pfs.push(pf);
-                l2_sts.push(st);
-            }
+            let l2_results: Vec<_> = (0..num_l2)
+                .into_par_iter()
+                .map(|g| {
+                    let p_refs: Vec<_> = (0..8).map(|j| &l1_pfs[g * 8 + j]).collect();
+                    let s_refs: Vec<_> = (0..8).map(|j| l1_sts[g * 8 + j].as_slice()).collect();
+                    prove_l2_quat(st2, &st1.cfg, &st1.verifier, &p_refs, &s_refs)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (l2_pfs, l2_sts): (Vec<_>, Vec<_>) = l2_results.into_iter().unzip();
+
             let (l3_arity, num_l3) = match shape {
                 BatchTreeShape::Batch256 => (2usize, 1usize),
                 BatchTreeShape::Batch1024 => (4usize, 2usize),
                 _ => unreachable!(),
             };
-            let st3 = prepare_l3_bin(&st2.cfg, &st2.verifier, &l2_pfs[0], &l2_sts[0], l3_arity)?;
-            let mut l3_pfs = Vec::with_capacity(num_l3);
-            let mut l3_sts = Vec::with_capacity(num_l3);
-            for g in 0..num_l3 {
-                let p_refs: Vec<_> = (0..l3_arity).map(|j| &l2_pfs[g * l3_arity + j]).collect();
-                let s_refs: Vec<_> = (0..l3_arity).map(|j| l2_sts[g * l3_arity + j].as_slice()).collect();
-                let (pf, st) = prove_l3_bin(&st3, &st2.cfg, &st2.verifier, &p_refs, &s_refs)?;
-                l3_pfs.push(pf);
-                l3_sts.push(st);
-            }
-            let span = st3.span;
-            (st3.cfg, st3.verifier, l3_pfs, l3_sts, span)
+            let l3_results: Vec<_> = (0..num_l3)
+                .into_par_iter()
+                .map(|g| {
+                    let p_refs: Vec<_> = (0..l3_arity).map(|j| &l2_pfs[g * l3_arity + j]).collect();
+                    let s_refs: Vec<_> = (0..l3_arity)
+                        .map(|j| l2_sts[g * l3_arity + j].as_slice())
+                        .collect();
+                    prove_l3_bin(st3, &st2.cfg, &st2.verifier, &p_refs, &s_refs)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (l3_pfs, l3_sts): (Vec<_>, Vec<_>) = l3_results.into_iter().unzip();
+
+            let bp_refs: Vec<_> = l3_pfs.iter().collect();
+            let bs_refs: Vec<_> = l3_sts.iter().map(Vec::as_slice).collect();
+            let (proofo, root_val) = prove_outer_seal(
+                sto,
+                &st3.cfg,
+                &st3.verifier,
+                &bp_refs,
+                &bs_refs,
+                context_hash,
+                prover_payout,
+            )?;
+            (proofo, root_val, descriptor_bytes.clone())
         }
     };
 
-    let sto = prepare_outer_seal(
-        chain_id,
-        n,
-        &bridge_cfg,
-        &bridge_verifier,
-        &bridge_proofs[0],
-        &bridge_stmts[0],
-        bridge_proofs.len(),
-        bridge_span,
-    )?;
-    let bp_refs: Vec<_> = bridge_proofs.iter().collect();
-    let bs_refs: Vec<_> = bridge_stmts.iter().map(Vec::as_slice).collect();
-    let (proofo, root_val) = prove_outer_seal(
-        &sto,
-        &bridge_cfg,
-        &bridge_verifier,
-        &bp_refs,
-        &bs_refs,
-        context_hash,
-        prover_payout,
-    )?;
-
-    let descriptor_bytes = encode_koala_descriptor(chain_id, n as u32, &sto.verifier)?;
     let verifier_id = descriptor_verifier_id(&descriptor_bytes);
     let seal_bytes = encode_outer_seal(&proofo)?;
     let seal = KoalaBatchSeal {

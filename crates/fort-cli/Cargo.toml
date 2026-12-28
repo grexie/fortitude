@@ -20,6 +20,7 @@ fort-vm.workspace = true
 fort-zk.workspace = true
 hex.workspace = true
 postcard.workspace = true
+rayon.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

@@ -74,9 +74,10 @@ pub use porep::{
     porep_hash, Fip106AdmissionEngine, Fip106SectorEntry, Fip106SectorRecord, Fip106SectorStatus,
 };
 pub use prover_network::{
-    compute_batch_seal_root, compute_block_batch_id, compute_block_seal_context,
-    extract_shielded_koala_publics, prover_registry_address, ProverNetworkEngine,
-    ProverNetworkState, ProverWorker, ProverWorkerConfig,
+    compute_batch_seal_root, compute_batch_seals_root, compute_block_batch_id,
+    compute_block_seal_context, compute_mempool_seal_context, extract_shielded_koala_publics,
+    prover_registry_address, ProverNetworkEngine, ProverNetworkState, ProverWorker,
+    ProverWorkerConfig, SealedBatch, MAX_BATCH_SEALS_PER_BLOCK,
 };
 pub use post_pipeline::{
     classify_post_audit_window, derive_fip107_region_indices, octary_hash8,
@@ -117,7 +118,8 @@ pub use p2p_net::{
 pub use rpc::{start_rpc_server, RpcQueueConfig, RpcServerHandle};
 pub use scheduler::{
     effective_sponsor_epoch_spent, execute_block, execute_block_staged,
-    execute_block_staged_with_policy, execute_block_staged_with_sponsorship,
+    execute_block_staged_with_policy, execute_block_staged_with_seals,
+    execute_block_staged_with_sponsorship,
     execute_block_staged_with_sponsorship_epoch, parallel_pre_verify, parallel_pre_verify_full,
     parallel_pre_verify_with_policy, partition_parallel_waves, required_shielded_base_fee,
     BlockExecutionOutput, PreVerifyOutcome, ProposerTipPolicy,
@@ -148,5 +150,6 @@ pub use upgrade::{
     PROTOCOL_VERSION_V6_042, PROTOCOL_VERSION_V7_DRAFT_SPONSORED, PROTOCOL_VERSION_V8_050_KOALA,
     PROTOCOL_VERSION_V9_FIP114_L2, PROTOCOL_VERSION_V10_BFT, PROTOCOL_VERSION_V10_PROOF_NETWORK,
     PROTOCOL_VERSION_V11_GENESIS_ECON, PROTOCOL_VERSION_V12_CLONE_INIT,
+    PROTOCOL_VERSION_V14_083,
     PROTOCOL_VERSION_V12_PROOF_NETWORK, PROTOCOL_VERSION_V13_080,
 };

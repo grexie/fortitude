@@ -78,6 +78,8 @@ const PT_TAG_BFT_VOTE: u8 = 0x07;
 const PT_TAG_BFT_QC: u8 = 0x08;
 /// Binary-packed `P2pMessage::BftTimeoutCert` (raw ML-DSA signature blobs outside JSON).
 const PT_TAG_BFT_TC: u8 = 0x09;
+/// Binary-packed `P2pMessage::SealedBatch` (`0x0A || postcard(SealedBatch)`).
+const PT_TAG_SEALED_BATCH: u8 = 0x0A;
 
 /// Canonicalizes IPv4-mapped IPv6 and collapses IPv6 addresses to their `/64` prefix for rate-limiting/bans (`[B-M03]`).
 fn ip_bucket_key(ip: IpAddr) -> IpAddr {
@@ -934,6 +936,35 @@ impl P2pHandle {
                             Ok(tx_hash) => {
                                 if inner_tx.tx_dedup.lock().unwrap().insert_if_new(tx_hash) {
                                     inner_tx.broadcast_msg(P2pMessage::TxInv { hashes: vec![tx_hash] }, false, None);
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        // Protocol V14+ SealedBatch broadcaster: relays cold-verified `SealedBatch`es directly
+        // to validator peers via compact binary `PT_TAG_SEALED_BATCH` framing (never floods followers!).
+        let inner_sb = inner.clone();
+        let mut sealed_rx = inner.node.subscribe_sealed_batches();
+        let mut sb_shutdown = inner.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sb_shutdown.changed() => break,
+                    res = sealed_rx.recv() => {
+                        match res {
+                            Ok(sb) => {
+                                let bid = crate::prover_network::compute_block_batch_id(
+                                    sb.seal.chain_id as u64,
+                                    &sb.seal.statements_root,
+                                    &sb.seal.context_hash,
+                                );
+                                if inner_sb.tx_dedup.lock().unwrap().insert_if_new(bid) {
+                                    inner_sb.broadcast_msg(P2pMessage::SealedBatch(sb), true, None);
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -2214,6 +2245,13 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
             out.extend_from_slice(&packed_block);
             Ok(out)
         }
+        P2pMessage::SealedBatch(sb) if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
+            let body = postcard::to_allocvec(sb)?;
+            let mut out = Vec::with_capacity(1 + body.len());
+            out.push(PT_TAG_SEALED_BATCH);
+            out.extend_from_slice(&body);
+            Ok(out)
+        }
         P2pMessage::Tx { tx } if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
             let mut stripped = tx.clone();
             let raw_proof = match &mut stripped.witness {
@@ -2448,6 +2486,11 @@ fn decode_plaintext_inner(raw: &[u8]) -> Result<P2pMessage> {
             }
             ensure!(off == raw.len(), "trailing bytes on PT_TAG_BFT_TC");
             Ok(P2pMessage::BftTimeoutCert(tc))
+        }
+        PT_TAG_SEALED_BATCH => {
+            let sb: crate::prover_network::SealedBatch = postcard::from_bytes(&raw[1..])
+                .map_err(|e| anyhow!("invalid PT_TAG_SEALED_BATCH postcard: {e}"))?;
+            Ok(P2pMessage::SealedBatch(sb))
         }
         other => bail!("unknown P2P plaintext envelope tag 0x{other:02x}"),
     }
@@ -2764,6 +2807,41 @@ async fn dispatch_inbound_message(
                 if let Some(tx) = inner.node.get_mempool_tx_by_hash(&h) {
                     let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::Tx { tx }));
                 }
+            }
+        }
+        P2pMessage::SealedBatch(sb) => {
+            let bid = crate::prover_network::compute_block_batch_id(
+                sb.seal.chain_id as u64,
+                &sb.seal.statements_root,
+                &sb.seal.context_hash,
+            );
+            if inner.tx_dedup.lock().unwrap().contains(&bid)
+                || inner.tx_reject_dedup.lock().unwrap().contains(&bid)
+            {
+                return false;
+            }
+            let node_c = inner.node.clone();
+            let sb_c = sb.clone();
+            let res = tokio::task::spawn_blocking(move || node_c.submit_sealed_batch(sb_c)).await;
+            match res {
+                Ok(Ok((_id, _weight, is_new))) => {
+                    if is_new && inner.tx_dedup.lock().unwrap().insert_if_new(bid) {
+                        inner.broadcast_msg(P2pMessage::SealedBatch(sb), true, Some(peer_id));
+                    }
+                }
+                Ok(Err(e)) => {
+                    inner.tx_reject_dedup.lock().unwrap().insert_if_new(bid);
+                    let msg = format!("{e:#}").to_ascii_lowercase();
+                    let benign_race = msg.contains("duplicate")
+                        || msg.contains("already")
+                        || msg.contains("nullifier")
+                        || msg.contains("anchor")
+                        || msg.contains("queue full");
+                    if !benign_race {
+                        return inner.penalize_peer(peer_id, remote_addr.ip(), 10);
+                    }
+                }
+                Err(_) => {}
             }
         }
         P2pMessage::Tx { tx } => {
@@ -3756,6 +3834,7 @@ mod tests {
             equivocation_evidence: Vec::new(),
             proposer_tip_note: None,
             batch_seal: None,
+            batch_seals: Vec::new(),
         };
         let prop = crate::bft_engine::BftProposalEnvelope::sign(
             895,

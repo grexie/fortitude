@@ -5,8 +5,8 @@ use crate::bft::{
 };
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
-    execute_block_staged_with_policy, parallel_pre_verify_full, required_shielded_base_fee,
-    BlockExecutionOutput, ProposerTipPolicy,
+    execute_block_staged_with_policy, execute_block_staged_with_seals, parallel_pre_verify_full,
+    required_shielded_base_fee, BlockExecutionOutput, ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
 use crate::types::{
@@ -93,8 +93,8 @@ impl NodeConfig {
             chain_id: DEFAULT_CHAIN_ID,
             genesis_hash: default_genesis_hash(DEFAULT_CHAIN_ID),
             slot_interval: Duration::from_millis(300),
-            max_txs_per_block: 1024,
-            max_block_gas: 50_000_000,
+            max_txs_per_block: 4_096,
+            max_block_gas: 500_000_000,
             max_mempool_txs: 2_048,
             max_mempool_bytes: DEFAULT_MAX_MEMPOOL_BYTES,
             max_retained_blocks: 4_096,
@@ -257,6 +257,9 @@ pub struct FortNode {
     events_tx: tokio::sync::broadcast::Sender<BlockEvent>,
     finality_tx: tokio::sync::broadcast::Sender<FinalityCertificate>,
     pending_tx_tx: tokio::sync::broadcast::Sender<[u8; 32]>,
+    sealed_batches: Arc<Mutex<VecDeque<([u8; 32], crate::prover_network::SealedBatch)>>>,
+    seen_sealed_batch_ids: Arc<Mutex<HashSet<[u8; 32]>>>,
+    pending_sealed_batch_tx: tokio::sync::broadcast::Sender<crate::prover_network::SealedBatch>,
     bft_stats: Arc<std::sync::OnceLock<Arc<crate::bft_engine::BftRuntimeStats>>>,
 }
 
@@ -367,8 +370,115 @@ impl FortNode {
             events_tx: tokio::sync::broadcast::channel(128).0,
             finality_tx: tokio::sync::broadcast::channel(128).0,
             pending_tx_tx: tokio::sync::broadcast::channel(512).0,
+            sealed_batches: Arc::new(Mutex::new(VecDeque::new())),
+            seen_sealed_batch_ids: Arc::new(Mutex::new(HashSet::new())),
+            pending_sealed_batch_tx: tokio::sync::broadcast::channel(128).0,
             bft_stats: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Subscribes to newly admitted cold-verified `SealedBatch`es for binary P2P broadcast.
+    pub fn subscribe_sealed_batches(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::prover_network::SealedBatch> {
+        self.pending_sealed_batch_tx.subscribe()
+    }
+
+    /// Returns the number of queued cold-verified `SealedBatch`es waiting for block inclusion.
+    pub fn sealed_batch_queue_len(&self) -> usize {
+        self.sealed_batches.lock().unwrap().len()
+    }
+
+    /// Cold-verifies and enqueues a Protocol V14+ `SealedBatch` (`N` stripped shielded txs covered
+    /// by one `~163 KiB` outer `KoalaBatchSeal`) from a permissionless Prover Worker or P2P peer.
+    /// Returns `(batch_id, verified_tx_count, is_new)`.
+    pub fn submit_sealed_batch(
+        &self,
+        batch: crate::prover_network::SealedBatch,
+    ) -> Result<([u8; 32], u64, bool)> {
+        let next_h = self.latest_height() + 1;
+        let active_params = self.active_protocol_params(next_h);
+        ensure!(
+            active_params.enable_multi_batch_seal(),
+            "sealed batch submission requires Protocol V14+ (current protocol_version={})",
+            active_params.protocol_version
+        );
+        let batch_id = crate::prover_network::compute_block_batch_id(
+            self.config.chain_id,
+            &batch.seal.statements_root,
+            &batch.seal.context_hash,
+        );
+        {
+            let seen = self.seen_sealed_batch_ids.lock().unwrap();
+            if seen.contains(&batch_id) {
+                return Ok((batch_id, batch.txs.len() as u64, false));
+            }
+        }
+        let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
+        let (verified_id, weight) = pne.verify_mempool_sealed_batch(
+            self.config.chain_id,
+            self.config.genesis_hash,
+            &batch,
+        )?;
+        ensure!(verified_id == batch_id, "sealed batch id mismatch");
+
+        let mut batch_nfs: HashSet<[u8; 32]> = HashSet::with_capacity(batch.txs.len() * 2);
+        let mut batch_gas: u64 = 0;
+        for (i, body) in batch.txs.iter().enumerate() {
+            ensure!(
+                body.chain_id == self.config.chain_id,
+                "sealed batch tx[{i}] chain_id mismatch"
+            );
+            ensure!(
+                body.gas_limit > 0 && body.gas_limit <= active_params.max_tx_gas,
+                "sealed batch tx[{i}] gas_limit out of bounds"
+            );
+            batch_gas = batch_gas
+                .checked_add(body.gas_limit)
+                .ok_or_else(|| anyhow!("sealed batch gas overflow"))?;
+            let TxKind::Shielded(ref s) = body.kind else {
+                bail!("sealed batch tx[{i}] is not shielded");
+            };
+            ensure!(
+                self.provider.is_known_note_root(&s.anchor_root)?,
+                "sealed batch tx[{i}] references unknown note anchor"
+            );
+            for nf in &s.nullifiers {
+                ensure!(
+                    batch_nfs.insert(*nf),
+                    "sealed batch contains duplicate nullifier"
+                );
+                ensure!(
+                    !self.provider.has_nullifier(nf)?,
+                    "sealed batch tx[{i}] spends already-used nullifier"
+                );
+            }
+        }
+        ensure!(
+            batch_gas <= active_params.max_block_gas,
+            "sealed batch gas {batch_gas} exceeds max_block_gas {}",
+            active_params.max_block_gas
+        );
+
+        let inserted = {
+            let mut seen = self.seen_sealed_batch_ids.lock().unwrap();
+            if !seen.insert(batch_id) {
+                false
+            } else {
+                let mut q = self.sealed_batches.lock().unwrap();
+                const MAX_QUEUED_SEALED_BATCHES: usize = 64;
+                if q.len() >= MAX_QUEUED_SEALED_BATCHES {
+                    seen.remove(&batch_id);
+                    bail!("sealed batch queue full ({MAX_QUEUED_SEALED_BATCHES} batches)");
+                }
+                q.push_back((batch_id, batch.clone()));
+                true
+            }
+        };
+        if inserted {
+            let _ = self.pending_sealed_batch_tx.send(batch);
+        }
+        Ok((batch_id, weight, inserted))
     }
 
     pub fn attach_bft_stats(&self, stats: Arc<crate::bft_engine::BftRuntimeStats>) {
@@ -2216,10 +2326,12 @@ impl FortNode {
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
         let allow_shielded = self.config.allow_shielded;
 
-        // Verify V13 Proof Network `batch_seal` cold against header commitment + registered descriptor,
-        // stage its state mutations for atomic commit, and reject any `batch_seal` on pre-V13 blocks (`[NODE-H01]`).
+        // Verify V13/V14 Proof Network `batch_seal` / `batch_seals` cold against header commitment
+        // and stage state mutations for atomic commit (`[NODE-H01]`).
         let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
-        if let Some(ref seal) = block.batch_seal {
+        let mut covered_shielded_count: usize = 0;
+        let attached_seals = block.all_batch_seals()?;
+        if !attached_seals.is_empty() {
             if active_params.protocol_version < crate::upgrade::PROTOCOL_VERSION_V13_080
                 || !active_params.allow_storage_consensus
             {
@@ -2227,24 +2339,28 @@ impl FortNode {
                     "delta block {expected_height} attached unverified batch_seal (rejected before V13 activation)"
                 );
             }
-            let expected_root = crate::prover_network::compute_batch_seal_root(seal);
+            let expected_root = crate::prover_network::compute_batch_seals_root(&attached_seals);
             ensure!(
                 block.header.batch_seal_root == Some(expected_root),
                 "delta block {expected_height} batch_seal_root mismatch"
             );
             let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
-            let (batch_id, weight) = pne.verify_block_seal(
+            let (verified_seals, covered) = pne.verify_block_seals(
                 self.config.chain_id,
                 self.config.genesis_hash,
                 block.header.height,
                 block.header.parent_hash,
                 &block.txs,
-                seal,
+                &attached_seals,
+                active_params.enable_multi_batch_seal(),
             )?;
-            let escrow_added = crate::economics::PROVER_FEE_PER_WEIGHT
-                .saturating_mul(u128::from(weight));
-            let (_, sbatch) = pne.stage_verified_seal_batch(batch_id, seal, weight, escrow_added)?;
+            let (_, sbatch) = pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
             staged_seal_batch = Some(sbatch);
+            covered_shielded_count = if active_params.enable_multi_batch_seal() {
+                covered
+            } else {
+                0
+            };
         } else if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
             ensure!(
                 block.header.batch_seal_root.is_none(),
@@ -2265,7 +2381,7 @@ impl FortNode {
 
         // Stage execution WITHOUT mutating SQLite or RAM, verify ALL roots/receipts/fees FIRST,
         // then commit ledger + ChainMeta + block + receipts in ONE atomic SQLite transaction (`[P0-03]`)!
-        let (exec_out, mut batch) = execute_block_staged_with_policy(
+        let (exec_out, mut batch) = execute_block_staged_with_seals(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -2283,14 +2399,24 @@ impl FortNode {
             active_params.fixed_resource_fees,
             active_params.allow_fip115_custody,
             tip_policy,
+            covered_shielded_count,
         )
         .await?;
 
+        let final_roots = if let Some(sbatch) = staged_seal_batch.take() {
+            for (k, v) in sbatch.storage {
+                batch.storage.insert(k, v);
+            }
+            self.provider.preview_batch_roots(&batch)?
+        } else {
+            exec_out.roots
+        };
+
         let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
-        if exec_out.roots.state_root != block.header.state_root
-            || exec_out.roots.accounts_root != block.header.accounts_root
-            || exec_out.roots.note_root != block.header.note_root
-            || exec_out.roots.nullifier_root != block.header.nullifier_root
+        if final_roots.state_root != block.header.state_root
+            || final_roots.accounts_root != block.header.accounts_root
+            || final_roots.note_root != block.header.note_root
+            || final_roots.nullifier_root != block.header.nullifier_root
             || compute_list_root(&receipt_hashes) != block.header.receipts_root
             || exec_out.total_base_fee_burned != block.header.base_fee_burned
             || exec_out.total_priority_tips != block.header.priority_tips
@@ -2376,9 +2502,9 @@ impl FortNode {
             });
             let expected_manifest = self
                 .provider
-                .preview_batch_manifest_hash(&check_batch, &exec_out.roots)?;
+                .preview_batch_manifest_hash(&check_batch, &final_roots)?;
             ensure!(
-                qc.manifest_hash == expected_manifest && qc.roots == exec_out.roots,
+                qc.manifest_hash == expected_manifest && qc.roots == final_roots,
                 "delta BFT block {expected_height} Commit QC manifest/roots mismatch"
             );
         }
@@ -2424,11 +2550,7 @@ impl FortNode {
                 batch.block_record = Some((block.header.height, blk_json, rcpt_pairs));
             }
         }
-        if let Some(sbatch) = staged_seal_batch {
-            for (k, v) in sbatch.storage {
-                batch.storage.insert(k, v);
-            }
-        }
+        // `staged_seal_batch` was already merged into `batch.storage` above before verifying roots/manifest.
         self.provider.commit_batch(batch)?;
         *self.fee_market.write().unwrap() = fm_snapshot;
 
@@ -2472,6 +2594,37 @@ impl FortNode {
                 });
             }
             mp.rebuild_indexes();
+        }
+        // Evict committed `SealedBatch`es and any queued batch with a now-spent nullifier
+        {
+            let mut committed_ids: HashSet<[u8; 32]> = HashSet::new();
+            if let Ok(seals) = block.all_batch_seals() {
+                for s in seals {
+                    committed_ids.insert(crate::prover_network::compute_block_batch_id(
+                        self.config.chain_id,
+                        &s.statements_root,
+                        &s.context_hash,
+                    ));
+                }
+            }
+            let mut spent_nfs: HashSet<[u8; 32]> = HashSet::new();
+            for body in &block.txs {
+                if let TxKind::Shielded(ref s) = body.kind {
+                    spent_nfs.extend(s.nullifiers.iter().copied());
+                }
+            }
+            if !committed_ids.is_empty() || !spent_nfs.is_empty() {
+                let mut q = self.sealed_batches.lock().unwrap();
+                q.retain(|(bid, sb)| {
+                    if committed_ids.contains(bid) {
+                        return false;
+                    }
+                    !sb.txs.iter().any(|b| match &b.kind {
+                        TxKind::Shielded(s) => s.nullifiers.iter().any(|nf| spent_nfs.contains(nf)),
+                        _ => false,
+                    })
+                });
+            }
         }
 
         let tx_count = block.txs.len();
@@ -2523,31 +2676,143 @@ impl FortNode {
         Ok(())
     }
 
+    /// Earliest block height at which this node has indexed historical account/storage/custody state.
+    pub fn earliest_historical_state_height(&self) -> Result<Option<u64>> {
+        self.provider.earliest_historical_state_height()
+    }
+
+    /// Resolves `(height, timestamp_ms, state_root, is_latest)` for an optional historical target height.
+    pub fn resolve_historical_context(
+        &self,
+        target_height: Option<u64>,
+    ) -> Result<(u64, u64, [u8; 32], bool)> {
+        let (latest_h, latest_ts) = {
+            let hist = self.history.read().unwrap();
+            (hist.latest_height, hist.last_timestamp_ms.unwrap_or(0))
+        };
+        let latest_root = self.provider.state_roots()?.state_root;
+        match target_height {
+            None => Ok((latest_h, latest_ts, latest_root, true)),
+            Some(h) if h == latest_h => Ok((latest_h, latest_ts, latest_root, true)),
+            Some(h) => {
+                ensure!(
+                    h <= latest_h,
+                    "requested block height {h} exceeds latest finalized height {latest_h}"
+                );
+                if let Some(earliest) = self.provider.earliest_historical_state_height()? {
+                    ensure!(
+                        h >= earliest,
+                        "historical state at height {h} is before earliest available height {earliest}"
+                    );
+                }
+                if h == 0 {
+                    // Height 0 (genesis): block timestamp 0 and genesis state_root if stored.
+                    let root = self
+                        .get_block(0)
+                        .map(|b| b.header.state_root)
+                        .unwrap_or(latest_root);
+                    return Ok((0, 0, root, false));
+                }
+                let blk = self.get_block(h).ok_or_else(|| {
+                    anyhow!("historical block header at height {h} is not retained on this node")
+                })?;
+                Ok((h, blk.header.timestamp_ms, blk.header.state_root, false))
+            }
+        }
+    }
+
+    /// Reads an `Account` as of optional historical block `target_height`.
+    pub fn get_account_at(
+        &self,
+        addr: &Address,
+        target_height: Option<u64>,
+    ) -> Result<(Option<fort_state::Account>, u64, [u8; 32])> {
+        let (h, _, root, is_latest) = self.resolve_historical_context(target_height)?;
+        let acct = if is_latest {
+            self.provider.get_account(addr)?
+        } else {
+            self.provider.get_account_at(addr, h)?
+        };
+        Ok((acct, h, root))
+    }
+
+    /// Reads a contract storage slot as of optional historical block `target_height`.
+    pub fn get_storage_at(
+        &self,
+        contract: &Address,
+        key: &[u8],
+        target_height: Option<u64>,
+    ) -> Result<(Option<Vec<u8>>, u64, [u8; 32])> {
+        let (h, _, root, is_latest) = self.resolve_historical_context(target_height)?;
+        let val = if is_latest {
+            self.provider.get_storage(contract, key)?
+        } else {
+            self.provider.get_storage_at(contract, key, h)?
+        };
+        Ok((val, h, root))
+    }
+
+    /// Reads `FIP-115` `ContractCustodyState` as of optional historical block `target_height`.
+    pub fn get_custody_state_at(
+        &self,
+        contract: &Address,
+        target_height: Option<u64>,
+    ) -> Result<(Option<fort_state::ContractCustodyState>, u64)> {
+        let (h, _, _, is_latest) = self.resolve_historical_context(target_height)?;
+        let cs = if is_latest {
+            self.provider.get_custody_state(contract)?
+        } else {
+            self.provider.get_custody_state_at(contract, h)?
+        };
+        Ok((cs, h))
+    }
+
+    /// Reads `FIP-115` `ReservedBucket` as of optional historical block `target_height`.
+    pub fn get_custody_bucket_at(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+        target_height: Option<u64>,
+    ) -> Result<(Option<fort_state::ReservedBucket>, u64)> {
+        let (h, _, _, is_latest) = self.resolve_historical_context(target_height)?;
+        let b = if is_latest {
+            self.provider.get_custody_bucket(contract, bucket_id)?
+        } else {
+            self.provider.get_custody_bucket_at(contract, bucket_id, h)?
+        };
+        Ok((b, h))
+    }
+
     /// Executes a deterministic **read-only** contract view call (`POST /call` / `fort_call`, `[P1-07]`)
-    /// directly inside `FortVm` against an immutable snapshot without mutating ledger state!
-    pub async fn call_contract_readonly(
+    /// directly inside `FortVm` against an immutable snapshot at `target_height` (or latest if `None`)
+    /// without mutating ledger state!
+    pub async fn call_contract_readonly_at(
         &self,
         contract: Address,
         caller_tag: [u8; 32],
         payload: Vec<u8>,
-    ) -> Result<Vec<u8>> {
-        let acct = self
-            .provider
+        target_height: Option<u64>,
+    ) -> Result<(Vec<u8>, u64, [u8; 32])> {
+        let (height, ts, state_root, is_latest) = self.resolve_historical_context(target_height)?;
+        let view_provider: Arc<dyn StateProvider> = if is_latest {
+            self.provider.clone()
+        } else {
+            Arc::new(fort_state::HistoricalStateView::new(
+                self.provider.clone(),
+                height,
+            ))
+        };
+        let acct = view_provider
             .get_account(&contract)?
-            .ok_or_else(|| anyhow!("contract account {} not found", contract.to_bech32m()))?;
+            .ok_or_else(|| anyhow!("contract account {} not found at height {height}", contract.to_bech32m()))?;
         let code_hash = acct
             .code_hash
-            .ok_or_else(|| anyhow!("address {} has no deployed contract code", contract.to_bech32m()))?;
-        let code_bytes = self
-            .provider
+            .ok_or_else(|| anyhow!("address {} has no deployed contract code at height {height}", contract.to_bech32m()))?;
+        let code_bytes = view_provider
             .get_code(&code_hash)?
             .ok_or_else(|| anyhow!("contract bytecode missing for {}", hex::encode(code_hash)))?;
 
-        let (height, ts) = {
-            let hist = self.history.read().unwrap();
-            (hist.latest_height, hist.last_timestamp_ms.unwrap_or(0))
-        };
-        let overlay = BlockOverlay::new(self.provider.clone());
+        let overlay = BlockOverlay::new(view_provider);
         let snap = overlay.snapshot();
         let call_ctx = ChainCallContext {
             block_height: height,
@@ -2573,11 +2838,24 @@ impl FortNode {
             )
             .await?;
         match res.status {
-            VmStatus::Success(out) => Ok(out),
+            VmStatus::Success(out) => Ok((out, height, state_root)),
             VmStatus::Reverted(reason) => bail!("contract call reverted: {reason}"),
             VmStatus::OutOfFuel => bail!("contract view call exceeded gas budget"),
             VmStatus::Trapped(msg) => bail!("contract call trapped: {msg}"),
         }
+    }
+
+    /// Executes a deterministic **read-only** contract view call at the latest finalized height.
+    pub async fn call_contract_readonly(
+        &self,
+        contract: Address,
+        caller_tag: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let (out, _, _) = self
+            .call_contract_readonly_at(contract, caller_tag, payload, None)
+            .await?;
+        Ok(out)
     }
 
     pub fn chain_id(&self) -> u64 {
@@ -3846,6 +4124,7 @@ impl FortNode {
             receipts: exec_out.receipts,
             proposer_tip_note: exec_out.proposer_tip_note,
             batch_seal: None,
+            batch_seals: Vec::new(),
             bft_qc: None,
             equivocation_evidence: Vec::new(),
         };
@@ -3987,13 +4266,102 @@ impl FortNode {
         let mut fm_snapshot = self.fee_market.read().unwrap().clone();
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
 
-        // Non-destructive mempool selection (keeps txs queued until Commit QC finalizes!)
+        // Non-destructive selection: under Protocol V14+, first pack up to `MAX_BATCH_SEALS_PER_BLOCK`
+        // cold-verified `SealedBatch`es (with stripped ~54 KiB inline leaf proofs for 1,000+ TPS!),
+        // then append any remaining non-conflicting unbatched mempool transactions within budget.
         let fixed_fees = active_params.fixed_resource_fees;
-        let selected: Vec<TxEnvelope> = {
-            let mp = self.mempool.lock().unwrap();
-            if mp.queue.is_empty() {
-                Vec::new()
+        let mut selected: Vec<TxEnvelope> = Vec::new();
+        let mut included_seals: Vec<fort_crypto::KoalaBatchSeal> = Vec::new();
+        let mut included_seal_meta: Vec<([u8; 32], u64)> = Vec::new();
+        let mut covered_shielded_count: usize = 0;
+        let mut block_gas_used: u64 = 0;
+        let mut used_block_nfs: HashSet<[u8; 32]> = HashSet::new();
+
+        if active_params.enable_multi_batch_seal() {
+            let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
+            let mut seen_stmt_roots: HashSet<[u8; 32]> = HashSet::new();
+            let mut seen_batch_ids: HashSet<[u8; 32]> = HashSet::new();
+            let candidates: Vec<([u8; 32], crate::prover_network::SealedBatch)> = {
+                let q = self.sealed_batches.lock().unwrap();
+                q.iter().cloned().collect()
+            };
+            let max_seals = if round == 0 {
+                crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK
             } else {
+                // Halve seals on recovery rounds (`round > 0`) for rapid view-change finality
+                (crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK >> round.min(2)).max(1)
+            };
+            for (batch_id, sb) in candidates {
+                if included_seals.len() >= max_seals {
+                    break;
+                }
+                if selected.len().saturating_add(sb.txs.len()) > effective_max_txs {
+                    continue;
+                }
+                if !seen_batch_ids.insert(batch_id)
+                    || !seen_stmt_roots.insert(sb.seal.statements_root)
+                {
+                    continue;
+                }
+                if pne.is_batch_seen(&batch_id).unwrap_or(true)
+                    || pne
+                        .is_statements_root_seen(&sb.seal.statements_root)
+                        .unwrap_or(true)
+                {
+                    continue;
+                }
+                let mut sb_gas: u64 = 0;
+                let mut sb_ok = true;
+                let mut sb_nfs: Vec<[u8; 32]> = Vec::with_capacity(sb.txs.len() * 2);
+                for body in &sb.txs {
+                    sb_gas = sb_gas.saturating_add(body.gas_limit);
+                    let TxKind::Shielded(ref s) = body.kind else {
+                        sb_ok = false;
+                        break;
+                    };
+                    if !self.provider.is_known_note_root(&s.anchor_root).unwrap_or(false) {
+                        sb_ok = false;
+                        break;
+                    }
+                    for nf in &s.nullifiers {
+                        if used_block_nfs.contains(nf)
+                            || self.provider.has_nullifier(nf).unwrap_or(true)
+                        {
+                            sb_ok = false;
+                            break;
+                        }
+                        sb_nfs.push(*nf);
+                    }
+                    if !sb_ok {
+                        break;
+                    }
+                }
+                if !sb_ok || block_gas_used.saturating_add(sb_gas) > effective_block_gas {
+                    continue;
+                }
+                let weight = sb.txs.len() as u64;
+                for nf in sb_nfs {
+                    used_block_nfs.insert(nf);
+                }
+                for body in sb.txs {
+                    selected.push(TxEnvelope {
+                        body,
+                        witness: crate::types::TxWitness::Shielded(fort_crypto::ShieldedProof {
+                            version: 3,
+                            stark_proof: Vec::new(),
+                        }),
+                    });
+                }
+                block_gas_used = block_gas_used.saturating_add(sb_gas);
+                covered_shielded_count = covered_shielded_count.saturating_add(weight as usize);
+                included_seal_meta.push((batch_id, weight));
+                included_seals.push(sb.seal);
+            }
+        }
+
+        {
+            let mp = self.mempool.lock().unwrap();
+            if !mp.queue.is_empty() && selected.len() < effective_max_txs {
                 let mut candidates: Vec<(usize, (u128, u128), TxEnvelope, usize)> = mp
                     .queue
                     .iter()
@@ -4005,9 +4373,6 @@ impl FortNode {
                     .collect();
                 candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-                // Adaptive per-block wire budget: default 4 MiB JSON (~20 shielded STARK txs,
-                // ~1.1 MiB binary-packed `FORTAR01`), halving on view-change recovery rounds (`round > 0`)
-                // so WAN congestion never locks validators in repeated oversized proposal timeouts.
                 let base_block_wire_bytes: usize = std::env::var("FORT_MAX_BLOCK_WIRE_BYTES")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
@@ -4015,9 +4380,7 @@ impl FortNode {
                     .unwrap_or(4 * 1024 * 1024);
                 let max_block_wire_bytes: usize =
                     (base_block_wire_bytes >> round.min(2)).max(256 * 1024);
-                let mut block_gas_used: u64 = 0;
                 let mut block_wire_bytes: usize = 0;
-                let mut picked = Vec::new();
                 for (_idx, _prio, tx, wire_sz) in candidates {
                     if active_params.check_deployment(&tx.body.kind).is_err() {
                         continue;
@@ -4035,20 +4398,27 @@ impl FortNode {
                             continue;
                         }
                     }
+                    if let TxKind::Shielded(ref s) = tx.body.kind {
+                        if s.nullifiers.iter().any(|nf| used_block_nfs.contains(nf)) {
+                            continue;
+                        }
+                    }
                     let gas = tx.body.gas_limit;
-                    let fits_gas = picked.is_empty()
+                    let fits_gas = selected.is_empty()
                         || block_gas_used.saturating_add(gas) <= effective_block_gas;
-                    let fits_wire = picked.is_empty()
+                    let fits_wire = selected.is_empty()
                         || block_wire_bytes.saturating_add(wire_sz) <= max_block_wire_bytes;
-                    if picked.len() < effective_max_txs && fits_gas && fits_wire {
+                    if selected.len() < effective_max_txs && fits_gas && fits_wire {
+                        if let TxKind::Shielded(ref s) = tx.body.kind {
+                            used_block_nfs.extend(s.nullifiers.iter().copied());
+                        }
                         block_gas_used = block_gas_used.saturating_add(gas);
                         block_wire_bytes = block_wire_bytes.saturating_add(wire_sz);
-                        picked.push(tx);
+                        selected.push(tx);
                     }
                 }
-                picked
             }
-        };
+        }
 
         let tip_policy = if active_params.shielded_proposer_tips {
             ProposerTipPolicy::V6Produce(self.config.proposer_shielded_address.as_ref())
@@ -4056,8 +4426,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let mut selected = selected;
-        let (mut exec_out, mut batch) = execute_block_staged_with_policy(
+        let (mut exec_out, mut batch) = execute_block_staged_with_seals(
             self.config.chain_id,
             self.config.genesis_hash,
             height,
@@ -4075,6 +4444,7 @@ impl FortNode {
             active_params.fixed_resource_fees,
             active_params.allow_fip115_custody,
             tip_policy.clone(),
+            covered_shielded_count,
         )
         .await?;
 
@@ -4085,7 +4455,8 @@ impl FortNode {
             .zip(exec_out.receipts.iter())
             .enumerate()
             .filter_map(|(i, (tx, rcpt))| {
-                if !rcpt.success && rcpt.gas_paid == 0 {
+                // Only drop trailing unbatched mempool txs (sealed batches never carry disclosed_value > 0)
+                if i >= covered_shielded_count && !rcpt.success && rcpt.gas_paid == 0 {
                     if let TxKind::Shielded(s) = &tx.body.kind {
                         if s.fee_sponsor.is_none() && s.disclosed_value.unwrap_or(0) > 0 {
                             return Some(i);
@@ -4115,7 +4486,7 @@ impl FortNode {
                 }
                 mp.rebuild_indexes();
             }
-            let (rerun_out, rerun_batch) = execute_block_staged_with_policy(
+            let (rerun_out, rerun_batch) = execute_block_staged_with_seals(
                 self.config.chain_id,
                 self.config.genesis_hash,
                 height,
@@ -4133,11 +4504,38 @@ impl FortNode {
                 active_params.fixed_resource_fees,
                 active_params.allow_fip115_custody,
                 tip_policy,
+                covered_shielded_count,
             )
             .await?;
             exec_out = rerun_out;
             batch = rerun_batch;
         }
+
+        // Stage ProverNetworkRegistry updates for included `KoalaBatchSeal`s and recompute final roots!
+        let (hdr_batch_seal_root, block_batch_seal, block_batch_seals, final_roots) =
+            if !included_seals.is_empty() {
+                let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> = included_seals.iter().collect();
+                let root = crate::prover_network::compute_batch_seals_root(&seal_refs);
+                let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
+                let (_, sbatch) =
+                    pne.stage_verified_seals_batch(&included_seal_meta, &seal_refs)?;
+                for (k, v) in sbatch.storage {
+                    batch.storage.insert(k, v);
+                }
+                let updated_roots = self.provider.preview_batch_roots(&batch)?;
+                if included_seals.len() == 1 {
+                    (
+                        Some(root),
+                        included_seals.into_iter().next(),
+                        Vec::new(),
+                        updated_roots,
+                    )
+                } else {
+                    (Some(root), None, included_seals, updated_roots)
+                }
+            } else {
+                (None, None, Vec::new(), exec_out.roots)
+            };
 
         fm_snapshot.update_after_block(&exec_out.gas_by_target);
 
@@ -4182,10 +4580,10 @@ impl FortNode {
             height,
             timestamp_ms: effective_ts,
             parent_hash,
-            state_root: exec_out.roots.state_root,
-            accounts_root: exec_out.roots.accounts_root,
-            note_root: exec_out.roots.note_root,
-            nullifier_root: exec_out.roots.nullifier_root,
+            state_root: final_roots.state_root,
+            accounts_root: final_roots.accounts_root,
+            note_root: final_roots.note_root,
+            nullifier_root: final_roots.nullifier_root,
             txs_root: compute_list_root(&tx_hashes),
             witness_root: compute_list_root(&wit_hashes),
             receipts_root: compute_list_root(&receipt_hashes),
@@ -4204,7 +4602,7 @@ impl FortNode {
             evidence_root: hdr_ev_root,
             committee_root: hdr_comm_root,
             supply_root: hdr_supply_root,
-            batch_seal_root: None,
+            batch_seal_root: hdr_batch_seal_root,
             beacon_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
                 Some(
                     crate::beacon::BeaconEngine::new(
@@ -4289,7 +4687,7 @@ impl FortNode {
         batch.meta = Some(next_meta);
         let manifest_hash = self
             .provider
-            .preview_batch_manifest_hash(&batch, &exec_out.roots)?;
+            .preview_batch_manifest_hash(&batch, &final_roots)?;
 
         let block = Block {
             header,
@@ -4297,7 +4695,8 @@ impl FortNode {
             witnesses,
             receipts: exec_out.receipts,
             proposer_tip_note: exec_out.proposer_tip_note,
-            batch_seal: None,
+            batch_seal: block_batch_seal,
+            batch_seals: block_batch_seals,
             bft_qc: None,
             equivocation_evidence: valid_evidence,
         };
@@ -4308,7 +4707,7 @@ impl FortNode {
             fee_market_after: fm_snapshot,
             next_activated,
             active_protocol_version: active_params.protocol_version,
-            roots: exec_out.roots,
+            roots: final_roots,
             manifest_hash,
             parallel_waves: exec_out.parallel_waves,
             max_wave_width: exec_out.max_wave_width,
@@ -4540,30 +4939,36 @@ impl FortNode {
             "proposal declared gas exceeds max_block_gas"
         );
         let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
-        if let Some(ref seal) = block.batch_seal {
+        let mut covered_shielded_count: usize = 0;
+        let attached_seals = block.all_batch_seals()?;
+        if !attached_seals.is_empty() {
             ensure!(
                 active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080
                     && active_params.allow_storage_consensus,
                 "proposal carries unverified batch_seal before V13 activation"
             );
-            let expected_root = crate::prover_network::compute_batch_seal_root(seal);
+            let expected_root = crate::prover_network::compute_batch_seals_root(&attached_seals);
             ensure!(
                 block.header.batch_seal_root == Some(expected_root),
                 "proposal batch_seal_root mismatch at height {expected_height}"
             );
             let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
-            let (batch_id, weight) = pne.verify_block_seal(
+            let (verified_seals, covered) = pne.verify_block_seals(
                 self.config.chain_id,
                 self.config.genesis_hash,
                 block.header.height,
                 block.header.parent_hash,
                 &block.txs,
-                seal,
+                &attached_seals,
+                active_params.enable_multi_batch_seal(),
             )?;
-            let escrow_added = crate::economics::PROVER_FEE_PER_WEIGHT
-                .saturating_mul(u128::from(weight));
-            let (_, sbatch) = pne.stage_verified_seal_batch(batch_id, seal, weight, escrow_added)?;
+            let (_, sbatch) = pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
             staged_seal_batch = Some(sbatch);
+            covered_shielded_count = if active_params.enable_multi_batch_seal() {
+                covered
+            } else {
+                0
+            };
         } else if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
             ensure!(
                 block.header.batch_seal_root.is_none(),
@@ -4598,7 +5003,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (exec_out, mut batch) = execute_block_staged_with_policy(
+        let (exec_out, mut batch) = execute_block_staged_with_seals(
             self.config.chain_id,
             self.config.genesis_hash,
             block.header.height,
@@ -4616,8 +5021,18 @@ impl FortNode {
             active_params.fixed_resource_fees,
             active_params.allow_fip115_custody,
             tip_policy,
+            covered_shielded_count,
         )
         .await?;
+
+        let final_roots = if let Some(sbatch) = staged_seal_batch.take() {
+            for (k, v) in sbatch.storage {
+                batch.storage.insert(k, v);
+            }
+            self.provider.preview_batch_roots(&batch)?
+        } else {
+            exec_out.roots
+        };
 
         let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
         // `[VM-AUD-06]` Reject blocks packing zero-fee reverting `disclosed_value > 0` calls
@@ -4632,10 +5047,10 @@ impl FortNode {
             }
         }
         ensure!(
-            exec_out.roots.state_root == block.header.state_root
-                && exec_out.roots.accounts_root == block.header.accounts_root
-                && exec_out.roots.note_root == block.header.note_root
-                && exec_out.roots.nullifier_root == block.header.nullifier_root
+            final_roots.state_root == block.header.state_root
+                && final_roots.accounts_root == block.header.accounts_root
+                && final_roots.note_root == block.header.note_root
+                && final_roots.nullifier_root == block.header.nullifier_root
                 && compute_list_root(&receipt_hashes) == block.header.receipts_root
                 && exec_out.total_base_fee_burned == block.header.base_fee_burned
                 && exec_out.total_priority_tips == block.header.priority_tips
@@ -4698,15 +5113,10 @@ impl FortNode {
             last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
             supply_snapshot: next_supply_state,
         };
-        if let Some(sbatch) = staged_seal_batch {
-            for (k, v) in sbatch.storage {
-                batch.storage.insert(k, v);
-            }
-        }
         batch.meta = Some(next_meta);
         let manifest_hash = self
             .provider
-            .preview_batch_manifest_hash(&batch, &exec_out.roots)?;
+            .preview_batch_manifest_hash(&batch, &final_roots)?;
 
         Ok(StagedBlockProposal {
             block: block.clone(),
@@ -4714,7 +5124,7 @@ impl FortNode {
             fee_market_after: fm_snapshot,
             next_activated,
             active_protocol_version: active_params.protocol_version,
-            roots: exec_out.roots,
+            roots: final_roots,
             manifest_hash,
             parallel_waves: exec_out.parallel_waves,
             max_wave_width: exec_out.max_wave_width,
@@ -4832,6 +5242,37 @@ impl FortNode {
                 });
             }
             mp.rebuild_indexes();
+        }
+        // Evict committed `SealedBatch`es and any queued batch with a now-spent nullifier
+        {
+            let mut committed_ids: HashSet<[u8; 32]> = HashSet::new();
+            if let Ok(seals) = staged.block.all_batch_seals() {
+                for s in seals {
+                    committed_ids.insert(crate::prover_network::compute_block_batch_id(
+                        self.config.chain_id,
+                        &s.statements_root,
+                        &s.context_hash,
+                    ));
+                }
+            }
+            let mut spent_nfs: HashSet<[u8; 32]> = HashSet::new();
+            for body in &staged.block.txs {
+                if let TxKind::Shielded(ref s) = body.kind {
+                    spent_nfs.extend(s.nullifiers.iter().copied());
+                }
+            }
+            if !committed_ids.is_empty() || !spent_nfs.is_empty() {
+                let mut q = self.sealed_batches.lock().unwrap();
+                q.retain(|(bid, sb)| {
+                    if committed_ids.contains(bid) {
+                        return false;
+                    }
+                    !sb.txs.iter().any(|b| match &b.kind {
+                        TxKind::Shielded(s) => s.nullifiers.iter().any(|nf| spent_nfs.contains(nf)),
+                        _ => false,
+                    })
+                });
+            }
         }
 
         let tx_count = staged.block.txs.len();
@@ -4975,7 +5416,10 @@ impl FortNode {
                 active_params.max_block_gas
             );
         }
-        if let Some(ref seal) = block.batch_seal {
+        let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
+        let mut covered_shielded_count: usize = 0;
+        let attached_seals = block.all_batch_seals()?;
+        if !attached_seals.is_empty() {
             if active_params.protocol_version < crate::upgrade::PROTOCOL_VERSION_V13_080
                 || !active_params.allow_storage_consensus
             {
@@ -4984,24 +5428,29 @@ impl FortNode {
                     block.header.height
                 );
             }
-            let expected_root = crate::prover_network::compute_batch_seal_root(seal);
+            let expected_root = crate::prover_network::compute_batch_seals_root(&attached_seals);
             ensure!(
                 block.header.batch_seal_root == Some(expected_root),
                 "replay block {} batch_seal_root mismatch",
                 block.header.height
             );
             let pne = crate::prover_network::ProverNetworkEngine::new(provider.clone());
-            let (batch_id, weight) = pne.verify_block_seal(
+            let (verified_seals, covered) = pne.verify_block_seals(
                 block.header.chain_id,
                 genesis_hash,
                 block.header.height,
                 block.header.parent_hash,
                 &block.txs,
-                seal,
+                &attached_seals,
+                active_params.enable_multi_batch_seal(),
             )?;
-            let escrow_added = crate::economics::PROVER_FEE_PER_WEIGHT
-                .saturating_mul(u128::from(weight));
-            let _ = pne.record_verified_seal(batch_id, seal, weight, escrow_added)?;
+            let (_, sbatch) = pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
+            staged_seal_batch = Some(sbatch);
+            covered_shielded_count = if active_params.enable_multi_batch_seal() {
+                covered
+            } else {
+                0
+            };
         } else if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
             ensure!(
                 block.header.batch_seal_root.is_none(),
@@ -5037,7 +5486,7 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
-        let (out, mut batch) = execute_block_staged_with_policy(
+        let (out, mut batch) = execute_block_staged_with_seals(
             block.header.chain_id,
             genesis_hash,
             block.header.height,
@@ -5055,14 +5504,24 @@ impl FortNode {
             active_params.fixed_resource_fees,
             active_params.allow_fip115_custody,
             tip_policy,
+            covered_shielded_count,
         )
         .await?;
 
+        let final_roots = if let Some(sbatch) = staged_seal_batch.take() {
+            for (k, v) in sbatch.storage {
+                batch.storage.insert(k, v);
+            }
+            provider.preview_batch_roots(&batch)?
+        } else {
+            out.roots
+        };
+
         let rcpt_hashes: Vec<[u8; 32]> = out.receipts.iter().map(|r| r.digest()).collect();
-        if out.roots.state_root != block.header.state_root
-            || out.roots.accounts_root != block.header.accounts_root
-            || out.roots.note_root != block.header.note_root
-            || out.roots.nullifier_root != block.header.nullifier_root
+        if final_roots.state_root != block.header.state_root
+            || final_roots.accounts_root != block.header.accounts_root
+            || final_roots.note_root != block.header.note_root
+            || final_roots.nullifier_root != block.header.nullifier_root
             || compute_list_root(&rcpt_hashes) != block.header.receipts_root
             || out.total_base_fee_burned != block.header.base_fee_burned
             || out.total_priority_tips != block.header.priority_tips

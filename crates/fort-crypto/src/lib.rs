@@ -42,7 +42,8 @@ pub use fort_zk::koala::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use fort_zk::koala::{
-    aggregate_koala_batch, compute_batch_statements_root, decode_host_stark_seal_public_inputs,
+    aggregate_koala_batch, canonical_koala_descriptor, compute_batch_statements_root,
+    decode_host_stark_seal_public_inputs,
     decode_koala_descriptor, descriptor_verifier_id, encode_host_stark_seal_public_inputs,
     verify_koala_batch_seal, BatchTreeShape, KoalaBatchSeal, STMT_WIRE_MAGIC,
 };

@@ -43,6 +43,13 @@ pub const PROTOCOL_VERSION_V12_CLONE_INIT: u32 = 12;
 /// - Unified KoalaBear Proof-of-Storage (`FIP-102`, `FIP-105`–`112`), distributed archive & `PoR` (`FIP-108`/`113`),
 ///   and 100-seat storage-weighted BFT (`FIP-109`).
 pub const PROTOCOL_VERSION_V13_080: u32 = 13;
+/// Protocol Version 14 (`v0.8.3` High-Throughput Proof Network):
+/// - Decoupled mempool `KoalaBatchSeal` context (`fort:batch-seal:mempool:v1:`)
+/// - Multi-batch block seals (`Block.batch_seals`, up to 4× `Batch1024` = 4,096 shielded txs/block)
+/// - Stripped inline leaf proofs under cold-verified `KoalaBatchSeal`s (36× wire reduction)
+/// - Auto-resolved deterministic canonical `FTDESC01` verifier descriptors
+/// - Expanded `max_txs_per_block = 4,096` and `max_block_gas = 500,000,000` for 1,000+ global TPS
+pub const PROTOCOL_VERSION_V14_083: u32 = 14;
 /// Hardcoded earliest protocol version permitted once Protocol V13 has been achieved (`v0.8.0`).
 /// Historical pre-V13 blocks still replay under V1–V12, but once a chain reaches Protocol V13
 /// downgrading below V13 is unconditionally prohibited under any circumstances.
@@ -138,6 +145,11 @@ pub struct ProtocolParams {
     /// When `true` (Protocol V13+, `v0.8.0`), enables `FIP-109` 100-seat storage-weighted BFT committee selection.
     #[serde(default)]
     pub allow_weighted_bft_committee: bool,
+    /// When `true` (Protocol V14+, `v0.8.3`), enables multi-batch Proof Network `KoalaBatchSeal`s
+    /// (up to 4× `Batch1024` = 4,096 txs/block), mempool-context seals, stripped leaf witnesses
+    /// under verified seals, and auto-resolved canonical `FTDESC01` verifier descriptors.
+    #[serde(default)]
+    pub allow_multi_batch_seal: bool,
 }
 
 impl ProtocolParams {
@@ -191,6 +203,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -212,6 +225,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -233,6 +247,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -254,6 +269,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -275,6 +291,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -296,6 +313,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -354,6 +372,11 @@ impl ProtocolParams {
         self.allow_weighted_bft_committee || self.protocol_version >= PROTOCOL_VERSION_V13_080
     }
 
+    /// True when V14 (`v0.8.3`) multi-batch Proof Network sealing & stripped leaf witnesses are active.
+    pub fn enable_multi_batch_seal(&self) -> bool {
+        self.allow_multi_batch_seal || self.protocol_version >= PROTOCOL_VERSION_V14_083
+    }
+
     /// Draft V7 parameters enabling canonical FIP-103 fee sponsorship in isolated testing only.
     pub fn v7_draft_sponsored() -> Self {
         Self {
@@ -373,6 +396,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -395,6 +419,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -418,6 +443,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -441,6 +467,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -465,6 +492,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -488,6 +516,7 @@ impl ProtocolParams {
             allow_fip115_mode_b: false,
             allow_storage_consensus: false,
             allow_weighted_bft_committee: false,
+            allow_multi_batch_seal: false,
         }
     }
 
@@ -512,6 +541,32 @@ impl ProtocolParams {
             allow_fip115_mode_b: true,
             allow_storage_consensus: true,
             allow_weighted_bft_committee: true,
+            allow_multi_batch_seal: false,
+        }
+    }
+
+    /// Fortitude v0.8.3 Protocol V14 parameters activating multi-batch Proof Network sealing
+    /// (up to 4× `Batch1024` = 4,096 shielded txs/block, stripped leaf proofs under verified
+    /// outer `KoalaBatchSeal`s, mempool-context seals, and 500M block gas ceiling for 1,000+ TPS).
+    pub fn v14_083_batch_throughput() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V14_083,
+            max_tx_gas: MAX_TX_GAS,
+            max_block_gas: 500_000_000,
+            max_txs_per_block: 4_096,
+            min_base_fee: 10,
+            require_stark_proofs: true,
+            shielded_only: true,
+            shielded_proposer_tips: true,
+            allow_fee_sponsorship: true,
+            fixed_resource_fees: true,
+            allow_fip115_custody: true,
+            allow_clone_and_creator_init: true,
+            allow_cross_contract_calls: true,
+            allow_fip115_mode_b: true,
+            allow_storage_consensus: true,
+            allow_weighted_bft_committee: true,
+            allow_multi_batch_seal: true,
         }
     }
 }
@@ -699,6 +754,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.3-batch-throughput".into(),
+                    activation_height: 400,
+                    params: ProtocolParams::v14_083_batch_throughput(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -743,6 +806,14 @@ impl ProtocolSchedule {
                     quorum_den: 3,
                     require_signaling: true,
                 },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.3-batch-throughput".into(),
+                    activation_height: 40,
+                    params: ProtocolParams::v14_083_batch_throughput(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
             ],
             local_upgrade_signal: None,
         }
@@ -756,6 +827,22 @@ impl ProtocolSchedule {
                 name: "fortitude-v0.8.0-feature-freeze-genesis".into(),
                 activation_height: 1,
                 params: ProtocolParams::v13_080_feature_freeze(),
+                quorum_num: 2,
+                quorum_den: 3,
+                require_signaling: false,
+            }],
+            local_upgrade_signal: None,
+        }
+    }
+
+    /// Direct Protocol V14 (`v0.8.3` High-Throughput Multi-Batch Proof Network) schedule active from height 1.
+    pub fn v14_083_genesis() -> Self {
+        Self {
+            base: ProtocolParams::v14_083_batch_throughput(),
+            upgrades: vec![UpgradeActivation {
+                name: "fortitude-v0.8.3-batch-throughput-genesis".into(),
+                activation_height: 1,
+                params: ProtocolParams::v14_083_batch_throughput(),
                 quorum_num: 2,
                 quorum_den: 3,
                 require_signaling: false,

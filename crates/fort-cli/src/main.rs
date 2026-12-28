@@ -275,6 +275,10 @@ enum Commands {
         /// Consensus engine mode: `poa` (legacy Chain 4080/4314 V8/V9) or `bft` (v0.6.0 Protocol V10 multi-operator BFT).
         #[arg(long, env = "FORT_CONSENSUS", default_value = "poa")]
         consensus: String,
+        /// Start directly at Protocol V14 (`v0.8.3` High-Throughput Multi-Batch Proof Network:
+        /// up to 4× `Batch1024` = 4,096 shielded txs/block, stripped leaf proofs, 500M block gas).
+        #[arg(long, env = "FORT_PROTOCOL_V14", default_value_t = false)]
+        protocol_v14: bool,
         /// Optional post-quantum `ML-KEM-768` + `ML-DSA-65` TCP P2P bind address (e.g. `0.0.0.0:9665`).
         #[arg(long, env = "FORT_P2P_BIND")]
         p2p_bind: Option<SocketAddr>,
@@ -457,18 +461,73 @@ enum Commands {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         retrieval_active: bool,
     },
-    /// Protocol V13 Proof Network worker (`FIP-100` / `FIP-110`): query status or seal a block batch from JSON txs.
+    /// Protocol V13/V14 Proof Network worker (`FIP-100` / `FIP-110`): query status, seal a block JSON,
+    /// or run as a live HTTP daemon (`--listen 0.0.0.0:9700 --targets http://val:8545,... --batch-size 1024`)
+    /// folding raw shielded wallet transactions into compact binary `SealedBatch`es.
     ProverWorker {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
         /// Optional path to JSON file containing a `Block` whose shielded txs to aggregate into a `KoalaBatchSeal`.
         #[arg(long)]
         block_json: Option<PathBuf>,
+        /// Optional HTTP listen address to run as a live permissionless Prover Worker daemon (e.g. `0.0.0.0:9700`).
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        /// Comma-separated validator/RPC target URLs to POST folded `SealedBatch`es to (`/prover/submit-batch`).
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        targets: String,
+        /// Batch tree size for live daemon folding (`2`, `16`, `256`, or `1024`).
+        #[arg(long, default_value_t = 256)]
+        batch_size: u32,
         /// Hex-encoded 32-byte shielded `prover_payout` commitment (anti-front-running).
         #[arg(long, default_value = "0101010101010101010101010101010101010101010101010101010101010101")]
         payout_hex: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+    },
+    /// Protocol V14 (`v0.8.3`) high-throughput Proof Network `SealedBatch` generator & pacer for Chaos III (1,000+ TPS).
+    ChaosBatch {
+        /// Action: `seal-to-dir`, `stream-dir`, or `live-fold`.
+        #[arg(long)]
+        action: String,
+        /// Comma-separated validator/RPC target URLs for `stream-dir` / `live-fold`.
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpcs: String,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
+        /// 64-char hex seed matching the testnet's `FORT_GENESIS_BULK_SEED_HEX`.
+        #[arg(long, default_value = "")]
+        bulk_seed_hex: String,
+        /// Total bulk-seeded genesis accounts (for deterministic local Merkle tree rebuild with zero HTTP calls).
+        #[arg(long, default_value_t = 250_000)]
+        total_accounts: u32,
+        /// Starting bulk account index for this worker slice.
+        #[arg(long, default_value_t = 0)]
+        start_index: u32,
+        /// Number of `SealedBatch`es to generate/fold.
+        #[arg(long, default_value_t = 4)]
+        batches: u32,
+        /// Transactions per `KoalaBatchSeal` (`2`, `16`, `256`, or `1024`).
+        #[arg(long, default_value_t = 256)]
+        batch_size: u32,
+        /// Per-account genesis balance in atomic FORT (default: 10 FORT).
+        #[arg(long, default_value_t = 10_000_000_000_000_000_000u128)]
+        amount_per_account: u128,
+        /// Directory for `seal-to-dir` output or `stream-dir` input (`batch_*.bin` postcard files).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Target submission TPS during `stream-dir` (e.g. `250`, `500`, `1000`, `1500`).
+        #[arg(long, default_value_t = 1000.0)]
+        target_tps: f64,
+        /// Shielded 32-byte hex `prover_payout` commitment.
+        #[arg(long, default_value = "0101010101010101010101010101010101010101010101010101010101010101")]
+        payout_hex: String,
+        /// Wait for all submitted batches to finalize on-chain and report exact finalised TPS.
+        #[arg(long, default_value_t = true)]
+        track_finality: bool,
+        /// Finality wait timeout in seconds after streaming completes.
+        #[arg(long, default_value_t = 90)]
+        finality_timeout_secs: u64,
     },
     /// Protocol V13 Proof-of-Storage (`FIP-106` / `FIP-107` / `FIP-109`) status & sector inspector.
     Storage {
@@ -751,6 +810,34 @@ async fn http_post_json(url: &str, payload: &impl serde::Serialize) -> Result<Va
     tokio::time::timeout(CLI_HTTP_TIMEOUT, fut)
         .await
         .map_err(|_| anyhow!("HTTP POST {url} timed out after {}s", CLI_HTTP_TIMEOUT.as_secs()))?
+}
+
+async fn http_post_binary(url: &str, bytes: Vec<u8>) -> Result<Value> {
+    let fut = async {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(url)
+            .header("content-type", "application/octet-stream")
+            .body(Full::new(Bytes::from(bytes)))?;
+        let resp = client.request(req).await.context("HTTP binary POST failed")?;
+        let status = resp.status();
+        let body = Limited::new(resp.into_body(), CLI_HTTP_MAX_BODY_BYTES)
+            .collect()
+            .await
+            .map_err(|e| anyhow!("HTTP binary POST response failed: {e}"))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        Ok::<Value, anyhow::Error>(serde_json::from_slice(&body)?)
+    };
+    tokio::time::timeout(CLI_HTTP_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow!("HTTP binary POST {url} timed out"))?
 }
 
 fn main() -> Result<()> {
@@ -1222,6 +1309,7 @@ async fn async_main() -> Result<()> {
             fir1_wasm,
             trusted_validators,
             consensus,
+            protocol_v14,
             p2p_bind,
             p2p_advertise,
             p2p_peers,
@@ -1385,7 +1473,9 @@ async fn async_main() -> Result<()> {
             };
             cfg.chain_id = chain_id;
             cfg.genesis_hash = default_genesis_hash(chain_id);
-            cfg.protocol_schedule = if is_bft {
+            cfg.protocol_schedule = if protocol_v14 {
+                fort_node::ProtocolSchedule::v14_083_genesis()
+            } else if is_bft {
                 fort_node::ProtocolSchedule::v10_bft_genesis()
             } else {
                 fort_node::ProtocolSchedule::for_chain(chain_id)
@@ -3617,10 +3707,144 @@ async fn async_main() -> Result<()> {
         Commands::ProverWorker {
             rpc,
             block_json,
+            listen,
+            targets,
+            batch_size,
             payout_hex,
             chain_id,
         } => {
-            if let Some(block_path) = block_json {
+            if let Some(listen_addr) = listen {
+                let payout_vec = hex::decode(payout_hex.trim_start_matches("0x"))?;
+                let prover_payout: [u8; 32] = payout_vec
+                    .try_into()
+                    .map_err(|_| anyhow!("--payout-hex must be exactly 32 bytes (64 hex chars)"))?;
+                let shape = fort_node::prover_network::shape_for_batch_size(batch_size)?;
+                let target_urls: Vec<String> = targets
+                    .split(',')
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                anyhow::ensure!(!target_urls.is_empty(), "--targets must specify at least one URL");
+                let genesis_hash = default_genesis_hash(chain_id);
+                // Warm up canonical circuit stages once on startup!
+                let _ = fort_crypto::canonical_koala_descriptor(chain_id as u32, shape)?;
+                let worker = Arc::new(fort_node::ProverWorker::new(fort_node::ProverWorkerConfig {
+                    chain_id,
+                    genesis_hash,
+                    shape,
+                    prover_payout,
+                }));
+                let buf: Arc<std::sync::Mutex<Vec<TxEnvelope>>> =
+                    Arc::new(std::sync::Mutex::new(Vec::with_capacity(batch_size as usize)));
+                let target_urls_arc = Arc::new(target_urls);
+                let submitted_batches = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let listener = tokio::net::TcpListener::bind(listen_addr).await?;
+                tracing::info!(
+                    "Fortitude live ProverWorker daemon listening on {} (chain_id={}, batch_size={}, targets={})",
+                    listen_addr,
+                    chain_id,
+                    batch_size,
+                    target_urls_arc.len()
+                );
+                loop {
+                    let (stream, _) = listener.accept().await?;
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let worker_c = worker.clone();
+                    let buf_c = buf.clone();
+                    let targets_c = target_urls_arc.clone();
+                    let sub_c = submitted_batches.clone();
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let worker_c = worker_c.clone();
+                            let buf_c = buf_c.clone();
+                            let targets_c = targets_c.clone();
+                            let sub_c = sub_c.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                if req.method() == Method::GET && path == "/healthz" {
+                                    let q = buf_c.lock().unwrap().len();
+                                    let done = sub_c.load(std::sync::atomic::Ordering::Relaxed);
+                                    let body = serde_json::json!({
+                                        "status": "ok",
+                                        "queued_txs": q,
+                                        "batch_size": batch_size,
+                                        "batches_sealed": done,
+                                    });
+                                    return Ok::<_, std::convert::Infallible>(
+                                        hyper::Response::builder()
+                                            .status(hyper::StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(body.to_string())))
+                                            .unwrap(),
+                                    );
+                                }
+                                if req.method() == Method::POST && path == "/submit-tx" {
+                                    let body_res = Limited::new(req.into_body(), 4 * 1024 * 1024).collect().await;
+                                    let Ok(collected) = body_res else {
+                                        return Ok(hyper::Response::builder()
+                                            .status(hyper::StatusCode::BAD_REQUEST)
+                                            .body(Full::new(Bytes::from_static(b"{\"error\":\"body too large\"}")))
+                                            .unwrap());
+                                    };
+                                    let raw = collected.to_bytes();
+                                    let env: TxEnvelope = match serde_json::from_slice(&raw) {
+                                        Ok(v) => v,
+                                        Err(_) => match postcard::from_bytes(&raw) {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                return Ok(hyper::Response::builder()
+                                                    .status(hyper::StatusCode::BAD_REQUEST)
+                                                    .body(Full::new(Bytes::from(format!("{{\"error\":\"invalid tx: {e}\"}}"))))
+                                                    .unwrap());
+                                            }
+                                        },
+                                    };
+                                    let ready_batch = {
+                                        let mut g = buf_c.lock().unwrap();
+                                        g.push(env);
+                                        if g.len() >= batch_size as usize {
+                                            Some(g.drain(..batch_size as usize).collect::<Vec<_>>())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(envs) = ready_batch {
+                                        let w_fold = worker_c.clone();
+                                        let t_fold = targets_c.clone();
+                                        let s_fold = sub_c.clone();
+                                        tokio::spawn(async move {
+                                            let res = tokio::task::spawn_blocking(move || w_fold.seal_mempool_txs(&envs)).await;
+                                            if let Ok(Ok(sb)) = res {
+                                                if let Ok(wire) = postcard::to_allocvec(&sb) {
+                                                    let idx = s_fold.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
+                                                    for off in 0..t_fold.len() {
+                                                        let url = format!("{}/prover/submit-batch", t_fold[(idx + off) % t_fold.len()]);
+                                                        if http_post_binary(&url, wire.clone()).await.is_ok() {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    return Ok(hyper::Response::builder()
+                                        .status(hyper::StatusCode::ACCEPTED)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from_static(b"{\"ok\":true,\"queued\":true}")))
+                                        .unwrap());
+                                }
+                                Ok(hyper::Response::builder()
+                                    .status(hyper::StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from_static(b"{\"error\":\"not found\"}")))
+                                    .unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            } else if let Some(block_path) = block_json {
                 let raw = std::fs::read(&block_path)
                     .with_context(|| format!("read block json {}", block_path.display()))?;
                 let block: fort_node::Block = serde_json::from_slice(&raw)?;
@@ -3662,6 +3886,356 @@ async fn async_main() -> Result<()> {
                 let url = format!("{}/prover/status", rpc.trim_end_matches('/'));
                 let v = http_get_json(&url).await?;
                 println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+        }
+        Commands::ChaosBatch {
+            action,
+            rpcs,
+            chain_id,
+            bulk_seed_hex,
+            total_accounts,
+            start_index,
+            batches,
+            batch_size,
+            amount_per_account,
+            dir,
+            target_tps,
+            payout_hex,
+            track_finality,
+            finality_timeout_secs,
+        } => {
+            use rayon::prelude::*;
+            let rpc_list: Vec<String> = rpcs
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let payout_vec = hex::decode(payout_hex.trim_start_matches("0x"))?;
+            let prover_payout: [u8; 32] = payout_vec
+                .try_into()
+                .map_err(|_| anyhow!("--payout-hex must be 32 bytes (64 hex chars)"))?;
+            let genesis_hash = default_genesis_hash(chain_id);
+
+            if action == "seal-to-dir" || action == "live-fold" {
+                let shape = fort_node::prover_network::shape_for_batch_size(batch_size)?;
+                let seed_raw = hex::decode(bulk_seed_hex.trim()).context("invalid --bulk-seed-hex")?;
+                let bulk_seed: [u8; 32] = seed_raw
+                    .try_into()
+                    .map_err(|_| anyhow!("--bulk-seed-hex must be 32 bytes (64 hex chars)"))?;
+                let t_tree = std::time::Instant::now();
+                let commitments: Vec<[u8; 32]> = (0..total_accounts)
+                    .into_par_iter()
+                    .map(|idx| {
+                        let (note, _, _) = fort_node::FortNode::derive_bulk_genesis_account(
+                            chain_id,
+                            &bulk_seed,
+                            idx,
+                            amount_per_account,
+                        );
+                        note.commitment()
+                    })
+                    .collect();
+                let tree = fort_state::NoteCommitmentTree::from_leaves_fast(commitments);
+                let anchor_root = tree.root();
+                let tree_secs = t_tree.elapsed().as_secs_f64();
+
+                // Warm up canonical recursive circuit stages once
+                let t_warm = std::time::Instant::now();
+                let _ = fort_crypto::canonical_koala_descriptor(chain_id as u32, shape)?;
+                let warm_secs = t_warm.elapsed().as_secs_f64();
+
+                if let Some(ref d) = dir {
+                    std::fs::create_dir_all(d)?;
+                }
+                let worker = fort_node::ProverWorker::new(fort_node::ProverWorkerConfig {
+                    chain_id,
+                    genesis_hash,
+                    shape,
+                    prover_payout,
+                });
+                let fee: u128 = 65_000_000_000; // 50B base burned + 15B validator proposer tip (+ 10B/tx prover escrow credit)
+                let send_amt: u128 = 1_000_000_000_000_000;
+                let mut total_leaf_secs = 0.0f64;
+                let mut total_fold_secs = 0.0f64;
+                let mut total_bytes = 0usize;
+                let mut submitted_ok = 0u64;
+                let mut submitted_err = 0u64;
+                let mut batch_ids: Vec<String> = Vec::with_capacity(batches as usize);
+
+                for b in 0..batches {
+                    let b_start = start_index.saturating_add(b.saturating_mul(batch_size));
+                    let t_leaf = std::time::Instant::now();
+                    let envs: Vec<TxEnvelope> = (0..batch_size)
+                        .into_par_iter()
+                        .map(|off| -> Result<TxEnvelope> {
+                            let idx = b_start + off;
+                            let mp = tree
+                                .merkle_path(idx as u64)
+                                .ok_or_else(|| anyhow!("missing merkle path for {idx}"))?;
+                            let (spend_note, master_seed, _) =
+                                fort_node::FortNode::derive_bulk_genesis_account(
+                                    chain_id,
+                                    &bulk_seed,
+                                    idx,
+                                    amount_per_account,
+                                );
+                            let w = ShieldedWallet::from_master_seed(&master_seed)?;
+                            let (_, dst_seed, _) =
+                                fort_node::FortNode::derive_bulk_genesis_account(
+                                    chain_id,
+                                    &bulk_seed,
+                                    idx.wrapping_add(1) % total_accounts,
+                                    amount_per_account,
+                                );
+                            let dst_w = ShieldedWallet::from_master_seed(&dst_seed)?;
+                            let (out_recip, enc_recip) = EncryptedNote::seal(
+                                &dst_w.payment_address(),
+                                send_amt,
+                                NATIVE_FORT_ASSET_ID,
+                                b"chaos3",
+                            )?;
+                            let change = amount_per_account
+                                .checked_sub(send_amt.saturating_add(fee))
+                                .ok_or_else(|| anyhow!("insufficient genesis balance"))?;
+                            let (out_change, enc_change) = EncryptedNote::seal(
+                                &w.payment_address(),
+                                change,
+                                NATIVE_FORT_ASSET_ID,
+                                b"chg",
+                            )?;
+                            let (dummy_sw, nf1) = w.dummy_spend()?;
+                            let nf = w.nullifier_for(&spend_note);
+                            let val_blinding = random_bytes::<32>()?;
+                            let val_cm = compute_value_commitment(0, &val_blinding);
+                            let tag_salt = random_bytes::<32>()?;
+                            let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
+                            let body = TxBody {
+                                chain_id,
+                                gas_limit: 100_000,
+                                gas_price: 100,
+                                read_set: vec![],
+                                write_set: vec![],
+                                kind: TxKind::Shielded(ShieldedTxBody {
+                                    anchor_root,
+                                    nullifiers: vec![nf, nf1],
+                                    output_commitments: vec![
+                                        out_recip.commitment(),
+                                        out_change.commitment(),
+                                    ],
+                                    encrypted_notes: vec![enc_recip, enc_change],
+                                    attached_value_commitment: val_cm,
+                                    disclosed_value: None,
+                                    fee,
+                                    caller_tag,
+                                    target_contract: None,
+                                    deploy_salt: None,
+                                    payload: Vec::new(),
+                                    fee_sponsor: None,
+                                }),
+                            };
+                            let pub_inputs = body.shielded_public_inputs(genesis_hash).unwrap();
+                            let proof = StarkShieldedEngine::prove(
+                                &w,
+                                &[SpendWitness::real(spend_note, mp), dummy_sw],
+                                &[out_recip, out_change],
+                                0,
+                                &val_blinding,
+                                Some(tag_salt),
+                                &pub_inputs,
+                            )?;
+                            Ok(TxEnvelope {
+                                body,
+                                witness: TxWitness::Shielded(proof),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    total_leaf_secs += t_leaf.elapsed().as_secs_f64();
+
+                    let t_fold = std::time::Instant::now();
+                    let sb = worker.seal_mempool_txs(&envs)?;
+                    total_fold_secs += t_fold.elapsed().as_secs_f64();
+                    let bid = fort_node::compute_block_batch_id(
+                        chain_id,
+                        &sb.seal.statements_root,
+                        &sb.seal.context_hash,
+                    );
+                    let wire = postcard::to_allocvec(&sb)?;
+                    total_bytes += wire.len();
+                    batch_ids.push(hex::encode(bid));
+
+                    if action == "seal-to-dir" {
+                        let out_dir = dir
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("--dir required for seal-to-dir"))?;
+                        let path = out_dir.join(format!("batch_{b:04}.bin"));
+                        std::fs::write(&path, &wire)?;
+                    } else {
+                        let mut ok = false;
+                        for off in 0..rpc_list.len().min(3) {
+                            let url = format!(
+                                "{}/prover/submit-batch",
+                                rpc_list[(b as usize + off) % rpc_list.len()]
+                            );
+                            if http_post_binary(&url, wire.clone()).await.is_ok() {
+                                ok = true;
+                                break;
+                            }
+                        }
+                        if ok {
+                            submitted_ok += 1;
+                        } else {
+                            submitted_err += 1;
+                        }
+                    }
+                }
+                let total_txs = (batches as u64) * (batch_size as u64);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "action": action,
+                        "chain_id": chain_id,
+                        "anchor_root": hex::encode(anchor_root),
+                        "batches": batches,
+                        "batch_size": batch_size,
+                        "total_txs": total_txs,
+                        "tree_build_secs": (tree_secs * 1000.0).round() / 1000.0,
+                        "circuit_warmup_secs": (warm_secs * 1000.0).round() / 1000.0,
+                        "leaf_prove_secs": (total_leaf_secs * 1000.0).round() / 1000.0,
+                        "leaf_prove_tps": (total_txs as f64 / total_leaf_secs.max(1e-6) * 100.0).round() / 100.0,
+                        "fold_secs": (total_fold_secs * 1000.0).round() / 1000.0,
+                        "fold_tps": (total_txs as f64 / total_fold_secs.max(1e-6) * 100.0).round() / 100.0,
+                        "avg_sealed_batch_bytes": total_bytes / (batches.max(1) as usize),
+                        "submitted_ok": submitted_ok,
+                        "submitted_err": submitted_err,
+                        "batch_ids": batch_ids,
+                    }))?
+                );
+            } else if action == "stream-dir" {
+                let in_dir = dir
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("--dir required for stream-dir"))?;
+                let mut files: Vec<PathBuf> = std::fs::read_dir(in_dir)?
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+                    .collect();
+                files.sort();
+                anyhow::ensure!(!files.is_empty(), "no batch_*.bin files in {}", in_dir.display());
+                // Read prover/status baseline BEFORE streaming
+                let base_prover = http_get_json(&format!("{}/prover/status", rpc_list[0]))
+                    .await
+                    .unwrap_or_default();
+                let base_seals = base_prover["total_seals_verified"].as_u64().unwrap_or(0);
+                let base_weight = base_prover["total_proof_weight_verified"].as_u64().unwrap_or(0);
+                let base_status = http_get_json(&format!("{}/status", rpc_list[0]))
+                    .await
+                    .unwrap_or_default();
+                let base_height = base_status["height"].as_u64().unwrap_or(0);
+
+                // Preload files into RAM so disk I/O never stalls pacing
+                let payloads: Vec<(String, Vec<u8>, u64)> = files
+                    .iter()
+                    .map(|p| -> Result<(String, Vec<u8>, u64)> {
+                        let bytes = std::fs::read(p)?;
+                        let sb: fort_node::SealedBatch = postcard::from_bytes(&bytes)?;
+                        Ok((p.display().to_string(), bytes, sb.txs.len() as u64))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let total_txs: u64 = payloads.iter().map(|(_, _, n)| *n).sum();
+                let total_batches = payloads.len() as u64;
+                let t_stream = std::time::Instant::now();
+                let mut accepted_batches = 0u64;
+                let mut accepted_txs = 0u64;
+                let mut rejected_batches = 0u64;
+                let mut sent_txs = 0u64;
+                let mut futs = Vec::with_capacity(payloads.len());
+
+                for (i, (_name, wire, n_txs)) in payloads.into_iter().enumerate() {
+                    if target_tps > 0.0 && sent_txs > 0 {
+                        let due = Duration::from_secs_f64(sent_txs as f64 / target_tps);
+                        let el = t_stream.elapsed();
+                        if due > el {
+                            tokio::time::sleep(due - el).await;
+                        }
+                    }
+                    sent_txs += n_txs;
+                    let rpcs_c = rpc_list.clone();
+                    futs.push(tokio::spawn(async move {
+                        for attempt in 0..rpcs_c.len().min(4) {
+                            let url = format!(
+                                "{}/prover/submit-batch",
+                                rpcs_c[(i + attempt) % rpcs_c.len()]
+                            );
+                            if let Ok(v) = http_post_binary(&url, wire.clone()).await {
+                                if v["ok"].as_bool().unwrap_or(false) {
+                                    return Ok::<u64, String>(n_txs);
+                                }
+                            }
+                        }
+                        Err("all target endpoints rejected batch".to_string())
+                    }));
+                }
+                for f in futs {
+                    match f.await {
+                        Ok(Ok(n)) => {
+                            accepted_batches += 1;
+                            accepted_txs += n;
+                        }
+                        _ => rejected_batches += 1,
+                    }
+                }
+                let submit_secs = t_stream.elapsed().as_secs_f64();
+
+                let mut finalised_seals = 0u64;
+                let mut finalised_txs = 0u64;
+                let mut end_height = base_height;
+                let mut finalised_secs = submit_secs;
+                if track_finality && accepted_batches > 0 {
+                    let deadline =
+                        std::time::Instant::now() + Duration::from_secs(finality_timeout_secs);
+                    while std::time::Instant::now() < deadline {
+                        if let Ok(ps) =
+                            http_get_json(&format!("{}/prover/status", rpc_list[0])).await
+                        {
+                            let cur_seals = ps["total_seals_verified"].as_u64().unwrap_or(base_seals);
+                            let cur_w = ps["total_proof_weight_verified"]
+                                .as_u64()
+                                .unwrap_or(base_weight);
+                            finalised_seals = cur_seals.saturating_sub(base_seals);
+                            finalised_txs = cur_w.saturating_sub(base_weight);
+                            finalised_secs = t_stream.elapsed().as_secs_f64();
+                            if finalised_seals >= accepted_batches {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    if let Ok(st) = http_get_json(&format!("{}/status", rpc_list[0])).await {
+                        end_height = st["height"].as_u64().unwrap_or(base_height);
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "action": "stream-dir",
+                        "total_batches": total_batches,
+                        "total_txs": total_txs,
+                        "target_tps": target_tps,
+                        "accepted_batches": accepted_batches,
+                        "accepted_txs": accepted_txs,
+                        "rejected_batches": rejected_batches,
+                        "submit_secs": (submit_secs * 1000.0).round() / 1000.0,
+                        "accepted_tps": (accepted_txs as f64 / submit_secs.max(1e-6) * 100.0).round() / 100.0,
+                        "finalised_seals": finalised_seals,
+                        "finalised_txs": finalised_txs,
+                        "finalised_secs": (finalised_secs * 1000.0).round() / 1000.0,
+                        "finalised_tps": (finalised_txs as f64 / finalised_secs.max(1e-6) * 100.0).round() / 100.0,
+                        "start_height": base_height,
+                        "end_height": end_height,
+                        "blocks_spanned": end_height.saturating_sub(base_height),
+                    }))?
+                );
+            } else {
+                anyhow::bail!("unknown --action '{action}' (expected seal-to-dir, stream-dir, or live-fold)");
             }
         }
         Commands::Storage { action } => match action {

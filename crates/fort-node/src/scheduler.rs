@@ -531,10 +531,52 @@ pub fn parallel_pre_verify_full(
     allow_fee_sponsorship: bool,
     allow_fip115_custody: bool,
 ) -> Vec<PreVerifyOutcome> {
+    parallel_pre_verify_with_seals(
+        txs,
+        expected_chain_id,
+        expected_genesis_hash,
+        pq_fuel,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        allow_fee_sponsorship,
+        allow_fip115_custody,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parallel_pre_verify_with_seals(
+    txs: &[TxEnvelope],
+    expected_chain_id: u64,
+    expected_genesis_hash: [u8; 32],
+    pq_fuel: &PqFuelSchedule,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    allow_fip115_custody: bool,
+    batch_sealed_shielded_count: usize,
+) -> Vec<PreVerifyOutcome> {
     let verifier = StarkShieldedEngine;
     let gas_cap = max_tx_gas.min(MAX_TX_GAS).max(1);
+    // Precompute each transaction's ordinal among shielded transactions so the parallel loop
+    // knows deterministically which leading shielded txs are covered by cold-verified `KoalaBatchSeal`s.
+    let mut shielded_ordinals: Vec<Option<usize>> = Vec::with_capacity(txs.len());
+    let mut s_ord = 0usize;
+    for env in txs {
+        if matches!(env.body.kind, TxKind::Shielded(_)) {
+            shielded_ordinals.push(Some(s_ord));
+            s_ord += 1;
+        } else {
+            shielded_ordinals.push(None);
+        }
+    }
     txs.par_iter()
-        .map(|env| {
+        .enumerate()
+        .map(|(tx_idx, env)| {
+            let is_covered_by_batch_seal = shielded_ordinals[tx_idx]
+                .map_or(false, |ord| ord < batch_sealed_shielded_count);
             if env.body.chain_id != expected_chain_id {
                 return PreVerifyOutcome {
                     valid: false,
@@ -784,7 +826,13 @@ pub fn parallel_pre_verify_full(
                             public_sender: None,
                         };
                     };
-                    let ok = verifier.verify(&pub_inputs, proof);
+                    let ok = if is_covered_by_batch_seal && proof.stark_proof.is_empty() {
+                        // Cryptographically covered by a cold-verified `Block.batch_seal` / `batch_seals`
+                        // whose `statements_root` committed to `pub_inputs.to_koala_inputs()` (`Protocol V14+`).
+                        proof.version == 3
+                    } else {
+                        verifier.verify(&pub_inputs, proof)
+                    };
                     PreVerifyOutcome {
                         valid: ok,
                         reason: if ok {
@@ -1135,6 +1183,50 @@ pub async fn execute_block_staged_with_policy(
     allow_fip115_custody: bool,
     tip_policy: ProposerTipPolicy<'_>,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    execute_block_staged_with_seals(
+        chain_id,
+        genesis_hash,
+        block_height,
+        block_timestamp_ms,
+        proposer,
+        txs,
+        provider,
+        vm,
+        fee_market,
+        max_tx_gas,
+        allow_shielded,
+        shielded_only,
+        allow_fee_sponsorship,
+        sponsor_epoch_blocks,
+        fixed_resource_fees,
+        allow_fip115_custody,
+        tip_policy,
+        0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_block_staged_with_seals(
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    block_height: u64,
+    block_timestamp_ms: u64,
+    proposer: Address,
+    txs: &[TxEnvelope],
+    provider: Arc<dyn StateProvider>,
+    vm: &FortVm,
+    fee_market: &LocalFeeMarket,
+    max_tx_gas: u64,
+    allow_shielded: bool,
+    shielded_only: bool,
+    allow_fee_sponsorship: bool,
+    sponsor_epoch_blocks: u64,
+    fixed_resource_fees: bool,
+    allow_fip115_custody: bool,
+    tip_policy: ProposerTipPolicy<'_>,
+    batch_sealed_shielded_count: usize,
+) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
     // Hard consensus gate (`[P0-14]` & `FIP-115` §2.1): when `shielded_only` is active (Protocol V5+),
     // ANY block containing a non-anonymous `TxKind::Public` transaction or unauthorized positive
     // `disclosed_value` MUST fail validation completely leaving ledger state 100% unchanged!
@@ -1205,7 +1297,7 @@ pub async fn execute_block_staged_with_policy(
     }
 
     // Stage 1: Parallel PQ signature & KoalaBear FRI STARK proof pre-verification on host threads.
-    let pre_verified = parallel_pre_verify_full(
+    let pre_verified = parallel_pre_verify_with_seals(
         txs,
         chain_id,
         genesis_hash,
@@ -1215,6 +1307,7 @@ pub async fn execute_block_staged_with_policy(
         shielded_only,
         allow_fee_sponsorship,
         allow_fip115_custody,
+        batch_sealed_shielded_count,
     );
 
     // Stage 2: Partition into conflict-free parallel execution waves.

@@ -73,7 +73,8 @@ pub use prover::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use agg::{
     aggregate_koala_batch, benchmark_koala_1024_stages, benchmark_l1_worker_loop,
-    compute_batch_statements_root, compute_outer_statement, decode_host_stark_seal_public_inputs,
+    canonical_koala_descriptor, compute_batch_statements_root, compute_outer_statement,
+    decode_host_stark_seal_public_inputs,
     decode_koala_descriptor, decode_outer_seal, descriptor_verifier_id,
     encode_host_stark_seal_public_inputs, encode_koala_descriptor, encode_outer_seal,
     get_or_decode_koala_descriptor, hash_leaf_statement_native, hash_node_native, make_out_cfg,

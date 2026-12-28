@@ -59,6 +59,7 @@ fn make_dummy_finalized_block(chain_id: u64, height: u64, parent_hash: [u8; 32],
         receipts: vec![],
         proposer_tip_note: None,
         batch_seal: None,
+        batch_seals: Vec::new(),
         bft_qc: None,
         equivocation_evidence: vec![],
     }

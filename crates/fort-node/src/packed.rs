@@ -68,6 +68,7 @@ pub(crate) fn page_bytes(block: &mut Block) -> Result<usize> {
 
 fn encode<P: Packet>(mut value: P) -> Result<Vec<u8>> {
     let mut proofs = Vec::new();
+    let mut seal_blobs = Vec::new();
     let mut length = 12usize;
     ensure!(value.blocks().len() <= 64, "too many blocks");
     for block in value.blocks() {
@@ -80,6 +81,20 @@ fn encode<P: Packet>(mut value: P) -> Result<Vec<u8>> {
                 ensure!(length <= P::LIMIT, "packet too large");
                 proofs.push(std::mem::take(&mut proof.stark_proof));
             }
+        }
+        if let Some(ref mut seal) = block.batch_seal {
+            let size = seal.seal_bytes.len();
+            ensure!(size <= crate::prover_network::MAX_OUTER_SEAL_BYTES, "oversize seal");
+            length = length.checked_add(4 + size).context("size overflow")?;
+            ensure!(length <= P::LIMIT, "packet too large");
+            seal_blobs.push(std::mem::take(&mut seal.seal_bytes));
+        }
+        for seal in &mut block.batch_seals {
+            let size = seal.seal_bytes.len();
+            ensure!(size <= crate::prover_network::MAX_OUTER_SEAL_BYTES, "oversize seal");
+            length = length.checked_add(4 + size).context("size overflow")?;
+            ensure!(length <= P::LIMIT, "packet too large");
+            seal_blobs.push(std::mem::take(&mut seal.seal_bytes));
         }
     }
     let raw = serde_json::to_vec(&value)?;
@@ -99,6 +114,10 @@ fn encode<P: Packet>(mut value: P) -> Result<Vec<u8>> {
     for proof in proofs {
         out.extend_from_slice(&u32::try_from(proof.len())?.to_le_bytes());
         out.extend_from_slice(&proof);
+    }
+    for blob in seal_blobs {
+        out.extend_from_slice(&u32::try_from(blob.len())?.to_le_bytes());
+        out.extend_from_slice(&blob);
     }
     Ok(out)
 }
@@ -147,6 +166,20 @@ fn decode<P: Packet>(wire: &[u8]) -> Result<P> {
             compute_list_root(&hashes) == block.header.witness_root,
             "witness root mismatch"
         );
+    }
+    for block in value.blocks() {
+        if let Some(ref mut seal) = block.batch_seal {
+            if seal.seal_bytes.is_empty() {
+                seal.seal_bytes =
+                    field(&mut remaining, crate::prover_network::MAX_OUTER_SEAL_BYTES)?.to_vec();
+            }
+        }
+        for seal in &mut block.batch_seals {
+            if seal.seal_bytes.is_empty() {
+                seal.seal_bytes =
+                    field(&mut remaining, crate::prover_network::MAX_OUTER_SEAL_BYTES)?.to_vec();
+            }
+        }
     }
     ensure!(remaining.is_empty(), "trailing packet bytes");
     Ok(value)

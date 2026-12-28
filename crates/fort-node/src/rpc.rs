@@ -732,6 +732,7 @@ struct StatusResponse {
     certificates_complete: bool,
     block_range_start: u64,
     block_range_end: u64,
+    earliest_historical_state_height: Option<u64>,
     earliest_certificate_height: Option<u64>,
     latest_certificate_height: Option<u64>,
     certificates_reconciled_at_height: u64,
@@ -1152,6 +1153,7 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
         certificates_complete: certs_complete,
         block_range_start: if height == 0 { 0 } else { floor.max(1) },
         block_range_end: height,
+        earliest_historical_state_height: node.earliest_historical_state_height().ok().flatten(),
         earliest_certificate_height: earliest_cert_h,
         latest_certificate_height: latest_cert_h,
         certificates_reconciled_at_height: index.reconciled,
@@ -1266,17 +1268,110 @@ fn build_tx_lookup_value(
     })
 }
 
-fn build_code_info_value(node: &FortNode, addr: &Address) -> Result<Value, String> {
+/// Parses an EVM/Fortitude block tag (`"latest"`, `"finalized"`, `"safe"`, `"earliest"`, integer,
+/// decimal string, or `"0x..."` hex string) into an optional historical block height.
+fn parse_optional_block_height(v: Option<&Value>, latest: u64) -> Result<Option<u64>, String> {
+    let Some(val) = v else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(n) = val.as_u64() {
+        if n > latest {
+            return Err(format!("requested block height {n} exceeds latest finalized height {latest}"));
+        }
+        return Ok(Some(n));
+    }
+    if let Some(s) = val.as_str() {
+        let t = s.trim();
+        if t.is_empty()
+            || t.eq_ignore_ascii_case("latest")
+            || t.eq_ignore_ascii_case("finalized")
+            || t.eq_ignore_ascii_case("safe")
+            || t.eq_ignore_ascii_case("pending")
+        {
+            return Ok(None);
+        }
+        if t.eq_ignore_ascii_case("earliest") {
+            return Ok(Some(0));
+        }
+        let parsed = if let Some(hex_s) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u64::from_str_radix(hex_s, 16)
+                .map_err(|_| format!("invalid hex block height '{t}'"))?
+        } else {
+            t.parse::<u64>()
+                .map_err(|_| format!("invalid block height '{t}'"))?
+        };
+        if parsed > latest {
+            return Err(format!(
+                "requested block height {parsed} exceeds latest finalized height {latest}"
+            ));
+        }
+        return Ok(Some(parsed));
+    }
+    Err("invalid block height parameter".to_string())
+}
+
+fn parse_query_height(query: &str, latest: u64) -> Result<Option<u64>, String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "height" || k == "block" || k == "block_number" {
+                return parse_optional_block_height(Some(&Value::String(v.to_string())), latest);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn build_code_info_value_at(
+    node: &FortNode,
+    addr: &Address,
+    target_height: Option<u64>,
+) -> Result<Value, String> {
     let proxy_slots: [&[u8]; 4] = [
         &PROXY_IMPLEMENTATION_SLOT,
         &PROXY_ADMIN_SLOT,
         &PROXY_TIMELOCK_SLOT,
         &PROXY_FROZEN_SLOT,
     ];
-    let (height, _roots, acct, code_bytes_opt, slot_vals) = node
-        .provider()
-        .snapshot_code_info(addr, &proxy_slots)
-        .map_err(|e| e.to_string())?;
+    let (height, acct, code_bytes_opt, slot_vals) = if let Some(req_h) = target_height {
+        let (h, _, _, is_latest) = node
+            .resolve_historical_context(Some(req_h))
+            .map_err(|e| e.to_string())?;
+        if is_latest {
+            let (hh, _roots, a, cb, sv) = node
+                .provider()
+                .snapshot_code_info(addr, &proxy_slots)
+                .map_err(|e| e.to_string())?;
+            (hh, a, cb, sv)
+        } else {
+            let a = node
+                .provider()
+                .get_account_at(addr, h)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let cb = match a.code_hash.filter(|ch| *ch != [0u8; 32]) {
+                Some(ch) => node.provider().get_code(&ch).map_err(|e| e.to_string())?,
+                None => None,
+            };
+            let mut sv = Vec::with_capacity(proxy_slots.len());
+            for slot in proxy_slots {
+                sv.push(
+                    node.provider()
+                        .get_storage_at(addr, slot, h)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            (h, a, cb, sv)
+        }
+    } else {
+        let (hh, _roots, a, cb, sv) = node
+            .provider()
+            .snapshot_code_info(addr, &proxy_slots)
+            .map_err(|e| e.to_string())?;
+        (hh, a, cb, sv)
+    };
     let (has_code, code_hash, code_size, bytecode_hex, storage_mode) =
         match (acct.code_hash.filter(|h| *h != [0u8; 32]), code_bytes_opt) {
             (Some(ch), Some(bytes)) => {
@@ -1313,12 +1408,19 @@ fn build_code_info_value(node: &FortNode, addr: &Address) -> Result<Value, Strin
     let immutable_vesting = is_immutable_vesting_contract(addr);
     let is_proxy = impl_addr.is_some() && !immutable_vesting;
     let (sys_init_addr, sys_init_key) = fort_state::pending_creator_init_key(addr);
-    let pending_creator_init = node
-        .provider()
-        .get_storage(&sys_init_addr, &sys_init_key)
-        .ok()
-        .flatten()
-        .map(hex::encode);
+    let pending_creator_init = if let Some(req_h) = target_height {
+        node.provider()
+            .get_storage_at(&sys_init_addr, &sys_init_key, req_h)
+            .ok()
+            .flatten()
+            .map(hex::encode)
+    } else {
+        node.provider()
+            .get_storage(&sys_init_addr, &sys_init_key)
+            .ok()
+            .flatten()
+            .map(hex::encode)
+    };
 
     Ok(json!({
         "address": addr.to_bech32m(),
@@ -2342,6 +2444,7 @@ async fn handle_http_route(
                 "total_proof_weight_verified": st.total_proof_weight_verified,
                 "total_escrow_paid": st.total_escrow_paid.to_string(),
                 "epoch_seals_count": st.epoch_seals.len(),
+                "sealed_batch_queue_len": node_c.sealed_batch_queue_len(),
                 "offset": q_offset,
                 "limit": q_limit,
                 "escrow_credits_by_payout": st.escrow_credits_by_payout.iter()
@@ -2371,6 +2474,10 @@ async fn handle_http_route(
             Ok(a) => a,
             Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
         };
+        let target_height = match parse_query_height(&query, node.latest_height()) {
+            Ok(h) => h,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        };
         if let Some(bucket_hex) = maybe_bucket {
             let bucket_id = match parse_hash32(bucket_hex) {
                 Ok(b) => b,
@@ -2378,9 +2485,8 @@ async fn handle_http_route(
             };
             let node_c = node.clone();
             return match run_blocking_rpc(&policy, move || {
-                let h = node_c.latest_height();
-                match node_c.get_custody_bucket(&addr, &bucket_id) {
-                    Ok(Some(b)) => Ok(json!({
+                match node_c.get_custody_bucket_at(&addr, &bucket_id, target_height) {
+                    Ok((Some(b), h)) => Ok(json!({
                         "contract": addr.to_bech32m(),
                         "bucket_id": hex::encode(b.bucket_id),
                         "exists": true,
@@ -2396,7 +2502,7 @@ async fn handle_http_route(
                         "effective_state": format!("{:?}", b.effective_state(h)),
                         "height": h,
                     })),
-                    Ok(None) => Ok(json!({
+                    Ok((None, h)) => Ok(json!({
                         "contract": addr.to_bech32m(),
                         "bucket_id": hex::encode(bucket_id),
                         "exists": false,
@@ -2408,20 +2514,19 @@ async fn handle_http_route(
             .await
             {
                 Ok(v) => json_response(StatusCode::OK, v),
-                Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+                Err((_, e)) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
             };
         }
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
-            let h = node_c.latest_height();
+            let (cs_opt, h) = node_c
+                .get_custody_state_at(&addr, target_height)
+                .map_err(|e| (-32000, e.to_string()))?;
             let params = node_c.active_protocol_params(h.saturating_add(1));
             let immutable_vesting = fort_state::is_fip101_vesting_contract(&addr);
-            let mut cs = node_c
-                .get_custody_state(&addr)
-                .map_err(|e| (-32000, e.to_string()))?
-                .unwrap_or_default();
+            let mut cs = cs_opt.unwrap_or_default();
             if cs.custody_balance == 0 && !immutable_vesting {
-                if let Ok(Some(acct)) = node_c.provider().get_account(&addr) {
+                if let Ok((Some(acct), _, _)) = node_c.get_account_at(&addr, Some(h)) {
                     if acct.code_hash.is_some() && acct.balance > 0 {
                         cs.custody_balance = acct.balance;
                     }
@@ -3131,10 +3236,14 @@ async fn handle_http_route(
                 json!({ "error": "invalid address" }),
             );
         };
+        let target_height = match parse_query_height(&query, node.latest_height()) {
+            Ok(h) => h,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        };
         let node_c = node.clone();
         let res = run_blocking_rpc(&policy, move || {
-            let acct = node_c
-                .get_account(&addr)
+            let (acct, _, _) = node_c
+                .get_account_at(&addr, target_height)
                 .map_err(|e| (-32000, e.to_string()))?;
             serde_json::to_value(acct).map_err(|e| (-32000, e.to_string()))
         })
@@ -3144,11 +3253,11 @@ async fn handle_http_route(
         }
         return match res {
             Ok(v) => json_response(StatusCode::OK, v),
-            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+            Err((_, e)) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
         };
     }
 
-    // Contract bytecode, storage mode & FIP-1967 proxy inspection: `GET /code/{addr}`
+    // Contract bytecode, storage mode & FIP-1967 proxy inspection: `GET /code/{addr}[?height=H]`
     if method == Method::GET && path.starts_with("/code/") {
         let addr_str = &path["/code/".len()..];
         let Ok(addr) = parse_address_flexible(addr_str) else {
@@ -3157,9 +3266,13 @@ async fn handle_http_route(
                 json!({ "error": "invalid contract address" }),
             );
         };
+        let target_height = match parse_query_height(&query, node.latest_height()) {
+            Ok(h) => h,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        };
         let node_c = node.clone();
         let res = run_blocking_rpc(&policy, move || {
-            build_code_info_value(&node_c, &addr).map_err(|e| (-32000, e))
+            build_code_info_value_at(&node_c, &addr, target_height).map_err(|e| (-32000, e))
         })
         .await;
         if policy.require_quorum_readiness && !node.rpc_ready() {
@@ -3167,7 +3280,7 @@ async fn handle_http_route(
         }
         return match res {
             Ok(v) => json_response(StatusCode::OK, v),
-            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+            Err((_, e)) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
         };
     }
 
@@ -3279,17 +3392,32 @@ async fn handle_http_route(
                 json!({ "error": "invalid key hex" }),
             );
         };
+        let target_height = match parse_query_height(&query, node.latest_height()) {
+            Ok(h) => h,
+            Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        };
         let node_c = node.clone();
         let res = run_blocking_rpc(&policy, move || {
-            let (height, roots, val) = node_c
-                .provider()
-                .snapshot_storage_slot(&addr, &key_bytes)
-                .map_err(|e| (-32000, e.to_string()))?;
-            Ok(json!({
-                "value_hex": val.map(hex::encode),
-                "height": height,
-                "state_root": hex::encode(roots.state_root),
-            }))
+            if let Some(req_h) = target_height {
+                let (val, height, state_root) = node_c
+                    .get_storage_at(&addr, &key_bytes, Some(req_h))
+                    .map_err(|e| (-32000, e.to_string()))?;
+                Ok(json!({
+                    "value_hex": val.map(hex::encode),
+                    "height": height,
+                    "state_root": hex::encode(state_root),
+                }))
+            } else {
+                let (height, roots, val) = node_c
+                    .provider()
+                    .snapshot_storage_slot(&addr, &key_bytes)
+                    .map_err(|e| (-32000, e.to_string()))?;
+                Ok(json!({
+                    "value_hex": val.map(hex::encode),
+                    "height": height,
+                    "state_root": hex::encode(roots.state_root),
+                }))
+            }
         })
         .await;
         if policy.require_quorum_readiness && !node.rpc_ready() {
@@ -3297,7 +3425,7 @@ async fn handle_http_route(
         }
         return match res {
             Ok(v) => json_response(StatusCode::OK, v),
-            Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+            Err((_, e)) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
         };
     }
 
@@ -3554,30 +3682,43 @@ async fn handle_http_route(
             },
             _ => [0u8; 32],
         };
+        let target_height = match v
+            .get("height")
+            .or_else(|| v.get("block"))
+            .or_else(|| v.get("block_number"))
+            .or_else(|| v.get("blockNumber"))
+        {
+            Some(hv) => match parse_optional_block_height(Some(hv), node.latest_height()) {
+                Ok(h) => h,
+                Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+            },
+            None => match parse_query_height(&query, node.latest_height()) {
+                Ok(h) => h,
+                Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+            },
+        };
         let Ok(_call_permit) = policy.blocking_sem.clone().try_acquire_owned() else {
             return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({ "error": "RPC call concurrency limit reached; retry shortly" }),
             );
         };
-        let height = node.latest_height();
-        let state_root = node.state_roots().ok().map(|r| hex::encode(r.state_root));
         let call_res = tokio::time::timeout(
             RPC_CALL_TIMEOUT,
-            node.call_contract_readonly(contract, caller_tag, payload),
+            node.call_contract_readonly_at(contract, caller_tag, payload, target_height),
         )
         .await;
         if policy.require_quorum_readiness && !node.rpc_ready() {
             return rest_quorum_not_ready();
         }
         return match call_res {
-            Ok(Ok(out)) => json_response(
+            Ok(Ok((out, height, state_root))) => json_response(
                 StatusCode::OK,
                 json!({
                     "output_hex": hex::encode(out),
                     "caller_tag_hex": hex::encode(caller_tag),
                     "height": height,
-                    "state_root": state_root,
+                    "state_root": hex::encode(state_root),
                 }),
             ),
             Ok(Err(e)) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
@@ -3585,6 +3726,67 @@ async fn handle_http_route(
                 StatusCode::GATEWAY_TIMEOUT,
                 json!({ "error": "contract read-only call timed out" }),
             ),
+        };
+    }
+
+    if method == Method::POST && path == "/prover/submit-batch" {
+        const MAX_SEALED_BATCH_HTTP_BYTES: usize = 8 * 1024 * 1024;
+        let is_binary = req
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.contains("application/octet-stream"))
+            .unwrap_or(false);
+        let collected = match collect_body_bounded(
+            req.into_body(),
+            MAX_SEALED_BATCH_HTTP_BYTES,
+            "sealed batch exceeds 8 MiB limit",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let sb: crate::prover_network::SealedBatch = if is_binary {
+            match postcard::from_bytes(&collected) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("invalid binary SealedBatch postcard: {e}") }),
+                    );
+                }
+            }
+        } else {
+            match serde_json::from_slice(&collected) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("invalid SealedBatch json: {e}") }),
+                    );
+                }
+            }
+        };
+        let node_c = node.clone();
+        return match run_blocking_rpc(&policy, move || {
+            node_c
+                .submit_sealed_batch(sb)
+                .map_err(|e| (-32000, format!("{e:#}")))
+        })
+        .await
+        {
+            Ok((batch_id, verified_txs, queued)) => json_response(
+                StatusCode::ACCEPTED,
+                json!({
+                    "ok": true,
+                    "batch_id": hex::encode(batch_id),
+                    "verified_txs": verified_txs,
+                    "queued": queued,
+                    "queue_len": node.sealed_batch_queue_len(),
+                }),
+            ),
+            Err((_, msg)) => json_response(StatusCode::BAD_REQUEST, json!({ "error": msg })),
         };
     }
 
@@ -4577,10 +4779,13 @@ async fn dispatch_json_rpc(
 
         // ---- Contracts, State & Proofs ----
         "fort_call" => {
-            let obj = if params.is_array() {
-                params.get(0).cloned().unwrap_or(Value::Null)
+            let (obj, positional_block) = if params.is_array() {
+                (
+                    params.get(0).cloned().unwrap_or(Value::Null),
+                    params.get(1).cloned(),
+                )
             } else {
-                params
+                (params, None)
             };
             let to_s = obj
                 .get("to")
@@ -4609,14 +4814,22 @@ async fn dispatch_json_rpc(
                 Some(h) if !h.is_empty() => parse_hash32(h).map_err(|e| (-32602, e))?,
                 _ => [0u8; 32],
             };
+            let block_val = positional_block.as_ref().or_else(|| {
+                obj.get("height")
+                    .or_else(|| obj.get("block"))
+                    .or_else(|| obj.get("block_number"))
+                    .or_else(|| obj.get("blockNumber"))
+            });
+            let target_height =
+                parse_optional_block_height(block_val, node.latest_height()).map_err(|e| (-32602, e))?;
             let _call_permit = policy
                 .blocking_sem
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| (-32005, "RPC call concurrency limit reached; retry shortly".to_string()))?;
-            let out = tokio::time::timeout(
+            let (out, height, state_root) = tokio::time::timeout(
                 RPC_CALL_TIMEOUT,
-                node.call_contract_readonly(contract, caller_tag, payload),
+                node.call_contract_readonly_at(contract, caller_tag, payload, target_height),
             )
             .await
             .map_err(|_| (-32000, "contract read-only call timed out".to_string()))?
@@ -4625,7 +4838,8 @@ async fn dispatch_json_rpc(
             Ok(json!({
                 "output_hex": hex::encode(out),
                 "caller_tag_hex": hex::encode(caller_tag),
-                "height": node.latest_height(),
+                "height": height,
+                "state_root": hex::encode(state_root),
             }))
         }
 
@@ -4634,10 +4848,15 @@ async fn dispatch_json_rpc(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| (-32602, "missing address".to_string()))?;
             let addr = parse_address_flexible(addr_s).map_err(|e| (-32602, e))?;
+            let block_val = param_at(&params, "height", 1)
+                .or_else(|| params.get("block"))
+                .or_else(|| params.get("block_number"));
+            let target_height =
+                parse_optional_block_height(block_val, node.latest_height()).map_err(|e| (-32602, e))?;
             let node_c = node.clone();
             let res = run_blocking_rpc(policy, move || {
-                let acct = node_c
-                    .get_account(&addr)
+                let (acct, _, _) = node_c
+                    .get_account_at(&addr, target_height)
                     .map_err(|e| (-32000, e.to_string()))?;
                 serde_json::to_value(acct).map_err(|e| (-32000, e.to_string()))
             })
@@ -4651,9 +4870,14 @@ async fn dispatch_json_rpc(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| (-32602, "missing address".to_string()))?;
             let addr = parse_address_flexible(addr_s).map_err(|e| (-32602, e))?;
+            let block_val = param_at(&params, "height", 1)
+                .or_else(|| params.get("block"))
+                .or_else(|| params.get("block_number"));
+            let target_height =
+                parse_optional_block_height(block_val, node.latest_height()).map_err(|e| (-32602, e))?;
             let node_c = node.clone();
             let res = run_blocking_rpc(policy, move || {
-                build_code_info_value(&node_c, &addr).map_err(|e| (-32000, e))
+                build_code_info_value_at(&node_c, &addr, target_height).map_err(|e| (-32000, e))
             })
             .await?;
             ensure_rpc_ready(node, policy)?;
@@ -4672,19 +4896,37 @@ async fn dispatch_json_rpc(
             let addr = parse_address_flexible(addr_s).map_err(|e| (-32602, e))?;
             let key_bytes =
                 hex::decode(key_s.trim_start_matches("0x")).map_err(|e| (-32602, e.to_string()))?;
+            let block_val = param_at(&params, "height", 2)
+                .or_else(|| params.get("block"))
+                .or_else(|| params.get("block_number"));
+            let target_height =
+                parse_optional_block_height(block_val, node.latest_height()).map_err(|e| (-32602, e))?;
             let node_c = node.clone();
             let res = run_blocking_rpc(policy, move || {
-                let (height, roots, val) = node_c
-                    .provider()
-                    .snapshot_storage_slot(&addr, &key_bytes)
-                    .map_err(|e| (-32000, e.to_string()))?;
-                Ok(json!({
-                    "address": addr.to_bech32m(),
-                    "key_hex": hex::encode(&key_bytes),
-                    "value_hex": val.map(hex::encode),
-                    "height": height,
-                    "state_root": hex::encode(roots.state_root),
-                }))
+                if let Some(req_h) = target_height {
+                    let (val, height, state_root) = node_c
+                        .get_storage_at(&addr, &key_bytes, Some(req_h))
+                        .map_err(|e| (-32000, e.to_string()))?;
+                    Ok(json!({
+                        "address": addr.to_bech32m(),
+                        "key_hex": hex::encode(&key_bytes),
+                        "value_hex": val.map(hex::encode),
+                        "height": height,
+                        "state_root": hex::encode(state_root),
+                    }))
+                } else {
+                    let (height, roots, val) = node_c
+                        .provider()
+                        .snapshot_storage_slot(&addr, &key_bytes)
+                        .map_err(|e| (-32000, e.to_string()))?;
+                    Ok(json!({
+                        "address": addr.to_bech32m(),
+                        "key_hex": hex::encode(&key_bytes),
+                        "value_hex": val.map(hex::encode),
+                        "height": height,
+                        "state_root": hex::encode(roots.state_root),
+                    }))
+                }
             })
             .await?;
             ensure_rpc_ready(node, policy)?;

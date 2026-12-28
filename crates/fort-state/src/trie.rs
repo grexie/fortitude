@@ -527,6 +527,45 @@ impl NoteCommitmentTree {
         start_idx as u64
     }
 
+    /// Computes the exact post-append root of `self.append_bulk(commitments)` in `O(K + depth)`
+    /// time and `O(K)` memory WITHOUT cloning `self.levels` (`16+ MB` on 250k-note chains!).
+    pub fn preview_root_with_appends(&self, commitments: &[[u8; 32]]) -> [u8; 32] {
+        if commitments.is_empty() {
+            return self.root();
+        }
+        let start_idx = self.levels[0].len();
+        assert!(
+            start_idx.saturating_add(commitments.len()) <= MAX_NOTE_TREE_LEAVES,
+            "NoteCommitmentTree::preview_root_with_appends capacity {} exceeded",
+            MAX_NOTE_TREE_LEAVES
+        );
+        let mut lo = start_idx;
+        let mut cur: Vec<[u8; 32]> = commitments.to_vec();
+        for depth in 0..NOTE_TREE_DEPTH {
+            let hi = lo + cur.len() - 1;
+            let p_lo = lo / 2;
+            let p_hi = hi / 2;
+            let zero = self.zero_hashes[depth];
+            let base_level = &self.levels[depth];
+            let mut next = Vec::with_capacity(p_hi - p_lo + 1);
+            let get_node = |idx: usize| -> [u8; 32] {
+                if idx >= lo && idx <= hi {
+                    cur[idx - lo]
+                } else {
+                    base_level.get(idx).copied().unwrap_or(zero)
+                }
+            };
+            for p_idx in p_lo..=p_hi {
+                let left = get_node(p_idx * 2);
+                let right = get_node(p_idx * 2 + 1);
+                next.push(Self::hash_pair(&left, &right));
+            }
+            lo = p_lo;
+            cur = next;
+        }
+        cur[0]
+    }
+
     /// Returns the current depth-32 note commitment tree root in `O(1)`.
     pub fn root(&self) -> [u8; 32] {
         self.levels[NOTE_TREE_DEPTH]

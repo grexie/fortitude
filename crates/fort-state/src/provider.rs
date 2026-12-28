@@ -7,7 +7,7 @@ use crate::trie::{
     compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
     ShieldedNoteRecord, SparseMerkleTrie, NOTE_TREE_DEPTH,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -1032,6 +1032,144 @@ pub trait StateProvider: Send + Sync {
         expected_roots: StateRoots,
         expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots>;
+    /// Earliest block height at which this provider has indexed historical account/storage/custody state.
+    /// `Some(0)` on full genesis/archive nodes; `Some(H)` on snapshot-synced nodes; `None` if unsupported.
+    fn earliest_historical_state_height(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    /// Reads the historical `Account` state as of finalized block `height` (`O(log N)` indexed lookup).
+    fn get_account_at(&self, _addr: &Address, _height: u64) -> Result<Option<Account>> {
+        bail!("historical state queries are not supported by this state provider")
+    }
+    /// Reads a historical contract storage slot as of finalized block `height` (`O(log N)` indexed lookup).
+    fn get_storage_at(
+        &self,
+        _contract: &Address,
+        _key: &[u8],
+        _height: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        bail!("historical state queries are not supported by this state provider")
+    }
+    /// Reads the historical `FIP-115` `ContractCustodyState` as of finalized block `height`.
+    fn get_custody_state_at(
+        &self,
+        _contract: &Address,
+        _height: u64,
+    ) -> Result<Option<ContractCustodyState>> {
+        bail!("historical state queries are not supported by this state provider")
+    }
+    /// Reads a historical `FIP-115` `ReservedBucket` as of finalized block `height`.
+    fn get_custody_bucket_at(
+        &self,
+        _contract: &Address,
+        _bucket_id: &[u8; 32],
+        _height: u64,
+    ) -> Result<Option<ReservedBucket>> {
+        bail!("historical state queries are not supported by this state provider")
+    }
+}
+
+/// Read-only `StateProvider` projection pinned to a specific historical block height `H`.
+/// Wraps any archive-capable `StateProvider` so `FortVm` + `BlockOverlay` can execute arbitrary
+/// read-only contract calls (`fort_call` / `POST /call`), cross-contract calls, and `FIP-115`
+/// custody reads against exact state as of block `H` with zero state cloning.
+pub struct HistoricalStateView {
+    inner: Arc<dyn StateProvider>,
+    height: u64,
+}
+
+impl HistoricalStateView {
+    pub fn new(inner: Arc<dyn StateProvider>, height: u64) -> Self {
+        Self { inner, height }
+    }
+
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+}
+
+impl StateProvider for HistoricalStateView {
+    fn get_account(&self, addr: &Address) -> Result<Option<Account>> {
+        self.inner.get_account_at(addr, self.height)
+    }
+    fn get_storage(&self, contract: &Address, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.inner.get_storage_at(contract, key, self.height)
+    }
+    fn get_code(&self, code_hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        self.inner.get_code(code_hash)
+    }
+    fn has_nullifier(&self, nullifier: &[u8; 32]) -> Result<bool> {
+        self.inner.has_nullifier(nullifier)
+    }
+    fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
+        self.inner.is_known_note_root(root)
+    }
+    fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>> {
+        self.inner.note_merkle_path(leaf_index)
+    }
+    fn list_notes(&self, from_index: u64, limit: usize) -> Result<Vec<ShieldedNoteRecord>> {
+        self.inner.list_notes(from_index, limit)
+    }
+    fn state_roots(&self) -> Result<StateRoots> {
+        self.inner.state_roots()
+    }
+    fn get_chain_meta(&self) -> Result<ChainMeta> {
+        let mut m = self.inner.get_chain_meta()?;
+        m.height = self.height;
+        Ok(m)
+    }
+    fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
+        self.inner.get_custody_state_at(contract, self.height)
+    }
+    fn get_custody_bucket(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+    ) -> Result<Option<ReservedBucket>> {
+        self.inner.get_custody_bucket_at(contract, bucket_id, self.height)
+    }
+    fn get_custody_note(
+        &self,
+        contract: &Address,
+        note_cm: &[u8; 32],
+    ) -> Result<Option<CustodyNoteRecord>> {
+        self.inner.get_custody_note(contract, note_cm)
+    }
+    fn has_spent_custody_note(&self, note_cm: &[u8; 32]) -> Result<bool> {
+        self.inner.has_spent_custody_note(note_cm)
+    }
+    fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
+        self.inner.get_sponsor_budget(sponsor_id)
+    }
+    fn has_sponsor_nonce(&self, sponsor_id: &[u8; 32], nonce: u64) -> Result<bool> {
+        self.inner.has_sponsor_nonce(sponsor_id, nonce)
+    }
+    fn commit_chain_meta(&self, _meta: ChainMeta) -> Result<()> {
+        bail!("HistoricalStateView is strictly read-only")
+    }
+    fn preview_batch_roots(&self, _batch: &StateWriteBatch) -> Result<StateRoots> {
+        bail!("HistoricalStateView is strictly read-only")
+    }
+    fn certificate_index(&self) -> Result<CertificateIndex> {
+        self.inner.certificate_index()
+    }
+    fn mark_reconciled(&self, _height: u64) -> Result<()> {
+        bail!("HistoricalStateView is strictly read-only")
+    }
+    fn commit_batch(&self, _batch: StateWriteBatch) -> Result<StateRoots> {
+        bail!("HistoricalStateView is strictly read-only")
+    }
+    fn export_snapshot(&self) -> Result<FullStateSnapshot> {
+        bail!("HistoricalStateView does not support export_snapshot")
+    }
+    fn import_snapshot_verified(
+        &self,
+        _snapshot: FullStateSnapshot,
+        _expected_roots: StateRoots,
+        _expected_manifest_hash: Option<[u8; 32]>,
+    ) -> Result<StateRoots> {
+        bail!("HistoricalStateView is strictly read-only")
+    }
 }
 
 struct MemoryStateInner {
@@ -1086,6 +1224,18 @@ struct MemoryStateInner {
     local_bft_votes: BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>>,
     /// Durable BFT validator lock states keyed by `(chain_id, validator)` (`v0.6.0`).
     local_bft_locks: BTreeMap<(u64, Address), BftLockState>,
+    /// Lazy self-synchronizing cache of `(note_tree_epoch, notes_len, serialized_72B_records)` so
+    /// `compute_manifest_hash_in_place` and `preview_batch_manifest_hash_in_place` never re-hash
+    /// 250,000+ immutable `EncryptedNote`s on every block proposal/validation!
+    cached_notes_manifest: Arc<Mutex<(u64, usize, Vec<u8>)>>,
+    /// Earliest block height at which historical account/storage/custody queries are available.
+    earliest_historical_state_height: u64,
+    /// Height-versioned history maps (populated in RAM `MemoryStateProvider`; `SqliteStateProvider`
+    /// keeps these empty and queries indexed SQLite `*_history` tables directly!).
+    account_history: BTreeMap<Address, BTreeMap<u64, Option<Account>>>,
+    storage_history: BTreeMap<(Address, Vec<u8>), BTreeMap<u64, Option<Vec<u8>>>>,
+    custody_history: BTreeMap<Address, BTreeMap<u64, ContractCustodyState>>,
+    custody_bucket_history: BTreeMap<(Address, [u8; 32]), BTreeMap<u64, ReservedBucket>>,
 }
 
 impl Default for MemoryStateInner {
@@ -1121,6 +1271,12 @@ impl Default for MemoryStateInner {
             initialized_signers: BTreeSet::new(),
             local_bft_votes: BTreeMap::new(),
             local_bft_locks: BTreeMap::new(),
+            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            earliest_historical_state_height: 0,
+            account_history: BTreeMap::new(),
+            storage_history: BTreeMap::new(),
+            custody_history: BTreeMap::new(),
+            custody_bucket_history: BTreeMap::new(),
         }
     }
 }
@@ -1217,30 +1373,55 @@ impl MemoryStateInner {
         }
     }
 
+    /// Appends any newly-added `self.notes` entries into `self.cached_notes_manifest` in `O(delta)`
+    /// (zero re-hashing of existing notes!), resetting automatically on epoch rollover/import.
+    fn sync_notes_manifest_cache(&self) -> std::sync::MutexGuard<'_, (u64, usize, Vec<u8>)> {
+        let mut cache = self.cached_notes_manifest.lock().unwrap();
+        let epoch = self.meta.note_tree_epoch;
+        if cache.0 != epoch || cache.1 > self.notes.len() {
+            cache.0 = epoch;
+            cache.1 = 0;
+            cache.2.clear();
+            cache.2.reserve(self.notes.len() * 72);
+        }
+        if cache.1 < self.notes.len() {
+            let add = self.notes.len() - cache.1;
+            cache.2.reserve(add * 72);
+            for rec in &self.notes[cache.1..] {
+                cache.2.extend_from_slice(&rec.leaf_index.to_le_bytes());
+                cache.2.extend_from_slice(&rec.commitment);
+                cache.2.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+            }
+            cache.1 = self.notes.len();
+        }
+        cache
+    }
+
     /// Computes the exact same `b"fort:snap:manifest:v2:"` digest as `FullStateSnapshot::compute_manifest_hash`
-    /// directly in-place in `O(num_epochs)` without cloning accounts, storage, bytecode, nullifiers, or notes (`v0.6.0`, `[C-H10]`).
+    /// directly in-place using incremental `cached_notes_manifest` + streaming SHA3-256 (`[C-H10]`).
     fn compute_manifest_hash_in_place(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(512);
-        buf.extend_from_slice(b"fort:snap:manifest:v2:");
-        buf.extend_from_slice(&self.roots.state_root);
-        buf.extend_from_slice(&self.roots.accounts_root);
-        buf.extend_from_slice(&self.roots.note_root);
-        buf.extend_from_slice(&self.roots.nullifier_root);
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(b"fort:snap:manifest:v2:");
+        hasher.update(self.roots.state_root);
+        hasher.update(self.roots.accounts_root);
+        hasher.update(self.roots.note_root);
+        hasher.update(self.roots.nullifier_root);
 
         // `self.code` is already a BTreeMap sorted by `code_hash`!
-        buf.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
+        hasher.update((self.code.len() as u32).to_le_bytes());
         for (h, bytes) in &self.code {
-            buf.extend_from_slice(h);
-            buf.extend_from_slice(&sha3_256(bytes));
+            hasher.update(h);
+            hasher.update(sha3_256(bytes));
         }
 
-        buf.extend_from_slice(&(self.notes.len() as u32).to_le_bytes());
-        for rec in &self.notes {
-            buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
-            buf.extend_from_slice(&rec.commitment);
-            buf.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+        hasher.update((self.notes.len() as u32).to_le_bytes());
+        {
+            let cache = self.sync_notes_manifest_cache();
+            hasher.update(&cache.2);
         }
 
+        let mut buf = Vec::with_capacity(512);
         buf.extend_from_slice(&(self.note_root_history.len() as u32).to_le_bytes());
         for r in &self.note_root_history {
             buf.extend_from_slice(r);
@@ -1291,7 +1472,8 @@ impl MemoryStateInner {
             buf.extend_from_slice(b"fort:snap:modeb:v1:");
             buf.extend_from_slice(&mr);
         }
-        sha3_256(&buf)
+        hasher.update(&buf);
+        hasher.finalize().into()
     }
 
     /// Computes the exact post-commit `manifest_hash` for `batch` WITHOUT mutating `self`
@@ -1366,10 +1548,9 @@ impl MemoryStateInner {
         if !will_rollover {
             let total_notes = self.notes.len() + batch.new_notes.len();
             buf.extend_from_slice(&(total_notes as u32).to_le_bytes());
-            for rec in &self.notes {
-                buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
-                buf.extend_from_slice(&rec.commitment);
-                buf.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+            {
+                let cache = self.sync_notes_manifest_cache();
+                buf.extend_from_slice(&cache.2);
             }
             let base_idx = self.note_tree.len() as u64;
             for (off, (cm, enc)) in batch.new_notes.iter().enumerate() {
@@ -1535,10 +1716,12 @@ impl MemoryStateInner {
         }
     }
 
-    fn apply_batch_incremental(
+    fn apply_batch_incremental_with_base(
         &mut self,
         batch: &StateWriteBatch,
         retain_historical_in_ram: bool,
+        base_note_tree: Option<&NoteCommitmentTree>,
+        base_nullifiers: Option<&BTreeSet<[u8; 32]>>,
     ) -> AppliedBatchOutput {
         let mut dirty_accounts: BTreeSet<Address> = BTreeSet::new();
 
@@ -1576,7 +1759,8 @@ impl MemoryStateInner {
 
         let present_val = smt_value_hash(&[1u8]);
         for nf in &batch.nullifiers {
-            if self.nullifiers.insert(*nf) {
+            let already = base_nullifiers.map_or(false, |b| b.contains(nf));
+            if !already && self.nullifiers.insert(*nf) {
                 self.nullifier_trie.insert_hashed(*nf, present_val);
             }
         }
@@ -1614,68 +1798,87 @@ impl MemoryStateInner {
         }
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
-        if batch.new_notes.len() >= 64
-            && (self.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) <= cap
-        {
+        let note_root = if let Some(base_tree) = base_note_tree {
             let cms: Vec<[u8; 32]> = batch.new_notes.iter().map(|(cm, _)| *cm).collect();
-            let start_leaf = self.note_tree.append_bulk(&cms);
-            self.notes.reserve(batch.new_notes.len());
+            let start_leaf = base_tree.len() as u64;
             appended_active_notes.reserve(batch.new_notes.len());
             for (offset, (cm, enc)) in batch.new_notes.iter().enumerate() {
-                let rec = ShieldedNoteRecord {
+                appended_active_notes.push(ShieldedNoteRecord {
                     leaf_index: start_leaf + offset as u64,
                     commitment: *cm,
                     encrypted_note: enc.clone(),
-                };
-                self.notes.push(rec.clone());
-                appended_active_notes.push(rec);
+                });
             }
+            base_tree.preview_root_with_appends(&cms)
         } else {
-            for (cm, enc) in &batch.new_notes {
-                // Deterministic automatic note-tree epoch rollover when active tree reaches capacity (`[A07]`)!
-                if (self.note_tree.len() as u64) >= cap {
-                    let archived_epoch = self.meta.note_tree_epoch;
-                    let archived_root = self.note_tree.root();
-                    let leaf_count = self.note_tree.len() as u64;
-                    let internal_levels = self.note_tree.levels()[1..].to_vec();
-                    if !self.meta.retained_epoch_note_roots.contains(&archived_root) {
-                        self.meta.retained_epoch_note_roots.push(archived_root);
-                    }
-                    self.record_note_root(archived_root);
-                    let archived_notes = std::mem::take(&mut self.notes);
-                    let archived_tree = std::mem::replace(&mut self.note_tree, NoteCommitmentTree::default());
-                    let epoch_digest =
-                        compute_archived_epoch_digest(archived_epoch, &archived_root, &archived_notes);
-                    self.cached_historical_epoch_digests
-                        .insert(archived_epoch, (archived_root, epoch_digest));
-                    if retain_historical_in_ram {
-                        self.historical_epoch_notes
-                            .insert(archived_epoch, archived_notes.clone());
-                        self.historical_epoch_trees
-                            .insert(archived_epoch, archived_tree);
-                    }
-                    rollovers.push(ArchivedEpochRollover {
-                        epoch: archived_epoch,
-                        root: archived_root,
-                        leaf_count,
-                        notes: archived_notes,
-                        internal_levels,
-                    });
-                    self.meta.note_tree_epoch = self.meta.note_tree_epoch.saturating_add(1);
-                    let fresh_root = self.note_tree.root();
-                    self.record_note_root(fresh_root);
-                    appended_active_notes.clear();
+            if batch.new_notes.len() >= 64
+                && (self.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) <= cap
+            {
+                let cms: Vec<[u8; 32]> = batch.new_notes.iter().map(|(cm, _)| *cm).collect();
+                let start_leaf = self.note_tree.append_bulk(&cms);
+                self.notes.reserve(batch.new_notes.len());
+                appended_active_notes.reserve(batch.new_notes.len());
+                for (offset, (cm, enc)) in batch.new_notes.iter().enumerate() {
+                    let rec = ShieldedNoteRecord {
+                        leaf_index: start_leaf + offset as u64,
+                        commitment: *cm,
+                        encrypted_note: enc.clone(),
+                    };
+                    self.notes.push(rec.clone());
+                    appended_active_notes.push(rec);
                 }
-                let leaf_index = self.note_tree.append(*cm);
-                let rec = ShieldedNoteRecord {
-                    leaf_index,
-                    commitment: *cm,
-                    encrypted_note: enc.clone(),
-                };
-                self.notes.push(rec.clone());
-                appended_active_notes.push(rec);
+            } else {
+                for (cm, enc) in &batch.new_notes {
+                    // Deterministic automatic note-tree epoch rollover when active tree reaches capacity (`[A07]`)!
+                    if (self.note_tree.len() as u64) >= cap {
+                        let archived_epoch = self.meta.note_tree_epoch;
+                        let archived_root = self.note_tree.root();
+                        let leaf_count = self.note_tree.len() as u64;
+                        let internal_levels = self.note_tree.levels()[1..].to_vec();
+                        if !self.meta.retained_epoch_note_roots.contains(&archived_root) {
+                            self.meta.retained_epoch_note_roots.push(archived_root);
+                        }
+                        self.record_note_root(archived_root);
+                        let archived_notes = std::mem::take(&mut self.notes);
+                        let archived_tree =
+                            std::mem::replace(&mut self.note_tree, NoteCommitmentTree::default());
+                        let epoch_digest = compute_archived_epoch_digest(
+                            archived_epoch,
+                            &archived_root,
+                            &archived_notes,
+                        );
+                        self.cached_historical_epoch_digests
+                            .insert(archived_epoch, (archived_root, epoch_digest));
+                        if retain_historical_in_ram {
+                            self.historical_epoch_notes
+                                .insert(archived_epoch, archived_notes.clone());
+                            self.historical_epoch_trees
+                                .insert(archived_epoch, archived_tree);
+                        }
+                        rollovers.push(ArchivedEpochRollover {
+                            epoch: archived_epoch,
+                            root: archived_root,
+                            leaf_count,
+                            notes: archived_notes,
+                            internal_levels,
+                        });
+                        self.meta.note_tree_epoch = self.meta.note_tree_epoch.saturating_add(1);
+                        let fresh_root = self.note_tree.root();
+                        self.record_note_root(fresh_root);
+                        appended_active_notes.clear();
+                    }
+                    let leaf_index = self.note_tree.append(*cm);
+                    let rec = ShieldedNoteRecord {
+                        leaf_index,
+                        commitment: *cm,
+                        encrypted_note: enc.clone(),
+                    };
+                    self.notes.push(rec.clone());
+                    appended_active_notes.push(rec);
+                }
             }
-        }
+            self.note_tree.root()
+        };
 
         let mut updated_accounts = Vec::with_capacity(dirty_accounts.len());
         for addr in dirty_accounts {
@@ -1693,7 +1896,6 @@ impl MemoryStateInner {
         }
 
         let accounts_root = self.accounts_trie.root();
-        let note_root = self.note_tree.root();
         self.record_note_root(note_root);
         let nullifier_root = self.nullifier_trie.root();
         let base_state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
@@ -1730,6 +1932,14 @@ impl MemoryStateInner {
             rollovers,
             appended_active_notes,
         }
+    }
+
+    fn apply_batch_incremental(
+        &mut self,
+        batch: &StateWriteBatch,
+        retain_historical_in_ram: bool,
+    ) -> AppliedBatchOutput {
+        self.apply_batch_incremental_with_base(batch, retain_historical_in_ram, None, None)
     }
 
     /// Validates every field of `snapshot` into an isolated `MemoryStateInner` BEFORE any swap (`[P0-04]`).
@@ -2670,23 +2880,33 @@ impl StateProvider for MemoryStateProvider {
 
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
         let guard = self.inner.read().unwrap();
+        let cap = guard
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let will_rollover = !batch.new_notes.is_empty()
+            && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
+                || (guard.note_tree.len() as u64) >= cap);
         let mut cloned = MemoryStateInner {
             accounts: guard.accounts.clone(),
             // Roots depend on the tries. No staging pass reads the raw value map.
             storage: BTreeMap::new(),
             storage_tries: guard.storage_tries.clone(),
             accounts_trie: guard.accounts_trie.clone(),
-            code: guard.code.clone(),
-            nullifiers: guard.nullifiers.clone(),
+            code: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
             nullifier_trie: guard.nullifier_trie.clone(),
-            note_tree: guard.note_tree.clone(),
+            note_tree: if will_rollover {
+                guard.note_tree.clone()
+            } else {
+                NoteCommitmentTree::default()
+            },
             notes: Vec::new(),
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
             cached_historical_epoch_digests: BTreeMap::new(),
-            sponsor_budgets: guard.sponsor_budgets.clone(),
-            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
-            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
+            sponsor_budgets: BTreeMap::new(),
+            sponsor_used_nonces: BTreeSet::new(),
+            sponsor_budget_epochs: BTreeMap::new(),
             custody_states: guard.custody_states.clone(),
             custody_buckets: guard.custody_buckets.clone(),
             custody_notes: guard.custody_notes.clone(),
@@ -2702,14 +2922,54 @@ impl StateProvider for MemoryStateProvider {
             initialized_signers: BTreeSet::new(),
             local_bft_votes: BTreeMap::new(),
             local_bft_locks: BTreeMap::new(),
+            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            earliest_historical_state_height: guard.earliest_historical_state_height,
+            account_history: BTreeMap::new(),
+            storage_history: BTreeMap::new(),
+            custody_history: BTreeMap::new(),
+            custody_bucket_history: BTreeMap::new(),
         };
-        let out = cloned.apply_batch_incremental(batch, false);
+        let out = cloned.apply_batch_incremental_with_base(
+            batch,
+            false,
+            if will_rollover { None } else { Some(&guard.note_tree) },
+            Some(&guard.nullifiers),
+        );
         Ok(out.roots)
     }
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
         let mut guard = self.inner.write().unwrap();
         let out = guard.apply_batch_incremental(&batch, true);
+        let hist_h = guard.meta.height;
+        for (addr, acct) in &out.updated_accounts {
+            guard
+                .account_history
+                .entry(*addr)
+                .or_default()
+                .insert(hist_h, Some(acct.clone()));
+        }
+        for ((contract, key), val) in &batch.storage {
+            guard
+                .storage_history
+                .entry((*contract, key.clone()))
+                .or_default()
+                .insert(hist_h, val.clone());
+        }
+        for (contract, cs) in &batch.custody_updates {
+            guard
+                .custody_history
+                .entry(*contract)
+                .or_default()
+                .insert(hist_h, cs.clone());
+        }
+        for ((contract, bid), b) in &batch.bucket_updates {
+            guard
+                .custody_bucket_history
+                .entry((*contract, *bid))
+                .or_default()
+                .insert(hist_h, b.clone());
+        }
         if let Some((h, cert_json)) = batch.finality_cert_record {
             guard.finality_certs.insert(h, cert_json);
         }
@@ -2864,8 +3124,146 @@ impl StateProvider for MemoryStateProvider {
         next.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
         next.meta.cert_sync_peer_cursors = guard.meta.cert_sync_peer_cursors.clone();
         next.meta.cert_reconcile_peer_cursors = guard.meta.cert_reconcile_peer_cursors.clone();
+        let snap_h = next.meta.height;
+        next.earliest_historical_state_height = snap_h;
+        for (addr, acct) in &next.accounts {
+            next.account_history
+                .entry(*addr)
+                .or_default()
+                .insert(snap_h, Some(acct.clone()));
+        }
+        for (contract, kvs) in &next.storage {
+            for (k, v) in kvs {
+                next.storage_history
+                    .entry((*contract, k.clone()))
+                    .or_default()
+                    .insert(snap_h, Some(v.clone()));
+            }
+        }
+        for (contract, cs) in &next.custody_states {
+            next.custody_history
+                .entry(*contract)
+                .or_default()
+                .insert(snap_h, cs.clone());
+        }
+        for ((contract, bid), b) in &next.custody_buckets {
+            next.custody_bucket_history
+                .entry((*contract, *bid))
+                .or_default()
+                .insert(snap_h, b.clone());
+        }
         *guard = next;
         Ok(computed)
+    }
+
+    fn earliest_historical_state_height(&self) -> Result<Option<u64>> {
+        Ok(Some(self.inner.read().unwrap().earliest_historical_state_height))
+    }
+
+    fn get_account_at(&self, addr: &Address, height: u64) -> Result<Option<Account>> {
+        let guard = self.inner.read().unwrap();
+        ensure!(
+            height >= guard.earliest_historical_state_height,
+            "historical state at height {height} is before earliest available height {}",
+            guard.earliest_historical_state_height
+        );
+        ensure!(
+            height <= guard.meta.height,
+            "requested height {height} exceeds latest finalized height {}",
+            guard.meta.height
+        );
+        if height == guard.meta.height {
+            return Ok(guard.accounts.get(addr).cloned());
+        }
+        Ok(guard
+            .account_history
+            .get(addr)
+            .and_then(|m| m.range(..=height).next_back())
+            .and_then(|(_, v)| v.clone()))
+    }
+
+    fn get_storage_at(
+        &self,
+        contract: &Address,
+        key: &[u8],
+        height: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let guard = self.inner.read().unwrap();
+        ensure!(
+            height >= guard.earliest_historical_state_height,
+            "historical state at height {height} is before earliest available height {}",
+            guard.earliest_historical_state_height
+        );
+        ensure!(
+            height <= guard.meta.height,
+            "requested height {height} exceeds latest finalized height {}",
+            guard.meta.height
+        );
+        if height == guard.meta.height {
+            return Ok(guard
+                .storage
+                .get(contract)
+                .and_then(|m| m.get(key))
+                .cloned());
+        }
+        Ok(guard
+            .storage_history
+            .get(&(*contract, key.to_vec()))
+            .and_then(|m| m.range(..=height).next_back())
+            .and_then(|(_, v)| v.clone()))
+    }
+
+    fn get_custody_state_at(
+        &self,
+        contract: &Address,
+        height: u64,
+    ) -> Result<Option<ContractCustodyState>> {
+        let guard = self.inner.read().unwrap();
+        ensure!(
+            height >= guard.earliest_historical_state_height,
+            "historical state at height {height} is before earliest available height {}",
+            guard.earliest_historical_state_height
+        );
+        ensure!(
+            height <= guard.meta.height,
+            "requested height {height} exceeds latest finalized height {}",
+            guard.meta.height
+        );
+        if height == guard.meta.height {
+            return Ok(guard.custody_states.get(contract).cloned());
+        }
+        Ok(guard
+            .custody_history
+            .get(contract)
+            .and_then(|m| m.range(..=height).next_back())
+            .map(|(_, v)| v.clone()))
+    }
+
+    fn get_custody_bucket_at(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+        height: u64,
+    ) -> Result<Option<ReservedBucket>> {
+        let guard = self.inner.read().unwrap();
+        ensure!(
+            height >= guard.earliest_historical_state_height,
+            "historical state at height {height} is before earliest available height {}",
+            guard.earliest_historical_state_height
+        );
+        ensure!(
+            height <= guard.meta.height,
+            "requested height {height} exceeds latest finalized height {}",
+            guard.meta.height
+        );
+        if height == guard.meta.height {
+            return Ok(guard.custody_buckets.get(&(*contract, *bucket_id)).cloned());
+        }
+        Ok(guard
+            .custody_bucket_history
+            .get(&(*contract, *bucket_id))
+            .and_then(|m| m.range(..=height).next_back())
+            .map(|(_, v)| v.clone()))
     }
 }
 
@@ -3956,6 +4354,36 @@ impl SqliteStateProvider {
                 value BLOB NOT NULL,
                 PRIMARY KEY (contract, key)
             );
+            CREATE TABLE IF NOT EXISTS account_history (
+                address BLOB NOT NULL,
+                height INTEGER NOT NULL,
+                account_json TEXT,
+                PRIMARY KEY (address, height)
+            );
+            CREATE TABLE IF NOT EXISTS storage_history (
+                contract BLOB NOT NULL,
+                key BLOB NOT NULL,
+                height INTEGER NOT NULL,
+                value BLOB,
+                PRIMARY KEY (contract, key, height)
+            );
+            CREATE TABLE IF NOT EXISTS custody_history (
+                contract BLOB NOT NULL,
+                height INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                PRIMARY KEY (contract, height)
+            );
+            CREATE TABLE IF NOT EXISTS custody_bucket_history (
+                contract BLOB NOT NULL,
+                bucket_id BLOB NOT NULL,
+                height INTEGER NOT NULL,
+                bucket_json TEXT NOT NULL,
+                PRIMARY KEY (contract, bucket_id, height)
+            );
+            CREATE TABLE IF NOT EXISTS historical_state_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                earliest_height INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS code (
                 code_hash BLOB PRIMARY KEY,
                 bytecode BLOB NOT NULL
@@ -4694,6 +5122,90 @@ impl SqliteStateProvider {
             };
 
             let initial_note_root = inner.roots.note_root;
+            let cur_h = inner.meta.height;
+            let earliest_hist: Option<i64> = conn
+                .query_row(
+                    "SELECT earliest_height FROM historical_state_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(eh) = earliest_hist {
+                inner.earliest_historical_state_height = eh.max(0) as u64;
+            } else {
+                // First open with historical state indexing: fresh DBs start at height 0; already-populated
+                // DBs seed a baseline at `cur_h` so heights >= cur_h are immediately queryable while
+                // older heights honestly report unavailability.
+                let base_h = if cur_h == 0 && inner.accounts.is_empty() && inner.storage.is_empty() {
+                    0u64
+                } else {
+                    cur_h
+                };
+                inner.earliest_historical_state_height = base_h;
+                let base_h_i64 = i64::try_from(base_h)?;
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let seed_res: Result<()> = (|| {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO historical_state_meta (id, earliest_height) VALUES (1, ?1)",
+                        params![base_h_i64],
+                    )?;
+                    if !inner.accounts.is_empty() {
+                        let mut st = conn.prepare_cached(
+                            "INSERT OR IGNORE INTO account_history (address, height, account_json) VALUES (?1, ?2, ?3)",
+                        )?;
+                        for (addr, acct) in &inner.accounts {
+                            let json = serde_json::to_string(acct)?;
+                            st.execute(params![addr.as_bytes().as_slice(), base_h_i64, json])?;
+                        }
+                    }
+                    if !inner.storage.is_empty() {
+                        let mut st = conn.prepare_cached(
+                            "INSERT OR IGNORE INTO storage_history (contract, key, height, value) VALUES (?1, ?2, ?3, ?4)",
+                        )?;
+                        for (contract, kvs) in &inner.storage {
+                            for (k, v) in kvs {
+                                st.execute(params![
+                                    contract.as_bytes().as_slice(),
+                                    k.as_slice(),
+                                    base_h_i64,
+                                    v.as_slice()
+                                ])?;
+                            }
+                        }
+                    }
+                    if !inner.custody_states.is_empty() {
+                        let mut st = conn.prepare_cached(
+                            "INSERT OR IGNORE INTO custody_history (contract, height, state_json) VALUES (?1, ?2, ?3)",
+                        )?;
+                        for (contract, cs) in &inner.custody_states {
+                            let json = serde_json::to_string(cs)?;
+                            st.execute(params![contract.as_bytes().as_slice(), base_h_i64, json])?;
+                        }
+                    }
+                    if !inner.custody_buckets.is_empty() {
+                        let mut st = conn.prepare_cached(
+                            "INSERT OR IGNORE INTO custody_bucket_history (contract, bucket_id, height, bucket_json) VALUES (?1, ?2, ?3, ?4)",
+                        )?;
+                        for ((contract, bid), b) in &inner.custody_buckets {
+                            let json = serde_json::to_string(b)?;
+                            st.execute(params![
+                                contract.as_bytes().as_slice(),
+                                bid.as_slice(),
+                                base_h_i64,
+                                json
+                            ])?;
+                        }
+                    }
+                    Ok(())
+                })();
+                match seed_res {
+                    Ok(()) => conn.execute_batch("COMMIT")?,
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(e);
+                    }
+                }
+            }
             drop(inner);
             conn.execute(
                 "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
@@ -5889,20 +6401,37 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
-        // Hold write lock across SQLite durable commit, stage into candidate clone first so SQLite
+        // Hold write lock across SQLite durable commit, stage into candidate first so SQLite
         // commits durably BEFORE mutating live RAM cache (`[P0-03]` crash-safe single transaction)!
+        // In the 99.99% non-rollover fast path we NEVER clone `notes` (250k+ structs), `note_tree`
+        // (16+ MiB), `nullifiers`, `code`, or `finality_certs`—updating them in place only after
+        // `tx.commit()?` succeeds.
         let mut guard = self.cache.inner.write().unwrap();
+        let cap = guard
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let will_rollover = !batch.new_notes.is_empty()
+            && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
+                || (guard.note_tree.len() as u64) >= cap);
         let mut staged = MemoryStateInner {
             accounts: guard.accounts.clone(),
             // Roots depend on the tries. No staging pass reads the raw value map.
             storage: BTreeMap::new(),
             storage_tries: guard.storage_tries.clone(),
             accounts_trie: guard.accounts_trie.clone(),
-            code: guard.code.clone(),
-            nullifiers: guard.nullifiers.clone(),
+            code: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
             nullifier_trie: guard.nullifier_trie.clone(),
-            note_tree: guard.note_tree.clone(),
-            notes: guard.notes.clone(),
+            note_tree: if will_rollover {
+                guard.note_tree.clone()
+            } else {
+                NoteCommitmentTree::default()
+            },
+            notes: if will_rollover {
+                guard.notes.clone()
+            } else {
+                Vec::new()
+            },
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
             cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
@@ -5918,15 +6447,27 @@ impl StateProvider for SqliteStateProvider {
             note_root_history: guard.note_root_history.clone(),
             roots: guard.roots,
             meta: guard.meta.clone(),
-            finality_certs: guard.finality_certs.clone(),
-            local_signer_watermarks: guard.local_signer_watermarks.clone(),
-            signer_watermark_floors: guard.signer_watermark_floors.clone(),
-            initialized_signers: guard.initialized_signers.clone(),
-            local_bft_votes: guard.local_bft_votes.clone(),
-            local_bft_locks: guard.local_bft_locks.clone(),
+            finality_certs: BTreeMap::new(),
+            local_signer_watermarks: BTreeMap::new(),
+            signer_watermark_floors: BTreeMap::new(),
+            initialized_signers: BTreeSet::new(),
+            local_bft_votes: BTreeMap::new(),
+            local_bft_locks: BTreeMap::new(),
+            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            earliest_historical_state_height: guard.earliest_historical_state_height,
+            account_history: BTreeMap::new(),
+            storage_history: BTreeMap::new(),
+            custody_history: BTreeMap::new(),
+            custody_bucket_history: BTreeMap::new(),
         };
-        let applied = staged.apply_batch_incremental(&batch, false);
+        let applied = staged.apply_batch_incremental_with_base(
+            &batch,
+            false,
+            if will_rollover { None } else { Some(&guard.note_tree) },
+            Some(&guard.nullifiers),
+        );
         let roots = applied.roots;
+        let hist_h_i64 = i64::try_from(staged.meta.height)?;
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -5935,9 +6476,13 @@ impl StateProvider for SqliteStateProvider {
             let mut acct_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO accounts (address, account_json) VALUES (?1, ?2)",
             )?;
+            let mut acct_hist_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO account_history (address, height, account_json) VALUES (?1, ?2, ?3)",
+            )?;
             for (addr, acct) in &applied.updated_accounts {
                 let json = serde_json::to_string(acct)?;
                 acct_stmt.execute(params![addr.as_bytes().as_slice(), json])?;
+                acct_hist_stmt.execute(params![addr.as_bytes().as_slice(), hist_h_i64, json])?;
             }
         }
         {
@@ -5946,6 +6491,9 @@ impl StateProvider for SqliteStateProvider {
             )?;
             let mut del_stmt =
                 tx.prepare_cached("DELETE FROM storage WHERE contract = ?1 AND key = ?2")?;
+            let mut hist_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO storage_history (contract, key, height, value) VALUES (?1, ?2, ?3, ?4)",
+            )?;
             for ((contract, key), val) in &batch.storage {
                 match val {
                     Some(bytes) => {
@@ -5954,10 +6502,22 @@ impl StateProvider for SqliteStateProvider {
                             key.as_slice(),
                             bytes.as_slice()
                         ])?;
+                        hist_stmt.execute(params![
+                            contract.as_bytes().as_slice(),
+                            key.as_slice(),
+                            hist_h_i64,
+                            bytes.as_slice()
+                        ])?;
                     }
                     None => {
                         del_stmt
                             .execute(params![contract.as_bytes().as_slice(), key.as_slice()])?;
+                        hist_stmt.execute(params![
+                            contract.as_bytes().as_slice(),
+                            key.as_slice(),
+                            hist_h_i64,
+                            Option::<&[u8]>::None
+                        ])?;
                     }
                 }
             }
@@ -6064,18 +6624,26 @@ impl StateProvider for SqliteStateProvider {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO custody_states (contract, custody_json) VALUES (?1, ?2)",
             )?;
+            let mut hstmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO custody_history (contract, height, state_json) VALUES (?1, ?2, ?3)",
+            )?;
             for (addr, cs) in &batch.custody_updates {
                 let cjson = serde_json::to_string(cs)?;
                 stmt.execute(params![addr.as_bytes().as_slice(), cjson])?;
+                hstmt.execute(params![addr.as_bytes().as_slice(), hist_h_i64, cjson])?;
             }
         }
         if !batch.bucket_updates.is_empty() {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO custody_buckets (contract, bucket_id, bucket_json) VALUES (?1, ?2, ?3)",
             )?;
+            let mut hstmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO custody_bucket_history (contract, bucket_id, height, bucket_json) VALUES (?1, ?2, ?3, ?4)",
+            )?;
             for ((addr, bid), bucket) in &batch.bucket_updates {
                 let bjson = serde_json::to_string(bucket)?;
                 stmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), bjson])?;
+                hstmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), hist_h_i64, bjson])?;
             }
         }
         if !batch.custody_note_updates.is_empty() {
@@ -6156,14 +6724,7 @@ impl StateProvider for SqliteStateProvider {
                 )?;
                 inserted_cert_height = Some(cert_h);
             }
-            staged.finality_certs.insert(cert_h, cert_json.clone());
-            while staged.finality_certs.len() > MAX_RAM_FINALITY_CERTS {
-                if let Some((&oldest, _)) = staged.finality_certs.iter().next() {
-                    staged.finality_certs.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
+            // Certificate RAM cache updated post-commit below (zero full-map clone!)
         }
 
         tx.commit()?;
@@ -6176,9 +6737,8 @@ impl StateProvider for SqliteStateProvider {
         if let Some((height, bh)) = committed_block_hash {
             self.block_hash_cache.write().unwrap().insert(bh, height);
         }
-        // The transaction succeeded. Reuse the live value map and apply just
-        // this write set while the guard still excludes readers. The candidate
-        // has already computed the same updates on its shared trie paths.
+        // The transaction succeeded. Reuse the live large maps/trees and apply just
+        // this write set while the guard still excludes readers.
         staged.storage = std::mem::take(&mut guard.storage);
         for ((contract, key), value) in batch.storage {
             let entries = staged.storage.entry(contract).or_default();
@@ -6189,6 +6749,45 @@ impl StateProvider for SqliteStateProvider {
                 if entries.is_empty() { staged.storage.remove(&contract); }
             }
         }
+        staged.code = std::mem::take(&mut guard.code);
+        for (h, bytes) in batch.code {
+            staged.code.insert(h, bytes);
+        }
+        staged.nullifiers = std::mem::take(&mut guard.nullifiers);
+        staged.nullifiers.extend(batch.nullifiers.iter().copied());
+        if !will_rollover {
+            staged.note_tree = std::mem::take(&mut guard.note_tree);
+            if !batch.new_notes.is_empty() {
+                let cms: Vec<[u8; 32]> = batch.new_notes.iter().map(|(cm, _)| *cm).collect();
+                if cms.len() >= 64 {
+                    staged.note_tree.append_bulk(&cms);
+                } else {
+                    for cm in cms {
+                        staged.note_tree.append(cm);
+                    }
+                }
+            }
+            debug_assert_eq!(staged.note_tree.root(), roots.note_root);
+            staged.notes = std::mem::take(&mut guard.notes);
+            staged.notes.extend(applied.appended_active_notes);
+        }
+        staged.finality_certs = std::mem::take(&mut guard.finality_certs);
+        if let Some((cert_h, cert_json)) = batch.finality_cert_record {
+            staged.finality_certs.insert(cert_h, cert_json);
+            while staged.finality_certs.len() > MAX_RAM_FINALITY_CERTS {
+                if let Some((&oldest, _)) = staged.finality_certs.iter().next() {
+                    staged.finality_certs.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        staged.local_signer_watermarks = std::mem::take(&mut guard.local_signer_watermarks);
+        staged.signer_watermark_floors = std::mem::take(&mut guard.signer_watermark_floors);
+        staged.initialized_signers = std::mem::take(&mut guard.initialized_signers);
+        staged.local_bft_votes = std::mem::take(&mut guard.local_bft_votes);
+        staged.local_bft_locks = std::mem::take(&mut guard.local_bft_locks);
+        staged.cached_notes_manifest = guard.cached_notes_manifest.clone();
         *guard = staged;
         Ok(roots)
     }
@@ -6250,26 +6849,46 @@ impl StateProvider for SqliteStateProvider {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent;",
+                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM account_history; DELETE FROM storage_history; DELETE FROM custody_history; DELETE FROM custody_bucket_history; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent;",
+            )?;
+            let snap_h = next_inner.meta.height;
+            let snap_h_i64 = i64::try_from(snap_h)?;
+            next_inner.earliest_historical_state_height = snap_h;
+            tx.execute(
+                "INSERT OR REPLACE INTO historical_state_meta (id, earliest_height) VALUES (1, ?1)",
+                params![snap_h_i64],
             )?;
             {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO accounts (address, account_json) VALUES (?1, ?2)",
                 )?;
+                let mut hstmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO account_history (address, height, account_json) VALUES (?1, ?2, ?3)",
+                )?;
                 for (addr, acct) in &next_inner.accounts {
                     let json = serde_json::to_string(acct)?;
                     stmt.execute(params![addr.as_bytes().as_slice(), json])?;
+                    hstmt.execute(params![addr.as_bytes().as_slice(), snap_h_i64, json])?;
                 }
             }
             {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO storage (contract, key, value) VALUES (?1, ?2, ?3)",
                 )?;
+                let mut hstmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO storage_history (contract, key, height, value) VALUES (?1, ?2, ?3, ?4)",
+                )?;
                 for (addr, kv) in &next_inner.storage {
                     for (k, v) in kv {
                         stmt.execute(params![
                             addr.as_bytes().as_slice(),
                             k.as_slice(),
+                            v.as_slice()
+                        ])?;
+                        hstmt.execute(params![
+                            addr.as_bytes().as_slice(),
+                            k.as_slice(),
+                            snap_h_i64,
                             v.as_slice()
                         ])?;
                     }
@@ -6345,18 +6964,26 @@ impl StateProvider for SqliteStateProvider {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO custody_states (contract, custody_json) VALUES (?1, ?2)",
                 )?;
+                let mut hstmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO custody_history (contract, height, state_json) VALUES (?1, ?2, ?3)",
+                )?;
                 for (addr, cs) in &next_inner.custody_states {
                     let cjson = serde_json::to_string(cs)?;
                     stmt.execute(params![addr.as_bytes().as_slice(), cjson])?;
+                    hstmt.execute(params![addr.as_bytes().as_slice(), snap_h_i64, cjson])?;
                 }
             }
             {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO custody_buckets (contract, bucket_id, bucket_json) VALUES (?1, ?2, ?3)",
                 )?;
+                let mut hstmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO custody_bucket_history (contract, bucket_id, height, bucket_json) VALUES (?1, ?2, ?3, ?4)",
+                )?;
                 for ((addr, bid), bucket) in &next_inner.custody_buckets {
                     let bjson = serde_json::to_string(bucket)?;
                     stmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), bjson])?;
+                    hstmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), snap_h_i64, bjson])?;
                 }
             }
             {
@@ -6496,6 +7123,144 @@ impl StateProvider for SqliteStateProvider {
         // 3. Only after durable SQLite commit succeeds, swap the live in-memory cache atomically!
         *guard = next_inner;
         Ok(roots)
+    }
+
+    fn earliest_historical_state_height(&self) -> Result<Option<u64>> {
+        Ok(Some(self.cache.inner.read().unwrap().earliest_historical_state_height))
+    }
+
+    fn get_account_at(&self, addr: &Address, height: u64) -> Result<Option<Account>> {
+        let (earliest, latest) = {
+            let g = self.cache.inner.read().unwrap();
+            (g.earliest_historical_state_height, g.meta.height)
+        };
+        ensure!(
+            height >= earliest,
+            "historical state at height {height} is before earliest available height {earliest}"
+        );
+        ensure!(
+            height <= latest,
+            "requested height {height} exceeds latest finalized height {latest}"
+        );
+        if height == latest {
+            return self.get_account(addr);
+        }
+        let h_i64 = i64::try_from(height)?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT account_json FROM account_history WHERE address = ?1 AND height <= ?2 ORDER BY height DESC LIMIT 1",
+        )?;
+        let row: Option<Option<String>> = stmt
+            .query_row(params![addr.as_bytes().as_slice(), h_i64], |r| r.get(0))
+            .optional()?;
+        match row.flatten() {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn get_storage_at(
+        &self,
+        contract: &Address,
+        key: &[u8],
+        height: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let (earliest, latest) = {
+            let g = self.cache.inner.read().unwrap();
+            (g.earliest_historical_state_height, g.meta.height)
+        };
+        ensure!(
+            height >= earliest,
+            "historical state at height {height} is before earliest available height {earliest}"
+        );
+        ensure!(
+            height <= latest,
+            "requested height {height} exceeds latest finalized height {latest}"
+        );
+        if height == latest {
+            return self.get_storage(contract, key);
+        }
+        let h_i64 = i64::try_from(height)?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT value FROM storage_history WHERE contract = ?1 AND key = ?2 AND height <= ?3 ORDER BY height DESC LIMIT 1",
+        )?;
+        let row: Option<Option<Vec<u8>>> = stmt
+            .query_row(params![contract.as_bytes().as_slice(), key, h_i64], |r| r.get(0))
+            .optional()?;
+        Ok(row.flatten())
+    }
+
+    fn get_custody_state_at(
+        &self,
+        contract: &Address,
+        height: u64,
+    ) -> Result<Option<ContractCustodyState>> {
+        let (earliest, latest) = {
+            let g = self.cache.inner.read().unwrap();
+            (g.earliest_historical_state_height, g.meta.height)
+        };
+        ensure!(
+            height >= earliest,
+            "historical state at height {height} is before earliest available height {earliest}"
+        );
+        ensure!(
+            height <= latest,
+            "requested height {height} exceeds latest finalized height {latest}"
+        );
+        if height == latest {
+            return self.get_custody_state(contract);
+        }
+        let h_i64 = i64::try_from(height)?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT state_json FROM custody_history WHERE contract = ?1 AND height <= ?2 ORDER BY height DESC LIMIT 1",
+        )?;
+        let row: Option<String> = stmt
+            .query_row(params![contract.as_bytes().as_slice(), h_i64], |r| r.get(0))
+            .optional()?;
+        match row {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn get_custody_bucket_at(
+        &self,
+        contract: &Address,
+        bucket_id: &[u8; 32],
+        height: u64,
+    ) -> Result<Option<ReservedBucket>> {
+        let (earliest, latest) = {
+            let g = self.cache.inner.read().unwrap();
+            (g.earliest_historical_state_height, g.meta.height)
+        };
+        ensure!(
+            height >= earliest,
+            "historical state at height {height} is before earliest available height {earliest}"
+        );
+        ensure!(
+            height <= latest,
+            "requested height {height} exceeds latest finalized height {latest}"
+        );
+        if height == latest {
+            return self.get_custody_bucket(contract, bucket_id);
+        }
+        let h_i64 = i64::try_from(height)?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT bucket_json FROM custody_bucket_history WHERE contract = ?1 AND bucket_id = ?2 AND height <= ?3 ORDER BY height DESC LIMIT 1",
+        )?;
+        let row: Option<String> = stmt
+            .query_row(
+                params![contract.as_bytes().as_slice(), bucket_id.as_slice(), h_i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match row {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
     }
 }
 

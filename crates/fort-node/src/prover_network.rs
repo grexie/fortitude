@@ -10,25 +10,64 @@
 //! - Permissionless `ProverWorker` aggregator backing `fort prover-worker`.
 
 use crate::economics::{VerifiedSealWork, PROVER_FEE_PER_WEIGHT};
-use crate::types::{TxBody, TxKind, TxWitness};
+use crate::types::{TxBody, TxEnvelope, TxKind, TxWitness};
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{
-    aggregate_koala_batch, compute_batch_statements_root, decode_koala_descriptor,
-    descriptor_verifier_id, koala_digest_to_bytes32, sha3_256, verify_koala_batch_seal, Address,
-    BatchTreeShape, KoalaBatchSeal, KoalaPublic,
+    aggregate_koala_batch, canonical_koala_descriptor, compute_batch_statements_root,
+    decode_koala_descriptor, descriptor_verifier_id, koala_digest_to_bytes32, sha3_256,
+    verify_koala_batch_seal, Address, BatchTreeShape, KoalaBatchSeal, KoalaPublic,
 };
 use fort_state::{StateProvider, StateWriteBatch};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// Hard size cap on registered `FTDESC01` verifier descriptors (16 KiB).
 pub const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 /// Hard size cap on outer `KoalaBatchSeal.seal_bytes` (512 KiB).
 pub const MAX_OUTER_SEAL_BYTES: usize = 512 * 1024;
+/// Maximum number of `KoalaBatchSeal`s attached to a single Protocol V14+ block
+/// (`4 × Batch1024 = 4,096` shielded transactions per block).
+pub const MAX_BATCH_SEALS_PER_BLOCK: usize = 4;
 /// KoalaBear prime modulus (`2^31 - 2^24 + 1`).
 const KOALABEAR_MODULUS_U64: u64 = 2_130_706_433;
+
+/// Compact Proof Network submission: `N` shielded `TxBody` payloads (with their ~54 KiB inline
+/// leaf STARK proofs stripped) covered by one cold-verifiable `~163 KiB` outer `KoalaBatchSeal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedBatch {
+    pub txs: Vec<TxBody>,
+    pub seal: KoalaBatchSeal,
+}
+
+/// Computes the canonical `BlockHeader.batch_seal_root` over `1..=MAX_BATCH_SEALS_PER_BLOCK` seals.
+/// For a single seal, returns `compute_batch_seal_root(seals[0])` bit-for-bit identically to V13.
+pub fn compute_batch_seals_root(seals: &[&KoalaBatchSeal]) -> [u8; 32] {
+    if seals.len() == 1 {
+        return compute_batch_seal_root(seals[0]);
+    }
+    let mut h = Sha3_256::new();
+    h.update(b"fort:batch-seals:multi:v1:");
+    h.update((seals.len() as u32).to_le_bytes());
+    for seal in seals {
+        h.update(compute_batch_seal_root(seal));
+    }
+    h.finalize().into()
+}
+
+/// Decoupled mempool `KoalaBatchSeal` context hash (`Protocol V14+`): binds strictly to
+/// `(chain_id, genesis_hash)` so Prover Workers can fold mempool batches continuously across
+/// `0.4–2 s` BFT slots and view changes without expiring mid-fold, while `batch_id` +
+/// `statements_root` replay sets prevent any batch from ever being applied twice.
+pub fn compute_mempool_seal_context(chain_id: u64, genesis_hash: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"fort:batch-seal:mempool:v1:");
+    h.update(chain_id.to_le_bytes());
+    h.update(genesis_hash);
+    h.finalize().into()
+}
 
 /// Durable state namespace for V13 Proof Network registry (seen batch seals, descriptors, escrow).
 pub fn prover_registry_address() -> Address {
@@ -184,6 +223,297 @@ impl ProverNetworkEngine {
     pub fn get_descriptor(&self, verifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         self.provider
             .get_storage(&self.reg_addr, &Self::key(b"desc:", verifier_id))
+    }
+
+    /// Resolves a verified `FTDESC01` descriptor from on-chain registry state or, when
+    /// `allow_canonical_builtin` is enabled (Protocol V14+), from the deterministic built-in
+    /// canonical descriptor for `(chain_id, shape)` whose `verifier_id` MUST match `verifier_id`.
+    pub fn resolve_descriptor(
+        &self,
+        chain_id: u32,
+        shape: BatchTreeShape,
+        verifier_id: &[u8; 32],
+        allow_canonical_builtin: bool,
+    ) -> Result<Vec<u8>> {
+        if let Some(desc_bytes) = self.get_descriptor(verifier_id)? {
+            return Ok(desc_bytes);
+        }
+        if allow_canonical_builtin {
+            let canonical = canonical_koala_descriptor(chain_id, shape)?;
+            if descriptor_verifier_id(&canonical) == *verifier_id {
+                return Ok(canonical);
+            }
+        }
+        bail!(
+            "unregistered batch_seal verifier_id {}",
+            hex::encode(verifier_id)
+        );
+    }
+
+    /// Verifies `1..=MAX_BATCH_SEALS_PER_BLOCK` attached `KoalaBatchSeal`s cold in parallel via
+    /// Rayon against the block's leading shielded transactions.
+    ///
+    /// Returns `(verified_seals: Vec<([u8; 32], u64)>, covered_shielded_count: usize)`.
+    /// Any shielded transaction at ordinal `< covered_shielded_count` is cryptographically verified
+    /// by its covering `KoalaBatchSeal` and may carry a stripped inline leaf witness under V14+.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_block_seals(
+        &self,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        height: u64,
+        parent_hash: [u8; 32],
+        txs: &[TxBody],
+        seals: &[&KoalaBatchSeal],
+        allow_multi_batch_seal: bool,
+    ) -> Result<(Vec<([u8; 32], u64)>, usize)> {
+        if seals.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if !allow_multi_batch_seal {
+            ensure!(
+                seals.len() == 1,
+                "multiple batch_seals ({}) require Protocol V14+",
+                seals.len()
+            );
+            let (bid, w) = self.verify_block_seal(
+                chain_id,
+                genesis_hash,
+                height,
+                parent_hash,
+                txs,
+                seals[0],
+            )?;
+            return Ok((vec![(bid, w)], w as usize));
+        }
+        ensure!(
+            seals.len() <= MAX_BATCH_SEALS_PER_BLOCK,
+            "block carries {} batch_seals exceeding cap {MAX_BATCH_SEALS_PER_BLOCK}",
+            seals.len()
+        );
+        ensure!(
+            chain_id < KOALABEAR_MODULUS_U64,
+            "chain_id {chain_id} exceeds KoalaBear prime modulus"
+        );
+        let chain_id_u32 = u32::try_from(chain_id)
+            .map_err(|_| anyhow::anyhow!("chain_id {chain_id} overflows u32"))?;
+
+        let block_ctx = compute_block_seal_context(chain_id, &genesis_hash, height, &parent_hash);
+        let mempool_ctx = compute_mempool_seal_context(chain_id, &genesis_hash);
+
+        let pubs = extract_shielded_koala_publics(txs, genesis_hash)?;
+        let total_covered: usize = seals.iter().map(|s| s.batch_size as usize).sum();
+        ensure!(
+            total_covered > 0 && total_covered <= pubs.len(),
+            "batch_seals total batch_size {total_covered} out of bounds for {} shielded txs",
+            pubs.len()
+        );
+
+        let mut seen_batch_ids = HashSet::with_capacity(seals.len());
+        let mut seen_stmt_roots = HashSet::with_capacity(seals.len());
+        let mut work_items: Vec<(usize, usize, BatchTreeShape, [u8; 32], Vec<u8>, &KoalaBatchSeal)> =
+            Vec::with_capacity(seals.len());
+        let mut offset = 0usize;
+        for (idx, seal) in seals.iter().enumerate() {
+            ensure!(
+                seal.chain_id == chain_id_u32,
+                "batch_seal[{idx}] chain_id {} != {chain_id_u32}",
+                seal.chain_id
+            );
+            ensure!(
+                seal.prover_payout != [0u8; 32],
+                "batch_seal[{idx}] prover_payout must be non-zero"
+            );
+            ensure!(
+                !seal.seal_bytes.is_empty() && seal.seal_bytes.len() <= MAX_OUTER_SEAL_BYTES,
+                "batch_seal[{idx}] seal_bytes size {} out of bounds",
+                seal.seal_bytes.len()
+            );
+            ensure!(
+                seal.context_hash == block_ctx || seal.context_hash == mempool_ctx,
+                "batch_seal[{idx}] context_hash mismatch at height {height}"
+            );
+            let shape = shape_for_batch_size(seal.batch_size)?;
+            let batch_id =
+                compute_block_batch_id(chain_id, &seal.statements_root, &seal.context_hash);
+            ensure!(
+                seen_batch_ids.insert(batch_id)
+                    && seen_stmt_roots.insert(seal.statements_root)
+                    && !self.is_batch_seen(&batch_id)?
+                    && !self.is_statements_root_seen(&seal.statements_root)?,
+                "duplicate batch_seal[{idx}] replay rejected"
+            );
+            let desc_bytes =
+                self.resolve_descriptor(chain_id_u32, shape, &seal.verifier_id, true)?;
+            let len = seal.batch_size as usize;
+            work_items.push((offset, offset + len, shape, batch_id, desc_bytes, *seal));
+            offset += len;
+        }
+
+        // Parallel cold verification across all attached outer seals (4 × Batch1024 in ~2.2 ms!).
+        let verified: Vec<([u8; 32], u64)> = work_items
+            .into_par_iter()
+            .enumerate()
+            .map(|(idx, (start, end, shape, batch_id, desc_bytes, seal))| {
+                let slice = &pubs[start..end];
+                let expected_stmt_root = koala_digest_to_bytes32(
+                    &compute_batch_statements_root(seal.chain_id, shape, slice)?,
+                );
+                ensure!(
+                    seal.statements_root == expected_stmt_root,
+                    "batch_seal[{idx}] statements_root does not match block shielded transactions {start}..{end}"
+                );
+                verify_koala_batch_seal(&desc_bytes, seal).map_err(|e| {
+                    anyhow::anyhow!("cold KoalaBatchSeal[{idx}] verification failed: {e}")
+                })?;
+                Ok((batch_id, slice.len() as u64))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok((verified, total_covered))
+    }
+
+    /// Cold-verifies a standalone mempool `SealedBatch` on RPC/P2P admission before enqueueing.
+    pub fn verify_mempool_sealed_batch(
+        &self,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        batch: &SealedBatch,
+    ) -> Result<([u8; 32], u64)> {
+        ensure!(
+            chain_id < KOALABEAR_MODULUS_U64,
+            "chain_id {chain_id} exceeds KoalaBear prime modulus"
+        );
+        let chain_id_u32 = u32::try_from(chain_id)
+            .map_err(|_| anyhow::anyhow!("chain_id {chain_id} overflows u32"))?;
+        let seal = &batch.seal;
+        ensure!(
+            seal.chain_id == chain_id_u32,
+            "sealed batch chain_id {} != {chain_id_u32}",
+            seal.chain_id
+        );
+        ensure!(
+            seal.prover_payout != [0u8; 32],
+            "sealed batch prover_payout must be non-zero"
+        );
+        ensure!(
+            !seal.seal_bytes.is_empty() && seal.seal_bytes.len() <= MAX_OUTER_SEAL_BYTES,
+            "sealed batch seal_bytes size {} out of bounds",
+            seal.seal_bytes.len()
+        );
+        let mempool_ctx = compute_mempool_seal_context(chain_id, &genesis_hash);
+        ensure!(
+            seal.context_hash == mempool_ctx,
+            "mempool sealed batch context_hash mismatch"
+        );
+        let shape = shape_for_batch_size(seal.batch_size)?;
+        ensure!(
+            batch.txs.len() == seal.batch_size as usize,
+            "sealed batch tx count {} != batch_size {}",
+            batch.txs.len(),
+            seal.batch_size
+        );
+        let batch_id = compute_block_batch_id(chain_id, &seal.statements_root, &seal.context_hash);
+        if self.is_batch_seen(&batch_id)? || self.is_statements_root_seen(&seal.statements_root)? {
+            bail!("duplicate sealed batch replay rejected");
+        }
+        let desc_bytes = self.resolve_descriptor(chain_id_u32, shape, &seal.verifier_id, true)?;
+        let pubs = extract_shielded_koala_publics(&batch.txs, genesis_hash)?;
+        ensure!(
+            pubs.len() == batch.txs.len(),
+            "sealed batch contains non-shielded transactions"
+        );
+        let expected_stmt_root = koala_digest_to_bytes32(&compute_batch_statements_root(
+            seal.chain_id,
+            shape,
+            &pubs,
+        )?);
+        ensure!(
+            seal.statements_root == expected_stmt_root,
+            "sealed batch statements_root mismatch"
+        );
+        verify_koala_batch_seal(&desc_bytes, seal)
+            .map_err(|e| anyhow::anyhow!("cold mempool KoalaBatchSeal verification failed: {e}"))?;
+        Ok((batch_id, pubs.len() as u64))
+    }
+
+    /// Stages state mutations for `1..=MAX_BATCH_SEALS_PER_BLOCK` verified seals atomically into
+    /// one `StateWriteBatch` for single-transaction SQLite commit.
+    pub fn stage_verified_seals_batch(
+        &self,
+        verified: &[([u8; 32], u64)],
+        seals: &[&KoalaBatchSeal],
+    ) -> Result<(ProverNetworkState, StateWriteBatch)> {
+        ensure!(verified.len() == seals.len(), "verified/seals length mismatch");
+        let mut st = self.load_state()?;
+        let mut batch = StateWriteBatch::default();
+        let mut local_payout_credits: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+        for (&(batch_id, verified_weight), &seal) in verified.iter().zip(seals.iter()) {
+            ensure!(
+                seal.prover_payout != [0u8; 32],
+                "batch_seal prover_payout must be non-zero"
+            );
+            ensure!(verified_weight > 0, "verified_weight must be > 0");
+            if self.is_batch_seen(&batch_id)?
+                || self.is_statements_root_seen(&seal.statements_root)?
+            {
+                bail!("duplicate batch_seal replay rejected in stage_verified_seals_batch");
+            }
+            let escrow_added = PROVER_FEE_PER_WEIGHT.saturating_mul(u128::from(verified_weight));
+            st.escrow_balance = st
+                .escrow_balance
+                .checked_add(escrow_added)
+                .ok_or_else(|| anyhow::anyhow!("prover escrow_balance overflow"))?;
+            let payout_amount = PROVER_FEE_PER_WEIGHT
+                .saturating_mul(u128::from(verified_weight))
+                .min(st.escrow_balance);
+            st.escrow_balance = st.escrow_balance.saturating_sub(payout_amount);
+            st.total_escrow_paid = st
+                .total_escrow_paid
+                .checked_add(payout_amount)
+                .ok_or_else(|| anyhow::anyhow!("prover total_escrow_paid overflow"))?;
+            st.total_seals_verified = st.total_seals_verified.saturating_add(1);
+            st.total_proof_weight_verified = st
+                .total_proof_weight_verified
+                .saturating_add(verified_weight);
+
+            let prev_credit = if let Some(&c) = local_payout_credits.get(&seal.prover_payout) {
+                c
+            } else {
+                self.get_escrow_credit(&seal.prover_payout)?
+            };
+            let next_credit = prev_credit
+                .checked_add(payout_amount)
+                .ok_or_else(|| anyhow::anyhow!("prover payout credit overflow"))?;
+            local_payout_credits.insert(seal.prover_payout, next_credit);
+            let key_hex = hex::encode(seal.prover_payout);
+            if st.escrow_credits_by_payout.len() < 1024
+                || st.escrow_credits_by_payout.contains_key(&key_hex)
+            {
+                st.escrow_credits_by_payout.insert(key_hex, next_credit);
+            }
+            st.epoch_seals.push(VerifiedSealWork {
+                batch_id,
+                prover_payout: seal.prover_payout,
+                verified_proof_weight: verified_weight,
+            });
+            batch
+                .storage
+                .insert((self.reg_addr, Self::key(b"seen:", &batch_id)), Some(vec![1]));
+            batch.storage.insert(
+                (self.reg_addr, Self::key(b"stmt:", &seal.statements_root)),
+                Some(vec![1]),
+            );
+            batch.storage.insert(
+                (self.reg_addr, Self::key(b"escrow:", &seal.prover_payout)),
+                Some(next_credit.to_le_bytes().to_vec()),
+            );
+        }
+        batch.storage.insert(
+            (self.reg_addr, b"state".to_vec()),
+            Some(serde_json::to_vec(&st)?),
+        );
+        Ok((st, batch))
     }
 
     pub fn is_batch_seen(&self, batch_id: &[u8; 32]) -> Result<bool> {
@@ -462,5 +792,49 @@ impl ProverWorker {
             self.config.prover_payout,
         )?;
         Ok((desc_bytes, seal))
+    }
+
+    /// Aggregates `shape.batch_size()` mempool shielded `TxEnvelope`s into a decoupled Protocol V14+
+    /// `SealedBatch` (`Vec<TxBody>` + compact outer `KoalaBatchSeal`, stripping ~54 KiB leaf proofs).
+    pub fn seal_mempool_txs(&self, envs: &[TxEnvelope]) -> Result<SealedBatch> {
+        ensure!(
+            self.config.chain_id < KOALABEAR_MODULUS_U64,
+            "ProverWorker chain_id {} exceeds KoalaBear prime modulus",
+            self.config.chain_id
+        );
+        let chain_id_u32 = u32::try_from(self.config.chain_id)
+            .map_err(|_| anyhow::anyhow!("ProverWorker chain_id overflows u32"))?;
+        let mut txs: Vec<TxBody> = Vec::with_capacity(self.config.shape.batch_size());
+        let mut leaf_proofs: Vec<&[u8]> = Vec::with_capacity(self.config.shape.batch_size());
+        let mut pubs: Vec<KoalaPublic> = Vec::with_capacity(self.config.shape.batch_size());
+        for env in envs {
+            if let (TxKind::Shielded(_), TxWitness::Shielded(proof)) = (&env.body.kind, &env.witness) {
+                let spi = env
+                    .body
+                    .shielded_public_inputs(self.config.genesis_hash)
+                    .ok_or_else(|| anyhow::anyhow!("missing shielded public inputs"))?;
+                let kp = spi.to_koala_inputs()?;
+                txs.push(env.body.clone());
+                leaf_proofs.push(proof.stark_proof.as_slice());
+                pubs.push(kp);
+            }
+        }
+        ensure!(
+            leaf_proofs.len() == self.config.shape.batch_size(),
+            "ProverWorker {:?} expects {} shielded txs, got {}",
+            self.config.shape,
+            self.config.shape.batch_size(),
+            leaf_proofs.len()
+        );
+        let ctx = compute_mempool_seal_context(self.config.chain_id, &self.config.genesis_hash);
+        let leaf_refs: Vec<(&[u8], &KoalaPublic)> = leaf_proofs.into_iter().zip(pubs.iter()).collect();
+        let (seal, _desc_bytes) = aggregate_koala_batch(
+            chain_id_u32,
+            self.config.shape,
+            &leaf_refs,
+            ctx,
+            self.config.prover_payout,
+        )?;
+        Ok(SealedBatch { txs, seal })
     }
 }
