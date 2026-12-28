@@ -198,6 +198,7 @@ def build_validator_userdata(
         "FORT_CONSENSUS=bft",
         "FORT_PROTOCOL_V14=true",
         f"FORT_PROTOCOL_V14_SEALS_TIER={seals_tier}",
+        "FORT_SQLITE_WAL=1",
         f"FORT_TRUSTED_VALIDATORS={','.join(trusted_validators)}",
         f"FORT_P2P_PEERS={','.join(p2p_peers)}",
         "FORT_MAX_BLOCK_WIRE_BYTES=104857600",
@@ -1037,7 +1038,7 @@ def main():
             bhashes, sroots, certs = set(), set(), []
             for v in val_nodes:
                 try:
-                    blk = http_json(f"{v['rpc']}/block/{ch}", timeout=10)
+                    blk = http_json(f"{v['rpc']}/block/{ch}?header_only=true", timeout=10)
                     hdr = blk.get("header") or {}
                     bhashes.add(blk.get("block_hash") or hdr.get("state_root"))
                     sroots.add(hdr.get("state_root"))
@@ -1050,7 +1051,7 @@ def main():
                 forks.append(ch)
             common_checks[ch] = {"unique_block_hashes": len(bhashes), "unique_state_roots": len(sroots), "min_cert_attestations": min(certs) if certs else 0, "diverged": div}
 
-        # Block-by-block metrics (note: fetch light block metadata via /block/{h}?witnesses=false!)
+        # Block-by-block metrics (lightweight <1 KiB ?header_only=true avoids 8 MiB cap on 65,536-tx blocks!)
         prover_st = http_json(f"{val_rpcs[0]}/prover/status", timeout=15)
         supply_st = http_json(f"{val_rpcs[0]}/supply", timeout=15)
         sup_snap = supply_st.get("snapshot") or supply_st
@@ -1063,7 +1064,7 @@ def main():
         per_val_blocks: Dict[str, int] = {n: 0 for n in val_map.values()}
         for h in range(max(1, start_height - 1), end_height + 1):
             try:
-                blk = http_json(f"{val_rpcs[0]}/block/{h}?witnesses=false", timeout=15)
+                blk = http_json(f"{val_rpcs[0]}/block/{h}?header_only=true", timeout=15)
             except Exception:
                 continue
             hdr = blk.get("header") or {}
@@ -1079,6 +1080,13 @@ def main():
             per_val_tips[vname] = per_val_tips.get(vname, 0) + tips
             per_val_blocks[vname] = per_val_blocks.get(vname, 0) + 1
             block_series.append((h, int(hdr.get("timestamp_ms", 0) or 0), ntx, tips, burned))
+        # Authoritative on-chain supply snapshot reconciliation (covers shielded priority tips & burns)
+        snap_tips = int(sup_snap.get("total_priority_tips_paid", "0") or "0")
+        snap_burned = int(sup_snap.get("total_base_fee_burned", "0") or "0")
+        if snap_tips > total_tips:
+            total_tips = snap_tips
+        if snap_burned > total_burned:
+            total_burned = snap_burned
 
         # Strict parent-timestamp block-window peak TPS (for both >=1s single/burst & >=5s multi-block!)
         ts_by_h = {h: ts for (h, ts, _, _, _) in block_series}

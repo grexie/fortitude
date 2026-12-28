@@ -1,4 +1,5 @@
 use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -176,6 +177,122 @@ impl SmtNode {
         }
     }
 
+    /// Parallel, shared-path-deduplicating batch insert over a slice of DISTINCT `(key_hash, value_hash)`
+    /// entries. Produces the exact bit-for-bit canonical SMT structure and root of sequential `insert`
+    /// while hashing every shared ancestor node ONCE instead of `O(K)` times.
+    fn insert_batch(self, entries: &mut [([u8; 32], [u8; 32])], depth: usize) -> Self {
+        if entries.is_empty() {
+            return self;
+        }
+        if entries.len() == 1 {
+            return self.insert(entries[0].0, entries[0].1, depth);
+        }
+        match self {
+            SmtNode::Empty => {
+                debug_assert!(depth < 256);
+                let split = partition_by_bit(entries, depth);
+                let (left_slice, right_slice) = entries.split_at_mut(split);
+                let (left, right) = if depth < 8
+                    && left_slice.len() >= 64
+                    && right_slice.len() >= 64
+                {
+                    rayon::join(
+                        || SmtNode::Empty.insert_batch(left_slice, depth + 1),
+                        || SmtNode::Empty.insert_batch(right_slice, depth + 1),
+                    )
+                } else {
+                    (
+                        SmtNode::Empty.insert_batch(left_slice, depth + 1),
+                        SmtNode::Empty.insert_batch(right_slice, depth + 1),
+                    )
+                };
+                let hash = smt_hash_internal(&left.hash(), &right.hash());
+                SmtNode::Internal {
+                    left: Arc::new(left),
+                    right: Arc::new(right),
+                    hash,
+                }
+            }
+            SmtNode::Leaf {
+                key_hash: existing_k,
+                value_hash: existing_v,
+                hash: existing_hash,
+            } => {
+                if entries.iter().any(|(k, _)| *k == existing_k) {
+                    return SmtNode::Empty.insert_batch(entries, depth);
+                }
+                debug_assert!(depth < 256);
+                let existing_leaf = SmtNode::Leaf {
+                    key_hash: existing_k,
+                    value_hash: existing_v,
+                    hash: existing_hash,
+                };
+                let split = partition_by_bit(entries, depth);
+                let (left_slice, right_slice) = entries.split_at_mut(split);
+                let existing_right = bit_at(&existing_k, depth);
+                let (left_base, right_base) = if !existing_right {
+                    (existing_leaf, SmtNode::Empty)
+                } else {
+                    (SmtNode::Empty, existing_leaf)
+                };
+                let (left, right) = if depth < 8
+                    && left_slice.len() >= 64
+                    && right_slice.len() >= 64
+                {
+                    rayon::join(
+                        || left_base.insert_batch(left_slice, depth + 1),
+                        || right_base.insert_batch(right_slice, depth + 1),
+                    )
+                } else {
+                    (
+                        left_base.insert_batch(left_slice, depth + 1),
+                        right_base.insert_batch(right_slice, depth + 1),
+                    )
+                };
+                let hash = smt_hash_internal(&left.hash(), &right.hash());
+                SmtNode::Internal {
+                    left: Arc::new(left),
+                    right: Arc::new(right),
+                    hash,
+                }
+            }
+            SmtNode::Internal { left, right, .. } => {
+                debug_assert!(depth < 256);
+                let split = partition_by_bit(entries, depth);
+                let (left_slice, right_slice) = entries.split_at_mut(split);
+                let (new_left, new_right) = if !left_slice.is_empty() && !right_slice.is_empty() {
+                    if depth < 8 && (left_slice.len() + right_slice.len()) >= 128 {
+                        rayon::join(
+                            || Arc::new(Arc::unwrap_or_clone(left).insert_batch(left_slice, depth + 1)),
+                            || Arc::new(Arc::unwrap_or_clone(right).insert_batch(right_slice, depth + 1)),
+                        )
+                    } else {
+                        (
+                            Arc::new(Arc::unwrap_or_clone(left).insert_batch(left_slice, depth + 1)),
+                            Arc::new(Arc::unwrap_or_clone(right).insert_batch(right_slice, depth + 1)),
+                        )
+                    }
+                } else if !left_slice.is_empty() {
+                    (
+                        Arc::new(Arc::unwrap_or_clone(left).insert_batch(left_slice, depth + 1)),
+                        right,
+                    )
+                } else {
+                    (
+                        left,
+                        Arc::new(Arc::unwrap_or_clone(right).insert_batch(right_slice, depth + 1)),
+                    )
+                };
+                let hash = smt_hash_internal(&new_left.hash(), &new_right.hash());
+                SmtNode::Internal {
+                    left: new_left,
+                    right: new_right,
+                    hash,
+                }
+            }
+        }
+    }
+
     fn remove(self, key_hash: &[u8; 32], depth: usize) -> Self {
         match self {
             SmtNode::Empty => SmtNode::Empty,
@@ -245,6 +362,39 @@ impl SparseMerkleTrie {
     pub fn insert_hashed(&mut self, key_hash: [u8; 32], value_hash: [u8; 32]) {
         let cur = std::mem::replace(&mut self.root, SmtNode::Empty);
         self.root = cur.insert(key_hash, value_hash, 0);
+    }
+
+    /// Parallel batch insert of pre-hashed `(key_hash, value_hash)` entries with shared-path
+    /// deduplication. Deduplicates duplicate keys in-place (last-write-wins, matching sequential
+    /// `insert_hashed`) and produces a 100% bit-for-bit identical canonical SMT root.
+    pub fn insert_batch_hashed(&mut self, mut entries: Vec<([u8; 32], [u8; 32])>) {
+        if entries.is_empty() {
+            return;
+        }
+        if entries.len() < 16 {
+            for (k, v) in entries {
+                self.insert_hashed(k, v);
+            }
+            return;
+        }
+        let mut indexed: Vec<([u8; 32], usize, [u8; 32])> = entries
+            .drain(..)
+            .enumerate()
+            .map(|(i, (k, v))| (k, i, v))
+            .collect();
+        indexed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut deduped: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(indexed.len());
+        for (k, _, v) in indexed {
+            if let Some(last) = deduped.last_mut() {
+                if last.0 == k {
+                    last.1 = v;
+                    continue;
+                }
+            }
+            deduped.push((k, v));
+        }
+        let cur = std::mem::replace(&mut self.root, SmtNode::Empty);
+        self.root = cur.insert_batch(&mut deduped, 0);
     }
 
     pub fn remove_hashed(&mut self, key_hash: &[u8; 32]) {
@@ -513,13 +663,27 @@ impl NoteCommitmentTree {
             if self.levels[depth + 1].len() <= p_hi {
                 self.levels[depth + 1].resize(p_hi + 1, [0u8; 32]);
             }
-            for p_idx in p_lo..=p_hi {
-                let left = self.levels[depth][p_idx * 2];
-                let right = self.levels[depth]
-                    .get(p_idx * 2 + 1)
-                    .copied()
-                    .unwrap_or(zero);
-                self.levels[depth + 1][p_idx] = Self::hash_pair(&left, &right);
+            let count = p_hi - p_lo + 1;
+            if count >= 64 {
+                let child_level = &self.levels[depth];
+                let computed: Vec<[u8; 32]> = (p_lo..=p_hi)
+                    .into_par_iter()
+                    .map(|p_idx| {
+                        let left = child_level[p_idx * 2];
+                        let right = child_level.get(p_idx * 2 + 1).copied().unwrap_or(zero);
+                        Self::hash_pair(&left, &right)
+                    })
+                    .collect();
+                self.levels[depth + 1][p_lo..=p_hi].copy_from_slice(&computed);
+            } else {
+                for p_idx in p_lo..=p_hi {
+                    let left = self.levels[depth][p_idx * 2];
+                    let right = self.levels[depth]
+                        .get(p_idx * 2 + 1)
+                        .copied()
+                        .unwrap_or(zero);
+                    self.levels[depth + 1][p_idx] = Self::hash_pair(&left, &right);
+                }
             }
             lo = p_lo;
             hi = p_hi;
@@ -547,19 +711,45 @@ impl NoteCommitmentTree {
             let p_hi = hi / 2;
             let zero = self.zero_hashes[depth];
             let base_level = &self.levels[depth];
-            let mut next = Vec::with_capacity(p_hi - p_lo + 1);
-            let get_node = |idx: usize| -> [u8; 32] {
-                if idx >= lo && idx <= hi {
-                    cur[idx - lo]
-                } else {
-                    base_level.get(idx).copied().unwrap_or(zero)
+            let count = p_hi - p_lo + 1;
+            let next: Vec<[u8; 32]> = if count >= 64 {
+                (p_lo..=p_hi)
+                    .into_par_iter()
+                    .map(|p_idx| {
+                        let li = p_idx * 2;
+                        let ri = li + 1;
+                        let left = if li >= lo && li <= hi {
+                            cur[li - lo]
+                        } else {
+                            base_level.get(li).copied().unwrap_or(zero)
+                        };
+                        let right = if ri >= lo && ri <= hi {
+                            cur[ri - lo]
+                        } else {
+                            base_level.get(ri).copied().unwrap_or(zero)
+                        };
+                        Self::hash_pair(&left, &right)
+                    })
+                    .collect()
+            } else {
+                let mut v = Vec::with_capacity(count);
+                for p_idx in p_lo..=p_hi {
+                    let li = p_idx * 2;
+                    let ri = li + 1;
+                    let left = if li >= lo && li <= hi {
+                        cur[li - lo]
+                    } else {
+                        base_level.get(li).copied().unwrap_or(zero)
+                    };
+                    let right = if ri >= lo && ri <= hi {
+                        cur[ri - lo]
+                    } else {
+                        base_level.get(ri).copied().unwrap_or(zero)
+                    };
+                    v.push(Self::hash_pair(&left, &right));
                 }
+                v
             };
-            for p_idx in p_lo..=p_hi {
-                let left = get_node(p_idx * 2);
-                let right = get_node(p_idx * 2 + 1);
-                next.push(Self::hash_pair(&left, &right));
-            }
             lo = p_lo;
             cur = next;
         }
@@ -636,4 +826,91 @@ pub fn compute_accounts_root(
     }
 
     (acct_trie.root(), storage_roots)
+}
+
+#[inline]
+fn partition_by_bit(entries: &mut [([u8; 32], [u8; 32])], depth: usize) -> usize {
+    let mut i = 0usize;
+    let mut j = entries.len();
+    while i < j {
+        if !bit_at(&entries[i].0, depth) {
+            i += 1;
+        } else {
+            j -= 1;
+            entries.swap(i, j);
+        }
+    }
+    i
+}
+
+#[cfg(test)]
+mod batch_equivalence_tests {
+    use super::*;
+
+    #[test]
+    fn insert_batch_matches_sequential_smt_and_note_tree_bit_for_bit() {
+        let val_a = smt_value_hash(&[1u8]);
+        let val_b = smt_value_hash(&[2u8]);
+
+        // 1. Seed both tries identically with 1,000 existing keys.
+        let mut seq = SparseMerkleTrie::new();
+        let mut par = SparseMerkleTrie::new();
+        for i in 0u32..1_000 {
+            let k = sha3_256(&i.to_le_bytes());
+            seq.insert_hashed(k, val_a);
+            par.insert_hashed(k, val_a);
+        }
+        assert_eq!(seq.root(), par.root());
+
+        // 2. Build a 4,096-entry batch including overwrites of existing keys, duplicate incoming
+        //    keys (testing last-write-wins), and keys sharing deep prefixes!
+        let mut batch = Vec::with_capacity(4_150);
+        for i in 1_000u32..5_096 {
+            batch.push((sha3_256(&i.to_le_bytes()), val_a));
+        }
+        // Overwrite existing key and duplicate incoming key
+        batch.push((sha3_256(&42u32.to_le_bytes()), val_b));
+        batch.push((sha3_256(&1_234u32.to_le_bytes()), val_b));
+        // Deep shared prefix pair (identical first 20 bytes)
+        let mut deep1 = [0xAAu8; 32];
+        let mut deep2 = [0xAAu8; 32];
+        deep2[31] = 0xAB;
+        batch.push((deep1, val_a));
+        batch.push((deep2, val_b));
+        // Another pair into empty root with matching top bits
+        deep1[0] = 0xFF;
+        batch.push((deep1, val_b));
+
+        for &(k, v) in &batch {
+            seq.insert_hashed(k, v);
+        }
+        par.insert_batch_hashed(batch.clone());
+        assert_eq!(seq.root(), par.root(), "batch SMT root diverged from sequential insert");
+
+        // 3. Also test batch insert into a completely empty trie.
+        let mut seq_empty = SparseMerkleTrie::new();
+        let mut par_empty = SparseMerkleTrie::new();
+        for &(k, v) in &batch {
+            seq_empty.insert_hashed(k, v);
+        }
+        par_empty.insert_batch_hashed(batch);
+        assert_eq!(seq_empty.root(), par_empty.root(), "empty-root batch SMT diverged");
+
+        // 4. Verify parallel NoteCommitmentTree::append_bulk & preview_root_with_appends parity.
+        let mut nt_seq = NoteCommitmentTree::default();
+        let mut nt_par = NoteCommitmentTree::default();
+        let seed_cms: Vec<[u8; 32]> = (0u32..300).map(|i| sha3_256(&i.to_le_bytes())).collect();
+        for &cm in &seed_cms {
+            nt_seq.append(cm);
+            nt_par.append(cm);
+        }
+        let add_cms: Vec<[u8; 32]> = (300u32..1_500).map(|i| sha3_256(&i.to_le_bytes())).collect();
+        let preview_root = nt_par.preview_root_with_appends(&add_cms);
+        for &cm in &add_cms {
+            nt_seq.append(cm);
+        }
+        nt_par.append_bulk(&add_cms);
+        assert_eq!(nt_seq.root(), nt_par.root(), "parallel append_bulk diverged");
+        assert_eq!(nt_seq.root(), preview_root, "parallel preview_root_with_appends diverged");
+    }
 }

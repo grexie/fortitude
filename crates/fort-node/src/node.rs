@@ -2474,7 +2474,7 @@ impl FortNode {
             for (k, v) in sbatch.storage {
                 batch.storage.insert(k, v);
             }
-            self.provider.preview_batch_roots(&batch)?
+            self.provider.preview_batch_roots_staged(&mut batch)?
         } else {
             exec_out.roots
         };
@@ -3680,8 +3680,8 @@ impl FortNode {
             return Some(r);
         }
         // Fallback to durable SQLite receipt store on restart (`[P0-03]`)!
-        if let Ok(Some(json)) = self.provider.load_persisted_receipt_json(tx_hash) {
-            if let Ok(r) = serde_json::from_str::<TxReceipt>(&json) {
+        if let Ok(Some(raw)) = self.provider.load_persisted_receipt_json(tx_hash) {
+            if let Ok(r) = crate::packed::decode_receipt_storage(&raw) {
                 return Some(r);
             }
         }
@@ -4612,7 +4612,7 @@ impl FortNode {
                 for (k, v) in sbatch.storage {
                     batch.storage.insert(k, v);
                 }
-                let updated_roots = self.provider.preview_batch_roots(&batch)?;
+                let updated_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
                 if included_seals.len() == 1 {
                     (
                         Some(root),
@@ -5120,7 +5120,7 @@ impl FortNode {
             for (k, v) in sbatch.storage {
                 batch.storage.insert(k, v);
             }
-            self.provider.preview_batch_roots(&batch)?
+            self.provider.preview_batch_roots_staged(&mut batch)?
         } else {
             exec_out.roots
         };
@@ -5284,11 +5284,16 @@ impl FortNode {
         let staged = tokio::task::spawn_blocking(move || -> Result<StagedBlockProposal> {
             if retain_blocks {
                 if let Ok(blk_json) = crate::packed::encode_block_storage(&staged.block) {
+                    use rayon::prelude::*;
                     let rcpt_pairs: Vec<([u8; 32], String)> = staged
                         .block
                         .receipts
-                        .iter()
-                        .filter_map(|r| serde_json::to_string(r).ok().map(|j| (r.tx_hash, j)))
+                        .par_iter()
+                        .filter_map(|r| {
+                            crate::packed::encode_receipt_storage(r)
+                                .ok()
+                                .map(|j| (r.tx_hash, j))
+                        })
                         .collect();
                     staged.batch.block_record = Some((height, blk_json, rcpt_pairs));
                 }
@@ -5614,7 +5619,7 @@ impl FortNode {
             for (k, v) in sbatch.storage {
                 batch.storage.insert(k, v);
             }
-            provider.preview_batch_roots(&batch)?
+            provider.preview_batch_roots_staged(&mut batch)?
         } else {
             out.roots
         };

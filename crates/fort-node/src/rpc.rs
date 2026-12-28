@@ -3002,9 +3002,25 @@ async fn handle_http_route(
             }
         };
         let omit_witnesses = query.split('&').any(|p| p == "witnesses=false");
+        let header_only = query.split('&').any(|p| p == "header_only=true");
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
             Ok(get_visible_block(&node_c, req_quorum, height).map(|mut blk| {
+                if header_only {
+                    let block_hash = format!("0x{}", hex::encode(blk.header.block_hash()));
+                    let finalized = blk.header.height <= node_c.finalized_height();
+                    let tx_count = blk.txs.len();
+                    let receipt_count = blk.receipts.len();
+                    let seal_count = blk.all_batch_seals().map(|s| s.len()).unwrap_or(0);
+                    return json!({
+                        "header": hexify_rpc_bytes(serde_json::to_value(&blk.header).unwrap_or_else(|_| json!({}))),
+                        "block_hash": block_hash,
+                        "finalized": finalized,
+                        "tx_count": tx_count,
+                        "receipt_count": receipt_count,
+                        "seal_count": seal_count,
+                    });
+                }
                 // Witness-separated light-client / sync fetch (`[N-01]`): omit large PQ witness payloads.
                 if omit_witnesses {
                     blk.witnesses.clear();

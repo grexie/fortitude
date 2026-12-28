@@ -9,6 +9,7 @@ use crate::trie::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
+use rayon::prelude::*;
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -23,6 +24,41 @@ pub const DEFAULT_NOTE_TREE_EPOCH_CAPACITY: u64 = 1u64 << 20;
 const MAX_RAM_FINALITY_CERTS: usize = 256;
 /// Safe upper bound on SQLite query `LIMIT` clauses so `limit as i64` never wraps negative (`[VM-M01]`).
 const MAX_QUERY_LIMIT: usize = 100_000;
+/// Binary storage header for compact `postcard`-encoded shielded notes (`FORTNT01`, backward-compatible with legacy JSON `TEXT`).
+const NOTE_STORAGE_BIN_MAGIC: &[u8; 8] = b"FORTNT01";
+
+fn encode_encrypted_note_storage(enc: &EncryptedNote) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(NOTE_STORAGE_BIN_MAGIC.len() + enc.kem_ciphertext.len() + enc.ciphertext.len() + 64);
+    out.extend_from_slice(NOTE_STORAGE_BIN_MAGIC);
+    let bin = postcard::to_allocvec(enc)?;
+    out.extend_from_slice(&bin);
+    Ok(out)
+}
+
+fn decode_encrypted_note_sql_value(val: SqlValue) -> Result<EncryptedNote> {
+    match val {
+        SqlValue::Blob(bytes) if bytes.starts_with(NOTE_STORAGE_BIN_MAGIC) => {
+            postcard::from_bytes(&bytes[NOTE_STORAGE_BIN_MAGIC.len()..])
+                .map_err(|e| anyhow::anyhow!("corrupt FORTNT01 encrypted note in SQLite: {e}"))
+        }
+        SqlValue::Text(s) => Ok(serde_json::from_str(&s)?),
+        _ => bail!("corrupt encrypted_note column type in SQLite"),
+    }
+}
+
+/// Cached post-validation state transition attached to a `StateWriteBatch` during
+/// `preview_batch_roots_staged`, keyed cryptographically by base roots so `commit_batch` reuses
+/// the already-validated `nullifier_trie` and `note_root` in O(1) without redundant hashing.
+#[derive(Debug, Clone)]
+pub struct PrecomputedStateTransition {
+    pub base_nullifier_root: [u8; 32],
+    pub nullifiers_len: usize,
+    pub updated_nullifier_trie: SparseMerkleTrie,
+    pub base_note_root: [u8; 32],
+    pub base_note_len: usize,
+    pub new_notes_len: usize,
+    pub updated_note_root: [u8; 32],
+}
 
 /// Calibrated deterministic fuel costs for `solid:chain-state` KV operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,10 +660,16 @@ pub struct StateWriteBatch {
     /// atomic SQLite transaction as the finalized BFT block (`v0.6.0`, guarantees `certificates_complete: true` from Block 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finality_cert_record: Option<(u64, String)>,
+    /// Optional cryptographically keyed precomputed trie/root transition reused across staging & commit.
+    #[serde(skip)]
+    pub precomputed_transition: Option<PrecomputedStateTransition>,
 }
 
 impl StateWriteBatch {
     pub fn merge(&mut self, other: StateWriteBatch) {
+        if !other.nullifiers.is_empty() || !other.new_notes.is_empty() {
+            self.precomputed_transition = None;
+        }
         for (addr, acct) in other.accounts {
             self.accounts.insert(addr, acct);
         }
@@ -692,6 +734,12 @@ pub trait StateProvider: Send + Sync {
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()>;
     /// Computes the exact `StateRoots` that `batch` would produce WITHOUT mutating live RAM or SQLite (`[P0-03]`).
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots>;
+    /// Computes `preview_batch_roots` AND caches the validated `nullifier_trie` + `note_root`
+    /// transition on `batch` (keyed by base roots) so subsequent staging passes and `commit_batch`
+    /// reuse the exact transition without redundant hashing.
+    fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
+        self.preview_batch_roots(batch)
+    }
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots>;
     /// Persists a serialized block JSON & receipt JSONs alongside the ledger (no-op if stateless).
     fn persist_block_and_receipts(
@@ -1762,10 +1810,27 @@ impl MemoryStateInner {
         }
 
         let present_val = smt_value_hash(&[1u8]);
-        for nf in &batch.nullifiers {
-            let already = base_nullifiers.map_or(false, |b| b.contains(nf));
-            if !already && self.nullifiers.insert(*nf) {
-                self.nullifier_trie.insert_hashed(*nf, present_val);
+        let reused_nf_trie = batch.precomputed_transition.as_ref().and_then(|pt| {
+            if pt.base_nullifier_root == self.nullifier_trie.root()
+                && pt.nullifiers_len == batch.nullifiers.len()
+            {
+                Some(pt.updated_nullifier_trie.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(trie) = reused_nf_trie {
+            self.nullifier_trie = trie;
+        } else {
+            let mut new_nfs: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(batch.nullifiers.len());
+            for nf in &batch.nullifiers {
+                let already = base_nullifiers.map_or(false, |b| b.contains(nf));
+                if !already && self.nullifiers.insert(*nf) {
+                    new_nfs.push((*nf, present_val));
+                }
+            }
+            if !new_nfs.is_empty() {
+                self.nullifier_trie.insert_batch_hashed(new_nfs);
             }
         }
 
@@ -1803,7 +1868,6 @@ impl MemoryStateInner {
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
         let note_root = if let Some(base_tree) = base_note_tree {
-            let cms: Vec<[u8; 32]> = batch.new_notes.iter().map(|(cm, _)| *cm).collect();
             let start_leaf = base_tree.len() as u64;
             appended_active_notes.reserve(batch.new_notes.len());
             for (offset, (cm, enc)) in batch.new_notes.iter().enumerate() {
@@ -1813,7 +1877,22 @@ impl MemoryStateInner {
                     encrypted_note: enc.clone(),
                 });
             }
-            base_tree.preview_root_with_appends(&cms)
+            let reused_note_root = batch.precomputed_transition.as_ref().and_then(|pt| {
+                if pt.base_note_root == base_tree.root()
+                    && pt.base_note_len == base_tree.len()
+                    && pt.new_notes_len == batch.new_notes.len()
+                {
+                    Some(pt.updated_note_root)
+                } else {
+                    None
+                }
+            });
+            if let Some(r) = reused_note_root {
+                r
+            } else {
+                let cms: Vec<[u8; 32]> = batch.new_notes.iter().map(|(cm, _)| *cm).collect();
+                base_tree.preview_root_with_appends(&cms)
+            }
         } else {
             if batch.new_notes.len() >= 64
                 && (self.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) <= cap
@@ -2939,6 +3018,79 @@ impl StateProvider for MemoryStateProvider {
             if will_rollover { None } else { Some(&guard.note_tree) },
             Some(&guard.nullifiers),
         );
+        Ok(out.roots)
+    }
+
+    fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
+        let guard = self.inner.read().unwrap();
+        let cap = guard
+            .note_tree_epoch_capacity
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let will_rollover = !batch.new_notes.is_empty()
+            && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
+                || (guard.note_tree.len() as u64) >= cap);
+        let base_nf_root = guard.nullifier_trie.root();
+        let base_note_root = guard.note_tree.root();
+        let base_note_len = guard.note_tree.len();
+        let mut cloned = MemoryStateInner {
+            accounts: guard.accounts.clone(),
+            storage: BTreeMap::new(),
+            storage_tries: guard.storage_tries.clone(),
+            accounts_trie: guard.accounts_trie.clone(),
+            code: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            nullifier_trie: guard.nullifier_trie.clone(),
+            note_tree: if will_rollover {
+                guard.note_tree.clone()
+            } else {
+                NoteCommitmentTree::default()
+            },
+            notes: Vec::new(),
+            historical_epoch_notes: BTreeMap::new(),
+            historical_epoch_trees: BTreeMap::new(),
+            cached_historical_epoch_digests: BTreeMap::new(),
+            sponsor_budgets: BTreeMap::new(),
+            sponsor_used_nonces: BTreeSet::new(),
+            sponsor_budget_epochs: BTreeMap::new(),
+            custody_states: guard.custody_states.clone(),
+            custody_buckets: guard.custody_buckets.clone(),
+            custody_notes: guard.custody_notes.clone(),
+            spent_custody_notes: guard.spent_custody_notes.clone(),
+            note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
+            known_note_roots: BTreeSet::new(),
+            note_root_history: VecDeque::new(),
+            roots: guard.roots,
+            meta: guard.meta.clone(),
+            finality_certs: BTreeMap::new(),
+            local_signer_watermarks: BTreeMap::new(),
+            signer_watermark_floors: BTreeMap::new(),
+            initialized_signers: BTreeSet::new(),
+            local_bft_votes: BTreeMap::new(),
+            local_bft_locks: BTreeMap::new(),
+            cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
+            earliest_historical_state_height: guard.earliest_historical_state_height,
+            account_history: BTreeMap::new(),
+            storage_history: BTreeMap::new(),
+            custody_history: BTreeMap::new(),
+            custody_bucket_history: BTreeMap::new(),
+        };
+        let out = cloned.apply_batch_incremental_with_base(
+            batch,
+            false,
+            if will_rollover { None } else { Some(&guard.note_tree) },
+            Some(&guard.nullifiers),
+        );
+        if !will_rollover && (batch.nullifiers.len() >= 16 || batch.new_notes.len() >= 16) {
+            batch.precomputed_transition = Some(PrecomputedStateTransition {
+                base_nullifier_root: base_nf_root,
+                nullifiers_len: batch.nullifiers.len(),
+                updated_nullifier_trie: cloned.nullifier_trie,
+                base_note_root,
+                base_note_len,
+                new_notes_len: batch.new_notes.len(),
+                updated_note_root: out.roots.note_root,
+            });
+        }
         Ok(out.roots)
     }
 
@@ -4349,12 +4501,35 @@ impl SqliteStateProvider {
         signer_lock: Option<std::fs::File>,
         lease_init: Option<(std::path::PathBuf, String, u64, u64, u64)>,
     ) -> Result<Self> {
+        let use_wal = std::env::var("FORT_SQLITE_WAL").ok().as_deref() == Some("1");
+        if use_wal {
+            let sync_mode = match std::env::var("FORT_SQLITE_WAL_SYNC")
+                .ok()
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("normal") => "NORMAL",
+                _ => "FULL",
+            };
+            conn.execute_batch(&format!(
+                "PRAGMA journal_mode = WAL;\n\
+                 PRAGMA synchronous = {sync_mode};\n\
+                 PRAGMA busy_timeout = 10000;\n\
+                 PRAGMA cache_size = -131072;\n\
+                 PRAGMA temp_store = MEMORY;\n\
+                 PRAGMA wal_autocheckpoint = 10000;"
+            ))?;
+        } else {
+            conn.execute_batch(
+                "PRAGMA journal_mode = DELETE;\n\
+                 PRAGMA synchronous = FULL;\n\
+                 PRAGMA busy_timeout = 10000;\n\
+                 PRAGMA locking_mode = EXCLUSIVE;",
+            )?;
+        }
         conn.execute_batch(
             r#"
-            PRAGMA journal_mode = DELETE;
-            PRAGMA synchronous = FULL;
-            PRAGMA busy_timeout = 10000;
-            PRAGMA locking_mode = EXCLUSIVE;
             CREATE TABLE IF NOT EXISTS accounts (
                 address BLOB PRIMARY KEY,
                 account_json TEXT NOT NULL
@@ -4623,13 +4798,17 @@ impl SqliteStateProvider {
             let present_val = smt_value_hash(&[1u8]);
             let mut stmt = conn.prepare("SELECT nullifier FROM nullifiers")?;
             let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+            let mut loaded_nfs: Vec<([u8; 32], [u8; 32])> = Vec::new();
             for row in rows {
                 let arr: [u8; 32] = row?
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("corrupt nullifier length in SQLite"))?;
                 if inner.nullifiers.insert(arr) {
-                    inner.nullifier_trie.insert_hashed(arr, present_val);
+                    loaded_nfs.push((arr, present_val));
                 }
+            }
+            if !loaded_nfs.is_empty() {
+                inner.nullifier_trie.insert_batch_hashed(loaded_nfs);
             }
 
             let mut stmt = conn.prepare(
@@ -4639,16 +4818,16 @@ impl SqliteStateProvider {
                 Ok((
                     row.get::<_, i64>(0)? as u64,
                     row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, SqlValue>(2)?,
                 ))
             })?;
             let mut leaves = Vec::new();
             for row in rows {
-                let (leaf_index, cm_vec, enc_json) = row?;
+                let (leaf_index, cm_vec, enc_raw) = row?;
                 let cm: [u8; 32] = cm_vec
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("corrupt note commitment in SQLite"))?;
-                let encrypted_note: EncryptedNote = serde_json::from_str(&enc_json)?;
+                let encrypted_note = decode_encrypted_note_sql_value(enc_raw)?;
                 leaves.push(cm);
                 inner.notes.push(ShieldedNoteRecord {
                     leaf_index,
@@ -6029,17 +6208,17 @@ impl StateProvider for SqliteStateProvider {
                 Ok((
                     r.get::<_, i64>(0)? as u64,
                     r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, SqlValue>(2)?,
                 ))
             },
         )?;
         let mut out = Vec::new();
         for row in rows {
-            let (leaf_index, cm_vec, enc_json) = row?;
+            let (leaf_index, cm_vec, enc_raw) = row?;
             let cm: [u8; 32] = cm_vec
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("corrupt historical note commitment in SQLite"))?;
-            let encrypted_note: EncryptedNote = serde_json::from_str(&enc_json)?;
+            let encrypted_note = decode_encrypted_note_sql_value(enc_raw)?;
             out.push(ShieldedNoteRecord {
                 leaf_index,
                 commitment: cm,
@@ -6419,6 +6598,10 @@ impl StateProvider for SqliteStateProvider {
         self.cache.preview_batch_roots(batch)
     }
 
+    fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
+        self.cache.preview_batch_roots_staged(batch)
+    }
+
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
         // Serialize all mutators via `writer_lock` FIRST, then stage under a SHARED
         // `cache.inner.read()` lock and drop it completely BEFORE SQLite I/O + `fsync()`!
@@ -6498,6 +6681,18 @@ impl StateProvider for SqliteStateProvider {
         };
         let roots = applied.roots;
         let hist_h_i64 = i64::try_from(staged.meta.height)?;
+        // Pre-encode shielded notes in parallel as compact binary `FORTNT01` BLOBs BEFORE locking SQLite.
+        let encoded_active_notes: Vec<(i64, [u8; 32], Vec<u8>)> = applied
+            .appended_active_notes
+            .par_iter()
+            .map(|rec| -> Result<(i64, [u8; 32], Vec<u8>)> {
+                Ok((
+                    i64::try_from(rec.leaf_index)?,
+                    rec.commitment,
+                    encode_encrypted_note_storage(&rec.encrypted_note)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let (committed_block_hash, inserted_cert_height) = {
             let mut conn = self.conn.lock().unwrap();
@@ -6561,11 +6756,31 @@ impl StateProvider for SqliteStateProvider {
                 code_stmt.execute(params![h.as_slice(), bytes.as_slice()])?;
             }
         }
-        {
-            let mut nf_stmt =
-                tx.prepare_cached("INSERT OR IGNORE INTO nullifiers (nullifier) VALUES (?1)")?;
-            for nf in &batch.nullifiers {
-                nf_stmt.execute(params![nf.as_slice()])?;
+        if !batch.nullifiers.is_empty() {
+            const NF_CHUNK: usize = 64;
+            let mut full_chunks = batch.nullifiers.chunks_exact(NF_CHUNK);
+            if full_chunks.len() > 0 {
+                let mut sql = String::from("INSERT OR IGNORE INTO nullifiers (nullifier) VALUES ");
+                for i in 0..NF_CHUNK {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    sql.push_str(&format!("(?{})", i + 1));
+                }
+                let mut stmt = tx.prepare_cached(&sql)?;
+                for chunk in &mut full_chunks {
+                    let params_vec: Vec<&dyn rusqlite::ToSql> =
+                        chunk.iter().map(|nf| nf as &dyn rusqlite::ToSql).collect();
+                    stmt.execute(params_vec.as_slice())?;
+                }
+            }
+            let rem = full_chunks.remainder();
+            if !rem.is_empty() {
+                let mut nf_stmt =
+                    tx.prepare_cached("INSERT OR IGNORE INTO nullifiers (nullifier) VALUES (?1)")?;
+                for nf in rem {
+                    nf_stmt.execute(params![nf.as_slice()])?;
+                }
             }
         }
         if !applied.rollovers.is_empty() {
@@ -6577,12 +6792,12 @@ impl StateProvider for SqliteStateProvider {
             )?;
             for rollover in &applied.rollovers {
                 for rec in &rollover.notes {
-                    let enc_json = serde_json::to_string(&rec.encrypted_note)?;
+                    let enc_bin = encode_encrypted_note_storage(&rec.encrypted_note)?;
                     hist_stmt.execute(params![
                         i64::try_from(rollover.epoch)?,
                         i64::try_from(rec.leaf_index)?,
                         rec.commitment.as_slice(),
-                        enc_json
+                        enc_bin.as_slice()
                     ])?;
                 }
                 epoch_root_stmt.execute(params![
@@ -6597,17 +6812,39 @@ impl StateProvider for SqliteStateProvider {
             }
             tx.execute("DELETE FROM shielded_notes", [])?;
         }
-        {
-            let mut note_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES (?1, ?2, ?3)",
-            )?;
-            for rec in &applied.appended_active_notes {
-                let enc_json = serde_json::to_string(&rec.encrypted_note)?;
-                note_stmt.execute(params![
-                    i64::try_from(rec.leaf_index)?,
-                    rec.commitment.as_slice(),
-                    enc_json
-                ])?;
+        if !encoded_active_notes.is_empty() {
+            const NOTE_CHUNK: usize = 64;
+            let mut full_chunks = encoded_active_notes.chunks_exact(NOTE_CHUNK);
+            if full_chunks.len() > 0 {
+                let mut sql = String::from(
+                    "INSERT OR REPLACE INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES ",
+                );
+                for i in 0..NOTE_CHUNK {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    let b = i * 3 + 1;
+                    sql.push_str(&format!("(?{b},?{},?{})", b + 1, b + 2));
+                }
+                let mut stmt = tx.prepare_cached(&sql)?;
+                for chunk in &mut full_chunks {
+                    let mut p: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(NOTE_CHUNK * 3);
+                    for (idx, cm, enc) in chunk {
+                        p.push(idx);
+                        p.push(cm);
+                        p.push(enc);
+                    }
+                    stmt.execute(p.as_slice())?;
+                }
+            }
+            let rem = full_chunks.remainder();
+            if !rem.is_empty() {
+                let mut note_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO shielded_notes (leaf_index, commitment, encrypted_json) VALUES (?1, ?2, ?3)",
+                )?;
+                for (idx, cm, enc) in rem {
+                    note_stmt.execute(params![idx, cm.as_slice(), enc.as_slice()])?;
+                }
             }
         }
         // Persist the EXACT bounded FIFO `staged.note_root_history` window atomically (`[VM-H01]`)
@@ -6724,11 +6961,40 @@ impl StateProvider for SqliteStateProvider {
             if let Some(bh) = block_hash_opt {
                 committed_block_hash = Some((height, bh));
             }
-            let mut rec_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
-            )?;
-            for (tx_hash, rec_json) in receipts {
-                rec_stmt.execute(params![tx_hash.as_slice(), height_i64, rec_json])?;
+            if !receipts.is_empty() {
+                const RCPT_CHUNK: usize = 64;
+                let mut full_chunks = receipts.chunks_exact(RCPT_CHUNK);
+                if full_chunks.len() > 0 {
+                    let mut sql = String::from(
+                        "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES ",
+                    );
+                    for i in 0..RCPT_CHUNK {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let b = i * 3 + 1;
+                        sql.push_str(&format!("(?{b},?{},?{})", b + 1, b + 2));
+                    }
+                    let mut stmt = tx.prepare_cached(&sql)?;
+                    for chunk in &mut full_chunks {
+                        let mut p: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(RCPT_CHUNK * 3);
+                        for (tx_hash, rec_json) in chunk {
+                            p.push(tx_hash);
+                            p.push(&height_i64);
+                            p.push(rec_json);
+                        }
+                        stmt.execute(p.as_slice())?;
+                    }
+                }
+                let rem = full_chunks.remainder();
+                if !rem.is_empty() {
+                    let mut rec_stmt = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
+                    )?;
+                    for (tx_hash, rec_json) in rem {
+                        rec_stmt.execute(params![tx_hash.as_slice(), height_i64, rec_json])?;
+                    }
+                }
             }
         }
         let mut inserted_cert_height: Option<u64> = None;
@@ -7324,18 +7590,18 @@ fn load_sqlite_historical_epochs(conn: &Connection) -> Result<Vec<ArchivedEpochS
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, SqlValue>(2)?,
             ))
         })?;
         let mut notes = Vec::new();
         for row in rows {
-            let (idx_raw, cm_vec, enc_json) = row?;
+            let (idx_raw, cm_vec, enc_raw) = row?;
             let leaf_index = u64::try_from(idx_raw)
                 .map_err(|_| anyhow::anyhow!("negative historical note local_index {idx_raw}"))?;
             let commitment: [u8; 32] = cm_vec
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("corrupt historical note commitment"))?;
-            let encrypted_note: EncryptedNote = serde_json::from_str(&enc_json)?;
+            let encrypted_note = decode_encrypted_note_sql_value(enc_raw)?;
             notes.push(ShieldedNoteRecord {
                 leaf_index,
                 commitment,
@@ -8332,6 +8598,125 @@ mod storage_staging_tests {
         let reopened = SqliteStateProvider::open(&db_path).unwrap();
         assert_eq!(reopened.state_roots().unwrap(), committed_roots);
         assert_eq!(reopened.get_chain_meta().unwrap().height, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn planetary2_batch_smt_reuse_binary_notes_wal_and_crash_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort-planetary2-wal-recovery-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_wal_path = dir.join("wal.db");
+        let db_ref_path = dir.join("ref.db");
+
+        // Enable WAL + FULL synchronous durability for the WAL provider.
+        std::env::set_var("FORT_SQLITE_WAL", "1");
+        let db_wal = SqliteStateProvider::open(&db_wal_path).unwrap();
+        std::env::remove_var("FORT_SQLITE_WAL");
+        let db_ref = SqliteStateProvider::open(&db_ref_path).unwrap();
+
+        // Build a 16,384-tx batch (16,384 nullifiers + 32,768 output notes + 16,384 receipts + finality cert).
+        let mut batch = StateWriteBatch::default();
+        let mut rcpts = Vec::with_capacity(16_384);
+        for i in 0u32..16_384 {
+            let mut nf = [0u8; 32];
+            nf[0..4].copy_from_slice(&i.to_le_bytes());
+            nf[31] = 0xCC;
+            batch.nullifiers.push(nf);
+
+            for j in 0u8..2 {
+                let mut cm = [0u8; 32];
+                cm[0..4].copy_from_slice(&i.to_le_bytes());
+                cm[4] = j;
+                cm[31] = 0x77;
+                batch.new_notes.push((cm, dummy_encrypted_note()));
+            }
+            let mut th = [0u8; 32];
+            th[0..4].copy_from_slice(&i.to_le_bytes());
+            th[31] = 0xEE;
+            rcpts.push((th, format!("FORTRC01:deadbeef{i:08x}")));
+        }
+        let mut meta = db_wal.get_chain_meta().unwrap();
+        meta.height = 1;
+        meta.last_block_hash = [0x11; 32];
+        batch.meta = Some(meta);
+        batch.block_record = Some((1, "FORTBK01:aabbcc".to_string(), rcpts));
+        batch.finality_cert_record = Some((1, r#"{"height":1,"ok":true}"#.to_string()));
+
+        // 1. Validate state transition ONCE via `preview_batch_roots_staged`, then reuse in a second
+        //    staging pass (simulating proposer/follower adding prover-escrow storage) AND on commit.
+        let mut staged = batch.clone();
+        let t_stage = std::time::Instant::now();
+        let preview_roots = db_wal.preview_batch_roots_staged(&mut staged).unwrap();
+        let stage_ms = t_stage.elapsed().as_millis();
+        assert!(staged.precomputed_transition.is_some());
+
+        // Simulate adding 1 prover escrow storage write after initial execution (must reuse SMT & note_root in O(1)!).
+        let prover_addr = Address::from_pubkey(b"prover-network-escrow");
+        staged
+            .storage
+            .insert((prover_addr, b"escrow".to_vec()), Some(vec![9u8; 32]));
+        let t_restage = std::time::Instant::now();
+        let restage_roots = db_wal.preview_batch_roots_staged(&mut staged).unwrap();
+        let restage_ms = t_restage.elapsed().as_millis();
+        assert_eq!(restage_roots.nullifier_root, preview_roots.nullifier_root);
+        assert_eq!(restage_roots.note_root, preview_roots.note_root);
+
+        // 2. Crash-recovery test BEFORE commit: inject an impossible negative-wrapping SQLite
+        //    height failure so `commit_batch` aborts before SQLite commits; RAM & disk MUST stay at height 0!
+        let mut failing = staged.clone();
+        failing.finality_cert_record = Some((u64::MAX, "{}".to_string()));
+        assert!(db_wal.commit_batch(failing).is_err());
+        assert_eq!(db_wal.get_chain_meta().unwrap().height, 0);
+        assert!(!db_wal.has_nullifier(&batch.nullifiers[0]).unwrap());
+        assert_eq!(db_wal.certificate_index().unwrap().count, 0);
+
+        // 3. Commit the validated staged batch to WAL DB (reusing precomputed transition) and the
+        //    raw uncached batch (with same prover storage key) to the reference DELETE DB.
+        let t_commit = std::time::Instant::now();
+        let wal_roots = db_wal.commit_batch(staged).unwrap();
+        let commit_ms = t_commit.elapsed().as_millis();
+
+        let mut ref_batch = batch;
+        ref_batch
+            .storage
+            .insert((prover_addr, b"escrow".to_vec()), Some(vec![9u8; 32]));
+        let ref_roots = db_ref.commit_batch(ref_batch).unwrap();
+
+        eprintln!(
+            "Planetary II 16,384-tx (32,768 notes) benchmark: stage={}ms, restage(reused)={}ms, WAL+FULL commit(reused+batched)={}ms",
+            stage_ms, restage_ms, commit_ms
+        );
+
+        // 4. Bit-for-bit deterministic state-root equivalence across WAL/reused vs reference.
+        assert_eq!(wal_roots, restage_roots);
+        assert_eq!(wal_roots, ref_roots);
+
+        // 5. Cold reopen crash-recovery parity (WAL + FORTNT01 binary notes + FORTRC01 receipt + finality cert).
+        drop(db_wal);
+        std::env::set_var("FORT_SQLITE_WAL", "1");
+        let reopened = SqliteStateProvider::open(&db_wal_path).unwrap();
+        std::env::remove_var("FORT_SQLITE_WAL");
+        assert_eq!(reopened.state_roots().unwrap(), wal_roots);
+        assert_eq!(reopened.get_chain_meta().unwrap().height, 1);
+        assert_eq!(reopened.list_notes(0, 5).unwrap().len(), 5);
+        assert_eq!(reopened.list_notes(32_760, 20).unwrap().len(), 8);
+        assert_eq!(reopened.certificate_index().unwrap().count, 1);
+        assert!(reopened
+            .load_persisted_receipt_json(&{
+                let mut th = [0u8; 32];
+                th[31] = 0xEE;
+                th
+            })
+            .unwrap()
+            .unwrap()
+            .starts_with("FORTRC01:"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

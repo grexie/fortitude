@@ -1524,7 +1524,7 @@ pub async fn execute_block_staged_with_seals(
     }
 
     // Stage 4: Preview exact resulting Merkle roots WITHOUT committing yet (`[P0-03]`)!
-    let batch = overlay.into_batch();
+    let mut batch = overlay.into_batch();
     let mut vesting_releases = [0u128; 4];
     if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
         for role_idx in 0..4usize {
@@ -1540,7 +1540,7 @@ pub async fn execute_block_staged_with_seals(
             }
         }
     }
-    let roots = provider.preview_batch_roots(&batch)?;
+    let roots = provider.preview_batch_roots_staged(&mut batch)?;
     let receipts: Vec<TxReceipt> = receipts_map.into_values().collect();
 
     Ok((

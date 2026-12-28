@@ -979,6 +979,8 @@ dependencies = [
  "fort-crypto",
  "fort-zk",
  "hex",
+ "postcard",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",
