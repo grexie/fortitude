@@ -232,6 +232,7 @@ def build_node_userdata(
         "FORT_PROTOCOL_V14=true",
         "FORT_PROTOCOL_V14_SEALS_TIER=16",
         "FORT_SQLITE_WAL=1",
+        "FORT_VALIDATOR_COMPACT_BLOCKS=1",
         f"FORT_TRUSTED_VALIDATORS={roster_csv}",
         f"FORT_P2P_PEERS={peers_csv}",
         "FORT_MAX_BLOCK_WIRE_BYTES=104857600",
@@ -470,7 +471,65 @@ class Handler(http.server.BaseHTTPRequestHandler):
             start_b = int(body.get("start_batch", 0))
             cnt = int(body.get("count", 4))
             target_tps = float(body.get("target_tps", 250.0))
-            rpcs = ",".join(body["rpcs"])
+            rpcs_list = list(body["rpcs"])
+            broadcast_all = bool(body.get("broadcast_all", False))
+            if broadcast_all:
+                import concurrent.futures, urllib.request, urllib.error
+                batch_files = []
+                for i in range(start_b, start_b + cnt):
+                    src = f"/data/batches/batch_{i:04d}.bin"
+                    if os.path.exists(src):
+                        batch_files.append(src)
+                with LOCK:
+                    STATE["submitted_txs"] += len(batch_files) * BATCH_SIZE
+                t_start = time.time()
+                def _post_one(rpc_base, raw_bytes):
+                    req = urllib.request.Request(
+                        f"{rpc_base}/prover/submit-batch",
+                        data=raw_bytes,
+                        method="POST",
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    for _attempt in range(3):
+                        try:
+                            with urllib.request.urlopen(req, timeout=45) as resp:
+                                return resp.status in (200, 202)
+                        except urllib.error.HTTPError as e:
+                            if e.code in (200, 202):
+                                return True
+                            time.sleep(0.2)
+                        except Exception:
+                            time.sleep(0.2)
+                    return False
+
+                accepted_batches = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(12, len(rpcs_list) * 2)) as ex:
+                    all_futs = []
+                    for idx, bf in enumerate(batch_files):
+                        if target_tps > 0 and idx > 0:
+                            want_t = t_start + (idx * BATCH_SIZE) / target_tps
+                            slp = want_t - time.time()
+                            if slp > 0:
+                                time.sleep(slp)
+                        raw = open(bf, "rb").read()
+                        # Proactive global fanout: upload concurrently to validators so every region
+                        # holds pre-verified batches in RAM before BFT proposal construction!
+                        all_futs.append([ex.submit(_post_one, r, raw) for r in rpcs_list])
+                    for fgroup in all_futs:
+                        if any(f.result() for f in fgroup):
+                            accepted_batches += 1
+                out = {
+                    "accepted_batches": accepted_batches,
+                    "accepted_txs": accepted_batches * BATCH_SIZE,
+                    "broadcast_all": True,
+                    "elapsed_secs": round(time.time() - t_start, 3),
+                }
+                with LOCK:
+                    STATE["last_stream"] = out
+                    STATE["accepted_txs"] += int(out["accepted_txs"])
+                self._send(200, out)
+                return
+            rpcs = ",".join(rpcs_list)
             track = bool(body.get("track_finality", False))
             sub_dir = f"/data/sub_{start_b}_{cnt}"
             shutil.rmtree(sub_dir, ignore_errors=True)
@@ -1272,14 +1331,31 @@ def main():
         agg_fold_tps = sum(r["fold_tps"] for r in prover_bench_results)
         print(f"=== {len(active_prover_urls)}x c7a.16xlarge AVX-512 Prover Fleet Ready: aggregate leaf_prove={agg_leaf_tps:.1f} TPS, recursive fold={agg_fold_tps:.1f} TPS ===", flush=True)
 
-        # Grab one raw SealedBatch sample for post-finalisation adversarial tamper + replay checks!
+        # Grab one raw UNSUBMITTED SealedBatch sample for BOTH:
+        #   (a) pre-ramp true Plonky3 FRI-only corruption test (100% valid metadata + unseen batch_id!), AND
+        #   (b) post-finalisation adversarial tamper + replay checks!
         sample_batch_bytes = None
+        pre_ramp_fri_probe = None
         try:
             sreq = urllib.request.Request(f"{active_prover_urls[0]}/sample-batch", headers=prover_auth_hdrs)
             with urllib.request.urlopen(sreq, timeout=15) as r:
                 sample_batch_bytes = r.read()
-        except Exception:
-            pass
+            if sample_batch_bytes and len(sample_batch_bytes) > 256:
+                fri_tampered = bytearray(sample_batch_bytes)
+                # Flip ONLY a byte inside the 163 KiB tail Plonky3 FRI STARK proof!
+                # All metadata (chain_id, batch_size, statements_root, context_hash, prover_payout, verifier_id)
+                # and all 1,024 TxBody payloads remain 100% valid and unseen -> exercises verify_koala_batch_seal directly!
+                fri_tampered[-64] ^= 0xFF
+                fcode, fbody = http_status(f"{val_rpcs[0]}/prover/submit-batch", bytes(fri_tampered), content_type="application/octet-stream")
+                pre_ramp_fri_probe = {
+                    "probe": "unseen_valid_metadata_corrupted_fri_stark",
+                    "http_status": fcode,
+                    "rejected": fcode >= 400,
+                    "detail": fbody[:160],
+                }
+                print(f"  [adversarial] True Plonky3 FRI-only corruption probe (unseen valid metadata): HTTP {fcode} rejected={pre_ramp_fri_probe['rejected']} detail={fbody[:120]}", flush=True)
+        except Exception as e:
+            print(f"  [warn] pre-ramp FRI probe skipped: {e}", flush=True)
 
         start_height = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
 
@@ -1349,6 +1425,7 @@ def main():
                             "count": per_w,
                             "target_tps": tps_per_w,
                             "rpcs": rotated_rpcs,
+                            "broadcast_all": True,
                             "track_finality": False,
                         }).encode()
                         wfuts.append(ex.submit(http_json, f"{pu}/stream", payload, "POST", 180.0, "application/json", prover_auth_hdrs))
@@ -1432,6 +1509,8 @@ def main():
         # Run live Adversarial V14 Probes (tampered batch, replayed batch, zero payout, stripped tx, oversized)
         time.sleep(10)
         adv_probes = run_adversarial_v14_probes(val_rpcs[0], sample_batch_bytes)
+        if pre_ramp_fri_probe is not None:
+            adv_probes.insert(0, pre_ramp_fri_probe)
         adv_rejected = sum(1 for p in adv_probes if p["rejected"])
         print(f"  Adversarial V14 probes: {adv_rejected}/{len(adv_probes)} rejected.", flush=True)
 
