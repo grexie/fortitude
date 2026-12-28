@@ -22,12 +22,16 @@ contract FRC135AliasRegistry {
     uint8 public constant OWNER_CALLER_TAG = 1;
     uint8 public constant OWNER_MLDSA65_PKHASH = 2;
 
-    uint256 public constant MAX_FORTS2_LEN = 2048;
+    uint256 public constant FORTS2_PUBLIC_LEN = 1216; // 32B KoalaBear spend_pk + 1184B ML-KEM-768 viewing_ek
+    uint64 public constant KOALABEAR_PRIME = 2130706433; // 2^31 - 2^24 + 1 (0x7f000001)
     uint256 public constant MLDSA65_PK_LEN = 1952;
     uint256 public constant MLDSA65_SIG_LEN = 3309;
 
     uint64 public chainId;
     uint64 public globalSponsoredNonce;
+    uint64 public sponsorEpochBlocks;
+    uint64 public maxSponsoredPerEpoch;
+    mapping(uint64 => uint64) public sponsoredCountInEpoch;
 
     mapping(bytes32 => bytes) private _receivingAddress;
     mapping(bytes32 => bytes32) private _owner;
@@ -50,17 +54,21 @@ contract FRC135AliasRegistry {
     event AliasRevoked(bytes32 indexed shortAddress, bytes32 indexed owner);
     event AliasOwnershipClaimed(bytes32 indexed shortAddress, bytes32 indexed newCallerTag);
 
-    constructor(uint64 _chainId) {
+    constructor(uint64 _chainId, uint64 _sponsorEpochBlocks, uint64 _maxSponsoredPerEpoch) {
         require(_chainId != 0, "FRC135: zero chainId");
         chainId = _chainId;
+        sponsorEpochBlocks = _sponsorEpochBlocks;
+        maxSponsoredPerEpoch = _maxSponsoredPerEpoch;
     }
 
     /// @notice Registers a new deterministic `forta1` short alias authenticated by `msg.sender`
     ///         (standard shielded tx or FIP-103 Mode B sponsored tx with STARK-proven caller_tag).
-    function register(bytes memory forts2) external returns (bytes32) {
+    /// @param forts2Public Exact 1,216-byte raw `spend_pk[32] || viewing_ek[1184]` payload.
+    /// @param forts2Checksum Exact 4-byte `SHA3-256("fort:forts2:v1:" || forts2Public)[0..4]` checksum.
+    function register(bytes memory forts2Public, bytes4 forts2Checksum) external returns (bytes32) {
         bytes32 caller = msg.sender;
         require(caller != bytes32(0), "FRC135: zero caller_tag (use registerSponsored)");
-        _validateForts2(forts2);
+        _validateForts2(forts2Public, forts2Checksum);
 
         uint64 nonce = _callerNonce[caller];
         _callerNonce[caller] = nonce + 1;
@@ -68,7 +76,7 @@ contract FRC135AliasRegistry {
         bytes32 shortAddr = _deriveShortAddress(caller, block.timestamp, nonce);
         require(_status[shortAddr] == STATUS_NONE, "FRC135: alias collision");
 
-        _receivingAddress[shortAddr] = forts2;
+        _receivingAddress[shortAddr] = abi.encodePacked(forts2Public, forts2Checksum);
         _owner[shortAddr] = caller;
         _ownerKind[shortAddr] = OWNER_CALLER_TAG;
         _registrationNonce[shortAddr] = nonce;
@@ -83,14 +91,24 @@ contract FRC135AliasRegistry {
     ///         Binds ownership to `ownerPkHash = SHA3-256("fort:frc135:pk:v1:" || ownerPk)` after
     ///         verifying an ML-DSA-65 proof-of-possession signature over the registration digest.
     function registerSponsored(
-        bytes memory forts2,
+        bytes memory forts2Public,
+        bytes4 forts2Checksum,
         bytes memory ownerPk,
         bytes memory sig
     ) external returns (bytes32) {
-        _validateForts2(forts2);
+        _validateForts2(forts2Public, forts2Checksum);
         require(ownerPk.length == MLDSA65_PK_LEN, "FRC135: invalid ML-DSA-65 pk");
         require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
 
+        // Enforce optional on-chain per-epoch sponsored registration cap (anti-spam expenditure bound).
+        if (sponsorEpochBlocks > 0 && maxSponsoredPerEpoch > 0) {
+            uint64 ep = block.number / sponsorEpochBlocks;
+            uint64 used = sponsoredCountInEpoch[ep];
+            require(used < maxSponsoredPerEpoch, "FRC135: sponsor epoch quota exceeded");
+            sponsoredCountInEpoch[ep] = used + 1;
+        }
+
+        bytes memory fullForts2 = abi.encodePacked(forts2Public, forts2Checksum);
         bytes32 pkHash = sha3(abi.encodePacked("fort:frc135:pk:v1:", ownerPk));
         uint64 authNonce = _pkAuthNonce[pkHash];
         bytes32 signMsg = sha3(
@@ -100,7 +118,7 @@ contract FRC135AliasRegistry {
                 this.address,
                 pkHash,
                 authNonce,
-                sha3(forts2)
+                sha3(fullForts2)
             )
         );
         require(
@@ -115,7 +133,7 @@ contract FRC135AliasRegistry {
         bytes32 shortAddr = _deriveShortAddress(pkHash, block.timestamp, regNonce);
         require(_status[shortAddr] == STATUS_NONE, "FRC135: alias collision");
 
-        _receivingAddress[shortAddr] = forts2;
+        _receivingAddress[shortAddr] = fullForts2;
         _owner[shortAddr] = pkHash;
         _ownerKind[shortAddr] = OWNER_MLDSA65_PKHASH;
         _registrationNonce[shortAddr] = regNonce;
@@ -126,7 +144,8 @@ contract FRC135AliasRegistry {
         return shortAddr;
     }
 
-    /// @notice Resolves an active short alias to its full `forts2` receiving address.
+    /// @notice Resolves an active short alias to its canonical 1,220-byte raw `forts2` payload
+    ///         (`spend_pk[32] || viewing_ek[1184] || checksum[4]`).
     ///         Reverts if the alias does not exist or has been permanently revoked.
     function resolve(bytes32 shortAddress) external view returns (bytes memory) {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
@@ -134,13 +153,17 @@ contract FRC135AliasRegistry {
     }
 
     /// @notice Rotates the receiving `forts2` address for a caller-tag-owned alias.
-    function rotate(bytes32 shortAddress, bytes memory newForts2) external {
+    function rotate(
+        bytes32 shortAddress,
+        bytes memory newForts2Public,
+        bytes4 newForts2Checksum
+    ) external {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_CALLER_TAG, "FRC135: use rotateSigned");
         require(msg.sender != bytes32(0) && msg.sender == _owner[shortAddress], "FRC135: not owner");
-        _validateForts2(newForts2);
+        _validateForts2(newForts2Public, newForts2Checksum);
 
-        _receivingAddress[shortAddress] = newForts2;
+        _receivingAddress[shortAddress] = abi.encodePacked(newForts2Public, newForts2Checksum);
         emit AliasRotated(shortAddress, msg.sender);
     }
 
@@ -158,16 +181,18 @@ contract FRC135AliasRegistry {
     /// @notice Rotates an ML-DSA-65-owned (sponsored) alias via signed authorization.
     function rotateSigned(
         bytes32 shortAddress,
-        bytes memory newForts2,
+        bytes memory newForts2Public,
+        bytes4 newForts2Checksum,
         uint64 expectedNonce,
         bytes memory ownerPk,
         bytes memory sig
     ) external {
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_MLDSA65_PKHASH, "FRC135: not pk-owned");
-        _validateForts2(newForts2);
+        _validateForts2(newForts2Public, newForts2Checksum);
         bytes32 pkHash = _verifyPkAuth(shortAddress, ownerPk, expectedNonce);
 
+        bytes memory fullNewForts2 = abi.encodePacked(newForts2Public, newForts2Checksum);
         bytes32 signMsg = sha3(
             abi.encodePacked(
                 "fort:frc135:rotate:v1:",
@@ -175,7 +200,7 @@ contract FRC135AliasRegistry {
                 this.address,
                 shortAddress,
                 expectedNonce,
-                sha3(newForts2)
+                sha3(fullNewForts2)
             )
         );
         require(
@@ -183,7 +208,7 @@ contract FRC135AliasRegistry {
             "FRC135: invalid rotate signature"
         );
         _pkAuthNonce[pkHash] = expectedNonce + 1;
-        _receivingAddress[shortAddress] = newForts2;
+        _receivingAddress[shortAddress] = fullNewForts2;
         emit AliasRotated(shortAddress, pkHash);
     }
 
@@ -270,11 +295,40 @@ contract FRC135AliasRegistry {
     }
 
     function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
-        return interfaceId == 0x80ada41b || interfaceId == 0x9dbd8d07;
+        return interfaceId == 0x80ada41b || interfaceId == 0x85579c60;
     }
 
-    function _validateForts2(bytes memory forts2) internal pure {
-        require(forts2.length >= 16 && forts2.length <= MAX_FORTS2_LEN, "FRC135: invalid forts2 length");
+    /// @dev Validates canonical 1,216-byte raw `forts2` public material + 4-byte SHA3 checksum:
+    ///      `spend_pk[0..32] || viewing_ek[32..1216]` and `SHA3-256("fort:forts2:v1:" || forts2Public)[0..4]`.
+    ///      Checks exact length, non-zero `spend_pk`, canonical KoalaBear `u32` LE limbs (< 0x7f000001),
+    ///      and exact 4-byte checksum match. Wallets MUST additionally run full ML-KEM-768
+    ///      encapsulation-key validation and network matching before sending.
+    function _validateForts2(bytes memory forts2Public, bytes4 forts2Checksum) internal pure {
+        require(forts2Public.length == FORTS2_PUBLIC_LEN, "FRC135: forts2Public must be 1216 bytes");
+
+        // Verify all 8 little-endian u32 limbs of spend_pk are canonical KoalaBear field elements
+        // and that spend_pk is not all-zero.
+        uint64 nonZeroOr = 0;
+        for (uint256 limb = 0; limb < 8; limb = limb + 1) {
+            uint256 off = limb * 4;
+            uint64 v = uint64(uint8(forts2Public[off]))
+                | (uint64(uint8(forts2Public[off + 1])) << 8)
+                | (uint64(uint8(forts2Public[off + 2])) << 16)
+                | (uint64(uint8(forts2Public[off + 3])) << 24);
+            require(v < KOALABEAR_PRIME, "FRC135: non-canonical KoalaBear spend_pk limb");
+            nonZeroOr = nonZeroOr | v;
+        }
+        require(nonZeroOr != 0, "FRC135: zero spend_pk");
+
+        // Verify exact 4-byte forts2 checksum: SHA3-256("fort:forts2:v1:" || forts2Public)[0..4]
+        bytes32 h = sha3(abi.encodePacked("fort:forts2:v1:", forts2Public));
+        uint256 hv = uint256(h);
+        // Pack first 4 bytes in big-endian bytes4 layout to match `forts2Checksum`
+        uint32 expectedBe = (uint32(hv & 0xFF) << 24)
+            | (uint32((hv >> 8) & 0xFF) << 16)
+            | (uint32((hv >> 16) & 0xFF) << 8)
+            | uint32((hv >> 24) & 0xFF);
+        require(bytes4(expectedBe) == forts2Checksum, "FRC135: invalid forts2 checksum");
     }
 
     function _verifyPkAuth(
