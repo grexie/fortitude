@@ -202,6 +202,13 @@ async fn v14_multi_batch_bft_end_to_end_rewards_and_adversarial_checks() {
     let sb_a = worker_a.seal_mempool_txs(&envs_b0).unwrap();
     let sb_b = worker_b.seal_mempool_txs(&envs_b1).unwrap();
 
+    // Regression check: `SealedBatch` MUST round-trip cleanly through binary `postcard` (no `skip_serializing_if` corruption!)
+    let sb_wire = postcard::to_allocvec(&sb_a).expect("postcard encode SealedBatch");
+    let sb_decoded: fort_node::SealedBatch =
+        postcard::from_bytes(&sb_wire).expect("postcard decode SealedBatch");
+    assert_eq!(sb_decoded.txs.len(), sb_a.txs.len());
+    assert_eq!(sb_decoded.seal.context_hash, sb_a.seal.context_hash);
+
     // Adversarial check 1: tampered tx inside SealedBatch must be rejected on admission
     let mut bad_tx_sb = sb_a.clone();
     bad_tx_sb.txs[0].gas_limit += 1;

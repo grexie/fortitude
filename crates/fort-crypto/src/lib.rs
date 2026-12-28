@@ -3,6 +3,7 @@
 
 pub mod address;
 pub mod fuel;
+pub mod hex_serde;
 pub mod pq;
 pub mod privacy;
 pub mod signer;

@@ -138,18 +138,22 @@ const MAX_CONCURRENT_SNAPSHOT_EXPORTS: usize = 2;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateCheckpoint {
     pub chain_id: u64,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub genesis_hash: [u8; 32],
     pub protocol_version: u32,
     pub height: u64,
     pub timestamp_ms: u64,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub block_hash: [u8; 32],
     pub roots: StateRoots,
     /// Immutable SHA3-256 commitment over complete snapshot contents + `ChainMeta` (`[P0-04]`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub manifest_hash: [u8; 32],
     pub validator: Address,
     pub sig_alg: SigAlg,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
     pub pubkey: Vec<u8>,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes")]
     pub signature: Vec<u8>,
 }
 
@@ -198,10 +202,13 @@ impl StateCheckpoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalityCertificate {
     pub chain_id: u64,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub genesis_hash: [u8; 32],
     pub height: u64,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub block_hash: [u8; 32],
     pub roots: StateRoots,
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub manifest_hash: [u8; 32],
     pub attestations: Vec<StateCheckpoint>,
 }

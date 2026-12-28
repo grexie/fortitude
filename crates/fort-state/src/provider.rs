@@ -63,9 +63,13 @@ impl StateFuelSchedule {
 /// Complete committed snapshot of state roots returned after committing a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StateRoots {
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub state_root: [u8; 32],
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub accounts_root: [u8; 32],
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub note_root: [u8; 32],
+    #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub nullifier_root: [u8; 32],
 }
 

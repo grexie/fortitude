@@ -1182,6 +1182,120 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
     .map_err(|e| e.to_string())
 }
 
+fn is_rpc_byte_field(key: &str) -> bool {
+    matches!(
+        key,
+        "block_hash"
+            | "genesis_hash"
+            | "manifest_hash"
+            | "state_root"
+            | "accounts_root"
+            | "note_root"
+            | "nullifier_root"
+            | "custody_root"
+            | "parent_hash"
+            | "parent_qc_hash"
+            | "txs_root"
+            | "witness_root"
+            | "receipts_root"
+            | "supply_root"
+            | "batch_seal_root"
+            | "beacon_root"
+            | "storage_root"
+            | "archive_manifest_root"
+            | "committee_root"
+            | "evidence_root"
+            | "pubkey"
+            | "signature"
+            | "checkpoint_sig"
+            | "proposer_pubkey"
+            | "proposer_sig"
+            | "tx_hash"
+            | "output"
+            | "payload"
+            | "anchor_root"
+            | "caller_tag"
+            | "deploy_salt"
+            | "stark_proof"
+            | "commitment"
+            | "ephemeral_pk"
+            | "ciphertext"
+            | "encrypted_memo"
+            | "prover_payout"
+    )
+}
+
+fn is_rpc_nested_byte_array_field(key: &str) -> bool {
+    matches!(key, "nullifiers" | "output_commitments" | "events")
+}
+
+fn array_to_0x_hex(arr: &[Value]) -> Option<String> {
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item.as_u64()?;
+        if n > 255 {
+            return None;
+        }
+        bytes.push(n as u8);
+    }
+    Some(format!("0x{}", hex::encode(bytes)))
+}
+
+/// Converts raw byte-array fields inside HTTP/JSON-RPC responses into canonical `0x`-prefixed
+/// lowercase hex strings without altering P2P wire or storage binary/JSON representations.
+fn hexify_rpc_bytes(v: Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let out = map
+                .into_iter()
+                .map(|(k, val)| {
+                    let next = if is_rpc_byte_field(&k) {
+                        match val {
+                            Value::Array(ref arr) => {
+                                if let Some(h) = array_to_0x_hex(arr) {
+                                    Value::String(h)
+                                } else {
+                                    hexify_rpc_bytes(val)
+                                }
+                            }
+                            other => hexify_rpc_bytes(other),
+                        }
+                    } else if is_rpc_nested_byte_array_field(&k) {
+                        match val {
+                            Value::Array(items) => Value::Array(
+                                items
+                                    .into_iter()
+                                    .map(|item| match item {
+                                        Value::Array(ref arr) => {
+                                            if let Some(h) = array_to_0x_hex(arr) {
+                                                Value::String(h)
+                                            } else {
+                                                hexify_rpc_bytes(item)
+                                            }
+                                        }
+                                        other => hexify_rpc_bytes(other),
+                                    })
+                                    .collect(),
+                            ),
+                            other => hexify_rpc_bytes(other),
+                        }
+                    } else {
+                        hexify_rpc_bytes(val)
+                    };
+                    (k, next)
+                })
+                .collect();
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(hexify_rpc_bytes).collect()),
+        other => other,
+    }
+}
+
+fn finality_cert_to_rpc_json(cert: crate::FinalityCertificate) -> Value {
+    hexify_rpc_bytes(serde_json::to_value(cert).unwrap_or(Value::Null))
+}
+
 fn enrich_block_value(mut blk: Block, include_witnesses: bool, finalized_height: u64) -> Value {
     let block_hash = hex::encode(blk.header.block_hash());
     let tx_count = blk.txs.len();
@@ -1194,7 +1308,7 @@ fn enrich_block_value(mut blk: Block, include_witnesses: bool, finalized_height:
     if !include_witnesses {
         blk.witnesses.clear();
     }
-    let mut v = serde_json::to_value(blk).unwrap_or_else(|_| json!({}));
+    let mut v = hexify_rpc_bytes(serde_json::to_value(blk).unwrap_or_else(|_| json!({})));
     if let Some(obj) = v.as_object_mut() {
         obj.insert("block_hash".to_string(), json!(block_hash));
         obj.insert("tx_count".to_string(), json!(tx_count));
@@ -1509,7 +1623,7 @@ fn build_supply_value(node: &FortNode) -> Value {
         .and_then(|m| m.supply_snapshot);
     let active = params.enable_fip104_supply_root() || persisted.is_some();
     let snap = node.supply_snapshot();
-    let root = hex::encode(snap.supply_root());
+    let root = format!("0x{}", hex::encode(snap.supply_root()));
     let cert = if finalized_height > 0 {
         node.get_finality_certificate(finalized_height)
     } else {
@@ -1518,7 +1632,7 @@ fn build_supply_value(node: &FortNode) -> Value {
     let header_supply_root = if finalized_height > 0 {
         node.get_block(finalized_height)
             .and_then(|b| b.header.supply_root)
-            .map(hex::encode)
+            .map(|r| format!("0x{}", hex::encode(r)))
     } else {
         None
     };
@@ -1543,7 +1657,7 @@ fn build_supply_value(node: &FortNode) -> Value {
         "header_supply_root": header_supply_root,
         "invariants_ok": snap.verify_invariants_for_chain(node.chain_id()).is_ok(),
         "snapshot": snap.to_json_strings(),
-        "finality_certificate": cert,
+        "finality_certificate": cert.map(finality_cert_to_rpc_json),
     })
 }
 
@@ -2615,7 +2729,7 @@ async fn handle_http_route(
         return match run_blocking_rpc(&policy, move || {
             Ok(node_c
                 .latest_finality_certificate()
-                .map(|cert| serde_json::to_value(cert).unwrap()))
+                .map(finality_cert_to_rpc_json))
         })
         .await
         {
@@ -2640,7 +2754,7 @@ async fn handle_http_route(
         return match run_blocking_rpc(&policy, move || {
             Ok(node_c
                 .get_nearest_finality_certificate(min_height)
-                .map(|cert| serde_json::to_value(cert).unwrap()))
+                .map(finality_cert_to_rpc_json))
         })
         .await
         {
@@ -2665,7 +2779,7 @@ async fn handle_http_route(
         return match run_blocking_rpc(&policy, move || {
             Ok(node_c
                 .get_finality_certificate(height)
-                .map(|cert| serde_json::to_value(cert).unwrap()))
+                .map(finality_cert_to_rpc_json))
         })
         .await
         {
@@ -5005,7 +5119,7 @@ async fn dispatch_json_rpc(
                     node_c.get_finality_certificate(h)
                 };
                 match cert {
-                    Some(c) => serde_json::to_value(c).map_err(|e| (-32000, e.to_string())),
+                    Some(c) => Ok(finality_cert_to_rpc_json(c)),
                     None => Ok(Value::Null),
                 }
             })
@@ -5015,7 +5129,7 @@ async fn dispatch_json_rpc(
         "fort_getLatestFinalityCertificate" => {
             let node_c = node.clone();
             run_blocking_rpc(policy, move || match node_c.latest_finality_certificate() {
-                Some(c) => serde_json::to_value(c).map_err(|e| (-32000, e.to_string())),
+                Some(c) => Ok(finality_cert_to_rpc_json(c)),
                 None => Ok(Value::Null),
             })
             .await
@@ -5291,7 +5405,7 @@ async fn get_or_build_ws_block_fanout(
             "height": blk.header.height,
             "finalized_height": fh,
             "tx_count": blk.txs.len(),
-            "header": blk.header,
+            "header": hexify_rpc_bytes(serde_json::to_value(&blk.header).unwrap_or(Value::Null)),
         });
         let head_result_json: Arc<str> = Arc::from(
             serde_json::to_string(&head_val).unwrap_or_else(|_| "{}".to_string()),
