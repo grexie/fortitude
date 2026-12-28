@@ -55,6 +55,7 @@ PLANETARY_REGIONS = sorted(set([VAL_REGION] + PROVER_REGIONS))
 
 RATES_USD_HR = {
     "c7g.4xlarge_od": 0.58,
+    "c7gd.4xlarge_od": 0.69,
     "c7g.8xlarge_od": 1.16,
     "c7g.8xlarge_spot": 0.45,
     "c7a.16xlarge_spot": 1.45,
@@ -199,6 +200,7 @@ def build_validator_userdata(
         "FORT_PROTOCOL_V14=true",
         f"FORT_PROTOCOL_V14_SEALS_TIER={seals_tier}",
         "FORT_SQLITE_WAL=1",
+        "FORT_VALIDATOR_COMPACT_BLOCKS=1",
         f"FORT_TRUSTED_VALIDATORS={','.join(trusted_validators)}",
         f"FORT_P2P_PEERS={','.join(p2p_peers)}",
         "FORT_MAX_BLOCK_WIRE_BYTES=104857600",
@@ -216,6 +218,15 @@ systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifeti
 dnf install -y docker >/dev/null 2>&1 || yum install -y docker >/dev/null 2>&1
 systemctl enable --now docker
 mkdir -p /data /etc/fortitude
+# Mount local NVMe instance store (c7gd.4xlarge 950 GB >3 GB/s NVMe) at /data if available!
+ROOT_DEV=$(findmnt -n -o SOURCE / | sed 's/p[0-9]*$//; s/[0-9]*$//')
+for dev in /dev/nvme*n1; do
+  [ -b "$dev" ] || continue
+  [ "$dev" = "$ROOT_DEV" ] && continue
+  if ! findmnt -n "$dev" >/dev/null 2>&1; then
+    mkfs.ext4 -F -q "$dev" && mount -o noatime,nodiratime "$dev" /data && break
+  fi
+done
 chmod 777 /data
 cat >/etc/fortitude/node.env <<'ENVEOF'
 {env_content}
@@ -387,7 +398,66 @@ class Handler(http.server.BaseHTTPRequestHandler):
             start_b = int(body.get("start_batch", 0))
             cnt = int(body.get("count", 1))
             target_tps = float(body.get("target_tps", 0.0))
-            rpcs = ",".join(body["rpcs"])
+            rpcs_list = list(body["rpcs"])
+            broadcast_all = bool(body.get("broadcast_all", False))
+            if broadcast_all:
+                import concurrent.futures, urllib.request, urllib.error
+                batch_files = []
+                for i in range(start_b, start_b + cnt):
+                    src = f"/data/batches/batch_{i:04d}.bin"
+                    if os.path.exists(src):
+                        batch_files.append(src)
+                with LOCK:
+                    STATE["submitted_txs"] += len(batch_files) * BATCH_SIZE
+                t_start = time.time()
+                # Proactive parallel fanout: blast every SealedBatch concurrently to ALL validators
+                # so every validator holds 100% of batches in RAM before BFT proposal construction!
+                def _post_one(rpc_base, raw_bytes):
+                    req = urllib.request.Request(
+                        f"{rpc_base}/prover/submit-batch",
+                        data=raw_bytes,
+                        method="POST",
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    for _attempt in range(3):
+                        try:
+                            with urllib.request.urlopen(req, timeout=45) as resp:
+                                return resp.status in (200, 202)
+                        except urllib.error.HTTPError as e:
+                            if e.code in (200, 202):
+                                return True
+                            time.sleep(0.2)
+                        except Exception:
+                            time.sleep(0.2)
+                    return False
+
+                accepted_batches = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(8, len(rpcs_list) * 4)) as ex:
+                    all_futs = []
+                    for idx, bf in enumerate(batch_files):
+                        if target_tps > 0 and idx > 0:
+                            want_t = t_start + (idx * BATCH_SIZE) / target_tps
+                            slp = want_t - time.time()
+                            if slp > 0:
+                                time.sleep(slp)
+                        raw = open(bf, "rb").read()
+                        futs_for_batch = [ex.submit(_post_one, r, raw) for r in rpcs_list]
+                        all_futs.append(futs_for_batch)
+                    for fgroup in all_futs:
+                        if any(f.result() for f in fgroup):
+                            accepted_batches += 1
+                out = {
+                    "accepted_batches": accepted_batches,
+                    "accepted_txs": accepted_batches * BATCH_SIZE,
+                    "broadcast_all": True,
+                    "elapsed_secs": round(time.time() - t_start, 3),
+                }
+                with LOCK:
+                    STATE["last_stream"] = out
+                    STATE["accepted_txs"] += int(out["accepted_txs"])
+                self._send(200, out)
+                return
+            rpcs = ",".join(rpcs_list)
             sub_dir = f"/data/sub_{start_b}_{cnt}"
             shutil.rmtree(sub_dir, ignore_errors=True)
             os.makedirs(sub_dir, exist_ok=True)
@@ -472,7 +542,7 @@ def launch_instance(
         "--instance-type", itype,
         "--security-group-ids", sg_id,
         "--instance-initiated-shutdown-behavior", "terminate",
-        "--block-device-mappings", json.dumps([{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": ebs_gb, "VolumeType": "gp3", "DeleteOnTermination": True}}]),
+        "--block-device-mappings", json.dumps([{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": ebs_gb, "VolumeType": "gp3", "Throughput": 500 if role == "validator" else 125, "Iops": 6000 if role == "validator" else 3000, "DeleteOnTermination": True}}]),
         "--tag-specifications", json.dumps([{"ResourceType": "instance", "Tags": [
             {"Key": "Name", "Value": name},
             {"Key": "RunId", "Value": run_id},
@@ -663,14 +733,23 @@ def main():
             prover_markets.append(market)
         print(f"  Prover markets: {prover_markets}", flush=True)
 
-        # 3. Launch 4x c7g.4xlarge Tier-64 Validators On-Demand in us-east-2 (4 x 16 = 64 OD vCPUs exact,
-        #    12.5 Gbps NIC / 32 GiB RAM each, private VPC full clique, zero Spot quota dependency!)
-        print(f"[3/6] Launching 4x c7g.4xlarge Tier-64 Validators in {VAL_REGION} (16 vCPU / 12.5 Gbps NIC / private VPC mesh)...", flush=True)
+        # 3. Launch 4x c7gd.4xlarge Tier-64 NVMe Validators On-Demand in us-east-2 (4 x 16 = 64 OD vCPUs exact,
+        #    950 GB local NVMe >3,000 MB/s, 12.5 Gbps NIC / 32 GiB RAM each, private VPC full clique!)
+        print(f"[3/6] Launching 4x c7gd.4xlarge Tier-64 NVMe Validators in {VAL_REGION} (16 vCPU / 950 GB local NVMe / 12.5 Gbps NIC)...", flush=True)
         val_nodes: List[Dict[str, Any]] = []
         seed_peers: List[str] = []
+        val_itype = "c7gd.4xlarge"
         for i in range(4):
             udi = build_validator_userdata(args.image, CHAIN_ID, bulk_seed_hex, val_addrs, list(seed_peers), val_seeds[i], val_shielded_seeds[i], slot_ms=300, seals_tier=64)
-            iidi, mi = launch_instance(VAL_REGION, ami_arm_val, "c7g.4xlarge", sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False)
+            try:
+                iidi, mi = launch_instance(VAL_REGION, ami_arm_val, val_itype, sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False)
+            except Exception as e:
+                if "InsufficientInstanceCapacity" in str(e) or "Unsupported" in str(e):
+                    val_itype = "c7g.4xlarge"
+                    print(f"  [fallback] {VAL_REGION} c7gd.4xlarge unavailable -> falling back to c7g.4xlarge (500 MB/s gp3)", flush=True)
+                    iidi, mi = launch_instance(VAL_REGION, ami_arm_val, val_itype, sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False)
+                else:
+                    raise
             val_markets.append(mi)
             time.sleep(6)
             di = json.loads(paw.aws(["ec2", "describe-instances", "--instance-ids", iidi, "--query", "Reservations[0].Instances[0].{pub:PublicIpAddress,priv:PrivateIpAddress}", "--output", "json"], region=VAL_REGION))
@@ -692,7 +771,7 @@ def main():
         fin_lag_events: List[tuple] = []
         pending_submit_ts: List[float] = []
 
-        val_hr = sum(RATES_USD_HR["c7g.4xlarge_od"] for _ in val_markets)
+        val_hr = sum(RATES_USD_HR.get(f"{val_itype}_od", 0.69) for _ in val_markets)
         prover_hr = sum(RATES_USD_HR["c7a.16xlarge_spot"] if m == "spot" else RATES_USD_HR["c7a.16xlarge_od"] for m in prover_markets)
         sampler_state = {
             "phase": "bootstrap_and_proving",
@@ -892,14 +971,14 @@ def main():
 
         start_height = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
 
-        # 5. Visa-Scale Escalating Saturation Ramp (5k -> 15k -> 30k -> 50k -> Unthrottled Max Burst!)
-        print("[5/6] Executing Planetary I Visa-Scale Ramp (5k -> 15k -> 30k -> 50k -> Unthrottled Max Burst)...", flush=True)
+        # 5. Visa-Scale Escalating Saturation Ramp (5k -> 15k -> 30k -> 50k -> Full 65,536-TX Tier-64 Burst!)
+        print("[5/6] Executing Planetary IV Visa-Scale Ramp (8k -> 8k -> 16k -> 32k -> Full 65,536-TX Tier-64 Burst)...", flush=True)
         tiers = [
             ("tier1_5k_tps", 0, 1, 5000.0),
-            ("tier2_15k_tps", 1, 2, 15000.0),
-            ("tier3_30k_tps", 3, 3, 30000.0),
-            ("tier4_50k_tps", 6, 5, 50000.0),
-            ("tier5_unthrottled_visa_burst", 11, 5, 0.0),
+            ("tier2_15k_tps", 1, 1, 15000.0),
+            ("tier3_30k_tps", 2, 2, 30000.0),
+            ("tier4_50k_tps", 4, 4, 50000.0),
+            ("tier5_full_tier64_65k_burst", 8, 8, 0.0),
         ]
         tier_results = []
         for tname, start_b, per_w, total_target_tps in tiers:
@@ -956,6 +1035,7 @@ def main():
                             "count": per_w,
                             "target_tps": tps_per_w,
                             "rpcs": rot,
+                            "broadcast_all": True,
                         }).encode()
                         wfuts.append(ex.submit(http_json, f"{pu}/stream", payload, "POST", 240.0, "application/json", auth_hdrs))
                     w_outs = [f.result() for f in wfuts]

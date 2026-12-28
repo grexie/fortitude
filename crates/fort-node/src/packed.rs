@@ -11,7 +11,7 @@ pub const ARCHIVE_MAGIC: &[u8; 8] = b"FORTAR01";
 pub const DELTA_MAGIC: &[u8; 8] = b"FORTDL01";
 pub const DELTA_LIMIT: usize = 32 << 20;
 pub const ARCHIVE_LIMIT: usize = 256 << 20;
-const META_LIMIT: usize = 96 << 20;
+const META_LIMIT: usize = 384 << 20;
 
 trait Packet: Serialize + DeserializeOwned {
     const MAGIC: &'static [u8; 8];
@@ -237,9 +237,31 @@ pub fn encode_block_storage(block: &Block) -> Result<String> {
     if block.txs.len() < 64 {
         return Ok(serde_json::to_string(block)?);
     }
+    let compact_validator_blocks = std::env::var("FORT_VALIDATOR_COMPACT_BLOCKS")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let txs_for_storage = if compact_validator_blocks {
+        // High-throughput validator mode: encrypted_notes are already durably committed into
+        // `shielded_notes` in the exact same atomic SQLite transaction, so avoid duplicating
+        // ~110–190 MiB of ciphertext inside `blocks.block_json` on every Tier-64 commit!
+        block
+            .txs
+            .iter()
+            .map(|body| {
+                let mut b = body.clone();
+                if let crate::types::TxKind::Shielded(ref mut s) = b.kind {
+                    s.encrypted_notes.clear();
+                }
+                b
+            })
+            .collect()
+    } else {
+        block.txs.clone()
+    };
     let env = BlockStorageEnvelope {
         header_json: serde_json::to_vec(&block.header)?,
-        txs: block.txs.clone(),
+        txs: txs_for_storage,
         witnesses: block.witnesses.clone(),
         receipts: block
             .receipts

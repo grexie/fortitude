@@ -27,6 +27,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Async pluggable archiver invoked after each block commits.
 pub trait BlockArchiver: Send + Sync {
+    /// Returns `true` iff this archiver actually consumes blocks (so hot commit avoids cloning 100+ MB blocks on `NoopArchiver`).
+    fn is_enabled(&self) -> bool {
+        false
+    }
     /// Non-blocking enqueue of a finalized block for external archival.
     fn enqueue_block(&self, block: Block);
 }
@@ -314,6 +318,9 @@ impl S3RequesterPaysArchiver {
 }
 
 impl BlockArchiver for S3RequesterPaysArchiver {
+    fn is_enabled(&self) -> bool {
+        true
+    }
     fn enqueue_block(&self, block: Block) {
         if let Some(ref dir) = self.backlog_dir {
             if let Ok(gz) = encode_archived_block_gz(&block) {

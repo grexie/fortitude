@@ -4295,6 +4295,7 @@ impl FortNode {
         parent_qc_hash: Option<[u8; 32]>,
         candidate_evidence: Vec<EquivocationEvidence>,
     ) -> Result<StagedBlockProposal> {
+        let build_t0 = std::time::Instant::now();
         let (height, parent_hash, prev_ts, mut next_activated, recent_headers, votes, excluded_now) = {
             let guard = self.history.read().unwrap();
             (
@@ -4839,6 +4840,14 @@ impl FortNode {
         let manifest_hash = self
             .provider
             .preview_batch_manifest_hash(&batch, &final_roots)?;
+        if tx_bodies.len() >= 1024 {
+            tracing::info!(
+                height,
+                txs = tx_bodies.len(),
+                build_ms = build_t0.elapsed().as_millis() as u64,
+                "BFT_STAGE_TIMING build_block_proposal"
+            );
+        }
 
         let block = Block {
             header,
@@ -5090,6 +5099,7 @@ impl FortNode {
             "proposal declared gas exceeds max_block_gas"
         );
         // Offload CPU-heavy seal verification & parallel tx/witness root hashing off Tokio workers!
+        let val_t0 = std::time::Instant::now();
         let (mut staged_seal_batch, covered_shielded_count, envs) = {
             let provider_c = self.provider.clone();
             let chain_id = self.config.chain_id;
@@ -5099,6 +5109,7 @@ impl FortNode {
             let allow_storage = active_params.allow_storage_consensus;
             let enable_multi = active_params.enable_multi_batch_seal();
             let max_seals = active_params.effective_max_batch_seals();
+            let seal_cache_arc = self.sealed_batch_cache.clone();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 use rayon::prelude::*;
                 let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
@@ -5116,16 +5127,20 @@ impl FortNode {
                         "proposal batch_seal_root mismatch at height {expected_height}"
                     );
                     let pne = crate::prover_network::ProverNetworkEngine::new(provider_c);
-                    let (verified_seals, covered) = pne.verify_block_seals(
-                        chain_id,
-                        genesis_hash,
-                        block_c.header.height,
-                        block_c.header.parent_hash,
-                        &block_c.txs,
-                        &attached_seals,
-                        enable_multi,
-                        max_seals,
-                    )?;
+                    let (verified_seals, covered) = {
+                        let cache_guard = seal_cache_arc.lock().unwrap();
+                        pne.verify_block_seals_with_cache(
+                            chain_id,
+                            genesis_hash,
+                            block_c.header.height,
+                            block_c.header.parent_hash,
+                            &block_c.txs,
+                            &attached_seals,
+                            enable_multi,
+                            max_seals,
+                            Some(&cache_guard.1),
+                        )?
+                    };
                     let (_, sbatch) =
                         pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
                     staged_seal_batch = Some(sbatch);
@@ -5296,6 +5311,14 @@ impl FortNode {
         let manifest_hash = self
             .provider
             .preview_batch_manifest_hash(&batch, &final_roots)?;
+        if block.txs.len() >= 1024 {
+            tracing::info!(
+                height = expected_height,
+                txs = block.txs.len(),
+                validate_ms = val_t0.elapsed().as_millis() as u64,
+                "BFT_STAGE_TIMING validate_block_proposal"
+            );
+        }
 
         Ok(StagedBlockProposal {
             block: block.clone(),
@@ -5367,9 +5390,12 @@ impl FortNode {
         // Offload block/receipt serialization AND durable SQLite `commit_batch` onto the blocking
         // thread pool so Tokio async worker threads driving HTTP RPC (`/status`, `/prover/status`,
         // `/healthz`) and BFT timers never stall during large block commits.
+        let commit_t0 = std::time::Instant::now();
+        let tx_count_log = staged.block.txs.len();
         let provider_for_commit = self.provider.clone();
         let retain_blocks = self.config.max_retained_blocks > 0;
-        let staged = tokio::task::spawn_blocking(move || -> Result<StagedBlockProposal> {
+        let (staged, encode_ms, sqlite_ms) = tokio::task::spawn_blocking(move || -> Result<(StagedBlockProposal, u64, u64)> {
+            let enc_t0 = std::time::Instant::now();
             if retain_blocks {
                 if let Ok(blk_json) = crate::packed::encode_block_storage(&staged.block) {
                     use rayon::prelude::*;
@@ -5386,56 +5412,73 @@ impl FortNode {
                     staged.batch.block_record = Some((height, blk_json, rcpt_pairs));
                 }
             }
+            let encode_ms = enc_t0.elapsed().as_millis() as u64;
+            let sql_t0 = std::time::Instant::now();
             // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts + finality_certificate!
             provider_for_commit.commit_batch(std::mem::take(&mut staged.batch))?;
-            Ok(staged)
+            let sqlite_ms = sql_t0.elapsed().as_millis() as u64;
+            Ok((staged, encode_ms, sqlite_ms))
         })
         .await
         .map_err(|e| anyhow::anyhow!("commit_finalized_block worker panicked: {e}"))??;
+        if tx_count_log >= 1024 {
+            tracing::info!(
+                height,
+                txs = tx_count_log,
+                encode_ms,
+                sqlite_ms,
+                commit_total_ms = commit_t0.elapsed().as_millis() as u64,
+                "BFT_STAGE_TIMING commit_finalized_block"
+            );
+        }
         *self.fee_market.write().unwrap() = staged.fee_market_after;
         *self.last_wave_stats.write().unwrap() = (staged.parallel_waves, staged.max_wave_width);
-        self.archiver.enqueue_block(staged.block.clone());
+        if self.archiver.is_enabled() {
+            self.archiver.enqueue_block(staged.block.clone());
+        }
 
         // Remove committed txs and conflicting nullifiers/sponsor nonces from local mempool
         {
             let mut mp = self.mempool.lock().unwrap();
-            let mut spent_nfs: HashSet<[u8; 32]> = HashSet::new();
-            let mut spent_sponsor_nonces: HashSet<([u8; 32], u64)> = HashSet::new();
-            for (body, wit) in staged.block.txs.iter().zip(staged.block.witnesses.iter()) {
-                let h = TxEnvelope::tx_hash_parts(body, wit);
-                mp.seen_hashes.remove(&h);
-                if let TxKind::Shielded(ref s) = body.kind {
-                    spent_nfs.extend(s.nullifiers.iter().copied());
-                    if let Some(ref sp) = s.fee_sponsor {
-                        spent_sponsor_nonces.insert((sp.sponsor_id, sp.sponsor_nonce));
+            if !mp.queue.is_empty() || !mp.seen_hashes.is_empty() {
+                let mut spent_nfs: HashSet<[u8; 32]> = HashSet::new();
+                let mut spent_sponsor_nonces: HashSet<([u8; 32], u64)> = HashSet::new();
+                for (body, wit) in staged.block.txs.iter().zip(staged.block.witnesses.iter()) {
+                    let h = TxEnvelope::tx_hash_parts(body, wit);
+                    mp.seen_hashes.remove(&h);
+                    if let TxKind::Shielded(ref s) = body.kind {
+                        spent_nfs.extend(s.nullifiers.iter().copied());
+                        if let Some(ref sp) = s.fee_sponsor {
+                            spent_sponsor_nonces.insert((sp.sponsor_id, sp.sponsor_nonce));
+                        }
                     }
                 }
-            }
-            {
-                let MempoolState {
-                    queue, seen_hashes, ..
-                } = &mut *mp;
-                queue.retain(|(q, _)| {
-                    let h = q.tx_hash();
-                    if !seen_hashes.contains(&h) {
-                        return false;
-                    }
-                    if let TxKind::Shielded(ref s) = q.body.kind {
-                        if s.nullifiers.iter().any(|nf| spent_nfs.contains(nf)) {
-                            seen_hashes.remove(&h);
+                {
+                    let MempoolState {
+                        queue, seen_hashes, ..
+                    } = &mut *mp;
+                    queue.retain(|(q, _)| {
+                        let h = q.tx_hash();
+                        if !seen_hashes.contains(&h) {
                             return false;
                         }
-                        if let Some(ref sp) = s.fee_sponsor {
-                            if spent_sponsor_nonces.contains(&(sp.sponsor_id, sp.sponsor_nonce)) {
+                        if let TxKind::Shielded(ref s) = q.body.kind {
+                            if s.nullifiers.iter().any(|nf| spent_nfs.contains(nf)) {
                                 seen_hashes.remove(&h);
                                 return false;
                             }
+                            if let Some(ref sp) = s.fee_sponsor {
+                                if spent_sponsor_nonces.contains(&(sp.sponsor_id, sp.sponsor_nonce)) {
+                                    seen_hashes.remove(&h);
+                                    return false;
+                                }
+                            }
                         }
-                    }
-                    true
-                });
+                        true
+                    });
+                }
+                mp.rebuild_indexes();
             }
-            mp.rebuild_indexes();
         }
         // Evict committed `SealedBatch`es and any queued batch with a now-spent nullifier
         {
