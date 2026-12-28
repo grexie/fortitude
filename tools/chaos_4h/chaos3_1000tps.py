@@ -651,7 +651,8 @@ def launch_instance(
     ebs_gb: int = 25,
     spot: bool = False,
 ) -> tuple[str, str]:
-    ud_b64 = base64.b64encode(userdata.encode()).decode()
+    import gzip
+    ud_b64 = base64.b64encode(gzip.compress(userdata.encode("utf-8"))).decode("ascii")
     args = [
         "ec2", "run-instances",
         "--image-id", ami,
