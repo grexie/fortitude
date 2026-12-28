@@ -855,7 +855,9 @@ impl BftEngine {
                     if let Some(p) = self.pending_chain.get_mut(pos) {
                         p.commit_qc = Some(qc.clone());
                     }
-                    let should_broadcast = if committee.len() <= 4 {
+                    let should_broadcast = if committee.len() <= 4
+                        || self.pending_chain.len() >= MAX_CHAINED_PIPELINE_DEPTH
+                    {
                         true
                     } else {
                         let me = self.node.validator_address();
@@ -1362,10 +1364,10 @@ impl BftEngine {
                 }
                 for p in &self.pending_chain {
                     out.push(BftOutboundMsg::Qc(p.prepare_qc.clone()));
-                    if let Some(ref cv) = p.local_commit_vote {
-                        if p.commit_qc.is_none() {
-                            out.push(BftOutboundMsg::Vote(cv.clone()));
-                        }
+                    if let Some(ref cqc) = p.commit_qc {
+                        out.push(BftOutboundMsg::Qc(cqc.clone()));
+                    } else if let Some(ref cv) = p.local_commit_vote {
+                        out.push(BftOutboundMsg::Vote(cv.clone()));
                     }
                 }
             } else if self.voted_timeout && self.last_timeout_rebroadcast_at.elapsed() >= timeout {
@@ -1378,10 +1380,10 @@ impl BftEngine {
                 }
                 for p in &self.pending_chain {
                     out.push(BftOutboundMsg::Qc(p.prepare_qc.clone()));
-                    if let Some(ref cv) = p.local_commit_vote {
-                        if p.commit_qc.is_none() {
-                            out.push(BftOutboundMsg::Vote(cv.clone()));
-                        }
+                    if let Some(ref cqc) = p.commit_qc {
+                        out.push(BftOutboundMsg::Qc(cqc.clone()));
+                    } else if let Some(ref cv) = p.local_commit_vote {
+                        out.push(BftOutboundMsg::Vote(cv.clone()));
                     }
                 }
             }

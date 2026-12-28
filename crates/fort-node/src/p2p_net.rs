@@ -3315,14 +3315,10 @@ async fn dispatch_inbound_message(
                     return;
                 }
                 if inner_ref.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
-                    let is_direct_from_proposer = peer_id == p.sender;
                     if let Some(tx) = inner_ref.bft_in_tx.read().unwrap().clone() {
                         let _ = tx.try_send(BftInboundMsg::Proposal(p.clone()));
                     }
-                    let val_peers = inner_ref.stats.validator_peers_connected.load(Ordering::Relaxed);
-                    if !(is_direct_from_proposer && val_peers >= 4) {
-                        inner_ref.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
-                    }
+                    inner_ref.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
                 }
             };
             if missing.is_empty() {
@@ -3383,10 +3379,7 @@ async fn dispatch_inbound_message(
                                             if let Some(tx) = inner_c.bft_in_tx.read().unwrap().clone() {
                                                 let _ = tx.try_send(BftInboundMsg::Proposal(p.clone()));
                                             }
-                                            let val_peers = inner_c.stats.validator_peers_connected.load(Ordering::Relaxed);
-                                            if !(peer_id == p.sender && val_peers >= 4) {
-                                                inner_c.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
-                                            }
+                                            inner_c.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
                                         }
                                     }
                                 }
@@ -3436,10 +3429,12 @@ async fn dispatch_inbound_message(
                 if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                     let _ = tx.try_send(BftInboundMsg::Proposal(p.clone()));
                 }
-                // Avoid O(N^2) full-mesh amplification on large multi-tx proposals when received
-                // directly from the proposer in a well-connected validator mesh (>= 4 validator peers).
+                // Avoid O(N^2) full-mesh amplification on large multi-tx proposals ONLY when
+                // connected to the full validator mesh (`val_peers + 1 >= trusted_roster.len()`).
                 let val_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed);
-                if !(is_direct_from_proposer && has_txs && val_peers >= 4) {
+                let full_val_mesh = trusted_roster.len() > 1
+                    && (val_peers as usize).saturating_add(1) >= trusted_roster.len();
+                if !(is_direct_from_proposer && has_txs && full_val_mesh) {
                     inner.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
                 }
             }
@@ -3468,14 +3463,13 @@ async fn dispatch_inbound_message(
             }
             let is_first = inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key);
             if is_first || is_liveness_vote {
-                let is_direct_from_voter = peer_id == v.sig.validator;
                 if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                     let _ = tx.try_send(BftInboundMsg::Vote(v.clone()));
                 }
-                // Only mesh-rebroadcast on first sight, and skip redundant O(N^2) rebroadcasts
-                // when received directly from the voter in a full validator mesh (`val_peers >= 4`).
-                let val_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed);
-                if is_first && !(is_direct_from_voter && val_peers >= 4) {
+                // Always relay first-sight votes across the validator plane (bounded by `bft_dedup`)
+                // so partial-mesh / star-seed topologies never starve non-seed validators of Prepare,
+                // Commit, or Timeout quorum regardless of local peer count.
+                if is_first {
                     inner.broadcast_msg(P2pMessage::BftVote(v), true, Some(peer_id));
                 }
             }
@@ -3502,8 +3496,7 @@ async fn dispatch_inbound_message(
             if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                 let _ = tx.try_send(BftInboundMsg::Qc(qc.clone()));
             }
-            let val_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed);
-            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) && val_peers < 4 {
+            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
                 inner.broadcast_msg(P2pMessage::BftQc(qc), true, Some(peer_id));
             }
         }
@@ -3526,8 +3519,7 @@ async fn dispatch_inbound_message(
             if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                 let _ = tx.try_send(BftInboundMsg::TimeoutCert(tc.clone()));
             }
-            let val_peers = inner.stats.validator_peers_connected.load(Ordering::Relaxed);
-            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) && val_peers < 4 {
+            if inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
                 inner.broadcast_msg(P2pMessage::BftTimeoutCert(tc), true, Some(peer_id));
             }
         }
