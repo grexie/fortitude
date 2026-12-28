@@ -430,7 +430,14 @@ impl FortNode {
             bft_stats: Arc::new(std::sync::OnceLock::new()),
             recent_block_timings: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
         };
-        if node.active_protocol_params(persisted_meta.height + 1).enable_multi_batch_seal() {
+        let warmup_v14 = std::env::var("FORT_V14_SEAL_WARMUP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if warmup_v14
+            && node
+                .active_protocol_params(persisted_meta.height + 1)
+                .enable_multi_batch_seal()
+        {
             let warm_cid = node.config.chain_id as u32;
             let _ = std::thread::Builder::new()
                 .name("v14-seal-warmup".to_string())
