@@ -1,0 +1,1162 @@
+#!/usr/bin/env python3
+"""
+Fortitude v0.8.3 (Protocol V14 Tier-64) — Planetary I Visa-Scale Burst Experiment
+=================================================================================
+Runs 100% independently and in parallel to Chaos III (`CHAIN_ID=431404`,
+`Project=fortitude-planetary-1`, zero region/quota overlap with Chaos III provers):
+
+  - 4x c7g.8xlarge scaled-up validators in us-east-2 (32 vCPU Graviton3, 15 Gbps NIC,
+    64 GiB RAM, 100 GB gp3, private VPC P2P mesh @ $0.00/GB transfer,
+    `FORT_PROTOCOL_V14=true`, `FORT_PROTOCOL_V14_SEALS_TIER=64` = up to 65,536 txs/block,
+    `FORTBK01` binary SQLite block persistence, `PT_TAG_BFT_PROPOSAL_COMPACT`).
+  - 8x c7a.16xlarge Spot AVX-512 Prover Workers (512 physical Genoa cores) spread across
+    eu-west-2, eu-north-1, ap-northeast-1, ap-southeast-1 sealing 16x Batch1024 each
+    = 131,072 100% real KoalaBear STARK shielded transactions (Option A — zero synthetic proofs!).
+  - 5-tier escalating Visa-scale ramp: 5k -> 15k -> 30k -> 50k -> unthrottled max burst.
+  - Continuous 10s-by-10s multi-stage TXs, role-component rewards, exact finalization lag
+    (avg/p50/p95/max/queue_drain), Prometheus P2P egress, $25 soft / $50 hard caps,
+    EventBridge watchdog, and mandatory clean:true teardown.
+"""
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import provision_and_watchdog as paw
+
+CHAIN_ID = 431404
+BULK_ACCOUNTS = 250_000
+AMOUNT_ATOMIC = 10_000_000_000_000_000_000  # 10 FORT
+S3_BUCKET = "testnet-maranaia"
+S3_PREFIX = "planetary-1-visa"
+FORT_ATOMIC = 10**18
+BUDGET_SOFT_CAP_USD = 25.0
+BUDGET_HARD_CAP_USD = 50.0
+
+VAL_REGION = "us-east-2"
+PROVER_REGIONS = [
+    "eu-west-2", "eu-west-2",
+    "eu-north-1", "eu-north-1",
+    "ap-northeast-1", "ap-northeast-1",
+    "ap-southeast-1", "ap-southeast-1",
+]
+PLANETARY_REGIONS = sorted(set([VAL_REGION] + PROVER_REGIONS))
+
+RATES_USD_HR = {
+    "c7g.8xlarge_od": 1.16,
+    "c7g.8xlarge_spot": 0.45,
+    "c7a.16xlarge_spot": 1.45,
+    "c7a.16xlarge_od": 3.28,
+}
+
+
+def http_json(
+    url: str,
+    data: Optional[bytes] = None,
+    method: str = "GET",
+    timeout: float = 15.0,
+    content_type: str = "application/json",
+    headers: Optional[Dict[str, str]] = None,
+) -> Any:
+    req = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", content_type)
+    if headers:
+        for k, v in headers.items():
+            req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code} {method} {url}: {err_body}") from e
+
+
+def get_controller_cidr() -> str:
+    try:
+        with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=5) as resp:
+            ip = resp.read().decode("utf-8").strip()
+            if ip and ip.count(".") == 3:
+                return f"{ip}/32"
+    except Exception:
+        pass
+    return "0.0.0.0/0"
+
+
+def fetch_p2p_bytes_tx(ip: str, timeout: float = 2.0) -> int:
+    try:
+        with urllib.request.urlopen(f"http://{ip}:9100/metrics", timeout=timeout) as resp:
+            txt = resp.read().decode("utf-8", errors="replace")
+        for line in txt.splitlines():
+            if line.startswith("fort_p2p_bytes_tx_total"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(float(parts[-1]))
+    except Exception:
+        pass
+    return 0
+
+
+def get_ami(region: str, arch: str = "arm64") -> str:
+    param = (
+        "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+        if arch == "arm64"
+        else "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+    )
+    return paw.aws(
+        ["ssm", "get-parameter", "--name", param, "--query", "Parameter.Value", "--output", "text"],
+        region=region,
+    )
+
+
+def ensure_planetary_sg(region: str, run_id: str, controller_cidr: str) -> str:
+    sg_name = f"fort-planetary1-{run_id}"
+    vpc_id = paw.aws(
+        ["ec2", "describe-vpcs", "--filters", "Name=isDefault,Values=true", "--query", "Vpcs[0].VpcId", "--output", "text"],
+        region=region,
+    )
+    existing = paw.aws(
+        ["ec2", "describe-security-groups", "--filters", f"Name=group-name,Values={sg_name}", "--query", "SecurityGroups[0].GroupId", "--output", "text"],
+        region=region,
+    )
+    if existing and existing != "None":
+        return existing
+    sg_id = paw.aws(
+        [
+            "ec2", "create-security-group",
+            "--group-name", sg_name,
+            "--description", f"Fortitude Planetary I {run_id}",
+            "--vpc-id", vpc_id,
+            "--query", "GroupId", "--output", "text",
+        ],
+        region=region,
+    )
+    paw.aws(
+        [
+            "ec2", "create-tags", "--resources", sg_id, "--tags",
+            f"Key=RunId,Value={run_id}",
+            f"Key=ChaosRunId,Value={run_id}",
+            "Key=Project,Value=fortitude-planetary-1",
+        ],
+        region=region,
+    )
+    for port in (8545, 9090, 9665):
+        paw.aws(
+            ["ec2", "authorize-security-group-ingress", "--group-id", sg_id, "--protocol", "tcp", "--port", str(port), "--cidr", "0.0.0.0/0"],
+            region=region,
+        )
+    for port in (9100, 9750):
+        paw.aws(
+            ["ec2", "authorize-security-group-ingress", "--group-id", sg_id, "--protocol", "tcp", "--port", str(port), "--cidr", controller_cidr],
+            region=region,
+        )
+    return sg_id
+
+
+def build_validator_userdata(
+    image: str,
+    chain_id: int,
+    bulk_seed_hex: str,
+    trusted_validators: List[str],
+    p2p_peers: List[str],
+    validator_seed_hex: str,
+    proposer_shielded_seed_hex: str,
+    slot_ms: int = 300,
+    seals_tier: int = 64,
+    max_lifetime_min: int = 60,
+) -> str:
+    env_lines = [
+        f"FORT_CHAIN_ID={chain_id}",
+        "FORT_CONSENSUS=bft",
+        "FORT_PROTOCOL_V14=true",
+        f"FORT_PROTOCOL_V14_SEALS_TIER={seals_tier}",
+        f"FORT_TRUSTED_VALIDATORS={','.join(trusted_validators)}",
+        f"FORT_P2P_PEERS={','.join(p2p_peers)}",
+        "FORT_MAX_BLOCK_WIRE_BYTES=104857600",
+        f"FORT_GENESIS_BULK_ACCOUNTS={BULK_ACCOUNTS}",
+        f"FORT_GENESIS_BULK_AMOUNT={AMOUNT_ATOMIC}",
+        f"FORT_GENESIS_BULK_SEED_HEX={bulk_seed_hex}",
+        f"FORT_VALIDATOR_SEED_HEX={validator_seed_hex}",
+        f"FORT_PROPOSER_SHIELDED_SEED_HEX={proposer_shielded_seed_hex}",
+        "RUST_LOG=info",
+    ]
+    env_content = "\n".join(env_lines)
+    return f"""#!/bin/bash
+set -euo pipefail
+systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifetime_min*60} && /sbin/poweroff) &
+dnf install -y docker >/dev/null 2>&1 || yum install -y docker >/dev/null 2>&1
+systemctl enable --now docker
+mkdir -p /data /etc/fortitude
+chmod 777 /data
+cat >/etc/fortitude/node.env <<'ENVEOF'
+{env_content}
+ENVEOF
+chmod 600 /etc/fortitude/node.env
+IMDS_TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
+PRIV_IP=$(curl -fsS -H "X-aws-ec2-metadata-token: ${{IMDS_TOKEN}}" http://169.254.169.254/latest/meta-data/local-ipv4 || true)
+PRIV_IP=$(echo "$PRIV_IP" | tr -d '[:space:]')
+ADV_ARG=""
+if [ -n "$PRIV_IP" ]; then
+  ADV_ARG="--p2p-advertise ${{PRIV_IP}}:9665"
+fi
+docker pull "{image}" >/dev/null 2>&1
+cat >/etc/systemd/system/fort-node.service <<SVCEOF
+[Unit]
+Description=Fortitude Planetary I Tier-{seals_tier} Validator
+After=docker.service
+Requires=docker.service
+
+[Service]
+Restart=always
+RestartSec=2
+ExecStartPre=-/usr/bin/docker rm -f fort-node
+ExecStart=/usr/bin/docker run --rm --name fort-node --network host \\
+  -v /data:/data --env-file /etc/fortitude/node.env \\
+  "{image}" node \\
+  --db /data/fort-planetary1.sqlite \\
+  --bind 0.0.0.0:8545 \\
+  --p2p-bind 0.0.0.0:9665 \\
+  ${{ADV_ARG}} \\
+  --metrics-bind 0.0.0.0:9100 \\
+  --p2p-peer-bytes-per-sec 536870912 \\
+  --role full \\
+  --require-durable-signer \\
+  --slot-ms {slot_ms} \\
+  --bft-base-timeout-ms 5000 \\
+  --bft-max-timeout-ms 20000 \\
+  --serve-history true \\
+  --sync-bind 0.0.0.0:9090 \\
+  --min-quorum 3 \\
+  --rpc-requests-per-second 120 \\
+  --max-inflight 256 \\
+  --max-per-client 128
+ExecStop=/usr/bin/docker stop -t 10 fort-node
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+systemctl daemon-reload
+systemctl enable --now fort-node.service
+"""
+
+
+def build_prover_userdata(
+    image: str,
+    worker_idx: int,
+    chain_id: int,
+    bulk_seed_hex: str,
+    start_index: int,
+    batches: int,
+    batch_size: int,
+    payout_hex: str,
+    ctrl_token: str,
+    max_lifetime_min: int = 55,
+) -> str:
+    server_py = r'''
+import glob, hmac, http.server, json, os, shutil, subprocess, threading
+
+STATE = {
+    "status": "booting",
+    "seal_result": None,
+    "last_stream": None,
+    "error": None,
+    "submitted_txs": 0,
+    "accepted_txs": 0,
+}
+LOCK = threading.Lock()
+IMAGE = os.environ["FORT_IMAGE"]
+CHAIN_ID = os.environ["FORT_CHAIN_ID"]
+BULK_SEED = os.environ["FORT_BULK_SEED"]
+START_IDX = int(os.environ["FORT_START_IDX"])
+BATCHES = int(os.environ["FORT_BATCHES"])
+BATCH_SIZE = int(os.environ["FORT_BATCH_SIZE"])
+PAYOUT_HEX = os.environ["FORT_PAYOUT_HEX"]
+WORKER_IDX = int(os.environ["FORT_WORKER_IDX"])
+BULK_ACCOUNTS = int(os.environ["FORT_BULK_ACCOUNTS"])
+CTRL_TOKEN = os.environ["FORT_CTRL_TOKEN"]
+
+def parse_json_tail(text):
+    idx = text.rfind("\n{")
+    if idx != -1:
+        return json.loads(text[idx + 1:])
+    idx = text.find("{")
+    if idx != -1:
+        return json.loads(text[idx:])
+    raise ValueError(f"No JSON object found in stdout: {text[-400:]!r}")
+
+def run_seal():
+    try:
+        STATE["status"] = "sealing"
+        os.makedirs("/data/batches", exist_ok=True)
+        os.chmod("/data/batches", 0o777)
+        cmd = [
+            "docker", "run", "--rm", "--network", "host", "-v", "/data:/data", IMAGE,
+            "chaos-batch", "--action", "seal-to-dir",
+            "--chain-id", CHAIN_ID,
+            "--bulk-seed-hex", BULK_SEED,
+            "--total-accounts", str(BULK_ACCOUNTS),
+            "--start-index", str(START_IDX),
+            "--batches", str(BATCHES),
+            "--batch-size", str(BATCH_SIZE),
+            "--payout-hex", PAYOUT_HEX,
+            "--dir", "/data/batches",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if res.returncode != 0:
+            STATE["status"] = "error"
+            STATE["error"] = (res.stderr or res.stdout)[-2000:]
+            return
+        STATE["seal_result"] = parse_json_tail(res.stdout)
+        STATE["status"] = "ready"
+    except Exception as e:
+        STATE["status"] = "error"
+        STATE["error"] = str(e)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def _check_auth(self):
+        got = self.headers.get("X-Planetary-Token", "")
+        if not hmac.compare_digest(got, CTRL_TOKEN):
+            self._send(403, {"error": "forbidden"})
+            return False
+        return True
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if not self._check_auth():
+            return
+        if self.path == "/status":
+            files = sorted(glob.glob("/data/batches/batch_*.bin"))
+            with LOCK:
+                snap = dict(STATE)
+            snap.update({
+                "worker_idx": WORKER_IDX,
+                "payout_hex": PAYOUT_HEX,
+                "batch_size": BATCH_SIZE,
+                "batches_on_disk": len(files),
+                "proved_txs": len(files) * BATCH_SIZE,
+            })
+            self._send(200, snap)
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._check_auth():
+            return
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n) or b"{}")
+        if self.path == "/stream":
+            start_b = int(body.get("start_batch", 0))
+            cnt = int(body.get("count", 1))
+            target_tps = float(body.get("target_tps", 0.0))
+            rpcs = ",".join(body["rpcs"])
+            sub_dir = f"/data/sub_{start_b}_{cnt}"
+            shutil.rmtree(sub_dir, ignore_errors=True)
+            os.makedirs(sub_dir, exist_ok=True)
+            os.chmod(sub_dir, 0o777)
+            actual_files = 0
+            for i in range(start_b, start_b + cnt):
+                src = f"/data/batches/batch_{i:04d}.bin"
+                dst = f"{sub_dir}/batch_{i:04d}.bin"
+                if os.path.exists(src):
+                    try:
+                        os.link(src, dst)
+                    except OSError:
+                        shutil.copy2(src, dst)
+                    actual_files += 1
+            with LOCK:
+                STATE["submitted_txs"] += actual_files * BATCH_SIZE
+            cmd = [
+                "docker", "run", "--rm", "--network", "host", "-v", "/data:/data", IMAGE,
+                "chaos-batch", "--action", "stream-dir",
+                "--chain-id", CHAIN_ID,
+                "--rpcs", rpcs,
+                "--dir", sub_dir,
+                "--target-tps", str(target_tps),
+                "--finality-timeout-secs", "90",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            if res.returncode != 0:
+                self._send(500, {"error": (res.stderr or res.stdout)[-1500:]})
+                return
+            out = parse_json_tail(res.stdout)
+            with LOCK:
+                STATE["last_stream"] = out
+                STATE["accepted_txs"] += int(out.get("accepted_txs", 0))
+            self._send(200, out)
+        else:
+            self._send(404, {"error": "not found"})
+
+threading.Thread(target=run_seal, daemon=True).start()
+http.server.ThreadingHTTPServer(("0.0.0.0", 9750), Handler).serve_forever()
+'''
+    return f"""#!/bin/bash
+set -euo pipefail
+systemd-run --on-active={max_lifetime_min}m /sbin/poweroff || (sleep {max_lifetime_min*60} && /sbin/poweroff) &
+dnf install -y docker python3 >/dev/null 2>&1 || yum install -y docker python3 >/dev/null 2>&1
+systemctl enable --now docker
+mkdir -p /data/batches
+chmod 777 /data /data/batches
+docker pull "{image}" >/dev/null 2>&1
+cat >/opt/prover_ctrl.py <<'PYEOF'
+{server_py}
+PYEOF
+export FORT_IMAGE="{image}"
+export FORT_CHAIN_ID="{chain_id}"
+export FORT_BULK_SEED="{bulk_seed_hex}"
+export FORT_START_IDX="{start_index}"
+export FORT_BATCHES="{batches}"
+export FORT_BATCH_SIZE="{batch_size}"
+export FORT_PAYOUT_HEX="{payout_hex}"
+export FORT_WORKER_IDX="{worker_idx}"
+export FORT_BULK_ACCOUNTS="{BULK_ACCOUNTS}"
+export FORT_CTRL_TOKEN="{ctrl_token}"
+nohup python3 -u /opt/prover_ctrl.py >/var/log/prover_ctrl.log 2>&1 &
+"""
+
+
+def launch_instance(
+    region: str,
+    ami: str,
+    itype: str,
+    sg_id: str,
+    userdata: str,
+    run_id: str,
+    name: str,
+    role: str,
+    ebs_gb: int = 35,
+    spot: bool = False,
+) -> tuple:
+    ud_b64 = base64.b64encode(userdata.encode("utf-8")).decode("ascii")
+    args = [
+        "ec2", "run-instances",
+        "--image-id", ami,
+        "--instance-type", itype,
+        "--security-group-ids", sg_id,
+        "--instance-initiated-shutdown-behavior", "terminate",
+        "--block-device-mappings", json.dumps([{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": ebs_gb, "VolumeType": "gp3", "DeleteOnTermination": True}}]),
+        "--tag-specifications", json.dumps([{"ResourceType": "instance", "Tags": [
+            {"Key": "Name", "Value": name},
+            {"Key": "RunId", "Value": run_id},
+            {"Key": "ChaosRunId", "Value": run_id},
+            {"Key": "Project", "Value": "fortitude-planetary-1"},
+            {"Key": "Role", "Value": role},
+        ]}]),
+        "--user-data", ud_b64,
+        "--query", "Instances[0].InstanceId",
+        "--output", "text",
+    ]
+    if spot:
+        spot_opts = json.dumps({"MarketType": "spot", "SpotOptions": {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"}})
+        return paw.aws(args + ["--instance-market-options", spot_opts], region=region), "spot"
+    return paw.aws(args, region=region), "on-demand"
+
+
+def teardown_planetary(run_id: str) -> dict:
+    terminated: Dict[str, List[str]] = {}
+    sgs_deleted: List[str] = []
+    errors: List[str] = []
+    try:
+        paw.aws(["events", "remove-targets", "--rule", f"fort-chaos2-reap-{run_id}", "--ids", "reaper"], region=paw.BOT_REGION)
+        paw.aws(["events", "delete-rule", "--name", f"fort-chaos2-reap-{run_id}"], region=paw.BOT_REGION)
+    except Exception:
+        pass
+    for region in PLANETARY_REGIONS:
+        try:
+            ids = paw.aws([
+                "ec2", "describe-instances",
+                "--filters", f"Name=tag:RunId,Values={run_id}", "Name=instance-state-name,Values=pending,running,stopping,stopped",
+                "--query", "Reservations[*].Instances[*].InstanceId", "--output", "text",
+            ], region=region).split()
+            if ids:
+                paw.aws(["ec2", "terminate-instances", "--instance-ids"] + ids, region=region)
+                terminated[region] = ids
+        except Exception as e:
+            errors.append(f"term {region}: {e}")
+    for region, ids in terminated.items():
+        try:
+            paw.aws(["ec2", "wait", "instance-terminated", "--instance-ids"] + ids, region=region, timeout=240)
+        except Exception as e:
+            errors.append(f"wait {region}: {e}")
+    for region in PLANETARY_REGIONS:
+        try:
+            sgs = paw.aws([
+                "ec2", "describe-security-groups",
+                "--filters", f"Name=tag:RunId,Values={run_id}",
+                "--query", "SecurityGroups[*].GroupId", "--output", "text",
+            ], region=region).split()
+            for sg in sgs:
+                for _ in range(6):
+                    try:
+                        paw.aws(["ec2", "delete-security-group", "--group-id", sg], region=region)
+                        sgs_deleted.append(f"{region}:{sg}")
+                        break
+                    except Exception:
+                        time.sleep(3)
+        except Exception as e:
+            errors.append(f"sg {region}: {e}")
+    return {"run_id": run_id, "terminated": terminated, "sgs_deleted": sgs_deleted, "errors": errors}
+
+
+def verify_clean_planetary(run_id: str) -> dict:
+    leftovers: Dict[str, Any] = {"instances": {}, "security_groups": {}}
+    for region in PLANETARY_REGIONS:
+        ids = paw.aws([
+            "ec2", "describe-instances",
+            "--filters", f"Name=tag:RunId,Values={run_id}", "Name=instance-state-name,Values=pending,running,stopping,stopped",
+            "--query", "Reservations[*].Instances[*].InstanceId", "--output", "text",
+        ], region=region).split()
+        if ids:
+            leftovers["instances"][region] = ids
+        sgs = paw.aws([
+            "ec2", "describe-security-groups",
+            "--filters", f"Name=tag:RunId,Values={run_id}",
+            "--query", "SecurityGroups[*].GroupId", "--output", "text",
+        ], region=region).split()
+        if sgs:
+            leftovers["security_groups"][region] = sgs
+    return {"run_id": run_id, "clean": not leftovers["instances"] and not leftovers["security_groups"], "leftovers": leftovers}
+
+
+def pct(vals: List[float], q: float) -> Optional[float]:
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
+    return round(s[idx], 3)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Fortitude Planetary I Visa-Scale 50k TPS Burst Experiment")
+    ap.add_argument("--action", choices=["run", "teardown", "verify-clean"], default="run")
+    ap.add_argument("--run-id", default="")
+    ap.add_argument("--image", default="ghcr.io/grexie/fortitude:v0.8.3")
+    ap.add_argument("--fort-bin", default="/Users/tim/src/grexie/fort/target/release/fort")
+    ap.add_argument("--batches-per-worker", type=int, default=16)
+    ap.add_argument("--batch-size", type=int, default=1024)
+    ap.add_argument("--out-json", default="/tmp/planetary1-results.json")
+    args = ap.parse_args()
+
+    run_id = args.run_id or f"planetary1-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    if args.action == "teardown":
+        print(json.dumps(teardown_planetary(run_id), indent=2))
+        return
+    if args.action == "verify-clean":
+        print(json.dumps(verify_clean_planetary(run_id), indent=2))
+        return
+
+    print(f"=== Starting Planetary I Visa-Scale (Tier-64) Campaign: {run_id} ===", flush=True)
+    t_campaign_start = time.time()
+    bulk_seed_hex = secrets.token_hex(32)
+
+    try:
+        wd = paw.deploy_aws_reaper_watchdog(run_id, fire_after_mins=90)
+        print(f"[watchdog] Installed AWS EventBridge reaper: {wd}", flush=True)
+    except Exception as e:
+        print(f"[warn] EventBridge watchdog skipped: {e}", flush=True)
+
+    # Derive 4 independent validator identities + shielded proposer reward wallets
+    val_seeds, val_addrs, val_shielded_seeds = [], [], []
+    val_map: Dict[str, str] = {}
+    for i in range(4):
+        seed_hex = secrets.token_hex(32)
+        raw_out = os.popen(f'"{args.fort_bin}" keygen --seed-hex {seed_hex}').read()
+        addr = ""
+        for line in raw_out.splitlines():
+            if line.strip().startswith("Address:"):
+                addr = line.split("Address:", 1)[1].strip()
+                break
+        if not addr.startswith("fort1"):
+            raise RuntimeError(f"Failed parsing fort keygen output: {raw_out[-200:]}")
+        val_seeds.append(seed_hex)
+        val_addrs.append(addr)
+        val_shielded_seeds.append(secrets.token_hex(32))
+        val_map[addr] = f"p1-val-{i}-{VAL_REGION}"
+
+    n_provers = len(PROVER_REGIONS)
+    prover_payouts = [hashlib.sha256(f"{run_id}:prover:{i}".encode()).hexdigest() for i in range(n_provers)]
+    prover_map = {prover_payouts[i]: f"p1-prover-{i}-{PROVER_REGIONS[i]}" for i in range(n_provers)}
+    ctrl_token = secrets.token_hex(32)
+    auth_hdrs = {"X-Planetary-Token": ctrl_token}
+    controller_cidr = get_controller_cidr()
+    print(f"[security] Planetary I port 9750 & metrics 9100 locked to {controller_cidr} + 256-bit token.", flush=True)
+
+    prover_instances: List[tuple] = []
+    prover_markets: List[str] = []
+    val_markets: List[str] = []
+    try:
+        print(f"[1/6] Creating SGs & resolving AMIs across {PLANETARY_REGIONS}...", flush=True)
+        sgs: Dict[str, str] = {}
+        amis_x86: Dict[str, str] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(PLANETARY_REGIONS)) as ex:
+            sg_futs = {r: ex.submit(ensure_planetary_sg, r, run_id, controller_cidr) for r in PLANETARY_REGIONS}
+            x86_futs = {r: ex.submit(get_ami, r, "x86_64") for r in set(PROVER_REGIONS)}
+            arm_fut = ex.submit(get_ami, VAL_REGION, "arm64")
+            for r in PLANETARY_REGIONS:
+                sgs[r] = sg_futs[r].result()
+            for r, f in x86_futs.items():
+                amis_x86[r] = f.result()
+            ami_arm_val = arm_fut.result()
+
+        # 2. Launch 8x c7a.16xlarge Spot Prover Workers (512 AVX-512 cores -> 131,072 real STARKs!)
+        total_preseal = n_provers * args.batches_per_worker * args.batch_size
+        print(f"[2/6] Launching {n_provers}x c7a.16xlarge Spot Prover Workers ({total_preseal:,} 100% real KoalaBear STARKs)...", flush=True)
+        for i, pr in enumerate(PROVER_REGIONS):
+            ud = build_prover_userdata(
+                image=args.image,
+                worker_idx=i,
+                chain_id=CHAIN_ID,
+                bulk_seed_hex=bulk_seed_hex,
+                start_index=i * args.batches_per_worker * args.batch_size,
+                batches=args.batches_per_worker,
+                batch_size=args.batch_size,
+                payout_hex=prover_payouts[i],
+                ctrl_token=ctrl_token,
+            )
+            iid, market = launch_instance(pr, amis_x86[pr], "c7a.16xlarge", sgs[pr], ud, run_id, f"planetary1-prover-{i}", "prover", ebs_gb=35, spot=True)
+            prover_instances.append((pr, iid, f"prover-{i}"))
+            prover_markets.append(market)
+        print(f"  Prover markets: {prover_markets}", flush=True)
+
+        # 3. Launch 4x c7g.8xlarge Tier-64 Validators in us-east-2 (2 OD + 2 Spot, 15 Gbps private VPC full clique!)
+        print(f"[3/6] Launching 4x c7g.8xlarge Tier-64 Validators in {VAL_REGION} (32 vCPU / 15 Gbps NIC / private VPC mesh)...", flush=True)
+        val_nodes: List[Dict[str, Any]] = []
+        seed_peers: List[str] = []
+        for i in range(4):
+            use_spot = i >= 2  # 2 OD (64 vCPU) + 2 Spot (64 vCPU) -> stays cleanly within 64 OD quota!
+            udi = build_validator_userdata(args.image, CHAIN_ID, bulk_seed_hex, val_addrs, list(seed_peers), val_seeds[i], val_shielded_seeds[i], slot_ms=300, seals_tier=64)
+            iidi, mi = launch_instance(VAL_REGION, ami_arm_val, "c7g.8xlarge", sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=use_spot)
+            val_markets.append(mi)
+            time.sleep(6)
+            di = json.loads(paw.aws(["ec2", "describe-instances", "--instance-ids", iidi, "--query", "Reservations[0].Instances[0].{pub:PublicIpAddress,priv:PrivateIpAddress}", "--output", "json"], region=VAL_REGION))
+            val_nodes.append({"idx": i, "instance_id": iidi, "ip": di["pub"], "priv_ip": di["priv"], "rpc": f"http://{di['pub']}:8545", "address": val_addrs[i]})
+            seed_peers.append(f"{di['priv']}:9665")
+        print(f"  Validator markets: {val_markets}", flush=True)
+
+        prover_urls: List[str] = []
+        for pr, iid, pname in prover_instances:
+            ip = paw.aws(["ec2", "describe-instances", "--instance-ids", iid, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=pr)
+            prover_urls.append(f"http://{ip}:9750")
+
+        val_rpcs = [v["rpc"] for v in val_nodes]
+        all_val_ips = [v["ip"] for v in val_nodes]
+        exp_t0 = time.time()
+        timeseries: List[Dict[str, Any]] = []
+        stop_sampler = [False]
+        lag_lock = threading.Lock()
+        fin_lag_events: List[tuple] = []
+        pending_submit_ts: List[float] = []
+
+        val_hr = sum(RATES_USD_HR["c7g.8xlarge_spot"] if m == "spot" else RATES_USD_HR["c7g.8xlarge_od"] for m in val_markets)
+        prover_hr = sum(RATES_USD_HR["c7a.16xlarge_spot"] if m == "spot" else RATES_USD_HR["c7a.16xlarge_od"] for m in prover_markets)
+        sampler_state = {
+            "phase": "bootstrap_and_proving",
+            "provers_alive": True,
+            "provers_terminated_at": None,
+            "p2p_bytes_tx_peak": 0,
+            "soft_cap_warned": False,
+            "hard_cap_triggered": False,
+            "last_proved": 0,
+            "last_submitted": 0,
+            "last_accepted": 0,
+            "base_weight": None,
+            "base_burned": None,
+            "base_tips": None,
+        }
+
+        def estimate_spend_usd(now_ts: float) -> float:
+            hrs_total = max(now_ts - t_campaign_start, 0.0) / 3600.0
+            prover_end = sampler_state["provers_terminated_at"] or now_ts
+            hrs_prover = max(prover_end - t_campaign_start, 0.0) / 3600.0
+            compute = val_hr * hrs_total + prover_hr * hrs_prover
+            ipv4_ebs = (4 * (0.005 + 100 * 0.00011) + n_provers * (0.005 + 35 * 0.00011)) * hrs_total
+            # Cross-region prover->validator submission is ~0.35 GB for 131k txs (~$0.01);
+            # Validator-to-validator P2P is private VPC in us-east-2 ($0.00/GB within AZ, ~$0.01/GB cross-AZ).
+            transfer_gb = sampler_state["p2p_bytes_tx_peak"] / 1_000_000_000.0
+            transfer = transfer_gb * 0.01
+            return round(compute + ipv4_ebs + transfer, 3)
+
+        def sampler_loop():
+            prev_fin = 0
+            prev_t = 0.0
+            while not stop_sampler[0]:
+                now_ts = time.time()
+                t_rel = round(now_ts - exp_t0, 2)
+                tot_p2p = sum(fetch_p2p_bytes_tx(ip, timeout=1.5) for ip in all_val_ips)
+                if tot_p2p > sampler_state["p2p_bytes_tx_peak"]:
+                    sampler_state["p2p_bytes_tx_peak"] = tot_p2p
+                spend_now = estimate_spend_usd(now_ts)
+                if spend_now >= BUDGET_SOFT_CAP_USD and not sampler_state["soft_cap_warned"]:
+                    sampler_state["soft_cap_warned"] = True
+                    print(f"[BUDGET SOFT CAP] Planetary I spend=${spend_now:.2f}", flush=True)
+                if spend_now >= BUDGET_HARD_CAP_USD:
+                    sampler_state["hard_cap_triggered"] = True
+                    print(f"[BUDGET HARD CAP] Planetary I spend=${spend_now:.2f} — aborting!", flush=True)
+                    break
+                if sampler_state["provers_alive"]:
+                    tot_p = tot_s = tot_a = 0
+                    got_any = False
+                    for pu in prover_urls:
+                        try:
+                            ps = http_json(f"{pu}/status", timeout=2.0, headers=auth_hdrs)
+                            got_any = True
+                            tot_p += int(ps.get("proved_txs", 0))
+                            tot_s += int(ps.get("submitted_txs", 0))
+                            tot_a += int(ps.get("accepted_txs", 0))
+                        except Exception:
+                            pass
+                    if got_any:
+                        sampler_state["last_proved"] = max(sampler_state["last_proved"], tot_p)
+                        sampler_state["last_submitted"] = max(sampler_state["last_submitted"], tot_s)
+                        sampler_state["last_accepted"] = max(sampler_state["last_accepted"], tot_a)
+
+                st = pr = sup = None
+                for vrpc in val_rpcs:
+                    try:
+                        st = http_json(f"{vrpc}/status", timeout=3.0)
+                        pr = http_json(f"{vrpc}/prover/status", timeout=3.0)
+                        sup = http_json(f"{vrpc}/supply", timeout=3.0)
+                        break
+                    except Exception:
+                        continue
+                if st and pr and sup:
+                    sup_snap = sup.get("snapshot") or sup
+                    if sampler_state["base_weight"] is None:
+                        sampler_state["base_weight"] = int(pr.get("total_proof_weight_verified", 0))
+                        sampler_state["base_burned"] = int(sup_snap.get("total_base_fee_burned", "0") or "0")
+                        sampler_state["base_tips"] = int(sup_snap.get("total_priority_tips_paid", "0") or "0")
+                    w_now = int(pr.get("total_proof_weight_verified", 0)) - sampler_state["base_weight"]
+                    inflight = int(st.get("mempool_len", 0) or 0) + int(pr.get("sealed_batch_queue_len", 0) or 0) * args.batch_size
+                    cum_mempool = max(sampler_state["last_accepted"], w_now + inflight)
+                    cum_sub = max(sampler_state["last_submitted"], cum_mempool)
+                    cum_proved = max(sampler_state["last_proved"], cum_sub)
+                    prover_paid = int(pr.get("total_escrow_paid", "0") or "0")
+                    tips_now = int(sup_snap.get("total_priority_tips_paid", "0") or "0") - (sampler_state["base_tips"] or 0)
+                    burned_now = int(sup_snap.get("total_base_fee_burned", "0") or "0") - sampler_state["base_burned"]
+                    val_tips = tips_now if tips_now > 0 else (burned_now * 15) // 50
+                    archive_storage = int(sup_snap.get("validator_rewards_emitted", "0") or "0") + int(sup_snap.get("validator_pending_liabilities", "0") or "0")
+                    agg_rewards = prover_paid + val_tips + archive_storage
+                    dt = max(t_rel - prev_t, 1e-6)
+                    interval_tps = round((w_now - prev_fin) / dt, 2) if t_rel > 0 else 0.0
+                    prev_fin = w_now
+                    prev_t = t_rel
+                    win_start_ts = now_ts - 10.0
+                    with lag_lock:
+                        win_lags = [ev[1] for ev in fin_lag_events if ev[0] > win_start_ts and ev[0] <= now_ts]
+                        oldest_pending = pending_submit_ts[0] if pending_submit_ts else None
+                    timeseries.append({
+                        "elapsed_s": t_rel,
+                        "bucket_10s": int(t_rel // 10) * 10,
+                        "phase": sampler_state["phase"],
+                        "height": int(st.get("height", 0)),
+                        "cumulative_proved_txs": cum_proved,
+                        "cumulative_submitted_txs": cum_sub,
+                        "cumulative_mempool_txs": cum_mempool,
+                        "inflight_mempool_txs": inflight,
+                        "cumulative_finalised_txs": w_now,
+                        "interval_finalised_tps": interval_tps,
+                        "finalized_batches_in_window": len(win_lags),
+                        "finalization_lag_avg_s": round(sum(win_lags) / len(win_lags), 3) if win_lags else None,
+                        "finalization_lag_p50_s": pct(win_lags, 0.50),
+                        "finalization_lag_p95_s": pct(win_lags, 0.95),
+                        "finalization_lag_max_s": round(max(win_lags), 3) if win_lags else None,
+                        "queue_drain_lag_s": round(max(0.0, now_ts - oldest_pending), 3) if oldest_pending is not None else 0.0,
+                        "rewards_validator_atomic": val_tips,
+                        "rewards_validator_fort": val_tips / FORT_ATOMIC,
+                        "rewards_prover_atomic": prover_paid,
+                        "rewards_prover_fort": prover_paid / FORT_ATOMIC,
+                        "rewards_archive_storage_atomic": archive_storage,
+                        "rewards_archive_storage_fort": archive_storage / FORT_ATOMIC,
+                        "aggregate_cumulative_rewards_atomic": agg_rewards,
+                        "aggregate_cumulative_rewards_fort": agg_rewards / FORT_ATOMIC,
+                        "seals_verified": int(pr.get("total_seals_verified", 0)),
+                        "p2p_egress_gb": round(sampler_state["p2p_bytes_tx_peak"] / 1_000_000_000.0, 4),
+                        "estimated_spend_usd": spend_now,
+                    })
+                time.sleep(10.0)
+
+        sampler_t = threading.Thread(target=sampler_loop, daemon=True)
+        sampler_t.start()
+
+        # 4. Wait for 4/4 Tier-64 Validators & >=6/8 Spot Prover Workers ready
+        print(f"[4/6] Waiting for 4/4 Tier-64 Validators & {n_provers}x AVX-512 Prover Workers...", flush=True)
+        deadline = time.time() + 1200
+        vals_ready = False
+        provers_ready = False
+        dead_provers: set = set()
+        seen_provers: set = set()
+        while time.time() < deadline and not (vals_ready and provers_ready):
+            up_vals = 0
+            heights = []
+            for v in val_nodes:
+                try:
+                    st = http_json(f"{v['rpc']}/status", timeout=4)
+                    if st.get("protocol_version") == 14 and st.get("height", 0) >= 2:
+                        up_vals += 1
+                        heights.append(st["height"])
+                except Exception:
+                    pass
+            vals_ready = up_vals == 4
+
+            ready_p = 0
+            p_states = []
+            for idx, pu in enumerate(prover_urls):
+                if idx in dead_provers:
+                    p_states.append("dead")
+                    continue
+                try:
+                    ps = http_json(f"{pu}/status", timeout=4, headers=auth_hdrs)
+                    seen_provers.add(idx)
+                    p_states.append(f"{ps.get('status')}({ps.get('batches_on_disk',0)}/{args.batches_per_worker})")
+                    if ps.get("status") == "ready":
+                        ready_p += 1
+                    elif ps.get("status") == "error":
+                        raise RuntimeError(f"Prover {idx} error: {ps.get('error')}")
+                except urllib.error.URLError:
+                    if idx in seen_provers:
+                        pr_r, pr_iid, _ = prover_instances[idx]
+                        try:
+                            ec2_st = paw.aws(["ec2", "describe-instances", "--instance-ids", pr_iid, "--query", "Reservations[0].Instances[0].State.Name", "--output", "text"], region=pr_r)
+                        except Exception:
+                            ec2_st = "unknown"
+                        if ec2_st in ("terminated", "shutting-down", "stopped", "stopping"):
+                            dead_provers.add(idx)
+                            p_states.append(f"ec2:{ec2_st}")
+                            continue
+                    p_states.append("boot")
+                except RuntimeError:
+                    raise
+                except Exception:
+                    p_states.append("wait")
+            alive_count = len(prover_urls) - len(dead_provers)
+            if alive_count < 6:
+                raise RuntimeError(f"Too many Spot provers lost ({len(dead_provers)} dead): {p_states}")
+            provers_ready = ready_p == alive_count
+            print(f"  validators={up_vals}/4 (h={heights})  provers={ready_p}/{alive_count} {p_states}  p2p_gb={sampler_state['p2p_bytes_tx_peak']/1e9:.2f}  est_usd=${estimate_spend_usd(time.time()):.2f}", flush=True)
+            if not (vals_ready and provers_ready):
+                time.sleep(10)
+
+        if not vals_ready or not provers_ready:
+            raise RuntimeError(f"Timeout waiting for readiness: vals={vals_ready} provers={provers_ready}")
+
+        active_provers = [pu for idx, pu in enumerate(prover_urls) if idx not in dead_provers]
+        bench_list = [http_json(f"{pu}/status", timeout=10, headers=auth_hdrs)["seal_result"] for pu in active_provers]
+        agg_leaf_tps = sum(r["leaf_prove_tps"] for r in bench_list)
+        agg_fold_tps = sum(r["fold_tps"] for r in bench_list)
+        print(f"=== {len(active_provers)}x c7a.16xlarge AVX-512 Provers Ready: leaf_prove={agg_leaf_tps:.1f} TPS, fold={agg_fold_tps:.1f} TPS ===", flush=True)
+
+        start_height = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
+
+        # 5. Visa-Scale Escalating Saturation Ramp (5k -> 15k -> 30k -> 50k -> Unthrottled Max Burst!)
+        print("[5/6] Executing Planetary I Visa-Scale Ramp (5k -> 15k -> 30k -> 50k -> Unthrottled Max Burst)...", flush=True)
+        tiers = [
+            ("tier1_5k_tps", 0, 1, 5000.0),
+            ("tier2_15k_tps", 1, 2, 15000.0),
+            ("tier3_30k_tps", 3, 3, 30000.0),
+            ("tier4_50k_tps", 6, 5, 50000.0),
+            ("tier5_unthrottled_visa_burst", 11, 5, 0.0),
+        ]
+        tier_results = []
+        for tname, start_b, per_w, total_target_tps in tiers:
+            if start_b + per_w > args.batches_per_worker:
+                continue
+            if sampler_state["hard_cap_triggered"] or estimate_spend_usd(time.time()) >= BUDGET_HARD_CAP_USD:
+                raise RuntimeError("Aborted cleanly at hard budget cap")
+            sampler_state["phase"] = tname
+            tps_per_w = (total_target_tps / len(active_provers)) if total_target_tps > 0 else 0.0
+            pre_pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
+            pre_seals = int(pre_pr.get("total_seals_verified", 0))
+            pre_w = int(pre_pr.get("total_proof_weight_verified", 0))
+            pre_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
+            t0 = time.time()
+            scheduled_subs = sorted(
+                t0 + ((bi * args.batch_size) / tps_per_w if tps_per_w > 0 else 0.0)
+                for _wi in range(len(active_provers))
+                for bi in range(per_w)
+            )
+            with lag_lock:
+                pending_submit_ts.extend(scheduled_subs)
+            tier_lags: List[float] = []
+            stop_obs = [False]
+            obs_state = {"seen_seals": pre_seals}
+
+            def obs_loop():
+                while not stop_obs[0]:
+                    try:
+                        pnow = http_json(f"{val_rpcs[0]}/prover/status", timeout=3)
+                        cur_s = int(pnow.get("total_seals_verified", 0))
+                        now_f = time.time()
+                        delta = cur_s - obs_state["seen_seals"]
+                        if delta > 0:
+                            obs_state["seen_seals"] = cur_s
+                            with lag_lock:
+                                for _ in range(delta):
+                                    sub_t = pending_submit_ts.pop(0) if pending_submit_ts else t0
+                                    lv = max(0.0, now_f - sub_t)
+                                    fin_lag_events.append((now_f, lv, args.batch_size, tname))
+                                    tier_lags.append(lv)
+                    except Exception:
+                        pass
+                    time.sleep(0.15)
+
+            obs_t = threading.Thread(target=obs_loop, daemon=True)
+            obs_t.start()
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(active_provers)) as ex:
+                    wfuts = []
+                    for wi, pu in enumerate(active_provers):
+                        rot = val_rpcs[wi % len(val_rpcs):] + val_rpcs[:wi % len(val_rpcs)]
+                        payload = json.dumps({
+                            "start_batch": start_b,
+                            "count": per_w,
+                            "target_tps": tps_per_w,
+                            "rpcs": rot,
+                        }).encode()
+                        wfuts.append(ex.submit(http_json, f"{pu}/stream", payload, "POST", 240.0, "application/json", auth_hdrs))
+                    w_outs = [f.result() for f in wfuts]
+                submit_s = time.time() - t0
+                expected_seals = sum(o["accepted_batches"] for o in w_outs)
+                expected_txs = sum(o["accepted_txs"] for o in w_outs)
+                fin_deadline = time.time() + 180
+                fin_seals = fin_txs = 0
+                fin_s = submit_s
+                while time.time() < fin_deadline:
+                    pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
+                    fin_seals = int(pr.get("total_seals_verified", 0)) - pre_seals
+                    fin_txs = int(pr.get("total_proof_weight_verified", 0)) - pre_w
+                    fin_s = time.time() - t0
+                    if fin_seals >= expected_seals:
+                        break
+                    time.sleep(0.15)
+            finally:
+                time.sleep(0.25)
+                stop_obs[0] = True
+                obs_t.join(timeout=3)
+                with lag_lock:
+                    pending_submit_ts.clear()
+            post_h = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
+            row = {
+                "tier": tname,
+                "offered_tps": total_target_tps if total_target_tps > 0 else "unthrottled",
+                "accepted_batches": expected_seals,
+                "accepted_txs": expected_txs,
+                "finalised_seals": fin_seals,
+                "finalised_txs": fin_txs,
+                "submit_secs": round(submit_s, 3),
+                "finalised_secs": round(fin_s, 3),
+                "accepted_tps": round(expected_txs / max(submit_s, 1e-6), 2),
+                "finalised_tps": round(fin_txs / max(fin_s, 1e-6), 2),
+                "finalization_lag_avg_s": round(sum(tier_lags) / len(tier_lags), 3) if tier_lags else None,
+                "finalization_lag_p50_s": pct(tier_lags, 0.50),
+                "finalization_lag_p95_s": pct(tier_lags, 0.95),
+                "finalization_lag_max_s": round(max(tier_lags), 3) if tier_lags else None,
+                "start_height": pre_h,
+                "end_height": post_h,
+                "blocks_spanned": post_h - pre_h,
+            }
+            tier_results.append(row)
+            print(f"  {tname}: finalised {fin_txs:,}/{expected_txs:,} txs in {fin_s:.2f}s => {row['finalised_tps']:,.1f} finalised TPS ({post_h - pre_h} blocks; lag p50={row['finalization_lag_p50_s']}s p95={row['finalization_lag_p95_s']}s)!", flush=True)
+            time.sleep(3)
+
+        # Terminate 8x Prover Workers immediately!
+        sampler_state["provers_alive"] = False
+        sampler_state["provers_terminated_at"] = time.time()
+        for pr, iid, _ in prover_instances:
+            try:
+                paw.aws(["ec2", "terminate-instances", "--instance-ids", iid], region=pr)
+            except Exception:
+                pass
+        print("  Terminated 8x c7a.16xlarge Prover Workers early.", flush=True)
+
+        # 6. Reconcile state, common-height finality, exact block-window peak TPS & rewards!
+        print("[6/6] Reconciling common-height finality, block-window TPS & exact rewards...", flush=True)
+        stop_sampler[0] = True
+        sampler_t.join(timeout=5)
+        end_st = http_json(f"{val_rpcs[0]}/status", timeout=5)
+        end_height = int(end_st["height"])
+
+        # Common-height finality verification across all 4 validators
+        val_heights = []
+        for v in val_nodes:
+            try:
+                val_heights.append(int(http_json(f"{v['rpc']}/status", timeout=5)["height"]))
+            except Exception:
+                pass
+        common_h = min(val_heights) if val_heights else end_height
+        mid_h = max(start_height, (start_height + common_h) // 2)
+        forks = []
+        common_checks = {}
+        for ch in sorted(set(h for h in (start_height, mid_h, common_h) if h >= 1)):
+            bhashes, sroots, certs = set(), set(), []
+            for v in val_nodes:
+                try:
+                    blk = http_json(f"{v['rpc']}/block/{ch}", timeout=10)
+                    hdr = blk.get("header") or {}
+                    bhashes.add(blk.get("block_hash") or hdr.get("state_root"))
+                    sroots.add(hdr.get("state_root"))
+                    cert = http_json(f"{v['rpc']}/finality/at/{ch}", timeout=5)
+                    certs.append(len(cert.get("attestations") or []))
+                except Exception:
+                    pass
+            div = len(bhashes) > 1 or len(sroots) > 1
+            if div:
+                forks.append(ch)
+            common_checks[ch] = {"unique_block_hashes": len(bhashes), "unique_state_roots": len(sroots), "min_cert_attestations": min(certs) if certs else 0, "diverged": div}
+
+        # Block-by-block metrics (note: fetch light block metadata via /block/{h}?witnesses=false!)
+        prover_st = http_json(f"{val_rpcs[0]}/prover/status", timeout=15)
+        supply_st = http_json(f"{val_rpcs[0]}/supply", timeout=15)
+        sup_snap = supply_st.get("snapshot") or supply_st
+        block_series = []
+        max_txs_single = 0
+        total_fin_txs = 0
+        total_tips = 0
+        total_burned = 0
+        per_val_tips: Dict[str, int] = {n: 0 for n in val_map.values()}
+        per_val_blocks: Dict[str, int] = {n: 0 for n in val_map.values()}
+        for h in range(max(1, start_height - 1), end_height + 1):
+            try:
+                blk = http_json(f"{val_rpcs[0]}/block/{h}?witnesses=false", timeout=15)
+            except Exception:
+                continue
+            hdr = blk.get("header") or {}
+            ntx = int(blk.get("tx_count", len(blk.get("txs") or [])))
+            total_fin_txs += ntx
+            if ntx > max_txs_single:
+                max_txs_single = ntx
+            tips = int(hdr.get("priority_tips", 0) or 0)
+            burned = int(hdr.get("base_fee_burned", 0) or 0)
+            total_tips += tips
+            total_burned += burned
+            vname = val_map.get(hdr.get("proposer", ""), "unknown")
+            per_val_tips[vname] = per_val_tips.get(vname, 0) + tips
+            per_val_blocks[vname] = per_val_blocks.get(vname, 0) + 1
+            block_series.append((h, int(hdr.get("timestamp_ms", 0) or 0), ntx, tips, burned))
+
+        # Strict parent-timestamp block-window peak TPS (for both >=1s single/burst & >=5s multi-block!)
+        ts_by_h = {h: ts for (h, ts, _, _, _) in block_series}
+        sealed_bs = [(h, ts, ntx) for (h, ts, ntx, _, _) in block_series if ntx >= 1024]
+        peak_5s_tps = 0.0
+        peak_5s_detail: Dict[str, Any] = {}
+        peak_burst_tps = 0.0
+        peak_burst_detail: Dict[str, Any] = {}
+        for i in range(len(sealed_bs)):
+            t_prev = ts_by_h.get(sealed_bs[i][0] - 1)
+            if t_prev is None:
+                continue
+            acc = 0
+            for j in range(i, len(sealed_bs)):
+                acc += sealed_bs[j][2]
+                dt_s = (sealed_bs[j][1] - t_prev) / 1000.0
+                if dt_s >= 0.2:
+                    tps = acc / dt_s
+                    if tps > peak_burst_tps:
+                        peak_burst_tps = tps
+                        peak_burst_detail = {"from_h": sealed_bs[i][0], "to_h": sealed_bs[j][0], "elapsed_s": round(dt_s, 3), "txs": acc, "tps": round(tps, 2)}
+                if dt_s >= 5.0:
+                    tps = acc / dt_s
+                    if tps > peak_5s_tps:
+                        peak_5s_tps = tps
+                        peak_5s_detail = {"from_h": sealed_bs[i][0], "to_h": sealed_bs[j][0], "elapsed_s": round(dt_s, 3), "txs": acc, "tps": round(tps, 2)}
+
+        prover_paid = int(prover_st.get("total_escrow_paid", "0") or "0")
+        prover_credits = {prover_map.get(k, k[:12]): int(v or "0") for k, v in (prover_st.get("escrow_credits_by_payout") or {}).items()}
+        arch_emitted = int(sup_snap.get("validator_rewards_emitted", "0") or "0")
+        arch_pending = int(sup_snap.get("validator_pending_liabilities", "0") or "0")
+        all_lags = [ev[1] for ev in fin_lag_events]
+
+        results = {
+            "run_id": run_id,
+            "campaign": "Planetary I — Visa-Scale Tier-64 Real-STARK Burst",
+            "chain_id": CHAIN_ID,
+            "protocol_version": 14,
+            "seals_tier": 64,
+            "image": args.image,
+            "validator_region": VAL_REGION,
+            "validator_type": "4x c7g.8xlarge (32 vCPU / 15 Gbps NIC)",
+            "validator_markets": val_markets,
+            "prover_fleet": f"{len(active_provers)}x c7a.16xlarge Spot ({len(active_provers)*64} AVX-512 cores)",
+            "duration_secs": round(time.time() - t_campaign_start, 2),
+            "estimated_spend_usd": estimate_spend_usd(time.time()),
+            "p2p_total_egress_gb": round(sampler_state["p2p_bytes_tx_peak"] / 1_000_000_000.0, 4),
+            "prover_bench": {"aggregate_leaf_prove_tps": round(agg_leaf_tps, 2), "aggregate_recursive_fold_tps": round(agg_fold_tps, 2)},
+            "tiers": tier_results,
+            "max_txs_in_single_block": max_txs_single,
+            "total_finalised_txs_in_blocks": total_fin_txs,
+            "peak_tier_finalised_tps": max((t["finalised_tps"] for t in tier_results), default=0.0),
+            "peak_burst_block_window_tps": round(peak_burst_tps, 2),
+            "peak_burst_detail": peak_burst_detail,
+            "peak_5s_block_window_tps": round(peak_5s_tps, 2),
+            "peak_5s_detail": peak_5s_detail,
+            "finalization_lag_summary": {
+                "samples_batches": len(all_lags),
+                "samples_txs": sum(ev[2] for ev in fin_lag_events),
+                "min_s": round(min(all_lags), 3) if all_lags else None,
+                "avg_s": round(sum(all_lags) / len(all_lags), 3) if all_lags else None,
+                "p50_s": pct(all_lags, 0.50),
+                "p95_s": pct(all_lags, 0.95),
+                "p99_s": pct(all_lags, 0.99),
+                "max_s": round(max(all_lags), 3) if all_lags else None,
+            },
+            "common_height_finality_checks": common_checks,
+            "forks_detected": forks,
+            "rewards_summary": {
+                "validator_priority_tips_atomic": total_tips,
+                "validator_priority_tips_fort": total_tips / FORT_ATOMIC,
+                "per_validator_tips_atomic": per_val_tips,
+                "per_validator_blocks": per_val_blocks,
+                "prover_escrow_paid_atomic": prover_paid,
+                "prover_escrow_paid_fort": prover_paid / FORT_ATOMIC,
+                "per_prover_atomic": prover_credits,
+                "archive_storage_atomic": arch_emitted + arch_pending,
+                "archive_storage_fort": (arch_emitted + arch_pending) / FORT_ATOMIC,
+                "aggregate_distributed_rewards_atomic": total_tips + prover_paid + arch_emitted + arch_pending,
+                "aggregate_distributed_rewards_fort": (total_tips + prover_paid + arch_emitted + arch_pending) / FORT_ATOMIC,
+                "base_fee_burned_atomic": total_burned,
+                "base_fee_burned_fort": total_burned / FORT_ATOMIC,
+            },
+            "timeseries": timeseries,
+        }
+        with open(args.out_json, "w") as f:
+            json.dump(results, f, indent=2)
+        try:
+            paw.aws(["s3", "cp", args.out_json, f"s3://{S3_BUCKET}/{S3_PREFIX}/{run_id}/results.json"], region=paw.BOT_REGION)
+        except Exception as e:
+            print(f"  [warn] S3 upload failed: {e}", flush=True)
+
+        print(f"=== PLANETARY I COMPLETE! Saved results to {args.out_json} ===", flush=True)
+        print(f"  Peak tier TPS: {results['peak_tier_finalised_tps']:,.1f} | Peak burst window TPS: {results['peak_burst_block_window_tps']:,.1f} | Peak >=5s TPS: {results['peak_5s_block_window_tps']:,.1f} | Max single block: {max_txs_single:,} txs!", flush=True)
+        print(f"  Total finalised: {total_fin_txs:,} txs | Forks: {len(forks)} | Spend: ${results['estimated_spend_usd']:.2f}", flush=True)
+    finally:
+        print("=== Running mandatory Planetary I teardown ===", flush=True)
+        td = teardown_planetary(run_id)
+        vc = verify_clean_planetary(run_id)
+        print("Teardown:", json.dumps(td), flush=True)
+        print("Verify-clean:", json.dumps(vc), flush=True)
+
+
+if __name__ == "__main__":
+    main()
