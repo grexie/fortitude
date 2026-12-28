@@ -347,6 +347,15 @@ WORKER_IDX = int(os.environ["FORT_WORKER_IDX"])
 BULK_ACCOUNTS = int(os.environ["FORT_BULK_ACCOUNTS"])
 CTRL_TOKEN = os.environ["FORT_CTRL_TOKEN"]
 
+def parse_json_tail(text):
+    idx = text.rfind("\n{")
+    if idx != -1:
+        return json.loads(text[idx + 1:])
+    idx = text.find("{")
+    if idx != -1:
+        return json.loads(text[idx:])
+    raise ValueError(f"No JSON object found in stdout: {text[-400:]!r}")
+
 def run_seal():
     try:
         STATE["status"] = "sealing"
@@ -369,7 +378,7 @@ def run_seal():
             STATE["status"] = "error"
             STATE["error"] = (res.stderr or res.stdout)[-2000:]
             return
-        STATE["seal_result"] = json.loads(res.stdout)
+        STATE["seal_result"] = parse_json_tail(res.stdout)
         STATE["status"] = "ready"
     except Exception as e:
         STATE["status"] = "error"
@@ -461,7 +470,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if res.returncode != 0:
                 self._send(500, {"error": (res.stderr or res.stdout)[-1500:]})
                 return
-            out = json.loads(res.stdout)
+            out = parse_json_tail(res.stdout)
             with LOCK:
                 STATE["last_stream"] = out
                 STATE["accepted_txs"] += int(out.get("accepted_txs", 0))
@@ -487,12 +496,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if res.returncode != 0:
                 self._send(500, {"error": (res.stderr or res.stdout)[-1500:]})
                 return
-            out = json.loads(res.stdout)
+            out = parse_json_tail(res.stdout)
             with LOCK:
                 STATE["last_live"] = out
                 STATE["live_proved_txs"] += cnt * bsz
                 STATE["submitted_txs"] += cnt * bsz
-                STATE["accepted_txs"] += int(out.get("accepted_batches", 0)) * bsz
+                STATE["accepted_txs"] += int(out.get("accepted_batches", out.get("submitted_ok", 0))) * bsz
             self._send(200, out)
         else:
             self._send(404, {"error": "not found"})
