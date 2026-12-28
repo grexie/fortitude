@@ -68,7 +68,7 @@ forc abi examples/forlica/FRC20.for
 
 ## 5. Storage targets
 
-Active Chain `4314` (`v0.7.5`, Protocol V12) supports `--storage legacy` (`solid:chain-state/kv@0.1.0`), `--storage slots` (`solid:chain-state/slots@0.1.0`), `FIP-114` Level 2 `shielded mapping` / `circuit { ... }`, `FIP-115` shielded custody, and Protocol V12 reserved `0x00000000` creator-only `init` + `FORTCLN1` cloning (retired historical Chain `4080` ran V6 with `--storage legacy` only). Use `--storage legacy` to reproduce legacy FRC-20 and FIP-108 KV layouts, or build a **slots contract** as follows:
+Fortitude **`v0.8.3`** (Protocol V13 live on Maranaia Chain `4314`, Protocol V14 pre-`v0.9.0` feature freeze) defaults `forc build` to **`--storage slots`** (`solid:chain-state/slots@0.1.0`) while retaining opt-in `--storage legacy` (`solid:chain-state/kv@0.1.0`) for historical V6 KV layout replay, alongside `FIP-114` Level 2 `shielded mapping` / `circuit { ... }`, `FIP-114` Level 3 `call-contract` / `static-call`, `FIP-115` shielded custody, `fallback()` raw-return proxy passthrough, and reserved `0x00000000` creator-only `init` + `FORTCLN1` cloning. Build a **slots contract** (explicit flag optional in `v0.8.3+`) as follows:
 
 ```bash
 forc build examples/forlica/FRC20.for --storage slots --layout frc20.layout.json \
@@ -83,7 +83,7 @@ The slot target imports only `solid:chain-state/slots@0.1.0` for state. A missin
 
 The layout file lists fields in declaration order. Slot numbering starts at zero. Consecutive fixed fields share a 32-byte word when they fit. Offsets count bytes from the least significant end. Values are big-endian integers or raw 32-byte tags and byte strings. FIP-4 integers on the call wire remain little-endian. Each mapping and dynamic byte field begins a fresh word. The all-ones slot is reserved for the one-time constructor flag. Keep every existing field's type, base and offset stable. Append new fields only after comparing both layouts. A KV contract needs an explicit successor and verified state migration.
 
-For a fixed-width mapping key and parent word, compute `keccak256(encodedKey || parent)`. Unsigned integers are zero-extended, signed keys are sign-extended, and bytes4 keys are right-padded. Use the result as the parent of the next key in a nested mapping. Dynamic keys and array state are rejected. This hash is distinct from FIP-4 SHA3-256 selectors.
+For a fixed-width mapping key and parent word, compute `keccak256(encodedKey || parent)`. Unsigned integers are zero-extended, signed keys are sign-extended, and bytes4 keys are right-padded. Use the result as the parent of the next key in a nested mapping. Dynamic `string` and `bytes` mapping keys use `SHA3-256` key hashing in `--storage slots` mode, and fixed (`T[N]`) and dynamic (`T[]`) storage arrays are supported (see Section 6). This hash is distinct from FIP-4 SHA3-256 selectors.
 
 Strings and bytes use the [Solidity short and long layout](https://docs.soliditylang.org/en/latest/internals/layout_in_storage.html#bytes-and-string). At most 31 bytes go into the high end of the word, with twice the byte count at the low end. Longer values store twice the byte count plus one. Data begins at `keccak256(parent)` and spans successive words. Shrinking clears obsolete words. The FIP-4 length prefix allows 65,535 bytes per value and fuel can impose a smaller practical limit. Each touched word is metered and subject to the declared access scope.
 
@@ -95,11 +95,11 @@ Eventless receipts omit `events` and retain the exact `fort:rcpt:v2:` digest. Fo
 
 ---
 
-## 6. Forlica `v0.8.0` vs. Solidity `0.8.x` — Feature-for-Feature Comparison Matrix
+## 6. Forlica `v0.8.3` vs. Solidity `0.8.x` — Feature-for-Feature Comparison Matrix
 
-Forlica `v0.8.0` (Protocol V13) achieves full practical developer parity with Solidity `0.8.x` while strictly preserving Fortitude's deterministic integer-only Wasm execution, post-quantum cryptography, and shielded-by-default privacy invariants.
+Forlica `v0.8.3` (Protocol V13–V14) achieves full practical developer parity with Solidity `0.8.x` — including `fallback()` raw-return proxy passthrough, `msg.data` with O(1) `msg.data.length`, strict `abi.decode` trailing-byte rejection, `--storage slots` default, and `forc check-upgrade` — while strictly preserving Fortitude's deterministic integer-only Wasm execution, post-quantum cryptography, and shielded-by-default privacy invariants.
 
-| Category | Feature | Solidity `0.8.x` | Forlica `v0.8.0` (`forc`) | Status / Notes |
+| Category | Feature | Solidity `0.8.x` | Forlica `v0.8.3` (`forc`) | Status / Notes |
 |---|---|---|---|---|
 | **Arithmetic** | Checked-by-default `+`, `-`, `*`, `/`, `%`, `**`, unary `-` | Reverts (Panic `0x11`/`0x12`) | Reverts deterministically on overflow, underflow, div-by-zero | **Full parity** (scalar `8..64` & wide `128`/`256`) |
 | **Arithmetic** | `unchecked { ... }` wrapping blocks | Wraps mod `2^N`; div/mod by 0 still reverts | Wraps mod `2^N` for `+`, `-`, `*`, `**`, unary `-`, `++`, `--`; div/mod by 0 reverts | **Full parity** |
