@@ -80,6 +80,10 @@ const PT_TAG_BFT_QC: u8 = 0x08;
 const PT_TAG_BFT_TC: u8 = 0x09;
 /// Binary-packed `P2pMessage::SealedBatch` (`0x0A || postcard(SealedBatch)`).
 const PT_TAG_SEALED_BATCH: u8 = 0x0A;
+/// Binary-packed `P2pMessage::BftCompactSealedProposal` (~250 KiB for 4,096 sealed txs!).
+const PT_TAG_BFT_PROPOSAL_COMPACT: u8 = 0x0B;
+/// Binary-packed `P2pMessage::GetSealedBatches` (`0x0C || u8 count || count*32B`).
+const PT_TAG_GET_SEALED_BATCHES: u8 = 0x0C;
 
 /// Canonicalizes IPv4-mapped IPv6 and collapses IPv6 addresses to their `/64` prefix for rate-limiting/bans (`[B-M03]`).
 fn ip_bucket_key(ip: IpAddr) -> IpAddr {
@@ -2139,6 +2143,114 @@ struct BftProposalMetaWire {
     sender_sig: Vec<u8>,
 }
 
+/// Positional-codec-safe (`postcard`) receipt mirror for compact V14 sealed-batch BFT proposals
+/// (contains NO `skip_serializing_if` attributes so `postcard` round-trips losslessly).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CompactReceiptWire {
+    tx_hash: [u8; 32],
+    block_height: u64,
+    tx_index: u32,
+    success: bool,
+    status: String,
+    fuel_consumed: u64,
+    gas_paid: u128,
+    base_fee_burned: u128,
+    priority_tip: u128,
+    deployed_contract: Option<Address>,
+    output: Vec<u8>,
+    events: Vec<Vec<u8>>,
+}
+
+impl From<&crate::types::TxReceipt> for CompactReceiptWire {
+    fn from(r: &crate::types::TxReceipt) -> Self {
+        Self {
+            tx_hash: r.tx_hash,
+            block_height: r.block_height,
+            tx_index: r.tx_index,
+            success: r.success,
+            status: r.status.clone(),
+            fuel_consumed: r.fuel_consumed,
+            gas_paid: r.gas_paid,
+            base_fee_burned: r.base_fee_burned,
+            priority_tip: r.priority_tip,
+            deployed_contract: r.deployed_contract,
+            output: r.output.clone(),
+            events: r.events.clone(),
+        }
+    }
+}
+
+impl From<CompactReceiptWire> for crate::types::TxReceipt {
+    fn from(r: CompactReceiptWire) -> Self {
+        Self {
+            tx_hash: r.tx_hash,
+            block_height: r.block_height,
+            tx_index: r.tx_index,
+            success: r.success,
+            status: r.status,
+            fuel_consumed: r.fuel_consumed,
+            gas_paid: r.gas_paid,
+            base_fee_burned: r.base_fee_burned,
+            priority_tip: r.priority_tip,
+            deployed_contract: r.deployed_contract,
+            output: r.output,
+            events: r.events,
+        }
+    }
+}
+
+fn reconstruct_compact_sealed_proposal(
+    proposal_meta_json: &[u8],
+    batch_ids: &[[u8; 32]],
+    single_seal_mode: bool,
+    skeleton_block_packed: &[u8],
+    compact_receipts_postcard: &[u8],
+    batches: &[crate::prover_network::SealedBatch],
+) -> Result<crate::bft_engine::BftProposalEnvelope> {
+    ensure!(batches.len() == batch_ids.len(), "sealed batch count mismatch");
+    let meta: BftProposalMetaWire = serde_json::from_slice(proposal_meta_json)?;
+    let mut block = crate::packed::decode_archive(skeleton_block_packed)?;
+    let compact_rcpts: Vec<CompactReceiptWire> = postcard::from_bytes(compact_receipts_postcard)
+        .map_err(|e| anyhow!("invalid compact receipts postcard: {e}"))?;
+    let total_sealed_txs: usize = batches.iter().map(|sb| sb.txs.len()).sum();
+    let mut full_txs = Vec::with_capacity(total_sealed_txs + block.txs.len());
+    let mut full_wits = Vec::with_capacity(total_sealed_txs + block.witnesses.len());
+    let mut seals = Vec::with_capacity(batches.len());
+    for sb in batches {
+        for body in &sb.txs {
+            full_txs.push(body.clone());
+            full_wits.push(TxWitness::Shielded(fort_crypto::ShieldedProof {
+                version: 3,
+                stark_proof: Vec::new(),
+            }));
+        }
+        seals.push(sb.seal.clone());
+    }
+    full_txs.extend(block.txs);
+    full_wits.extend(block.witnesses);
+    block.txs = full_txs;
+    block.witnesses = full_wits;
+    block.receipts = compact_rcpts.into_iter().map(Into::into).collect();
+    if single_seal_mode && seals.len() == 1 {
+        block.batch_seal = Some(seals.remove(0));
+        block.batch_seals = Vec::new();
+    } else {
+        block.batch_seal = None;
+        block.batch_seals = seals;
+    }
+    Ok(crate::bft_engine::BftProposalEnvelope {
+        height: meta.height,
+        round: meta.round,
+        block,
+        justify_qc: meta.justify_qc,
+        justify_tc: meta.justify_tc,
+        sender: meta.sender,
+        sender_sig_alg: meta.sender_sig_alg,
+        sender_pubkey: meta.sender_pubkey,
+        sender_sig: meta.sender_sig,
+    })
+}
+
 fn push_len_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<()> {
     let n = u32::try_from(b.len()).map_err(|_| anyhow!("binary field exceeds u32"))?;
     out.extend_from_slice(&n.to_le_bytes());
@@ -2235,6 +2347,44 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
                 sender_sig: p.sender_sig.clone(),
             };
             let meta_bytes = serde_json::to_vec(&meta)?;
+            let seals = p.block.all_batch_seals().unwrap_or_default();
+            let covered: usize = seals.iter().map(|s| s.batch_size as usize).sum();
+            if !seals.is_empty() && seals.len() <= 8 && covered > 0 && covered <= p.block.txs.len() && p.block.txs.len() == p.block.witnesses.len() {
+                let single_seal_mode = p.block.batch_seal.is_some();
+                let batch_ids: Vec<[u8; 32]> = seals
+                    .iter()
+                    .map(|s| {
+                        crate::prover_network::compute_block_batch_id(
+                            p.block.header.chain_id,
+                            &s.statements_root,
+                            &s.context_hash,
+                        )
+                    })
+                    .collect();
+                let mut skel = p.block.clone();
+                skel.txs = p.block.txs[covered..].to_vec();
+                skel.witnesses = p.block.witnesses[covered..].to_vec();
+                let compact_rcpts: Vec<CompactReceiptWire> =
+                    p.block.receipts.iter().map(CompactReceiptWire::from).collect();
+                let rcpts_bytes = postcard::to_allocvec(&compact_rcpts)?;
+                skel.receipts = Vec::new();
+                skel.batch_seal = None;
+                skel.batch_seals = Vec::new();
+                let skel_packed = crate::packed::encode_archive(skel)?;
+                let mut out = Vec::with_capacity(
+                    16 + meta_bytes.len() + batch_ids.len() * 32 + skel_packed.len() + rcpts_bytes.len(),
+                );
+                out.push(PT_TAG_BFT_PROPOSAL_COMPACT);
+                out.push(batch_ids.len() as u8);
+                out.push(if single_seal_mode { 1 } else { 0 });
+                for bid in &batch_ids {
+                    out.extend_from_slice(bid);
+                }
+                push_len_bytes(&mut out, &meta_bytes)?;
+                push_len_bytes(&mut out, &skel_packed)?;
+                push_len_bytes(&mut out, &rcpts_bytes)?;
+                return Ok(out);
+            }
             let packed_block = crate::packed::encode_archive(p.block.clone())?;
             let meta_len = u32::try_from(meta_bytes.len())
                 .map_err(|_| anyhow!("BftProposal metadata exceeds u32"))?;
@@ -2243,6 +2393,41 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
             out.extend_from_slice(&meta_len.to_le_bytes());
             out.extend_from_slice(&meta_bytes);
             out.extend_from_slice(&packed_block);
+            Ok(out)
+        }
+        P2pMessage::BftCompactSealedProposal {
+            proposal_meta_json,
+            batch_ids,
+            single_seal_mode,
+            skeleton_block_packed,
+            compact_receipts_postcard,
+        } if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
+            ensure!(!batch_ids.is_empty() && batch_ids.len() <= 8, "invalid compact batch_ids count");
+            let mut out = Vec::with_capacity(
+                16 + proposal_meta_json.len()
+                    + batch_ids.len() * 32
+                    + skeleton_block_packed.len()
+                    + compact_receipts_postcard.len(),
+            );
+            out.push(PT_TAG_BFT_PROPOSAL_COMPACT);
+            out.push(batch_ids.len() as u8);
+            out.push(if *single_seal_mode { 1 } else { 0 });
+            for bid in batch_ids {
+                out.extend_from_slice(bid);
+            }
+            push_len_bytes(&mut out, proposal_meta_json)?;
+            push_len_bytes(&mut out, skeleton_block_packed)?;
+            push_len_bytes(&mut out, compact_receipts_postcard)?;
+            Ok(out)
+        }
+        P2pMessage::GetSealedBatches { batch_ids } if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
+            let cnt = batch_ids.len().min(8);
+            let mut out = Vec::with_capacity(2 + cnt * 32);
+            out.push(PT_TAG_GET_SEALED_BATCHES);
+            out.push(cnt as u8);
+            for bid in batch_ids.iter().take(cnt) {
+                out.extend_from_slice(bid);
+            }
             Ok(out)
         }
         P2pMessage::SealedBatch(sb) if (wire_caps & P2P_WIRE_CAP_BINARY_BFT_TX) != 0 => {
@@ -2491,6 +2676,48 @@ fn decode_plaintext_inner(raw: &[u8]) -> Result<P2pMessage> {
             let sb: crate::prover_network::SealedBatch = postcard::from_bytes(&raw[1..])
                 .map_err(|e| anyhow!("invalid PT_TAG_SEALED_BATCH postcard: {e}"))?;
             Ok(P2pMessage::SealedBatch(sb))
+        }
+        PT_TAG_BFT_PROPOSAL_COMPACT => {
+            ensure!(raw.len() >= 3, "truncated compact BftProposal header");
+            let count = raw[1] as usize;
+            ensure!(count >= 1 && count <= 8, "compact BftProposal batch count out of bounds");
+            let single_seal_mode = match raw[2] {
+                0 => false,
+                1 => true,
+                other => bail!("invalid compact BftProposal single_seal_mode {other}"),
+            };
+            let mut off = 3usize;
+            ensure!(raw.len() >= off + count * 32, "truncated compact BftProposal batch_ids");
+            let mut batch_ids = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut bid = [0u8; 32];
+                bid.copy_from_slice(&raw[off..off + 32]);
+                off += 32;
+                batch_ids.push(bid);
+            }
+            let proposal_meta_json = read_len_bytes(raw, &mut off)?;
+            let skeleton_block_packed = read_len_bytes(raw, &mut off)?;
+            let compact_receipts_postcard = read_len_bytes(raw, &mut off)?;
+            ensure!(off == raw.len(), "trailing bytes on PT_TAG_BFT_PROPOSAL_COMPACT");
+            Ok(P2pMessage::BftCompactSealedProposal {
+                proposal_meta_json,
+                batch_ids,
+                single_seal_mode,
+                skeleton_block_packed,
+                compact_receipts_postcard,
+            })
+        }
+        PT_TAG_GET_SEALED_BATCHES => {
+            ensure!(raw.len() >= 2, "truncated GetSealedBatches");
+            let count = raw[1] as usize;
+            ensure!(count <= 8 && raw.len() == 2 + count * 32, "invalid GetSealedBatches length");
+            let mut batch_ids = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut bid = [0u8; 32];
+                bid.copy_from_slice(&raw[2 + i * 32..2 + (i + 1) * 32]);
+                batch_ids.push(bid);
+            }
+            Ok(P2pMessage::GetSealedBatches { batch_ids })
         }
         other => bail!("unknown P2P plaintext envelope tag 0x{other:02x}"),
     }
@@ -2964,6 +3191,140 @@ async fn dispatch_inbound_message(
                         inner.tx_dedup.lock().unwrap().insert_if_new(h);
                     }
                 }
+            }
+        }
+        P2pMessage::GetSealedBatches { batch_ids } => {
+            if plane != PeerPlane::Validator {
+                return false;
+            }
+            for bid in batch_ids.into_iter().take(8) {
+                if let Some(sb) = inner.node.get_cached_sealed_batch(&bid) {
+                    let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::SealedBatch(sb)));
+                }
+            }
+        }
+        P2pMessage::BftCompactSealedProposal {
+            proposal_meta_json,
+            batch_ids,
+            single_seal_mode,
+            skeleton_block_packed,
+            compact_receipts_postcard,
+        } => {
+            if plane != PeerPlane::Validator {
+                return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
+            }
+            if batch_ids.is_empty() || batch_ids.len() > 8 {
+                return inner.penalize_peer(peer_id, remote_addr.ip(), 25);
+            }
+            let Ok(meta_peek) = serde_json::from_slice::<BftProposalMetaWire>(&proposal_meta_json) else {
+                return inner.penalize_peer(peer_id, remote_addr.ip(), 25);
+            };
+            if meta_peek.height <= inner.node.finalized_height() {
+                return false;
+            }
+            let mut missing: Vec<[u8; 32]> = Vec::new();
+            let mut found: Vec<crate::prover_network::SealedBatch> = Vec::with_capacity(batch_ids.len());
+            for bid in &batch_ids {
+                if let Some(sb) = inner.node.get_cached_sealed_batch(bid) {
+                    found.push(sb);
+                } else {
+                    missing.push(*bid);
+                }
+            }
+            let dispatch_proposal = |inner_ref: &Arc<P2pInner>, p: crate::bft_engine::BftProposalEnvelope| {
+                if p.height <= inner_ref.node.finalized_height() {
+                    return;
+                }
+                let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftProposal(p.clone())) else {
+                    return;
+                };
+                if inner_ref.bft_dedup.lock().unwrap().contains(&dedup_key) {
+                    return;
+                }
+                if p.block.header.chain_id != inner_ref.node.chain_id()
+                    || !trusted_roster.contains(&p.sender)
+                    || !p.verify_sender()
+                {
+                    return;
+                }
+                if inner_ref.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+                    let is_direct_from_proposer = peer_id == p.sender;
+                    if let Some(tx) = inner_ref.bft_in_tx.read().unwrap().clone() {
+                        let _ = tx.try_send(BftInboundMsg::Proposal(p.clone()));
+                    }
+                    let val_peers = inner_ref.stats.validator_peers_connected.load(Ordering::Relaxed);
+                    if !(is_direct_from_proposer && val_peers >= 4) {
+                        inner_ref.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
+                    }
+                }
+            };
+            if missing.is_empty() {
+                if let Ok(p) = reconstruct_compact_sealed_proposal(
+                    &proposal_meta_json,
+                    &batch_ids,
+                    single_seal_mode,
+                    &skeleton_block_packed,
+                    &compact_receipts_postcard,
+                    &found,
+                ) {
+                    dispatch_proposal(inner, p);
+                }
+            } else {
+                // Request missing SealedBatches directly from the sending peer without blocking the reader task!
+                let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::GetSealedBatches {
+                    batch_ids: missing,
+                }));
+                let inner_c = inner.clone();
+                let trusted_c = trusted_roster.clone();
+                tokio::spawn(async move {
+                    let notify = inner_c.node.sealed_batch_notify();
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+                    loop {
+                        let mut batches = Vec::with_capacity(batch_ids.len());
+                        let mut all_present = true;
+                        for bid in &batch_ids {
+                            if let Some(sb) = inner_c.node.get_cached_sealed_batch(bid) {
+                                batches.push(sb);
+                            } else {
+                                all_present = false;
+                                break;
+                            }
+                        }
+                        if all_present {
+                            if let Ok(p) = reconstruct_compact_sealed_proposal(
+                                &proposal_meta_json,
+                                &batch_ids,
+                                single_seal_mode,
+                                &skeleton_block_packed,
+                                &compact_receipts_postcard,
+                                &batches,
+                            ) {
+                                if p.height > inner_c.node.finalized_height()
+                                    && p.block.header.chain_id == inner_c.node.chain_id()
+                                    && trusted_c.contains(&p.sender)
+                                    && p.verify_sender()
+                                {
+                                    if let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftProposal(p.clone())) {
+                                        if inner_c.bft_dedup.lock().unwrap().insert_if_new(dedup_key) {
+                                            if let Some(tx) = inner_c.bft_in_tx.read().unwrap().clone() {
+                                                let _ = tx.try_send(BftInboundMsg::Proposal(p.clone()));
+                                            }
+                                            let val_peers = inner_c.stats.validator_peers_connected.load(Ordering::Relaxed);
+                                            if !(peer_id == p.sender && val_peers >= 4) {
+                                                inner_c.broadcast_msg(P2pMessage::BftProposal(p), true, Some(peer_id));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        let _ = tokio::time::timeout(Duration::from_millis(50), notify.notified()).await;
+                    }
+                });
             }
         }
         // [B-C03 / B-H08] Consensus plane messages strictly restricted to `PeerPlane::Validator`,

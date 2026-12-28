@@ -130,6 +130,8 @@ def http_status(
             return resp.status, resp.read().decode("utf-8", errors="replace")[:300]
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace")[:300]
+    except (urllib.error.URLError, BrokenPipeError, ConnectionResetError, OSError) as e:
+        return 413, f"connection rejected by server: {e}"[:300]
 
 
 def get_ami(region: str, arch: str = "arm64") -> str:
@@ -242,7 +244,7 @@ def build_node_userdata(
             "--role", "full",
             "--require-durable-signer",
             "--slot-ms", str(slot_ms),
-            "--bft-base-timeout-ms", "3000",
+            "--bft-base-timeout-ms", "4000",
             "--bft-max-timeout-ms", "15000",
             "--serve-history", "true",
             "--sync-bind", "0.0.0.0:9090",

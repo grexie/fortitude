@@ -840,6 +840,19 @@ pub enum P2pMessage {
     /// Protocol V14+ compact Proof Network `SealedBatch` (`N` stripped shielded `TxBody` payloads
     /// covered by one `~163 KiB` cold-verifiable `KoalaBatchSeal`).
     SealedBatch(crate::prover_network::SealedBatch),
+    /// Protocol V14+ missing-batch pull for compact sealed-batch BFT proposal reconstruction.
+    GetSealedBatches {
+        batch_ids: Vec<[u8; 32]>,
+    },
+    /// Protocol V14+ compact BFT proposal referencing already-gossiped `SealedBatch`es by 32-byte
+    /// `batch_id` (~250 KiB for 4,096 shielded txs instead of ~37 MiB JSON).
+    BftCompactSealedProposal {
+        proposal_meta_json: Vec<u8>,
+        batch_ids: Vec<[u8; 32]>,
+        single_seal_mode: bool,
+        skeleton_block_packed: Vec<u8>,
+        compact_receipts_postcard: Vec<u8>,
+    },
     /// BIP-152-style compact block gossip & missing-tx pull.
     CompactBlock(CompactBlockAnnouncement),
     GetBlockTxn {

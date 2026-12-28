@@ -258,6 +258,8 @@ pub struct FortNode {
     finality_tx: tokio::sync::broadcast::Sender<FinalityCertificate>,
     pending_tx_tx: tokio::sync::broadcast::Sender<[u8; 32]>,
     sealed_batches: Arc<Mutex<VecDeque<([u8; 32], crate::prover_network::SealedBatch)>>>,
+    sealed_batch_cache: Arc<Mutex<(VecDeque<[u8; 32]>, HashMap<[u8; 32], crate::prover_network::SealedBatch>)>>,
+    sealed_batch_notify: Arc<tokio::sync::Notify>,
     seen_sealed_batch_ids: Arc<Mutex<HashSet<[u8; 32]>>>,
     pending_sealed_batch_tx: tokio::sync::broadcast::Sender<crate::prover_network::SealedBatch>,
     bft_stats: Arc<std::sync::OnceLock<Arc<crate::bft_engine::BftRuntimeStats>>>,
@@ -329,7 +331,7 @@ impl FortNode {
                 }
             }
         }
-        Self {
+        let node = Self {
             config: Arc::new(config),
             provider,
             vm,
@@ -371,10 +373,41 @@ impl FortNode {
             finality_tx: tokio::sync::broadcast::channel(128).0,
             pending_tx_tx: tokio::sync::broadcast::channel(512).0,
             sealed_batches: Arc::new(Mutex::new(VecDeque::new())),
+            sealed_batch_cache: Arc::new(Mutex::new((VecDeque::new(), HashMap::new()))),
+            sealed_batch_notify: Arc::new(tokio::sync::Notify::new()),
             seen_sealed_batch_ids: Arc::new(Mutex::new(HashSet::new())),
             pending_sealed_batch_tx: tokio::sync::broadcast::channel(128).0,
             bft_stats: Arc::new(std::sync::OnceLock::new()),
+        };
+        if node.active_protocol_params(persisted_meta.height + 1).enable_multi_batch_seal() {
+            let warm_cid = node.config.chain_id as u32;
+            let _ = std::thread::Builder::new()
+                .name("v14-seal-warmup".to_string())
+                .spawn(move || {
+                    let _ = fort_crypto::canonical_koala_descriptor(
+                        warm_cid,
+                        fort_crypto::BatchTreeShape::Batch1024,
+                    );
+                    let _ = fort_crypto::canonical_koala_descriptor(
+                        warm_cid,
+                        fort_crypto::BatchTreeShape::Batch256,
+                    );
+                });
         }
+        node
+    }
+
+    /// Looks up a recently admitted `SealedBatch` by its canonical `batch_id` for compact BFT proposal reconstruction.
+    pub fn get_cached_sealed_batch(
+        &self,
+        batch_id: &[u8; 32],
+    ) -> Option<crate::prover_network::SealedBatch> {
+        self.sealed_batch_cache.lock().unwrap().1.get(batch_id).cloned()
+    }
+
+    /// Returns the async notification handle signaled whenever a new verified `SealedBatch` is cached.
+    pub fn sealed_batch_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.sealed_batch_notify.clone()
     }
 
     /// Subscribes to newly admitted cold-verified `SealedBatch`es for binary P2P broadcast.
@@ -466,16 +499,29 @@ impl FortNode {
                 false
             } else {
                 let mut q = self.sealed_batches.lock().unwrap();
-                const MAX_QUEUED_SEALED_BATCHES: usize = 64;
+                const MAX_QUEUED_SEALED_BATCHES: usize = 128;
                 if q.len() >= MAX_QUEUED_SEALED_BATCHES {
                     seen.remove(&batch_id);
                     bail!("sealed batch queue full ({MAX_QUEUED_SEALED_BATCHES} batches)");
                 }
                 q.push_back((batch_id, batch.clone()));
+                {
+                    let mut cache = self.sealed_batch_cache.lock().unwrap();
+                    if !cache.1.contains_key(&batch_id) {
+                        cache.0.push_back(batch_id);
+                        cache.1.insert(batch_id, batch.clone());
+                        while cache.0.len() > 160 {
+                            if let Some(old) = cache.0.pop_front() {
+                                cache.1.remove(&old);
+                            }
+                        }
+                    }
+                }
                 true
             }
         };
         if inserted {
+            self.sealed_batch_notify.notify_waiters();
             let _ = self.pending_sealed_batch_tx.send(batch);
         }
         Ok((batch_id, weight, inserted))
