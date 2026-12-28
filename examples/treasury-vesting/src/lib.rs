@@ -1,4 +1,13 @@
-//! FIP-101. No constructor, admin entry point or recipient supplied by a caller.
+//! FIP-101 / FIP-116 immutable genesis vesting contract.
+//! No constructor, admin entry point, or caller-supplied recipient.
+//!
+//! Supported immutable genesis `CONFIG` layouts:
+//! - Role `0` (`grexie_treasury`, 10M FORT, 10-year linear): 1225 bytes
+//!   `role(1) || genesis_ms(8) || spend_pk(32) || viewing_ek(1184)`
+//!   -> releases via `context::emit_shielded_output(..., b"FIP-101")`.
+//! - Roles `1..=4` (Fortitude Grants DAO pools: 15M / 5M / 5M / 5M FORT, 20-year linear): 42 bytes
+//!   `role(1) || genesis_ms(8) || dao_contract(32) || pool_id(1)`
+//!   -> releases atomically via `context::call_contract(dao_contract, fundPool(pool_id), due)`.
 #![no_std]
 extern crate alloc;
 
@@ -78,17 +87,25 @@ mod vesting;
 /// note-tree spam while still permitting 1ms granularity and full final settlement (`[VM-L01]`).
 const MIN_RELEASE_DUST: u128 = 1_000_000_000_000;
 
+/// Exact FIP-4 selector for `FortitudeGrantsDAO.fundPool(u8)` (`sha3_256("fundPool(u8)")[0..4]`).
+const FUND_POOL_SELECTOR: [u8; 4] = [0x8d, 0x08, 0xd7, 0x39];
+
 struct Treasury;
 impl Guest for Treasury {
     fn execute(input: Vec<u8>) -> Result<Vec<u8>, String> {
         // Genesis is the sole writer of configuration. A copy deployed by a
         // regular user has no treasury allocation or initialized state.
         let config = kv::get(vesting::CONFIG).ok_or("missing genesis configuration")?;
-        if config.len() != 1225 {
+        let is_shielded_cfg = config.len() == 1225;
+        let is_dao_feed_cfg = config.len() == 42;
+        if !is_shielded_cfg && !is_dao_feed_cfg {
             return Err("invalid vesting configuration".into());
         }
         let role = config[0];
         let cap = *vesting::CAPS.get(usize::from(role)).ok_or("invalid treasury")?;
+        if is_dao_feed_cfg && (role == 0 || config[41] != role) {
+            return Err("invalid DAO pool vesting configuration".into());
+        }
         let genesis = u64::from_le_bytes(config[1..9].try_into().unwrap());
         let paid = u128::from_le_bytes(
             kv::get(vesting::RELEASED)
@@ -115,13 +132,23 @@ impl Guest for Treasury {
                     if due < MIN_RELEASE_DUST && vested < cap {
                         return Err("release amount below minimum dust floor".into());
                     }
-                    context::emit_shielded_output(
-                        &config[41..],
-                        &config[9..41],
-                        &due.to_le_bytes(),
-                        b"FIP-101",
-                    )?;
+                    // Effects before interactions (CEI) to prevent any reentrant double-release.
                     kv::set(vesting::RELEASED, &vested.to_le_bytes());
+                    if is_shielded_cfg {
+                        context::emit_shielded_output(
+                            &config[41..],
+                            &config[9..41],
+                            &due.to_le_bytes(),
+                            b"FIP-101",
+                        )?;
+                    } else {
+                        let dao_addr = &config[9..41];
+                        let pool_id = config[41];
+                        let mut payload = Vec::with_capacity(5);
+                        payload.extend_from_slice(&FUND_POOL_SELECTOR);
+                        payload.push(pool_id);
+                        context::call_contract(dao_addr, &payload, &due.to_le_bytes())?;
+                    }
                 }
                 Ok(due.to_le_bytes().to_vec())
             }

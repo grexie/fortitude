@@ -1,23 +1,53 @@
-//! FIP-101 shared integer schedule, also compiled into the WASI component.
+//! FIP-101 / FIP-116 shared integer multi-horizon vesting schedule (Mainnet 4134 & Maranaia 4314),
+//! also compiled into the WASI vesting component.
+//!
+//! - Role `0` (`grexie_treasury`): `10,000,000 FORT` (`10%`), **10-year** linear vesting (`TERM_MS_10Y`),
+//!   sole exception retaining a 10-year horizon.
+//! - Role `1` (`ecosystem_grants`): `15,000,000 FORT` (`15%`), **20-year** linear vesting (`TERM_MS_20Y`).
+//! - Role `2` (`community_adoption`): `5,000,000 FORT` (`5%`), **20-year** linear vesting (`TERM_MS_20Y`).
+//! - Role `3` (`security_research`): `5,000,000 FORT` (`5%`), **20-year** linear vesting (`TERM_MS_20Y`).
+//! - Role `4` (`sponsored_transactions`): `5,000,000 FORT` (`5%`), **20-year** linear vesting (`TERM_MS_20Y`).
+//!
+//! Total genesis vesting principal: `40,000,000 FORT` (`4M` immediately claimable at genesis: `1M` Grexie
+//! + `3M` Fortitude Grants DAO; `36M` time-locked: `9M` Grexie over 10y + `27M` DAO over 20y).
 pub const CONFIG: &[u8] = b"fip101:v1:config";
 pub const RELEASED: &[u8] = b"fip101:v1:released";
-pub const TERM_MS: u64 = 315_360_000_000;
+/// 10 nominal 365-day years in milliseconds (`grexie_treasury`, role `0`).
+pub const TERM_MS_10Y: u64 = 315_360_000_000;
+/// 20 nominal 365-day years in milliseconds (Fortitude Grants DAO pools, roles `1..=4`).
+pub const TERM_MS_20Y: u64 = 630_720_000_000;
+/// Alias for the 10-year Grexie Development Treasury term (`TERM_MS_10Y`).
+pub const TERM_MS: u64 = TERM_MS_10Y;
 pub const FORT: u128 = 1_000_000_000_000_000_000;
-pub const CAPS: [u128; 4] = [
-    10_000_000 * FORT,
-    15_000_000 * FORT,
-    10_000_000 * FORT,
-    5_000_000 * FORT,
+pub const CAPS: [u128; 5] = [
+    10_000_000 * FORT, // 0: grexie_treasury (10%, 10y)
+    15_000_000 * FORT, // 1: ecosystem_grants (15%, 20y)
+    5_000_000 * FORT,  // 2: community_adoption (5%, 20y)
+    5_000_000 * FORT,  // 3: security_research (5%, 20y)
+    5_000_000 * FORT,  // 4: sponsored_transactions (5%, 20y)
 ];
 
+/// Returns the deterministic vesting horizon in milliseconds for `role`:
+/// - `0` (`grexie_treasury`): `TERM_MS_10Y` (10 years)
+/// - `1..=4` (Fortitude Grants DAO pools): `TERM_MS_20Y` (20 years)
+pub const fn term_ms(role: u8) -> Option<u64> {
+    match role {
+        0 => Some(TERM_MS_10Y),
+        1..=4 => Some(TERM_MS_20Y),
+        _ => None,
+    }
+}
+
 /// Cumulative entitlement at the consensus timestamp. The largest numerator
-/// is 13.5M * 10^18 * TERM_MS, below u128::MAX. No per-call rounding drift.
+/// is `13.5M * 10^18 * TERM_MS_20Y = 8.51472e36`, well below `u128::MAX` (~3.40e38).
+/// No per-call rounding drift.
 pub fn vested(role: u8, genesis_ms: u64, block_ms: u64) -> Option<u128> {
     let cap = *CAPS.get(usize::from(role))?;
+    let term = term_ms(role)?;
     if block_ms < genesis_ms {
         return Some(0);
     }
-    let elapsed = (block_ms - genesis_ms).min(TERM_MS);
+    let elapsed = (block_ms - genesis_ms).min(term);
     let initial = cap / 10;
-    Some(initial + (cap - initial) * u128::from(elapsed) / u128::from(TERM_MS))
+    Some(initial + (cap - initial) * u128::from(elapsed) / u128::from(term))
 }

@@ -188,6 +188,8 @@ pub struct VmExecutionResult {
     pub write_batch: Option<StateWriteBatch>,
     /// Total shielded payout value emitted by the contract on success (deducted from contract balance).
     pub emitted_value_total: u128,
+    /// Total prefunded principal forwarded atomically from an immutable `FIP-101` vesting contract (`FIP-116`).
+    pub vesting_forwarded_total: u128,
     /// Total shielded `attached_value` accepted into `FIP-115` custody during this call (`v0.7.0`).
     pub custody_accepted_amount: u128,
     /// Total native FORT permanently burned via `FIP-115` Mode A `burn-custody`/`burn-from-bucket` (`v0.7.0`).
@@ -1148,6 +1150,7 @@ impl FortVm {
                         events: vec![],
                         write_batch: None,
                         emitted_value_total: 0,
+                        vesting_forwarded_total: 0,
                         custody_accepted_amount: 0,
                         custody_burned: 0,
                         mode_b_custody_burned: 0,
@@ -1182,6 +1185,7 @@ impl FortVm {
                         events: vec![],
                         write_batch: None,
                         emitted_value_total: 0,
+                        vesting_forwarded_total: 0,
                         custody_accepted_amount: 0,
                         custody_burned: 0,
                         mode_b_custody_burned: 0,
@@ -1204,6 +1208,7 @@ impl FortVm {
                         events: vec![],
                         write_batch: None,
                         emitted_value_total: 0,
+                        vesting_forwarded_total: 0,
                         custody_accepted_amount: 0,
                         custody_burned: 0,
                         mode_b_custody_burned: 0,
@@ -1222,6 +1227,7 @@ impl FortVm {
                     fuel_consumed: fuel_consumed - refund,
                     write_batch: Some(commit.batch),
                     emitted_value_total: commit.emitted_value_total,
+                    vesting_forwarded_total: commit.vesting_forwarded_total,
                     custody_accepted_amount: commit.custody_accepted_amount,
                     custody_burned: commit.custody_burned,
                     mode_b_custody_burned: commit.mode_b_custody_burned,
@@ -1245,6 +1251,7 @@ impl FortVm {
                     events: vec![],
                     write_batch: None,
                     emitted_value_total: 0,
+                    vesting_forwarded_total: 0,
                     custody_accepted_amount: 0,
                     custody_burned: 0,
                     mode_b_custody_burned: 0,
@@ -1287,6 +1294,7 @@ impl FortVm {
                     events: vec![],
                     write_batch: None,
                     emitted_value_total: 0,
+                    vesting_forwarded_total: 0,
                     custody_accepted_amount: 0,
                     custody_burned: 0,
                     mode_b_custody_burned: 0,

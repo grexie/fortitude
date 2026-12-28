@@ -147,26 +147,90 @@ mod tests {
         dup.community_adoption = dup.grexie_treasury.clone();
         assert!(verify_koala_treasury_manifest(&serde_json::to_string(&dup).unwrap()).is_err());
 
-        // Wrong chain ID must fail closed
+        // Wrong chain ID must fail closed for legacy mainnet-only helper
         assert!(vesting_genesis(4314, 1_900_000_000_000, fake_wasm, hash).is_err());
+
+        // 5. Updated FIP-101/FIP-116 5-pool multi-horizon vesting applies to BOTH Mainnet (4134) & Maranaia (4314)
+        let grexie = MainnetTreasury::GrexieTreasury.recipient().unwrap();
+        for cid in [MAINNET_CHAIN_ID, MARANAIA_CHAIN_ID] {
+            let dao_addr = dao_treasury_address_for_chain(cid);
+            let dao_batch = vesting_genesis_dao_v2(
+                cid,
+                1_900_000_000_000,
+                fake_wasm,
+                hash,
+                &grexie,
+                dao_addr,
+            )
+            .expect("5-pool DAO vesting genesis must succeed on 4134 & 4314");
+            assert_eq!(dao_batch.accounts.len(), 5);
+            let total_genesis: u128 = dao_batch.accounts.values().map(|a| a.balance).sum();
+            assert_eq!(total_genesis, 40_000_000 * crate::vesting::FORT);
+        }
+        assert!(vesting_genesis_dao_v2(
+            4080,
+            1_900_000_000_000,
+            fake_wasm,
+            hash,
+            &grexie,
+            dao_treasury_address_for_chain(MAINNET_CHAIN_ID)
+        )
+        .is_err());
+        // Verify exact 10-year Grexie vs 20-year DAO multi-horizon curve
+        use crate::vesting::{vested, FORT, TERM_MS_10Y, TERM_MS_20Y};
+        let g = 1_900_000_000_000u64;
+        assert_eq!(vested(0, g, g).unwrap(), 1_000_000 * FORT);
+        assert_eq!(vested(0, g, g + TERM_MS_10Y / 2).unwrap(), 5_500_000 * FORT);
+        assert_eq!(vested(0, g, g + TERM_MS_10Y).unwrap(), 10_000_000 * FORT);
+        let dao_at = |t: u64| -> u128 { (1u8..=4).map(|r| vested(r, g, t).unwrap()).sum() };
+        assert_eq!(dao_at(g), 3_000_000 * FORT);
+        assert_eq!(dao_at(g + TERM_MS_20Y / 4), 9_750_000 * FORT); // Year 5
+        assert_eq!(dao_at(g + TERM_MS_20Y / 2), 16_500_000 * FORT); // Year 10
+        assert_eq!(dao_at(g + TERM_MS_20Y), 30_000_000 * FORT); // Year 20
     }
 }
 
 pub const MAINNET_CHAIN_ID: u64 = 4134;
+pub const MARANAIA_CHAIN_ID: u64 = 4314;
 
-/// Mainnet draft only. Produce a fresh genesis batch, never a startup migration.
-/// The caller checks this component against the approved genesis code digest.
-/// Normal transaction dispatch cannot initialize or reconfigure a treasury.
+/// Returns `true` iff `chain_id` uses the active `60% / 30% (20y DAO) / 10% (10y Grexie)`
+/// monetary policy (`Mainnet 4134` and `Maranaia Testnet 4314`).
+pub const fn is_monetary_policy_chain(chain_id: u64) -> bool {
+    chain_id == MAINNET_CHAIN_ID || chain_id == MARANAIA_CHAIN_ID
+}
+
+/// Deterministic Maranaia Testnet (`Chain 4314`) `FIP-101` / `FIP-116` vesting genesis timestamp
+/// (`2026-12-28T19:00:00Z` UTC in milliseconds). Overridable via `FORT_VESTING_GENESIS_MS`.
+pub const DEFAULT_MARANAIA_VESTING_GENESIS_MS: u64 = 1_798_484_400_000;
+
+/// Deterministic chain-scoped `FIP-101` immutable genesis vesting contract address for role `index` (`0..=4`):
+/// - `0`: `grexie_treasury` (`10M`, 10-year linear)
+/// - `1`: `ecosystem_grants` (`15M`, 20-year linear -> Fortitude Grants DAO Pool 1)
+/// - `2`: `community_adoption` (`5M`, 20-year linear -> Fortitude Grants DAO Pool 2)
+/// - `3`: `security_research` (`5M`, 20-year linear -> Fortitude Grants DAO Pool 3)
+/// - `4`: `sponsored_transactions` (`5M`, 20-year linear -> Fortitude Grants DAO Pool 4)
+pub fn vesting_contract_address_for_chain(chain_id: u64, index: u8) -> fort_crypto::Address {
+    let prefix = format!("fort:{chain_id}:fip101:vesting:v1:");
+    fort_crypto::Address(sha3_256(&[prefix.as_bytes(), &[index]].concat()))
+}
+
+/// Deterministic chain-scoped `FIP-116` Fortitude Grants DAO contract address.
+pub fn dao_treasury_address_for_chain(chain_id: u64) -> fort_crypto::Address {
+    let prefix = format!("fort:{chain_id}:fip116:dao:v1:");
+    fort_crypto::Address(sha3_256(prefix.as_bytes()))
+}
+
+/// Mainnet (`4134`) legacy 4-role vesting genesis helper retained for existing `v0.7`–`v0.8.3` test fixtures.
 pub fn vesting_genesis(
     chain_id: u64,
     genesis_ms: u64,
     component: &[u8],
     expected_code_hash: [u8; 32],
 ) -> Result<crate::StateWriteBatch> {
-    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS};
+    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS_20Y};
     use MainnetTreasury::*;
     ensure!(chain_id == MAINNET_CHAIN_ID, "vesting genesis belongs to Fortitude production 4134");
-    ensure!(genesis_ms.checked_add(TERM_MS).is_some(), "invalid genesis time");
+    ensure!(genesis_ms.checked_add(TERM_MS_20Y).is_some(), "invalid genesis time");
     ensure!(component.starts_with(b"\0asm") && sha3_256(component) == expected_code_hash,
         "wrong genesis vesting component");
     let mut batch = crate::StateWriteBatch::default();
@@ -192,8 +256,74 @@ pub fn vesting_genesis(
     Ok(batch)
 }
 
+/// Updated `FIP-101` / `FIP-116` 5-contract multi-horizon genesis batch for **Mainnet (`4134`)**
+/// and **Maranaia Testnet (`4314`)**:
+/// - `0`: Grexie Development Treasury (`10M`, **10-year** linear vesting -> pinned Grexie `forts2:`)
+/// - `1`: Ecosystem Development (`15M`, **20-year** linear vesting -> Fortitude Grants DAO Pool `1`)
+/// - `2`: Community Adoption (`5M`, **20-year** linear vesting -> Fortitude Grants DAO Pool `2`)
+/// - `3`: Security Audits, Research & Bug Bounties (`5M`, **20-year** linear vesting -> DAO Pool `3`)
+/// - `4`: Sponsored Transaction Pool (`5M`, **20-year** linear vesting -> DAO Pool `4`)
+pub fn vesting_genesis_dao_v2(
+    chain_id: u64,
+    genesis_ms: u64,
+    component: &[u8],
+    expected_code_hash: [u8; 32],
+    grexie_recipient: &ShieldedPaymentAddress,
+    dao_contract: fort_crypto::Address,
+) -> Result<crate::StateWriteBatch> {
+    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS_20Y};
+    ensure!(
+        is_monetary_policy_chain(chain_id),
+        "FIP-101/116 multi-horizon vesting applies to Mainnet (4134) and Maranaia Testnet (4314)"
+    );
+    ensure!(genesis_ms.checked_add(TERM_MS_20Y).is_some(), "invalid genesis time");
+    ensure!(
+        component.starts_with(b"\0asm") && sha3_256(component) == expected_code_hash,
+        "wrong genesis vesting component"
+    );
+    grexie_recipient
+        .validate_koala_spend_pk()
+        .context("grexie_treasury recipient must have canonical KoalaBear spend_pk")?;
+    ensure!(dao_contract != fort_crypto::Address::ZERO, "zero DAO treasury contract address");
+
+    let mut batch = crate::StateWriteBatch::default();
+    batch.code.insert(expected_code_hash, component.to_vec());
+    for (i, &cap) in CAPS.iter().enumerate() {
+        let address = vesting_contract_address_for_chain(chain_id, i as u8);
+        let config = if i == 0 {
+            let mut c = vec![0u8];
+            c.extend_from_slice(&genesis_ms.to_le_bytes());
+            c.extend_from_slice(&grexie_recipient.spend_pk);
+            c.extend_from_slice(&grexie_recipient.viewing_ek);
+            ensure!(c.len() == 1225, "invalid grexie treasury config length");
+            c
+        } else {
+            // DAO vesting feed config: role(1) || genesis_ms(8) || dao_contract(32) || pool_id(1)
+            let mut c = Vec::with_capacity(42);
+            c.push(i as u8);
+            c.extend_from_slice(&genesis_ms.to_le_bytes());
+            c.extend_from_slice(dao_contract.as_bytes());
+            c.push(i as u8);
+            c
+        };
+        batch.accounts.insert(
+            address,
+            crate::Account {
+                balance: cap,
+                code_hash: Some(expected_code_hash),
+                ..Default::default()
+            },
+        );
+        batch.storage.insert((address, CONFIG.to_vec()), Some(config));
+        batch
+            .storage
+            .insert((address, RELEASED.to_vec()), Some(0u128.to_le_bytes().to_vec()));
+    }
+    Ok(batch)
+}
+
 pub fn vesting_contract_address(index: u8) -> fort_crypto::Address {
-    fort_crypto::Address(sha3_256(&[b"fort:4134:fip101:vesting:v1:".as_slice(), &[index]].concat()))
+    vesting_contract_address_for_chain(MAINNET_CHAIN_ID, index)
 }
 
 /// Public KoalaBear `forts2:` treasury record produced by `fort treasury-ceremony` (`v0.7.0`, `FIP-101`).

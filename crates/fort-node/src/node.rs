@@ -311,6 +311,9 @@ pub struct FortNode {
     pending_bft_blocks: Arc<RwLock<HashMap<u64, Block>>>,
     bft_stats: Arc<std::sync::OnceLock<Arc<crate::bft_engine::BftRuntimeStats>>>,
     recent_block_timings: Arc<Mutex<VecDeque<serde_json::Value>>>,
+    /// Grace window (ms) during which a verified BFT/HTTP quorum observation keeps `/readyz`
+    /// and WebSocket streams healthy between idle heartbeat blocks.
+    quorum_freshness_window_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl FortNode {
@@ -429,6 +432,7 @@ impl FortNode {
             pending_bft_blocks: Arc::new(RwLock::new(HashMap::new())),
             bft_stats: Arc::new(std::sync::OnceLock::new()),
             recent_block_timings: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
+            quorum_freshness_window_ms: Arc::new(std::sync::atomic::AtomicU64::new(150_000)),
         };
         let warmup_v14 = std::env::var("FORT_V14_SEAL_WARMUP")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -846,7 +850,7 @@ impl FortNode {
         prev_meta: &ChainMeta,
         base_fee_burned: u128,
         priority_tips_paid: u128,
-        vesting_releases: [u128; 4],
+        vesting_releases: [u128; 5],
         contract_burned: u128,
         custody_credit: u128,
         custody_debit: u128,
@@ -1088,13 +1092,27 @@ impl FortNode {
         }
     }
 
+    /// Sets the quorum observation freshness window used by `/readyz` and WebSocket head streams.
+    /// Clamped to at least 45 seconds so transient P2P jitter or idle heartbeat intervals never
+    /// spuriously flap `/readyz` to 503.
+    pub fn set_quorum_freshness_window(&self, window: Duration) {
+        let ms = (window.as_millis() as u64).max(45_000);
+        self.quorum_freshness_window_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Readiness is local routing state, independent of the block production rate (`[NEW-O1]`):
-    /// allows a 45s quorum observation grace window and up to 2 newly finalized blocks in flight
-    /// so transient P2P jitter or concurrent block commits never flap `/readyz` to 503.
+    /// allows a configurable quorum observation grace window (default 150s, >= 2x idle heartbeat
+    /// interval + 30s) and up to 2 newly finalized blocks in flight so transient P2P jitter,
+    /// idle heartbeat spacing, or concurrent block commits never flap `/readyz` to 503.
     fn observed_tip(&self) -> Option<(u64, StateRoots)> {
         let h = self.history.read().unwrap();
         let (when, height, hash, roots) = h.quorum_observation.as_ref()?;
-        let fresh_enough = when.elapsed() < std::time::Duration::from_secs(45);
+        let window_ms = self
+            .quorum_freshness_window_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(45_000);
+        let fresh_enough = when.elapsed() < std::time::Duration::from_millis(window_ms);
         let tip_aligned = (*height == h.latest_height
             && *height == h.finalized_height
             && *hash == h.last_block_hash
@@ -2681,18 +2699,26 @@ impl FortNode {
             let provider_c = self.provider.clone();
             let exec_roots = exec_out.roots;
             let rcpts_c = exec_out.receipts.clone();
+            let enable_auto_drain = active_params.enable_multi_batch_seal();
+            let blk_height = block.header.height;
             let seals_owned: Vec<fort_crypto::KoalaBatchSeal> =
                 attached_seals.iter().map(|s| (*s).clone()).collect();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 use rayon::prelude::*;
-                let final_roots = if !verified_seals_for_staging.is_empty() {
-                    let effective_verified =
-                        paid_seal_weights(&verified_seals_for_staging, &rcpts_c);
-                    let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
-                        seals_owned.iter().collect();
-                    let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
-                    let (_, sbatch) =
-                        pne.stage_verified_seals_batch(&effective_verified, &seal_refs)?;
+                let effective_verified = if !verified_seals_for_staging.is_empty() {
+                    paid_seal_weights(&verified_seals_for_staging, &rcpts_c)
+                } else {
+                    Vec::new()
+                };
+                let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
+                    seals_owned.iter().collect();
+                let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
+                let final_roots = if let Some(sbatch) = pne.stage_block_seals_and_epoch_rollover(
+                    blk_height,
+                    enable_auto_drain,
+                    &effective_verified,
+                    &seal_refs,
+                )? {
                     for (k, v) in sbatch.storage {
                         batch.storage.insert(k, v);
                     }
@@ -2706,7 +2732,7 @@ impl FortNode {
                 Ok((final_roots, batch, rroot))
             })
             .await
-            .map_err(|e| anyhow!("validate_block_proposal root worker panicked: {e}"))??
+            .map_err(|e| anyhow!("apply_verified_block root worker panicked: {e}"))??
         };
         if final_roots.state_root != block.header.state_root
             || final_roots.accounts_root != block.header.accounts_root
@@ -3247,6 +3273,119 @@ impl FortNode {
         let roots = self.provider.commit_batch(batch)?;
         self.history.write().unwrap().cached_checkpoint = None;
         Ok((note, before_len, roots))
+    }
+
+    /// Deterministically installs the `FIP-101` / `FIP-116` monetary policy genesis contracts
+    /// (Mainnet `4134` and Maranaia Testnet `4314`) at height `0`:
+    /// - 5 immutable vesting contracts (`[10M/10y Grexie, 15M/20y Ecosystem, 5M/20y Community,
+    ///   5M/20y Security, 5M/20y Sponsored Transactions]`, totaling `40,000,000 FORT`), and
+    /// - The deterministic `FortitudeGrantsDAO` contract at `dao_treasury_address_for_chain(chain_id)`,
+    ///   pre-initialized at height `0` with `initial_authority_tag` as the bootstrap grant authority.
+    pub async fn install_monetary_policy_genesis(
+        &self,
+        genesis_ms: u64,
+        vesting_wasm: &[u8],
+        grants_dao_wasm: &[u8],
+        initial_authority_tag: [u8; 32],
+    ) -> Result<(Address, [Address; 5], StateRoots)> {
+        let chain_id = self.config.chain_id;
+        anyhow::ensure!(
+            fort_state::treasury::is_monetary_policy_chain(chain_id),
+            "install_monetary_policy_genesis only applies to Mainnet (4134) and Maranaia (4314)"
+        );
+        anyhow::ensure!(
+            initial_authority_tag != [0u8; 32],
+            "initial_authority_tag must be non-zero"
+        );
+        let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(chain_id);
+        let vesting_addrs = [
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 0),
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 1),
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 2),
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 3),
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 4),
+        ];
+        if self.provider.get_account(&dao_addr)?.is_some() {
+            let roots = self.provider.state_roots()?;
+            return Ok((dao_addr, vesting_addrs, roots));
+        }
+
+        let active_proto = self.active_protocol_params(0).protocol_version;
+        let active_vm = self.vm.for_protocol(active_proto);
+        let prep_vest = active_vm.prepare_contract(vesting_wasm)?;
+        let prep_dao = active_vm.prepare_contract(grants_dao_wasm)?;
+        let grexie_recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient()?;
+
+        let mut batch = fort_state::treasury::vesting_genesis_dao_v2(
+            chain_id,
+            genesis_ms,
+            &prep_vest.component_bytes,
+            prep_vest.code_hash,
+            &grexie_recipient,
+            dao_addr,
+        )?;
+        batch
+            .code
+            .insert(prep_dao.code_hash, prep_dao.component_bytes.clone());
+        batch.accounts.insert(
+            dao_addr,
+            Account {
+                balance: 0,
+                code_hash: Some(prep_dao.code_hash),
+                ..Default::default()
+            },
+        );
+        self.provider.commit_batch(batch)?;
+
+        // Deterministically initialize FortitudeGrantsDAO at height 0 (zero front-run window):
+        // votingPeriodMs = 7d, timelockMs = 3d, quorumBps = 1500 (15%), approvalBps = 5500 (55%)
+        let mut init_payload = Vec::with_capacity(4 + 8 + 8 + 8 + 2 + 2);
+        init_payload.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+        init_payload.extend_from_slice(&chain_id.to_le_bytes());
+        init_payload.extend_from_slice(&(7 * 86_400_000u64).to_le_bytes());
+        init_payload.extend_from_slice(&(3 * 86_400_000u64).to_le_bytes());
+        init_payload.extend_from_slice(&1500u16.to_le_bytes());
+        init_payload.extend_from_slice(&5500u16.to_le_bytes());
+
+        let init_ctx = fort_vm::ChainCallContext {
+            block_height: 0,
+            block_timestamp: genesis_ms,
+            tx_hash: fort_crypto::sha3_256(
+                format!("fort:{chain_id}:fip116:dao:init:v1:").as_bytes(),
+            ),
+            caller_tag: initial_authority_tag,
+            contract_address: dao_addr,
+            attached_value_commitment: [0u8; 32],
+            disclosed_value: None,
+            has_mode_b_deposit: false,
+        };
+        let snap = fort_state::StateSnapshot::from_provider(self.provider.clone());
+        let init_res = active_vm
+            .execute_contract(
+                prep_dao.code_hash,
+                &prep_dao.component_bytes,
+                init_ctx,
+                init_payload,
+                2_000_000,
+                snap,
+                fort_state::AccessScope::Unrestricted,
+                0,
+            )
+            .await?;
+        match init_res.status {
+            fort_vm::VmStatus::Success(_) => {
+                if let Some(init_batch) = init_res.write_batch {
+                    self.provider.commit_batch(init_batch)?;
+                }
+            }
+            other => {
+                anyhow::bail!("genesis FortitudeGrantsDAO init failed: {other:?}");
+            }
+        }
+
+        let roots = self.provider.state_roots()?;
+        self.history.write().unwrap().cached_checkpoint = None;
+        Ok((dao_addr, vesting_addrs, roots))
     }
 
     /// Deterministically derives the `index`-th bulk genesis shielded account `(ShieldedNote, master_seed, commitment)`
@@ -6202,7 +6341,7 @@ impl FortNode {
                 active_params.max_block_gas
             );
         }
-        let mut staged_seal_batch: Option<fort_state::StateWriteBatch> = None;
+        let mut verified_seals_for_staging: Vec<([u8; 32], u64)> = Vec::new();
         let mut covered_shielded_count: usize = 0;
         let attached_seals = block.all_batch_seals()?;
         if !attached_seals.is_empty() {
@@ -6231,8 +6370,7 @@ impl FortNode {
                 active_params.enable_multi_batch_seal(),
                 active_params.effective_max_batch_seals(),
             )?;
-            let (_, sbatch) = pne.stage_verified_seals_batch(&verified_seals, &attached_seals)?;
-            staged_seal_batch = Some(sbatch);
+            verified_seals_for_staging = verified_seals;
             covered_shielded_count = if active_params.enable_multi_batch_seal() {
                 covered
             } else {
@@ -6295,7 +6433,18 @@ impl FortNode {
         )
         .await?;
 
-        let final_roots = if let Some(sbatch) = staged_seal_batch.take() {
+        let effective_verified = if !verified_seals_for_staging.is_empty() {
+            paid_seal_weights(&verified_seals_for_staging, &out.receipts)
+        } else {
+            Vec::new()
+        };
+        let pne = crate::prover_network::ProverNetworkEngine::new(provider.clone());
+        let final_roots = if let Some(sbatch) = pne.stage_block_seals_and_epoch_rollover(
+            block.header.height,
+            active_params.enable_multi_batch_seal(),
+            &effective_verified,
+            &attached_seals,
+        )? {
             for (k, v) in sbatch.storage {
                 batch.storage.insert(k, v);
             }

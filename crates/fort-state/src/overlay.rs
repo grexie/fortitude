@@ -405,6 +405,8 @@ pub struct TxOverlay {
     emitted_value_total: u128,
     /// Legacy non-custody emissions from `root_contract` only (excludes child FIP-115 custody emissions — `[HIGH-03]`).
     legacy_root_emitted_total: u128,
+    /// Total value forwarded directly from an immutable `FIP-101` vesting contract to a `FIP-116` DAO contract.
+    vesting_forwarded_total: u128,
     emit_seq: u32,
     storage_writes: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     emitted_notes: Vec<([u8; 32], EncryptedNote)>,
@@ -440,6 +442,7 @@ pub struct TxOverlay {
 pub struct TxOverlayCheckpoint {
     emitted_value_total: u128,
     legacy_root_emitted_total: u128,
+    vesting_forwarded_total: u128,
     emit_seq: u32,
     storage_writes: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     emitted_notes_len: usize,
@@ -461,6 +464,8 @@ pub struct TxOverlayCheckpoint {
 pub struct TxOverlayCommit {
     pub batch: StateWriteBatch,
     pub emitted_value_total: u128,
+    /// Total principal forwarded atomically from an immutable `FIP-101` vesting contract into `FIP-115` custody (`FIP-116`).
+    pub vesting_forwarded_total: u128,
     pub custody_accepted_amount: u128,
     /// Mode A explicit custody burn (debited from Mode A `total_contract_custody` and added to `total_contract_burned`).
     pub custody_burned: u128,
@@ -491,6 +496,7 @@ impl TxOverlay {
             payout_budget,
             emitted_value_total: 0,
             legacy_root_emitted_total: 0,
+            vesting_forwarded_total: 0,
             emit_seq: 0,
             storage_writes: BTreeMap::new(),
             emitted_notes: Vec::new(),
@@ -604,13 +610,34 @@ impl TxOverlay {
         self.target_exclusive = save.target_exclusive;
     }
 
-    /// Debits `value` from the current contract's Mode A `free_balance` prior to forwarding it
-    /// to a callee via V13 `call-contract` (rolled back atomically if the callee reverts or fails
-    /// to call `accept-custody()`).
+    /// Debits `value` from the current contract's Mode A `free_balance` (or from an immutable
+    /// `FIP-101` vesting contract's prefunded `payout_budget`) prior to forwarding it to a callee
+    /// via V13 `call-contract` (rolled back atomically if the callee reverts or fails to call `accept-custody()`).
     pub fn debit_for_forward(&mut self, value: u128) -> Result<()> {
         ensure!(!self.read_only, "static-call: value forwarding forbidden in read-only context");
-        self.ensure_custody_allowed(true)?;
         ensure!(value > 0, "forwarded custody value must be > 0");
+        if is_fip101_vesting_contract(&self.contract) {
+            ensure!(
+                !self.in_cloned_init && self.is_top_level_frame && self.target_exclusive,
+                "FIP-101 vesting cross-contract release requires top-level exclusive execution"
+            );
+            let next_spent = self
+                .emitted_value_total
+                .checked_add(self.vesting_forwarded_total)
+                .and_then(|s| s.checked_add(value))
+                .ok_or_else(|| anyhow::anyhow!("vesting forward value overflow"))?;
+            ensure!(
+                next_spent <= self.payout_budget,
+                "insufficient vesting balance for DAO forward: requested {next_spent}, budget {}",
+                self.payout_budget
+            );
+            self.vesting_forwarded_total = self
+                .vesting_forwarded_total
+                .checked_add(value)
+                .ok_or_else(|| anyhow::anyhow!("vesting_forwarded_total overflow"))?;
+            return Ok(());
+        }
+        self.ensure_custody_allowed(true)?;
         let cs = self.load_custody_state_mut()?;
         let free = cs.free_balance()?;
         ensure!(
@@ -630,6 +657,7 @@ impl TxOverlay {
         TxOverlayCheckpoint {
             emitted_value_total: self.emitted_value_total,
             legacy_root_emitted_total: self.legacy_root_emitted_total,
+            vesting_forwarded_total: self.vesting_forwarded_total,
             emit_seq: self.emit_seq,
             storage_writes: self.storage_writes.clone(),
             emitted_notes_len: self.emitted_notes.len(),
@@ -653,6 +681,7 @@ impl TxOverlay {
     pub fn rollback(&mut self, cp: TxOverlayCheckpoint) {
         self.emitted_value_total = cp.emitted_value_total;
         self.legacy_root_emitted_total = cp.legacy_root_emitted_total;
+        self.vesting_forwarded_total = cp.vesting_forwarded_total;
         self.emit_seq = cp.emit_seq;
         self.storage_writes = cp.storage_writes;
         self.emitted_notes.truncate(cp.emitted_notes_len);
@@ -803,7 +832,8 @@ impl TxOverlay {
         if !self.is_top_level_frame {
             return 0;
         }
-        self.payout_budget.saturating_sub(self.emitted_value_total)
+        self.payout_budget
+            .saturating_sub(self.emitted_value_total.saturating_add(self.vesting_forwarded_total))
     }
 
     pub fn can_emit_value(&self, value: u128) -> bool {
@@ -822,7 +852,8 @@ impl TxOverlay {
             return false;
         }
         self.emitted_value_total
-            .checked_add(value)
+            .checked_add(self.vesting_forwarded_total)
+            .and_then(|s| s.checked_add(value))
             .is_some_and(|total| total <= self.payout_budget)
     }
 
@@ -1752,9 +1783,12 @@ impl TxOverlay {
             .emitted_value_total
             .checked_add(value)
             .ok_or_else(|| anyhow::anyhow!("shielded payout value overflow"))?;
-        if next_total > self.payout_budget {
+        let next_combined = next_total
+            .checked_add(self.vesting_forwarded_total)
+            .ok_or_else(|| anyhow::anyhow!("shielded payout combined overflow"))?;
+        if next_combined > self.payout_budget {
             bail!(
-                "insufficient contract balance for shielded payout: requested {next_total}, budget {}",
+                "insufficient contract balance for shielded payout: requested {next_combined}, budget {}",
                 self.payout_budget
             );
         }
@@ -1798,6 +1832,7 @@ impl TxOverlay {
         TxOverlayCommit {
             batch,
             emitted_value_total: self.emitted_value_total,
+            vesting_forwarded_total: self.vesting_forwarded_total,
             custody_accepted_amount: self.top_level_custody_accepted_amount,
             custody_burned: self.custody_burned,
             mode_b_custody_burned: self.mode_b_custody_burned,

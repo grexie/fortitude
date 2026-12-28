@@ -54,6 +54,7 @@ fn make_v13_cluster(n: usize) -> (Vec<FortNode>, Vec<BftEngine>, Vec<Arc<BftRunt
                 max_round_timeout: Duration::from_millis(800),
                 max_clock_drift_ms: 15_000,
                 produce_empty_blocks: true,
+                empty_block_interval: None,
             },
             stats.clone(),
         )

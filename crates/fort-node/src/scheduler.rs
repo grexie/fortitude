@@ -403,7 +403,7 @@ pub struct BlockExecutionOutput {
     pub max_wave_width: usize,
     pub gas_by_target: BTreeMap<Address, u64>,
     /// Per-treasury `FIP-101` vesting releases settled in this block (`[grexie, ecosystem, community, security]`).
-    pub vesting_releases: [u128; 4],
+    pub vesting_releases: [u128; 5],
     /// Cumulative native FORT permanently burned via `FIP-115` `burn-custody`/`burn-from-bucket` in this block.
     pub total_contract_burned: u128,
     /// Aggregate native FORT accepted into `FIP-115` contract custody in this block.
@@ -1642,7 +1642,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     parallel_waves: 1,
                     max_wave_width: n,
                     gas_by_target: BTreeMap::new(),
-                    vesting_releases: [0u128; 4],
+                    vesting_releases: [0u128; 5],
                     total_contract_burned: 0,
                     total_custody_credit: 0,
                     total_custody_debit: 0,
@@ -1883,10 +1883,13 @@ pub async fn execute_block_staged_with_seals_and_hashes(
 
     // Stage 4: Preview exact resulting Merkle roots WITHOUT committing yet (`[P0-03]`)!
     let mut batch = overlay.into_batch();
-    let mut vesting_releases = [0u128; 4];
-    if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
-        for role_idx in 0..4usize {
-            let v_addr = fort_state::treasury::vesting_contract_address(role_idx as u8);
+    let mut vesting_releases = [0u128; 5];
+    if fort_state::treasury::is_monetary_policy_chain(chain_id) {
+        for role_idx in 0..5usize {
+            let v_addr = fort_state::treasury::vesting_contract_address_for_chain(
+                chain_id,
+                role_idx as u8,
+            );
             if let Some(next_acct) = batch.accounts.get(&v_addr) {
                 let prev_balance = provider
                     .get_account(&v_addr)?
@@ -2798,7 +2801,9 @@ async fn execute_shielded_tx(
                             updated.balance = final_bal;
                             accts_to_update.push((c_addr, updated));
                         }
-                        let lhs = sum_prev.and_then(|s| s.checked_add(res.custody_accepted_amount));
+                        let lhs = sum_prev
+                            .and_then(|s| s.checked_add(res.custody_accepted_amount))
+                            .and_then(|s| s.checked_add(res.vesting_forwarded_total));
                         let rhs = sum_final
                             .and_then(|s| s.checked_add(res.emitted_value_total))
                             .and_then(|v| v.checked_add(res.custody_burned));
@@ -2808,6 +2813,27 @@ async fn execute_shielded_tx(
                                 total_fuel,
                             )
                             .into();
+                        }
+                        if res.vesting_forwarded_total > 0 {
+                            if !is_vesting_target
+                                || contract_acct.balance
+                                    < res
+                                        .vesting_forwarded_total
+                                        .saturating_add(res.emitted_value_total)
+                            {
+                                return failed_sponsored_or_shielded(
+                                    "FIP-101 vesting cross-contract release conservation violated"
+                                        .into(),
+                                    total_fuel,
+                                )
+                                .into();
+                            }
+                            let mut updated_vesting = contract_acct;
+                            updated_vesting.balance = updated_vesting
+                                .balance
+                                .saturating_sub(res.vesting_forwarded_total)
+                                .saturating_sub(res.emitted_value_total);
+                            batch.accounts.insert(contract_addr, updated_vesting);
                         }
                         for (c_addr, updated) in accts_to_update {
                             batch.accounts.insert(c_addr, updated);
@@ -2829,12 +2855,12 @@ async fn execute_shielded_tx(
                     let custody_credit = if !is_vesting {
                         res.custody_accepted_amount
                     } else {
-                        0
+                        res.vesting_forwarded_total
                     };
                     let custody_debit = if !is_vesting {
                         res.emitted_value_total.saturating_add(res.custody_burned)
                     } else {
-                        0
+                        res.custody_burned
                     };
                     let (gas_paid, burned, tip) = if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
                         let computed_base = if fixed_resource_fees {

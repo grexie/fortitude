@@ -1195,21 +1195,23 @@ fn r14_a13_pinned_committee_profile_caps_churn_handover_and_light_client() {
     assert_eq!(active_after_stall, c1_root, "stalled handover MUST keep prior committee unambiguous");
 }
 
-/// FIP-101 uses millisecond timestamps for each of the four contracts.
+/// FIP-101 / FIP-116 uses millisecond timestamps with multi-horizon vesting:
+/// 10-year linear for Grexie (`index 0`) and 20-year linear for all 4 Fortitude Grants DAO pools (`1..=4`).
 #[test]
 fn r14_a14_timestamp_vesting_and_pinned_beneficiary() {
-    use fort_state::vesting::{CAPS, TERM_MS, vested};
-    assert_eq!(vested(4,0,0),None);
-    for (index,cap) in CAPS.into_iter().enumerate() {
-        let at=|t|vested(index as u8,1_000,t).unwrap();
-        assert_eq!(at(999),0);
-        assert_eq!(at(1_000),cap/10);
-        assert_eq!(at(1_001),cap/10+(cap-cap/10)/u128::from(TERM_MS));
-        assert!(at(1_001)>at(1_000));
-        assert_eq!(at(1_000+TERM_MS/2),cap*55/100);
-        assert!(at(999+TERM_MS)<cap);
-        assert_eq!(at(1_000+TERM_MS),cap);
-        assert_eq!(at(u64::MAX),cap);
+    use fort_state::vesting::{term_ms, vested, CAPS};
+    assert_eq!(vested(5, 0, 0), None);
+    for (index, cap) in CAPS.into_iter().enumerate() {
+        let term = term_ms(index as u8).unwrap();
+        let at = |t| vested(index as u8, 1_000, t).unwrap();
+        assert_eq!(at(999), 0);
+        assert_eq!(at(1_000), cap / 10);
+        assert_eq!(at(1_001), cap / 10 + (cap - cap / 10) / u128::from(term));
+        assert!(at(1_001) > at(1_000));
+        assert_eq!(at(1_000 + term / 2), cap * 55 / 100);
+        assert!(at(999 + term) < cap);
+        assert_eq!(at(1_000 + term), cap);
+        assert_eq!(at(u64::MAX), cap);
     }
     let recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient().unwrap();
     let expected_display = "fort1g4cksmed4xdl9hlzegpa7c5ns6lwq2cw7qtqe8mcdxytlg8r5nystpsduq";

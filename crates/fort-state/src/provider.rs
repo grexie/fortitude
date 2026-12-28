@@ -180,6 +180,8 @@ pub struct SupplyState {
     pub community_adoption_emitted: u128,
     pub grexie_treasury_emitted: u128,
     pub security_research_emitted: u128,
+    #[serde(default)]
+    pub sponsored_transactions_emitted: u128,
     pub total_base_fee_burned: u128,
     #[serde(default)]
     pub total_contract_burned: u128,
@@ -192,8 +194,14 @@ pub struct SupplyState {
 }
 
 impl SupplyState {
-    /// Canonical `FIP-104` `supply_root = SHA3-256("fort:supply:v1:" || canonical_le_encode)`.
+    /// Canonical `FIP-104` `supply_root`:
+    /// - Preserves `fort:supply:v1:` bit-for-bit whenever `sponsored_transactions_emitted == 0`
+    ///   (existing Chain `4314` V11–V14 block replay compatibility).
+    /// - Uses `fort:supply:v2:` over all 15 `u128` fields once `sponsored_transactions_emitted > 0`.
     pub fn supply_root(&self) -> [u8; 32] {
+        if self.sponsored_transactions_emitted > 0 {
+            return self.supply_root_v2();
+        }
         let mut buf = Vec::with_capacity(15 + 14 * 16);
         buf.extend_from_slice(b"fort:supply:v1:");
         for v in [
@@ -204,6 +212,32 @@ impl SupplyState {
             self.community_adoption_emitted,
             self.grexie_treasury_emitted,
             self.security_research_emitted,
+            self.total_base_fee_burned,
+            self.total_contract_burned,
+            self.total_contract_custody,
+            self.total_priority_tips_paid,
+            self.legacy_v5_frozen_public_tips,
+            self.total_emitted,
+            self.issued_net_of_burns,
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        sha3_256(&buf)
+    }
+
+    /// Explicit `FIP-104` v2 `supply_root = SHA3-256("fort:supply:v2:" || canonical_le_encode_15)`.
+    pub fn supply_root_v2(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(15 + 15 * 16);
+        buf.extend_from_slice(b"fort:supply:v2:");
+        for v in [
+            self.genesis_initial_minted,
+            self.validator_rewards_emitted,
+            self.validator_pending_liabilities,
+            self.ecosystem_grants_emitted,
+            self.community_adoption_emitted,
+            self.grexie_treasury_emitted,
+            self.security_research_emitted,
+            self.sponsored_transactions_emitted,
             self.total_base_fee_burned,
             self.total_contract_burned,
             self.total_contract_custody,

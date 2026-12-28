@@ -1,5 +1,10 @@
 /target
 /examples/*/target
+/apps/*/solid-app/target
+/apps/*/web/node_modules
+/apps/*/web/dist
+/apps/*/solid-app/supervisor.solid
+/apps/*/solid-app/grants.solid
 /dist
 *.sqlite
 *.sqlite-wal

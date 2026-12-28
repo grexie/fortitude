@@ -1235,7 +1235,7 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
                 disclosed_value: None,
                 has_mode_b_deposit: false,
                 fee: 0,
-                caller_tag: [0x11; 32],
+                caller_tag: [0u8; 32],
                 target_contract: Some(target),
                 deploy_salt: None,
                 payload: vec![1, 2, 3, 4],
@@ -1350,19 +1350,21 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
     );
     assert_eq!(sup["invariants_ok"], true);
 
-    // 5. FIP-101 + FIP-104 Rule 4: vesting releases increment role emitted counter WITHOUT increasing total_emitted!
+    // 5. FIP-101 + FIP-104 Rule 4: vesting releases enter total_emitted only as they vest and release!
     let base_snap = SupplySnapshot::genesis_baseline(fort_state::treasury::MAINNET_CHAIN_ID);
+    assert_eq!(base_snap.total_emitted, 0);
     let released_amt = 1_000_000 * fort_state::vesting::FORT;
     let next_snap = base_snap
         .apply_block_transition_with_releases(
             fort_state::treasury::MAINNET_CHAIN_ID,
             CALL,
             0,
-            [released_amt, 0, 0, 0],
+            [released_amt, 0, 0, 0, 0],
         )
         .unwrap();
     assert_eq!(next_snap.grexie_treasury_emitted, released_amt);
-    assert_eq!(next_snap.total_emitted, base_snap.total_emitted);
+    assert_eq!(next_snap.total_emitted, released_amt);
+    assert_eq!(next_snap.issued_net_of_burns, released_amt - CALL);
     assert_eq!(next_snap.total_base_fee_burned, CALL);
     next_snap.verify_invariants().unwrap();
 

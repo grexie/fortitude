@@ -1,0 +1,415 @@
+{
+  "contract": "FortitudeGrantsDAO",
+  "format": "forlica-slots-v1",
+  "protocol": 7,
+  "storage": [
+    {
+      "name": "chainId",
+      "offset": 0,
+      "slot": 0,
+      "ty": "u64"
+    },
+    {
+      "name": "grantAuthority",
+      "offset": 0,
+      "slot": 1,
+      "ty": "tag32"
+    },
+    {
+      "name": "bootstrapMode",
+      "offset": 0,
+      "slot": 2,
+      "ty": "bool"
+    },
+    {
+      "name": "votingPeriodMs",
+      "offset": 1,
+      "slot": 2,
+      "ty": "u64"
+    },
+    {
+      "name": "timelockMs",
+      "offset": 9,
+      "slot": 2,
+      "ty": "u64"
+    },
+    {
+      "name": "quorumBps",
+      "offset": 17,
+      "slot": 2,
+      "ty": "u16"
+    },
+    {
+      "name": "approvalBps",
+      "offset": 19,
+      "slot": 2,
+      "ty": "u16"
+    },
+    {
+      "name": "totalActiveVotingPower",
+      "offset": 0,
+      "slot": 3,
+      "ty": "uint128"
+    },
+    {
+      "name": "poolAvailable",
+      "offset": 0,
+      "slot": 4,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "poolAllocated",
+      "offset": 0,
+      "slot": 5,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "poolClaimed",
+      "offset": 0,
+      "slot": 6,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "poolQuarterlyCap",
+      "offset": 0,
+      "slot": 7,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "poolQuarterIndex",
+      "offset": 0,
+      "slot": 8,
+      "ty": "mapping(u8=>u64)"
+    },
+    {
+      "name": "poolQuarterSpent",
+      "offset": 0,
+      "slot": 9,
+      "ty": "mapping(u8=>uint128)"
+    },
+    {
+      "name": "participantCount",
+      "offset": 0,
+      "slot": 10,
+      "ty": "u64"
+    },
+    {
+      "name": "_participantAt",
+      "offset": 0,
+      "slot": 11,
+      "ty": "mapping(u64=>tag32)"
+    },
+    {
+      "name": "isRegistered",
+      "offset": 0,
+      "slot": 12,
+      "ty": "mapping(tag32=>bool)"
+    },
+    {
+      "name": "_partHandle",
+      "offset": 0,
+      "slot": 13,
+      "ty": "mapping(tag32=>string)"
+    },
+    {
+      "name": "_partProfileUri",
+      "offset": 0,
+      "slot": 14,
+      "ty": "mapping(tag32=>string)"
+    },
+    {
+      "name": "_partSpendPk",
+      "offset": 0,
+      "slot": 15,
+      "ty": "mapping(tag32=>bytes32)"
+    },
+    {
+      "name": "_partViewingEk",
+      "offset": 0,
+      "slot": 16,
+      "ty": "mapping(tag32=>bytes)"
+    },
+    {
+      "name": "_partChecksum",
+      "offset": 0,
+      "slot": 17,
+      "ty": "mapping(tag32=>bytes4)"
+    },
+    {
+      "name": "_partRegisteredAt",
+      "offset": 0,
+      "slot": 18,
+      "ty": "mapping(tag32=>u64)"
+    },
+    {
+      "name": "_partDisplayAddr",
+      "offset": 0,
+      "slot": 19,
+      "ty": "mapping(tag32=>bytes32)"
+    },
+    {
+      "name": "tagByDisplayAddr",
+      "offset": 0,
+      "slot": 20,
+      "ty": "mapping(bytes32=>tag32)"
+    },
+    {
+      "name": "repValidatorBps",
+      "offset": 0,
+      "slot": 21,
+      "ty": "mapping(tag32=>u16)"
+    },
+    {
+      "name": "repStorageUnits",
+      "offset": 0,
+      "slot": 22,
+      "ty": "mapping(tag32=>u64)"
+    },
+    {
+      "name": "repGranteeBps",
+      "offset": 0,
+      "slot": 23,
+      "ty": "mapping(tag32=>u16)"
+    },
+    {
+      "name": "repReviewerBps",
+      "offset": 0,
+      "slot": 24,
+      "ty": "mapping(tag32=>u16)"
+    },
+    {
+      "name": "repUpdatedAt",
+      "offset": 0,
+      "slot": 25,
+      "ty": "mapping(tag32=>u64)"
+    },
+    {
+      "name": "repFraudSlashed",
+      "offset": 0,
+      "slot": 26,
+      "ty": "mapping(tag32=>bool)"
+    },
+    {
+      "name": "_trackedPower",
+      "offset": 0,
+      "slot": 27,
+      "ty": "mapping(tag32=>uint128)"
+    },
+    {
+      "name": "proposalCount",
+      "offset": 0,
+      "slot": 28,
+      "ty": "u64"
+    },
+    {
+      "name": "_propPool",
+      "offset": 0,
+      "slot": 29,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_propStatus",
+      "offset": 0,
+      "slot": 30,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_propApplicant",
+      "offset": 0,
+      "slot": 31,
+      "ty": "mapping(u64=>tag32)"
+    },
+    {
+      "name": "_propRecipient",
+      "offset": 0,
+      "slot": 32,
+      "ty": "mapping(u64=>tag32)"
+    },
+    {
+      "name": "_propTitle",
+      "offset": 0,
+      "slot": 33,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_propSpecUri",
+      "offset": 0,
+      "slot": 34,
+      "ty": "mapping(u64=>string)"
+    },
+    {
+      "name": "_propSpecHash",
+      "offset": 0,
+      "slot": 35,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_propRequested",
+      "offset": 0,
+      "slot": 36,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_propClaimed",
+      "offset": 0,
+      "slot": 37,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_propUpfrontBps",
+      "offset": 0,
+      "slot": 38,
+      "ty": "mapping(u64=>u16)"
+    },
+    {
+      "name": "_propCliffMs",
+      "offset": 0,
+      "slot": 39,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_propVestingMs",
+      "offset": 0,
+      "slot": 40,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_propMilestones",
+      "offset": 0,
+      "slot": 41,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_propApprovedMilestones",
+      "offset": 0,
+      "slot": 42,
+      "ty": "mapping(u64=>u8)"
+    },
+    {
+      "name": "_propCreatedAt",
+      "offset": 0,
+      "slot": 43,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_propVotingEndsAt",
+      "offset": 0,
+      "slot": 44,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_propTimelockEta",
+      "offset": 0,
+      "slot": 45,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_propVestingStartAt",
+      "offset": 0,
+      "slot": 46,
+      "ty": "mapping(u64=>u64)"
+    },
+    {
+      "name": "_propYes",
+      "offset": 0,
+      "slot": 47,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_propNo",
+      "offset": 0,
+      "slot": 48,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_propAbstain",
+      "offset": 0,
+      "slot": 49,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_propVeto",
+      "offset": 0,
+      "slot": 50,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_propVoterCount",
+      "offset": 0,
+      "slot": 51,
+      "ty": "mapping(u64=>u32)"
+    },
+    {
+      "name": "voteOf",
+      "offset": 0,
+      "slot": 52,
+      "ty": "mapping(u64=>mapping(tag32=>u8))"
+    },
+    {
+      "name": "vetoedBy",
+      "offset": 0,
+      "slot": 53,
+      "ty": "mapping(u64=>mapping(tag32=>bool))"
+    },
+    {
+      "name": "_propSponsoredContract",
+      "offset": 0,
+      "slot": 54,
+      "ty": "mapping(u64=>bytes32)"
+    },
+    {
+      "name": "_propMaxFeePerTx",
+      "offset": 0,
+      "slot": 55,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_propMaxSpendPerEpoch",
+      "offset": 0,
+      "slot": 56,
+      "ty": "mapping(u64=>uint128)"
+    },
+    {
+      "name": "_scActive",
+      "offset": 0,
+      "slot": 57,
+      "ty": "mapping(bytes32=>bool)"
+    },
+    {
+      "name": "_scProposalId",
+      "offset": 0,
+      "slot": 58,
+      "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "_scApproved",
+      "offset": 0,
+      "slot": 59,
+      "ty": "mapping(bytes32=>uint128)"
+    },
+    {
+      "name": "_scSpent",
+      "offset": 0,
+      "slot": 60,
+      "ty": "mapping(bytes32=>uint128)"
+    },
+    {
+      "name": "_scMaxFeePerTx",
+      "offset": 0,
+      "slot": 61,
+      "ty": "mapping(bytes32=>uint128)"
+    },
+    {
+      "name": "_scMaxSpendPerEpoch",
+      "offset": 0,
+      "slot": 62,
+      "ty": "mapping(bytes32=>uint128)"
+    },
+    {
+      "name": "_scExpiresAt",
+      "offset": 0,
+      "slot": 63,
+      "ty": "mapping(bytes32=>u64)"
+    }
+  ]
+}

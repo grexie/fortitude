@@ -62,6 +62,14 @@ pub struct BftEngineConfig {
     pub max_clock_drift_ms: u64,
     /// When `false`, only proposes when mempool or evidence pool is non-empty (default `true` for liveness).
     pub produce_empty_blocks: bool,
+    /// Minimum idle interval between consecutive empty heartbeat blocks when mempool/evidence/pipeline
+    /// have no pending user work.
+    /// - `None`: produce empty blocks at normal `slot_interval` whenever `produce_empty_blocks == true`
+    ///   (preserves legacy fast-slot test behavior), or never produce idle empty blocks when `false`.
+    /// - `Some(d)`: propose immediately (within `slot_interval`, down to 20ms) whenever a transaction,
+    ///   sealed batch, equivocation evidence, or uncommitted tx block needs finalization; otherwise
+    ///   wait `d` (e.g., 60s) between empty heartbeat blocks and hold the view-change timer idle.
+    pub empty_block_interval: Option<Duration>,
 }
 
 impl Default for BftEngineConfig {
@@ -72,6 +80,7 @@ impl Default for BftEngineConfig {
             max_round_timeout: Duration::from_millis(12_000),
             max_clock_drift_ms: 15_000,
             produce_empty_blocks: true,
+            empty_block_interval: None,
         }
     }
 }
@@ -466,6 +475,11 @@ impl BftEngine {
     #[cfg(test)]
     pub(crate) fn expire_round_timer_for_test(&mut self) {
         self.round_started_at = Instant::now() - self.current_round_timeout() - Duration::from_millis(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_height_timer_for_test(&mut self, delta: Duration) {
+        self.height_started_at = Instant::now() - delta;
     }
 
     /// Computes exponential round timeout: `min(base * 2^round, max_round_timeout)`.
@@ -1240,6 +1254,48 @@ impl BftEngine {
             }
         }
 
+        // Compute whether user/consensus work or an idle heartbeat is due for `(self.height, self.round)`.
+        // In Chained HotStuff (V14), committing a non-empty block at the tail of `pending_chain`
+        // requires one confirming child block (`needs_chained_confirm_block`); once its child enters
+        // `pending_chain` (leaving an empty tail block), the chain goes cleanly idle until either new
+        // user transactions arrive or `empty_block_interval` elapses.
+        let needs_chained_confirm_block = self.pending_chain.back().is_some_and(|p| {
+            p.commit_qc.is_none()
+                && (!p.staged.block.txs.is_empty()
+                    || !p.staged.block.equivocation_evidence.is_empty()
+                    || p.height == 1)
+        });
+        let has_uncommitted_work = self.pending_chain.iter().any(|p| {
+            p.commit_qc.is_none()
+                && (!p.staged.block.txs.is_empty()
+                    || !p.staged.block.equivocation_evidence.is_empty()
+                    || p.height == 1)
+        });
+        let has_propose_work = self.node.mempool_len() > 0
+            || self.node.sealed_batch_queue_len() > 0
+            || !self.evidence_pool.is_empty()
+            || needs_chained_confirm_block
+            || self.high_qc_for_height.is_some()
+            || self.lock_state.locked_block_hash.is_some()
+            || self.round > 0
+            || self.height == 1;
+        let has_timeout_work = has_propose_work
+            || has_uncommitted_work
+            || self.proposed_in_round
+            || self.voted_prepare
+            || self.voted_precommit
+            || self.voted_commit
+            || self.voted_timeout
+            || !self.pool.timeouts.is_empty();
+        let heartbeat_due = if self.config.produce_empty_blocks {
+            match self.config.empty_block_interval {
+                None => true,
+                Some(interval) => self.height_started_at.elapsed() >= interval,
+            }
+        } else {
+            false
+        };
+
         // Check if we are the deterministic proposer for `(self.height, self.round)`
         let expected_proposer = deterministic_proposer(&committee, self.height, self.round);
         let i_am_leader = expected_proposer == Some(self.node.validator_address());
@@ -1248,11 +1304,10 @@ impl BftEngine {
             && !self.proposed_in_round
             && (!chained || self.pending_chain.len() < MAX_CHAINED_PIPELINE_DEPTH)
         {
-            let has_pending_tx_block = self
-                .pending_chain
-                .iter()
-                .any(|p| !p.staged.block.txs.is_empty());
-            let effective_slot = if self.node.sealed_batch_queue_len() > 0 || has_pending_tx_block {
+            let effective_slot = if self.node.mempool_len() > 0
+                || self.node.sealed_batch_queue_len() > 0
+                || needs_chained_confirm_block
+            {
                 self.config.slot_interval.min(Duration::from_millis(20))
             } else {
                 self.config.slot_interval
@@ -1260,13 +1315,9 @@ impl BftEngine {
             let slot_elapsed = self.height_started_at.elapsed() >= effective_slot
                 || self.height == 1
                 || self.round > 0;
-            let has_work = self.config.produce_empty_blocks
-                || self.node.mempool_len() > 0
-                || self.node.sealed_batch_queue_len() > 0
-                || !self.evidence_pool.is_empty()
-                || !self.pending_chain.is_empty();
+            let should_propose = has_propose_work || heartbeat_due;
 
-            if slot_elapsed && has_work {
+            if slot_elapsed && should_propose {
                 // N = 1 zero-hop fast-path (`1`-of-`1` QC from Block 1!)
                 if committee.len() == 1 {
                     let parent_qc_hash = self.node.expected_parent_qc_hash(self.height);
@@ -1399,8 +1450,14 @@ impl BftEngine {
             }
         }
 
-        // Check exponential round timeout & periodic Timeout/TC/QC re-broadcast for partition recovery (`[A-H02]`)
-        if committee.len() > 1 {
+        // Check exponential round timeout & periodic Timeout/TC/QC re-broadcast for partition recovery (`[A-H02]`).
+        // When idle (awaiting user work or the next `empty_block_interval` heartbeat), hold the round
+        // timeout clock fresh so idle clusters produce zero spurious view-changes while still granting
+        // the leader a full `current_round_timeout()` once work or a heartbeat becomes due.
+        let timeout_armed = has_timeout_work || heartbeat_due;
+        if !timeout_armed {
+            self.round_started_at = Instant::now();
+        } else if committee.len() > 1 {
             let timeout = self.current_round_timeout();
             if !self.voted_timeout && self.round_started_at.elapsed() >= timeout {
                 self.emit_timeout_vote(&mut out)?;
@@ -3525,6 +3582,203 @@ mod tests {
                     nodes[i].get_block(h).unwrap().header.block_hash(),
                     ref_blk.header.block_hash(),
                     "fork after crash-restart at height {h}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bft_chained_v14_idle_heartbeat_suppresses_empty_blocks_and_spurious_view_changes() {
+        let kps: Vec<PqKeypair> = (0..4)
+            .map(|_| PqKeypair::generate(SigAlg::MlDsa65).unwrap())
+            .collect();
+        let mut roster: Vec<Address> = kps.iter().map(|k| k.address()).collect();
+        roster.sort();
+
+        let mut nodes = Vec::new();
+        let mut engines = Vec::new();
+        for kp in &kps {
+            let mut cfg = NodeConfig::devnet_default().unwrap();
+            cfg.validator_key = kp.clone();
+            cfg.trusted_validators = roster.clone();
+            cfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
+            cfg.slot_interval = Duration::from_millis(0);
+            let n = FortNode::new(
+                cfg,
+                Arc::new(MemoryStateProvider::new()),
+                FortVm::with_v13_defaults().unwrap(),
+            );
+            let bcfg = BftEngineConfig {
+                slot_interval: Duration::from_millis(0),
+                base_round_timeout: Duration::from_secs(30),
+                max_round_timeout: Duration::from_secs(60),
+                produce_empty_blocks: true,
+                empty_block_interval: Some(Duration::from_secs(60)),
+                ..Default::default()
+            };
+            let eng = BftEngine::new(n.clone(), bcfg, Arc::new(BftRuntimeStats::default())).unwrap();
+            assert!(eng.is_chained_hotstuff_active());
+            nodes.push(n);
+            engines.push(eng);
+        }
+
+        async fn pump_all(
+            nodes: &[FortNode],
+            engines: &mut [BftEngine],
+            online: &[bool; 4],
+            initial: Vec<(usize, Vec<BftOutboundMsg>)>,
+        ) {
+            let mut q: VecDeque<(usize, BftOutboundMsg)> = VecDeque::new();
+            for (src, msgs) in initial {
+                for m in msgs {
+                    q.push_back((src, m));
+                }
+            }
+            while let Some((src, msg)) = q.pop_front() {
+                if !online[src] {
+                    continue;
+                }
+                if let BftOutboundMsg::NeedBlock { height } = msg {
+                    if let Some(blk) = (0..4).find_map(|i| {
+                        if online[i] {
+                            nodes[i].get_block(height).or_else(|| nodes[i].get_pending_bft_block(height))
+                        } else {
+                            None
+                        }
+                    }) {
+                        for mm in engines[src]
+                            .on_message(BftInboundMsg::SyncedBlock(blk))
+                            .await
+                            .unwrap()
+                        {
+                            q.push_back((src, mm));
+                        }
+                    }
+                    continue;
+                }
+                let inbound = match msg {
+                    BftOutboundMsg::Proposal(p) => BftInboundMsg::Proposal(p),
+                    BftOutboundMsg::Vote(v) => BftInboundMsg::Vote(v),
+                    BftOutboundMsg::Qc(qc) => BftInboundMsg::Qc(qc),
+                    BftOutboundMsg::TimeoutCert(tc) => BftInboundMsg::TimeoutCert(tc),
+                    BftOutboundMsg::Equivocation(e) => BftInboundMsg::Equivocation(e),
+                    BftOutboundMsg::NeedBlock { .. } => unreachable!(),
+                };
+                for dst in 0..4 {
+                    if dst != src && online[dst] {
+                        for mm in engines[dst].on_message(inbound.clone()).await.unwrap() {
+                            q.push_back((dst, mm));
+                        }
+                    }
+                }
+            }
+        }
+
+        let all_online = [true; 4];
+
+        // 1. Bootstrap Block 1 + confirming child Block 2 -> commits Block 1 immediately,
+        //    leaving empty Block 2 in `pending_chain` and advancing all engines to height 3.
+        for _ in 0..16 {
+            let mut batch = Vec::new();
+            for i in 0..4 {
+                batch.push((i, engines[i].tick().await.unwrap()));
+            }
+            pump_all(&nodes, &mut engines, &all_online, batch).await;
+            tokio::task::yield_now().await;
+            if nodes.iter().all(|n| n.latest_height() == 1)
+                && engines.iter().all(|e| e.height() == 3)
+            {
+                break;
+            }
+        }
+        assert!(nodes.iter().all(|n| n.latest_height() == 1));
+        assert!(engines.iter().all(|e| e.height() == 3));
+
+        // 2. While idle (< 60s empty_block_interval), even after expiring the round timer repeatedly,
+        //    MUST produce ZERO empty blocks and ZERO spurious view-changes / Timeout votes!
+        for _ in 0..5 {
+            for i in 0..4 {
+                engines[i].expire_round_timer_for_test();
+                let msgs = engines[i].tick().await.unwrap();
+                assert!(
+                    msgs.is_empty(),
+                    "idle validator {i} emitted unexpected BFT messages before 60s heartbeat: {}",
+                    msgs.len()
+                );
+            }
+        }
+        assert!(nodes.iter().all(|n| n.latest_height() == 1), "no empty block while idle");
+        assert!(
+            engines.iter().all(|e| e.stats().snapshot().2 == 0),
+            "zero spurious view-changes while idle"
+        );
+
+        // 3. Advance height timer past 60s empty_block_interval -> exactly ONE heartbeat block
+        //    (height 3) proposes and commits height 2, with ZERO view-changes, then goes quiet!
+        for i in 0..4 {
+            engines[i].backdate_height_timer_for_test(Duration::from_secs(61));
+        }
+        for _ in 0..12 {
+            let mut batch = Vec::new();
+            for i in 0..4 {
+                batch.push((i, engines[i].tick().await.unwrap()));
+            }
+            pump_all(&nodes, &mut engines, &all_online, batch).await;
+            tokio::task::yield_now().await;
+            if nodes.iter().all(|n| n.latest_height() == 2)
+                && engines.iter().all(|e| e.height() == 4)
+            {
+                break;
+            }
+        }
+        assert!(nodes.iter().all(|n| n.latest_height() == 2), "heartbeat must commit height 2");
+        assert!(engines.iter().all(|e| e.height() == 4), "heartbeat must advance only 1 height");
+        assert!(
+            engines.iter().all(|e| e.stats().snapshot().2 == 0),
+            "healthy heartbeat must have zero view-changes"
+        );
+        // Confirm cluster returns cleanly to idle right after the heartbeat
+        for i in 0..4 {
+            engines[i].expire_round_timer_for_test();
+            assert!(
+                engines[i].tick().await.unwrap().is_empty(),
+                "validator {i} must return to idle immediately after single heartbeat"
+            );
+        }
+
+        // 4. Verify dead-leader view-change STILL recovers cleanly once the next 60s heartbeat is due!
+        let next_leader = deterministic_proposer(&roster, 4, 0).unwrap();
+        let dead_idx = (0..4).find(|&i| nodes[i].validator_address() == next_leader).unwrap();
+        let mut online = [true; 4];
+        online[dead_idx] = false;
+
+        for i in 0..4 {
+            if online[i] {
+                engines[i].backdate_height_timer_for_test(Duration::from_secs(61));
+            }
+        }
+        for step in 0..16 {
+            let mut batch = Vec::new();
+            for i in 0..4 {
+                if online[i] {
+                    if step == 1 {
+                        engines[i].expire_round_timer_for_test();
+                    }
+                    batch.push((i, engines[i].tick().await.unwrap()));
+                }
+            }
+            pump_all(&nodes, &mut engines, &online, batch).await;
+            tokio::task::yield_now().await;
+            if (0..4).filter(|&i| online[i]).all(|i| nodes[i].latest_height() == 3) {
+                break;
+            }
+        }
+        for i in 0..4 {
+            if online[i] {
+                assert_eq!(
+                    nodes[i].latest_height(),
+                    3,
+                    "surviving validator {i} must view-change past dead heartbeat leader and commit height 3"
                 );
             }
         }

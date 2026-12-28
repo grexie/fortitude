@@ -1,0 +1,98 @@
+import { describe, expect, it } from "vitest";
+import { sha3_256 } from "@noble/hashes/sha3";
+import {
+  ONE_FORT,
+  computeClaimableAt,
+  computeVestedAt,
+  concatBytes,
+  fip4SelectorHex,
+  formatFort,
+  parseAndValidateForts2,
+  parseFortToWei,
+  toBase64Url,
+} from "./fip4";
+
+describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
+  it("matches exact forc selectors for FortitudeGrantsDAO.for", () => {
+    expect(fip4SelectorHex("init(u64,u64,u64,u16,u16)")).toBe("0x00000000");
+    expect(fip4SelectorHex("fundPool(u8)")).toBe("0x8d08d739");
+    expect(
+      fip4SelectorHex("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)")
+    ).toBe("0x851df4ef");
+    expect(fip4SelectorHex("tagByDisplayAddr(bytes32)")).toBe("0x3e653716");
+    expect(fip4SelectorHex("setReputation(tag32,u16,u64,u16)")).toBe("0x5f9edaee");
+    expect(
+      fip4SelectorHex(
+        "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)"
+      )
+    ).toBe("0xa53fad65");
+    expect(fip4SelectorHex("castVote(u64,u8)")).toBe("0x181cef6b");
+    expect(fip4SelectorHex("queueProposal(u64)")).toBe("0xc69d8495");
+    expect(fip4SelectorHex("vetoProposal(u64)")).toBe("0x43c264a0");
+    expect(fip4SelectorHex("finalizeAndAward(u64)")).toBe("0x9aa2f97c");
+    expect(fip4SelectorHex("authorityAwardGrant(u64)")).toBe("0x3cda9d8a");
+    expect(fip4SelectorHex("approveMilestone(u64)")).toBe("0x27c22b2a");
+    expect(fip4SelectorHex("claimableGrant(u64)")).toBe("0x96684dc9");
+    expect(fip4SelectorHex("claimGrantVested(u64)")).toBe("0xe5484703");
+    expect(fip4SelectorHex("getSponsoredContract(bytes32)")).toBe("0x13daa511");
+    expect(fip4SelectorHex("getProposalSponsorship(u64)")).toBe("0xd26f57ef");
+  });
+
+  it("validates canonical KoalaBear forts2: addresses and rejects corrupted checksums", () => {
+    const spendPk = new Uint8Array(32);
+    spendPk[0] = 42; // < KOALABEAR_PRIME
+    const viewingEk = new Uint8Array(1184);
+    viewingEk[0] = 7;
+    const pub = concatBytes(spendPk, viewingEk);
+    const csum = sha3_256(concatBytes(new TextEncoder().encode("fort:forts2:v1:"), pub)).slice(0, 4);
+    const forts2 = `forts2:${toBase64Url(concatBytes(pub, csum))}`;
+
+    const parsed = parseAndValidateForts2(forts2);
+    expect(parsed.spendPk.length).toBe(32);
+    expect(parsed.viewingEk.length).toBe(1184);
+    expect(parsed.displayId.startsWith("fort1")).toBe(true);
+
+    // Tampered checksum must throw
+    const badCsum = new Uint8Array(csum);
+    badCsum[0] ^= 0xff;
+    const badForts2 = `forts2:${toBase64Url(concatBytes(pub, badCsum))}`;
+    expect(() => parseAndValidateForts2(badForts2)).toThrow(/checksum/i);
+  });
+
+  it("computes exact integer per-grant vesting matching FortitudeGrantsDAO.for", () => {
+    const DAY = 86_400_000;
+    const base = {
+      totalAmount: 10_000n * ONE_FORT,
+      upfrontBps: 2000, // 20% = 2,000 FORT
+      startTimeMs: 1_000_000,
+      cliffDurationMs: 30 * DAY,
+      vestingDurationMs: 180 * DAY,
+      milestoneCount: 2,
+      approvedMilestones: 0,
+      claimedAmount: 0n,
+    };
+    // At start: 20% upfront unlocked
+    expect(computeVestedAt(base, 1_000_000)).toBe(2_000n * ONE_FORT);
+    // At midpoint without milestone 1 approved: capped at upfront (2,000)
+    expect(computeClaimableAt({ ...base, claimedAmount: 2_000n * ONE_FORT }, 1_000_000 + 120 * DAY)).toBe(0n);
+    // Once milestone 1 (1/2) approved: capped at 5,000 total -> 3,000 newly claimable!
+    expect(
+      computeClaimableAt(
+        { ...base, approvedMilestones: 1, claimedAmount: 2_000n * ONE_FORT },
+        1_000_000 + 120 * DAY
+      )
+    ).toBe(3_000n * ONE_FORT);
+    // Fully vested + all milestones approved
+    expect(
+      computeClaimableAt(
+        { ...base, approvedMilestones: 2, claimedAmount: 5_000n * ONE_FORT },
+        1_000_000 + 215 * DAY
+      )
+    ).toBe(5_000n * ONE_FORT);
+  });
+
+  it("formats and parses FORT units cleanly", () => {
+    expect(parseFortToWei("1250.5")).toBe(1250n * ONE_FORT + 5n * 10n ** 17n);
+    expect(formatFort(1250n * ONE_FORT + 5n * 10n ** 17n)).toBe("1,250.5");
+  });
+});

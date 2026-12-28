@@ -1,3 +1,4 @@
+mod fortscan;
 mod legacy_mint;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -112,6 +113,39 @@ enum Commands {
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Automatically verify & publish Forlica source, ABI, and layout on Fortscan after deployment.
+        #[arg(long, default_value_t = false)]
+        verify: bool,
+        /// Path to entry `.for` source file (auto-discovers `<contract_stem>.for` if omitted).
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Optional path to FIP-4 JSON ABI file (auto-discovers `<contract_stem>.abi.json` if omitted).
+        #[arg(long)]
+        abi: Option<PathBuf>,
+        /// Optional path to `forlica-slots-v1` layout manifest (auto-discovers `<contract_stem>.layout.json`).
+        #[arg(long)]
+        layout: Option<PathBuf>,
+        /// Storage mode used when compiling (`slots` or `legacy`).
+        #[arg(long, default_value = "slots")]
+        storage: String,
+        /// Optional contract display name for Fortscan directory.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional token symbol for Fortscan directory.
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Optional human-readable description for Fortscan.
+        #[arg(long)]
+        description: Option<String>,
+        /// Optional constructor `init` (`0x00000000`) encoded args hex.
+        #[arg(long)]
+        init_args_hex: Option<String>,
+        /// Fortscan base URL for `--verify`.
+        #[arg(long, env = "FORTSCAN_URL", default_value = fortscan::DEFAULT_FORTSCAN_URL)]
+        fortscan_url: String,
+        /// Fortscan `verify`-scoped API key (`fs_live_...`).
+        #[arg(long, env = "FORTSCAN_API_KEY")]
+        fortscan_api_key: Option<String>,
     },
     /// Invoke a deployed contract anonymously via a shielded transaction (never exposes user address).
     Call {
@@ -269,6 +303,14 @@ enum Commands {
         /// Optional path to compiled FRC-20 / FIR1 `.wasm`/`.solid` contract to deploy & initialize at testnet genesis.
         #[arg(long, env = "FORT_FIR1_WASM")]
         fir1_wasm: Option<PathBuf>,
+        /// Deterministic UTC millisecond timestamp for `FIP-101` / `FIP-116` genesis vesting contracts
+        /// (defaults to `DEFAULT_MARANAIA_VESTING_GENESIS_MS` on Chain 4314).
+        #[arg(long, env = "FORT_VESTING_GENESIS_MS")]
+        vesting_genesis_ms: Option<u64>,
+        /// Public 32-byte hex `caller_tag` of the initial Grexie Grant Authority for `FortitudeGrantsDAO`
+        /// (64 hex chars, optional `0x` prefix). Shared publicly across genesis validators (zero secret material).
+        #[arg(long, env = "FORT_GRANTS_DAO_AUTHORITY_TAG")]
+        grants_dao_authority_tag: Option<String>,
         /// Comma-separated trusted validator `fort1...` addresses allowed to sign checkpoints & finality certs (`[P0-02]`).
         #[arg(long, env = "FORT_TRUSTED_VALIDATORS", default_value = "")]
         trusted_validators: String,
@@ -332,6 +374,10 @@ enum Commands {
             action = clap::ArgAction::Set
         )]
         bft_produce_empty: bool,
+        /// Idle interval in milliseconds between empty heartbeat blocks when mempool/pipeline are empty
+        /// (default `60000` = 60s heartbeat with instant proposals on transactions; `0` uses normal `slot_ms`).
+        #[arg(long, env = "FORT_BFT_EMPTY_BLOCK_INTERVAL_MS", default_value_t = 60_000)]
+        bft_empty_block_interval_ms: u64,
         /// Network chain ID (default `4314` for Fortitude v0.5.0 Testnet; set via `--chain-id` or `FORT_CHAIN_ID`).
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
@@ -621,6 +667,79 @@ enum Commands {
         /// Height to verify (`0` = latest finalized certificate).
         #[arg(long, default_value_t = 0)]
         height: u64,
+    },
+    /// Verify & publish a deployed contract's Forlica source, ABI, and layout on Fortscan.
+    Verify {
+        /// Deployed Bech32m `fort1...` contract address.
+        address: String,
+        /// Path to compiled `.wasm` or `.solid` contract artifact.
+        #[arg(long)]
+        contract: PathBuf,
+        /// Path to entry `.for` source file (auto-discovers `<contract_stem>.for` if omitted).
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Optional path to FIP-4 JSON ABI file.
+        #[arg(long)]
+        abi: Option<PathBuf>,
+        /// Optional path to `forlica-slots-v1` layout file.
+        #[arg(long)]
+        layout: Option<PathBuf>,
+        #[arg(long, default_value = "slots")]
+        storage: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        init_args_hex: Option<String>,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
+        #[arg(long, env = "FORTSCAN_URL", default_value = fortscan::DEFAULT_FORTSCAN_URL)]
+        fortscan_url: String,
+        #[arg(long, env = "FORTSCAN_API_KEY")]
+        fortscan_api_key: Option<String>,
+    },
+    /// Query Fortscan data (verified contract sources, contracts, blocks, txs, search, or MCP tools).
+    Fortscan {
+        #[arg(long, env = "FORTSCAN_URL", default_value = fortscan::DEFAULT_FORTSCAN_URL)]
+        url: String,
+        #[arg(long, env = "FORTSCAN_API_KEY")]
+        api_key: Option<String>,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
+        #[command(subcommand)]
+        action: FortscanCliAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum FortscanCliAction {
+    /// Query network status, FIP-104 supply, and indexer cursor.
+    Status,
+    /// List indexed contracts by FRC-165 standard.
+    Contracts {
+        #[arg(long, default_value = "ALL")]
+        category: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    /// Inspect contract metadata, standards, and FIP-115 custody.
+    Contract { address: String },
+    /// Fetch verified Forlica (`.for`) source files, ABI, and layout from Fortscan `/sources`.
+    Source {
+        address: String,
+        #[arg(long, default_value_t = false)]
+        abi_only: bool,
+    },
+    /// Universal search across contracts, commitments, nullifiers, and `tag32`.
+    Search { query: String },
+    /// Invoke any Fortscan Streamable HTTP MCP tool directly.
+    Mcp {
+        tool: String,
+        #[arg(long, default_value = "{}")]
+        args: String,
     },
 }
 
@@ -1072,6 +1191,17 @@ async fn async_main() -> Result<()> {
             gas_limit,
             rpc,
             chain_id,
+            verify,
+            source,
+            abi,
+            layout,
+            storage,
+            name,
+            symbol,
+            description,
+            init_args_hex,
+            fortscan_url,
+            fortscan_api_key,
         } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
             let raw = std::fs::read(&contract)?;
@@ -1114,6 +1244,8 @@ async fn async_main() -> Result<()> {
             let deploy_salt = random_bytes::<32>()?;
             let tag_salt = random_bytes::<32>()?;
             let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
+            let derived_addr = Address::derive_contract(&caller_tag, &deploy_salt, &prepared.code_hash);
+            let component_bytes_for_verify = prepared.component_bytes.clone();
 
             let body = TxBody {
                 chain_id,
@@ -1154,7 +1286,47 @@ async fn async_main() -> Result<()> {
                 witness: TxWitness::Shielded(proof),
             };
             let resp = http_post_json(&format!("{rpc}/tx"), &env).await?;
+            let deployed_addr_str = resp["deployed_contract"]
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| derived_addr.to_string());
+            let deploy_tx_hash = resp["tx_hash"].as_str().map(|s| s.to_string());
             println!("{}", serde_json::to_string_pretty(&resp)?);
+            println!("Contract address: {deployed_addr_str}");
+            println!(
+                "Fortscan URL:     {}/contract/{deployed_addr_str}",
+                fortscan_url.trim_end_matches('/')
+            );
+
+            if verify {
+                let key = fortscan_api_key
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!("--verify requires --fortscan-api-key <fs_live_...> or FORTSCAN_API_KEY")
+                    })?;
+                let vres = fortscan::publish_verified_contract(fortscan::PublishParams {
+                    fortscan_url: &fortscan_url,
+                    api_key: key,
+                    chain_id,
+                    address: &deployed_addr_str,
+                    contract_artifact_path: Some(&contract),
+                    component_bytes: Some(&component_bytes_for_verify),
+                    source_path: source.as_deref(),
+                    abi_path: abi.as_deref(),
+                    layout_path: layout.as_deref(),
+                    storage_target: &storage,
+                    name: name.as_deref(),
+                    symbol: symbol.as_deref(),
+                    description: description.as_deref(),
+                    init_args_hex: init_args_hex.as_deref(),
+                    deploy_height: resp["block_height"].as_u64(),
+                    deploy_tx: deploy_tx_hash.as_deref(),
+                })?;
+                println!("Fortscan verification succeeded:");
+                println!("{}", serde_json::to_string_pretty(&vres)?);
+            }
         }
 
         Commands::Call {
@@ -1310,6 +1482,8 @@ async fn async_main() -> Result<()> {
             genesis_bulk_amount,
             genesis_bulk_seed_hex,
             fir1_wasm,
+            vesting_genesis_ms,
+            grants_dao_authority_tag,
             trusted_validators,
             consensus,
             protocol_v14,
@@ -1326,6 +1500,7 @@ async fn async_main() -> Result<()> {
             bft_base_timeout_ms,
             bft_max_timeout_ms,
             bft_produce_empty,
+            bft_empty_block_interval_ms,
             chain_id,
         } => {
             if std::env::args().any(|a| {
@@ -1554,6 +1729,15 @@ async fn async_main() -> Result<()> {
 
             let vm = FortVm::with_defaults()?;
             let node = FortNode::with_archiver(cfg, provider, vm, archiver);
+            let quorum_freshness_ms = if bft_produce_empty && bft_empty_block_interval_ms > 0 {
+                bft_empty_block_interval_ms
+                    .saturating_mul(2)
+                    .saturating_add(30_000)
+                    .max(45_000)
+            } else {
+                300_000
+            };
+            node.set_quorum_freshness_window(Duration::from_millis(quorum_freshness_ms));
 
             // Bind internal Prometheus `/metrics`, `/healthz`, and `/readyz` BEFORE bootstrap loops
             // so operators can inspect bootstrap progress & liveness immediately (`[NEW-M1]`).
@@ -1944,6 +2128,59 @@ async fn async_main() -> Result<()> {
                 && (role_norm == "validator" || role_norm == "full")
                 && node.latest_height() == 0
                 && node.list_notes(0, 1)?.is_empty();
+
+            // Install deterministic FIP-101 / FIP-116 5-contract vesting pools + FortitudeGrantsDAO
+            // at height 0 on Mainnet (4134) and Maranaia Testnet (4314).
+            if fort_state::treasury::is_monetary_policy_chain(chain_id)
+                && (role_norm == "validator" || role_norm == "full")
+                && node.latest_height() == 0
+                && (is_bft_fresh_genesis || (!is_bft && peers.is_empty()))
+            {
+                const EMBEDDED_TREASURY_VESTING_WASM: &[u8] =
+                    include_bytes!("../../../contracts/TreasuryVesting.wasm");
+                const EMBEDDED_GRANTS_DAO_WASM: &[u8] =
+                    include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
+                let effective_vesting_ms = vesting_genesis_ms
+                    .unwrap_or(fort_state::treasury::DEFAULT_MARANAIA_VESTING_GENESIS_MS);
+                let authority_tag: [u8; 32] = match grants_dao_authority_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => {
+                        let clean = raw.strip_prefix("0x").unwrap_or(raw);
+                        let bytes = hex::decode(clean)
+                            .context("invalid --grants-dao-authority-tag hex")?;
+                        bytes.try_into().map_err(|_| {
+                            anyhow!("--grants-dao-authority-tag must be 32 bytes (64 hex chars)")
+                        })?
+                    }
+                    None => sha3_256(
+                        format!("fort:{chain_id}:fip116:default-authority:v1:").as_bytes(),
+                    ),
+                };
+                let (dao_addr, v_addrs, roots) = node
+                    .install_monetary_policy_genesis(
+                        effective_vesting_ms,
+                        EMBEDDED_TREASURY_VESTING_WASM,
+                        EMBEDDED_GRANTS_DAO_WASM,
+                        authority_tag,
+                    )
+                    .await?;
+                tracing::info!(
+                    chain_id,
+                    vesting_genesis_ms = effective_vesting_ms,
+                    dao_contract = %dao_addr.to_bech32m(),
+                    initial_authority_tag = %hex::encode(authority_tag),
+                    grexie_vesting = %v_addrs[0].to_bech32m(),
+                    pool1_ecosystem = %v_addrs[1].to_bech32m(),
+                    pool2_community = %v_addrs[2].to_bech32m(),
+                    pool3_security = %v_addrs[3].to_bech32m(),
+                    pool4_sponsored = %v_addrs[4].to_bech32m(),
+                    state_root = %hex::encode(roots.state_root),
+                    "Installed deterministic FIP-101 / FIP-116 5-pool vesting contracts & FortitudeGrantsDAO at genesis"
+                );
+            }
 
             let mut bft_treasury_seeded = false;
             if is_bft_fresh_genesis {
@@ -2572,9 +2809,16 @@ async fn async_main() -> Result<()> {
                                 }
                             }
                             // `[SYNC-01]` Verify P2P finality certificates against `active_committee()` and
-                            // ONLY refresh `observe_bft_quorum` when tip height genuinely advances (never
-                            // indefinitely re-marking an unchanged partitioned height as ready!).
-                            if tip_h > last_observed_cert_height && (pulled_any || tick_count % 10 == 0) {
+                            // refresh `observe_bft_quorum` when tip advances OR when an idle RPC follower
+                            // remains actively connected to a verified quorum (`>= q_eff` distinct committee
+                            // validators) with no newer block available (still rejects partitioned followers!).
+                            let need_advance_obs = tip_h > last_observed_cert_height
+                                && (pulled_any || tick_count % 10 == 0);
+                            let need_idle_refresh = tip_h > 0
+                                && tip_h == last_observed_cert_height
+                                && !n_c.rpc_ready()
+                                && tick_count % 20 == 0;
+                            if need_advance_obs || need_idle_refresh {
                                 let started = std::time::Instant::now();
                                 let active_comm = n_c.active_committee();
                                 let tv_ref: Option<&[Address]> = if active_comm.is_empty() {
@@ -2585,30 +2829,47 @@ async fn async_main() -> Result<()> {
                                 let q_eff = tv_ref
                                     .map(|tv| fort_node::strict_bft_quorum(tv.len()).max(min_quorum))
                                     .unwrap_or(q_min);
+                                let quorum_connected = if need_advance_obs {
+                                    true
+                                } else {
+                                    let connected: std::collections::HashSet<Address> = p_c
+                                        .connected_peers()
+                                        .into_iter()
+                                        .filter(|(addr, _, _)| {
+                                            tv_ref.map(|tv| tv.contains(addr)).unwrap_or(true)
+                                        })
+                                        .map(|(addr, _, _)| addr)
+                                        .collect();
+                                    connected.len() >= q_eff
+                                        && p_c.request_block(tip_h + 1).await.is_none()
+                                };
                                 let cid = n_c.chain_id();
                                 let gh = n_c.genesis_hash();
-                                if let Some(raw_cert) = p_c
-                                    .request_finality_cert_checked(tip_h, |raw| {
-                                        serde_json::from_slice::<FinalityCertificate>(raw)
-                                            .ok()
-                                            .is_some_and(|c| {
-                                                c.height == tip_h
-                                                    && c.verify(cid, gh, tv_ref, q_eff)
-                                            })
-                                    })
-                                    .await
-                                {
-                                    if let Ok(cert) =
-                                        serde_json::from_slice::<FinalityCertificate>(&raw_cert)
+                                if quorum_connected {
+                                    if let Some(raw_cert) = p_c
+                                        .request_finality_cert_checked(tip_h, |raw| {
+                                            serde_json::from_slice::<FinalityCertificate>(raw)
+                                                .ok()
+                                                .is_some_and(|c| {
+                                                    c.height == tip_h
+                                                        && c.verify(cid, gh, tv_ref, q_eff)
+                                                })
+                                        })
+                                        .await
                                     {
-                                        let _ = n_c.import_verified_finality_certificate(cert.clone());
-                                        n_c.observe_bft_quorum(
-                                            cert.height,
-                                            cert.block_hash,
-                                            cert.roots,
-                                            started,
-                                        );
-                                        last_observed_cert_height = cert.height;
+                                        if let Ok(cert) =
+                                            serde_json::from_slice::<FinalityCertificate>(&raw_cert)
+                                        {
+                                            let _ =
+                                                n_c.import_verified_finality_certificate(cert.clone());
+                                            n_c.observe_bft_quorum(
+                                                cert.height,
+                                                cert.block_hash,
+                                                cert.roots,
+                                                started,
+                                            );
+                                            last_observed_cert_height = cert.height;
+                                        }
                                     }
                                 }
                             }
@@ -2626,6 +2887,11 @@ async fn async_main() -> Result<()> {
                 let p2p_h = p2p_handle
                     .clone()
                     .ok_or_else(|| anyhow!("--consensus bft requires P2P transport"))?;
+                let empty_block_interval = if bft_produce_empty && bft_empty_block_interval_ms > 0 {
+                    Some(Duration::from_millis(bft_empty_block_interval_ms))
+                } else {
+                    None
+                };
                 let r = fort_node::spawn_bft_p2p_runner(
                     node.clone(),
                     p2p_h,
@@ -2635,6 +2901,7 @@ async fn async_main() -> Result<()> {
                         max_round_timeout: Duration::from_millis(bft_max_timeout_ms),
                         max_clock_drift_ms: 15_000,
                         produce_empty_blocks: bft_produce_empty,
+                        empty_block_interval,
                     },
                 )?;
                 node.attach_bft_stats(r.stats.clone());
@@ -2642,11 +2909,13 @@ async fn async_main() -> Result<()> {
                     m.attach_bft_stats(r.stats.clone());
                 }
                 tracing::info!(
-                    "Fortitude v{} BFT consensus engine ACTIVE (committee={}, quorum={}, base_timeout={}ms)",
+                    "Fortitude v{} BFT consensus engine ACTIVE (committee={}, quorum={}, base_timeout={}ms, produce_empty={}, empty_interval_ms={:?})",
                     env!("CARGO_PKG_VERSION"),
                     node.active_committee().len(),
                     node.quorum_threshold_for_height(node.latest_height() + 1),
-                    bft_base_timeout_ms
+                    bft_base_timeout_ms,
+                    bft_produce_empty,
+                    empty_block_interval.map(|d| d.as_millis() as u64)
                 );
                 Some(r)
             } else {
@@ -5062,6 +5331,108 @@ async fn async_main() -> Result<()> {
             if !ok {
                 std::process::exit(1);
             }
+        }
+        Commands::Verify {
+            address,
+            contract,
+            source,
+            abi,
+            layout,
+            storage,
+            name,
+            symbol,
+            description,
+            init_args_hex,
+            chain_id,
+            fortscan_url,
+            fortscan_api_key,
+        } => {
+            let key = fortscan_api_key
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "missing Fortscan API key: pass --fortscan-api-key <fs_live_...> or set FORTSCAN_API_KEY"
+                    )
+                })?;
+            let raw = std::fs::read(&contract)?;
+            let vm = FortVm::with_v13_defaults()?;
+            let prepared = vm.prepare_contract(&raw)?;
+            let res = fortscan::publish_verified_contract(fortscan::PublishParams {
+                fortscan_url: &fortscan_url,
+                api_key: key,
+                chain_id,
+                address: &address,
+                contract_artifact_path: Some(&contract),
+                component_bytes: Some(&prepared.component_bytes),
+                source_path: source.as_deref(),
+                abi_path: abi.as_deref(),
+                layout_path: layout.as_deref(),
+                storage_target: &storage,
+                name: name.as_deref(),
+                symbol: symbol.as_deref(),
+                description: description.as_deref(),
+                init_args_hex: init_args_hex.as_deref(),
+                deploy_height: None,
+                deploy_tx: None,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Fortscan {
+            url,
+            api_key,
+            chain_id,
+            action,
+        } => {
+            let res = match action {
+                FortscanCliAction::Status => fortscan::call_mcp_tool(
+                    &url,
+                    api_key.as_deref(),
+                    "fortscan_status",
+                    serde_json::json!({ "chain_id": chain_id }),
+                )?,
+                FortscanCliAction::Contracts { category, limit } => fortscan::call_mcp_tool(
+                    &url,
+                    api_key.as_deref(),
+                    "fortscan_list_contracts",
+                    serde_json::json!({
+                        "chain_id": chain_id,
+                        "category": category,
+                        "limit": limit
+                    }),
+                )?,
+                FortscanCliAction::Contract { address } => fortscan::call_mcp_tool(
+                    &url,
+                    api_key.as_deref(),
+                    "fortscan_get_contract",
+                    serde_json::json!({ "chain_id": chain_id, "address": address }),
+                )?,
+                FortscanCliAction::Source { address, abi_only } => fortscan::call_mcp_tool(
+                    &url,
+                    api_key.as_deref(),
+                    "fortscan_get_verified_source",
+                    serde_json::json!({
+                        "chain_id": chain_id,
+                        "address": address,
+                        "include_files": !abi_only
+                    }),
+                )?,
+                FortscanCliAction::Search { query } => fortscan::call_mcp_tool(
+                    &url,
+                    api_key.as_deref(),
+                    "fortscan_search",
+                    serde_json::json!({ "chain_id": chain_id, "query": query }),
+                )?,
+                FortscanCliAction::Mcp { tool, args } => {
+                    let parsed: serde_json::Value = serde_json::from_str(&args)?;
+                    if !parsed.is_object() {
+                        return Err(anyhow!("--args must be a JSON object"));
+                    }
+                    fortscan::call_mcp_tool(&url, api_key.as_deref(), &tool, parsed)?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }
 

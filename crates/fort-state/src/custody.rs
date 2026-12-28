@@ -130,10 +130,18 @@ pub fn pending_creator_init_key(contract: &Address) -> (Address, Vec<u8>) {
     (Address::ZERO, k)
 }
 
-/// Returns `true` iff `addr` is one of the 4 immutable `FIP-101` mainnet vesting contract addresses,
-/// which are strictly forbidden as `FIP-115` custody ingress or mutation targets (`FIP-115` §2.1).
+/// Returns `true` iff `addr` is one of the 5 immutable `FIP-101` vesting contract addresses
+/// on Mainnet (`4134`) or Maranaia Testnet (`4314`), which are strictly forbidden as `FIP-115`
+/// external custody ingress or bucket mutation targets (`FIP-115` §2.1).
 pub fn is_fip101_vesting_contract(addr: &Address) -> bool {
-    (0u8..4).any(|i| crate::treasury::vesting_contract_address(i) == *addr)
+    (0u8..5).any(|i| {
+        crate::treasury::vesting_contract_address_for_chain(crate::treasury::MAINNET_CHAIN_ID, i)
+            == *addr
+            || crate::treasury::vesting_contract_address_for_chain(
+                crate::treasury::MARANAIA_CHAIN_ID,
+                i,
+            ) == *addr
+    })
 }
 
 /// Host-owned per-contract aggregate custody accounting (`FIP-115` §2.2).

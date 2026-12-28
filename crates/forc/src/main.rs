@@ -1,5 +1,8 @@
-use anyhow::Result;
+mod fortscan;
+
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use serde_json::json;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -81,6 +84,95 @@ enum Commands {
         new_contract: Option<String>,
         #[arg(short = 'I', long = "include")]
         include: Vec<PathBuf>,
+    },
+    /// Deterministically compile a `.for` contract and verify/publish its source, ABI & layout on Fortscan.
+    Verify {
+        /// Deployed Bech32m `fort1...` contract address.
+        address: String,
+        /// Path to the entry `.for` source file.
+        input: PathBuf,
+        /// Optional contract name (defaults to the last contract in the file).
+        #[arg(long)]
+        contract: Option<String>,
+        /// Target Fortitude chain ID (`4314` = Maranaia Testnet, `4134` = Mainnet).
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = 4314)]
+        chain: u64,
+        /// Storage layout mode matching deployment (`slots` or `legacy`).
+        #[arg(long, value_enum, default_value = "slots")]
+        storage: forc::StorageTarget,
+        /// Additional include directories for multi-file `import` resolution (repeatable).
+        #[arg(short = 'I', long = "include")]
+        include: Vec<PathBuf>,
+        /// Optional display name override in Fortscan directory.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional token symbol (e.g. `tFRC20`).
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Optional human-readable description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Optional constructor `init` (`0x00000000`) encoded arguments hex.
+        #[arg(long)]
+        init_args: Option<String>,
+        /// Optional deployment block height.
+        #[arg(long)]
+        deploy_height: Option<u64>,
+        /// Optional deployment transaction hash.
+        #[arg(long)]
+        deploy_tx: Option<String>,
+        /// Fortscan base URL.
+        #[arg(long, env = "FORTSCAN_URL", default_value = fortscan::DEFAULT_FORTSCAN_URL)]
+        fortscan_url: String,
+        /// Fortscan `verify`-scoped API key (`fs_live_...`).
+        #[arg(long, env = "FORTSCAN_API_KEY")]
+        api_key: Option<String>,
+    },
+    /// Query Fortscan REST API & Streamable HTTP MCP (contracts, verified `.for` sources, blocks, txs).
+    Fortscan {
+        #[arg(long, env = "FORTSCAN_URL", default_value = fortscan::DEFAULT_FORTSCAN_URL)]
+        url: String,
+        #[arg(long, env = "FORTSCAN_API_KEY")]
+        api_key: Option<String>,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = 4314)]
+        chain: u64,
+        #[command(subcommand)]
+        action: FortscanAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum FortscanAction {
+    /// Query network status, FIP-104 supply, and indexer watermark via Fortscan MCP.
+    Status,
+    /// List verified & indexed contracts (optionally filtered by FRC-165 standard).
+    Contracts {
+        #[arg(long, default_value = "ALL")]
+        category: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    /// Inspect contract metadata, detected FRC-165 standards, and FIP-115 custody.
+    Contract { address: String },
+    /// Fetch verified Forlica (`.for`) source files, FIP-4 ABI, and `forlica-slots-v1` layout.
+    Source {
+        address: String,
+        /// Optional directory to extract verified `.for` source files into.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Omit source file bodies and return ABI/layout metadata only.
+        #[arg(long, default_value_t = false)]
+        abi_only: bool,
+    },
+    /// Search Fortscan across contracts, token names, commitments, nullifiers, and `tag32`.
+    Search { query: String },
+    /// Invoke any Fortscan Streamable HTTP MCP tool directly with JSON arguments.
+    Mcp {
+        /// MCP tool name (e.g. `fortscan_list_contracts`, `fortscan_get_verified_source`).
+        tool: String,
+        /// JSON object string of tool arguments.
+        #[arg(long, default_value = "{}")]
+        args: String,
     },
 }
 
@@ -243,6 +335,98 @@ fn main() -> Result<()> {
                 }
                 anyhow::bail!("storage-layout upgrade check failed ({} conflict(s))", conflicts.len());
             }
+        }
+        Commands::Verify {
+            address,
+            input,
+            contract,
+            chain,
+            storage,
+            include,
+            name,
+            symbol,
+            description,
+            init_args,
+            deploy_height,
+            deploy_tx,
+            fortscan_url,
+            api_key,
+        } => {
+            fortscan::run_verify(fortscan::VerifyArgs {
+                address,
+                input,
+                contract,
+                chain_id: chain,
+                storage,
+                include,
+                name,
+                symbol,
+                description,
+                init_args_hex: init_args,
+                deploy_height,
+                deploy_tx,
+                fortscan_url,
+                api_key,
+            })?;
+        }
+        Commands::Fortscan {
+            url,
+            api_key,
+            chain,
+            action,
+        } => {
+            let res = match action {
+                FortscanAction::Status => {
+                    fortscan::run_mcp_tool(&url, api_key.as_deref(), "fortscan_status", json!({ "chain_id": chain }))?
+                }
+                FortscanAction::Contracts { category, limit } => fortscan::run_mcp_tool(
+                    &url,
+                    api_key.as_deref(),
+                    "fortscan_list_contracts",
+                    json!({ "chain_id": chain, "category": category, "limit": limit }),
+                )?,
+                FortscanAction::Contract { address } => fortscan::run_mcp_tool(
+                    &url,
+                    api_key.as_deref(),
+                    "fortscan_get_contract",
+                    json!({ "chain_id": chain, "address": address }),
+                )?,
+                FortscanAction::Source {
+                    address,
+                    out_dir,
+                    abi_only,
+                } => {
+                    let bundle = fortscan::run_mcp_tool(
+                        &url,
+                        api_key.as_deref(),
+                        "fortscan_get_verified_source",
+                        json!({
+                            "chain_id": chain,
+                            "address": address,
+                            "include_files": !abi_only
+                        }),
+                    )?;
+                    if let Some(dir) = out_dir {
+                        let count = fortscan::write_verified_files_to_dir(&bundle, &dir)?;
+                        eprintln!("Extracted {count} verified source file(s) into {}", dir.display());
+                    }
+                    bundle
+                }
+                FortscanAction::Search { query } => fortscan::run_mcp_tool(
+                    &url,
+                    api_key.as_deref(),
+                    "fortscan_search",
+                    json!({ "chain_id": chain, "query": query }),
+                )?,
+                FortscanAction::Mcp { tool, args } => {
+                    let parsed: serde_json::Value = serde_json::from_str(&args)?;
+                    if !parsed.is_object() {
+                        bail!("--args must be a JSON object");
+                    }
+                    fortscan::run_mcp_tool(&url, api_key.as_deref(), &tool, parsed)?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }
     Ok(())

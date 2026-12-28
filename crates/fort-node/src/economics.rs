@@ -3,7 +3,6 @@
 
 use crate::{FINAL_TESTNET_CHAIN_ID, MAX_TX_GAS};
 use anyhow::{ensure, Context, Result};
-use fort_crypto::sha3_256;
 use fort_state::{treasury::MAINNET_CHAIN_ID, vesting::FORT};
 use fort_vm::MAX_DEPLOY_CODE_BYTES;
 use serde::{Deserialize, Serialize};
@@ -356,6 +355,8 @@ pub struct SupplySnapshot {
     pub community_adoption_emitted: u128,
     pub grexie_treasury_emitted: u128,
     pub security_research_emitted: u128,
+    #[serde(default)]
+    pub sponsored_transactions_emitted: u128,
     pub total_base_fee_burned: u128,
     #[serde(default)]
     pub total_contract_burned: u128,
@@ -368,52 +369,47 @@ pub struct SupplySnapshot {
 }
 
 impl SupplySnapshot {
-    /// Clean genesis baseline for `chain_id` (`40,000,000 FORT` prefunded immutable vesting on `4134`;
-    /// `0` pre-minted mainnet supply on testnets `4314` / `4080`).
-    pub fn genesis_baseline(chain_id: u64) -> Self {
-        let genesis_initial_minted = if chain_id == MAINNET_CHAIN_ID {
-            GENESIS_VESTING_CAP
-        } else {
-            0
-        };
-        Self {
-            genesis_initial_minted,
-            total_emitted: genesis_initial_minted,
-            issued_net_of_burns: genesis_initial_minted,
-            ..Default::default()
-        }
+    /// Clean genesis baseline for `chain_id`.
+    ///
+    /// Unvested `FIP-101` vesting schedules (`40,000,000 FORT` across 5 immutable contracts on
+    /// Mainnet `4134` and Maranaia Testnet `4314`) are NOT pre-minted into `total_emitted` or
+    /// `issued_net_of_burns` at Block 0; tokens enter certified emitted supply only as each
+    /// vesting contract vests and releases via `release()`.
+    pub fn genesis_baseline(_chain_id: u64) -> Self {
+        Self::default()
     }
 
-    /// Canonical `FIP-104` `supply_root = SHA3-256("fort:supply:v1:" || canonical_le_encode)`.
+    /// Cumulative `FIP-101` / `FIP-116` vested releases across all five treasury vesting contracts.
+    pub fn treasury_vested_emitted(&self) -> Result<u128> {
+        self.grexie_treasury_emitted
+            .checked_add(self.ecosystem_grants_emitted)
+            .and_then(|v| v.checked_add(self.community_adoption_emitted))
+            .and_then(|v| v.checked_add(self.security_research_emitted))
+            .and_then(|v| v.checked_add(self.sponsored_transactions_emitted))
+            .context("treasury_vested_emitted overflow")
+    }
+
+    /// Canonical `FIP-104` `supply_root` (`fort:supply:v1:` when `sponsored_transactions_emitted == 0`,
+    /// `fort:supply:v2:` when `sponsored_transactions_emitted > 0`).
     pub fn supply_root(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(15 + 14 * 16);
-        buf.extend_from_slice(b"fort:supply:v1:");
-        for v in [
-            self.genesis_initial_minted,
-            self.validator_rewards_emitted,
-            self.validator_pending_liabilities,
-            self.ecosystem_grants_emitted,
-            self.community_adoption_emitted,
-            self.grexie_treasury_emitted,
-            self.security_research_emitted,
-            self.total_base_fee_burned,
-            self.total_contract_burned,
-            self.total_contract_custody,
-            self.total_priority_tips_paid,
-            self.legacy_v5_frozen_public_tips,
-            self.total_emitted,
-            self.issued_net_of_burns,
-        ] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        sha3_256(&buf)
+        fort_state::SupplyState::from(self.clone()).supply_root()
     }
 
-    /// Verifies every hard `FIP-104` / `FIP-100` / `FIP-101` monetary supply invariant.
+    /// Explicit `FIP-104` v2 `supply_root` committing all 15 `u128` counters including `sponsored_transactions_emitted`.
+    pub fn supply_root_v2(&self) -> [u8; 32] {
+        fort_state::SupplyState::from(self.clone()).supply_root_v2()
+    }
+
+    /// Verifies every hard `FIP-104` / `FIP-100` / `FIP-101` / `FIP-116` monetary supply invariant.
     pub fn verify_invariants(&self) -> Result<()> {
+        let treasury_vested = self.treasury_vested_emitted()?;
         ensure!(
             self.genesis_initial_minted <= GENESIS_VESTING_CAP,
             "genesis_initial_minted exceeds 40M FORT cap"
+        );
+        ensure!(
+            treasury_vested <= GENESIS_VESTING_CAP,
+            "treasury_vested_emitted exceeds 40M FORT cap"
         );
         ensure!(
             self.grexie_treasury_emitted <= 10_000_000 * FORT,
@@ -424,12 +420,16 @@ impl SupplySnapshot {
             "ecosystem_grants_emitted exceeds 15M FORT cap"
         );
         ensure!(
-            self.community_adoption_emitted <= 10_000_000 * FORT,
-            "community_adoption_emitted exceeds 10M FORT cap"
+            self.community_adoption_emitted <= 5_000_000 * FORT,
+            "community_adoption_emitted exceeds 5M FORT cap"
         );
         ensure!(
             self.security_research_emitted <= 5_000_000 * FORT,
             "security_research_emitted exceeds 5M FORT cap"
+        );
+        ensure!(
+            self.sponsored_transactions_emitted <= 5_000_000 * FORT,
+            "sponsored_transactions_emitted exceeds 5M FORT cap"
         );
         let rewards_committed = self
             .validator_rewards_emitted
@@ -439,13 +439,18 @@ impl SupplySnapshot {
             rewards_committed <= REWARDS_POOL_CAP,
             "validator rewards + pending liabilities exceed 60M FORT pool cap"
         );
-        let expected_emitted = self
-            .genesis_initial_minted
-            .checked_add(self.validator_rewards_emitted)
-            .context("total_emitted overflow")?;
+        let expected_emitted = if self.genesis_initial_minted > 0 {
+            self.genesis_initial_minted
+                .checked_add(self.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        } else {
+            treasury_vested
+                .checked_add(self.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        };
         ensure!(
             self.total_emitted == expected_emitted,
-            "total_emitted != genesis_initial_minted + validator_rewards_emitted"
+            "total_emitted != expected emitted supply"
         );
         let total_committed = self
             .total_emitted
@@ -475,16 +480,21 @@ impl SupplySnapshot {
     }
 
     /// Chain-aware `FIP-104` invariant verification:
-    /// - On mainnet (`4134`), strictly enforces `total_base_fee_burned <= total_emitted`.
-    /// - On non-mainnet testnets/devnets (where `genesis_initial_minted == 0`), enforces all caps
-    ///   and verifies `issued_net_of_burns == total_emitted.saturating_sub(total_base_fee_burned)`.
+    /// - On mainnet (`4134`), strictly enforces `total_base_fee_burned + total_contract_burned <= total_emitted`.
+    /// - On testnets/devnets (where faucet notes may burn gas before vesting releases), enforces all caps
+    ///   and verifies `issued_net_of_burns == total_emitted.saturating_sub(total_burns)`.
     pub fn verify_invariants_for_chain(&self, chain_id: u64) -> Result<()> {
-        if chain_id == MAINNET_CHAIN_ID {
+        if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
             return self.verify_invariants();
         }
+        let treasury_vested = self.treasury_vested_emitted()?;
         ensure!(
             self.genesis_initial_minted <= GENESIS_VESTING_CAP,
             "genesis_initial_minted exceeds 40M FORT cap"
+        );
+        ensure!(
+            treasury_vested <= GENESIS_VESTING_CAP,
+            "treasury_vested_emitted exceeds 40M FORT cap"
         );
         ensure!(
             self.grexie_treasury_emitted <= 10_000_000 * FORT,
@@ -495,12 +505,16 @@ impl SupplySnapshot {
             "ecosystem_grants_emitted exceeds 15M FORT cap"
         );
         ensure!(
-            self.community_adoption_emitted <= 10_000_000 * FORT,
-            "community_adoption_emitted exceeds 10M FORT cap"
+            self.community_adoption_emitted <= 5_000_000 * FORT,
+            "community_adoption_emitted exceeds 5M FORT cap"
         );
         ensure!(
             self.security_research_emitted <= 5_000_000 * FORT,
             "security_research_emitted exceeds 5M FORT cap"
+        );
+        ensure!(
+            self.sponsored_transactions_emitted <= 5_000_000 * FORT,
+            "sponsored_transactions_emitted exceeds 5M FORT cap"
         );
         let rewards_committed = self
             .validator_rewards_emitted
@@ -510,13 +524,18 @@ impl SupplySnapshot {
             rewards_committed <= REWARDS_POOL_CAP,
             "validator rewards + pending liabilities exceed 60M FORT pool cap"
         );
-        let expected_emitted = self
-            .genesis_initial_minted
-            .checked_add(self.validator_rewards_emitted)
-            .context("total_emitted overflow")?;
+        let expected_emitted = if self.genesis_initial_minted > 0 {
+            self.genesis_initial_minted
+                .checked_add(self.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        } else {
+            treasury_vested
+                .checked_add(self.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        };
         ensure!(
             self.total_emitted == expected_emitted,
-            "total_emitted != genesis_initial_minted + validator_rewards_emitted"
+            "total_emitted != expected emitted supply"
         );
         let total_committed = self
             .total_emitted
@@ -535,6 +554,10 @@ impl SupplySnapshot {
             self.issued_net_of_burns == expected_net,
             "issued_net_of_burns mismatch on testnet"
         );
+        ensure!(
+            self.total_contract_custody <= self.issued_net_of_burns,
+            "total_contract_custody exceeds issued_net_of_burns"
+        );
         Ok(())
     }
 
@@ -549,20 +572,21 @@ impl SupplySnapshot {
             chain_id,
             base_fee_burned,
             priority_tips_paid,
-            [0u128; 4],
+            [0u128; 5],
         )
     }
 
     /// Computes the deterministic next `FIP-104` `SupplySnapshot` including any `FIP-101`
-    /// immutable vesting contract releases (`[grexie, ecosystem, community, security]`) settled
-    /// in the block. Per `FIP-104` Rule 4, treasury releases transfer prefunded principal out of
-    /// vesting contracts and NEVER increase `total_emitted`.
+    /// immutable vesting contract releases
+    /// (`[grexie, ecosystem, community, security, sponsored_transactions]`) settled in the block.
+    /// Per `FIP-104` Rule 4, vesting releases transfer prefunded principal out of vesting contracts
+    /// and NEVER increase `total_emitted`.
     pub fn apply_block_transition_with_releases(
         &self,
         chain_id: u64,
         base_fee_burned: u128,
         priority_tips_paid: u128,
-        vesting_releases: [u128; 4],
+        vesting_releases: [u128; 5],
     ) -> Result<Self> {
         self.apply_block_transition_full(
             chain_id,
@@ -583,7 +607,7 @@ impl SupplySnapshot {
         chain_id: u64,
         base_fee_burned: u128,
         priority_tips_paid: u128,
-        vesting_releases: [u128; 4],
+        vesting_releases: [u128; 5],
         contract_burned: u128,
         custody_credit: u128,
         custody_debit: u128,
@@ -605,6 +629,10 @@ impl SupplySnapshot {
             .security_research_emitted
             .checked_add(vesting_releases[3])
             .context("security_research_emitted overflow")?;
+        next.sponsored_transactions_emitted = next
+            .sponsored_transactions_emitted
+            .checked_add(vesting_releases[4])
+            .context("sponsored_transactions_emitted overflow")?;
         next.total_base_fee_burned = next
             .total_base_fee_burned
             .checked_add(base_fee_burned)
@@ -623,15 +651,21 @@ impl SupplySnapshot {
             .total_priority_tips_paid
             .checked_add(priority_tips_paid)
             .context("total_priority_tips_paid overflow")?;
-        next.total_emitted = next
-            .genesis_initial_minted
-            .checked_add(next.validator_rewards_emitted)
-            .context("total_emitted overflow")?;
+        let treasury_vested = next.treasury_vested_emitted()?;
+        next.total_emitted = if next.genesis_initial_minted > 0 {
+            next.genesis_initial_minted
+                .checked_add(next.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        } else {
+            treasury_vested
+                .checked_add(next.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        };
         let total_burns = next
             .total_base_fee_burned
             .checked_add(next.total_contract_burned)
             .context("total_burns overflow")?;
-        next.issued_net_of_burns = if chain_id == MAINNET_CHAIN_ID {
+        next.issued_net_of_burns = if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
             next.total_emitted
                 .checked_sub(total_burns)
                 .context("total burns exceed total_emitted on mainnet")?
@@ -665,15 +699,21 @@ impl SupplySnapshot {
             .validator_rewards_emitted
             .checked_add(newly_matured)
             .context("validator_rewards_emitted overflow")?;
-        next.total_emitted = next
-            .genesis_initial_minted
-            .checked_add(next.validator_rewards_emitted)
-            .context("total_emitted overflow")?;
+        let treasury_vested = next.treasury_vested_emitted()?;
+        next.total_emitted = if next.genesis_initial_minted > 0 {
+            next.genesis_initial_minted
+                .checked_add(next.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        } else {
+            treasury_vested
+                .checked_add(next.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        };
         let total_burns = next
             .total_base_fee_burned
             .checked_add(next.total_contract_burned)
             .context("total_burns overflow")?;
-        next.issued_net_of_burns = if chain_id == MAINNET_CHAIN_ID {
+        next.issued_net_of_burns = if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
             next.total_emitted
                 .checked_sub(total_burns)
                 .context("total burns exceed total_emitted on mainnet")?
@@ -693,6 +733,7 @@ impl SupplySnapshot {
             "community_adoption_emitted": self.community_adoption_emitted.to_string(),
             "grexie_treasury_emitted": self.grexie_treasury_emitted.to_string(),
             "security_research_emitted": self.security_research_emitted.to_string(),
+            "sponsored_transactions_emitted": self.sponsored_transactions_emitted.to_string(),
             "total_base_fee_burned": self.total_base_fee_burned.to_string(),
             "total_contract_burned": self.total_contract_burned.to_string(),
             "total_contract_custody": self.total_contract_custody.to_string(),
@@ -714,6 +755,7 @@ impl From<fort_state::SupplyState> for SupplySnapshot {
             community_adoption_emitted: s.community_adoption_emitted,
             grexie_treasury_emitted: s.grexie_treasury_emitted,
             security_research_emitted: s.security_research_emitted,
+            sponsored_transactions_emitted: s.sponsored_transactions_emitted,
             total_base_fee_burned: s.total_base_fee_burned,
             total_contract_burned: s.total_contract_burned,
             total_contract_custody: s.total_contract_custody,
@@ -735,6 +777,7 @@ impl From<SupplySnapshot> for fort_state::SupplyState {
             community_adoption_emitted: s.community_adoption_emitted,
             grexie_treasury_emitted: s.grexie_treasury_emitted,
             security_research_emitted: s.security_research_emitted,
+            sponsored_transactions_emitted: s.sponsored_transactions_emitted,
             total_base_fee_burned: s.total_base_fee_burned,
             total_contract_burned: s.total_contract_burned,
             total_contract_custody: s.total_contract_custody,
@@ -783,6 +826,32 @@ pub fn preview_with_active(serving_chain: u64, active: bool) -> Value {
             "source": "grexie_treasury", "unit": "FORT",
             "treasury": CAPS[0] / FORT, "initial": CAPS[0] / 10 / FORT,
             "maximum": GREXIE_PRIVATE_SALE_CAP / FORT, "additional_issuance": 0,
+        },
+        "monetary_policy": {
+            "max_supply_fort": 100_000_000u64,
+            "applies_to_chains": [FINAL_TESTNET_CHAIN_ID, MAINNET_CHAIN_ID],
+            "permissionless_network_rewards_fort": 60_000_000u64,
+            "fortitude_grants_dao": {
+                "portal_url": "https://grants.fortitude.grexie.com",
+                "total_fort": 30_000_000u64,
+                "vesting_years": 20u32,
+                "genesis_unlock_fort": 3_000_000u64,
+                "annual_vesting_fort": 1_350_000u64,
+                "monthly_vesting_fort": 112_500u64,
+                "pools": {
+                    "ecosystem_grants_fort": 15_000_000u64,
+                    "community_adoption_fort": 5_000_000u64,
+                    "security_research_fort": 5_000_000u64,
+                    "sponsored_transactions_fort": 5_000_000u64,
+                }
+            },
+            "grexie_development_treasury": {
+                "total_fort": 10_000_000u64,
+                "vesting_years": 10u32,
+                "genesis_unlock_fort": 1_000_000u64,
+                "annual_vesting_fort": 900_000u64,
+                "monthly_vesting_fort": 75_000u64,
+            }
         }
     })
 }
@@ -1009,7 +1078,18 @@ mod tests {
     fn fip104_supply_snapshot_invariants_and_v05_quote() {
         let mut s = SupplySnapshot::genesis_baseline(MAINNET_CHAIN_ID);
         assert!(s.verify_invariants().is_ok());
-        assert_eq!(s.genesis_initial_minted, GENESIS_VESTING_CAP);
+        assert_eq!(s.genesis_initial_minted, 0);
+        assert_eq!(s.total_emitted, 0);
+        assert_eq!(s.issued_net_of_burns, 0);
+
+        // Vested release enters certified supply only as vesting contracts release
+        let released = 1_000_000 * FORT;
+        let s_rel = s
+            .apply_block_transition_with_releases(MAINNET_CHAIN_ID, 0, 0, [released, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(s_rel.grexie_treasury_emitted, released);
+        assert_eq!(s_rel.total_emitted, released);
+        assert_eq!(s_rel.issued_net_of_burns, released);
 
         // Exceeding 60M validator cap MUST fail!
         s.validator_pending_liabilities = REWARDS_POOL_CAP + 1;

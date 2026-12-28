@@ -1,0 +1,15 @@
+[app]
+name = "fortitude-grants"
+entry = "supervisor.solid"
+mode = "cli"
+http_bind = "0.0.0.0:8080"
+
+[metering]
+fuel_default = 50_000_000
+epoch_interval_ms = 10
+max_memory_bytes = 33_554_432
+
+[embed]
+modules = []
+# Built SPA dist assets are embedded at build time via build.rs + include_bytes! (gzipped + plain)
+mounts = []

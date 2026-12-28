@@ -1,0 +1,628 @@
+import React, { useMemo, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import {
+  AlertTriangle,
+  Award,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  FilePlus2,
+  ShieldAlert,
+  ThumbsDown,
+  ThumbsUp,
+  Wallet,
+} from "lucide-react";
+import {
+  DAO_POOLS,
+  NETWORKS,
+  type DaoStateSnapshot,
+  type GrantProposal,
+  type ParticipantRecord,
+  type PoolId,
+} from "../api/types";
+import { formatFort, shortHex } from "../codec/fip4";
+import {
+  encodeCastVoteCalldata,
+  encodeSimpleProposalActionCalldata,
+} from "../api/daoClient";
+import { PoolBadge, StatusPill } from "../components/StatusPill";
+import { VestingChart } from "../components/VestingChart";
+import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
+
+interface ProposalsPageProps {
+  snapshot: DaoStateSnapshot;
+  walletSession: HoneypotSession | null;
+  myParticipant: ParticipantRecord | null;
+  onExecuteTx: (label: string, dataHex: string, valueWei?: bigint) => Promise<string | null>;
+}
+
+export const ProposalsPage: React.FC<ProposalsPageProps> = ({
+  snapshot,
+  walletSession,
+  myParticipant,
+  onExecuteTx,
+}) => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [poolFilter, setPoolFilter] = useState<PoolId | 0>(0);
+  const [statusFilter, setStatusFilter] = useState<number>(0);
+  const [textQuery, setTextQuery] = useState<string>(searchParams.get("q") || "");
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [txResult, setTxResult] = useState<{ label: string; hash: string } | null>(null);
+  const [txError, setTxError] = useState<string | null>(null);
+
+  const filtered = useMemo(() => {
+    const q = textQuery.trim().toLowerCase();
+    return snapshot.proposals.filter((p) => {
+      if (poolFilter !== 0 && p.poolId !== poolFilter) return false;
+      if (statusFilter !== 0 && p.status !== statusFilter) return false;
+      if (q) {
+        const hay = `${p.id} ${p.title} ${p.applicantHandle || ""} ${p.applicant}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [snapshot.proposals, poolFilter, statusFilter, textQuery]);
+
+  const selectedId = Number(searchParams.get("id") || filtered[0]?.id || 0);
+  const selected: GrantProposal | undefined =
+    snapshot.proposals.find((p) => p.id === selectedId) ?? filtered[0];
+
+  const isAuthority = Boolean(
+    myParticipant &&
+      myParticipant.callerTag.toLowerCase() === snapshot.grantAuthority.toLowerCase()
+  );
+  const isReviewer = Boolean(myParticipant && myParticipant.reviewerBps >= 5000);
+  const canVote = Boolean(myParticipant && myParticipant.votingPower > 0n);
+  const isRecipient = Boolean(
+    selected &&
+      myParticipant &&
+      myParticipant.callerTag.toLowerCase() === selected.recipient.toLowerCase()
+  );
+
+  const runAction = async (label: string, dataHex: string) => {
+    setTxError(null);
+    setTxResult(null);
+    setBusyAction(label);
+    try {
+      const hash = await onExecuteTx(label, dataHex);
+      if (hash) setTxResult({ label, hash });
+    } catch (e: unknown) {
+      setTxError(e instanceof Error ? e.message : "Transaction failed");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const net = NETWORKS[snapshot.chainId];
+
+  return (
+    <div className="space-y-4">
+      {/* Fortscan-style Subpage Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
+        <div>
+          <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-white">
+            Grant Proposals &amp; Reputation Voting
+          </h1>
+          <p className="mt-0.5 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
+            Reputation-weighted governance over {net.badge}. Dissenting votes never reduce standing;
+            awarded grants vest per proposal terms into Honeypot shielded notes.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={textQuery}
+            onChange={(e) => setTextQuery(e.target.value)}
+            placeholder="Filter proposals…"
+            className="fs-input w-44 text-[12px]"
+          />
+          <select
+            value={poolFilter}
+            onChange={(e) => setPoolFilter(Number(e.target.value) as PoolId | 0)}
+            className="fs-input w-auto text-[12px]"
+          >
+            <option value={0}>All 4 Pools</option>
+            {DAO_POOLS.map((p) => (
+              <option key={p.id} value={p.id}>
+                Pool {p.id}: {p.shortName}
+              </option>
+            ))}
+          </select>
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(Number(e.target.value))}
+            className="fs-input w-auto text-[12px]"
+          >
+            <option value={0}>All Statuses</option>
+            <option value={1}>Voting Open</option>
+            <option value={2}>Timelock Queued</option>
+            <option value={3}>Awarded, Vesting</option>
+            <option value={4}>Completed</option>
+            <option value={6}>Vetoed</option>
+          </select>
+          <Link to="/apply" className="fs-btn-primary">
+            <FilePlus2 className="h-3.5 w-3.5" />
+            New Proposal
+          </Link>
+        </div>
+      </div>
+
+      {txResult && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-4 py-2.5 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#7CE0B0]">
+          <span className="flex items-center gap-2 font-medium">
+            <CheckCircle2 className="h-4 w-4" />
+            {txResult.label} submitted via Honeypot, Tx:{" "}
+            <code className="font-mono">{shortHex(txResult.hash, 12, 8)}</code>
+          </span>
+          <div className="flex items-center gap-3">
+            <a
+              href={`${net.explorerUrl}/tx/${txResult.hash}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 font-semibold underline"
+            >
+              View on Fortscan <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+            <a
+              href={HONEYPOT_ORIGIN}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 font-semibold underline"
+            >
+              Open Honeypot <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          </div>
+        </div>
+      )}
+
+      {txError && (
+        <div className="rounded-lg border border-[#F5C2C7] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] font-medium text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
+          {txError}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Left: Proposal Directory */}
+        <div className="fs-card overflow-hidden lg:col-span-5">
+          <div className="fs-card-header">
+            <span className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
+              Proposals ({filtered.length})
+            </span>
+            <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
+              {snapshot.isLive ? "Live On-Chain" : "Preview"}
+            </span>
+          </div>
+          <div className="divide-y divide-[#F0F1F3] dark:divide-[#1E222A]">
+            {filtered.length === 0 ? (
+              <div className="px-4 py-12 text-center text-[13px] text-[#71717A] dark:text-[#8B949E]">
+                <p>No grant proposals match this filter yet.</p>
+                <Link to="/apply" className="fs-btn-primary mt-3">
+                  <FilePlus2 className="h-3.5 w-3.5" /> Submit First Grant Proposal
+                </Link>
+              </div>
+            ) : (
+              filtered.map((p) => {
+                const active = selected?.id === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setSearchParams({ id: String(p.id) })}
+                    className={`w-full px-4 py-3 text-left transition-colors ${
+                      active
+                        ? "bg-[#F0F7FC] dark:bg-[#102030]/70"
+                        : "hover:bg-[#FAFAF8] dark:hover:bg-[#171A21]"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[11px] font-semibold text-[#71717A]">
+                          #{p.id}
+                        </span>
+                        <PoolBadge poolId={p.poolId} />
+                      </div>
+                      <StatusPill status={p.status} />
+                    </div>
+                    <div className="mt-1.5 text-[13px] font-semibold text-[#111113] dark:text-white">
+                      {p.title}
+                    </div>
+                    <div className="mt-1 flex items-center justify-between text-[12px] text-[#71717A] dark:text-[#8B949E]">
+                      <span>{p.applicantHandle || shortHex(p.applicant, 8, 6)}</span>
+                      <span className="font-mono font-medium text-[#111113] dark:text-[#EAECEF]">
+                        {formatFort(p.requestedAmount, 0)} FORT
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Right: Selected Proposal Inspector & Honeypot Actions */}
+        <div className="lg:col-span-7">
+          {!selected ? (
+            <div className="fs-card p-10 text-center text-[13px] text-[#71717A] dark:text-[#8B949E]">
+              Select a grant proposal to inspect its per-grant vesting schedule, reputation tally,
+              and Honeypot governance actions.
+            </div>
+          ) : (
+            <div className="fs-card overflow-hidden">
+              <div className="fs-card-header">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-[12px] font-semibold text-[#71717A]">
+                    Proposal #{selected.id}
+                  </span>
+                  <PoolBadge poolId={selected.poolId} />
+                  <StatusPill status={selected.status} />
+                </div>
+                <span className="fs-badge-value text-[12.5px] font-semibold tabular-nums">
+                  {formatFort(selected.requestedAmount, 2)} FORT
+                </span>
+              </div>
+
+              <div className="space-y-4 p-4">
+                <div>
+                  <h2 className="text-[16px] font-semibold text-[#111113] dark:text-white">
+                    {selected.title}
+                  </h2>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-4 text-[12px] text-[#71717A] dark:text-[#8B949E]">
+                    <span>
+                      Applicant:{" "}
+                      <strong className="text-[#111113] dark:text-[#EAECEF]">
+                        {selected.applicantHandle || shortHex(selected.applicant, 10, 6)}
+                      </strong>
+                    </span>
+                    {selected.specUri && (
+                      <a
+                        href={selected.specUri}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="fs-link inline-flex items-center gap-1"
+                      >
+                        Specification <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                    <span className="font-mono text-[11px]">
+                      SHA3: {shortHex(selected.specHash, 10, 6)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Pool 4 Sponsorship Metadata */}
+                {selected.poolId === 4 && selected.sponsoredContract && (
+                  <div className="rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] p-3 text-[12px] dark:border-[#1E3A2F] dark:bg-[#10241C]">
+                    <div className="font-semibold text-[#0F5132] dark:text-[#56D39A]">
+                      DAO-Approved Smart Contract Sponsorship Grant (Pool 4, Non-Extractable)
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-1 gap-2 font-mono text-[11.5px] sm:grid-cols-3">
+                      <div>
+                        <span className="fs-label block font-sans">Target Contract</span>
+                        <a
+                          href={`${net.explorerUrl}/contract/${selected.sponsoredContract}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="fs-link"
+                        >
+                          {shortHex(selected.sponsoredContract, 12, 6)}
+                        </a>
+                      </div>
+                      <div>
+                        <span className="fs-label block font-sans">Max Fee / Tx</span>
+                        {selected.maxFeePerTx ? `${formatFort(selected.maxFeePerTx, 8)} FORT` : "—"}
+                      </div>
+                      <div>
+                        <span className="fs-label block font-sans">Max Spend / Epoch</span>
+                        {selected.maxSpendPerEpoch
+                          ? `${formatFort(selected.maxSpendPerEpoch, 2)} FORT`
+                          : "—"}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Per-Grant Vesting Schedule Visualizer */}
+                <div className="space-y-3 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-3.5 dark:border-[#20242C] dark:bg-[#0E1015]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[12.5px] font-semibold text-[#111113] dark:text-white">
+                      Per-Grant Vesting Terms &amp; Milestone Schedule
+                    </h3>
+                    <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                      {(selected.upfrontBps / 100).toFixed(0)}% Upfront ·{" "}
+                      {Math.round(selected.cliffDurationMs / 86_400_000)}d Cliff ·{" "}
+                      {Math.round(selected.vestingDurationMs / 86_400_000)}d Linear ·{" "}
+                      {selected.approvedMilestones}/{selected.milestoneCount} Milestones
+                    </span>
+                  </div>
+
+                  <VestingChart
+                    totalAmountWei={selected.requestedAmount}
+                    upfrontBps={selected.upfrontBps}
+                    cliffDays={Math.round(selected.cliffDurationMs / 86_400_000)}
+                    vestingDays={Math.round(selected.vestingDurationMs / 86_400_000)}
+                    milestoneCount={selected.milestoneCount}
+                    approvedMilestones={selected.approvedMilestones}
+                    startTimeMs={selected.vestingStartAt || undefined}
+                    nowMs={snapshot.blockTimestampMs}
+                    claimedAmountWei={selected.claimedAmount}
+                  />
+
+                  <div className="grid grid-cols-3 gap-3 border-t border-[#E5E5E0] pt-3 text-[12px] dark:border-[#20242C]">
+                    <div>
+                      <div className="fs-label">Claimed to Honeypot</div>
+                      <div className="font-mono font-semibold tabular-nums">
+                        {formatFort(selected.claimedAmount, 2)} FORT
+                      </div>
+                    </div>
+                    <div>
+                      <div className="fs-label">Claimable Right Now</div>
+                      <div className="font-mono font-semibold text-[#198754] tabular-nums dark:text-[#56D39A]">
+                        {formatFort(selected.claimableNow, 2)} FORT
+                      </div>
+                    </div>
+                    <div>
+                      <div className="fs-label">Remaining Locked</div>
+                      <div className="font-mono font-semibold tabular-nums">
+                        {formatFort(
+                          selected.requestedAmount > selected.claimedAmount
+                            ? selected.requestedAmount - selected.claimedAmount
+                            : 0n,
+                          2
+                        )}{" "}
+                        FORT
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Reputation-Weighted Vote Tally & Veto Gauge */}
+                <div className="space-y-2">
+                  {(() => {
+                    const totalCast = selected.yesWeight + selected.noWeight + selected.abstainWeight;
+                    const dec = selected.yesWeight + selected.noWeight;
+                    const yesPct = dec > 0n ? Number((selected.yesWeight * 100n) / dec) : 0;
+                    const quorumPct =
+                      snapshot.totalActiveVotingPower > 0n
+                        ? Math.min(100, Number((totalCast * 100n) / snapshot.totalActiveVotingPower))
+                        : 0;
+                    const vetoPct =
+                      snapshot.totalActiveVotingPower > 0n
+                        ? Math.min(
+                            100,
+                            Number((selected.vetoWeight * 100n) / snapshot.totalActiveVotingPower)
+                          )
+                        : 0;
+                    return (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between text-[12px]">
+                          <span className="font-semibold text-[#111113] dark:text-white">
+                            Reputation-Weighted Tally ({selected.voterCount} voters)
+                          </span>
+                          <span className="font-mono text-[11.5px] text-[#71717A] tabular-nums dark:text-[#8B949E]">
+                            Quorum: {quorumPct}% / {(snapshot.quorumBps / 100).toFixed(0)}%, Approval:{" "}
+                            {yesPct}% / &gt;{(snapshot.approvalBps / 100).toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="flex h-2 w-full overflow-hidden rounded-full bg-[#E5E5E0] dark:bg-[#1E222A]">
+                          <div style={{ width: `${yesPct}%` }} className="bg-[#198754]" />
+                          <div
+                            style={{ width: `${dec > 0n ? 100 - yesPct : 0}%` }}
+                            className="bg-[#DC3545]"
+                          />
+                        </div>
+                        <div className="flex flex-wrap justify-between font-mono text-[11.5px] tabular-nums">
+                          <span className="text-[#198754] dark:text-[#56D39A]">
+                            YES: {selected.yesWeight.toLocaleString()}
+                          </span>
+                          <span className="text-[#DC3545] dark:text-[#F87171]">
+                            NO: {selected.noWeight.toLocaleString()}
+                          </span>
+                          <span className="text-[#71717A] dark:text-[#8B949E]">
+                            ABSTAIN: {selected.abstainWeight.toLocaleString()}
+                          </span>
+                          {selected.status === 2 && (
+                            <span className="text-[#D97706] dark:text-[#FBBF24]">
+                              VETO: {vetoPct}% / 33.34%
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+
+                {/* Honeypot Interactive Governance & Payout Actions */}
+                <div className="space-y-3 border-t border-[#E5E5E0] pt-3.5 dark:border-[#20242C]">
+                  {!walletSession && (
+                    <div className="flex items-center gap-2 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] px-3 py-2 text-[12px] text-[#4B5563] dark:border-[#23272F] dark:bg-[#171A21] dark:text-[#9CA3AF]">
+                      <Wallet className="h-4 w-4 text-[#4E2A9E]" />
+                      Connect your <strong>Honeypot Wallet</strong> in the header to cast reputation
+                      votes, approve milestones, or claim shielded vested FORT payouts.
+                    </div>
+                  )}
+
+                  {walletSession && selected.status === 1 && !canVote && (
+                    <div className="flex items-center gap-2 rounded-lg border border-[#F5D08A] bg-[#FFFBEB] px-3 py-2 text-[12px] text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      Your connected Honeypot wallet currently has <strong>0 voting reputation</strong>.
+                      Register on the Reputation tab and request initial testnet reputation from Grexie
+                      (Initial Grant Authority) or operate verified storage sectors to vote.
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2">
+                    {selected.status === 1 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!walletSession || !canVote || Boolean(busyAction)}
+                          onClick={() =>
+                            runAction("Vote YES", encodeCastVoteCalldata(selected.id, 1))
+                          }
+                          className="fs-btn-emerald"
+                        >
+                          <ThumbsUp className="h-3.5 w-3.5" />
+                          Vote YES (Honeypot)
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!walletSession || !canVote || Boolean(busyAction)}
+                          onClick={() =>
+                            runAction("Vote NO", encodeCastVoteCalldata(selected.id, 2))
+                          }
+                          className="fs-btn-danger"
+                        >
+                          <ThumbsDown className="h-3.5 w-3.5" />
+                          Vote NO
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!walletSession || !canVote || Boolean(busyAction)}
+                          onClick={() =>
+                            runAction("Vote ABSTAIN", encodeCastVoteCalldata(selected.id, 3))
+                          }
+                          className="fs-btn-secondary"
+                        >
+                          Abstain
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!walletSession || Boolean(busyAction)}
+                          onClick={() =>
+                            runAction(
+                              "Queue Proposal",
+                              encodeSimpleProposalActionCalldata("queueProposal(u64)", selected.id)
+                            )
+                          }
+                          className="fs-btn-secondary"
+                        >
+                          <Clock className="h-3.5 w-3.5" />
+                          Close &amp; Queue
+                        </button>
+                      </>
+                    )}
+
+                    {selected.status === 2 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!walletSession || Boolean(busyAction)}
+                          onClick={() =>
+                            runAction(
+                              "Finalize & Award Grant",
+                              encodeSimpleProposalActionCalldata("finalizeAndAward(u64)", selected.id)
+                            )
+                          }
+                          className="fs-btn-primary"
+                        >
+                          <Award className="h-3.5 w-3.5" />
+                          Finalize After Timelock
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!walletSession || !canVote || Boolean(busyAction)}
+                          onClick={() =>
+                            runAction(
+                              "Cast >1/3 Veto",
+                              encodeSimpleProposalActionCalldata("vetoProposal(u64)", selected.id)
+                            )
+                          }
+                          className="fs-btn-danger"
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          Emergency Veto (&gt;1/3)
+                        </button>
+                      </>
+                    )}
+
+                    {snapshot.bootstrapMode &&
+                      (selected.status === 1 || selected.status === 2) && (
+                        <button
+                          type="button"
+                          disabled={!walletSession || Boolean(busyAction)}
+                          onClick={() =>
+                            runAction(
+                              "Grexie Authority Award",
+                              encodeSimpleProposalActionCalldata(
+                                "authorityAwardGrant(u64)",
+                                selected.id
+                              )
+                            )
+                          }
+                          className="fs-btn-secondary"
+                          title={
+                            isAuthority
+                              ? "Ratify and award grant as Grexie Initial Grant Authority"
+                              : "Requires connected Grexie Initial Grant Authority wallet"
+                          }
+                        >
+                          <Award className="h-3.5 w-3.5 text-[#4E2A9E]" />
+                          Ratify Award (Authority)
+                        </button>
+                      )}
+
+                    {selected.status === 3 && (
+                      <>
+                        {selected.poolId !== 4 && (
+                          <button
+                            type="button"
+                            disabled={
+                              !walletSession ||
+                              selected.claimableNow <= 0n ||
+                              Boolean(busyAction)
+                            }
+                            onClick={() =>
+                              runAction(
+                                "Claim Vested Grant to Honeypot",
+                                encodeSimpleProposalActionCalldata(
+                                  "claimGrantVested(u64)",
+                                  selected.id
+                                )
+                              )
+                            }
+                            className="fs-btn-emerald"
+                            title={
+                              isRecipient
+                                ? "Mint shielded FORT note directly to your Honeypot forts2: address"
+                                : "Callable by the grant recipient wallet"
+                            }
+                          >
+                            <Wallet className="h-3.5 w-3.5" />
+                            Claim {formatFort(selected.claimableNow, 2)} FORT to Honeypot
+                          </button>
+                        )}
+                        {selected.approvedMilestones < selected.milestoneCount && (
+                          <button
+                            type="button"
+                            disabled={
+                              !walletSession ||
+                              (!isAuthority && !isReviewer && snapshot.isLive) ||
+                              Boolean(busyAction)
+                            }
+                            onClick={() =>
+                              runAction(
+                                "Approve Next Milestone",
+                                encodeSimpleProposalActionCalldata(
+                                  "approveMilestone(u64)",
+                                  selected.id
+                                )
+                              )
+                            }
+                            className="fs-btn-secondary"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5 text-[#198754]" />
+                            Approve Milestone {selected.approvedMilestones + 1}/
+                            {selected.milestoneCount}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

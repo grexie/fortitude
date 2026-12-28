@@ -29,10 +29,11 @@ pub const PROXY_TIMELOCK_SLOT: [u8; 32] = FIP1967_TIMELOCK_SLOT;
 /// Canonical `SHA3-256("fort:proxy:frozen:v1:")` storage slot (irreversible immutability lock).
 pub const PROXY_FROZEN_SLOT: [u8; 32] = FIP1967_FROZEN_SLOT;
 
-/// Returns `true` if `addr` is one of the four permanently immutable `FIP-101` mainnet vesting contracts.
-/// Per `FIP-1967` §4, these contracts MUST NEVER participate in proxy `delegate-call`.
+/// Returns `true` if `addr` is one of the five permanently immutable `FIP-101` vesting contracts
+/// on Mainnet (`4134`) or Maranaia Testnet (`4314`). Per `FIP-1967` §4, these contracts MUST NEVER
+/// participate in proxy `delegate-call`.
 pub fn is_immutable_vesting_contract(addr: &Address) -> bool {
-    (0u8..4).any(|i| fort_state::treasury::vesting_contract_address(i) == *addr)
+    fort_state::is_fip101_vesting_contract(addr)
 }
 
 #[cfg(test)]
@@ -57,10 +58,16 @@ mod tests {
         .unwrap();
         assert_ne!(PROXY_IMPLEMENTATION_SLOT.as_slice(), eth_eip1967_impl.as_slice());
 
-        // Confirm all 4 FIP-101 vesting contracts are protected.
-        for i in 0..4 {
+        // Confirm all 5 FIP-101 vesting contracts on Mainnet (4134) and Maranaia (4314) are protected.
+        for i in 0..5 {
             assert!(is_immutable_vesting_contract(
                 &fort_state::treasury::vesting_contract_address(i)
+            ));
+            assert!(is_immutable_vesting_contract(
+                &fort_state::treasury::vesting_contract_address_for_chain(
+                    fort_state::treasury::MARANAIA_CHAIN_ID,
+                    i,
+                )
             ));
         }
         assert!(!is_immutable_vesting_contract(&Address([0x11; 32])));

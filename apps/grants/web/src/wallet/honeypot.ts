@@ -1,0 +1,429 @@
+/**
+ * Honeypot End-to-End Encrypted WalletConnect v2 Client (`https://honeypot.grexie.com`)
+ *
+ * Implements Honeypot's exact cross-origin E2E protocol:
+ * - Ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM (`wcCrypto` compatible)
+ * - Relay endpoints: `https://honeypot.grexie.com/api/wc/{publish,poll,ack}` + `wss://honeypot.grexie.com/ws/wc`
+ * - Opens Honeypot in its own dedicated tab (`https://honeypot.grexie.com/#wc=<uri>`) so private
+ *   keys, spend keys, and viewing keys NEVER leave Honeypot.
+ * - Executes real Fortitude Plonky3 STARK shielded contract calls (`fort_signTransaction`) and
+ *   ML-DSA-65 message signatures (`fort_signMessage`) on Maranaia (`fortitude:4314`) and Mainnet (`fortitude:4134`).
+ */
+
+import { x25519 } from "@noble/curves/ed25519";
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex, hexToBytes, toBase64Url } from "../codec/fip4";
+
+export const HONEYPOT_ORIGIN = "https://honeypot.grexie.com";
+
+const te = new TextEncoder();
+const td = new TextDecoder();
+
+const WC_MAX_SKEW_MS = 5 * 60 * 1000;
+const SESSION_STORAGE_KEY = "fortitude_grants:honeypot_session:v1";
+
+export const GRANTS_WC_METHODS = ["fort_signTransaction", "fort_signMessage"];
+
+export interface HoneypotSession {
+  sessionTopic: string;
+  sessionKeyHex: string;
+  safetyCode: string;
+  chains: string[];
+  methods: string[];
+  accounts: string[]; // e.g. ["fortitude:4314:fort1..."]
+  fortAddress: string; // fort1...
+  chainId: number;
+  connectedAt: number;
+}
+
+interface RelayEnvelope {
+  id: string;
+  topic: string;
+  sender: string;
+  ciphertext: string;
+  ts: number;
+  sk?: string;
+}
+
+function fromBase64Url(input: string): Uint8Array {
+  const b64 = input.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+  const bin = atob(b64 + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function randomHex(byteLen: number): string {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return bytesToHex(buf);
+}
+
+function csprngId(prefix: string): string {
+  return `${prefix}_${randomHex(12)}`;
+}
+
+function deriveTopic(keyHex: string): string {
+  return bytesToHex(sha256(hexToBytes(keyHex)));
+}
+
+async function deriveRelayAuth(keyHex: string): Promise<string> {
+  const keyBytes = hexToBytes(keyHex);
+  try {
+    const hkdfKey = await crypto.subtle.importKey("raw", keyBytes as BufferSource, "HKDF", false, [
+      "deriveBits",
+    ]);
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: new Uint8Array(32),
+        info: te.encode("honeypot:wc:relay-auth:v1"),
+      },
+      hkdfKey,
+      256
+    );
+    return bytesToHex(new Uint8Array(bits));
+  } finally {
+    keyBytes.fill(0);
+  }
+}
+
+async function deriveSessionKey(
+  myPrivHex: string,
+  peerPubHex: string
+): Promise<{ sessionKeyHex: string; sessionTopic: string; safetyCode: string }> {
+  const priv = hexToBytes(myPrivHex);
+  const peerPub = hexToBytes(peerPubHex);
+  try {
+    const shared = x25519.getSharedSecret(priv, peerPub);
+    let nz = 0;
+    for (let i = 0; i < shared.length; i++) nz |= shared[i];
+    if (nz === 0) throw new Error("Rejected low-order X25519 peer public key");
+    const hkdfKey = await crypto.subtle.importKey("raw", shared as BufferSource, "HKDF", false, [
+      "deriveBits",
+    ]);
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: new Uint8Array(32),
+        info: te.encode("honeypot:wc:e2e:v2"),
+      },
+      hkdfKey,
+      256
+    );
+    const sessionKey = new Uint8Array(bits);
+    const sessionKeyHex = bytesToHex(sessionKey);
+    const sessionTopic = bytesToHex(sha256(sessionKey));
+    const safetyDigest = bytesToHex(sha256(te.encode(`safety:${sessionTopic}`)));
+    const safetyCode = `${safetyDigest.slice(0, 4)}-${safetyDigest.slice(4, 8)}`.toUpperCase();
+    shared.fill(0);
+    sessionKey.fill(0);
+    return { sessionKeyHex, sessionTopic, safetyCode };
+  } finally {
+    priv.fill(0);
+  }
+}
+
+async function e2eEncrypt(keyHex: string, payload: unknown, aad: string): Promise<string> {
+  const keyBytes = hexToBytes(keyHex);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const pt = te.encode(JSON.stringify(payload));
+  try {
+    const k = await crypto.subtle.importKey("raw", keyBytes as BufferSource, { name: "AES-GCM" }, false, [
+      "encrypt",
+    ]);
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv as BufferSource, additionalData: te.encode(aad) as BufferSource },
+      k,
+      pt as BufferSource
+    );
+    const out = new Uint8Array(1 + 12 + ct.byteLength);
+    out[0] = 0x01;
+    out.set(iv, 1);
+    out.set(new Uint8Array(ct), 13);
+    return toBase64Url(out);
+  } finally {
+    keyBytes.fill(0);
+    pt.fill(0);
+  }
+}
+
+async function e2eDecrypt<T = Record<string, unknown>>(
+  keyHex: string,
+  b64: string,
+  aad: string
+): Promise<T> {
+  const raw = fromBase64Url(b64);
+  if (raw.length < 14 || raw[0] !== 0x01) throw new Error("Invalid E2E envelope");
+  const keyBytes = hexToBytes(keyHex);
+  try {
+    const k = await crypto.subtle.importKey("raw", keyBytes as BufferSource, { name: "AES-GCM" }, false, [
+      "decrypt",
+    ]);
+    const pt = await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: raw.subarray(1, 13) as BufferSource,
+        additionalData: te.encode(aad) as BufferSource,
+      },
+      k,
+      raw.subarray(13) as BufferSource
+    );
+    return JSON.parse(td.decode(new Uint8Array(pt))) as T;
+  } finally {
+    keyBytes.fill(0);
+  }
+}
+
+function isFreshTs(ts: unknown): boolean {
+  return typeof ts === "number" && Number.isFinite(ts) && Math.abs(Date.now() - ts) <= WC_MAX_SKEW_MS;
+}
+
+export class HoneypotGrantsWallet {
+  private readonly selfId = csprngId("grants");
+  private readonly relayOrigin = HONEYPOT_ORIGIN;
+  private walletWindow: Window | null = null;
+  public session: HoneypotSession | null = null;
+
+  constructor() {
+    this.session = this.loadSavedSession();
+  }
+
+  private loadSavedSession(): HoneypotSession | null {
+    try {
+      const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as HoneypotSession;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveSession(s: HoneypotSession | null): void {
+    this.session = s;
+    try {
+      if (s) sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(s));
+      else sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {}
+  }
+
+  private async publish(topic: string, keyHex: string, payload: Record<string, unknown>): Promise<void> {
+    const id = csprngId("msg");
+    const ts = Date.now();
+    const aad = `${topic}:${this.selfId}`;
+    const ciphertext = await e2eEncrypt(keyHex, { ...payload, envId: id }, aad);
+    const auth = await deriveRelayAuth(keyHex);
+    const res = await fetch(`${this.relayOrigin}/api/wc/publish`, {
+      method: "POST",
+      credentials: "omit",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, topic, sender: this.selfId, ciphertext, ts, auth }),
+    });
+    if (!res.ok) {
+      throw new Error(`Honeypot relay publish failed (HTTP ${res.status})`);
+    }
+  }
+
+  private async poll(topic: string, keyHex: string): Promise<RelayEnvelope[]> {
+    const auth = await deriveRelayAuth(keyHex);
+    const res = await fetch(`${this.relayOrigin}/api/wc/poll`, {
+      method: "POST",
+      credentials: "omit",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ topic, auth, limit: 40 }),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { messages?: RelayEnvelope[] };
+    return Array.isArray(data?.messages) ? data.messages : [];
+  }
+
+  private async ack(topic: string, keyHex: string, sks: string[]): Promise<void> {
+    if (!sks.length) return;
+    try {
+      const auth = await deriveRelayAuth(keyHex);
+      await fetch(`${this.relayOrigin}/api/wc/ack`, {
+        method: "POST",
+        credentials: "omit",
+        cache: "no-store",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ topic, auth, sks }),
+      });
+    } catch {}
+  }
+
+  async connect(
+    chainId: number,
+    onPendingLink?: (uri: string, walletUrl: string) => void
+  ): Promise<HoneypotSession> {
+    const symKey = randomHex(32);
+    const pairingTopic = deriveTopic(symKey);
+    const uri = `wc:${pairingTopic}@2?relay-protocol=irn&symKey=${symKey}&relay-data=honeypot`;
+    const priv = x25519.utils.randomPrivateKey();
+    const pub = x25519.getPublicKey(priv);
+    const privHex = bytesToHex(priv);
+    const pubHex = bytesToHex(pub);
+    priv.fill(0);
+
+    const proposalId = csprngId("prop");
+    const caipChain = `fortitude:${chainId}`;
+
+    await this.publish(pairingTopic, symKey, {
+      type: "wc_session_propose",
+      id: proposalId,
+      proposerPublicKey: pubHex,
+      proposer: {
+        name: "Fortitude Grants DAO",
+        description: "grants.fortitude.grexie.com: On-chain reputation voting, grant applications & shielded payouts",
+        url: typeof window !== "undefined" ? window.location.origin : "https://grants.fortitude.grexie.com",
+      },
+      requiredChains: [caipChain],
+      methods: [...GRANTS_WC_METHODS],
+      ts: Date.now(),
+    });
+
+    const walletUrl = `${HONEYPOT_ORIGIN}/#wc=${encodeURIComponent(uri)}`;
+    onPendingLink?.(uri, walletUrl);
+    this.walletWindow = window.open(walletUrl, "honeypot-wallet-tab");
+
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+      const msgs = await this.poll(pairingTopic, symKey);
+      for (const m of msgs) {
+        if (m.sender === this.selfId) continue;
+        try {
+          const dec = await e2eDecrypt<Record<string, unknown>>(
+            symKey,
+            m.ciphertext,
+            `${pairingTopic}:${m.sender}`
+          );
+          if (!isFreshTs(dec.ts)) continue;
+          if (dec.type === "wc_session_reject" && dec.proposalId === proposalId) {
+            throw new Error(String(dec.reason || "Connection rejected in Honeypot Wallet"));
+          }
+          if (dec.type === "wc_session_settle" && typeof dec.responderPublicKey === "string") {
+            if (m.sk) void this.ack(pairingTopic, symKey, [m.sk]);
+            const { sessionKeyHex, sessionTopic, safetyCode } = await deriveSessionKey(
+              privHex,
+              dec.responderPublicKey
+            );
+            const accounts = Array.isArray(dec.accounts) ? (dec.accounts as string[]) : [];
+            const fortEntry =
+              accounts.find((a) => a.startsWith(`${caipChain}:`)) ??
+              accounts.find((a) => a.startsWith("fortitude:"));
+            const fortAddress = fortEntry ? fortEntry.split(":").slice(2).join(":") : "";
+            if (!fortAddress) {
+              throw new Error(
+                `Honeypot approved session without a Fortitude (${caipChain}) account. Switch to a Fortitude account in Honeypot.`
+              );
+            }
+            const next: HoneypotSession = {
+              sessionTopic,
+              sessionKeyHex,
+              safetyCode,
+              chains: Array.isArray(dec.chains) ? (dec.chains as string[]) : [caipChain],
+              methods: Array.isArray(dec.methods) ? (dec.methods as string[]) : [...GRANTS_WC_METHODS],
+              accounts,
+              fortAddress,
+              chainId,
+              connectedAt: Date.now(),
+            };
+            this.saveSession(next);
+            return next;
+          }
+        } catch (err) {
+          if (err instanceof Error && (err.message.includes("rejected") || err.message.includes("Fortitude"))) {
+            throw err;
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 550));
+    }
+    throw new Error("Timed out waiting for approval in the Honeypot Wallet tab.");
+  }
+
+  /**
+   * Sends an E2E-encrypted `fort_signTransaction` contract call request to Honeypot Wallet.
+   * Complies strictly with Honeypot `wcGuard.ts` (explicit chain_id, 64-hex genesis_hash, to, data, value, gas_limit).
+   */
+  async signAndSendContractCall(args: {
+    chainId: number;
+    genesisHash: string;
+    contractAddress: string;
+    dataHex: string;
+    attachedValueWei?: bigint;
+    gasLimit?: number;
+  }): Promise<string> {
+    if (!this.session) {
+      throw new Error("Connect your Honeypot wallet before submitting transactions.");
+    }
+    const reqId = csprngId("req");
+    const caipChain = `fortitude:${args.chainId}`;
+    const txObj = {
+      chain_id: args.chainId,
+      genesis_hash: args.genesisHash.replace(/^0x/i, "").toLowerCase(),
+      from: this.session.fortAddress,
+      to: args.contractAddress,
+      value: (args.attachedValueWei ?? 0n).toString(),
+      data: args.dataHex.startsWith("0x") ? args.dataHex : `0x${args.dataHex}`,
+      gas_limit: args.gasLimit ?? 1_500_000,
+    };
+
+    await this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
+      type: "wc_session_request",
+      id: reqId,
+      chainId: caipChain,
+      method: "fort_signTransaction",
+      params: [txObj],
+      ts: Date.now(),
+    });
+
+    try {
+      this.walletWindow?.focus();
+    } catch {}
+
+    const deadline = Date.now() + 180_000;
+    while (Date.now() < deadline) {
+      const msgs = await this.poll(this.session.sessionTopic, this.session.sessionKeyHex);
+      for (const m of msgs) {
+        if (m.sender === this.selfId) continue;
+        try {
+          const dec = await e2eDecrypt<Record<string, unknown>>(
+            this.session.sessionKeyHex,
+            m.ciphertext,
+            `${this.session.sessionTopic}:${m.sender}`
+          );
+          if (!isFreshTs(dec.ts)) continue;
+          if (dec.type === "wc_session_response" && dec.id === reqId) {
+            if (m.sk) void this.ack(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk]);
+            const errObj = dec.error as { message?: string } | undefined;
+            if (errObj) throw new Error(errObj.message || "Transaction rejected in Honeypot");
+            return String(dec.result ?? "");
+          }
+        } catch (err) {
+          if (err instanceof Error && !err.message.includes("envelope")) throw err;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    throw new Error("Timed out waiting for transaction confirmation in Honeypot.");
+  }
+
+  disconnect(): void {
+    if (this.session) {
+      void this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
+        type: "wc_session_delete",
+        reason: "User disconnected from Fortitude Grants DAO",
+        ts: Date.now(),
+      }).catch(() => {});
+    }
+    this.saveSession(null);
+  }
+}
+
+export const honeypotWallet = new HoneypotGrantsWallet();
