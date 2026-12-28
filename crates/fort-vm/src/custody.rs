@@ -1416,6 +1416,10 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     .await
                     .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
 
+                let ret_bytes_len = match &res {
+                    Ok(out) => out.len(),
+                    Err(reason) => reason.len().min(1_024),
+                };
                 let succeeded = matches!(res, Ok(ref out) if out.len() <= MAX_RETURN_DATA_BYTES);
                 let final_res = match res {
                     Ok(out) if out.len() > MAX_RETURN_DATA_BYTES => Err(format!(
@@ -1423,6 +1427,16 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                         out.len(),
                         MAX_RETURN_DATA_BYTES
                     )),
+                    Err(mut reason) => {
+                        if reason.len() > 1_024 {
+                            let mut end = 1_024;
+                            while !reason.is_char_boundary(end) {
+                                end = end.saturating_sub(1);
+                            }
+                            reason.truncate(end);
+                        }
+                        Err(reason)
+                    }
                     other => other,
                 };
                 if !succeeded {
@@ -1456,7 +1470,10 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     store.data_mut().out_of_fuel = true;
                     return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
                 }
-                consume_host_fuel(&mut store, child_fuel_used)?;
+                consume_host_fuel(
+                    &mut store,
+                    child_fuel_used.saturating_add(crate::host::host_copy_fuel(ret_bytes_len)),
+                )?;
                 Ok((final_res,))
             })
         },

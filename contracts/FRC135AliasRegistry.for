@@ -35,7 +35,6 @@ contract FRC135AliasRegistry {
     uint256 public constant MLDSA65_SIG_LEN = 3309;
 
     uint64 public chainId;
-    uint64 public globalSponsoredNonce;
     uint64 public sponsorEpochBlocks;
     uint64 public maxSponsoredPerEpoch;
     mapping(uint64 => uint64) public sponsoredCountInEpoch;
@@ -104,6 +103,7 @@ contract FRC135AliasRegistry {
     function registerFor(
         bytes memory forts2Public,
         bytes4 forts2Checksum,
+        uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig
     ) external returns (bytes32) {
@@ -111,22 +111,26 @@ contract FRC135AliasRegistry {
         return _registerPkOwned(
             forts2Public,
             forts2Checksum,
+            deadline,
             ownerPk,
             sig,
             "fort:frc135:register-for:v1:"
         );
     }
 
-    /// @notice Zero-balance FIP-103 Mode A sponsored registration (`msg.sender == 0` permitted).
+    /// @notice Zero-balance FIP-103 Mode A sponsored registration (`msg.sender == 0` strictly enforced).
     ///         Enforces the optional on-chain per-epoch anti-spam quota and binds ownership to
     ///         `ownerPkHash = SHA3-256("fort:frc135:pk:v1:" || ownerPk)` after verifying an
     ///         ML-DSA-65 proof-of-possession signature over the registration digest.
     function registerSponsored(
         bytes memory forts2Public,
         bytes4 forts2Checksum,
+        uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig
     ) external returns (bytes32) {
+        // `[HIGH-5]` Strictly restrict Mode A free-quota endpoint to Mode A (`msg.sender == 0`).
+        require(msg.sender == bytes32(0), "FRC135: Mode A only (use registerFor)");
         // Enforce optional on-chain per-epoch sponsored registration cap (anti-spam expenditure bound).
         if (sponsorEpochBlocks > 0 && maxSponsoredPerEpoch > 0) {
             uint64 ep = block.number / sponsorEpochBlocks;
@@ -137,6 +141,7 @@ contract FRC135AliasRegistry {
         return _registerPkOwned(
             forts2Public,
             forts2Checksum,
+            deadline,
             ownerPk,
             sig,
             "fort:frc135:register-sponsored:v1:"
@@ -146,10 +151,12 @@ contract FRC135AliasRegistry {
     function _registerPkOwned(
         bytes memory forts2Public,
         bytes4 forts2Checksum,
+        uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig,
         string memory domainSep
     ) internal returns (bytes32) {
+        require(deadline == 0 || block.number <= deadline, "FRC135: signature expired");
         _validateForts2(forts2Public, forts2Checksum);
         require(ownerPk.length == MLDSA65_PK_LEN, "FRC135: invalid ML-DSA-65 pk");
         require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
@@ -164,6 +171,7 @@ contract FRC135AliasRegistry {
                 this.address,
                 pkHash,
                 authNonce,
+                deadline,
                 sha3(fullForts2)
             )
         );
@@ -173,20 +181,18 @@ contract FRC135AliasRegistry {
         );
         _pkAuthNonce[pkHash] = authNonce + 1;
 
-        uint64 regNonce = globalSponsoredNonce;
-        globalSponsoredNonce = regNonce + 1;
-
-        bytes32 shortAddr = _deriveShortAddress(pkHash, block.timestamp, regNonce);
+        // `[MED-1]` Use per-pkHash `authNonce` (zero global write hotspot under FIP-2930 parallel waves).
+        bytes32 shortAddr = _deriveShortAddress(pkHash, block.timestamp, authNonce);
         require(_status[shortAddr] == STATUS_NONE, "FRC135: alias collision");
 
         _receivingAddress[shortAddr] = fullForts2;
         _owner[shortAddr] = pkHash;
         _ownerKind[shortAddr] = OWNER_MLDSA65_PKHASH;
-        _registrationNonce[shortAddr] = regNonce;
+        _registrationNonce[shortAddr] = authNonce;
         _createdAt[shortAddr] = block.timestamp;
         _status[shortAddr] = STATUS_ACTIVE;
 
-        emit AliasRegistered(shortAddr, pkHash, OWNER_MLDSA65_PKHASH, regNonce, block.timestamp);
+        emit AliasRegistered(shortAddr, pkHash, OWNER_MLDSA65_PKHASH, authNonce, block.timestamp);
         return shortAddr;
     }
 
@@ -230,9 +236,12 @@ contract FRC135AliasRegistry {
         bytes memory newForts2Public,
         bytes4 newForts2Checksum,
         uint64 expectedNonce,
+        uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig
     ) external {
+        require(deadline == 0 || block.number <= deadline, "FRC135: signature expired");
+        require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_MLDSA65_PKHASH, "FRC135: not pk-owned");
         _validateForts2(newForts2Public, newForts2Checksum);
@@ -246,6 +255,7 @@ contract FRC135AliasRegistry {
                 this.address,
                 shortAddress,
                 expectedNonce,
+                deadline,
                 sha3(fullNewForts2)
             )
         );
@@ -262,9 +272,12 @@ contract FRC135AliasRegistry {
     function revokeSigned(
         bytes32 shortAddress,
         uint64 expectedNonce,
+        uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig
     ) external {
+        require(deadline == 0 || block.number <= deadline, "FRC135: signature expired");
+        require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
         require(_ownerKind[shortAddress] == OWNER_MLDSA65_PKHASH, "FRC135: not pk-owned");
         bytes32 pkHash = _verifyPkAuth(shortAddress, ownerPk, expectedNonce);
@@ -275,7 +288,8 @@ contract FRC135AliasRegistry {
                 chainId,
                 this.address,
                 shortAddress,
-                expectedNonce
+                expectedNonce,
+                deadline
             )
         );
         require(
@@ -293,9 +307,12 @@ contract FRC135AliasRegistry {
     function claimCallerTagOwnership(
         bytes32 shortAddress,
         uint64 expectedNonce,
+        uint64 deadline,
         bytes memory ownerPk,
         bytes memory sig
     ) external {
+        require(deadline == 0 || block.number <= deadline, "FRC135: signature expired");
+        require(sig.length == MLDSA65_SIG_LEN, "FRC135: invalid ML-DSA-65 sig");
         bytes32 caller = msg.sender;
         require(caller != bytes32(0), "FRC135: zero caller_tag");
         require(_status[shortAddress] == STATUS_ACTIVE, "FRC135: alias inactive");
@@ -309,7 +326,8 @@ contract FRC135AliasRegistry {
                 this.address,
                 shortAddress,
                 caller,
-                expectedNonce
+                expectedNonce,
+                deadline
             )
         );
         require(
@@ -320,6 +338,14 @@ contract FRC135AliasRegistry {
         _owner[shortAddress] = caller;
         _ownerKind[shortAddress] = OWNER_CALLER_TAG;
         emit AliasOwnershipClaimed(shortAddress, caller);
+    }
+
+    function pkAuthNonce(bytes32 pkHash) external view returns (uint64) {
+        return _pkAuthNonce[pkHash];
+    }
+
+    function callerNonce(bytes32 caller) external view returns (uint64) {
+        return _callerNonce[caller];
     }
 
     function getAlias(bytes32 shortAddress)
@@ -341,7 +367,7 @@ contract FRC135AliasRegistry {
     }
 
     function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
-        return interfaceId == 0x80ada41b || interfaceId == 0xadb8965f;
+        return interfaceId == 0x80ada41b || interfaceId == 0xfcee43e3;
     }
 
     /// @dev Validates canonical 1,216-byte raw `forts2` public material + 4-byte SHA3 checksum:

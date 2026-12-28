@@ -31,8 +31,8 @@ enum Commands {
         /// Optional output path for the FIP-4 JSON ABI.
         #[arg(long)]
         abi: Option<PathBuf>,
-        /// New V7 deployments use slots. Chain 4080 requires legacy.
-        #[arg(long, value_enum, default_value = "legacy")]
+        /// New V7+ deployments use slots (default). Historical Chain 4080 V1–V6 replay uses legacy.
+        #[arg(long, value_enum, default_value = "slots")]
         storage: forc::StorageTarget,
         /// Export V7 field names, canonical types, base slots and packed offsets.
         #[arg(long, requires = "storage")]
@@ -52,12 +52,20 @@ enum Commands {
         input: PathBuf,
         #[arg(long)]
         contract: Option<String>,
+        #[arg(long, value_enum, default_value = "slots")]
+        storage: forc::StorageTarget,
+        #[arg(short = 'I', long = "include")]
+        include: Vec<PathBuf>,
     },
     /// Print the FIP-4 JSON ABI for a `.for` contract.
     Abi {
         input: PathBuf,
         #[arg(long)]
         contract: Option<String>,
+        #[arg(long, value_enum, default_value = "slots")]
+        storage: forc::StorageTarget,
+        #[arg(short = 'I', long = "include")]
+        include: Vec<PathBuf>,
     },
     /// Verify `FIP-1967` V7 slot storage-layout upgrade compatibility between two `.for` contracts.
     CheckUpgrade {
@@ -71,6 +79,8 @@ enum Commands {
         /// Optional contract name in the new file.
         #[arg(long)]
         new_contract: Option<String>,
+        #[arg(short = 'I', long = "include")]
+        include: Vec<PathBuf>,
     },
 }
 
@@ -151,9 +161,20 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Selectors { input, contract } => {
+        Commands::Selectors {
+            input,
+            contract,
+            storage,
+            include,
+        } => {
             let src = std::fs::read_to_string(&input)?;
-            let compiled = forc::compile_source(&src, contract.as_deref())?;
+            let compiled = forc::compile_for_with_imports(
+                &src,
+                Some(&input),
+                &include,
+                contract.as_deref(),
+                storage,
+            )?;
             println!("Contract: {}", compiled.contract_name);
             println!("FRC-165 Interface IDs:");
             for (name, id) in &compiled.abi.interface_ids {
@@ -164,9 +185,20 @@ fn main() -> Result<()> {
                 println!("  {}  {}", entry.selector, entry.signature);
             }
         }
-        Commands::Abi { input, contract } => {
+        Commands::Abi {
+            input,
+            contract,
+            storage,
+            include,
+        } => {
             let src = std::fs::read_to_string(&input)?;
-            let compiled = forc::compile_source(&src, contract.as_deref())?;
+            let compiled = forc::compile_for_with_imports(
+                &src,
+                Some(&input),
+                &include,
+                contract.as_deref(),
+                storage,
+            )?;
             println!("{}", serde_json::to_string_pretty(&compiled.abi)?);
         }
         Commands::CheckUpgrade {
@@ -174,11 +206,24 @@ fn main() -> Result<()> {
             new,
             old_contract,
             new_contract,
+            include,
         } => {
             let old_src = std::fs::read_to_string(&old)?;
             let new_src = std::fs::read_to_string(&new)?;
-            let old_c = forc::compile_for(&old_src, old_contract.as_deref(), forc::StorageTarget::Slots)?;
-            let new_c = forc::compile_for(&new_src, new_contract.as_deref(), forc::StorageTarget::Slots)?;
+            let old_c = forc::compile_for_with_imports(
+                &old_src,
+                Some(&old),
+                &include,
+                old_contract.as_deref(),
+                forc::StorageTarget::Slots,
+            )?;
+            let new_c = forc::compile_for_with_imports(
+                &new_src,
+                Some(&new),
+                &include,
+                new_contract.as_deref(),
+                forc::StorageTarget::Slots,
+            )?;
             let conflicts = forc::layout::check_upgrade_layout(&old_c.layout, &new_c.layout);
             if conflicts.is_empty() {
                 println!(

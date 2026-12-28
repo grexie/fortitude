@@ -145,9 +145,9 @@ contract A {
     match res_ro.status {
         VmStatus::Reverted(msg) => {
             assert!(
-                msg.contains("static-call trapped:")
-                    && msg.contains("storage write forbidden in read-only context"),
-                "F6: expected static-call trapped message, got: {msg}"
+                msg.contains("static-call: storage write forbidden in read-only context")
+                    && !msg.contains("call-contract trapped:"),
+                "F6: expected clean static-call read-only message, got: {msg}"
             );
         }
         other => panic!("expected static-call revert, got: {other:?}"),

@@ -81,9 +81,10 @@ contract UUPSUpgradeable is IFIP1967UUPS {
     function upgradeTo(bytes32 newImpl) external returns (bool) {
         require(bytes32(msg.sender) == sload(FIP1967_ADMIN_SLOT), "UUPS: only admin");
         require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "UUPS: frozen");
+        require(sload(FIP1967_TIMELOCK_SLOT) == bytes32(0), "UUPS: timelock pending");
         require(newImpl != bytes32(0), "UUPS: zero impl");
+        require(newImpl != this.address, "UUPS: self impl");
         sstore(FIP1967_IMPL_SLOT, newImpl);
-        sstore(FIP1967_TIMELOCK_SLOT, bytes32(0));
         pendingActivateHeight = 0;
         emit Upgraded(newImpl);
         return true;
@@ -93,6 +94,7 @@ contract UUPSUpgradeable is IFIP1967UUPS {
         require(bytes32(msg.sender) == sload(FIP1967_ADMIN_SLOT), "UUPS: only admin");
         require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "UUPS: frozen");
         require(newImpl != bytes32(0), "UUPS: zero impl");
+        require(newImpl != this.address, "UUPS: self impl");
         require(delayBlocks > 0, "UUPS: zero delay");
         uint64 activateAt = block.number + delayBlocks;
         sstore(FIP1967_TIMELOCK_SLOT, newImpl);

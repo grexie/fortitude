@@ -26,7 +26,7 @@ pub const MAX_MEMO_BYTES: usize = 64;
 /// Deterministic per-byte host copy fuel charged for Component-Model `Vec<u8>` arguments
 /// before any non-trapping early return (`[VM-02]`).
 #[inline]
-fn host_copy_fuel(total_bytes: usize) -> u64 {
+pub(crate) fn host_copy_fuel(total_bytes: usize) -> u64 {
     (total_bytes as u64).div_ceil(32).saturating_mul(16)
 }
 
@@ -860,12 +860,19 @@ impl HostExtension for FortHostExtension {
                             }
                         }
 
+                        let ret_bytes_len = match &res {
+                            Ok(out) => out.len(),
+                            Err(reason) => reason.len().min(1_024),
+                        };
                         if child_oof {
                             let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
                             store.data_mut().out_of_fuel = true;
                             return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
                         }
-                        consume_host_fuel(&mut store, child_fuel_used)?;
+                        consume_host_fuel(
+                            &mut store,
+                            child_fuel_used.saturating_add(host_copy_fuel(ret_bytes_len)),
+                        )?;
 
                         match res {
                             Ok(out) if out.len() > MAX_RETURN_DATA_BYTES => Ok((Err(format!(
@@ -874,7 +881,16 @@ impl HostExtension for FortHostExtension {
                                 MAX_RETURN_DATA_BYTES
                             )),)),
                             Ok(out) => Ok((Ok(out),)),
-                            Err(msg) => Ok((Err(msg),)),
+                            Err(mut msg) => {
+                                if msg.len() > 1_024 {
+                                    let mut end = 1_024;
+                                    while !msg.is_char_boundary(end) {
+                                        end = end.saturating_sub(1);
+                                    }
+                                    msg.truncate(end);
+                                }
+                                Ok((Err(msg),))
+                            }
                         }
                     })
                 },
@@ -945,7 +961,7 @@ impl HostExtension for FortHostExtension {
                             return Ok((Err("VM handle unavailable for clone-contract".to_string()),));
                         };
 
-                        let (code_hash, code_bytes, new_addr, existing, snap_opt) = {
+                        let (code_hash, code_bytes, new_addr, existing) = {
                             let st = store
                                 .data()
                                 .get_extension::<ContractCallState>()
@@ -954,6 +970,11 @@ impl HostExtension for FortHostExtension {
                                 return Ok((Err(
                                     "static-call: clone-contract forbidden in read-only context"
                                         .to_string(),
+                                ),));
+                            }
+                            if st.overlay.is_in_cloned_init() {
+                                return Ok((Err(
+                                    "clone-contract forbidden inside cloned init frame".to_string(),
                                 ),));
                             }
                             if !matches!(st.overlay.access_scope(), AccessScope::Unrestricted) {
@@ -989,13 +1010,7 @@ impl HostExtension for FortHostExtension {
                             if existing.code_hash.is_some() {
                                 return Ok((Err("cloned contract address already deployed".to_string()),));
                             }
-                            // `[VM-AUD-07]` Avoid deep-cloning block `SnapshotOverlay` when `init_payload` is empty!
-                            let snap_opt = if init_payload.is_empty() {
-                                None
-                            } else {
-                                Some(st.overlay.snapshot_with_clones())
-                            };
-                            (code_hash, code_bytes, new_addr, existing, snap_opt)
+                            (code_hash, code_bytes, new_addr, existing)
                         };
 
                         let mut new_acct = existing;
@@ -1025,6 +1040,19 @@ impl HostExtension for FortHostExtension {
                                     .to_string(),
                             ),));
                         }
+                        // `[HIGH-1]` Expose `new_acct` inside `snap` during its own `init` frame,
+                        // rolling back immediately if `init` reverts or traps.
+                        let snap = {
+                            let st = store
+                                .data_mut()
+                                .get_extension_mut::<ContractCallState>()
+                                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                            let cp = st.overlay.checkpoint();
+                            st.overlay.insert_cloned_account(new_addr, new_acct.clone());
+                            let s = st.overlay.snapshot_with_clones();
+                            st.overlay.rollback(cp);
+                            s
+                        };
                         let remaining_fuel = store.get_fuel().unwrap_or(0);
                         let child_ctx = ChainCallContext {
                             block_height: ctx.block_height,
@@ -1043,7 +1071,7 @@ impl HostExtension for FortHostExtension {
                                 child_ctx,
                                 init_payload,
                                 remaining_fuel,
-                                snap_opt.expect("snap_opt populated for non-empty init_payload"),
+                                snap,
                                 depth + 1,
                             )
                             .await
@@ -1143,6 +1171,11 @@ impl HostExtension for FortHostExtension {
                                 return Ok((Err(
                                     "static-call: init-cloned forbidden in read-only context"
                                         .to_string(),
+                                ),));
+                            }
+                            if st.overlay.is_in_cloned_init() {
+                                return Ok((Err(
+                                    "init-cloned forbidden inside cloned init frame".to_string(),
                                 ),));
                             }
                             if !matches!(st.overlay.access_scope(), AccessScope::Unrestricted) {

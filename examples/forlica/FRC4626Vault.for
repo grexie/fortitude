@@ -91,6 +91,12 @@ contract FRC4626Vault is IFRC4626, IFRC20, IFRC165 {
         return (shares * (ta + 1)) / (totalSupply + 1000);
     }
 
+    /// @notice Deposits `assets` of the underlying `IFRC20` token and mints vault shares to `receiver`.
+    /// @dev On Fortitude, EOA `msg.sender` (`caller_tag`) is contract-scoped (`Poseidon2(spend_key, contract)`),
+    ///      so `msg.sender` on `FRC4626Vault` differs from the same EOA's `msg.sender` on `IFRC20(asset)`.
+    ///      Use `deposit()` from composable contract callers (such as `FIP-4337` `AAAccount` or a router,
+    ///      whose `msg.sender` is its canonical contract address on every contract), or use the push-style
+    ///      `onTokenDeposit()` callback invoked directly by `IFRC20(asset)` for single-step EOA deposits.
     function deposit(uint256 assets, tag32 receiver) external nonReentrant returns (uint256) {
         require(receiver != tag32(0), "FRC4626: zero receiver");
         require(assets > 0, "FRC4626: zero assets");
@@ -124,6 +130,25 @@ contract FRC4626Vault is IFRC4626, IFRC20, IFRC165 {
         emit Transfer(tag32(0), receiver, shares);
         emit Deposit(msg.sender, receiver, assets, shares);
         return assets;
+    }
+
+    /// @notice `[CRIT-1]` Push-style deposit callback for EOA callers with contract-scoped `caller_tag`s.
+    /// @dev Callable ONLY by the underlying `asset` contract immediately after transferring `assets`
+    ///      into `this.address` (e.g. via `transferAndCall`), avoiding cross-contract `caller_tag` mismatch.
+    function onTokenDeposit(tag32 assetSender, uint256 assets, tag32 receiver) external nonReentrant returns (uint256) {
+        require(msg.sender == asset, "FRC4626: only asset");
+        require(receiver != tag32(0), "FRC4626: zero receiver");
+        require(assets > 0, "FRC4626: zero assets");
+        uint256 balAfter = totalAssets();
+        require(balAfter >= assets, "FRC4626: assets not received");
+        uint256 balBefore = balAfter - assets;
+        uint256 shares = (assets * (totalSupply + 1000)) / (balBefore + 1);
+        require(shares > 0, "FRC4626: zero shares");
+        totalSupply += shares;
+        balanceOf[receiver] += shares;
+        emit Transfer(tag32(0), receiver, shares);
+        emit Deposit(assetSender, receiver, assets, shares);
+        return shares;
     }
 
     function withdraw(uint256 assets, tag32 receiver, tag32 owner) external nonReentrant returns (uint256) {

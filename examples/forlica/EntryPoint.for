@@ -4,6 +4,7 @@ pragma forlica ^0.8.0;
 /// @title Minimal FIP-4337 Smart Account Interface called by EntryPoint
 interface IAAAccount {
     function validateUserOp(tag32 signer, tag32 target, uint64 expectedNonce) external returns (bool);
+    function validateSignedUserOp(bytes memory ownerPk, bytes memory sig, tag32 target, bytes32 callDigest, uint64 expectedNonce, uint64 deadline) external returns (bool);
     function executeCall(tag32 target, bytes memory payload, uint128 value, uint64 expectedNonce) external returns (bytes memory);
 }
 
@@ -86,6 +87,43 @@ contract EntryPoint {
         } catch Error(string memory reason) {
             emit UserOperationReverted(op.sender, op.nonce, reason);
             emit UserOperationEvent(op.sender, op.target, op.nonce, false);
+            return false;
+        }
+    }
+
+    /// @notice `[CRIT-1]` Permissionless bundler-compatible UserOperation entry point.
+    /// @dev Authenticates the operation via ML-DSA-65 signature verification inside `AAAccount.validateSignedUserOp`
+    ///      (independent of Fortitude's contract-scoped `caller_tag`), allowing any third-party bundler or
+    ///      paymaster to submit signed UserOperations on behalf of `sender`.
+    function handleSignedOp(
+        tag32 sender,
+        bytes memory ownerPk,
+        bytes memory sig,
+        tag32 target,
+        uint64 opNonce,
+        uint64 deadline,
+        uint128 callValue,
+        bytes memory callData
+    ) external returns (bool) {
+        require(sender != tag32(0) && target != tag32(0), "EP: zero address");
+        bool valid = IAAAccount(sender).validateSignedUserOp(
+            ownerPk,
+            sig,
+            target,
+            sha3(callData),
+            opNonce,
+            deadline
+        );
+        require(valid, "EP: signed AA validation failed");
+
+        totalOpsHandled += 1;
+        try IAAAccount(sender).executeCall(target, callData, callValue, opNonce) returns (bytes memory out) {
+            require(out.length >= 0, "EP: unreachable");
+            emit UserOperationEvent(sender, target, opNonce, true);
+            return true;
+        } catch Error(string memory reason) {
+            emit UserOperationReverted(sender, opNonce, reason);
+            emit UserOperationEvent(sender, target, opNonce, false);
             return false;
         }
     }

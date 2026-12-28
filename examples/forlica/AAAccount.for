@@ -34,6 +34,7 @@ contract AAAccount is IFIP4337Account {
     uint64 public recoveryActivateBlock;
     uint64 public sessionEpoch;
     tag32 public entryPoint;
+    bytes32 public ownerPkHash;
 
     mapping(tag32 => uint64) public sessionExpiry;
     mapping(tag32 => bytes32) public sessionTarget;
@@ -95,6 +96,15 @@ contract AAAccount is IFIP4337Account {
         return true;
     }
 
+    /// `[CRIT-1]` Register an ML-DSA-65 owner public-key hash for bundler-compatible `handleSignedOp`
+    /// verification independent of Fortitude's contract-scoped `caller_tag`.
+    function setOwnerPkHash(bytes32 pkHash) external returns (bool) {
+        require(msg.sender == owner, "AA: only owner");
+        require(pkHash != bytes32(0), "AA: zero pkHash");
+        ownerPkHash = pkHash;
+        return true;
+    }
+
     /// `[CONTRACT-H03]` Allow funding the smart account via FIP-115 Mode A custody.
     function receiveCustody() external payable returns (uint128) {
         uint128 received = custody.accept();
@@ -142,6 +152,43 @@ contract AAAccount is IFIP4337Account {
             return false;
         }
         if (!_isAuthorizedSigner(signer, target)) {
+            return false;
+        }
+        nonce = nonce + 1;
+        return true;
+    }
+
+    /// `[CRIT-1]` Bundler-compatible `FIP-4337` ML-DSA-65 UserOp validation hook.
+    /// Verifies `sha3(ownerPk) == ownerPkHash`, `block.number <= deadline`, and a domain-separated
+    /// ML-DSA-65 signature bound to `(entryPoint, this.address, target, callDigest, expectedNonce, deadline)`.
+    function validateSignedUserOp(
+        bytes memory ownerPk,
+        bytes memory sig,
+        tag32 target,
+        bytes32 callDigest,
+        uint64 expectedNonce,
+        uint64 deadline
+    ) external returns (bool) {
+        require(entryPoint != tag32(0) && msg.sender == entryPoint, "AA: only entryPoint");
+        if (ownerPkHash == bytes32(0) || expectedNonce != nonce || block.number > deadline) {
+            return false;
+        }
+        if (ownerPk.length != 1952 || sig.length != 3309) {
+            return false;
+        }
+        if (sha3(ownerPk) != ownerPkHash) {
+            return false;
+        }
+        bytes32 opHash = sha3(abi.encode(
+            "fort:fip4337:userop:v1",
+            entryPoint,
+            this.address,
+            target,
+            callDigest,
+            expectedNonce,
+            deadline
+        ));
+        if (!crypto.verifyMlDsa65(ownerPk, abi.encode(opHash), sig)) {
             return false;
         }
         nonce = nonce + 1;

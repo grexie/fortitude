@@ -322,6 +322,22 @@ pub(crate) fn link(linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
             if n > u16::MAX as usize {
                 return Err(wasmtime::Error::msg("FIP-4 bytes too long"));
             }
+            // `[LOW-1]` Enforce read-only context and EIP-2200 2,300-gas stipend guard BEFORE
+            // charging COLD read gas or touching the head slot.
+            if store
+                .data()
+                .get_extension::<ContractCallState>()
+                .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?
+                .overlay
+                .is_read_only()
+            {
+                return Err(wasmtime::Error::msg(
+                    "static-call: storage write forbidden in read-only context",
+                ));
+            }
+            if store.get_fuel().unwrap_or(0) <= 2300 {
+                return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+            }
             // Pass `write = true` so warming/checking the head slot does not double-charge
             // `WARM` (100 gas) before `write_slot` immediately writes it (`[VM-L01]`).
             let old = byte_length(read_slot(&mut store, key, true)?.1)?;

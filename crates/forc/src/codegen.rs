@@ -3734,6 +3734,19 @@ impl<'a> Codegen<'a> {
                 }
                 // `bytes(expr).length` or `msg.data.length`
                 if field == "length" {
+                    // `[MED-2]` O(1) fast-path for `msg.data.length` avoiding bump-heap calldata copy!
+                    if let Expr::Member {
+                        object: inner_obj,
+                        field: inner_field,
+                    } = object.as_ref()
+                    {
+                        if matches!(inner_obj.as_ref(), Expr::Ident(id) if id == "msg")
+                            && inner_field == "data"
+                        {
+                            let _ = writeln!(out, "    (i64.extend_i32_u (global.get $call_len))");
+                            return Ok(Type::Uint(64));
+                        }
+                    }
                     let oty = self.emit_expr(out, object, locals, None)?;
                     if matches!(oty, Type::Bytes | Type::String) {
                         let bl = self.alloc_extra_local("blen", "i32");
@@ -4218,8 +4231,14 @@ impl<'a> Codegen<'a> {
                             "    (local.set {buf_loc})\n    (local.set {cur_loc} (i32.add (local.get {buf_loc}) (i32.const 4)))\n    (local.set {end_loc} (i32.add (local.get {cur_loc}) (i32.load (local.get {buf_loc}))))"
                         );
                         let dec_types = parse_abi_decode_type_expr(&args[1])?;
+                        let (trail_p, trail_l) = self.intern_str("trailing ABI decode bytes");
                         if dec_types.len() == 1 {
                             self.emit_decode_fip4_from_cursor(out, &cur_loc, &end_loc, &dec_types[0])?;
+                            // `[MED-2]` Reject trailing garbage bytes (matching `execute` calldata decoding).
+                            let _ = writeln!(
+                                out,
+                                "    (if (i32.ne (local.get {cur_loc}) (local.get {end_loc})) (then (call $set_revert (i32.const {trail_p}) (i32.const {trail_l}))))"
+                            );
                             return Ok(dec_types.into_iter().next().unwrap());
                         }
                         let tup_loc = self.alloc_extra_local("dec_tup", "i32");
@@ -4235,6 +4254,10 @@ impl<'a> Codegen<'a> {
                                 let _ = writeln!(out, "    (local.set {vloc})\n    (i32.store offset={off} (local.get {tup_loc}) (local.get {vloc}))");
                             }
                         }
+                        let _ = writeln!(
+                            out,
+                            "    (if (i32.ne (local.get {cur_loc}) (local.get {end_loc})) (then (call $set_revert (i32.const {trail_p}) (i32.const {trail_l}))))"
+                        );
                         let _ = writeln!(out, "    (local.get {tup_loc})");
                         return Ok(Type::Tuple(dec_types));
                     }

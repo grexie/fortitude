@@ -45,6 +45,7 @@ contract FRC20 is IFRC20, IFRC165 {
         uint256 _initialSupply,
         tag32 _initialHolder
     ) {
+        require(_initialHolder != tag32(0), "FRC20: zero initial holder");
         name = _name;
         symbol = _symbol;
         decimals = _decimals;
@@ -62,8 +63,15 @@ contract FRC20 is IFRC20, IFRC165 {
         return true;
     }
 
+    function unfreeze() external returns (bool) {
+        require(msg.sender == owner, "FRC20: only owner");
+        frozen = false;
+        return true;
+    }
+
     function transfer(tag32 to, uint256 amount) external returns (bool) {
         require(!frozen, "FRC20: frozen");
+        require(to != tag32(0), "FRC20: zero recipient");
         tag32 sender = msg.sender;
         require(balanceOf[sender] >= amount, "FRC20: insufficient balance");
         balanceOf[sender] -= amount;
@@ -82,6 +90,7 @@ contract FRC20 is IFRC20, IFRC165 {
 
     function transferFrom(tag32 from, tag32 to, uint256 amount) external returns (bool) {
         require(!frozen, "FRC20: frozen");
+        require(to != tag32(0), "FRC20: zero recipient");
         tag32 spender = msg.sender;
         require(allowance[from][spender] >= amount, "FRC20: insufficient allowance");
         require(balanceOf[from] >= amount, "FRC20: insufficient balance");

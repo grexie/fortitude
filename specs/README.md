@@ -8,7 +8,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 ## Language & Compiler
 - **[Forlica & `forc` Specification](./FORLICA.md)** — Solidity-style deterministic integer-only smart contract language (`.for`) compiling directly to Fortitude WASI Preview 2 `.wasm`/`.solid` components (supporting legacy `kv` and active V7/V8/V9 `slots` storage).
 
-## Core Protocol Standards (FIPs — Active on `v0.7.6` / Protocol V12 BFT)
+## Core Protocol Standards (FIPs — Active on `v0.8.3` / Protocol V13–V14 BFT)
 
 | Spec | Title | Ethereum Analog | Status |
 |---|---|---|---|
@@ -16,7 +16,7 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FIP-4](./FIP-4.md) | Deterministic Binary ABI (`uint256`, `FIP-114` L2 `u32` LE `zkProof`), Reserved Creator-Only `0x00000000` `init` Opcode & `FORTCLN1` Cloning (V12) | Solidity ABI | Final |
 | [FIP-155](./FIP-155.md) | Replay-Protected Chain ID Binding (`fort:tx:body:v3:` public historical, `fort:tx:body:v2:` shielded, `v4:sponsored`) | EIP-155 | Final |
 | [FIP-1559](./FIP-1559.md) | Local Fee Markets, Per-Contract Base Fee Burn & Priority Tips (V1–V10; reconciled with `FIP-100` in V11+) | EIP-1559 | Final |
-| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots, Deterministic `delegate-call` Execution & UUPS/Transparent Stdlib | EIP-1967 | Active (`v0.5.0`–`v0.7.6`) |
+| [FIP-1967](./FIP-1967.md) | Standard Upgradeable Proxy Slots, Deterministic `delegate-call` Execution & UUPS/Transparent Stdlib | EIP-1967 | Active (`v0.5.0`–`v0.8.3`) |
 | [FIP-2930](./FIP-2930.md) | Explicit State Access Lists (`read_set` / `write_set`) for Parallel Waves | EIP-2930 | Final |
 | [FIP-4337](./FIP-4337.md) | Native Post-Quantum Account Abstraction & WebAuthn PRF Wallets (`EntryPoint.for` cross-contract dispatch in `v0.8.0`) | EIP-4337 | Active Reference (`v0.7.0+`) / EntryPoint `v0.8.0` |
 
@@ -64,4 +64,4 @@ Every contract method across all FRCs uses a **1-for-1 reproducible 4-byte metho
 | [FRC-2612](./FRC-2612.md) | ML-DSA-65 Gasless `permit()` Token Approvals (`uint256`, superseded by `FRC-2634` on shielded-only chains) | ERC-2612 | `0x5e0c8e99` | Draft (Superseded by FRC-2634) |
 | [FRC-4626](./FRC-4626.md) | Tokenized Vault Interface (`uint256`, nested cross-contract asset calls roll into `v0.8.0` / V13) | ERC-4626 | `0x8f78cd9b` | Draft (`v0.7.0` iface / `v0.8.0` composition) |
 | [FRC-134](./FRC-134.md) | Decentralised Service Settlement, Held Tickets & Permissionless Single-Hop Credit Routing (Built on `FIP-115`/`FIP-114`; Zero L1 Consensus Changes; Multi-Hop Deferred) | N/A | Application (`frc134-settlement@0.1.0`) | Draft (Non-Core) |
-| [FRC-135](./FRC-135.md) | Fortitude Short Receiving Alias Registry (`forta1` Bech32m Aliases over Validated `forts2`, Caller-Tag & Mode A `ML-DSA-65` Sponsored Registration, Spam Cap & Canonical Discovery; Zero L1 Consensus Changes) | N/A | `0x85579c60` | Draft (Non-Core) |
+| [FRC-135](./FRC-135.md) | Fortitude Short Receiving Alias Registry (`forta1` Bech32m Aliases over Validated `forts2`, Caller-Tag & Mode A `ML-DSA-65` Sponsored Registration, Spam Cap & Canonical Discovery; Zero L1 Consensus Changes) | N/A | `0xfcee43e3` | Draft (Non-Core) |
