@@ -889,24 +889,45 @@ def main():
             prover_markets.append(market)
         print(f"  Prover fleet markets: {prover_markets}", flush=True)
 
-        # 3. Launch 2x eu-west-1 bootstrap RPCs FIRST so all 10 validators have immediate static seed IPs
-        print("[3/7] Launching 2x eu-west-1 bootstrap RPCs + 10x c7g.xlarge global validators (5 continents)...", flush=True)
-        rpc_iids = []
-        for i in range(2):
-            ud = build_node_userdata(args.image, "full", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS, val_addrs, [])
-            riid, _ = launch_instance("eu-west-1", amis_arm["eu-west-1"], "c7g.large", sgs["eu-west-1"], ud, run_id, f"chaos3-rpc-{i}", "rpc", ebs_gb=30)
-            rpc_iids.append(riid)
-        time.sleep(8)
-        rpc_ips = [
-            paw.aws(["ec2", "describe-instances", "--instance-ids", iid, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region="eu-west-1")
-            for iid in rpc_iids
-        ]
-        seed_peers = [f"{ip}:9665" for ip in rpc_ips]
-
+        # 3. Launch first 2 global validators FIRST as validator-plane P2P seeds (since followers do not
+        #    gossip validator-plane PEX for eclipse resistance!), then launch remaining 8 validators + 2 RPCs
+        #    pointing at those validator seed IPs for an instant 10-of-10 full validator mesh!
+        print("[3/7] Launching 2 seed validators, then remaining 8 global validators + 2 eu-west-1 RPCs (5 continents)...", flush=True)
         val_nodes: List[Dict[str, Any]] = []
+        # Step 3a: Launch val-0 (eu-west-2) first so val-1..9 & RPCs all have a live validator-plane seed!
+        ud0 = build_node_userdata(
+            args.image, "validator", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS,
+            val_addrs, [],
+            validator_seed_hex=val_seeds[0],
+            proposer_shielded_seed_hex=val_shielded_seeds[0],
+            slot_ms=1000,
+        )
+        iid0, _ = launch_instance(paw.GLOBAL_REGIONS[0], amis_arm[paw.GLOBAL_REGIONS[0]], "c7g.xlarge", sgs[paw.GLOBAL_REGIONS[0]], ud0, run_id, f"chaos3-val-0-{paw.GLOBAL_REGIONS[0]}", "validator", 35, False)
+        time.sleep(8)
+        ip0 = paw.aws(["ec2", "describe-instances", "--instance-ids", iid0, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=paw.GLOBAL_REGIONS[0])
+        val_nodes.append({"idx": 0, "region": paw.GLOBAL_REGIONS[0], "instance_id": iid0, "name": f"val-0-{paw.GLOBAL_REGIONS[0]}", "address": val_addrs[0], "ip": ip0, "rpc": f"http://{ip0}:8545"})
+
+        # Step 3b: Launch val-1 (eu-central-1) peering with val-0 so we have 2 redundant validator seeds
+        ud1 = build_node_userdata(
+            args.image, "validator", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS,
+            val_addrs, [f"{ip0}:9665"],
+            validator_seed_hex=val_seeds[1],
+            proposer_shielded_seed_hex=val_shielded_seeds[1],
+            slot_ms=1000,
+        )
+        iid1, _ = launch_instance(paw.GLOBAL_REGIONS[1], amis_arm[paw.GLOBAL_REGIONS[1]], "c7g.xlarge", sgs[paw.GLOBAL_REGIONS[1]], ud1, run_id, f"chaos3-val-1-{paw.GLOBAL_REGIONS[1]}", "validator", 35, False)
+        time.sleep(8)
+        ip1 = paw.aws(["ec2", "describe-instances", "--instance-ids", iid1, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=paw.GLOBAL_REGIONS[1])
+        val_nodes.append({"idx": 1, "region": paw.GLOBAL_REGIONS[1], "instance_id": iid1, "name": f"val-1-{paw.GLOBAL_REGIONS[1]}", "address": val_addrs[1], "ip": ip1, "rpc": f"http://{ip1}:8545"})
+
+        seed_peers = [f"{ip0}:9665", f"{ip1}:9665"]
+
+        # Step 3c: Launch remaining 8 validators + 2 eu-west-1 archive/bootstrap RPCs in parallel!
+        rpc_iids = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-            futs = []
-            for i, region in enumerate(paw.GLOBAL_REGIONS):
+            vfuts = []
+            for i in range(2, len(paw.GLOBAL_REGIONS)):
+                region = paw.GLOBAL_REGIONS[i]
                 ud = build_node_userdata(
                     args.image, "validator", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS,
                     val_addrs, seed_peers,
@@ -914,15 +935,28 @@ def main():
                     proposer_shielded_seed_hex=val_shielded_seeds[i],
                     slot_ms=1000,
                 )
-                futs.append((i, region, ex.submit(launch_instance, region, amis_arm[region], "c7g.xlarge", sgs[region], ud, run_id, f"chaos3-val-{i}-{region}", "validator", 35, False)))
-            for i, region, f in futs:
+                vfuts.append((i, region, ex.submit(launch_instance, region, amis_arm[region], "c7g.xlarge", sgs[region], ud, run_id, f"chaos3-val-{i}-{region}", "validator", 35, False)))
+            rfuts = []
+            for i in range(2):
+                ud = build_node_userdata(args.image, "full", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS, val_addrs, seed_peers)
+                rfuts.append(ex.submit(launch_instance, "eu-west-1", amis_arm["eu-west-1"], "c7g.large", sgs["eu-west-1"], ud, run_id, f"chaos3-rpc-{i}", "rpc", 30, False))
+            for i, region, f in vfuts:
                 iid, _ = f.result()
                 val_nodes.append({"idx": i, "region": region, "instance_id": iid, "name": f"val-{i}-{region}", "address": val_addrs[i]})
+            for f in rfuts:
+                riid, _ = f.result()
+                rpc_iids.append(riid)
 
         time.sleep(10)
+        rpc_ips = [
+            paw.aws(["ec2", "describe-instances", "--instance-ids", iid, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region="eu-west-1")
+            for iid in rpc_iids
+        ]
         for v in val_nodes:
-            v["ip"] = paw.aws(["ec2", "describe-instances", "--instance-ids", v["instance_id"], "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=v["region"])
-            v["rpc"] = f"http://{v['ip']}:8545"
+            if "ip" not in v:
+                v["ip"] = paw.aws(["ec2", "describe-instances", "--instance-ids", v["instance_id"], "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=v["region"])
+                v["rpc"] = f"http://{v['ip']}:8545"
+        seed_peers = seed_peers + [f"{ip}:9665" for ip in rpc_ips]
         prover_urls = []
         for pr, iid, pname in prover_instances:
             ip = paw.aws(["ec2", "describe-instances", "--instance-ids", iid, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region=pr)
