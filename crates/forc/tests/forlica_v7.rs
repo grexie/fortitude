@@ -63,6 +63,7 @@ impl Fixture {
                     contract_address: ADDR,
                     attached_value_commitment: [0; 32],
                     disclosed_value: None,
+                    has_mode_b_deposit: false,
                 },
                 data,
                 fuel,

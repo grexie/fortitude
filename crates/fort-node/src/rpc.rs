@@ -2579,7 +2579,7 @@ async fn handle_http_route(
                 "total_seals_verified": st.total_seals_verified,
                 "total_proof_weight_verified": st.total_proof_weight_verified,
                 "total_escrow_paid": st.total_escrow_paid.to_string(),
-                "epoch_seals_count": st.epoch_seals.len(),
+                "epoch_seals_count": st.epoch_seal_count.max(st.epoch_seals.len() as u64),
                 "sealed_batch_queue_len": node_c.sealed_batch_queue_len(),
                 "recent_block_timings": node_c.recent_block_timings(),
                 "offset": q_offset,

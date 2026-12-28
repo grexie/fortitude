@@ -106,6 +106,7 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 // If caller attached disclosed value or declared FIP-115 custody write key,
                 // serialize exclusively on `target` (`[C-02]`, `FIP-115` §3.3).
                 let has_custody_write = s.disclosed_value.unwrap_or(0) > 0
+                    || s.has_mode_b_deposit
                     || tx.body.write_set.iter().any(|k| {
                         k.contract == target && k.key == fort_state::custody_state_key(&target)
                     });
@@ -608,6 +609,41 @@ pub fn parallel_pre_verify_with_seals(
                             pq_fuel: 0,
                             public_sender: None,
                         };
+                    }
+                    if s.has_mode_b_deposit && s.disclosed_value.is_some() {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some(
+                                "FIP-115 Mode B deposit is mutually exclusive with disclosed_value"
+                                    .into(),
+                            ),
+                            pq_fuel: 0,
+                            public_sender: None,
+                        };
+                    }
+                    if s.has_mode_b_deposit {
+                        if !allow_fip115_custody {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some(
+                                    "FIP-115 Mode B hidden deposit requires FIP-115 custody activation"
+                                        .into(),
+                                ),
+                                pq_fuel: 0,
+                                public_sender: None,
+                            };
+                        }
+                        if s.deploy_salt.is_some() || s.target_contract.is_none() {
+                            return PreVerifyOutcome {
+                                valid: false,
+                                reason: Some(
+                                    "FIP-115 Mode B hidden deposit requires an existing deployed contract target"
+                                        .into(),
+                                ),
+                                pq_fuel: 0,
+                                public_sender: None,
+                            };
+                        }
                     }
                     if shielded_only && s.disclosed_value.unwrap_or(0) > 0 {
                         if !allow_fip115_custody {
@@ -1346,6 +1382,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                         && s.deploy_salt.is_none()
                         && s.fee_sponsor.is_none()
                         && s.disclosed_value.unwrap_or(0) == 0
+                        && !s.has_mode_b_deposit
             )
         });
     if all_pure_shielded {
@@ -2534,9 +2571,9 @@ async fn execute_shielded_tx(
             fee_only_batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
             fee_only_batch.sponsor_epoch_updates.insert(sp.sponsor_id, cur_ep);
             fee_only_batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
-            // [FIP115-AUDIT-H01]: Never consume caller's shielded nullifiers/notes on revert when
-            // `disclosed_value > 0` so attached FORT is NEVER trapped or silently vanished!
-            if s.disclosed_value.unwrap_or(0) == 0 {
+            // [FIP115-AUDIT-H01] / [CRIT-2]: Never consume caller's shielded nullifiers/notes on
+            // revert when `disclosed_value > 0` OR `has_mode_b_deposit` so attached FORT is NEVER trapped!
+            if s.disclosed_value.unwrap_or(0) == 0 && !s.has_mode_b_deposit {
                 fee_only_batch.nullifiers.extend(s.nullifiers.iter().copied());
                 for (cm, enc) in s.output_commitments.iter().zip(s.encrypted_notes.iter()) {
                     fee_only_batch.new_notes.push((*cm, enc.clone()));
@@ -2561,7 +2598,7 @@ async fn execute_shielded_tx(
                 write_batch: Some(fee_only_batch),
                 hotspot_target: Some(contract_addr),
             }
-        } else if s.disclosed_value.unwrap_or(0) > 0 {
+        } else if s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit {
             // [FIP115-AUDIT-H01] FIP-115 §2.1 No-Trapped-Funds & FIP-104 conservation:
             // When an unsponsored shielded call carrying positive `attached_value > 0` fails or
             // reverts without accepting custody, roll back ALL state writes & caller nullifiers
@@ -2697,6 +2734,7 @@ async fn execute_shielded_tx(
         contract_address: contract_addr,
         attached_value_commitment: s.attached_value_commitment,
         disclosed_value: s.disclosed_value,
+        has_mode_b_deposit: s.has_mode_b_deposit,
     };
 
     match vm
@@ -3213,6 +3251,7 @@ async fn execute_public_tx(
         contract_address: to,
         attached_value_commitment: val_cm,
         disclosed_value: Some(p.value),
+        has_mode_b_deposit: false,
     };
 
     let access_scope = build_access_scope(env, to);

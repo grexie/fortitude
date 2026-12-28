@@ -183,6 +183,7 @@ async fn v060_e2e_shielded_stark_tx_gossip_bft_http_fortss01_fortar01_and_status
             encrypted_notes: vec![enc_bob, enc_change],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract: None,
@@ -268,7 +269,10 @@ async fn v060_e2e_shielded_stark_tx_gossip_bft_http_fortss01_fortar01_and_status
         .unwrap();
     assert_eq!(blk1_resp.status(), http::StatusCode::OK);
     let blk1_wire = blk1_resp.into_body().collect().await.unwrap().to_bytes();
-    assert!(blk1_wire.starts_with(b"FORTAR01"));
+    assert!(
+        blk1_wire.starts_with(b"FORTAR01") || blk1_wire.starts_with(b"FORTAR02"),
+        "expected packed FORTAR01/FORTAR02 archive block"
+    );
     let decoded_blk1 = fort_node::packed::decode_archive(&blk1_wire).unwrap();
     assert_eq!(decoded_blk1.header.height, 1);
     assert!(decoded_blk1.bft_qc.is_some());

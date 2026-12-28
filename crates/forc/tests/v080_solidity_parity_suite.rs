@@ -51,6 +51,7 @@ async fn call_existing(
         contract_address: addr,
         attached_value_commitment: [0u8; 32],
         disclosed_value: None,
+        has_mode_b_deposit: false,
     };
     let res = vm
         .execute_contract(

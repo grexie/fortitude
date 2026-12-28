@@ -67,6 +67,7 @@ fn dummy_shielded_call(
     payload: Vec<u8>,
     nullifier_seed: u8,
     disclosed_value: Option<u128>,
+    has_mode_b_deposit: false,
     sponsor: Option<FeeSponsorAuth>,
 ) -> TxEnvelope {
     TxEnvelope {
@@ -137,6 +138,7 @@ fn prove_shielded_transfer(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag: wallet.derive_caller_tag(&Address::ZERO, None),
             target_contract: None,
@@ -201,6 +203,7 @@ fn prove_shielded_contract_call(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: (attached > 0).then_some(attached),
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract: Some(contract),

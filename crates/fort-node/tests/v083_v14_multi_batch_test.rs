@@ -63,6 +63,7 @@ fn make_shielded_transfer(
             encrypted_notes: vec![enc_recip, enc_change],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract: None,

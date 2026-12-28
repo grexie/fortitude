@@ -1051,7 +1051,9 @@ async fn fetch_json_bounded<T: serde::de::DeserializeOwned>(url: &str, max_bytes
 async fn fetch_delta(url: &str) -> Result<DeltaSyncBundle> {
     // Old hosts ignore the format parameter and return their original JSON bundle.
     let bytes = fetch_bytes_bounded(&format!("{url}&format=packed-v1"), crate::packed::DELTA_LIMIT).await?;
-    if bytes.starts_with(crate::packed::DELTA_MAGIC) {
+    if bytes.starts_with(crate::packed::DELTA_MAGIC)
+        || bytes.starts_with(crate::packed::DELTA_MAGIC_V2)
+    {
         crate::packed::decode_delta(&bytes)
     } else {
         Ok(serde_json::from_slice(&bytes)?)

@@ -53,6 +53,7 @@ fn make_real_shielded_tx(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: compute_value_commitment(0, &vb),
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract: None,
@@ -197,7 +198,7 @@ async fn v13_proof_network_batch_seal_verify_replay_and_system_tx_gates() {
     assert_eq!(st.total_seals_verified, 1);
     assert_eq!(st.total_proof_weight_verified, 2);
     assert_eq!(st.total_escrow_paid, PROVER_FEE_PER_WEIGHT * 2);
-    assert_eq!(st.epoch_seals.len(), 1);
+    assert_eq!(st.epoch_seal_count, 1);
 
     // Duplicate replay MUST be rejected
     assert!(pne

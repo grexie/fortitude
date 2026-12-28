@@ -148,6 +148,42 @@ impl ArchiveRegistryState {
     }
 }
 
+/// Binary `postcard` payload header inside `FIP-108` erasure-coded segments (`[CRIT-05]`),
+/// eliminating ~3.7× JSON decimal-integer expansion of `kem_ciphertext` and `seal_bytes`.
+const FIP108_BIN_MAGIC: &[u8; 8] = b"FIP108B2";
+/// Compact binary `postcard` storage prefix for `ArchiveRegistryState` (`[CRIT-03]`).
+const ARCHIVE_REG_BIN_MAGIC: &[u8; 8] = b"FORTAS01";
+
+/// Splits a contiguous slice of blocks into sub-ranges whose binary `FIP108B2` serialization
+/// strictly fits within `MAX_RECONSTRUCTED_SEGMENT_BYTES`, preventing un-reconstructable segments (`[CRIT-05]`).
+pub fn split_blocks_for_erasure_segments(blocks: &[Block]) -> Result<Vec<std::ops::Range<usize>>> {
+    ensure!(!blocks.is_empty(), "cannot split empty block slice");
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut cur_bytes = FIP108_BIN_MAGIC.len() + 8;
+    for (idx, blk) in blocks.iter().enumerate() {
+        let blk_sz = crate::packed::encode_blocks_postcard(std::slice::from_ref(blk))?
+            .len()
+            .saturating_add(8);
+        ensure!(
+            FIP108_BIN_MAGIC.len() + 8 + blk_sz <= MAX_RECONSTRUCTED_SEGMENT_BYTES,
+            "single block at height {} binary size {} exceeds MAX_RECONSTRUCTED_SEGMENT_BYTES ({})",
+            blk.header.height,
+            blk_sz,
+            MAX_RECONSTRUCTED_SEGMENT_BYTES
+        );
+        if idx > start && cur_bytes.saturating_add(blk_sz) > MAX_RECONSTRUCTED_SEGMENT_BYTES {
+            ranges.push(start..idx);
+            start = idx;
+            cur_bytes = FIP108_BIN_MAGIC.len() + 8 + blk_sz;
+        } else {
+            cur_bytes = cur_bytes.saturating_add(blk_sz);
+        }
+    }
+    ranges.push(start..blocks.len());
+    Ok(ranges)
+}
+
 /// Encodes a contiguous slice of finalized blocks into a deterministic `6`-of-`10` erasure-coded segment.
 pub fn package_blocks_to_erasure_segment(
     chain_id: u64,
@@ -166,9 +202,27 @@ pub fn package_blocks_to_erasure_segment(
         );
     }
 
-    let raw_json = serde_json::to_vec(blocks)?;
-    let compressed = compress_fip108_deterministic_v1(&raw_json)?;
+    // `[CRIT-05]` Use compact binary `FIP108B2` + `postcard` and enforce `MAX_RECONSTRUCTED_SEGMENT_BYTES`
+    // BEFORE registration so no un-reconstructable segment can ever be registered or pruned!
+    let mut raw_bytes = Vec::with_capacity(FIP108_BIN_MAGIC.len() + 1024);
+    raw_bytes.extend_from_slice(FIP108_BIN_MAGIC);
+    raw_bytes.extend_from_slice(&crate::packed::encode_blocks_postcard(blocks)?);
+    let uncompressed_len = raw_bytes.len() as u64;
+    ensure!(
+        raw_bytes.len() <= MAX_RECONSTRUCTED_SEGMENT_BYTES,
+        "archive segment uncompressed size {} exceeds MAX_RECONSTRUCTED_SEGMENT_BYTES ({}); split with split_blocks_for_erasure_segments",
+        raw_bytes.len(),
+        MAX_RECONSTRUCTED_SEGMENT_BYTES
+    );
+    let compressed = compress_fip108_deterministic_v1(&raw_bytes)?;
+    drop(raw_bytes); // Free raw buffer immediately to minimize peak memory (`[CRIT-05]`).
     let compressed_len = compressed.len() as u64;
+    ensure!(
+        compressed.len() <= MAX_RECONSTRUCTED_SEGMENT_BYTES,
+        "archive segment compressed size {} exceeds MAX_RECONSTRUCTED_SEGMENT_BYTES ({})",
+        compressed.len(),
+        MAX_RECONSTRUCTED_SEGMENT_BYTES
+    );
 
     // Split `compressed` into 6 equal-length data shards (padded with zero bytes to multiple of 6).
     let shard_len = compressed.len().div_ceil(ARCHIVE_DATA_SHARDS).max(1);
@@ -181,8 +235,11 @@ pub fn package_blocks_to_erasure_segment(
             data_shards[i][..(end - off)].copy_from_slice(&compressed[off..end]);
         }
     }
+    let payload_sha = sha3_256(&compressed);
+    drop(compressed);
 
     let shards = cauchy_encode_6_10(&data_shards);
+    drop(data_shards);
     let mut shard_roots = [[0u8; 32]; ARCHIVE_TOTAL_SHARDS];
     let mut shard_leaf_hashes: [Vec<[u8; 32]>; ARCHIVE_TOTAL_SHARDS] =
         std::array::from_fn(|_| Vec::new());
@@ -202,7 +259,6 @@ pub fn package_blocks_to_erasure_segment(
         note_root: last_blk.header.note_root,
         nullifier_root: last_blk.header.nullifier_root,
     };
-    let payload_sha = sha3_256(&compressed);
     let manifest_bytes = build_fip108_manifest_v2(&Fip108ManifestParams {
         chain_id,
         genesis_hash,
@@ -213,7 +269,7 @@ pub fn package_blocks_to_erasure_segment(
         first_block_hash: first_hash,
         last_block_hash: last_hash,
         end_roots,
-        uncompressed_len: raw_json.len() as u64,
+        uncompressed_len,
         compressed_len,
         k: ARCHIVE_DATA_SHARDS as u16,
         n: ARCHIVE_TOTAL_SHARDS as u16,
@@ -318,8 +374,15 @@ pub fn reconstruct_segment_from_shards(
         );
     }
 
-    let raw_json = decompress_fip108_deterministic_v1(&compressed, MAX_RECONSTRUCTED_SEGMENT_BYTES)?;
-    let blocks: Vec<Block> = serde_json::from_slice(&raw_json)?;
+    let raw_payload =
+        decompress_fip108_deterministic_v1(&compressed, MAX_RECONSTRUCTED_SEGMENT_BYTES)?;
+    drop(compressed);
+    let blocks: Vec<Block> = if let Some(bin) = raw_payload.strip_prefix(FIP108_BIN_MAGIC) {
+        crate::packed::decode_blocks_postcard(bin)?
+    } else {
+        serde_json::from_slice(&raw_payload)?
+    };
+    drop(raw_payload);
     ensure!(!blocks.is_empty(), "reconstructed empty block list");
     ensure!(
         blocks.first().unwrap().header.height == record.start_height
@@ -355,20 +418,33 @@ impl ArchiveService {
         let Some(raw) = self.provider.get_storage(&self.reg_addr, b"state")? else {
             return Ok(ArchiveRegistryState::default());
         };
+        if let Some(bin) = raw.strip_prefix(ARCHIVE_REG_BIN_MAGIC) {
+            return Ok(postcard::from_bytes(bin)?);
+        }
         Ok(serde_json::from_slice(&raw)?)
     }
 
     fn save_state(&self, st: &ArchiveRegistryState) -> Result<()> {
         let mut batch = StateWriteBatch::default();
+        let mut bin = Vec::with_capacity(ARCHIVE_REG_BIN_MAGIC.len() + 256);
+        bin.extend_from_slice(ARCHIVE_REG_BIN_MAGIC);
+        bin.extend_from_slice(&postcard::to_allocvec(st)?);
+        batch.storage.insert((self.reg_addr, b"state".to_vec()), Some(bin));
         batch.storage.insert(
-            (self.reg_addr, b"state".to_vec()),
-            Some(serde_json::to_vec(st)?),
+            (self.reg_addr, b"root".to_vec()),
+            Some(st.archive_manifest_root().to_vec()),
         );
         self.provider.commit_batch(batch)?;
         Ok(())
     }
 
     pub fn archive_manifest_root(&self) -> Result<[u8; 32]> {
+        // `[CRIT-03]` O(1) cached 32-byte root slot avoids per-block state deserialization!
+        if let Some(raw) = self.provider.get_storage(&self.reg_addr, b"root")? {
+            if let Ok(arr) = <[u8; 32]>::try_from(raw) {
+                return Ok(arr);
+            }
+        }
         Ok(self.load_state()?.archive_manifest_root())
     }
 

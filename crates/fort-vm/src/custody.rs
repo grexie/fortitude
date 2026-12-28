@@ -1396,6 +1396,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     contract_address: target_addr,
                     attached_value_commitment: forwarded_val_cm,
                     disclosed_value: None,
+                    has_mode_b_deposit: true,
                 };
 
                 let (res, mut returned_overlay, returned_journal, child_fuel_used, child_oof) = vm

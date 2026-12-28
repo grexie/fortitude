@@ -55,6 +55,8 @@ pub struct WasmProveRequest {
     pub tag_salt_hex: Option<String>,
     pub caller_tag_hex: String,
     pub disclosed_value: Option<String>,
+    #[serde(default)]
+    pub has_mode_b_deposit: bool,
     pub pub_inputs_digest_hex: String,
     pub zk_blinding_seed_hex: String,
 }
@@ -343,6 +345,11 @@ pub fn exec_prove_json(req_json: &str) -> String {
             },
             disclosed_limbs: u128_to_limbs5(disc_opt.unwrap_or(0)),
             pub_inputs_digest: bytes32_to_koala_hashed(&decode_hex32(&req.pub_inputs_digest_hex)?),
+            has_mode_b_deposit: if req.has_mode_b_deposit || (disc_opt.is_none() && att_val > 0) {
+                KoalaBear::ONE
+            } else {
+                KoalaBear::ZERO
+            },
         };
 
         let zk_seed = Zeroizing::new(decode_hex32(&req.zk_blinding_seed_hex)?);

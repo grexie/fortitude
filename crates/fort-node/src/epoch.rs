@@ -272,6 +272,10 @@ pub struct EpochEngine {
     pub config: EpochConfig,
 }
 
+/// Compact binary `postcard` storage prefix for `EpochConsensusState` (`[CRIT-03]`),
+/// eliminating ~7.5 KiB JSON integer-array pubkey bloat while keeping legacy JSON read compat.
+const EPOCH_REG_BIN_MAGIC: &[u8; 8] = b"FORTEP01";
+
 impl EpochEngine {
     pub fn new(provider: Arc<dyn StateProvider>, config: EpochConfig) -> Self {
         Self {
@@ -285,20 +289,33 @@ impl EpochEngine {
         let Some(raw) = self.provider.get_storage(&self.reg_addr, b"state")? else {
             return Ok(EpochConsensusState::default());
         };
+        if let Some(bin) = raw.strip_prefix(EPOCH_REG_BIN_MAGIC) {
+            return Ok(postcard::from_bytes(bin)?);
+        }
         Ok(serde_json::from_slice(&raw)?)
     }
 
     fn save_state(&self, st: &EpochConsensusState) -> Result<()> {
         let mut batch = StateWriteBatch::default();
+        let mut bin = Vec::with_capacity(EPOCH_REG_BIN_MAGIC.len() + 256);
+        bin.extend_from_slice(EPOCH_REG_BIN_MAGIC);
+        bin.extend_from_slice(&postcard::to_allocvec(st)?);
+        batch.storage.insert((self.reg_addr, b"state".to_vec()), Some(bin));
         batch.storage.insert(
-            (self.reg_addr, b"state".to_vec()),
-            Some(serde_json::to_vec(st)?),
+            (self.reg_addr, b"root".to_vec()),
+            Some(st.storage_root().to_vec()),
         );
         self.provider.commit_batch(batch)?;
         Ok(())
     }
 
     pub fn storage_root(&self) -> Result<[u8; 32]> {
+        // `[CRIT-03]` O(1) cached 32-byte root slot avoids per-block state deserialization!
+        if let Some(raw) = self.provider.get_storage(&self.reg_addr, b"root")? {
+            if let Ok(arr) = <[u8; 32]>::try_from(raw) {
+                return Ok(arr);
+            }
+        }
         Ok(self.load_state()?.storage_root())
     }
 
@@ -690,23 +707,33 @@ impl EpochEngine {
             }
         }
 
-        // Allocate Proof Network payouts directly to winning prover_payout commitments
-        for (i, (batch_id, prover_payout, share)) in emission.proof_network_payouts.iter().enumerate()
-        {
+        // `[CRIT-03]` Aggregate Proof Network payouts per `(epoch, prover_payout)` so `pending_liabilities`
+        // grows O(active_provers) instead of O(total_seals_per_week = 30M+ at 50k TPS)!
+        let mut prover_totals: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+        for (_batch_id, prover_payout, share) in &emission.proof_network_payouts {
             if *share > 0 {
+                *prover_totals.entry(*prover_payout).or_insert(0) = prover_totals
+                    .get(prover_payout)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(*share);
+            }
+        }
+        for (i, (prover_payout, share)) in prover_totals.into_iter().enumerate() {
+            if share > 0 {
                 st.pending_liabilities.push(PendingRewardLiability {
-                    id: make_liab_id(3, batch_id, i as u32),
+                    id: make_liab_id(3, &prover_payout, i as u32),
                     epoch_earned: epoch,
                     maturity_epoch,
                     pillar: RewardPillar::ProofNetwork,
                     provider_id: [0u8; 32],
-                    payout_commitment: *prover_payout,
+                    payout_commitment: prover_payout,
                     reward_payment_address: Vec::new(),
-                    amount: *share,
+                    amount: share,
                     cancelled: false,
                     matured: false,
                 });
-                newly_accrued_pending = newly_accrued_pending.saturating_add(*share);
+                newly_accrued_pending = newly_accrued_pending.saturating_add(share);
             }
         }
 
@@ -803,6 +830,11 @@ impl EpochEngine {
                     (cm, None)
                 };
 
+                // `[CRIT-02]` Guard against `MAX_NOTE_TREE_LEAVES` panic if matured reward notes
+                // cross the depth-20 note-tree epoch boundary!
+                if note_tree.len() >= fort_state::trie::MAX_NOTE_TREE_LEAVES {
+                    *note_tree = fort_state::NoteCommitmentTree::default();
+                }
                 note_tree.append(commitment);
                 minted_notes.push(MintedRewardNote {
                     liability_id: liab.id,
@@ -814,8 +846,20 @@ impl EpochEngine {
             }
         }
 
-        // Prune settled liabilities to keep state compact
+        // Prune settled liabilities, old PoSt epoch maps, and terminated sectors with no remaining
+        // active liabilities so `EpochConsensusState` stays bounded over years of operation (`[CRIT-03]`).
         st.pending_liabilities.retain(|l| !l.matured && !l.cancelled);
+        st.verified_posts_in_epoch
+            .retain(|ep_s, _| ep_s.parse::<u64>().map_or(false, |e| e > epoch));
+        let providers_with_pending: BTreeSet<[u8; 32]> = st
+            .pending_liabilities
+            .iter()
+            .map(|l| l.provider_id)
+            .collect();
+        st.sectors.retain(|_, sec| {
+            sec.status != SectorPostStatus::Terminated
+                || providers_with_pending.contains(&sec.provider_id)
+        });
         st.total_rewards_matured = st.total_rewards_matured.saturating_add(newly_matured_total);
         st.total_liabilities_cancelled = st
             .total_liabilities_cancelled

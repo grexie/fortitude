@@ -56,6 +56,8 @@ pub struct ChainCallContext {
     pub attached_value_commitment: [u8; 32],
     /// Present only if the caller explicitly opted into disclosing attached value.
     pub disclosed_value: Option<u128>,
+    /// Explicit FIP-115 Mode B hidden-amount deposit flag proven in `FortV05KoalaAir` (`[CRIT-2]`).
+    pub has_mode_b_deposit: bool,
 }
 
 /// Per-transaction state stored inside `WorkerState`'s typed extension map.
@@ -1032,6 +1034,7 @@ impl HostExtension for FortHostExtension {
                             contract_address: new_addr,
                             attached_value_commitment: [0u8; 32],
                             disclosed_value: None,
+                            has_mode_b_deposit: false,
                         };
                         let (res, maybe_batch, child_events, child_fuel_used, child_oof) = vm
                             .execute_cloned_init_frame(
@@ -1184,6 +1187,7 @@ impl HostExtension for FortHostExtension {
                             contract_address: cloned_addr,
                             attached_value_commitment: [0u8; 32],
                             disclosed_value: None,
+                            has_mode_b_deposit: false,
                         };
                         let (res, maybe_batch, child_events, child_fuel_used, child_oof) = vm
                             .execute_cloned_init_frame(
@@ -1390,6 +1394,7 @@ impl HostExtension for FortHostExtension {
                             } else {
                                 None
                             },
+                            has_mode_b_deposit: false,
                         };
 
                         let (res, mut returned_overlay, returned_journal, child_fuel_used, child_oof) = vm
@@ -1588,6 +1593,7 @@ impl HostExtension for FortHostExtension {
                             contract_address: target_addr,
                             attached_value_commitment: [0u8; 32],
                             disclosed_value: None,
+                            has_mode_b_deposit: false,
                         };
 
                         let (res, returned_overlay, _returned_journal, child_fuel_used, child_oof) = vm

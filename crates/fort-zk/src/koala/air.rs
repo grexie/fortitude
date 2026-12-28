@@ -37,11 +37,11 @@ pub const ROWS_PER_SLOT: usize = 7;
 pub const ACTIVE_ROWS: usize = SLOTS * ROWS_PER_SLOT; // 511 <= 512
 pub const MAIN_W: usize = 88;
 pub const PREP_W: usize = 39;
-/// 91 KoalaBear public inputs:
+/// 92 KoalaBear public inputs:
 /// `anchor_root(8) || nf0(8) || nf1(8) || out_cm0(8) || out_cm1(8) || val_cm(8) || caller_tag(8)`
 /// `|| asset_id(8) || target_contract(8) || fee_limbs(5) || has_disclosed(1) || disclosed_limbs(5)`
-/// `|| pub_inputs_digest(8)`
-pub const PUB_N: usize = 91;
+/// `|| pub_inputs_digest(8) || has_mode_b_deposit(1)`
+pub const PUB_N: usize = 92;
 
 // Main trace columns (88)
 const C_ST: usize = 0; // 0..16  : Poseidon2-16 state
@@ -184,6 +184,10 @@ pub struct KoalaPublic {
     pub has_disclosed_value: F,
     pub disclosed_limbs: [F; 5],
     pub pub_inputs_digest: KoalaDigest,
+    /// Explicit FIP-115 Mode B hidden-amount deposit bit (`[CRIT-2]`).
+    /// Must be boolean, mutually exclusive with `has_disclosed_value`, and whenever BOTH
+    /// `has_disclosed_value == 0` and `has_mode_b_deposit == 0`, the AIR enforces `attached_value == 0`.
+    pub has_mode_b_deposit: F,
 }
 
 impl KoalaPublic {
@@ -202,6 +206,7 @@ impl KoalaPublic {
         out[77] = self.has_disclosed_value;
         out[78..83].copy_from_slice(&self.disclosed_limbs);
         out[83..91].copy_from_slice(&self.pub_inputs_digest);
+        out[91] = self.has_mode_b_deposit;
         out
     }
 
@@ -223,10 +228,11 @@ impl KoalaPublic {
             has_disclosed_value: f[77],
             disclosed_limbs: f[78..83].try_into().unwrap(),
             pub_inputs_digest: f[83..91].try_into().unwrap(),
+            has_mode_b_deposit: f[91],
         })
     }
 
-    /// Encodes all 91 public inputs as 364 little-endian bytes (`91 × u32`, for `FIP-114` `zk.verify`).
+    /// Encodes all 92 public inputs as 368 little-endian bytes (`92 × u32`, for `FIP-114` `zk.verify`).
     pub fn to_bytes(&self) -> Vec<u8> {
         let felts = self.to_felts();
         let mut out = Vec::with_capacity(PUB_N * 4);
@@ -318,6 +324,11 @@ pub fn derive_koala_public(
         has_disclosed_value: if disclosed.is_some() { F::ONE } else { F::ZERO },
         disclosed_limbs: u128_to_limbs5(disclosed.unwrap_or(0)),
         pub_inputs_digest,
+        has_mode_b_deposit: if disclosed.is_none() && w.attached_value > 0 {
+            F::ONE
+        } else {
+            F::ZERO
+        },
     }
 }
 
@@ -354,6 +365,18 @@ pub fn validate_koala_witness(w: &KoalaWitness, pub_in: &KoalaPublic) -> Result<
         }
     } else if pub_in.has_disclosed_value != F::ZERO {
         return Err("has_disclosed_value must be boolean".into());
+    }
+    if pub_in.has_mode_b_deposit != F::ZERO && pub_in.has_mode_b_deposit != F::ONE {
+        return Err("has_mode_b_deposit must be boolean".into());
+    }
+    if pub_in.has_disclosed_value == F::ONE && pub_in.has_mode_b_deposit == F::ONE {
+        return Err("has_disclosed_value and has_mode_b_deposit are mutually exclusive".into());
+    }
+    if pub_in.has_disclosed_value == F::ZERO
+        && pub_in.has_mode_b_deposit == F::ZERO
+        && w.attached_value != 0
+    {
+        return Err("non-zero attached_value requires disclosed_value or has_mode_b_deposit".into());
     }
 
     let spk = p2_sponge(DOM_SPEND_PK, &[w.spend_key]);
@@ -1114,14 +1137,21 @@ fn eval_range_and_balance<AB: AirBuilder<F = F>>(
     let two = AB::Expr::from_u32(2);
     let act1 = local[C_ACT1].clone();
 
-    // --- 4. Row 0 invariants: active1 boolean, inactive in1 == 0, contract disclosed_value ---
+    // --- 4. Row 0 invariants: active1 boolean, inactive in1 == 0, contract disclosed_value & Mode B deposit bit ---
     let mut r0b = builder.when_first_row();
     r0b.assert_bool(act1.clone());
     let has_disc = pv[77].clone();
+    let has_mode_b = pv[91].clone();
     r0b.assert_bool(has_disc.clone());
+    r0b.assert_bool(has_mode_b.clone());
+    r0b.assert_zero(has_disc.clone() * has_mode_b.clone());
+    let no_deposit = one.clone() - has_disc.clone() - has_mode_b;
     for k in 0..5 {
         r0b.assert_zero((one.clone() - act1.clone()) * local[C_IN1 + k].clone());
         r0b.assert_zero(has_disc.clone() * (local[C_ATT + k].clone() - pv[78 + k].clone()));
+        // `[CRIT-2]` When neither Mode A disclosed nor Mode B hidden deposit is declared,
+        // `attached_value` MUST be strictly zero so hidden deposits can never be silently burned.
+        r0b.assert_zero(no_deposit.clone() * local[C_ATT + k].clone());
     }
 
     // --- 5. 6 × 128-bit binary range proofs (rows 0..128) ---

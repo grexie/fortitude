@@ -168,11 +168,22 @@ pub struct ProverNetworkState {
     pub total_seals_verified: u64,
     pub total_proof_weight_verified: u64,
     pub total_escrow_paid: u128,
-    /// Seals accepted in the current epoch (consumed by `EpochEngine::transition`).
+    /// Legacy pre-v0.9 inline seal list (kept empty on v0.9+ writes; active epoch work is sharded
+    /// per `(epoch, prover_payout)` in keyed storage slots `ep_work:` / `ep_provers:` `[CRIT-03]`).
+    #[serde(default)]
     pub epoch_seals: Vec<VerifiedSealWork>,
+    /// O(1) count of verified seals accepted in `current_epoch` (`[CRIT-03]`).
+    #[serde(default)]
+    pub epoch_seal_count: u64,
+    /// O(1) sum of verified proof weight accepted in `current_epoch` (`[CRIT-03]`).
+    #[serde(default)]
+    pub epoch_total_weight: u64,
     /// Cumulative escrowed `prover_fee` payouts credited per `prover_payout` commitment (hex).
     pub escrow_credits_by_payout: BTreeMap<String, u128>,
 }
+
+/// Deterministic block interval between automatic `ProverNetworkEngine` epoch-seal drains (`[CRIT-03]`).
+pub const PROVER_EPOCH_BLOCKS: u64 = 1_800;
 
 /// Durable Proof Network consensus manager backed by `StateProvider`.
 pub struct ProverNetworkEngine {
@@ -193,6 +204,90 @@ impl ProverNetworkEngine {
         k.extend_from_slice(prefix);
         k.extend_from_slice(id);
         k
+    }
+
+    fn epoch_provers_key(epoch: u64) -> Vec<u8> {
+        let mut k = Vec::with_capacity(11 + 8);
+        k.extend_from_slice(b"ep_provers:");
+        k.extend_from_slice(&epoch.to_le_bytes());
+        k
+    }
+
+    fn epoch_work_key(epoch: u64, prover_payout: &[u8; 32]) -> Vec<u8> {
+        let mut k = Vec::with_capacity(8 + 8 + 32);
+        k.extend_from_slice(b"ep_work:");
+        k.extend_from_slice(&epoch.to_le_bytes());
+        k.extend_from_slice(prover_payout);
+        k
+    }
+
+    fn load_epoch_provers(&self, epoch: u64) -> Result<Vec<[u8; 32]>> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::epoch_provers_key(epoch))?
+        else {
+            return Ok(Vec::new());
+        };
+        ensure!(
+            raw.len() % 32 == 0,
+            "corrupt ep_provers blob length {} for epoch {epoch}",
+            raw.len()
+        );
+        let mut out = Vec::with_capacity(raw.len() / 32);
+        for chunk in raw.chunks_exact(32) {
+            out.push(chunk.try_into().unwrap());
+        }
+        Ok(out)
+    }
+
+    fn load_epoch_work(&self, epoch: u64, prover_payout: &[u8; 32]) -> Result<u64> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::epoch_work_key(epoch, prover_payout))?
+        else {
+            return Ok(0);
+        };
+        let arr: [u8; 8] = raw
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("corrupt ep_work u64 in prover registry"))?;
+        Ok(u64::from_le_bytes(arr))
+    }
+
+    /// Returns aggregated verified proof work per `prover_payout` in the current epoch (`[CRIT-03]`).
+    pub fn current_epoch_work_summary(&self) -> Result<Vec<VerifiedSealWork>> {
+        let st = self.load_state()?;
+        let mut by_payout: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        for w in &st.epoch_seals {
+            *by_payout.entry(w.prover_payout).or_insert(0) = by_payout
+                .get(&w.prover_payout)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(w.verified_proof_weight);
+        }
+        for payout in self.load_epoch_provers(st.current_epoch)? {
+            let wt = self.load_epoch_work(st.current_epoch, &payout)?;
+            if wt > 0 {
+                *by_payout.entry(payout).or_insert(0) = by_payout
+                    .get(&payout)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(wt);
+            }
+        }
+        Ok(by_payout
+            .into_iter()
+            .map(|(prover_payout, verified_proof_weight)| {
+                let mut pre = Vec::with_capacity(64);
+                pre.extend_from_slice(b"fort:v14:epoch-seal-agg:");
+                pre.extend_from_slice(&st.current_epoch.to_le_bytes());
+                pre.extend_from_slice(&prover_payout);
+                VerifiedSealWork {
+                    batch_id: sha3_256(&pre),
+                    prover_payout,
+                    verified_proof_weight,
+                }
+            })
+            .collect())
     }
 
     /// Registers a canonical `FTDESC01` outer batch-seal verifier descriptor by its `verifier_id`.
@@ -535,8 +630,15 @@ impl ProverNetworkEngine {
     ) -> Result<(ProverNetworkState, StateWriteBatch)> {
         ensure!(verified.len() == seals.len(), "verified/seals length mismatch");
         let mut st = self.load_state()?;
+        let epoch = st.current_epoch;
         let mut batch = StateWriteBatch::default();
         let mut local_payout_credits: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+        let mut local_epoch_work: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut epoch_provers: std::collections::BTreeSet<[u8; 32]> = self
+            .load_epoch_provers(epoch)?
+            .into_iter()
+            .collect();
+        let initial_provers_len = epoch_provers.len();
         for (&(batch_id, verified_weight), &seal) in verified.iter().zip(seals.iter()) {
             ensure!(
                 seal.prover_payout != [0u8; 32],
@@ -565,6 +667,8 @@ impl ProverNetworkEngine {
             st.total_proof_weight_verified = st
                 .total_proof_weight_verified
                 .saturating_add(verified_weight);
+            st.epoch_seal_count = st.epoch_seal_count.saturating_add(1);
+            st.epoch_total_weight = st.epoch_total_weight.saturating_add(verified_weight);
 
             let prev_credit = if let Some(&c) = local_payout_credits.get(&seal.prover_payout) {
                 c
@@ -581,11 +685,14 @@ impl ProverNetworkEngine {
             {
                 st.escrow_credits_by_payout.insert(key_hex, next_credit);
             }
-            st.epoch_seals.push(VerifiedSealWork {
-                batch_id,
-                prover_payout: seal.prover_payout,
-                verified_proof_weight: verified_weight,
-            });
+            // `[CRIT-03]` Aggregate per-epoch prover work into sharded keyed slots (constant-size `state`!).
+            let prev_w = if let Some(&w) = local_epoch_work.get(&seal.prover_payout) {
+                w
+            } else {
+                self.load_epoch_work(epoch, &seal.prover_payout)?
+            };
+            local_epoch_work.insert(seal.prover_payout, prev_w.saturating_add(verified_weight));
+            epoch_provers.insert(seal.prover_payout);
             batch
                 .storage
                 .insert((self.reg_addr, Self::key(b"seen:", &batch_id)), Some(vec![1]));
@@ -596,6 +703,22 @@ impl ProverNetworkEngine {
             batch.storage.insert(
                 (self.reg_addr, Self::key(b"escrow:", &seal.prover_payout)),
                 Some(next_credit.to_le_bytes().to_vec()),
+            );
+        }
+        for (payout, total_w) in local_epoch_work {
+            batch.storage.insert(
+                (self.reg_addr, Self::epoch_work_key(epoch, &payout)),
+                Some(total_w.to_le_bytes().to_vec()),
+            );
+        }
+        if epoch_provers.len() != initial_provers_len {
+            let mut blob = Vec::with_capacity(epoch_provers.len() * 32);
+            for p in &epoch_provers {
+                blob.extend_from_slice(p);
+            }
+            batch.storage.insert(
+                (self.reg_addr, Self::epoch_provers_key(epoch)),
+                Some(blob),
             );
         }
         batch.storage.insert(
@@ -736,6 +859,8 @@ impl ProverNetworkEngine {
         st.total_proof_weight_verified = st
             .total_proof_weight_verified
             .saturating_add(verified_weight);
+        st.epoch_seal_count = st.epoch_seal_count.saturating_add(1);
+        st.epoch_total_weight = st.epoch_total_weight.saturating_add(verified_weight);
 
         // Persist per-payout escrow credit under dedicated key `escrow:<32B>` (avoiding unbounded JSON growth)
         // while keeping a bounded summary entry for small maps.
@@ -750,11 +875,13 @@ impl ProverNetworkEngine {
             st.escrow_credits_by_payout.insert(key_hex, next_credit);
         }
 
-        st.epoch_seals.push(VerifiedSealWork {
-            batch_id,
-            prover_payout: seal.prover_payout,
-            verified_proof_weight: verified_weight,
-        });
+        let epoch = st.current_epoch;
+        let prev_w = self.load_epoch_work(epoch, &seal.prover_payout)?;
+        let mut epoch_provers: std::collections::BTreeSet<[u8; 32]> = self
+            .load_epoch_provers(epoch)?
+            .into_iter()
+            .collect();
+        let added_prover = epoch_provers.insert(seal.prover_payout);
 
         let mut batch = StateWriteBatch::default();
         batch
@@ -768,6 +895,20 @@ impl ProverNetworkEngine {
             (self.reg_addr, Self::key(b"escrow:", &seal.prover_payout)),
             Some(next_credit.to_le_bytes().to_vec()),
         );
+        batch.storage.insert(
+            (self.reg_addr, Self::epoch_work_key(epoch, &seal.prover_payout)),
+            Some(prev_w.saturating_add(verified_weight).to_le_bytes().to_vec()),
+        );
+        if added_prover {
+            let mut blob = Vec::with_capacity(epoch_provers.len() * 32);
+            for p in &epoch_provers {
+                blob.extend_from_slice(p);
+            }
+            batch.storage.insert(
+                (self.reg_addr, Self::epoch_provers_key(epoch)),
+                Some(blob),
+            );
+        }
         batch
             .storage
             .insert((self.reg_addr, b"state".to_vec()), Some(serde_json::to_vec(&st)?));
@@ -788,22 +929,102 @@ impl ProverNetworkEngine {
         Ok(st)
     }
 
-    /// Drains accepted seals for epoch settlement and advances `current_epoch` strictly monotonically.
-    pub fn drain_epoch_seals(&self, next_epoch: u64) -> Result<Vec<VerifiedSealWork>> {
+    /// Stages an atomic epoch-seal drain (`[CRIT-03]`): collects aggregated per-prover work from
+    /// sharded `ep_provers:`/`ep_work:` slots (plus any legacy `epoch_seals`), deletes those keys,
+    /// resets per-epoch counters, and advances `current_epoch` to `next_epoch`.
+    pub fn stage_drain_epoch_seals(
+        &self,
+        next_epoch: u64,
+    ) -> Result<(Vec<VerifiedSealWork>, StateWriteBatch)> {
         let mut st = self.load_state()?;
         ensure!(
             next_epoch > st.current_epoch,
             "drain_epoch_seals next_epoch {next_epoch} must be > current_epoch {}",
             st.current_epoch
         );
-        let drained = std::mem::take(&mut st.epoch_seals);
+        let cur_epoch = st.current_epoch;
+        let drained = self.current_epoch_work_summary()?;
+        let provers = self.load_epoch_provers(cur_epoch)?;
+        st.epoch_seals.clear();
+        st.epoch_seal_count = 0;
+        st.epoch_total_weight = 0;
         st.current_epoch = next_epoch;
+
         let mut batch = StateWriteBatch::default();
+        for p in provers {
+            batch
+                .storage
+                .insert((self.reg_addr, Self::epoch_work_key(cur_epoch, &p)), None);
+        }
+        batch
+            .storage
+            .insert((self.reg_addr, Self::epoch_provers_key(cur_epoch)), None);
         batch
             .storage
             .insert((self.reg_addr, b"state".to_vec()), Some(serde_json::to_vec(&st)?));
+        Ok((drained, batch))
+    }
+
+    /// Drains accepted seals for epoch settlement and advances `current_epoch` strictly monotonically.
+    pub fn drain_epoch_seals(&self, next_epoch: u64) -> Result<Vec<VerifiedSealWork>> {
+        let (drained, batch) = self.stage_drain_epoch_seals(next_epoch)?;
         self.provider.commit_batch(batch)?;
         Ok(drained)
+    }
+
+    /// Unified deterministic per-block staging hook (`[CRIT-03]`): stages any verified block seals
+    /// AND automatically drains completed epoch seals at deterministic `PROVER_EPOCH_BLOCKS`
+    /// boundaries (`height > 0 && height % PROVER_EPOCH_BLOCKS == 0`) so `ProverNetworkEngine`
+    /// storage stays O(active_provers) forever without separate off-chain drain calls.
+    pub fn stage_block_seals_and_epoch_rollover(
+        &self,
+        height: u64,
+        enable_auto_drain: bool,
+        verified: &[([u8; 32], u64)],
+        seals: &[&KoalaBatchSeal],
+    ) -> Result<Option<StateWriteBatch>> {
+        let mut st_and_batch = if !verified.is_empty() {
+            Some(self.stage_verified_seals_batch(verified, seals)?)
+        } else {
+            None
+        };
+        if enable_auto_drain && height > 0 && height % PROVER_EPOCH_BLOCKS == 0 {
+            let target_epoch = height / PROVER_EPOCH_BLOCKS;
+            let (mut st, mut batch) = match st_and_batch.take() {
+                Some(pair) => pair,
+                None => (self.load_state()?, StateWriteBatch::default()),
+            };
+            if st.current_epoch < target_epoch {
+                let cur_epoch = st.current_epoch;
+                let mut provers: std::collections::BTreeSet<[u8; 32]> =
+                    self.load_epoch_provers(cur_epoch)?.into_iter().collect();
+                for s in seals {
+                    provers.insert(s.prover_payout);
+                }
+                for p in provers {
+                    batch
+                        .storage
+                        .insert((self.reg_addr, Self::epoch_work_key(cur_epoch, &p)), None);
+                }
+                batch
+                    .storage
+                    .insert((self.reg_addr, Self::epoch_provers_key(cur_epoch)), None);
+                st.epoch_seals.clear();
+                st.epoch_seal_count = 0;
+                st.epoch_total_weight = 0;
+                st.current_epoch = target_epoch;
+                batch.storage.insert(
+                    (self.reg_addr, b"state".to_vec()),
+                    Some(serde_json::to_vec(&st)?),
+                );
+                return Ok(Some(batch));
+            }
+            if !batch.storage.is_empty() {
+                return Ok(Some(batch));
+            }
+            return Ok(None);
+        }
+        Ok(st_and_batch.map(|(_, b)| b))
     }
 }
 

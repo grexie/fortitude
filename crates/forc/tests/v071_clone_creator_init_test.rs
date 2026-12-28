@@ -87,6 +87,7 @@ fn prove_shielded(
     deploy_salt: Option<[u8; 32]>,
     payload: Vec<u8>,
     disclosed_value: Option<u128>,
+    has_mode_b_deposit: false,
 ) -> TxEnvelope {
     let attached = disclosed_value.unwrap_or(0);
     let change = in_note.value - fee - attached;

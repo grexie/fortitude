@@ -1233,6 +1233,7 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
                 encrypted_notes: vec![],
                 attached_value_commitment: [0; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee: 0,
                 caller_tag: [0x11; 32],
                 target_contract: Some(target),

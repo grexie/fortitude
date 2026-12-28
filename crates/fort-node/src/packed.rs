@@ -8,33 +8,77 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::io::{Read, Write};
 
 pub const ARCHIVE_MAGIC: &[u8; 8] = b"FORTAR01";
+pub const ARCHIVE_MAGIC_V2: &[u8; 8] = b"FORTAR02";
 pub const DELTA_MAGIC: &[u8; 8] = b"FORTDL01";
-pub const DELTA_LIMIT: usize = 32 << 20;
+pub const DELTA_MAGIC_V2: &[u8; 8] = b"FORTDL02";
+pub const DELTA_LIMIT: usize = 128 << 20;
 pub const ARCHIVE_LIMIT: usize = 256 << 20;
 const META_LIMIT: usize = 384 << 20;
 
 trait Packet: Serialize + DeserializeOwned {
-    const MAGIC: &'static [u8; 8];
+    const MAGIC_V1: &'static [u8; 8];
+    const MAGIC_V2: &'static [u8; 8];
     const LIMIT: usize;
     const GZIP_META: bool;
     fn blocks(&mut self) -> &mut [Block];
+    fn encode_v2_meta(&self) -> Result<Vec<u8>>;
+    fn decode_v2_meta(bytes: &[u8]) -> Result<Self>;
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeltaBundlePostcardWire {
+    meta_json: Vec<u8>,
+    blocks: Vec<BlockStorageEnvelope>,
 }
 
 impl Packet for Block {
-    const MAGIC: &'static [u8; 8] = ARCHIVE_MAGIC;
+    const MAGIC_V1: &'static [u8; 8] = ARCHIVE_MAGIC;
+    const MAGIC_V2: &'static [u8; 8] = ARCHIVE_MAGIC_V2;
     const LIMIT: usize = ARCHIVE_LIMIT;
     const GZIP_META: bool = true;
     fn blocks(&mut self) -> &mut [Block] {
         std::slice::from_mut(self)
     }
+    fn encode_v2_meta(&self) -> Result<Vec<u8>> {
+        Ok(postcard::to_allocvec(&block_to_postcard_envelope(self)?)?)
+    }
+    fn decode_v2_meta(bytes: &[u8]) -> Result<Self> {
+        let env: BlockStorageEnvelope = postcard::from_bytes(bytes)?;
+        postcard_envelope_to_block(env)
+    }
 }
 
 impl Packet for DeltaSyncBundle {
-    const MAGIC: &'static [u8; 8] = DELTA_MAGIC;
+    const MAGIC_V1: &'static [u8; 8] = DELTA_MAGIC;
+    const MAGIC_V2: &'static [u8; 8] = DELTA_MAGIC_V2;
     const LIMIT: usize = DELTA_LIMIT;
     const GZIP_META: bool = false;
     fn blocks(&mut self) -> &mut [Block] {
         &mut self.blocks
+    }
+    fn encode_v2_meta(&self) -> Result<Vec<u8>> {
+        let mut shell = self.clone();
+        shell.blocks.clear();
+        let blocks = self
+            .blocks
+            .iter()
+            .map(block_to_postcard_envelope)
+            .collect::<Result<Vec<_>>>()?;
+        let wire = DeltaBundlePostcardWire {
+            meta_json: serde_json::to_vec(&shell)?,
+            blocks,
+        };
+        Ok(postcard::to_allocvec(&wire)?)
+    }
+    fn decode_v2_meta(bytes: &[u8]) -> Result<Self> {
+        let wire: DeltaBundlePostcardWire = postcard::from_bytes(bytes)?;
+        let mut bundle: DeltaSyncBundle = serde_json::from_slice(&wire.meta_json)?;
+        bundle.blocks = wire
+            .blocks
+            .into_iter()
+            .map(postcard_envelope_to_block)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(bundle)
     }
 }
 
@@ -46,7 +90,7 @@ fn check_shape(block: &Block) -> Result<()> {
     Ok(())
 }
 
-/// Measure a packed block without expanding proof bytes into JSON integers.
+/// Measure a packed block without expanding proof or `EncryptedNote` bytes into JSON integers (`[CRIT-05]`).
 /// The caller owns this page copy. Restore it even if serialization fails.
 pub(crate) fn page_bytes(block: &mut Block) -> Result<usize> {
     let mut parts = Vec::new();
@@ -55,7 +99,7 @@ pub(crate) fn page_bytes(block: &mut Block) -> Result<usize> {
             parts.push((i, std::mem::take(&mut proof.stark_proof)));
         }
     }
-    let metadata = serde_json::to_vec(&block);
+    let metadata = block.encode_v2_meta();
     let mut bytes = 1usize;
     for (i, proof) in parts {
         bytes = bytes.saturating_add(4).saturating_add(proof.len());
@@ -97,7 +141,9 @@ fn encode<P: Packet>(mut value: P) -> Result<Vec<u8>> {
             seal_blobs.push(std::mem::take(&mut seal.seal_bytes));
         }
     }
-    let raw = serde_json::to_vec(&value)?;
+    // `[CRIT-05]` Use compact binary `postcard` (`FORTAR02`/`FORTDL02`) so `EncryptedNote.kem_ciphertext`
+    // is never expanded ~3.7× into JSON decimal integer arrays!
+    let raw = value.encode_v2_meta()?;
     ensure!(raw.len() <= META_LIMIT, "metadata too large");
     let meta = if P::GZIP_META {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
@@ -108,7 +154,7 @@ fn encode<P: Packet>(mut value: P) -> Result<Vec<u8>> {
     };
     ensure!(meta.len() <= P::LIMIT - length, "packet too large");
     let mut out = Vec::with_capacity(length + meta.len());
-    out.extend_from_slice(P::MAGIC);
+    out.extend_from_slice(P::MAGIC_V2);
     out.extend_from_slice(&u32::try_from(meta.len())?.to_le_bytes());
     out.extend_from_slice(&meta);
     for proof in proofs {
@@ -134,9 +180,13 @@ fn field<'a>(bytes: &mut &'a [u8], limit: usize) -> Result<&'a [u8]> {
 
 fn decode<P: Packet>(wire: &[u8]) -> Result<P> {
     ensure!(wire.len() <= P::LIMIT, "packet too large");
-    let mut remaining = wire
-        .strip_prefix(P::MAGIC)
-        .context("wrong packet version")?;
+    let (is_v2, mut remaining) = if let Some(rest) = wire.strip_prefix(P::MAGIC_V2) {
+        (true, rest)
+    } else if let Some(rest) = wire.strip_prefix(P::MAGIC_V1) {
+        (false, rest)
+    } else {
+        anyhow::bail!("wrong packet version");
+    };
     let meta = field(&mut remaining, P::LIMIT)?;
     let mut value: P = if P::GZIP_META {
         let mut gz = GzDecoder::new(meta);
@@ -148,7 +198,13 @@ fn decode<P: Packet>(wire: &[u8]) -> Result<P> {
             raw.len() <= META_LIMIT && gz.into_inner().is_empty(),
             "invalid compressed metadata"
         );
-        serde_json::from_slice(&raw)?
+        if is_v2 {
+            P::decode_v2_meta(&raw)?
+        } else {
+            serde_json::from_slice(&raw)?
+        }
+    } else if is_v2 {
+        P::decode_v2_meta(meta)?
     } else {
         serde_json::from_slice(meta)?
     };
@@ -216,7 +272,7 @@ struct StorageReceiptWire {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct BlockStorageEnvelope {
+pub(crate) struct BlockStorageEnvelope {
     header_json: Vec<u8>,
     txs: Vec<crate::types::TxBody>,
     witnesses: Vec<TxWitness>,
@@ -226,6 +282,81 @@ struct BlockStorageEnvelope {
     batch_seals: Vec<fort_crypto::KoalaBatchSeal>,
     bft_qc_json: Vec<u8>,
     equivocation_json: Vec<u8>,
+}
+
+pub(crate) fn block_to_postcard_envelope(block: &Block) -> Result<BlockStorageEnvelope> {
+    Ok(BlockStorageEnvelope {
+        header_json: serde_json::to_vec(&block.header)?,
+        txs: block.txs.clone(),
+        witnesses: block.witnesses.clone(),
+        receipts: block
+            .receipts
+            .iter()
+            .map(|r| StorageReceiptWire {
+                tx_hash: r.tx_hash,
+                block_height: r.block_height,
+                tx_index: r.tx_index,
+                success: r.success,
+                status: r.status.clone(),
+                fuel_consumed: r.fuel_consumed,
+                gas_paid: r.gas_paid,
+                base_fee_burned: r.base_fee_burned,
+                priority_tip: r.priority_tip,
+                deployed_contract: r.deployed_contract,
+                output: r.output.clone(),
+                events: r.events.clone(),
+            })
+            .collect(),
+        tip_note_json: serde_json::to_vec(&block.proposer_tip_note)?,
+        batch_seal: block.batch_seal.clone(),
+        batch_seals: block.batch_seals.clone(),
+        bft_qc_json: serde_json::to_vec(&block.bft_qc)?,
+        equivocation_json: serde_json::to_vec(&block.equivocation_evidence)?,
+    })
+}
+
+pub(crate) fn postcard_envelope_to_block(env: BlockStorageEnvelope) -> Result<Block> {
+    Ok(Block {
+        header: serde_json::from_slice(&env.header_json)?,
+        txs: env.txs,
+        witnesses: env.witnesses,
+        receipts: env
+            .receipts
+            .into_iter()
+            .map(|w| crate::types::TxReceipt {
+                tx_hash: w.tx_hash,
+                block_height: w.block_height,
+                tx_index: w.tx_index,
+                success: w.success,
+                status: w.status,
+                fuel_consumed: w.fuel_consumed,
+                gas_paid: w.gas_paid,
+                base_fee_burned: w.base_fee_burned,
+                priority_tip: w.priority_tip,
+                deployed_contract: w.deployed_contract,
+                output: w.output,
+                events: w.events,
+            })
+            .collect(),
+        proposer_tip_note: serde_json::from_slice(&env.tip_note_json)?,
+        batch_seal: env.batch_seal,
+        batch_seals: env.batch_seals,
+        bft_qc: serde_json::from_slice(&env.bft_qc_json)?,
+        equivocation_evidence: serde_json::from_slice(&env.equivocation_json)?,
+    })
+}
+
+pub(crate) fn encode_blocks_postcard(blocks: &[Block]) -> Result<Vec<u8>> {
+    let envs = blocks
+        .iter()
+        .map(block_to_postcard_envelope)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(postcard::to_allocvec(&envs)?)
+}
+
+pub(crate) fn decode_blocks_postcard(bytes: &[u8]) -> Result<Vec<Block>> {
+    let envs: Vec<BlockStorageEnvelope> = postcard::from_bytes(bytes)?;
+    envs.into_iter().map(postcard_envelope_to_block).collect()
 }
 
 const BLOCK_STORAGE_BIN_PREFIX: &str = "FORTBK01:";

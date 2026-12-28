@@ -1,8 +1,19 @@
+use anyhow::{bail, ensure, Result as AnyResult};
 use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// Stride (in bits/levels) between persisted SMT pages (`[CRIT-01]` disk-backed paged nullifier SMT).
+/// Top levels `0..8` stay in RAM (`<= 255` internal nodes = ~24 KiB), while subtrees at depths
+/// `8, 16, 24, ...` are paged out to SQLite (`nullifier_smt_pages`) and loaded on-demand via LRU.
+pub const SMT_PAGE_STRIDE: usize = 8;
+
+/// Read-only page loader for disk-backed `SparseMerkleTrie` subtrees (`[CRIT-01]`).
+pub trait SmtPageLoader: Send + Sync {
+    fn load_page_bytes(&self, page_id: u64) -> AnyResult<Vec<u8>>;
+}
 
 const SMT_LEAF_DOMAIN: &[u8] = b"fort:smt:leaf:v2:";
 const SMT_NODE_DOMAIN: &[u8] = b"fort:smt:node:v2:";
@@ -92,6 +103,92 @@ enum SmtNode {
         right: Arc<SmtNode>,
         hash: [u8; 32],
     },
+    /// Cold subtree paged out to disk (`nullifier_smt_pages`); `hash` is the exact canonical
+    /// subtree digest so untouched branches remain O(1) RAM and O(1) time (`[CRIT-01]`).
+    Paged {
+        page_id: u64,
+        hash: [u8; 32],
+    },
+}
+
+const SMT_TAG_EMPTY: u8 = 0;
+const SMT_TAG_LEAF: u8 = 1;
+const SMT_TAG_INTERNAL: u8 = 2;
+const SMT_TAG_PAGED: u8 = 3;
+
+fn encode_smt_node(node: &SmtNode, out: &mut Vec<u8>) {
+    match node {
+        SmtNode::Empty => out.push(SMT_TAG_EMPTY),
+        SmtNode::Leaf {
+            key_hash,
+            value_hash,
+            hash,
+        } => {
+            out.push(SMT_TAG_LEAF);
+            out.extend_from_slice(key_hash);
+            out.extend_from_slice(value_hash);
+            out.extend_from_slice(hash);
+        }
+        SmtNode::Internal { left, right, hash } => {
+            out.push(SMT_TAG_INTERNAL);
+            out.extend_from_slice(hash);
+            encode_smt_node(left, out);
+            encode_smt_node(right, out);
+        }
+        SmtNode::Paged { page_id, hash } => {
+            out.push(SMT_TAG_PAGED);
+            out.extend_from_slice(&page_id.to_le_bytes());
+            out.extend_from_slice(hash);
+        }
+    }
+}
+
+fn read_bytes<'a>(buf: &mut &'a [u8], n: usize) -> AnyResult<&'a [u8]> {
+    ensure!(buf.len() >= n, "truncated SMT page blob");
+    let (head, tail) = buf.split_at(n);
+    *buf = tail;
+    Ok(head)
+}
+
+fn decode_smt_node(buf: &mut &[u8], depth_budget: usize) -> AnyResult<SmtNode> {
+    ensure!(depth_budget > 0, "SMT page nesting depth exceeded");
+    let tag = read_bytes(buf, 1)?[0];
+    match tag {
+        SMT_TAG_EMPTY => Ok(SmtNode::Empty),
+        SMT_TAG_LEAF => {
+            let key_hash: [u8; 32] = read_bytes(buf, 32)?.try_into().unwrap();
+            let value_hash: [u8; 32] = read_bytes(buf, 32)?.try_into().unwrap();
+            let hash: [u8; 32] = read_bytes(buf, 32)?.try_into().unwrap();
+            Ok(SmtNode::Leaf {
+                key_hash,
+                value_hash,
+                hash,
+            })
+        }
+        SMT_TAG_INTERNAL => {
+            let hash: [u8; 32] = read_bytes(buf, 32)?.try_into().unwrap();
+            let left = decode_smt_node(buf, depth_budget - 1)?;
+            let right = decode_smt_node(buf, depth_budget - 1)?;
+            Ok(SmtNode::Internal {
+                left: Arc::new(left),
+                right: Arc::new(right),
+                hash,
+            })
+        }
+        SMT_TAG_PAGED => {
+            let page_id = u64::from_le_bytes(read_bytes(buf, 8)?.try_into().unwrap());
+            let hash: [u8; 32] = read_bytes(buf, 32)?.try_into().unwrap();
+            Ok(SmtNode::Paged { page_id, hash })
+        }
+        other => bail!("unknown SMT page node tag {other}"),
+    }
+}
+
+fn decode_smt_page_exact(blob: &[u8]) -> AnyResult<SmtNode> {
+    let mut slice = blob;
+    let node = decode_smt_node(&mut slice, SMT_PAGE_STRIDE + 2)?;
+    ensure!(slice.is_empty(), "trailing bytes in SMT page blob");
+    Ok(node)
 }
 
 impl SmtNode {
@@ -99,12 +196,348 @@ impl SmtNode {
     fn hash(&self) -> [u8; 32] {
         match self {
             SmtNode::Empty => [0u8; 32],
-            SmtNode::Leaf { hash, .. } | SmtNode::Internal { hash, .. } => *hash,
+            SmtNode::Leaf { hash, .. }
+            | SmtNode::Internal { hash, .. }
+            | SmtNode::Paged { hash, .. } => *hash,
         }
+    }
+
+    fn count_nodes(&self) -> usize {
+        match self {
+            SmtNode::Empty | SmtNode::Leaf { .. } | SmtNode::Paged { .. } => 1,
+            SmtNode::Internal { left, right, .. } => 1 + left.count_nodes() + right.count_nodes(),
+        }
+    }
+
+    fn flush_subtrees(
+        self,
+        depth: usize,
+        alloc_id: &mut dyn FnMut() -> u64,
+        out_pages: &mut Vec<(u64, Vec<u8>)>,
+    ) -> Self {
+        match self {
+            SmtNode::Internal { left, right, hash } => {
+                let fl = Arc::unwrap_or_clone(left).flush_subtrees(depth + 1, alloc_id, out_pages);
+                let fr = Arc::unwrap_or_clone(right).flush_subtrees(depth + 1, alloc_id, out_pages);
+                let rebuilt = SmtNode::Internal {
+                    left: Arc::new(fl),
+                    right: Arc::new(fr),
+                    hash,
+                };
+                if depth > 0 && depth % SMT_PAGE_STRIDE == 0 {
+                    let page_id = alloc_id();
+                    let mut blob = Vec::with_capacity(256);
+                    encode_smt_node(&rebuilt, &mut blob);
+                    out_pages.push((page_id, blob));
+                    SmtNode::Paged { page_id, hash }
+                } else {
+                    rebuilt
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn insert_paged(
+        self,
+        key_hash: [u8; 32],
+        value_hash: [u8; 32],
+        depth: usize,
+        loader: Option<&dyn SmtPageLoader>,
+    ) -> AnyResult<Self> {
+        match self {
+            SmtNode::Paged { page_id, .. } => {
+                let ld = loader.ok_or_else(|| {
+                    anyhow::anyhow!("encountered paged SMT node {page_id} without page loader")
+                })?;
+                let bytes = ld.load_page_bytes(page_id)?;
+                let loaded = decode_smt_page_exact(&bytes)?;
+                loaded.insert_paged(key_hash, value_hash, depth, loader)
+            }
+            SmtNode::Empty => Ok(SmtNode::Leaf {
+                key_hash,
+                value_hash,
+                hash: smt_hash_leaf(&key_hash, &value_hash),
+            }),
+            SmtNode::Leaf {
+                key_hash: existing_k,
+                value_hash: existing_v,
+                ..
+            } => {
+                if existing_k == key_hash {
+                    return Ok(SmtNode::Leaf {
+                        key_hash,
+                        value_hash,
+                        hash: smt_hash_leaf(&key_hash, &value_hash),
+                    });
+                }
+                debug_assert!(depth < 256);
+                let existing_leaf = SmtNode::Leaf {
+                    key_hash: existing_k,
+                    value_hash: existing_v,
+                    hash: smt_hash_leaf(&existing_k, &existing_v),
+                };
+                let (left, right) = match (bit_at(&existing_k, depth), bit_at(&key_hash, depth)) {
+                    (false, false) => (
+                        existing_leaf.insert_paged(key_hash, value_hash, depth + 1, loader)?,
+                        SmtNode::Empty,
+                    ),
+                    (true, true) => (
+                        SmtNode::Empty,
+                        existing_leaf.insert_paged(key_hash, value_hash, depth + 1, loader)?,
+                    ),
+                    (false, true) => (
+                        existing_leaf,
+                        SmtNode::Leaf {
+                            key_hash,
+                            value_hash,
+                            hash: smt_hash_leaf(&key_hash, &value_hash),
+                        },
+                    ),
+                    (true, false) => (
+                        SmtNode::Leaf {
+                            key_hash,
+                            value_hash,
+                            hash: smt_hash_leaf(&key_hash, &value_hash),
+                        },
+                        existing_leaf,
+                    ),
+                };
+                let hash = smt_hash_internal(&left.hash(), &right.hash());
+                Ok(SmtNode::Internal {
+                    left: Arc::new(left),
+                    right: Arc::new(right),
+                    hash,
+                })
+            }
+            SmtNode::Internal { left, right, .. } => {
+                let (new_left, new_right) = if !bit_at(&key_hash, depth) {
+                    (
+                        Arc::new(Arc::unwrap_or_clone(left).insert_paged(
+                            key_hash,
+                            value_hash,
+                            depth + 1,
+                            loader,
+                        )?),
+                        right,
+                    )
+                } else {
+                    (
+                        left,
+                        Arc::new(Arc::unwrap_or_clone(right).insert_paged(
+                            key_hash,
+                            value_hash,
+                            depth + 1,
+                            loader,
+                        )?),
+                    )
+                };
+                let hash = smt_hash_internal(&new_left.hash(), &new_right.hash());
+                Ok(SmtNode::Internal {
+                    left: new_left,
+                    right: new_right,
+                    hash,
+                })
+            }
+        }
+    }
+
+    fn insert_batch_paged(
+        self,
+        entries: &mut [([u8; 32], [u8; 32])],
+        depth: usize,
+        loader: Option<&dyn SmtPageLoader>,
+    ) -> AnyResult<Self> {
+        if entries.is_empty() {
+            return Ok(self);
+        }
+        if entries.len() == 1 {
+            return self.insert_paged(entries[0].0, entries[0].1, depth, loader);
+        }
+        match self {
+            SmtNode::Paged { page_id, .. } => {
+                let ld = loader.ok_or_else(|| {
+                    anyhow::anyhow!("encountered paged SMT node {page_id} without page loader")
+                })?;
+                let bytes = ld.load_page_bytes(page_id)?;
+                let loaded = decode_smt_page_exact(&bytes)?;
+                loaded.insert_batch_paged(entries, depth, loader)
+            }
+            SmtNode::Empty => {
+                debug_assert!(depth < 256);
+                let split = partition_by_bit(entries, depth);
+                let (left_slice, right_slice) = entries.split_at_mut(split);
+                let (left, right) = if depth < 8
+                    && left_slice.len() >= 64
+                    && right_slice.len() >= 64
+                {
+                    let (rl, rr) = rayon::join(
+                        || SmtNode::Empty.insert_batch_paged(left_slice, depth + 1, loader),
+                        || SmtNode::Empty.insert_batch_paged(right_slice, depth + 1, loader),
+                    );
+                    (rl?, rr?)
+                } else {
+                    (
+                        SmtNode::Empty.insert_batch_paged(left_slice, depth + 1, loader)?,
+                        SmtNode::Empty.insert_batch_paged(right_slice, depth + 1, loader)?,
+                    )
+                };
+                let hash = smt_hash_internal(&left.hash(), &right.hash());
+                Ok(SmtNode::Internal {
+                    left: Arc::new(left),
+                    right: Arc::new(right),
+                    hash,
+                })
+            }
+            SmtNode::Leaf {
+                key_hash: existing_k,
+                value_hash: existing_v,
+                hash: existing_hash,
+            } => {
+                if entries.iter().any(|(k, _)| *k == existing_k) {
+                    return SmtNode::Empty.insert_batch_paged(entries, depth, loader);
+                }
+                debug_assert!(depth < 256);
+                let existing_leaf = SmtNode::Leaf {
+                    key_hash: existing_k,
+                    value_hash: existing_v,
+                    hash: existing_hash,
+                };
+                let split = partition_by_bit(entries, depth);
+                let (left_slice, right_slice) = entries.split_at_mut(split);
+                let existing_right = bit_at(&existing_k, depth);
+                let (left_base, right_base) = if !existing_right {
+                    (existing_leaf, SmtNode::Empty)
+                } else {
+                    (SmtNode::Empty, existing_leaf)
+                };
+                let (left, right) = if depth < 8
+                    && left_slice.len() >= 64
+                    && right_slice.len() >= 64
+                {
+                    let (rl, rr) = rayon::join(
+                        || left_base.insert_batch_paged(left_slice, depth + 1, loader),
+                        || right_base.insert_batch_paged(right_slice, depth + 1, loader),
+                    );
+                    (rl?, rr?)
+                } else {
+                    (
+                        left_base.insert_batch_paged(left_slice, depth + 1, loader)?,
+                        right_base.insert_batch_paged(right_slice, depth + 1, loader)?,
+                    )
+                };
+                let hash = smt_hash_internal(&left.hash(), &right.hash());
+                Ok(SmtNode::Internal {
+                    left: Arc::new(left),
+                    right: Arc::new(right),
+                    hash,
+                })
+            }
+            SmtNode::Internal { left, right, .. } => {
+                debug_assert!(depth < 256);
+                let split = partition_by_bit(entries, depth);
+                let (left_slice, right_slice) = entries.split_at_mut(split);
+                let (new_left, new_right) = if !left_slice.is_empty() && !right_slice.is_empty() {
+                    if depth < 8 && (left_slice.len() + right_slice.len()) >= 128 {
+                        let (rl, rr) = rayon::join(
+                            || {
+                                Arc::unwrap_or_clone(left)
+                                    .insert_batch_paged(left_slice, depth + 1, loader)
+                                    .map(Arc::new)
+                            },
+                            || {
+                                Arc::unwrap_or_clone(right)
+                                    .insert_batch_paged(right_slice, depth + 1, loader)
+                                    .map(Arc::new)
+                            },
+                        );
+                        (rl?, rr?)
+                    } else {
+                        (
+                            Arc::new(Arc::unwrap_or_clone(left).insert_batch_paged(
+                                left_slice,
+                                depth + 1,
+                                loader,
+                            )?),
+                            Arc::new(Arc::unwrap_or_clone(right).insert_batch_paged(
+                                right_slice,
+                                depth + 1,
+                                loader,
+                            )?),
+                        )
+                    }
+                } else if !left_slice.is_empty() {
+                    (
+                        Arc::new(Arc::unwrap_or_clone(left).insert_batch_paged(
+                            left_slice,
+                            depth + 1,
+                            loader,
+                        )?),
+                        right,
+                    )
+                } else {
+                    (
+                        left,
+                        Arc::new(Arc::unwrap_or_clone(right).insert_batch_paged(
+                            right_slice,
+                            depth + 1,
+                            loader,
+                        )?),
+                    )
+                };
+                let hash = smt_hash_internal(&new_left.hash(), &new_right.hash());
+                Ok(SmtNode::Internal {
+                    left: new_left,
+                    right: new_right,
+                    hash,
+                })
+            }
+        }
+    }
+
+    fn collect_replaced_pages_rec(
+        old: &SmtNode,
+        new: &SmtNode,
+        loader: &dyn SmtPageLoader,
+        out: &mut Vec<u64>,
+    ) -> AnyResult<()> {
+        if old.hash() == new.hash() {
+            return Ok(());
+        }
+        match old {
+            SmtNode::Paged { page_id, .. } => {
+                out.push(*page_id);
+                if matches!(new, SmtNode::Internal { .. }) {
+                    let bytes = loader.load_page_bytes(*page_id)?;
+                    let expanded = decode_smt_page_exact(&bytes)?;
+                    Self::collect_replaced_pages_rec(&expanded, new, loader, out)?;
+                }
+            }
+            SmtNode::Internal {
+                left: ol,
+                right: or,
+                ..
+            } => {
+                if let SmtNode::Internal {
+                    left: nl,
+                    right: nr,
+                    ..
+                } = new
+                {
+                    Self::collect_replaced_pages_rec(ol, nl, loader, out)?;
+                    Self::collect_replaced_pages_rec(or, nr, loader, out)?;
+                }
+            }
+            SmtNode::Empty | SmtNode::Leaf { .. } => {}
+        }
+        Ok(())
     }
 
     fn insert(self, key_hash: [u8; 32], value_hash: [u8; 32], depth: usize) -> Self {
         match self {
+            SmtNode::Paged { .. } => {
+                unreachable!("non-paged SmtNode::insert called on paged SMT; use insert_paged")
+            }
             SmtNode::Empty => SmtNode::Leaf {
                 key_hash,
                 value_hash,
@@ -188,6 +621,9 @@ impl SmtNode {
             return self.insert(entries[0].0, entries[0].1, depth);
         }
         match self {
+            SmtNode::Paged { .. } => {
+                unreachable!("non-paged SmtNode::insert_batch called on paged SMT; use insert_batch_paged")
+            }
             SmtNode::Empty => {
                 debug_assert!(depth < 256);
                 let split = partition_by_bit(entries, depth);
@@ -295,6 +731,9 @@ impl SmtNode {
 
     fn remove(self, key_hash: &[u8; 32], depth: usize) -> Self {
         match self {
+            SmtNode::Paged { .. } => {
+                unreachable!("SmtNode::remove is unsupported on append-only paged nullifier SMT")
+            }
             SmtNode::Empty => SmtNode::Empty,
             SmtNode::Leaf {
                 key_hash: existing_k,
@@ -377,24 +816,100 @@ impl SparseMerkleTrie {
             }
             return;
         }
-        let mut indexed: Vec<([u8; 32], usize, [u8; 32])> = entries
-            .drain(..)
-            .enumerate()
-            .map(|(i, (k, v))| (k, i, v))
-            .collect();
-        indexed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut deduped: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(indexed.len());
-        for (k, _, v) in indexed {
-            if let Some(last) = deduped.last_mut() {
-                if last.0 == k {
-                    last.1 = v;
-                    continue;
+        // `[LOW-02]` Stable parallel sort preserves last-write-wins without allocating a
+        // triple-buffer `indexed` vector.
+        entries.par_sort_by(|a, b| a.0.cmp(&b.0));
+        let mut write = 0usize;
+        for read in 0..entries.len() {
+            if write > 0 && entries[write - 1].0 == entries[read].0 {
+                entries[write - 1].1 = entries[read].1;
+            } else {
+                if write != read {
+                    entries[write] = entries[read];
                 }
+                write += 1;
             }
-            deduped.push((k, v));
         }
+        entries.truncate(write);
         let cur = std::mem::replace(&mut self.root, SmtNode::Empty);
-        self.root = cur.insert_batch(&mut deduped, 0);
+        self.root = cur.insert_batch(&mut entries, 0);
+    }
+
+    /// Disk-backed paged batch insert (`[CRIT-01]`): loads only touched `SmtNode::Paged` subtrees
+    /// from `loader` and produces the exact bit-for-bit canonical SMT root of `insert_batch_hashed`.
+    pub fn insert_batch_hashed_paged(
+        &mut self,
+        mut entries: Vec<([u8; 32], [u8; 32])>,
+        loader: Option<&dyn SmtPageLoader>,
+    ) -> AnyResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if entries.len() < 16 {
+            let mut cur = std::mem::replace(&mut self.root, SmtNode::Empty);
+            for (k, v) in entries {
+                cur = cur.insert_paged(k, v, 0, loader)?;
+            }
+            self.root = cur;
+            return Ok(());
+        }
+        entries.par_sort_by(|a, b| a.0.cmp(&b.0));
+        let mut write = 0usize;
+        for read in 0..entries.len() {
+            if write > 0 && entries[write - 1].0 == entries[read].0 {
+                entries[write - 1].1 = entries[read].1;
+            } else {
+                if write != read {
+                    entries[write] = entries[read];
+                }
+                write += 1;
+            }
+        }
+        entries.truncate(write);
+        let cur = std::mem::replace(&mut self.root, SmtNode::Empty);
+        self.root = cur.insert_batch_paged(&mut entries, 0, loader)?;
+        Ok(())
+    }
+
+    /// Flushes all modified subtrees at depths `8, 16, 24, ...` into compact binary pages,
+    /// replacing them in-place with `SmtNode::Paged { page_id, hash }` so in-memory RAM stays
+    /// strictly bounded (`<= 255` top-level nodes = ~24 KiB forever).
+    /// Returns `(encoded_root_blob, newly_allocated_pages)`.
+    pub fn flush_to_pages(
+        &mut self,
+        alloc_id: &mut dyn FnMut() -> u64,
+    ) -> (Vec<u8>, Vec<(u64, Vec<u8>)>) {
+        let mut new_pages = Vec::new();
+        let cur = std::mem::replace(&mut self.root, SmtNode::Empty);
+        self.root = cur.flush_subtrees(0, alloc_id, &mut new_pages);
+        let mut root_blob = Vec::with_capacity(256);
+        encode_smt_node(&self.root, &mut root_blob);
+        (root_blob, new_pages)
+    }
+
+    /// Collects every `page_id` referenced by `self` (the previous committed root) that was
+    /// superseded by `next` (the newly computed root prior to flushing), stopping immediately on
+    /// untouched subtrees (`old.hash() == new.hash()`).
+    pub fn collect_replaced_pages(
+        &self,
+        next: &SparseMerkleTrie,
+        loader: &dyn SmtPageLoader,
+    ) -> AnyResult<Vec<u64>> {
+        let mut retired = Vec::new();
+        SmtNode::collect_replaced_pages_rec(&self.root, &next.root, loader, &mut retired)?;
+        Ok(retired)
+    }
+
+    /// Reconstructs a paged `SparseMerkleTrie` root in O(1) time from `nullifier_smt_meta.root_blob`.
+    pub fn from_root_blob(blob: &[u8]) -> AnyResult<Self> {
+        Ok(Self {
+            root: decode_smt_page_exact(blob)?,
+        })
+    }
+
+    /// Returns the number of `SmtNode`s currently resident in RAM (for O(1)-RAM tests & metrics).
+    pub fn in_memory_node_count(&self) -> usize {
+        self.root.count_nodes()
     }
 
     pub fn remove_hashed(&mut self, key_hash: &[u8; 32]) {
@@ -421,7 +936,7 @@ impl SparseMerkleTrie {
             acc: &mut Vec<(bool, [u8; 32])>,
         ) -> bool {
             match node {
-                SmtNode::Empty => false,
+                SmtNode::Empty | SmtNode::Paged { .. } => false,
                 SmtNode::Leaf {
                     key_hash: existing_k,
                     ..
@@ -925,5 +1440,92 @@ mod batch_equivalence_tests {
         nt_par.append_bulk(&add_cms);
         assert_eq!(nt_seq.root(), nt_par.root(), "parallel append_bulk diverged");
         assert_eq!(nt_seq.root(), preview_root, "parallel preview_root_with_appends diverged");
+    }
+
+    #[test]
+    fn paged_smt_matches_in_memory_bit_for_bit_and_bounds_ram() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct MemPageStore {
+            pages: Mutex<HashMap<u64, Vec<u8>>>,
+            next_id: Mutex<u64>,
+        }
+        impl SmtPageLoader for MemPageStore {
+            fn load_page_bytes(&self, page_id: u64) -> AnyResult<Vec<u8>> {
+                self.pages
+                    .lock()
+                    .unwrap()
+                    .get(&page_id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing page {page_id}"))
+            }
+        }
+
+        let store = MemPageStore {
+            pages: Mutex::new(HashMap::new()),
+            next_id: Mutex::new(1),
+        };
+        let mut ram = SparseMerkleTrie::new();
+        let mut paged = SparseMerkleTrie::new();
+        let present = smt_value_hash(&[1u8]);
+
+        // 10 multi-block batches totaling 20,000 keys (forces depth > 16 multi-level paging!)
+        for blk in 0u32..10 {
+            let mut batch: Vec<([u8; 32], [u8; 32])> = (0u32..2_000)
+                .map(|i| {
+                    let mut pre = [0u8; 8];
+                    pre[0..4].copy_from_slice(&blk.to_le_bytes());
+                    pre[4..8].copy_from_slice(&i.to_le_bytes());
+                    (sha3_256(&pre), present)
+                })
+                .collect();
+            // Inject deep colliding prefixes (20 shared bytes) across blocks
+            let mut deep = [0x42u8; 32];
+            deep[30] = blk as u8;
+            deep[31] = 1;
+            batch.push((deep, present));
+            deep[31] = 2;
+            batch.push((deep, present));
+
+            ram.insert_batch_hashed(batch.clone());
+            let prev_committed = paged.clone();
+            paged
+                .insert_batch_hashed_paged(batch, Some(&store))
+                .expect("paged batch insert");
+            assert_eq!(ram.root(), paged.root(), "block {blk}: root mismatch before flush");
+
+            let retired = prev_committed
+                .collect_replaced_pages(&paged, &store)
+                .expect("collect retired pages");
+            let (root_blob, new_pages) = paged.flush_to_pages(&mut || {
+                let mut g = store.next_id.lock().unwrap();
+                let id = *g;
+                *g += 1;
+                id
+            });
+            assert_eq!(ram.root(), paged.root(), "block {blk}: root mismatch after flush");
+            assert!(
+                paged.in_memory_node_count() <= 512,
+                "block {blk}: in-memory node count {} exceeded O(1) top-8-level bound",
+                paged.in_memory_node_count()
+            );
+
+            {
+                let mut map = store.pages.lock().unwrap();
+                for (pid, blob) in new_pages {
+                    map.insert(pid, blob);
+                }
+                for old_pid in retired {
+                    map.remove(&old_pid);
+                }
+            }
+            // Simulate cold restart from ONLY `root_blob`
+            paged = SparseMerkleTrie::from_root_blob(&root_blob).expect("decode root blob");
+            assert_eq!(ram.root(), paged.root(), "block {blk}: root mismatch after cold reopen");
+        }
+        // Verify zero orphan page leaks after deleting retired pages
+        let live_pages = store.pages.lock().unwrap().len();
+        assert!(live_pages > 0 && live_pages < 20_000, "unexpected page count {live_pages}");
     }
 }

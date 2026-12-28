@@ -1210,6 +1210,7 @@ mod deployment_limits {
             encrypted_notes: vec![],
             attached_value_commitment: [0; 32],
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee: 0,
             caller_tag: [0; 32],
             target_contract: None,

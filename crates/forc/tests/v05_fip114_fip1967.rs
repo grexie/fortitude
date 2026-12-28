@@ -234,6 +234,7 @@ async fn fip1967_forlica_proxy_upgrades_freezes_and_enforces_safety_guards() {
                 contract_address: proxy_addr,
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
             };
             let res = vm
                 .execute_contract(
@@ -450,6 +451,7 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
                 contract_address: vault_addr,
                 attached_value_commitment: attached_cm,
                 disclosed_value: disclosed,
+                has_mode_b_deposit: false,
             };
             let res = vm
                 .execute_contract(
@@ -532,6 +534,7 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
         encrypted_notes_hash: fort_crypto::hash_encrypted_notes(&[enc0, enc1]),
         attached_value_commitment: val_cm,
         disclosed_value: None,
+        has_mode_b_deposit: false,
         fee: 50_000,
         gas_limit: 500_000,
         gas_price: 10,

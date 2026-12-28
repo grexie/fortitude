@@ -52,6 +52,7 @@ async fn vm_call(
         contract_address: contract,
         attached_value_commitment: [0x11u8; 32],
         disclosed_value: attached,
+        has_mode_b_deposit: false,
     };
     let res = vm
         .execute_contract(
@@ -619,6 +620,7 @@ async fn live_deploy_frc134_testnet() {
                 encrypted_notes: vec![enc_change, enc_decoy],
                 attached_value_commitment: val_cm,
                 disclosed_value: if attached > 0 { Some(attached) } else { None },
+                has_mode_b_deposit: false,
                 fee,
                 caller_tag,
                 target_contract: target,

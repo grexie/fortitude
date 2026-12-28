@@ -72,6 +72,7 @@ async fn vm_call(
         contract_address: contract,
         attached_value_commitment: [0x11u8; 32],
         disclosed_value: attached,
+        has_mode_b_deposit: false,
     };
     let res = vm
         .execute_contract(
@@ -732,6 +733,7 @@ async fn fip115_gate_8_live_v11_stark_block_sealed_payout_fip104_sqlite_and_snap
             encrypted_notes: vec![chg_enc, decoy_enc],
             attached_value_commitment: val_cm,
             disclosed_value: Some(attached),
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract: Some(contract),

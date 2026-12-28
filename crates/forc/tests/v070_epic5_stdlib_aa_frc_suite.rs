@@ -74,6 +74,7 @@ async fn exec_call(
         contract_address: contract_addr,
         attached_value_commitment: [0u8; 32],
         disclosed_value: None,
+        has_mode_b_deposit: false,
     };
     let res = vm
         .execute_contract(

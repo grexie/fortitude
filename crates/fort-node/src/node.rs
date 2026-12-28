@@ -3132,6 +3132,7 @@ impl FortNode {
             contract_address: contract,
             attached_value_commitment: [0u8; 32],
             disclosed_value: None,
+            has_mode_b_deposit: false,
             tx_hash: [0u8; 32],
         };
         let res = self
@@ -4020,6 +4021,7 @@ impl FortNode {
             contract_address: target,
             attached_value_commitment: s.attached_value_commitment,
             disclosed_value: s.disclosed_value,
+            has_mode_b_deposit: false,
         };
         let access_scope = crate::scheduler::build_access_scope(tx, target);
         let res = self
@@ -4054,15 +4056,19 @@ impl FortNode {
         let height = block.header.height;
         let bh = block.header.block_hash();
         if also_persist_disk && self.config.max_retained_blocks > 0 {
-            if let Ok(blk_json) = serde_json::to_string(&block) {
+            if let Ok(blk_encoded) = crate::packed::encode_block_storage(&block) {
                 let rcpt_pairs: Vec<([u8; 32], String)> = block
                     .receipts
                     .iter()
-                    .filter_map(|r| serde_json::to_string(r).ok().map(|j| (r.tx_hash, j)))
+                    .filter_map(|r| {
+                        crate::packed::encode_receipt_storage(r)
+                            .ok()
+                            .map(|enc| (r.tx_hash, enc))
+                    })
                     .collect();
                 let _ = self
                     .provider
-                    .persist_block_and_receipts(height, &blk_json, &rcpt_pairs);
+                    .persist_block_and_receipts(height, &blk_encoded, &rcpt_pairs);
             }
         }
         // Persist block_hash index AFTER persisting the block row so SQLite UPDATE always hits an existing row (`[RPC-02]`).
@@ -4259,7 +4265,9 @@ impl FortNode {
             .filter_map(|(i, (tx, rcpt))| {
                 if !rcpt.success && rcpt.gas_paid == 0 {
                     if let TxKind::Shielded(s) = &tx.body.kind {
-                        if s.fee_sponsor.is_none() && s.disclosed_value.unwrap_or(0) > 0 {
+                        if s.fee_sponsor.is_none()
+                            && (s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit)
+                        {
                             return Some(i);
                         }
                     }
@@ -4892,7 +4900,9 @@ impl FortNode {
                 // Only drop trailing unbatched mempool txs (sealed batches never carry disclosed_value > 0)
                 if i >= covered_shielded_count && !rcpt.success && rcpt.gas_paid == 0 {
                     if let TxKind::Shielded(s) = &tx.body.kind {
-                        if s.fee_sponsor.is_none() && s.disclosed_value.unwrap_or(0) > 0 {
+                        if s.fee_sponsor.is_none()
+                            && (s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit)
+                        {
                             return Some(i);
                         }
                     }
@@ -4949,6 +4959,7 @@ impl FortNode {
         let provider_c = active_provider.clone();
         let exec_roots_orig = exec_out.roots;
         let receipts_for_hash = exec_out.receipts.clone();
+        let enable_auto_drain = active_params.enable_multi_batch_seal();
         let (
             hdr_batch_seal_root,
             block_batch_seal,
@@ -4962,20 +4973,31 @@ impl FortNode {
             receipts_root,
         ) = tokio::task::spawn_blocking(move || -> Result<_> {
             use rayon::prelude::*;
-            let (hdr_batch_seal_root, block_batch_seal, block_batch_seals, final_roots) =
-                if !included_seals.is_empty() {
-                    let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
-                        included_seals.iter().collect();
-                    let root = crate::prover_network::compute_batch_seals_root(&seal_refs);
-                    let effective_seal_meta =
-                        paid_seal_weights(&included_seal_meta, &receipts_for_hash);
-                    let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
-                    let (_, sbatch) =
-                        pne.stage_verified_seals_batch(&effective_seal_meta, &seal_refs)?;
+            let (hdr_batch_seal_root, block_batch_seal, block_batch_seals, final_roots) = {
+                let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
+                    included_seals.iter().collect();
+                let effective_seal_meta = if !included_seals.is_empty() {
+                    paid_seal_weights(&included_seal_meta, &receipts_for_hash)
+                } else {
+                    Vec::new()
+                };
+                let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
+                let maybe_sbatch = pne.stage_block_seals_and_epoch_rollover(
+                    height,
+                    enable_auto_drain,
+                    &effective_seal_meta,
+                    &seal_refs,
+                )?;
+                let updated_roots = if let Some(sbatch) = maybe_sbatch {
                     for (k, v) in sbatch.storage {
                         batch.storage.insert(k, v);
                     }
-                    let updated_roots = provider_c.preview_batch_roots_staged(&mut batch)?;
+                    provider_c.preview_batch_roots_staged(&mut batch)?
+                } else {
+                    exec_roots_orig
+                };
+                if !included_seals.is_empty() {
+                    let root = crate::prover_network::compute_batch_seals_root(&seal_refs);
                     if included_seals.len() == 1 {
                         (
                             Some(root),
@@ -4987,8 +5009,9 @@ impl FortNode {
                         (Some(root), None, included_seals, updated_roots)
                     }
                 } else {
-                    (None, None, Vec::new(), exec_roots_orig)
-                };
+                    (None, None, Vec::new(), updated_roots)
+                }
+            };
 
             let tx_hashes: Vec<[u8; 32]> = if precomputed_tx_hashes.len() == selected.len() {
                 precomputed_tx_hashes
@@ -5674,16 +5697,24 @@ impl FortNode {
             let provider_c = active_provider.clone();
             let exec_roots = exec_out.roots;
             let rcpts_c = exec_out.receipts.clone();
+            let enable_auto_drain = active_params.enable_multi_batch_seal();
+            let blk_height = block.header.height;
             tokio::task::spawn_blocking(move || -> Result<_> {
                 use rayon::prelude::*;
-                let final_roots = if !verified_seals_for_staging.is_empty() {
-                    let effective_verified =
-                        paid_seal_weights(&verified_seals_for_staging, &rcpts_c);
-                    let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
-                        attached_seals_owned.iter().collect();
-                    let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
-                    let (_, sbatch) =
-                        pne.stage_verified_seals_batch(&effective_verified, &seal_refs)?;
+                let effective_verified = if !verified_seals_for_staging.is_empty() {
+                    paid_seal_weights(&verified_seals_for_staging, &rcpts_c)
+                } else {
+                    Vec::new()
+                };
+                let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
+                    attached_seals_owned.iter().collect();
+                let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
+                let final_roots = if let Some(sbatch) = pne.stage_block_seals_and_epoch_rollover(
+                    blk_height,
+                    enable_auto_drain,
+                    &effective_verified,
+                    &seal_refs,
+                )? {
                     for (k, v) in sbatch.storage {
                         batch.storage.insert(k, v);
                     }
@@ -5703,9 +5734,12 @@ impl FortNode {
         // (prevents Byzantine proposers from replaying 0-gas reverting txs in every block).
         for (env, rcpt) in envs.iter().zip(exec_out.receipts.iter()) {
             if let TxKind::Shielded(ref s) = env.body.kind {
-                if s.disclosed_value.unwrap_or(0) > 0 && !rcpt.success && rcpt.gas_paid == 0 {
+                if (s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit)
+                    && !rcpt.success
+                    && rcpt.gas_paid == 0
+                {
                     bail!(
-                        "proposal contains reverting disclosed_value > 0 transaction with zero gas_paid at height {expected_height}"
+                        "proposal contains reverting FIP-115 deposit transaction with zero gas_paid at height {expected_height}"
                     );
                 }
             }
@@ -6462,6 +6496,7 @@ mod v051_audit_tests {
                 encrypted_notes: vec![],
                 attached_value_commitment: [0; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee: 0,
                 caller_tag: [0u8; 32],
                 target_contract: Some(target),
@@ -6534,6 +6569,7 @@ mod v051_audit_tests {
                 encrypted_notes: vec![e0, e1],
                 attached_value_commitment: compute_value_commitment(0, &vb),
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee: 5_000_000,
                 caller_tag: alice.derive_caller_tag(&Address::ZERO, None),
                 target_contract: None,
@@ -6703,6 +6739,7 @@ mod v051_audit_tests {
                 encrypted_notes: vec![e0.clone(), e1.clone()],
                 attached_value_commitment: compute_value_commitment(0, &vb),
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee: 5_000_000,
                 caller_tag: alice.derive_caller_tag(&Address::ZERO, None),
                 target_contract: None,
@@ -6742,6 +6779,7 @@ mod v051_audit_tests {
                 encrypted_notes: vec![e2, e3],
                 attached_value_commitment: compute_value_commitment(0, &vb2),
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee: 5_000_000,
                 caller_tag: alice.derive_caller_tag(&Address::ZERO, None),
                 target_contract: None,

@@ -663,6 +663,9 @@ pub struct ShieldedPublicInputs {
     pub attached_value_commitment: [u8; 32],
     /// Optional value explicitly disclosed to a contract (otherwise `None`).
     pub disclosed_value: Option<u128>,
+    /// Explicit FIP-115 Mode B hidden-amount deposit flag proven in `FortV05KoalaAir` (`[CRIT-2]`).
+    #[serde(default)]
+    pub has_mode_b_deposit: bool,
     /// Network transaction fee (strictly `u128` integer math).
     pub fee: u128,
     /// Transaction execution gas limit bound into proof digest.
@@ -706,6 +709,7 @@ impl ShieldedPublicInputs {
             }
             None => buf.push(0),
         }
+        buf.push(if self.has_mode_b_deposit { 1 } else { 0 });
         buf.extend_from_slice(&self.fee.to_le_bytes());
         buf.extend_from_slice(&self.gas_limit.to_le_bytes());
         buf.extend_from_slice(&self.gas_price.to_le_bytes());
@@ -758,6 +762,11 @@ impl ShieldedPublicInputs {
             },
             disclosed_limbs: u128_to_limbs5(self.disclosed_value.unwrap_or(0)),
             pub_inputs_digest: bytes32_to_koala_hashed(&self.digest()),
+            has_mode_b_deposit: if self.has_mode_b_deposit {
+                fort_zk::koala::u128_to_limbs5(1)[0]
+            } else {
+                fort_zk::koala::u128_to_limbs5(0)[0]
+            },
         })
     }
 }

@@ -314,7 +314,33 @@ async fn fip115_mode_b_end_to_end_stark_forward_rollback_and_sqlite_parity() {
         contract_address: addr_a,
         attached_value_commitment: in_val_cm,
         disclosed_value: None,
+        has_mode_b_deposit: true,
     };
+    // 2a. `[CRIT-2]` Top-level Mode B hidden deposit into a contract that ignores it (cmd 0x04)
+    //     MUST revert atomically so attached hidden FORT can NEVER be trapped/burned!
+    let res_unaccepted = vm
+        .execute_contract(
+            prep.code_hash,
+            &prep.component_bytes,
+            ctx_accept.clone(),
+            vec![0x04],
+            5_000_000,
+            StateSnapshot::from_provider(provider.clone()),
+            AccessScope::Unrestricted,
+            0,
+        )
+        .await
+        .unwrap();
+    match &res_unaccepted.status {
+        VmStatus::Reverted(msg) => assert!(
+            msg.contains("Mode B") && msg.contains("not accepted"),
+            "unexpected Mode B revert message: {msg}"
+        ),
+        other => panic!("unaccepted top-level Mode B deposit MUST revert, got {other:?}"),
+    }
+    assert!(res_unaccepted.write_batch.is_none());
+
+    // 2b. Accepting the hidden Mode B deposit succeeds cleanly!
     let res_acc = vm
         .execute_contract(
             prep.code_hash,
@@ -453,6 +479,7 @@ async fn fip115_mode_b_end_to_end_stark_forward_rollback_and_sqlite_parity() {
                 contract_address: addr_a,
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
             },
             build_transform_payload(&bad_pf),
             10_000_000,
@@ -477,6 +504,7 @@ async fn fip115_mode_b_end_to_end_stark_forward_rollback_and_sqlite_parity() {
                 contract_address: addr_a,
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
             },
             build_transform_payload(&stark_proof),
             10_000_000,
@@ -510,6 +538,7 @@ async fn fip115_mode_b_end_to_end_stark_forward_rollback_and_sqlite_parity() {
                 contract_address: addr_a,
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
             },
             build_transform_payload(&stark_proof),
             10_000_000,
@@ -539,6 +568,7 @@ async fn fip115_mode_b_end_to_end_stark_forward_rollback_and_sqlite_parity() {
                 contract_address: addr_a,
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
             },
             fwd_ignore,
             5_000_000,
@@ -577,6 +607,7 @@ async fn fip115_mode_b_end_to_end_stark_forward_rollback_and_sqlite_parity() {
                 contract_address: addr_a,
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
             },
             fwd_ok,
             5_000_000,

@@ -1070,7 +1070,9 @@ impl FortVm {
 
         let contract_addr = ctx.contract_address;
         let attached_value = ctx.disclosed_value.unwrap_or(0);
+        let ctx_has_mode_b_deposit = ctx.has_mode_b_deposit;
         let mode_b_val_cm = if self.v13_l3_composability
+            && ctx_has_mode_b_deposit
             && ctx.disclosed_value.is_none()
             && ctx.attached_value_commitment != [0u8; 32]
         {
@@ -1175,6 +1177,28 @@ impl FortVm {
                         status: VmStatus::Reverted(
                             "FIP-115: positive attached shielded value was not accepted via accept-custody()"
                                 .to_string(),
+                        ),
+                        fuel_consumed,
+                        events: vec![],
+                        write_batch: None,
+                        emitted_value_total: 0,
+                        custody_accepted_amount: 0,
+                        custody_burned: 0,
+                        mode_b_custody_burned: 0,
+                        custody_final_balance: None,
+                        custody_final_balances: BTreeMap::new(),
+                    });
+                }
+                // `[CRIT-2]` FIP-115 Mode B Mandatory Explicit Acceptance (No Trapped Hidden Deposits):
+                // When the STARK proof declares `has_mode_b_deposit == true`, the target contract MUST
+                // explicitly accept/consume the attached hidden commitment; otherwise revert atomically!
+                if self.v13_l3_composability
+                    && ctx_has_mode_b_deposit
+                    && !overlay.custody_note_consumed()
+                {
+                    return Ok(VmExecutionResult {
+                        status: VmStatus::Reverted(
+                            "FIP-115 Mode B: attached hidden value was not accepted".to_string(),
                         ),
                         fuel_consumed,
                         events: vec![],
@@ -1321,6 +1345,7 @@ mod tests {
             contract_address: Address([0x22; 32]),
             attached_value_commitment: [0u8; 32],
             disclosed_value: None,
+            has_mode_b_deposit: false,
         };
 
         let r1 = vm
@@ -1375,6 +1400,7 @@ mod tests {
             contract_address: Address([0x44; 32]),
             attached_value_commitment: [0u8; 32],
             disclosed_value: None,
+            has_mode_b_deposit: false,
         };
 
         let res = vm

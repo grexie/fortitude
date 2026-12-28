@@ -200,6 +200,9 @@ pub struct ShieldedTxBody {
     pub attached_value_commitment: [u8; 32],
     /// Optional value explicitly disclosed to a contract (otherwise `None`).
     pub disclosed_value: Option<u128>,
+    /// Explicit FIP-115 Mode B hidden-amount deposit flag proven in `FortV05KoalaAir` (`[CRIT-2]`).
+    #[serde(default)]
+    pub has_mode_b_deposit: bool,
     /// Explicit fee paid in base units (strictly `u128`; MUST be `0` when `fee_sponsor.is_some()`).
     pub fee: u128,
     /// Anonymous 32-byte caller tag (never reveals user's real address).
@@ -583,6 +586,9 @@ impl TxBody {
             }
             None => buf.push(0),
         }
+        if s.has_mode_b_deposit {
+            buf.push(1);
+        }
         buf.extend_from_slice(&s.fee.to_le_bytes());
         buf.extend_from_slice(&s.caller_tag);
         match s.target_contract {
@@ -729,6 +735,7 @@ impl TxBody {
             encrypted_notes_hash: hash_encrypted_notes(&s.encrypted_notes),
             attached_value_commitment: s.attached_value_commitment,
             disclosed_value: s.disclosed_value,
+            has_mode_b_deposit: s.has_mode_b_deposit,
             fee: s.fee,
             gas_limit: self.gas_limit,
             gas_price: self.gas_price,

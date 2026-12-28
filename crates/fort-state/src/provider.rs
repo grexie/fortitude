@@ -5,15 +5,16 @@ use crate::custody::{
 };
 use crate::trie::{
     compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
-    ShieldedNoteRecord, SparseMerkleTrie, NOTE_TREE_DEPTH,
+    ShieldedNoteRecord, SmtPageLoader, SparseMerkleTrie, NOTE_TREE_DEPTH,
 };
 use anyhow::{bail, ensure, Context, Result};
 use fort_crypto::{sha3_256, Address, EncryptedNote, NoteMerklePath};
 use rayon::prelude::*;
-use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Rolling retention window for historical `note_root` anchors (`[L-03]` bounded state memory).
@@ -583,17 +584,80 @@ fn compute_archived_epoch_digest(
     root: &[u8; 32],
     notes: &[ShieldedNoteRecord],
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(64 + notes.len() * 72);
-    buf.extend_from_slice(b"fort:snap:hist-epoch-item:v1:");
-    buf.extend_from_slice(&epoch.to_le_bytes());
-    buf.extend_from_slice(root);
-    buf.extend_from_slice(&(notes.len() as u32).to_le_bytes());
+    use sha3::{Digest, Sha3_256};
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"fort:snap:hist-epoch-item:v1:");
+    hasher.update(epoch.to_le_bytes());
+    hasher.update(root);
+    hasher.update((notes.len() as u32).to_le_bytes());
     for rec in notes {
-        buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
-        buf.extend_from_slice(&rec.commitment);
-        buf.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
+        hasher.update(rec.leaf_index.to_le_bytes());
+        hasher.update(rec.commitment);
+        hasher.update(hash_encrypted_note(&rec.encrypted_note));
     }
-    sha3_256(&buf)
+    hasher.finalize().into()
+}
+
+/// Zero-clone streaming equivalent of `compute_archived_epoch_digest` using the precomputed
+/// packed 72-byte `cached_notes_manifest` prefix plus any in-batch top-up notes (`[CRIT-02]`).
+fn compute_archived_epoch_digest_from_packed(
+    epoch: u64,
+    root: &[u8; 32],
+    total_count: usize,
+    packed_prefix_72b: &[u8],
+    extra_notes: &[ShieldedNoteRecord],
+) -> [u8; 32] {
+    use sha3::{Digest, Sha3_256};
+    debug_assert_eq!(packed_prefix_72b.len() / 72 + extra_notes.len(), total_count);
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"fort:snap:hist-epoch-item:v1:");
+    hasher.update(epoch.to_le_bytes());
+    hasher.update(root);
+    hasher.update((total_count as u32).to_le_bytes());
+    hasher.update(packed_prefix_72b);
+    for rec in extra_notes {
+        hasher.update(rec.leaf_index.to_le_bytes());
+        hasher.update(rec.commitment);
+        hasher.update(hash_encrypted_note(&rec.encrypted_note));
+    }
+    hasher.finalize().into()
+}
+
+/// Streams a legacy archived epoch's notes directly from SQLite into `Sha3_256` without
+/// materializing a multi-GiB `Vec<ShieldedNoteRecord>` in RAM (`[CRIT-02]`).
+fn stream_sqlite_epoch_digest(conn: &Connection, epoch: u64, root: &[u8; 32]) -> Result<[u8; 32]> {
+    use sha3::{Digest, Sha3_256};
+    let count: u64 = conn.query_row(
+        "SELECT COUNT(*) FROM historical_epoch_notes WHERE epoch = ?1",
+        params![i64::try_from(epoch)?],
+        |r| Ok(r.get::<_, i64>(0)? as u64),
+    )?;
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"fort:snap:hist-epoch-item:v1:");
+    hasher.update(epoch.to_le_bytes());
+    hasher.update(root);
+    hasher.update((count as u32).to_le_bytes());
+    let mut stmt = conn.prepare(
+        "SELECT local_index, commitment, encrypted_json FROM historical_epoch_notes WHERE epoch = ?1 ORDER BY local_index ASC",
+    )?;
+    let rows = stmt.query_map(params![i64::try_from(epoch)?], |r| {
+        Ok((
+            r.get::<_, i64>(0)? as u64,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, SqlValue>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (local_index, cm_vec, enc_raw) = row?;
+        let cm: [u8; 32] = cm_vec
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("corrupt historical note commitment in SQLite"))?;
+        let enc = decode_encrypted_note_sql_value(enc_raw)?;
+        hasher.update(local_index.to_le_bytes());
+        hasher.update(cm);
+        hasher.update(hash_encrypted_note(&enc));
+    }
+    Ok(hasher.finalize().into())
 }
 
 fn hash_encrypted_note(enc: &EncryptedNote) -> [u8; 32] {
@@ -1508,6 +1572,9 @@ struct MemoryStateInner {
     accounts_trie: SparseMerkleTrie,
     code: BTreeMap<[u8; 32], Vec<u8>>,
     nullifiers: BTreeSet<[u8; 32]>,
+    /// True on `SqliteStateProvider` when nullifiers & SMT subtrees are paged on disk (`[CRIT-01]`),
+    /// keeping `self.nullifiers` empty so RAM stays strictly O(1).
+    paged_nullifiers: bool,
     nullifier_trie: SparseMerkleTrie,
     note_tree: NoteCommitmentTree,
     notes: Vec<ShieldedNoteRecord>,
@@ -1576,6 +1643,7 @@ impl Default for MemoryStateInner {
             accounts_trie: SparseMerkleTrie::default(),
             code: BTreeMap::new(),
             nullifiers: BTreeSet::new(),
+            paged_nullifiers: false,
             nullifier_trie: SparseMerkleTrie::default(),
             note_tree: NoteCommitmentTree::default(),
             notes: Vec::new(),
@@ -1614,6 +1682,11 @@ struct ArchivedEpochRollover {
     epoch: u64,
     root: [u8; 32],
     leaf_count: u64,
+    epoch_digest: [u8; 32],
+    /// When true (`SqliteStateProvider` zero-clone rollover `[CRIT-02]`), existing active notes
+    /// are archived directly via SQLite `INSERT ... SELECT FROM shielded_notes`, and `notes`
+    /// contains ONLY any in-batch top-up notes appended before the rollover boundary.
+    sql_migrated_from_active: bool,
     notes: Vec<ShieldedNoteRecord>,
     /// Internal Merkle levels (`depth = 1..=NOTE_TREE_DEPTH`) captured before resetting the active tree (`[A07]`).
     internal_levels: Vec<Vec<[u8; 32]>>,
@@ -1902,7 +1975,7 @@ impl MemoryStateInner {
             }
         };
 
-        let mut new_rollover_epochs: Vec<ArchivedEpochSnapshot> = Vec::new();
+        let mut new_rollover_digests: Vec<(u64, [u8; 32], [u8; 32])> = Vec::new();
         if !will_rollover {
             let total_notes = self.notes.len() + total_added_notes;
             hasher.update((total_notes as u32).to_le_bytes());
@@ -1927,8 +2000,11 @@ impl MemoryStateInner {
                 cur_idx += 1;
             }
         } else {
+            // `[CRIT-02]` Zero-clone rollover manifest preview: stream the existing active epoch's
+            // packed 72-byte `cached_notes_manifest` instead of cloning `self.notes` (~1.57 GiB)!
             let mut sim_tree = self.note_tree.clone();
-            let mut sim_notes = self.notes.clone();
+            let mut first_rollover_done = false;
+            let mut sim_notes: Vec<ShieldedNoteRecord> = Vec::new();
             let mut sim_epoch = self.meta.note_tree_epoch;
             let all_batches = ancestors
                 .iter()
@@ -1938,17 +2014,27 @@ impl MemoryStateInner {
                 for (cm, enc) in &b.new_notes {
                     if (sim_tree.len() as u64) >= cap {
                         let archived_root = sim_tree.root();
+                        let leaf_count = sim_tree.len();
                         if !sim_meta.retained_epoch_note_roots.contains(&archived_root) {
                             sim_meta.retained_epoch_note_roots.push(archived_root);
                         }
                         record_root(archived_root);
                         let archived_notes = std::mem::take(&mut sim_notes);
+                        let item_digest = if !first_rollover_done {
+                            first_rollover_done = true;
+                            let cache = self.sync_notes_manifest_cache();
+                            compute_archived_epoch_digest_from_packed(
+                                sim_epoch,
+                                &archived_root,
+                                leaf_count,
+                                &cache.2,
+                                &archived_notes,
+                            )
+                        } else {
+                            compute_archived_epoch_digest(sim_epoch, &archived_root, &archived_notes)
+                        };
                         sim_tree = NoteCommitmentTree::default();
-                        new_rollover_epochs.push(ArchivedEpochSnapshot {
-                            epoch: sim_epoch,
-                            root: archived_root,
-                            notes: archived_notes,
-                        });
+                        new_rollover_digests.push((sim_epoch, archived_root, item_digest));
                         sim_epoch = sim_epoch.saturating_add(1);
                         record_root(sim_tree.root());
                     }
@@ -2027,11 +2113,10 @@ impl MemoryStateInner {
             }
         }
 
-        if !self.cached_historical_epoch_digests.is_empty() || !new_rollover_epochs.is_empty() {
+        if !self.cached_historical_epoch_digests.is_empty() || !new_rollover_digests.is_empty() {
             let mut merged_digests = self.cached_historical_epoch_digests.clone();
-            for ep in &new_rollover_epochs {
-                let item_digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
-                merged_digests.insert(ep.epoch, (ep.root, item_digest));
+            for &(epoch, root, item_digest) in &new_rollover_digests {
+                merged_digests.insert(epoch, (root, item_digest));
             }
             buf.extend_from_slice(b"fort:snap:hist-epochs:v1:");
             buf.extend_from_slice(&(merged_digests.len() as u32).to_le_bytes());
@@ -2111,6 +2196,7 @@ impl MemoryStateInner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_batch_incremental_with_base(
         &mut self,
         batch: &StateWriteBatch,
@@ -2118,7 +2204,9 @@ impl MemoryStateInner {
         base_note_tree: Option<&NoteCommitmentTree>,
         base_nullifiers: Option<&BTreeSet<[u8; 32]>>,
         build_note_records: bool,
-    ) -> AppliedBatchOutput {
+        smt_loader: Option<&dyn SmtPageLoader>,
+        sql_rollover_packed_prefix: Option<&[u8]>,
+    ) -> Result<AppliedBatchOutput> {
         let mut dirty_accounts: BTreeSet<Address> = BTreeSet::new();
 
         for (addr, acct) in &batch.accounts {
@@ -2168,19 +2256,24 @@ impl MemoryStateInner {
             // `[C-04]` When applying in-place to `MemoryStateProvider::commit_batch` (`base_nullifiers.is_none()`),
             // we MUST still record all spent nullifiers in `self.nullifiers` so `has_nullifier` and
             // `export_snapshot` stay 100% consistent!
-            if base_nullifiers.is_none() {
+            if base_nullifiers.is_none() && !self.paged_nullifiers {
                 self.nullifiers.extend(batch.nullifiers.iter().copied());
             }
         } else {
             let mut new_nfs: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(batch.nullifiers.len());
             for nf in &batch.nullifiers {
                 let already = base_nullifiers.map_or(false, |b| b.contains(nf));
-                if !already && self.nullifiers.insert(*nf) {
+                if self.paged_nullifiers {
+                    if !already {
+                        new_nfs.push((*nf, present_val));
+                    }
+                } else if !already && self.nullifiers.insert(*nf) {
                     new_nfs.push((*nf, present_val));
                 }
             }
             if !new_nfs.is_empty() {
-                self.nullifier_trie.insert_batch_hashed(new_nfs);
+                self.nullifier_trie
+                    .insert_batch_hashed_paged(new_nfs, smt_loader)?;
             }
         }
 
@@ -2263,6 +2356,7 @@ impl MemoryStateInner {
                     appended_active_notes.push(rec);
                 }
             } else {
+                let mut sql_prefix_opt = sql_rollover_packed_prefix;
                 for (cm, enc) in &batch.new_notes {
                     // Deterministic automatic note-tree epoch rollover when active tree reaches capacity (`[A07]`)!
                     if (self.note_tree.len() as u64) >= cap {
@@ -2277,11 +2371,27 @@ impl MemoryStateInner {
                         let archived_notes = std::mem::take(&mut self.notes);
                         let archived_tree =
                             std::mem::replace(&mut self.note_tree, NoteCommitmentTree::default());
-                        let epoch_digest = compute_archived_epoch_digest(
-                            archived_epoch,
-                            &archived_root,
-                            &archived_notes,
-                        );
+                        let (epoch_digest, sql_migrated) = if let Some(prefix) = sql_prefix_opt.take() {
+                            (
+                                compute_archived_epoch_digest_from_packed(
+                                    archived_epoch,
+                                    &archived_root,
+                                    leaf_count as usize,
+                                    prefix,
+                                    &archived_notes,
+                                ),
+                                true,
+                            )
+                        } else {
+                            (
+                                compute_archived_epoch_digest(
+                                    archived_epoch,
+                                    &archived_root,
+                                    &archived_notes,
+                                ),
+                                false,
+                            )
+                        };
                         self.cached_historical_epoch_digests
                             .insert(archived_epoch, (archived_root, epoch_digest));
                         if retain_historical_in_ram {
@@ -2294,6 +2404,8 @@ impl MemoryStateInner {
                             epoch: archived_epoch,
                             root: archived_root,
                             leaf_count,
+                            epoch_digest,
+                            sql_migrated_from_active: sql_migrated,
                             notes: archived_notes,
                             internal_levels,
                         });
@@ -2361,20 +2473,28 @@ impl MemoryStateInner {
             }
             self.meta = merged;
         }
-        AppliedBatchOutput {
+        Ok(AppliedBatchOutput {
             roots: self.roots,
             updated_accounts,
             rollovers,
             appended_active_notes,
-        }
+        })
     }
 
     fn apply_batch_incremental(
         &mut self,
         batch: &StateWriteBatch,
         retain_historical_in_ram: bool,
-    ) -> AppliedBatchOutput {
-        self.apply_batch_incremental_with_base(batch, retain_historical_in_ram, None, None, true)
+    ) -> Result<AppliedBatchOutput> {
+        self.apply_batch_incremental_with_base(
+            batch,
+            retain_historical_in_ram,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
     }
 
     /// Validates every field of `snapshot` into an isolated `MemoryStateInner` BEFORE any swap (`[P0-04]`).
@@ -2769,6 +2889,8 @@ pub struct MemoryStateProvider {
     inner: Arc<RwLock<MemoryStateInner>>,
     /// Dedicated lock for `block_hash -> height` lookups so block staging/commits never clone it (`[RPC-02]`).
     block_hash_index: Arc<RwLock<BlockHashIndexCache>>,
+    /// Optional disk-backed SMT page loader attached by `SqliteStateProvider` (`[CRIT-01]`).
+    smt_page_loader: Option<Arc<dyn SmtPageLoader>>,
 }
 
 impl Default for MemoryStateProvider {
@@ -2792,7 +2914,12 @@ impl MemoryStateProvider {
             inner: Arc::new(RwLock::new(inner)),
             reconciled: Default::default(),
             block_hash_index: Arc::new(RwLock::new(BlockHashIndexCache::default())),
+            smt_page_loader: None,
         }
+    }
+
+    fn set_smt_page_loader(&mut self, loader: Arc<dyn SmtPageLoader>) {
+        self.smt_page_loader = Some(loader);
     }
 }
 
@@ -3331,6 +3458,7 @@ impl StateProvider for MemoryStateProvider {
             accounts_trie: guard.accounts_trie.clone(),
             code: BTreeMap::new(),
             nullifiers: BTreeSet::new(),
+            paged_nullifiers: guard.paged_nullifiers,
             nullifier_trie: guard.nullifier_trie.clone(),
             note_tree: if will_rollover {
                 guard.note_tree.clone()
@@ -3372,7 +3500,9 @@ impl StateProvider for MemoryStateProvider {
             if will_rollover { None } else { Some(&guard.note_tree) },
             Some(&guard.nullifiers),
             false,
-        );
+            self.smt_page_loader.as_deref(),
+            None,
+        )?;
         Ok(out.roots)
     }
 
@@ -3394,6 +3524,7 @@ impl StateProvider for MemoryStateProvider {
             accounts_trie: guard.accounts_trie.clone(),
             code: BTreeMap::new(),
             nullifiers: BTreeSet::new(),
+            paged_nullifiers: guard.paged_nullifiers,
             nullifier_trie: guard.nullifier_trie.clone(),
             note_tree: if will_rollover {
                 guard.note_tree.clone()
@@ -3435,7 +3566,9 @@ impl StateProvider for MemoryStateProvider {
             if will_rollover { None } else { Some(&guard.note_tree) },
             Some(&guard.nullifiers),
             false,
-        );
+            self.smt_page_loader.as_deref(),
+            None,
+        )?;
         if !will_rollover && (batch.nullifiers.len() >= 16 || batch.new_notes.len() >= 16) {
             batch.precomputed_transition = Some(PrecomputedStateTransition {
                 base_nullifier_root: base_nf_root,
@@ -3488,6 +3621,7 @@ impl StateProvider for MemoryStateProvider {
             accounts_trie: guard.accounts_trie.clone(),
             code: BTreeMap::new(),
             nullifiers: BTreeSet::new(),
+            paged_nullifiers: guard.paged_nullifiers,
             nullifier_trie: guard.nullifier_trie.clone(),
             note_tree: if will_rollover {
                 guard.note_tree.clone()
@@ -3532,9 +3666,13 @@ impl StateProvider for MemoryStateProvider {
                     None,
                     Some(&guard.nullifiers),
                     false,
-                );
-                for nf in &anc.nullifiers {
-                    cloned.nullifiers.insert(*nf);
+                    self.smt_page_loader.as_deref(),
+                    None,
+                )?;
+                if !cloned.paged_nullifiers {
+                    for nf in &anc.nullifiers {
+                        cloned.nullifiers.insert(*nf);
+                    }
                 }
             }
             let out = cloned.apply_batch_incremental_with_base(
@@ -3543,7 +3681,9 @@ impl StateProvider for MemoryStateProvider {
                 None,
                 Some(&guard.nullifiers),
                 false,
-            );
+                self.smt_page_loader.as_deref(),
+                None,
+            )?;
             return Ok(out.roots);
         }
 
@@ -3554,9 +3694,13 @@ impl StateProvider for MemoryStateProvider {
                 Some(&guard.note_tree),
                 Some(&guard.nullifiers),
                 false,
-            );
-            for nf in &anc.nullifiers {
-                cloned.nullifiers.insert(*nf);
+                self.smt_page_loader.as_deref(),
+                None,
+            )?;
+            if !cloned.paged_nullifiers {
+                for nf in &anc.nullifiers {
+                    cloned.nullifiers.insert(*nf);
+                }
             }
         }
         let base_nf_root = cloned.nullifier_trie.root();
@@ -3566,7 +3710,9 @@ impl StateProvider for MemoryStateProvider {
             Some(&guard.note_tree),
             Some(&guard.nullifiers),
             false,
-        );
+            self.smt_page_loader.as_deref(),
+            None,
+        )?;
 
         let mut all_cms: Vec<[u8; 32]> = Vec::with_capacity(total_new_notes as usize);
         for (anc, _) in &active {
@@ -3635,7 +3781,7 @@ impl StateProvider for MemoryStateProvider {
 
     fn commit_batch(&self, batch: StateWriteBatch) -> Result<StateRoots> {
         let mut guard = self.inner.write().unwrap();
-        let out = guard.apply_batch_incremental(&batch, true);
+        let out = guard.apply_batch_incremental(&batch, true)?;
         let hist_h = guard.meta.height;
         for (addr, acct) in &out.updated_accounts {
             guard
@@ -4596,6 +4742,185 @@ fn write_chunked_epoch_levels(
     Ok(())
 }
 
+/// Bounded in-memory hot ring of recently spent nullifiers (`[CRIT-01]`) so immediate
+/// double-spend checks resolve in O(1) RAM while older nullifiers are queried from SQLite PK.
+const MAX_HOT_NULLIFIERS: usize = 262_144;
+/// Bounded LRU capacity (in pages) for disk-backed nullifier SMT subtrees (~16–32 MiB RAM max).
+const MAX_CACHED_SMT_PAGES: usize = 16_384;
+/// Delay (in committed blocks) before deleting superseded immutable CoW SMT pages so concurrent
+/// Chained HotStuff previews never observe a deleted `page_id` (`[CRIT-01]`).
+const SMT_PAGE_GC_GRACE_BLOCKS: u64 = 8;
+
+struct HotNullifierRing {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+    cap: usize,
+}
+
+impl HotNullifierRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::with_capacity(cap.min(4096)),
+            order: VecDeque::with_capacity(cap.min(4096)),
+            cap,
+        }
+    }
+
+    fn contains(&self, nf: &[u8; 32]) -> bool {
+        self.set.contains(nf)
+    }
+
+    fn insert(&mut self, nf: [u8; 32]) {
+        if self.set.insert(nf) {
+            self.order.push_back(nf);
+            while self.order.len() > self.cap {
+                if let Some(ev) = self.order.pop_front() {
+                    self.set.remove(&ev);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
+
+/// Bounded LRU + read-only SQLite connection pool serving paged nullifier SMT subtrees and
+/// cold nullifier PK lookups without contending with `writer_lock` / `commit_batch` (`[CRIT-01]`).
+struct SqlitePageStore {
+    lru: Mutex<(HashMap<u64, Vec<u8>>, VecDeque<u64>)>,
+    ro_conns: Vec<Mutex<Connection>>,
+    ro_rr: AtomicUsize,
+    fallback_conn: Option<Arc<Mutex<Connection>>>,
+}
+
+impl SqlitePageStore {
+    fn new(db_path: Option<&Path>, use_wal: bool, rw_conn: Arc<Mutex<Connection>>) -> Self {
+        let mut ro_conns = Vec::new();
+        if let (Some(p), true) = (db_path, use_wal) {
+            for _ in 0..4 {
+                if let Ok(c) = Connection::open_with_flags(
+                    p,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    let _ = c.execute_batch(
+                        "PRAGMA busy_timeout = 10000;\n\
+                         PRAGMA cache_size = -32768;\n\
+                         PRAGMA temp_store = MEMORY;",
+                    );
+                    ro_conns.push(Mutex::new(c));
+                }
+            }
+        }
+        let fallback_conn = if ro_conns.is_empty() {
+            Some(rw_conn)
+        } else {
+            None
+        };
+        Self {
+            lru: Mutex::new((
+                HashMap::with_capacity(1024),
+                VecDeque::with_capacity(1024),
+            )),
+            ro_conns,
+            ro_rr: AtomicUsize::new(0),
+            fallback_conn,
+        }
+    }
+
+    fn put_pages(&self, pages: &[(u64, Vec<u8>)]) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut g = self.lru.lock().unwrap();
+        let (map, order) = &mut *g;
+        for (pid, blob) in pages {
+            if !map.contains_key(pid) {
+                order.push_back(*pid);
+            }
+            map.insert(*pid, blob.clone());
+            while map.len() > MAX_CACHED_SMT_PAGES {
+                if let Some(ev) = order.pop_front() {
+                    map.remove(&ev);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn clear_lru(&self) {
+        let mut g = self.lru.lock().unwrap();
+        g.0.clear();
+        g.1.clear();
+    }
+
+    fn with_ro_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if !self.ro_conns.is_empty() {
+            let idx = self.ro_rr.fetch_add(1, AtomicOrdering::Relaxed) % self.ro_conns.len();
+            let c = self.ro_conns[idx].lock().unwrap();
+            f(&c)
+        } else {
+            let c = self
+                .fallback_conn
+                .as_ref()
+                .expect("SqlitePageStore fallback conn present")
+                .lock()
+                .unwrap();
+            f(&c)
+        }
+    }
+
+    fn has_nullifier_in_db(&self, nf: &[u8; 32]) -> Result<bool> {
+        self.with_ro_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT 1 FROM nullifiers WHERE nullifier = ?1 LIMIT 1",
+            )?;
+            Ok(stmt
+                .query_row(params![nf.as_slice()], |_| Ok(()))
+                .optional()?
+                .is_some())
+        })
+    }
+}
+
+impl SmtPageLoader for SqlitePageStore {
+    fn load_page_bytes(&self, page_id: u64) -> Result<Vec<u8>> {
+        {
+            let g = self.lru.lock().unwrap();
+            if let Some(bytes) = g.0.get(&page_id) {
+                return Ok(bytes.clone());
+            }
+        }
+        let blob: Vec<u8> = self.with_ro_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT node_blob FROM nullifier_smt_pages WHERE page_id = ?1",
+            )?;
+            stmt.query_row(params![i64::try_from(page_id)?], |r| r.get::<_, Vec<u8>>(0))
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("missing nullifier SMT page {page_id} in SQLite"))
+        })?;
+        {
+            let mut g = self.lru.lock().unwrap();
+            let (map, order) = &mut *g;
+            if !map.contains_key(&page_id) {
+                order.push_back(page_id);
+            }
+            map.insert(page_id, blob.clone());
+            while map.len() > MAX_CACHED_SMT_PAGES {
+                if let Some(ev) = order.pop_front() {
+                    map.remove(&ev);
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(blob)
+    }
+}
+
 pub struct SqliteStateProvider {
     history_tier: Option<Arc<dyn HistoryTier>>,
     /// Serializes all SQLite + RAM cache mutators so `commit_batch` can stage under a shared
@@ -4604,8 +4929,19 @@ pub struct SqliteStateProvider {
     /// sub-millisecond even during max-capacity block commits.
     /// Strict lock hierarchy: `writer_lock` -> `cache.inner` -> `conn` (never reversed).
     writer_lock: Mutex<()>,
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     cache: MemoryStateProvider,
+    /// Disk-backed paged nullifier SMT store + read-only WAL connection pool (`[CRIT-01]`).
+    page_store: Arc<SqlitePageStore>,
+    /// Next monotonic CoW `page_id` for `nullifier_smt_pages` (`[CRIT-01]`).
+    next_smt_page_id: Mutex<u64>,
+    /// Bounded hot RAM ring of recently spent nullifiers (`[CRIT-01]`).
+    hot_nullifiers: RwLock<HotNullifierRing>,
+    /// Whether `account_history`/`storage_history`/`custody_*_history` are written (`[CRIT-03]`).
+    /// Controlled via `FORT_HISTORICAL_STATE=0|1` (default `true` for full archive/RPC parity).
+    history_enabled: bool,
+    /// Optional sliding retention window for `*_history` rows (`FORT_HISTORICAL_STATE_RETENTION_BLOCKS`).
+    history_retention_blocks: Option<u64>,
     /// Bounded hot RAM cache of recent `block_hash -> height` mappings (`[RPC-02]`),
     /// kept outside `MemoryStateInner` so block commits never clone it. Historical
     /// heights beyond `MAX_RAM_BLOCK_HASH_CACHE` are served via SQLite `idx_blocks_hash`.
@@ -4763,6 +5099,7 @@ impl SqliteStateProvider {
         let sidecar = std::path::PathBuf::from(format!("{}.signer.json", p.display()));
         let mut db = Self::init_with_conn_and_lease(
             conn,
+            Some(p),
             Some(sidecar),
             Some(lock_file),
             Some((lease_path, holder_id, prev_token, ttl_ms, now_ms)),
@@ -4793,7 +5130,7 @@ impl SqliteStateProvider {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
-        let db = Self::init_with_conn_and_lease(conn, None, None, None)?;
+        let db = Self::init_with_conn_and_lease(conn, None, None, None, None)?;
         db.backfill_block_hashes()?;
         Ok(db)
     }
@@ -4986,13 +5323,28 @@ impl SqliteStateProvider {
                 }
             }
         }
+        let epoch_digest = {
+            let cache = guard.sync_notes_manifest_cache();
+            compute_archived_epoch_digest_from_packed(
+                archived_epoch,
+                &archived_root,
+                guard.notes.len(),
+                &cache.2,
+                &[],
+            )
+        };
         let meta_json = serde_json::to_string(&next_meta)?;
         {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
             tx.execute(
-                "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
-                params![i64::try_from(archived_epoch)?, i64::try_from(leaf_count)?, archived_root.as_slice()],
+                "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root, epoch_digest) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    i64::try_from(archived_epoch)?,
+                    i64::try_from(leaf_count)?,
+                    archived_root.as_slice(),
+                    epoch_digest.as_slice()
+                ],
             )?;
             write_chunked_epoch_levels(&tx, archived_epoch, tree.levels())?;
             tx.execute("DELETE FROM shielded_notes", [])?;
@@ -5009,8 +5361,6 @@ impl SqliteStateProvider {
             )?;
             tx.commit()?;
         }
-        let epoch_digest =
-            compute_archived_epoch_digest(archived_epoch, &archived_root, &guard.notes);
         guard
             .cached_historical_epoch_digests
             .insert(archived_epoch, (archived_root, epoch_digest));
@@ -5036,11 +5386,18 @@ impl SqliteStateProvider {
 
     fn init_with_conn_and_lease(
         conn: Connection,
+        db_path: Option<&Path>,
         signer_sidecar_path: Option<std::path::PathBuf>,
         signer_lock: Option<std::fs::File>,
         lease_init: Option<(std::path::PathBuf, String, u64, u64, u64)>,
     ) -> Result<Self> {
-        let use_wal = std::env::var("FORT_SQLITE_WAL").ok().as_deref() == Some("1");
+        let use_wal = db_path.is_some()
+            && std::env::var("FORT_SQLITE_WAL").ok().as_deref() != Some("0");
+        let history_enabled = std::env::var("FORT_HISTORICAL_STATE").ok().as_deref() != Some("0");
+        let history_retention_blocks = std::env::var("FORT_HISTORICAL_STATE_RETENTION_BLOCKS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0);
         if use_wal {
             // `[M-03]` Always enforce `synchronous = FULL` for crash-safe durability of BFT signer
             // watermarks, locks, and finalized state across sudden host power loss.
@@ -5108,6 +5465,21 @@ impl SqliteStateProvider {
             );
             CREATE TABLE IF NOT EXISTS nullifiers (
                 nullifier BLOB PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS nullifier_smt_pages (
+                page_id INTEGER PRIMARY KEY,
+                node_blob BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS nullifier_smt_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                root_blob BLOB NOT NULL,
+                next_page_id INTEGER NOT NULL,
+                root_hash BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS nullifier_smt_gc (
+                retire_height INTEGER NOT NULL,
+                page_id INTEGER NOT NULL,
+                PRIMARY KEY (retire_height, page_id)
             );
             CREATE TABLE IF NOT EXISTS shielded_notes (
                 leaf_index INTEGER PRIMARY KEY,
@@ -5188,7 +5560,8 @@ impl SqliteStateProvider {
             CREATE TABLE IF NOT EXISTS historical_epoch_roots (
                 epoch INTEGER PRIMARY KEY,
                 leaf_count INTEGER NOT NULL,
-                root BLOB NOT NULL
+                root BLOB NOT NULL,
+                epoch_digest BLOB
             );
             CREATE TABLE IF NOT EXISTS historical_epoch_nodes (
                 epoch INTEGER NOT NULL,
@@ -5270,10 +5643,19 @@ impl SqliteStateProvider {
                     [],
                 )?;
             }
+            if !has_col("historical_epoch_roots", "epoch_digest")? {
+                conn.execute(
+                    "ALTER TABLE historical_epoch_roots ADD COLUMN epoch_digest BLOB",
+                    [],
+                )?;
+            }
         }
 
-        let cache = MemoryStateProvider::new();
+        let mut cache = MemoryStateProvider::new();
         let mut loaded_wal_lines = 0usize;
+        let mut init_next_smt_page_id: u64 = 1;
+        let mut init_smt_pages_for_lru: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut init_hot_nullifiers = HotNullifierRing::new(MAX_HOT_NULLIFIERS);
         {
             let mut inner = cache.inner.write().unwrap();
 
@@ -5327,20 +5709,79 @@ impl SqliteStateProvider {
                 inner.code.insert(arr, b);
             }
 
-            let present_val = smt_value_hash(&[1u8]);
-            let mut stmt = conn.prepare("SELECT nullifier FROM nullifiers")?;
-            let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-            let mut loaded_nfs: Vec<([u8; 32], [u8; 32])> = Vec::new();
-            for row in rows {
-                let arr: [u8; 32] = row?
+            // `[CRIT-01]` Disk-backed paged nullifier SMT hydration: O(1) cold startup from
+            // `nullifier_smt_meta` (NEVER scans `SELECT nullifier FROM nullifiers` into RAM!).
+            inner.paged_nullifiers = true;
+            let smt_meta_row: Option<(Vec<u8>, i64, Vec<u8>)> = conn
+                .query_row(
+                    "SELECT root_blob, next_page_id, root_hash FROM nullifier_smt_meta WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((root_blob, next_pid_i64, root_hash_vec)) = smt_meta_row {
+                let expected_root: [u8; 32] = root_hash_vec
                     .try_into()
-                    .map_err(|_| anyhow::anyhow!("corrupt nullifier length in SQLite"))?;
-                if inner.nullifiers.insert(arr) {
-                    loaded_nfs.push((arr, present_val));
+                    .map_err(|_| anyhow::anyhow!("corrupt nullifier_smt_meta root_hash"))?;
+                let trie = SparseMerkleTrie::from_root_blob(&root_blob)?;
+                ensure!(
+                    trie.root() == expected_root,
+                    "nullifier_smt_meta root_hash mismatch on open"
+                );
+                inner.nullifier_trie = trie;
+                init_next_smt_page_id = u64::try_from(next_pid_i64)?.max(1);
+            } else {
+                // One-time migration for pre-v0.9 DBs that have rows in `nullifiers` without `nullifier_smt_meta`.
+                let present_val = smt_value_hash(&[1u8]);
+                let mut loaded_nfs: Vec<([u8; 32], [u8; 32])> = Vec::new();
+                {
+                    let mut stmt = conn.prepare("SELECT nullifier FROM nullifiers")?;
+                    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+                    for row in rows {
+                        let arr: [u8; 32] = row?
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("corrupt nullifier length in SQLite"))?;
+                        init_hot_nullifiers.insert(arr);
+                        loaded_nfs.push((arr, present_val));
+                    }
                 }
-            }
-            if !loaded_nfs.is_empty() {
-                inner.nullifier_trie.insert_batch_hashed(loaded_nfs);
+                if !loaded_nfs.is_empty() {
+                    inner.nullifier_trie.insert_batch_hashed(loaded_nfs);
+                    let mut next_id = init_next_smt_page_id;
+                    let (root_blob, new_pages) = inner.nullifier_trie.flush_to_pages(&mut || {
+                        let id = next_id;
+                        next_id += 1;
+                        id
+                    });
+                    init_next_smt_page_id = next_id;
+                    let root_hash = inner.nullifier_trie.root();
+                    conn.execute_batch("BEGIN IMMEDIATE")?;
+                    let mig_res: Result<()> = (|| {
+                        let mut pstmt = conn.prepare_cached(
+                            "INSERT OR REPLACE INTO nullifier_smt_pages (page_id, node_blob) VALUES (?1, ?2)",
+                        )?;
+                        for (pid, blob) in &new_pages {
+                            pstmt.execute(params![i64::try_from(*pid)?, blob.as_slice()])?;
+                        }
+                        conn.execute(
+                            "INSERT OR REPLACE INTO nullifier_smt_meta (id, root_blob, next_page_id, root_hash) VALUES (1, ?1, ?2, ?3)",
+                            params![
+                                root_blob.as_slice(),
+                                i64::try_from(init_next_smt_page_id)?,
+                                root_hash.as_slice()
+                            ],
+                        )?;
+                        Ok(())
+                    })();
+                    match mig_res {
+                        Ok(()) => conn.execute_batch("COMMIT")?,
+                        Err(e) => {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            return Err(e);
+                        }
+                    }
+                    init_smt_pages_for_lru = new_pages;
+                }
             }
 
             let mut stmt = conn.prepare(
@@ -5661,13 +6102,52 @@ impl SqliteStateProvider {
                 }
             }
 
-            // Precompute immutable per-epoch manifest digests ONCE at startup (`[C-H10]`).
+            // `[CRIT-02]` O(num_epochs) startup: load persisted `epoch_digest` directly from
+            // `historical_epoch_roots` instead of loading multi-GiB `historical_epoch_notes` into RAM!
             if !inner.meta.retained_epoch_note_roots.is_empty() {
-                for ep in load_sqlite_historical_epochs(&conn)? {
-                    let digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
+                let mut rows_meta: Vec<(u64, [u8; 32], Option<[u8; 32]>)> = Vec::new();
+                {
+                    let mut stmt = conn.prepare(
+                        "SELECT epoch, root, epoch_digest FROM historical_epoch_roots ORDER BY epoch ASC",
+                    )?;
+                    let rows = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, Option<Vec<u8>>>(2)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (ep_raw, root_v, dig_opt) = row?;
+                        let ep = u64::try_from(ep_raw)
+                            .map_err(|_| anyhow::anyhow!("negative historical epoch {ep_raw}"))?;
+                        let root: [u8; 32] = root_v
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("corrupt historical_epoch_roots root"))?;
+                        let dig = match dig_opt {
+                            Some(v) => Some(v.try_into().map_err(|_| {
+                                anyhow::anyhow!("corrupt historical_epoch_roots epoch_digest")
+                            })?),
+                            None => None,
+                        };
+                        rows_meta.push((ep, root, dig));
+                    }
+                }
+                for (ep, root, dig_opt) in rows_meta {
+                    let digest = match dig_opt {
+                        Some(d) => d,
+                        None => {
+                            let d = stream_sqlite_epoch_digest(&conn, ep, &root)?;
+                            conn.execute(
+                                "UPDATE historical_epoch_roots SET epoch_digest = ?1 WHERE epoch = ?2",
+                                params![d.as_slice(), i64::try_from(ep)?],
+                            )?;
+                            d
+                        }
+                    };
                     inner
                         .cached_historical_epoch_digests
-                        .insert(ep.epoch, (ep.root, digest));
+                        .insert(ep, (root, digest));
                 }
             }
 
@@ -6058,11 +6538,23 @@ impl SqliteStateProvider {
             }
         };
 
+        let conn_arc = Arc::new(Mutex::new(conn));
+        let page_store = Arc::new(SqlitePageStore::new(db_path, use_wal, conn_arc.clone()));
+        if !init_smt_pages_for_lru.is_empty() {
+            page_store.put_pages(&init_smt_pages_for_lru);
+        }
+        cache.set_smt_page_loader(page_store.clone());
+
         Ok(Self {
             history_tier: None,
             writer_lock: Mutex::new(()),
-            conn: Mutex::new(conn),
+            conn: conn_arc,
             cache,
+            page_store,
+            next_smt_page_id: Mutex::new(init_next_smt_page_id),
+            hot_nullifiers: RwLock::new(init_hot_nullifiers),
+            history_enabled,
+            history_retention_blocks,
             block_hash_cache: RwLock::new(BlockHashIndexCache::bounded(MAX_RAM_BLOCK_HASH_CACHE)),
             cert_index_cache: RwLock::new(cert_index_init),
             signer_sidecar_path,
@@ -6160,7 +6652,10 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn has_nullifier(&self, nullifier: &[u8; 32]) -> Result<bool> {
-        self.cache.has_nullifier(nullifier)
+        if self.hot_nullifiers.read().unwrap().contains(nullifier) {
+            return Ok(true);
+        }
+        self.page_store.has_nullifier_in_db(nullifier)
     }
 
     fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
@@ -6860,56 +7355,85 @@ impl StateProvider for SqliteStateProvider {
     }
 
     fn rollover_note_tree_epoch(&self) -> Result<(u64, [u8; 32])> {
+        // `[CRIT-02]` Zero-clone SQLite-side rollover: read metadata + precomputed packed manifest
+        // under shared read lock, archive via atomic SQL `INSERT ... SELECT` without cloning
+        // `guard.notes` (~1.57 GiB) or holding `cache.inner.write()` during SQLite I/O!
         let _writer = self.writer_lock.lock().unwrap();
-        let mut guard = self.cache.inner.write().unwrap();
-        let archived_epoch = guard.meta.note_tree_epoch;
-        let archived_root = guard.note_tree.root();
-        let archived_leaf_count = guard.note_tree.len() as u64;
-        let archived_all_levels = guard.note_tree.levels().to_vec();
-        let archived_notes = guard.notes.clone();
-        let mut next_meta = guard.meta.clone();
-        if !next_meta.retained_epoch_note_roots.contains(&archived_root) {
-            next_meta.retained_epoch_note_roots.push(archived_root);
-        }
-        next_meta.note_tree_epoch = next_meta.note_tree_epoch.saturating_add(1);
-        let new_tree = NoteCommitmentTree::default();
-        let new_root = new_tree.root();
-        let mut next_known = guard.known_note_roots.clone();
-        let mut next_history = guard.note_root_history.clone();
-        for r in [archived_root, new_root] {
-            if next_known.insert(r) {
-                next_history.push_back(r);
-                while next_history.len() > MAX_RETAINED_NOTE_ROOTS {
-                    if let Some(evicted) = next_history.pop_front() {
-                        next_known.remove(&evicted);
+        let (
+            archived_epoch,
+            archived_root,
+            archived_leaf_count,
+            archived_all_levels,
+            epoch_digest,
+            next_meta,
+            new_tree,
+            new_root,
+            next_known,
+            next_history,
+        ) = {
+            let guard = self.cache.inner.read().unwrap();
+            let archived_epoch = guard.meta.note_tree_epoch;
+            let archived_root = guard.note_tree.root();
+            let archived_leaf_count = guard.note_tree.len() as u64;
+            let archived_all_levels = guard.note_tree.levels().to_vec();
+            let epoch_digest = {
+                let cache = guard.sync_notes_manifest_cache();
+                compute_archived_epoch_digest_from_packed(
+                    archived_epoch,
+                    &archived_root,
+                    guard.notes.len(),
+                    &cache.2,
+                    &[],
+                )
+            };
+            let mut next_meta = guard.meta.clone();
+            if !next_meta.retained_epoch_note_roots.contains(&archived_root) {
+                next_meta.retained_epoch_note_roots.push(archived_root);
+            }
+            next_meta.note_tree_epoch = next_meta.note_tree_epoch.saturating_add(1);
+            let new_tree = NoteCommitmentTree::default();
+            let new_root = new_tree.root();
+            let mut next_known = guard.known_note_roots.clone();
+            let mut next_history = guard.note_root_history.clone();
+            for r in [archived_root, new_root] {
+                if next_known.insert(r) {
+                    next_history.push_back(r);
+                    while next_history.len() > MAX_RETAINED_NOTE_ROOTS {
+                        if let Some(evicted) = next_history.pop_front() {
+                            next_known.remove(&evicted);
+                        }
                     }
                 }
             }
-        }
+            (
+                archived_epoch,
+                archived_root,
+                archived_leaf_count,
+                archived_all_levels,
+                epoch_digest,
+                next_meta,
+                new_tree,
+                new_root,
+                next_known,
+                next_history,
+            )
+        };
         let meta_json = serde_json::to_string(&next_meta)?;
         {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
-            {
-                let mut hist_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) VALUES (?1, ?2, ?3, ?4)",
-                )?;
-                for rec in &archived_notes {
-                    let enc_json = serde_json::to_string(&rec.encrypted_note)?;
-                    hist_stmt.execute(params![
-                        i64::try_from(archived_epoch)?,
-                        i64::try_from(rec.leaf_index)?,
-                        rec.commitment.as_slice(),
-                        enc_json
-                    ])?;
-                }
-            }
             tx.execute(
-                "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) \
+                 SELECT ?1, leaf_index, commitment, encrypted_json FROM shielded_notes",
+                params![i64::try_from(archived_epoch)?],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root, epoch_digest) VALUES (?1, ?2, ?3, ?4)",
                 params![
                     i64::try_from(archived_epoch)?,
                     i64::try_from(archived_leaf_count)?,
-                    archived_root.as_slice()
+                    archived_root.as_slice(),
+                    epoch_digest.as_slice()
                 ],
             )?;
             write_chunked_epoch_levels(&tx, archived_epoch, &archived_all_levels)?;
@@ -6927,8 +7451,7 @@ impl StateProvider for SqliteStateProvider {
             )?;
             tx.commit()?;
         }
-        let epoch_digest =
-            compute_archived_epoch_digest(archived_epoch, &archived_root, &archived_notes);
+        let mut guard = self.cache.inner.write().unwrap();
         guard
             .cached_historical_epoch_digests
             .insert(archived_epoch, (archived_root, epoch_digest));
@@ -7161,7 +7684,15 @@ impl StateProvider for SqliteStateProvider {
         // concurrent RPC readers (`/status`, `/prover/status`, `/supply`, `fort_call`) NEVER stall
         // behind multi-megabyte SQLite commits.
         let _writer = self.writer_lock.lock().unwrap();
-        let (will_rollover, mut staged, applied, note_root_history_changed) = {
+        let (
+            will_rollover,
+            prev_nf_trie,
+            prev_active_leaf_commitments,
+            mut staged,
+            applied,
+            note_root_history_changed,
+            prev_note_root_history_len,
+        ) = {
             let guard = self.cache.inner.read().unwrap();
             let cap = guard
                 .note_tree_epoch_capacity
@@ -7170,6 +7701,17 @@ impl StateProvider for SqliteStateProvider {
                 && ((guard.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64)
                     > cap
                     || (guard.note_tree.len() as u64) >= cap);
+            let prev_nf_trie = guard.nullifier_trie.clone();
+            let prev_active_leaf_commitments = if will_rollover {
+                guard.note_tree.levels().first().cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let sql_rollover_prefix: Option<Vec<u8>> = if will_rollover {
+                Some(guard.sync_notes_manifest_cache().2.clone())
+            } else {
+                None
+            };
             let mut staged = MemoryStateInner {
                 accounts: guard.accounts.clone(),
                 // Roots depend on the tries. No staging pass reads the raw value map.
@@ -7178,17 +7720,15 @@ impl StateProvider for SqliteStateProvider {
                 accounts_trie: guard.accounts_trie.clone(),
                 code: BTreeMap::new(),
                 nullifiers: BTreeSet::new(),
+                paged_nullifiers: guard.paged_nullifiers,
                 nullifier_trie: guard.nullifier_trie.clone(),
                 note_tree: if will_rollover {
                     guard.note_tree.clone()
                 } else {
                     NoteCommitmentTree::default()
                 },
-                notes: if will_rollover {
-                    guard.notes.clone()
-                } else {
-                    Vec::new()
-                },
+                // `[CRIT-02]` Zero-clone SQLite rollover: NEVER clone `guard.notes` (~1.57 GiB)!
+                notes: Vec::new(),
                 historical_epoch_notes: BTreeMap::new(),
                 historical_epoch_trees: BTreeMap::new(),
                 cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
@@ -7227,12 +7767,43 @@ impl StateProvider for SqliteStateProvider {
                 },
                 Some(&guard.nullifiers),
                 true,
-            );
+                Some(self.page_store.as_ref()),
+                sql_rollover_prefix.as_deref(),
+            )?;
             let note_root_history_changed = staged.note_root_history != guard.note_root_history;
-            (will_rollover, staged, applied, note_root_history_changed)
+            let prev_note_root_history_len = guard.note_root_history.len();
+            (
+                will_rollover,
+                prev_nf_trie,
+                prev_active_leaf_commitments,
+                staged,
+                applied,
+                note_root_history_changed,
+                prev_note_root_history_len,
+            )
         };
         let roots = applied.roots;
         let hist_h_i64 = i64::try_from(staged.meta.height)?;
+
+        // `[CRIT-01]` Flush modified nullifier SMT subtrees into immutable CoW pages BEFORE locking
+        // SQLite so RAM stays strictly O(1) (`<= 255` top-level nodes).
+        let (smt_root_blob, smt_new_pages, smt_retired_pages, smt_next_page_id) =
+            if !batch.nullifiers.is_empty() {
+                let retired = prev_nf_trie
+                    .collect_replaced_pages(&staged.nullifier_trie, self.page_store.as_ref())?;
+                let next_pid_guard = self.next_smt_page_id.lock().unwrap();
+                let mut next_pid = *next_pid_guard;
+                let (root_blob, new_pages) = staged.nullifier_trie.flush_to_pages(&mut || {
+                    let id = next_pid;
+                    next_pid += 1;
+                    id
+                });
+                debug_assert_eq!(staged.nullifier_trie.root(), roots.nullifier_root);
+                (Some(root_blob), new_pages, retired, Some(next_pid))
+            } else {
+                (None, Vec::new(), Vec::new(), None)
+            };
+
         // Pre-encode shielded notes in parallel as compact binary `FORTNT01` BLOBs BEFORE locking SQLite.
         let encoded_active_notes: Vec<(i64, [u8; 32], Vec<u8>)> = applied
             .appended_active_notes
@@ -7246,7 +7817,7 @@ impl StateProvider for SqliteStateProvider {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let (committed_block_hash, inserted_cert_height) = {
+        let (committed_block_hash, inserted_cert_height, pruned_earliest_height) = {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
 
@@ -7254,13 +7825,19 @@ impl StateProvider for SqliteStateProvider {
             let mut acct_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO accounts (address, account_json) VALUES (?1, ?2)",
             )?;
-            let mut acct_hist_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO account_history (address, height, account_json) VALUES (?1, ?2, ?3)",
-            )?;
+            let mut acct_hist_stmt = if self.history_enabled {
+                Some(tx.prepare_cached(
+                    "INSERT OR REPLACE INTO account_history (address, height, account_json) VALUES (?1, ?2, ?3)",
+                )?)
+            } else {
+                None
+            };
             for (addr, acct) in &applied.updated_accounts {
                 let json = serde_json::to_string(acct)?;
                 acct_stmt.execute(params![addr.as_bytes().as_slice(), json])?;
-                acct_hist_stmt.execute(params![addr.as_bytes().as_slice(), hist_h_i64, json])?;
+                if let Some(ref mut hstmt) = acct_hist_stmt {
+                    hstmt.execute(params![addr.as_bytes().as_slice(), hist_h_i64, json])?;
+                }
             }
         }
         {
@@ -7269,9 +7846,13 @@ impl StateProvider for SqliteStateProvider {
             )?;
             let mut del_stmt =
                 tx.prepare_cached("DELETE FROM storage WHERE contract = ?1 AND key = ?2")?;
-            let mut hist_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO storage_history (contract, key, height, value) VALUES (?1, ?2, ?3, ?4)",
-            )?;
+            let mut hist_stmt = if self.history_enabled {
+                Some(tx.prepare_cached(
+                    "INSERT OR REPLACE INTO storage_history (contract, key, height, value) VALUES (?1, ?2, ?3, ?4)",
+                )?)
+            } else {
+                None
+            };
             for ((contract, key), val) in &batch.storage {
                 match val {
                     Some(bytes) => {
@@ -7280,22 +7861,26 @@ impl StateProvider for SqliteStateProvider {
                             key.as_slice(),
                             bytes.as_slice()
                         ])?;
-                        hist_stmt.execute(params![
-                            contract.as_bytes().as_slice(),
-                            key.as_slice(),
-                            hist_h_i64,
-                            bytes.as_slice()
-                        ])?;
+                        if let Some(ref mut hstmt) = hist_stmt {
+                            hstmt.execute(params![
+                                contract.as_bytes().as_slice(),
+                                key.as_slice(),
+                                hist_h_i64,
+                                bytes.as_slice()
+                            ])?;
+                        }
                     }
                     None => {
                         del_stmt
                             .execute(params![contract.as_bytes().as_slice(), key.as_slice()])?;
-                        hist_stmt.execute(params![
-                            contract.as_bytes().as_slice(),
-                            key.as_slice(),
-                            hist_h_i64,
-                            Option::<&[u8]>::None
-                        ])?;
+                        if let Some(ref mut hstmt) = hist_stmt {
+                            hstmt.execute(params![
+                                contract.as_bytes().as_slice(),
+                                key.as_slice(),
+                                hist_h_i64,
+                                Option::<&[u8]>::None
+                            ])?;
+                        }
                     }
                 }
             }
@@ -7334,31 +7919,82 @@ impl StateProvider for SqliteStateProvider {
                     nf_stmt.execute(params![nf.as_slice()])?;
                 }
             }
+            if !smt_new_pages.is_empty() {
+                let mut page_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO nullifier_smt_pages (page_id, node_blob) VALUES (?1, ?2)",
+                )?;
+                for (pid, blob) in &smt_new_pages {
+                    page_stmt.execute(params![i64::try_from(*pid)?, blob.as_slice()])?;
+                }
+            }
+            if let (Some(ref root_blob), Some(next_pid)) = (&smt_root_blob, smt_next_page_id) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO nullifier_smt_meta (id, root_blob, next_page_id, root_hash) VALUES (1, ?1, ?2, ?3)",
+                    params![
+                        root_blob.as_slice(),
+                        i64::try_from(next_pid)?,
+                        roots.nullifier_root.as_slice()
+                    ],
+                )?;
+            }
+            if !smt_retired_pages.is_empty() {
+                let retire_h = i64::try_from(staged.meta.height.saturating_add(SMT_PAGE_GC_GRACE_BLOCKS))?;
+                let mut gc_stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO nullifier_smt_gc (retire_height, page_id) VALUES (?1, ?2)",
+                )?;
+                for &pid in &smt_retired_pages {
+                    gc_stmt.execute(params![retire_h, i64::try_from(pid)?])?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM nullifier_smt_pages WHERE page_id IN (SELECT page_id FROM nullifier_smt_gc WHERE retire_height <= ?1)",
+                params![hist_h_i64],
+            )?;
+            tx.execute(
+                "DELETE FROM nullifier_smt_gc WHERE retire_height <= ?1",
+                params![hist_h_i64],
+            )?;
         }
         if !applied.rollovers.is_empty() {
             let mut hist_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) VALUES (?1, ?2, ?3, ?4)",
             )?;
             let mut epoch_root_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root, epoch_digest) VALUES (?1, ?2, ?3, ?4)",
             )?;
             for rollover in &applied.rollovers {
+                let ep_i64 = i64::try_from(rollover.epoch)?;
+                if rollover.sql_migrated_from_active {
+                    // `[CRIT-02]` Zero-clone SQLite-side archival of all active notes already on disk!
+                    tx.execute(
+                        "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) \
+                         SELECT ?1, leaf_index, commitment, encrypted_json FROM shielded_notes",
+                        params![ep_i64],
+                    )?;
+                }
                 for rec in &rollover.notes {
                     let enc_bin = encode_encrypted_note_storage(&rec.encrypted_note)?;
                     hist_stmt.execute(params![
-                        i64::try_from(rollover.epoch)?,
+                        ep_i64,
                         i64::try_from(rec.leaf_index)?,
                         rec.commitment.as_slice(),
                         enc_bin.as_slice()
                     ])?;
                 }
                 epoch_root_stmt.execute(params![
-                    i64::try_from(rollover.epoch)?,
+                    ep_i64,
                     i64::try_from(rollover.leaf_count)?,
-                    rollover.root.as_slice()
+                    rollover.root.as_slice(),
+                    rollover.epoch_digest.as_slice()
                 ])?;
                 let mut all_levels = Vec::with_capacity(rollover.internal_levels.len() + 1);
-                all_levels.push(rollover.notes.iter().map(|r| r.commitment).collect());
+                if rollover.sql_migrated_from_active {
+                    let mut depth0 = prev_active_leaf_commitments.clone();
+                    depth0.extend(rollover.notes.iter().map(|r| r.commitment));
+                    all_levels.push(depth0);
+                } else {
+                    all_levels.push(rollover.notes.iter().map(|r| r.commitment).collect());
+                }
                 all_levels.extend(rollover.internal_levels.iter().cloned());
                 write_chunked_epoch_levels(&tx, rollover.epoch, &all_levels)?;
             }
@@ -7399,13 +8035,30 @@ impl StateProvider for SqliteStateProvider {
                 }
             }
         }
-        // Persist the EXACT bounded FIFO `staged.note_root_history` window atomically (`[VM-H01]`)
-        // so RAM and SQLite match bit-for-bit across rollovers, evictions, and cold restarts.
+        // `[MED-03]` Incremental `note_roots` append + rolling window trim (avoids 1,024-row full
+        // table delete/rewrite on every block while preserving exact FIFO window!).
         if note_root_history_changed {
-            tx.execute("DELETE FROM note_roots", [])?;
-            let mut root_stmt = tx.prepare_cached("INSERT INTO note_roots (root) VALUES (?1)")?;
-            for r in &staged.note_root_history {
-                root_stmt.execute(params![r.as_slice()])?;
+            let simple_single_append = applied.rollovers.is_empty()
+                && staged.note_root_history.len() <= MAX_RETAINED_NOTE_ROOTS
+                && (staged.note_root_history.len() == prev_note_root_history_len + 1
+                    || prev_note_root_history_len == MAX_RETAINED_NOTE_ROOTS);
+            if simple_single_append {
+                if let Some(latest_root) = staged.note_root_history.back() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
+                        params![latest_root.as_slice()],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM note_roots WHERE seq <= (SELECT COALESCE(MAX(seq), 0) - ?1 FROM note_roots)",
+                        params![MAX_RETAINED_NOTE_ROOTS as i64],
+                    )?;
+                }
+            } else {
+                tx.execute("DELETE FROM note_roots", [])?;
+                let mut root_stmt = tx.prepare_cached("INSERT INTO note_roots (root) VALUES (?1)")?;
+                for r in &staged.note_root_history {
+                    root_stmt.execute(params![r.as_slice()])?;
+                }
             }
         }
         if batch.meta.is_some() || !applied.rollovers.is_empty() {
@@ -7444,26 +8097,58 @@ impl StateProvider for SqliteStateProvider {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO custody_states (contract, custody_json) VALUES (?1, ?2)",
             )?;
-            let mut hstmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO custody_history (contract, height, state_json) VALUES (?1, ?2, ?3)",
-            )?;
+            let mut hstmt = if self.history_enabled {
+                Some(tx.prepare_cached(
+                    "INSERT OR REPLACE INTO custody_history (contract, height, state_json) VALUES (?1, ?2, ?3)",
+                )?)
+            } else {
+                None
+            };
             for (addr, cs) in &batch.custody_updates {
                 let cjson = serde_json::to_string(cs)?;
                 stmt.execute(params![addr.as_bytes().as_slice(), cjson])?;
-                hstmt.execute(params![addr.as_bytes().as_slice(), hist_h_i64, cjson])?;
+                if let Some(ref mut hs) = hstmt {
+                    hs.execute(params![addr.as_bytes().as_slice(), hist_h_i64, cjson])?;
+                }
             }
         }
         if !batch.bucket_updates.is_empty() {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO custody_buckets (contract, bucket_id, bucket_json) VALUES (?1, ?2, ?3)",
             )?;
-            let mut hstmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO custody_bucket_history (contract, bucket_id, height, bucket_json) VALUES (?1, ?2, ?3, ?4)",
-            )?;
+            let mut hstmt = if self.history_enabled {
+                Some(tx.prepare_cached(
+                    "INSERT OR REPLACE INTO custody_bucket_history (contract, bucket_id, height, bucket_json) VALUES (?1, ?2, ?3, ?4)",
+                )?)
+            } else {
+                None
+            };
             for ((addr, bid), bucket) in &batch.bucket_updates {
                 let bjson = serde_json::to_string(bucket)?;
                 stmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), bjson])?;
-                hstmt.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), hist_h_i64, bjson])?;
+                if let Some(ref mut hs) = hstmt {
+                    hs.execute(params![addr.as_bytes().as_slice(), bid.as_slice(), hist_h_i64, bjson])?;
+                }
+            }
+        }
+        let mut pruned_earliest_height: Option<u64> = None;
+        if self.history_enabled {
+            if let Some(retain) = self.history_retention_blocks {
+                if staged.meta.height > retain && staged.meta.height % 64 == 0 {
+                    let cutoff = staged.meta.height.saturating_sub(retain);
+                    if cutoff > staged.earliest_historical_state_height {
+                        let cutoff_i64 = i64::try_from(cutoff)?;
+                        tx.execute("DELETE FROM account_history WHERE height < ?1", params![cutoff_i64])?;
+                        tx.execute("DELETE FROM storage_history WHERE height < ?1", params![cutoff_i64])?;
+                        tx.execute("DELETE FROM custody_history WHERE height < ?1", params![cutoff_i64])?;
+                        tx.execute("DELETE FROM custody_bucket_history WHERE height < ?1", params![cutoff_i64])?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO historical_state_meta (id, earliest_height) VALUES (1, ?1)",
+                            params![cutoff_i64],
+                        )?;
+                        pruned_earliest_height = Some(cutoff);
+                    }
+                }
             }
         }
         if !batch.custody_note_updates.is_empty() {
@@ -7577,8 +8262,20 @@ impl StateProvider for SqliteStateProvider {
         }
 
         tx.commit()?;
-        (committed_block_hash, inserted_cert_height)
+        (committed_block_hash, inserted_cert_height, pruned_earliest_height)
         };
+        if let Some(next_pid) = smt_next_page_id {
+            *self.next_smt_page_id.lock().unwrap() = next_pid;
+        }
+        if !smt_new_pages.is_empty() {
+            self.page_store.put_pages(&smt_new_pages);
+        }
+        if !batch.nullifiers.is_empty() {
+            let mut hot = self.hot_nullifiers.write().unwrap();
+            for &nf in &batch.nullifiers {
+                hot.insert(nf);
+            }
+        }
         if let Some(ch) = inserted_cert_height {
             let mut idx = self.cert_index_cache.write().unwrap();
             idx.first = Some(idx.first.map_or(ch, |f| f.min(ch)));
@@ -7587,6 +8284,9 @@ impl StateProvider for SqliteStateProvider {
         }
         if let Some((height, bh)) = committed_block_hash {
             self.block_hash_cache.write().unwrap().insert(bh, height);
+        }
+        if let Some(eh) = pruned_earliest_height {
+            staged.earliest_historical_state_height = eh;
         }
         // The SQLite transaction committed durably on disk. Acquire `cache.inner.write()`
         // ONLY for the fast O(batch) pointer-swap & in-memory update!
@@ -7605,8 +8305,11 @@ impl StateProvider for SqliteStateProvider {
         for (h, bytes) in batch.code {
             staged.code.insert(h, bytes);
         }
-        staged.nullifiers = std::mem::take(&mut guard.nullifiers);
-        staged.nullifiers.extend(batch.nullifiers.iter().copied());
+        // `[CRIT-01]` Keep `staged.nullifiers` EMPTY when paged on disk (RAM stays O(1)!).
+        if !staged.paged_nullifiers {
+            staged.nullifiers = std::mem::take(&mut guard.nullifiers);
+            staged.nullifiers.extend(batch.nullifiers.iter().copied());
+        }
         if !will_rollover {
             staged.note_tree = std::mem::take(&mut guard.note_tree);
             if !batch.new_notes.is_empty() {
@@ -7646,9 +8349,22 @@ impl StateProvider for SqliteStateProvider {
 
     fn export_snapshot(&self) -> Result<FullStateSnapshot> {
         // [C-M4] Hold `self.cache.inner.read()` continuously across both RAM snapshot extraction
-        // AND SQLite historical epoch load so no concurrent commit/rollover can tear the export.
+        // AND SQLite nullifier / historical epoch load so no concurrent commit/rollover can tear the export.
         let guard = self.cache.inner.read().unwrap();
         let mut snap = guard.to_full_snapshot();
+        if guard.paged_nullifiers {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT nullifier FROM nullifiers ORDER BY nullifier ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+            let mut nfs = Vec::new();
+            for row in rows {
+                let arr: [u8; 32] = row?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("corrupt nullifier in SQLite during snapshot export"))?;
+                nfs.push(arr);
+            }
+            snap.nullifiers = nfs;
+        }
         if snap.historical_epochs.is_empty() && !snap.meta.retained_epoch_note_roots.is_empty() {
             let conn = self.conn.lock().unwrap();
             snap.historical_epochs = load_sqlite_historical_epochs(&conn)?;
@@ -7711,11 +8427,21 @@ impl StateProvider for SqliteStateProvider {
 
         // 2. Commit durably to SQLite in ONE atomic transaction from the deduplicated `next_inner` maps
         //    BEFORE exposing replacement cache (`[P0-03]`, `[VM-H02]`)!
+        let mut import_next_pid: u64 = 1;
+        let (import_smt_root_blob, import_smt_pages) =
+            next_inner.nullifier_trie.flush_to_pages(&mut || {
+                let id = import_next_pid;
+                import_next_pid += 1;
+                id
+            });
+        let import_nfs: Vec<[u8; 32]> = next_inner.nullifiers.iter().copied().collect();
+        next_inner.nullifiers.clear();
+        next_inner.paged_nullifiers = true;
         {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM account_history; DELETE FROM storage_history; DELETE FROM custody_history; DELETE FROM custody_bucket_history; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent;",
+                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM account_history; DELETE FROM storage_history; DELETE FROM custody_history; DELETE FROM custody_bucket_history; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM nullifier_smt_pages; DELETE FROM nullifier_smt_meta; DELETE FROM nullifier_smt_gc; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent;",
             )?;
             let snap_h = next_inner.meta.height;
             let snap_h_i64 = i64::try_from(snap_h)?;
@@ -7767,10 +8493,9 @@ impl StateProvider for SqliteStateProvider {
                     stmt.execute(params![h.as_slice(), b.as_slice()])?;
                 }
             }
-            if !next_inner.nullifiers.is_empty() {
-                let nfs: Vec<[u8; 32]> = next_inner.nullifiers.iter().copied().collect();
+            if !import_nfs.is_empty() {
                 const NF_CHUNK: usize = 256;
-                let mut full_chunks = nfs.chunks_exact(NF_CHUNK);
+                let mut full_chunks = import_nfs.chunks_exact(NF_CHUNK);
                 if full_chunks.len() > 0 {
                     let mut sql = String::from("INSERT INTO nullifiers (nullifier) VALUES ");
                     for i in 0..NF_CHUNK {
@@ -7794,6 +8519,22 @@ impl StateProvider for SqliteStateProvider {
                         stmt.execute(params![nf.as_slice()])?;
                     }
                 }
+            }
+            {
+                let mut pstmt = tx.prepare_cached(
+                    "INSERT INTO nullifier_smt_pages (page_id, node_blob) VALUES (?1, ?2)",
+                )?;
+                for (pid, blob) in &import_smt_pages {
+                    pstmt.execute(params![i64::try_from(*pid)?, blob.as_slice()])?;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO nullifier_smt_meta (id, root_blob, next_page_id, root_hash) VALUES (1, ?1, ?2, ?3)",
+                    params![
+                        import_smt_root_blob.as_slice(),
+                        i64::try_from(import_next_pid)?,
+                        roots.nullifier_root.as_slice()
+                    ],
+                )?;
             }
             if !encoded_snap_notes.is_empty() {
                 const NOTE_CHUNK: usize = 256;
@@ -7924,22 +8665,28 @@ impl StateProvider for SqliteStateProvider {
                     "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) VALUES (?1, ?2, ?3, ?4)",
                 )?;
                 let mut epoch_root_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root) VALUES (?1, ?2, ?3)",
+                    "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root, epoch_digest) VALUES (?1, ?2, ?3, ?4)",
                 )?;
                 for ep in &snapshot.historical_epochs {
                     for rec in &ep.notes {
-                        let enc_json = serde_json::to_string(&rec.encrypted_note)?;
+                        let enc_bin = encode_encrypted_note_storage(&rec.encrypted_note)?;
                         hist_stmt.execute(params![
                             i64::try_from(ep.epoch)?,
                             i64::try_from(rec.leaf_index)?,
                             rec.commitment.as_slice(),
-                            enc_json
+                            enc_bin.as_slice()
                         ])?;
                     }
+                    let ep_digest = next_inner
+                        .cached_historical_epoch_digests
+                        .get(&ep.epoch)
+                        .map(|(_, d)| *d)
+                        .unwrap_or_else(|| compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes));
                     epoch_root_stmt.execute(params![
                         i64::try_from(ep.epoch)?,
                         i64::try_from(ep.notes.len() as u64)?,
-                        ep.root.as_slice()
+                        ep.root.as_slice(),
+                        ep_digest.as_slice()
                     ])?;
                     if let Some(tree) = next_inner.historical_epoch_trees.get(&ep.epoch) {
                         let mut all_levels = Vec::with_capacity(tree.levels().len());
@@ -8030,7 +8777,18 @@ impl StateProvider for SqliteStateProvider {
             tx.commit()?;
         }
 
-        // 3. Only after durable SQLite commit succeeds, swap the live in-memory cache atomically!
+        // 3. Only after durable SQLite commit succeeds, update paged SMT / hot nullifier caches
+        //    and swap the live in-memory cache atomically!
+        *self.next_smt_page_id.lock().unwrap() = import_next_pid;
+        self.page_store.clear_lru();
+        self.page_store.put_pages(&import_smt_pages);
+        {
+            let mut hot = self.hot_nullifiers.write().unwrap();
+            hot.clear();
+            for &nf in import_nfs.iter().rev().take(MAX_HOT_NULLIFIERS) {
+                hot.insert(nf);
+            }
+        }
         *guard = next_inner;
         Ok(roots)
     }
@@ -9423,5 +10181,119 @@ mod storage_staging_tests {
 
         assert_eq!(base.commit_batch(b2).unwrap(), ref_r2);
         assert_eq!(base.commit_batch(b3).unwrap(), ref_r3);
+    }
+
+    #[test]
+    fn sqlite_paged_nullifiers_and_zero_clone_rollover_match_memory_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort_crit01_02_{}_{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+
+        let ram = MemoryStateProvider::new();
+        let sql = SqliteStateProvider::open(&db_path).unwrap();
+        ram.set_note_tree_epoch_capacity(64);
+        sql.set_note_tree_epoch_capacity(64);
+
+        let dummy_note = |tag: u32| EncryptedNote {
+            ephemeral_tag: tag.to_le_bytes(),
+            kem_ciphertext: vec![0xAB; 64],
+            mac: [0xCD; 32],
+            ciphertext: vec![0xEF; 48],
+        };
+
+        let mut all_nfs = Vec::new();
+        // Commit 12 blocks × (512 nullifiers + 30 notes) = 6,144 nullifiers + 360 notes across 5+ rollovers!
+        for blk in 1u64..=12 {
+            let mut b = StateWriteBatch::default();
+            b.meta = Some(ChainMeta {
+                height: blk,
+                finalized_height: blk,
+                last_block_hash: sha3_256(&blk.to_le_bytes()),
+                ..ChainMeta::default()
+            });
+            for i in 0u32..512 {
+                let mut pre = [0u8; 12];
+                pre[0..8].copy_from_slice(&blk.to_le_bytes());
+                pre[8..12].copy_from_slice(&i.to_le_bytes());
+                let nf = sha3_256(&pre);
+                all_nfs.push(nf);
+                b.nullifiers.push(nf);
+            }
+            for i in 0u32..30 {
+                let mut pre = [0u8; 12];
+                pre[0..8].copy_from_slice(&blk.to_le_bytes());
+                pre[8..12].copy_from_slice(&(10_000 + i).to_le_bytes());
+                b.new_notes.push((sha3_256(&pre), dummy_note(i)));
+            }
+            // Preview staged roots & manifest BEFORE commit (exercises paged SMT + zero-clone rollover preview!)
+            let mut b_ram = b.clone();
+            let mut b_sql = b.clone();
+            let pr_ram = ram.preview_batch_roots_staged(&mut b_ram).unwrap();
+            let pr_sql = sql.preview_batch_roots_staged(&mut b_sql).unwrap();
+            assert_eq!(pr_ram, pr_sql, "block {blk}: preview roots diverged");
+            let pm_ram = ram.preview_batch_manifest_hash(&b_ram, &pr_ram).unwrap();
+            let pm_sql = sql.preview_batch_manifest_hash(&b_sql, &pr_sql).unwrap();
+            assert_eq!(pm_ram, pm_sql, "block {blk}: preview manifest diverged");
+
+            let r_ram = ram.commit_batch(b_ram).unwrap();
+            let r_sql = sql.commit_batch(b_sql).unwrap();
+            assert_eq!(r_ram, r_sql, "block {blk}: committed roots diverged");
+            assert_eq!(
+                ram.compute_manifest_hash().unwrap(),
+                sql.compute_manifest_hash().unwrap(),
+                "block {blk}: committed manifest diverged"
+            );
+        }
+
+        // Verify O(1) RAM nullifier bounds on SqliteStateProvider!
+        {
+            let g = sql.cache.inner.read().unwrap();
+            assert!(g.nullifiers.is_empty(), "SqliteStateProvider must keep RAM nullifiers empty");
+            assert!(
+                g.nullifier_trie.in_memory_node_count() <= 512,
+                "SqliteStateProvider nullifier_trie exceeded top-8-level RAM bound: {}",
+                g.nullifier_trie.in_memory_node_count()
+            );
+        }
+        // Verify has_nullifier works for hot AND cold (evicted from hot ring) nullifiers!
+        sql.hot_nullifiers.write().unwrap().clear();
+        assert!(sql.has_nullifier(&all_nfs[0]).unwrap());
+        assert!(sql.has_nullifier(all_nfs.last().unwrap()).unwrap());
+        assert!(!sql.has_nullifier(&[0xFF; 32]).unwrap());
+
+        let expected_roots = ram.state_roots().unwrap();
+        let expected_manifest = ram.compute_manifest_hash().unwrap();
+        let snap = sql.export_snapshot().unwrap();
+        assert_eq!(snap.nullifiers.len(), all_nfs.len());
+        drop(sql);
+
+        // Cold reopen: must hydrate nullifier SMT in O(1) and historical epochs in O(num_epochs)!
+        let reopened = SqliteStateProvider::open(&db_path).unwrap();
+        assert_eq!(reopened.state_roots().unwrap(), expected_roots);
+        assert_eq!(reopened.compute_manifest_hash().unwrap(), expected_manifest);
+        assert!(reopened.has_nullifier(&all_nfs[0]).unwrap());
+        assert!(reopened.historical_note_merkle_path(0, 5).unwrap().is_some());
+        {
+            let g = reopened.cache.inner.read().unwrap();
+            assert!(g.nullifiers.is_empty());
+            assert!(g.nullifier_trie.in_memory_node_count() <= 512);
+        }
+
+        // Verify snapshot import into a fresh SQLite DB preserves paged SMT + epoch_digest!
+        let db2_path = dir.join("state2.db");
+        let sql2 = SqliteStateProvider::open(&db2_path).unwrap();
+        let imported_roots = sql2
+            .import_snapshot_verified(snap, expected_roots, Some(expected_manifest))
+            .unwrap();
+        assert_eq!(imported_roots, expected_roots);
+        assert_eq!(sql2.compute_manifest_hash().unwrap(), expected_manifest);
+        assert!(sql2.has_nullifier(&all_nfs[0]).unwrap());
+        drop(reopened);
+        drop(sql2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -392,6 +392,39 @@ mod tests {
         let mut trailing = pay_proof.clone();
         trailing.push(0x00);
         assert!(verify_koala_shielded_leaf(&trailing, &p_pay).is_err());
+
+        // 6. `[CRIT-2]` Explicit Mode B hidden deposit bit soundness:
+        //    - Positive hidden attached_value with `has_mode_b_deposit == 1` proves & verifies cleanly.
+        //    - Forging `has_mode_b_deposit == 0` when `attached_value > 0` (`disclosed == None`) MUST fail AIR!
+        //    - Setting BOTH `has_disclosed_value == 1` and `has_mode_b_deposit == 1` MUST fail AIR!
+        let mut w_mode_b = w_call.clone();
+        let p_mode_b = derive_koala_public(
+            &w_mode_b,
+            p_call.asset_id,
+            p_call.target_contract,
+            None,
+            p_call.pub_inputs_digest,
+        );
+        assert_eq!(p_mode_b.has_disclosed_value, F::ZERO);
+        assert_eq!(p_mode_b.has_mode_b_deposit, F::ONE);
+        let mb_proof = prove_koala_shielded_leaf(&w_mode_b, &p_mode_b, [0x55; 32]).unwrap();
+        verify_koala_shielded_leaf(&mb_proof, &p_mode_b).unwrap();
+
+        let mut forged_zero_bit = p_mode_b.clone();
+        forged_zero_bit.has_mode_b_deposit = F::ZERO;
+        assert!(validate_koala_witness(&w_mode_b, &forged_zero_bit).is_err());
+        let forged_pf =
+            prover::prove_koala_shielded_leaf_unchecked(&w_mode_b, &forged_zero_bit, [0x66; 32])
+                .unwrap();
+        assert!(verify_koala_shielded_leaf(&forged_pf, &forged_zero_bit).is_err());
+
+        let mut forged_both = p_call.clone();
+        forged_both.has_mode_b_deposit = F::ONE;
+        assert!(validate_koala_witness(&w_call, &forged_both).is_err());
+        let forged_both_pf =
+            prover::prove_koala_shielded_leaf_unchecked(&w_call, &forged_both, [0x77; 32]).unwrap();
+        assert!(verify_koala_shielded_leaf(&forged_both_pf, &forged_both).is_err());
+        w_mode_b.attached_value = 0; // silence unused mut if needed
     }
 
     #[cfg(not(target_arch = "wasm32"))]

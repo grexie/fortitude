@@ -28,6 +28,7 @@ async fn exec_contract(
         contract_address: contract,
         attached_value_commitment: [0u8; 32],
         disclosed_value: None,
+        has_mode_b_deposit: false,
     };
     let res = vm
         .execute_contract(
@@ -180,6 +181,7 @@ async fn vm_c01_c02_l01_delegate_call_concurrency_cross_mode_and_access_scope() 
                 contract_address: addr_proxy,
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
             };
             vm_c.execute_contract(ch, &comp, ctx, pl, 5_000_000, snap, AccessScope::Unrestricted, 0)
                 .await

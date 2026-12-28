@@ -308,6 +308,7 @@ impl ContractHarness {
             tx_hash: [0u8; 32],
             attached_value_commitment: [0u8; 32],
             disclosed_value: None,
+            has_mode_b_deposit: false,
         };
         let snap = StateSnapshot::from_provider(self.provider.clone() as Arc<dyn StateProvider>);
         let res = self
@@ -772,6 +773,7 @@ async fn frc34_end_to_end_shielded_maps_privacy_theft_prevention_and_audit_fixes
                 tx_hash: [0u8; 32],
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
             },
             mint_pl.clone(),
             10_000_000,
@@ -2119,6 +2121,7 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
                     encrypted_notes: vec![enc_change, enc_decoy],
                     attached_value_commitment: val_cm,
                     disclosed_value: None,
+                    has_mode_b_deposit: false,
                     fee: $fee,
                     caller_tag,
                     target_contract: $target,

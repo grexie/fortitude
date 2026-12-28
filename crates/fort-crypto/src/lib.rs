@@ -315,6 +315,7 @@ mod tests {
             encrypted_notes_hash: hash_encrypted_notes(&[enc0, enc1]),
             attached_value_commitment: compute_value_commitment(0, &[0x33; 32]),
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee: 10,
             gas_limit: 0,
             gas_price: 0,

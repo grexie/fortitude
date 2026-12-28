@@ -157,6 +157,12 @@ impl BeaconEngine {
     }
 
     pub fn beacon_root(&self) -> Result<[u8; 32]> {
+        // `[CRIT-03]` O(1) cached 32-byte root slot avoids per-block JSON deserialization!
+        if let Some(raw) = self.provider.get_storage(&self.reg_addr, b"root")? {
+            if let Ok(arr) = <[u8; 32]>::try_from(raw) {
+                return Ok(arr);
+            }
+        }
         Ok(self.load_summary()?.beacon_root())
     }
 
@@ -201,6 +207,10 @@ impl BeaconEngine {
         batch.storage.insert(
             (self.reg_addr, b"summary".to_vec()),
             Some(serde_json::to_vec(&summary)?),
+        );
+        batch.storage.insert(
+            (self.reg_addr, b"root".to_vec()),
+            Some(summary.beacon_root().to_vec()),
         );
         self.provider.commit_batch(batch)?;
         Ok(rec)
@@ -277,6 +287,10 @@ impl BeaconEngine {
             (self.reg_addr, b"summary".to_vec()),
             Some(serde_json::to_vec(&summary)?),
         );
+        batch.storage.insert(
+            (self.reg_addr, b"root".to_vec()),
+            Some(summary.beacon_root().to_vec()),
+        );
         self.provider.commit_batch(batch)?;
         Ok(rec)
     }
@@ -317,6 +331,10 @@ impl BeaconEngine {
         batch.storage.insert(
             (self.reg_addr, b"summary".to_vec()),
             Some(serde_json::to_vec(&summary)?),
+        );
+        batch.storage.insert(
+            (self.reg_addr, b"root".to_vec()),
+            Some(summary.beacon_root().to_vec()),
         );
         self.provider.commit_batch(batch)?;
         Ok(rec)
