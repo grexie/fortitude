@@ -293,7 +293,7 @@ def build_prover_userdata(
     max_lifetime_min: int = 55,
 ) -> str:
     server_py = r'''
-import glob, hmac, http.server, json, os, shutil, subprocess, threading
+import concurrent.futures, glob, hmac, http.server, json, os, shutil, subprocess, threading, time, urllib.error, urllib.request
 
 STATE = {
     "status": "booting",
@@ -401,7 +401,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             rpcs_list = list(body["rpcs"])
             broadcast_all = bool(body.get("broadcast_all", False))
             if broadcast_all:
-                import concurrent.futures, urllib.request, urllib.error
                 batch_files = []
                 for i in range(start_b, start_b + cnt):
                     src = f"/data/batches/batch_{i:04d}.bin"
