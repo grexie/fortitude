@@ -49,6 +49,17 @@ AMOUNT_ATOMIC = 10_000_000_000_000_000_000  # 10 FORT
 S3_BUCKET = "testnet-maranaia"
 S3_PREFIX = "chaos-3-1000tps"
 FORT_ATOMIC = 10**18
+BUDGET_SOFT_CAP_USD = 25.0
+BUDGET_HARD_CAP_USD = 50.0
+
+# Approximate hourly rates (USD/hr) for live spend metering (incl. EBS/IPv4/transfer overhead)
+RATES_USD_HR = {
+    "c7g.xlarge": 0.145,
+    "c7g.large": 0.0725,
+    "t4g.medium": 0.0336,
+    "c7a.16xlarge_spot": 1.45,
+    "c7a.16xlarge_od": 3.28,
+}
 
 
 def http_json(
@@ -57,12 +68,39 @@ def http_json(
     method: str = "GET",
     timeout: float = 15.0,
     content_type: str = "application/json",
+    headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", content_type)
+    if headers:
+        for k, v in headers.items():
+            req.add_header(k, v)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def get_controller_cidr() -> str:
+    try:
+        with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=5) as resp:
+            ip = resp.read().decode("utf-8").strip()
+            if ip and ip.count(".") == 3:
+                return f"{ip}/32"
+    except Exception:
+        pass
+    return "0.0.0.0/0"
+
+
+def fetch_p2p_bytes_tx(ip: str, timeout: float = 2.0) -> int:
+    try:
+        with urllib.request.urlopen(f"http://{ip}:9100/metrics", timeout=timeout) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            if line.startswith("fort_p2p_bytes_tx_total "):
+                return int(float(line.split()[1]))
+    except Exception:
+        pass
+    return 0
 
 
 def http_status(
@@ -94,7 +132,7 @@ def get_ami(region: str, arch: str = "arm64") -> str:
     )
 
 
-def ensure_chaos3_sg(region: str, run_id: str) -> str:
+def ensure_chaos3_sg(region: str, run_id: str, controller_cidr: str = "0.0.0.0/0") -> str:
     sg_name = f"fort-{run_id}"
     vpc_id = paw.aws(
         ["ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true", "--query", "Vpcs[0].VpcId", "--output", "text"],
@@ -125,12 +163,22 @@ def ensure_chaos3_sg(region: str, run_id: str) -> str:
         ],
         region=region,
     )
-    for port in (8545, 9090, 9100, 9665, 9750):
+    for port in (8545, 9090, 9665):
         paw.aws(
             [
                 "ec2", "authorize-security-group-ingress",
                 "--group-id", sg_id, "--protocol", "tcp",
                 "--port", str(port), "--cidr", "0.0.0.0/0",
+            ],
+            region=region,
+        )
+    # Lock prover controller (9750) and Prometheus metrics (9100) strictly to our controller /32 IP!
+    for port in (9100, 9750):
+        paw.aws(
+            [
+                "ec2", "authorize-security-group-ingress",
+                "--group-id", sg_id, "--protocol", "tcp",
+                "--port", str(port), "--cidr", controller_cidr,
             ],
             region=region,
         )
@@ -265,10 +313,11 @@ def build_prover_userdata(
     batches: int,
     batch_size: int,
     payout_hex: str,
+    ctrl_token: str,
     max_lifetime_min: int = 55,
 ) -> str:
     server_py = r'''
-import glob, http.server, json, os, shutil, subprocess, threading
+import glob, hmac, http.server, json, os, shutil, subprocess, threading
 
 STATE = {
     "status": "booting",
@@ -290,6 +339,7 @@ BATCH_SIZE = int(os.environ["FORT_BATCH_SIZE"])
 PAYOUT_HEX = os.environ["FORT_PAYOUT_HEX"]
 WORKER_IDX = int(os.environ["FORT_WORKER_IDX"])
 BULK_ACCOUNTS = int(os.environ["FORT_BULK_ACCOUNTS"])
+CTRL_TOKEN = os.environ["FORT_CTRL_TOKEN"]
 
 def run_seal():
     try:
@@ -327,10 +377,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _check_auth(self):
+        got = self.headers.get("X-Chaos3-Token", "")
+        if not hmac.compare_digest(got, CTRL_TOKEN):
+            self._send(403, {"error": "forbidden"})
+            return False
+        return True
+
     def log_message(self, *args):
         pass
 
     def do_GET(self):
+        if not self._check_auth():
+            return
         if self.path == "/status":
             files = sorted(glob.glob("/data/batches/batch_*.bin"))
             with LOCK:
@@ -359,6 +418,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._check_auth():
+            return
         n = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(n) or b"{}")
         if self.path == "/stream":
@@ -458,6 +519,7 @@ Environment=FORT_BATCHES={batches}
 Environment=FORT_BATCH_SIZE={batch_size}
 Environment=FORT_PAYOUT_HEX={payout_hex}
 Environment=FORT_WORKER_IDX={worker_idx}
+Environment=FORT_CTRL_TOKEN={ctrl_token}
 ExecStart=/usr/bin/python3 /usr/local/bin/prover_ctrl.py
 
 [Install]
@@ -479,7 +541,7 @@ def launch_instance(
     role: str,
     ebs_gb: int = 25,
     spot: bool = False,
-) -> str:
+) -> tuple[str, str]:
     ud_b64 = base64.b64encode(userdata.encode()).decode()
     args = [
         "ec2", "run-instances",
@@ -501,13 +563,14 @@ def launch_instance(
     ]
     if spot:
         try:
-            return paw.aws(
+            iid = paw.aws(
                 args + ["--instance-market-options", json.dumps({"MarketType": "spot", "SpotOptions": {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"}})],
                 region=region,
             )
+            return iid, "spot"
         except Exception as e:
             print(f"[warn] Spot {itype} in {region} failed ({e}), falling back to On-Demand", flush=True)
-    return paw.aws(args, region=region)
+    return paw.aws(args, region=region), "on-demand"
 
 
 def teardown_chaos3(run_id: str) -> dict:
@@ -759,8 +822,14 @@ def main():
     val_map: Dict[str, str] = {}
     for i, region in enumerate(paw.GLOBAL_REGIONS):
         seed_hex = secrets.token_hex(32)
-        out = json.loads(os.popen(f'"{args.fort_bin}" keygen --seed-hex {seed_hex}').read())
-        addr = out["address"]
+        raw_out = os.popen(f'"{args.fort_bin}" keygen --seed-hex {seed_hex}').read()
+        addr = ""
+        for line in raw_out.splitlines():
+            if line.strip().startswith("Address:"):
+                addr = line.split("Address:", 1)[1].strip()
+                break
+        if not addr.startswith("fort1"):
+            raise RuntimeError(f"Could not parse validator address from fort keygen output: {raw_out[-200:]}")
         val_seeds.append(seed_hex)
         val_addrs.append(addr)
         val_shielded_seeds.append(secrets.token_hex(32))
@@ -768,15 +837,20 @@ def main():
 
     prover_payouts = [hashlib.sha256(f"{run_id}:prover:{i}".encode()).hexdigest() for i in range(4)]
     prover_map = {prover_payouts[i]: f"prover-{i}" for i in range(4)}
+    prover_ctrl_token = secrets.token_hex(32)
+    prover_auth_hdrs = {"X-Chaos3-Token": prover_ctrl_token}
+    controller_cidr = get_controller_cidr()
+    print(f"[security] Prover controller port 9750 & metrics 9100 locked to {controller_cidr} + 256-bit auth token.", flush=True)
 
     prover_instances: List[tuple] = []
+    prover_markets: List[str] = []
     try:
         # 1. Provision Security Groups & AMIs across all 11 regions in parallel
         print("[1/7] Creating SGs & resolving AMIs across 11 regions...", flush=True)
         sgs: Dict[str, str] = {}
         amis_arm: Dict[str, str] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=11) as ex:
-            sg_futs = {r: ex.submit(ensure_chaos3_sg, r, run_id) for r in paw.ALL_REGIONS}
+            sg_futs = {r: ex.submit(ensure_chaos3_sg, r, run_id, controller_cidr) for r in paw.ALL_REGIONS}
             ami_futs = {r: ex.submit(get_ami, r, "arm64") for r in paw.ALL_REGIONS}
             for r in paw.ALL_REGIONS:
                 sgs[r] = sg_futs[r].result()
@@ -800,16 +874,20 @@ def main():
                 batches=args.batches_per_worker,
                 batch_size=args.batch_size,
                 payout_hex=prover_payouts[i],
+                ctrl_token=prover_ctrl_token,
             )
-            iid = launch_instance(pr, prover_amis[i], "c7a.16xlarge", sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=True)
+            iid, market = launch_instance(pr, prover_amis[i], "c7a.16xlarge", sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=True)
             prover_instances.append((pr, iid, f"prover-{i}"))
+            prover_markets.append(market)
+        print(f"  Prover fleet markets: {prover_markets}", flush=True)
 
         # 3. Launch 2x eu-west-1 bootstrap RPCs FIRST so all 10 validators have immediate static seed IPs
         print("[3/7] Launching 2x eu-west-1 bootstrap RPCs + 10x c7g.xlarge global validators (5 continents)...", flush=True)
         rpc_iids = []
         for i in range(2):
             ud = build_node_userdata(args.image, "full", CHAIN_ID, bulk_seed_hex, BULK_ACCOUNTS, val_addrs, [])
-            rpc_iids.append(launch_instance("eu-west-1", amis_arm["eu-west-1"], "c7g.large", sgs["eu-west-1"], ud, run_id, f"chaos3-rpc-{i}", "rpc", ebs_gb=30))
+            riid, _ = launch_instance("eu-west-1", amis_arm["eu-west-1"], "c7g.large", sgs["eu-west-1"], ud, run_id, f"chaos3-rpc-{i}", "rpc", ebs_gb=30)
+            rpc_iids.append(riid)
         time.sleep(8)
         rpc_ips = [
             paw.aws(["ec2", "describe-instances", "--instance-ids", iid, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region="eu-west-1")
@@ -830,7 +908,7 @@ def main():
                 )
                 futs.append((i, region, ex.submit(launch_instance, region, amis_arm[region], "c7g.xlarge", sgs[region], ud, run_id, f"chaos3-val-{i}-{region}", "validator", 35, False)))
             for i, region, f in futs:
-                iid = f.result()
+                iid, _ = f.result()
                 val_nodes.append({"idx": i, "region": region, "instance_id": iid, "name": f"val-{i}-{region}", "address": val_addrs[i]})
 
         time.sleep(10)
@@ -847,9 +925,19 @@ def main():
         exp_t0 = time.time()
         timeseries: List[Dict[str, Any]] = []
         stop_sampler = [False]
+        prover_hourly_total = sum(
+            RATES_USD_HR["c7a.16xlarge_spot"] if m == "spot" else RATES_USD_HR["c7a.16xlarge_od"]
+            for m in prover_markets
+        )
+        all_node_ips = [v["ip"] for v in val_nodes] + list(rpc_ips)
         sampler_state = {
             "phase": "bootstrap_and_proving",
             "provers_alive": True,
+            "provers_terminated_at": None,
+            "prover_hourly_total": prover_hourly_total,
+            "p2p_bytes_tx_peak": 0,
+            "soft_cap_warned": False,
+            "hard_cap_triggered": False,
             "last_proved": 0,
             "last_submitted": 0,
             "last_accepted": 0,
@@ -857,11 +945,42 @@ def main():
             "base_burned": None,
         }
 
+        def estimate_spend_usd(now_ts: float) -> float:
+            hrs_total = max(now_ts - t_campaign_start, 0.0) / 3600.0
+            prover_end = sampler_state["provers_terminated_at"] or now_ts
+            hrs_prover = max(prover_end - t_campaign_start, 0.0) / 3600.0
+            compute = (
+                10 * RATES_USD_HR["c7g.xlarge"] * hrs_total
+                + 2 * RATES_USD_HR["c7g.large"] * hrs_total
+                + 1 * RATES_USD_HR["t4g.medium"] * hrs_total
+                + sampler_state["prover_hourly_total"] * hrs_prover
+            )
+            ipv4_ebs = 17 * (0.005 + 30 * 0.00011) * hrs_total
+            # Meter ACTUAL P2P egress bytes across all 10 global validators + 2 RPCs from Prometheus :9100/metrics!
+            transfer_gb = sampler_state["p2p_bytes_tx_peak"] / 1_000_000_000.0
+            transfer = transfer_gb * 0.02
+            return round(compute + ipv4_ebs + transfer, 3)
+
         def sampler_loop():
             prev_fin = 0
             prev_t = 0.0
             while not stop_sampler[0]:
-                t_rel = round(time.time() - exp_t0, 2)
+                now_ts = time.time()
+                t_rel = round(now_ts - exp_t0, 2)
+                # Poll live P2P TX bytes from Prometheus across all nodes
+                tot_p2p_tx = 0
+                for nip in all_node_ips:
+                    tot_p2p_tx += fetch_p2p_bytes_tx(nip, timeout=1.5)
+                if tot_p2p_tx > sampler_state["p2p_bytes_tx_peak"]:
+                    sampler_state["p2p_bytes_tx_peak"] = tot_p2p_tx
+                spend_now = estimate_spend_usd(now_ts)
+                if spend_now >= BUDGET_SOFT_CAP_USD and not sampler_state["soft_cap_warned"]:
+                    sampler_state["soft_cap_warned"] = True
+                    print(f"[BUDGET SOFT CAP] Estimated AWS spend reached ${spend_now:.2f} (P2P egress={sampler_state['p2p_bytes_tx_peak']/1e9:.2f} GB; soft cap ${BUDGET_SOFT_CAP_USD:.2f}, hard cap ${BUDGET_HARD_CAP_USD:.2f}) — monitoring closely!", flush=True)
+                if spend_now >= BUDGET_HARD_CAP_USD:
+                    sampler_state["hard_cap_triggered"] = True
+                    print(f"[BUDGET HARD CAP] Estimated AWS spend reached ${spend_now:.2f} >= ${BUDGET_HARD_CAP_USD:.2f} — aborting cleanly!", flush=True)
+                    break
                 # Poll prover fleet for proved / submitted / accepted cumulative txs
                 if sampler_state["provers_alive"]:
                     tot_proved = 0
@@ -870,7 +989,7 @@ def main():
                     got_any_p = False
                     for pu in prover_urls:
                         try:
-                            ps = http_json(f"{pu}/status", timeout=2.5)
+                            ps = http_json(f"{pu}/status", timeout=2.5, headers=prover_auth_hdrs)
                             got_any_p = True
                             tot_proved += int(ps.get("proved_txs", 0))
                             tot_sub += int(ps.get("submitted_txs", 0))
@@ -938,6 +1057,8 @@ def main():
                         "aggregate_cumulative_rewards_atomic": agg_rewards,
                         "aggregate_cumulative_rewards_fort": agg_rewards / FORT_ATOMIC,
                         "seals_verified": int(pr.get("total_seals_verified", 0)),
+                        "p2p_egress_gb": round(sampler_state["p2p_bytes_tx_peak"] / 1_000_000_000.0, 4),
+                        "estimated_spend_usd": spend_now,
                     })
                 time.sleep(10.0)
 
@@ -966,7 +1087,7 @@ def main():
             p_states = []
             for pu in prover_urls:
                 try:
-                    ps = http_json(f"{pu}/status", timeout=4)
+                    ps = http_json(f"{pu}/status", timeout=4, headers=prover_auth_hdrs)
                     p_states.append(f"{ps.get('status')}({ps.get('batches_on_disk',0)}/{args.batches_per_worker})")
                     if ps.get("status") == "ready":
                         ready_p += 1
@@ -979,14 +1100,14 @@ def main():
                 except Exception:
                     p_states.append("wait")
             provers_ready = ready_p == 4
-            print(f"  validators={up_vals}/10 (h={heights[:3]})  provers={ready_p}/4 {p_states}", flush=True)
+            print(f"  validators={up_vals}/10 (h={heights[:3]})  provers={ready_p}/4 {p_states}  p2p_gb={sampler_state['p2p_bytes_tx_peak']/1e9:.2f}  est_usd=${estimate_spend_usd(time.time()):.2f}", flush=True)
             if not (vals_ready and provers_ready):
                 time.sleep(10)
 
         if not vals_ready or not provers_ready:
             raise RuntimeError(f"Timeout waiting for readiness: vals_ready={vals_ready}, provers_ready={provers_ready}")
 
-        prover_bench_results = [http_json(f"{pu}/status", timeout=10)["seal_result"] for pu in prover_urls]
+        prover_bench_results = [http_json(f"{pu}/status", timeout=10, headers=prover_auth_hdrs)["seal_result"] for pu in prover_urls]
         agg_leaf_tps = sum(r["leaf_prove_tps"] for r in prover_bench_results)
         agg_fold_tps = sum(r["fold_tps"] for r in prover_bench_results)
         print(f"=== 4x c7a.16xlarge AVX-512 Prover Fleet Ready: aggregate leaf_prove={agg_leaf_tps:.1f} TPS, recursive fold={agg_fold_tps:.1f} TPS ===", flush=True)
@@ -994,7 +1115,8 @@ def main():
         # Grab one raw SealedBatch sample for post-finalisation adversarial tamper + replay checks!
         sample_batch_bytes = None
         try:
-            with urllib.request.urlopen(f"{prover_urls[0]}/sample-batch", timeout=15) as r:
+            sreq = urllib.request.Request(f"{prover_urls[0]}/sample-batch", headers=prover_auth_hdrs)
+            with urllib.request.urlopen(sreq, timeout=15) as r:
                 sample_batch_bytes = r.read()
         except Exception:
             pass
@@ -1013,6 +1135,8 @@ def main():
         for tname, start_b, per_w, tps_per_w in tiers:
             if start_b + per_w > args.batches_per_worker:
                 continue
+            if sampler_state["hard_cap_triggered"] or estimate_spend_usd(time.time()) >= BUDGET_HARD_CAP_USD:
+                raise RuntimeError(f"Aborted cleanly at ${BUDGET_HARD_CAP_USD:.2f} hard budget cap")
             sampler_state["phase"] = tname
             pre_pr = http_json(f"{val_rpcs[0]}/prover/status", timeout=5)
             pre_seals = int(pre_pr.get("total_seals_verified", 0))
@@ -1030,7 +1154,7 @@ def main():
                         "rpcs": rotated_rpcs,
                         "track_finality": False,
                     }).encode()
-                    wfuts.append(ex.submit(http_json, f"{pu}/stream", payload, "POST", 180.0))
+                    wfuts.append(ex.submit(http_json, f"{pu}/stream", payload, "POST", 180.0, "application/json", prover_auth_hdrs))
                 w_outs = [f.result() for f in wfuts]
             submit_s = time.time() - t0
             expected_seals = sum(o["accepted_batches"] for o in w_outs)
@@ -1081,12 +1205,13 @@ def main():
                     "batch_size": 256,
                     "rpcs": [val_rpcs[0], val_rpcs[1], val_rpcs[2]],
                 }).encode()
-                lfuts.append(ex.submit(http_json, f"{pu}/live-fold", payload, "POST", 180.0))
+                lfuts.append(ex.submit(http_json, f"{pu}/live-fold", payload, "POST", 180.0, "application/json", prover_auth_hdrs))
             live_fold_results = [f.result() for f in lfuts]
         paw.aws(["ec2", "start-instances", "--instance-ids", victim["instance_id"]], region=victim["region"])
 
         # Terminate the 4x c7a.16xlarge Spot Prover Workers IMMEDIATELY to minimize AWS spend!
         sampler_state["provers_alive"] = False
+        sampler_state["provers_terminated_at"] = time.time()
         for pr, iid, pname in prover_instances:
             try:
                 paw.aws(["ec2", "terminate-instances", "--instance-ids", iid], region=pr)
@@ -1104,7 +1229,7 @@ def main():
         sampler_state["phase"] = "cold_joiner_sync"
         print("[7/7] Launching zero-genesis --role rpc FORTSS02 cold-joiner & collecting exact rewards...", flush=True)
         cj_ud = build_node_userdata(args.image, "rpc", CHAIN_ID, bulk_seed_hex, 0, val_addrs, seed_peers)
-        cj_iid = launch_instance("eu-west-1", amis_arm["eu-west-1"], "t4g.medium", sgs["eu-west-1"], cj_ud, run_id, "chaos3-cold-joiner", "cold-joiner", ebs_gb=25)
+        cj_iid, _ = launch_instance("eu-west-1", amis_arm["eu-west-1"], "t4g.medium", sgs["eu-west-1"], cj_ud, run_id, "chaos3-cold-joiner", "cold-joiner", ebs_gb=25)
         time.sleep(10)
         cj_ip = paw.aws(["ec2", "describe-instances", "--instance-ids", cj_iid, "--query", "Reservations[0].Instances[0].PublicIpAddress", "--output", "text"], region="eu-west-1")
         cj_rpc = f"http://{cj_ip}:8545"
@@ -1140,36 +1265,80 @@ def main():
         end_st = http_json(f"{val_rpcs[0]}/status", timeout=5)
         end_height = int(end_st["height"])
 
-        # Cross-check state_root & finality certs across all online validators (zero forks!)
-        online_roots: Dict[int, set] = {}
+        # Cross-check certified block_hash, state_root & quorum finality certs at COMMON heights across ALL online validators!
+        val_heights: List[int] = []
         online_vals = 0
         for v in val_nodes:
             try:
                 st = http_json(f"{v['rpc']}/status", timeout=5)
                 online_vals += 1
-                h = int(st["height"])
-                online_roots.setdefault(h, set()).add(st.get("state_root"))
+                val_heights.append(int(st["height"]))
             except Exception:
                 pass
-        forks = [h for h, s in online_roots.items() if len(s) > 1]
+        common_h = min(val_heights) if val_heights else end_height
+        mid_h = max(start_height, (start_height + common_h) // 2)
+        check_heights = sorted(set(h for h in (start_height, mid_h, common_h) if h >= 1))
+        common_height_checks: Dict[int, Dict[str, Any]] = {}
+        forks: List[int] = []
+        for ch in check_heights:
+            bhashes = set()
+            sroots = set()
+            cert_counts = []
+            for v in val_nodes:
+                try:
+                    blk = http_json(f"{v['rpc']}/block/{ch}", timeout=5)
+                    hdr = blk.get("header") or {}
+                    bhashes.add(blk.get("block_hash") or hdr.get("state_root"))
+                    sroots.add(hdr.get("state_root"))
+                    cert = http_json(f"{v['rpc']}/finality/at/{ch}", timeout=5)
+                    cert_counts.append(len(cert.get("attestations") or []))
+                except Exception:
+                    pass
+            diverged = len(bhashes) > 1 or len(sroots) > 1
+            if diverged:
+                forks.append(ch)
+            common_height_checks[ch] = {
+                "unique_block_hashes": len(bhashes),
+                "unique_state_roots": len(sroots),
+                "min_cert_attestations": min(cert_counts) if cert_counts else 0,
+                "validators_checked": len(cert_counts),
+                "diverged": diverged,
+            }
 
         # Collect EXACT block-by-block reward & transaction accounting!
-        rewards = collect_rewards_snapshot(val_rpcs[0], start_height, end_height, val_map, prover_map)
+        rewards = collect_rewards_snapshot(val_rpcs[0], max(1, start_height - 1), end_height, val_map, prover_map)
 
-        # Compute exact on-chain block-window peak TPS across consecutive sealed blocks (>= 5s)!
+        # Strict, non-inflated on-chain block-window peak TPS:
+        # For every consecutive window of sealed blocks `series[i..=j]` spanning >= 5.0s,
+        # divide `sum(txs[i..=j])` by `(ts[j] - ts[i - 1]) / 1000.0` (explicitly INCLUDING
+        # the preceding block interval before the first block in the window!).
+        ts_by_height = {h: ts for (h, ts, _, _, _) in rewards["block_series"]}
         sealed_block_series = [(h, ts, ntx) for (h, ts, ntx, _, _) in rewards["block_series"] if ntx >= 1024]
         peak_window_tps = 0.0
+        peak_window_detail: Dict[str, Any] = {}
         if len(sealed_block_series) >= 2:
             for i in range(len(sealed_block_series)):
+                prev_h = sealed_block_series[i][0] - 1
+                t_start_ms = ts_by_height.get(prev_h)
+                if t_start_ms is None:
+                    continue
                 acc_tx = 0
                 for j in range(i, len(sealed_block_series)):
                     acc_tx += sealed_block_series[j][2]
-                    if j > i:
-                        dt_s = (sealed_block_series[j][1] - sealed_block_series[i][1]) / 1000.0
-                        if dt_s >= 5.0:
-                            tps = acc_tx / dt_s
-                            if tps > peak_window_tps:
-                                peak_window_tps = tps
+                    dt_s = (sealed_block_series[j][1] - t_start_ms) / 1000.0
+                    if dt_s >= 5.0:
+                        tps = acc_tx / dt_s
+                        if tps > peak_window_tps:
+                            peak_window_tps = tps
+                            peak_window_detail = {
+                                "from_height": sealed_block_series[i][0],
+                                "to_height": sealed_block_series[j][0],
+                                "parent_ts_ms": t_start_ms,
+                                "end_ts_ms": sealed_block_series[j][1],
+                                "elapsed_s": round(dt_s, 3),
+                                "txs": acc_tx,
+                                "tps": round(tps, 2),
+                            }
 
         results = {
             "run_id": run_id,
@@ -1177,6 +1346,11 @@ def main():
             "protocol_version": 14,
             "image": args.image,
             "duration_secs": round(time.time() - t_campaign_start, 2),
+            "budget_soft_cap_usd": BUDGET_SOFT_CAP_USD,
+            "budget_hard_cap_usd": BUDGET_HARD_CAP_USD,
+            "prover_markets": prover_markets,
+            "p2p_total_egress_gb": round(sampler_state["p2p_bytes_tx_peak"] / 1_000_000_000.0, 4),
+            "estimated_spend_usd": estimate_spend_usd(time.time()),
             "prover_fleet_avx512_bench": {
                 "workers": prover_bench_results,
                 "aggregate_leaf_prove_tps": round(agg_leaf_tps, 2),
@@ -1184,11 +1358,13 @@ def main():
             },
             "tiers": tier_results,
             "peak_sustained_block_window_tps": round(peak_window_tps, 2),
+            "peak_window_detail": peak_window_detail,
             "peak_tier_finalised_tps": max((t["finalised_tps"] for t in tier_results), default=0.0),
             "live_fold_under_leader_kill": live_fold_results,
             "adversarial_v14_probes": adv_probes,
             "cold_joiner_fortss02": cj_res,
             "online_validators_at_end": online_vals,
+            "common_height_finality_checks": common_height_checks,
             "forks_detected": forks,
             "rewards_summary": {k: v for k, v in rewards.items() if k != "block_series"},
             "timeseries": timeseries,
