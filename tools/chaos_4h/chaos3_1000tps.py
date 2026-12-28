@@ -52,7 +52,7 @@ FORT_ATOMIC = 10**18
 BUDGET_SOFT_CAP_USD = 25.0
 BUDGET_HARD_CAP_USD = 50.0
 
-PROVER_INSTANCE_TYPE = "c7a.12xlarge"
+PROVER_INSTANCE_TYPE = "c7a.16xlarge"
 
 # Approximate hourly rates (USD/hr) for live spend metering (incl. EBS/IPv4/transfer overhead)
 RATES_USD_HR = {
@@ -881,10 +881,10 @@ def main():
             x86_futs = {r: ex.submit(get_ami, r, "x86_64") for r in prover_regions}
             prover_amis = [x86_futs[r].result() for r in prover_regions]
 
-        # 2. Launch 4x c7a.12xlarge On-Demand Prover Workers across 4 separate regions (48 vCPUs + 4 vCPUs = 52 <= 64
-        #    regional On-Demand vCPU quota; 192 dedicated AVX-512 Genoa cores, zero Spot evictions, ~$2.50 total for 15m!).
+        # 2. Launch 4x c7a.16xlarge Spot Prover Workers across 4 separate regions (separate Spot vCPU quota,
+        #    256 AVX-512 Genoa cores, ~$1.50 total for 13m, with dead-prover EC2 state resilience if AWS reclaims 1!).
         total_preseal_txs = 4 * args.batches_per_worker * args.batch_size
-        print(f"[2/7] Launching 4x {PROVER_INSTANCE_TYPE} On-Demand Prover Workers across {prover_regions} ({args.batches_per_worker}x Batch{args.batch_size} each = {total_preseal_txs:,} real STARK txs)...", flush=True)
+        print(f"[2/7] Launching 4x {PROVER_INSTANCE_TYPE} Spot Prover Workers across {prover_regions} ({args.batches_per_worker}x Batch{args.batch_size} each = {total_preseal_txs:,} real STARK txs)...", flush=True)
         for i in range(4):
             pr = prover_regions[i]
             ud = build_prover_userdata(
@@ -898,7 +898,7 @@ def main():
                 payout_hex=prover_payouts[i],
                 ctrl_token=prover_ctrl_token,
             )
-            iid, market = launch_instance(pr, prover_amis[i], PROVER_INSTANCE_TYPE, sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=False)
+            iid, market = launch_instance(pr, prover_amis[i], PROVER_INSTANCE_TYPE, sgs[pr], ud, run_id, f"chaos3-prover-{i}", "prover", ebs_gb=35, spot=True)
             prover_instances.append((pr, iid, f"prover-{i}"))
             prover_markets.append(market)
         print(f"  Prover fleet markets: {prover_markets}", flush=True)
@@ -1199,16 +1199,17 @@ def main():
 
         start_height = int(http_json(f"{val_rpcs[0]}/status", timeout=5)["height"])
 
-        # 5. Escalating Global 5-Continent Saturation Tiers (250 -> 500 -> 1,200 -> 1,800 TPS!)
-        print("[5/7] Executing Global 5-Continent Saturation Ramp (250 -> 500 -> 1,200 -> 1,800 TPS)...", flush=True)
+        # 5. Escalating Global 5-Continent Saturation Tiers (260 -> 520 -> 1,200 -> 1,800 TPS!)
+        print("[5/7] Executing Global 5-Continent Saturation Ramp (260 -> 520 -> 1,200 -> 1,800 TPS)...", flush=True)
         tiers = [
-            ("tier1_250tps", 0, 1, 65.0),
-            ("tier2_500tps", 1, 2, 130.0),
-            ("tier3_1000tps", 3, 8, 300.0),
-            ("tier4_1500tps", 11, 5, 450.0),
+            ("tier1_250tps", 0, 1, 260.0),
+            ("tier2_500tps", 1, 2, 520.0),
+            ("tier3_1000tps", 3, 8, 1200.0),
+            ("tier4_1500tps", 11, 5, 1800.0),
         ]
         tier_results = []
-        for tname, start_b, per_w, tps_per_w in tiers:
+        for tname, start_b, per_w, total_target_tps in tiers:
+            tps_per_w = total_target_tps / max(len(active_prover_urls), 1)
             if start_b + per_w > args.batches_per_worker:
                 continue
             if sampler_state["hard_cap_triggered"] or estimate_spend_usd(time.time()) >= BUDGET_HARD_CAP_USD:
