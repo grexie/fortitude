@@ -229,29 +229,50 @@ struct BlockStorageEnvelope {
 }
 
 const BLOCK_STORAGE_BIN_PREFIX: &str = "FORTBK01:";
+const BLOCK_STORAGE_COMPACT_PREFIX: &str = "FORTBK02:";
 
-/// Encodes a committed `Block` for durable SQLite storage: uses compact binary `postcard`
-/// (`FORTBK01:` prefix) for multi-tx blocks (`>= 64` txs) to eliminate ~37–590 MiB JSON
-/// serialization overhead on the consensus commit hot path, while keeping small blocks JSON.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CompactBlockStorageEnvelope {
+    first_note_leaf_index: u64,
+    total_stripped_notes: u64,
+    inner: BlockStorageEnvelope,
+}
+
+/// Encodes a committed `Block` for durable SQLite storage (`FORTBK01:` full binary postcard).
 pub fn encode_block_storage(block: &Block) -> Result<String> {
+    encode_block_storage_with_note_offset(block, None)
+}
+
+/// Encodes a committed `Block` for durable SQLite storage. When `FORT_VALIDATOR_COMPACT_BLOCKS=1`
+/// and `first_note_leaf_index` is provided for a multi-tx block (`>= 64` txs), stores a `FORTBK02:`
+/// compact record omitting duplicate `encrypted_notes` while recording `(first_note_leaf_index, total_stripped_notes)`
+/// so `decode_block_storage_with_provider` transparently rehydrates and verifies every note (`[CRIT-04]`).
+pub fn encode_block_storage_with_note_offset(
+    block: &Block,
+    first_note_leaf_index: Option<u64>,
+) -> Result<String> {
     if block.txs.len() < 64 {
         return Ok(serde_json::to_string(block)?);
     }
-    let compact_validator_blocks = std::env::var("FORT_VALIDATOR_COMPACT_BLOCKS")
-        .ok()
-        .as_deref()
-        == Some("1");
+    let compact_validator_blocks = first_note_leaf_index.is_some()
+        && std::env::var("FORT_VALIDATOR_COMPACT_BLOCKS")
+            .ok()
+            .as_deref()
+            == Some("1");
+    let mut total_stripped_notes = 0u64;
     let txs_for_storage = if compact_validator_blocks {
-        // High-throughput validator mode: encrypted_notes are already durably committed into
-        // `shielded_notes` in the exact same atomic SQLite transaction, so avoid duplicating
-        // ~110–190 MiB of ciphertext inside `blocks.block_json` on every Tier-64 commit!
         block
             .txs
             .iter()
-            .map(|body| {
+            .zip(block.receipts.iter())
+            .map(|(body, rcpt)| {
                 let mut b = body.clone();
-                if let crate::types::TxKind::Shielded(ref mut s) = b.kind {
-                    s.encrypted_notes.clear();
+                if rcpt.success {
+                    if let crate::types::TxKind::Shielded(ref mut s) = b.kind {
+                        total_stripped_notes =
+                            total_stripped_notes.saturating_add(s.encrypted_notes.len() as u64);
+                        s.encrypted_notes.clear();
+                    }
                 }
                 b
             })
@@ -287,6 +308,18 @@ pub fn encode_block_storage(block: &Block) -> Result<String> {
         bft_qc_json: serde_json::to_vec(&block.bft_qc)?,
         equivocation_json: serde_json::to_vec(&block.equivocation_evidence)?,
     };
+    if let (true, Some(first_leaf)) = (compact_validator_blocks, first_note_leaf_index) {
+        let cenv = CompactBlockStorageEnvelope {
+            first_note_leaf_index: first_leaf,
+            total_stripped_notes,
+            inner: env,
+        };
+        let bin = postcard::to_allocvec(&cenv)?;
+        let mut out = String::with_capacity(BLOCK_STORAGE_COMPACT_PREFIX.len() + bin.len() * 2);
+        out.push_str(BLOCK_STORAGE_COMPACT_PREFIX);
+        out.push_str(&hex::encode(bin));
+        return Ok(out);
+    }
     let bin = postcard::to_allocvec(&env)?;
     let mut out = String::with_capacity(BLOCK_STORAGE_BIN_PREFIX.len() + bin.len() * 2);
     out.push_str(BLOCK_STORAGE_BIN_PREFIX);
@@ -345,9 +378,102 @@ pub fn decode_receipt_storage(raw: &str) -> Result<crate::types::TxReceipt> {
     Ok(serde_json::from_str(raw)?)
 }
 
-/// Decodes a persisted SQLite block record, transparently supporting both compact binary
-/// `FORTBK01:` records and legacy JSON block records.
+/// Decodes a persisted SQLite block record (`FORTBK01:` or JSON). Fails closed on `FORTBK02:`
+/// compact records when no `StateProvider` is supplied to rehydrate stripped `encrypted_notes`.
 pub fn decode_block_storage(raw: &str) -> Result<Block> {
+    decode_block_storage_with_provider(raw, None)
+}
+
+/// Decodes a persisted SQLite block record, transparently rehydrating and commitment-verifying
+/// stripped `encrypted_notes` on `FORTBK02:` compact blocks from `provider` (`[CRIT-04]`).
+pub fn decode_block_storage_with_provider(
+    raw: &str,
+    provider: Option<&dyn fort_state::StateProvider>,
+) -> Result<Block> {
+    if let Some(hex_body) = raw.strip_prefix(BLOCK_STORAGE_COMPACT_PREFIX) {
+        let bin = hex::decode(hex_body)?;
+        let mut cenv: CompactBlockStorageEnvelope = postcard::from_bytes(&bin)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK02 compact block storage postcard: {e}"))?;
+        if cenv.total_stripped_notes > 0 {
+            let prov = provider.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "FORTBK02 compact block requires StateProvider to rehydrate {} stripped encrypted_notes",
+                    cenv.total_stripped_notes
+                )
+            })?;
+            let notes = prov.list_notes(
+                cenv.first_note_leaf_index,
+                cenv.total_stripped_notes as usize,
+            )?;
+            anyhow::ensure!(
+                notes.len() == cenv.total_stripped_notes as usize,
+                "FORTBK02 note rehydration shortfall: got {} of {} notes at leaf {}",
+                notes.len(),
+                cenv.total_stripped_notes,
+                cenv.first_note_leaf_index
+            );
+            let mut cursor = 0usize;
+            for (body, rcpt) in cenv.inner.txs.iter_mut().zip(cenv.inner.receipts.iter()) {
+                if rcpt.success {
+                    if let crate::types::TxKind::Shielded(ref mut s) = body.kind {
+                        if s.encrypted_notes.is_empty() && !s.output_commitments.is_empty() {
+                            let need = s.output_commitments.len();
+                            anyhow::ensure!(
+                                cursor + need <= notes.len(),
+                                "FORTBK02 note rehydration cursor overflow"
+                            );
+                            let mut rehydrated = Vec::with_capacity(need);
+                            for (j, expected_cm) in s.output_commitments.iter().enumerate() {
+                                let rec = &notes[cursor + j];
+                                anyhow::ensure!(
+                                    &rec.commitment == expected_cm,
+                                    "FORTBK02 rehydrated note commitment mismatch at leaf {}",
+                                    rec.leaf_index
+                                );
+                                rehydrated.push(rec.encrypted_note.clone());
+                            }
+                            s.encrypted_notes = rehydrated;
+                            cursor += need;
+                        }
+                    }
+                }
+            }
+        }
+        let env = cenv.inner;
+        let header: crate::types::BlockHeader = serde_json::from_slice(&env.header_json)?;
+        let proposer_tip_note = serde_json::from_slice(&env.tip_note_json)?;
+        let bft_qc = serde_json::from_slice(&env.bft_qc_json)?;
+        let equivocation_evidence = serde_json::from_slice(&env.equivocation_json)?;
+        let receipts = env
+            .receipts
+            .into_iter()
+            .map(|r| crate::types::TxReceipt {
+                tx_hash: r.tx_hash,
+                block_height: r.block_height,
+                tx_index: r.tx_index,
+                success: r.success,
+                status: r.status,
+                fuel_consumed: r.fuel_consumed,
+                gas_paid: r.gas_paid,
+                base_fee_burned: r.base_fee_burned,
+                priority_tip: r.priority_tip,
+                deployed_contract: r.deployed_contract,
+                output: r.output,
+                events: r.events,
+            })
+            .collect();
+        return Ok(Block {
+            header,
+            txs: env.txs,
+            witnesses: env.witnesses,
+            receipts,
+            proposer_tip_note,
+            batch_seal: env.batch_seal,
+            batch_seals: env.batch_seals,
+            bft_qc,
+            equivocation_evidence,
+        });
+    }
     if let Some(hex_body) = raw.strip_prefix(BLOCK_STORAGE_BIN_PREFIX) {
         let bin = hex::decode(hex_body)?;
         let env: BlockStorageEnvelope = postcard::from_bytes(&bin)

@@ -620,17 +620,25 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, (i32, String)> + Send + 'static,
 {
-    let _permit = tokio::time::timeout(
+    let permit = tokio::time::timeout(
         RPC_CALL_TIMEOUT,
         policy.blocking_sem.clone().acquire_owned(),
     )
     .await
     .map_err(|_| (-32000, "RPC worker queue timed out".to_string()))?
     .map_err(|_| (-32000, "RPC worker pool closed".to_string()))?;
-    tokio::time::timeout(RPC_CALL_TIMEOUT, tokio::task::spawn_blocking(f))
-        .await
-        .map_err(|_| (-32000, "RPC request timed out".to_string()))?
-        .map_err(|e| (-32000, format!("RPC blocking task failed: {e}")))?
+    // `[HIGH-06]` Move `permit` INSIDE `spawn_blocking` so a timed-out HTTP request does NOT
+    // release the semaphore slot while the underlying blocking thread is still executing!
+    tokio::time::timeout(
+        RPC_CALL_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let _held = permit;
+            f()
+        }),
+    )
+    .await
+    .map_err(|_| (-32000, "RPC request timed out".to_string()))?
+    .map_err(|e| (-32000, format!("RPC blocking task failed: {e}")))?
 }
 
 struct WsBucketGuard {
@@ -1219,9 +1227,23 @@ fn is_rpc_byte_field(key: &str) -> bool {
             | "stark_proof"
             | "commitment"
             | "ephemeral_pk"
+            | "ephemeral_tag"
+            | "kem_ciphertext"
             | "ciphertext"
+            | "mac"
             | "encrypted_memo"
             | "prover_payout"
+            | "seal_bytes"
+            | "statements_root"
+            | "context_hash"
+            | "verifier_id"
+            | "sponsor_id"
+            | "sponsor_pubkey"
+            | "sponsor_signature"
+            | "attached_value_commitment"
+            | "blinding"
+            | "stealth_pk_hash"
+            | "code_hash"
     )
 }
 

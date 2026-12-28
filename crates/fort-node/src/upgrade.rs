@@ -839,18 +839,29 @@ impl ProtocolSchedule {
         }
     }
 
-    /// Direct Protocol V13 (`v0.8.0` Feature Freeze) schedule active from height 1 for isolated devnets/tests.
+    /// Direct Protocol V13 (`v0.8.0` Feature Freeze) schedule active from height 1 for isolated devnets/tests,
+    /// including the signaling-gated Protocol V14 upgrade activation (`[I-01]`).
     pub fn v13_080_genesis() -> Self {
         Self {
             base: ProtocolParams::v13_080_feature_freeze(),
-            upgrades: vec![UpgradeActivation {
-                name: "fortitude-v0.8.0-feature-freeze-genesis".into(),
-                activation_height: 1,
-                params: ProtocolParams::v13_080_feature_freeze(),
-                quorum_num: 2,
-                quorum_den: 3,
-                require_signaling: false,
-            }],
+            upgrades: vec![
+                UpgradeActivation {
+                    name: "fortitude-v0.8.0-feature-freeze-genesis".into(),
+                    activation_height: 1,
+                    params: ProtocolParams::v13_080_feature_freeze(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: false,
+                },
+                UpgradeActivation {
+                    name: "fortitude-v0.8.3-batch-throughput".into(),
+                    activation_height: 2,
+                    params: ProtocolParams::v14_083_batch_throughput(),
+                    quorum_num: 2,
+                    quorum_den: 3,
+                    require_signaling: true,
+                },
+            ],
             local_upgrade_signal: None,
         }
     }

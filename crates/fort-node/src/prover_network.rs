@@ -24,10 +24,10 @@ use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-/// Hard size cap on registered `FTDESC01` verifier descriptors (16 KiB).
-pub const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
-/// Hard size cap on outer `KoalaBatchSeal.seal_bytes` (512 KiB).
-pub const MAX_OUTER_SEAL_BYTES: usize = 512 * 1024;
+/// Hard size cap on registered `FTDESC01` verifier descriptors (4 KiB, matching `fort-zk`).
+pub const MAX_DESCRIPTOR_BYTES: usize = 4 * 1024;
+/// Hard size cap on outer `KoalaBatchSeal.seal_bytes` (256 KiB, matching `fort-zk`).
+pub const MAX_OUTER_SEAL_BYTES: usize = 256 * 1024;
 /// Default day-one active `KoalaBatchSeal` cap for Protocol V14 (`4 × Batch1024 = 4,096` txs/block).
 pub const MAX_BATCH_SEALS_PER_BLOCK: usize = 4;
 /// Hard Protocol V14 consensus ceiling for elastic capacity tiers (`4 / 8 / 16 / 32 / 64`;
@@ -133,14 +133,24 @@ pub fn shape_for_batch_size(batch_size: u32) -> Result<BatchTreeShape> {
     }
 }
 
-/// Extracts ordered `KoalaPublic` statements from a block's shielded transactions.
+/// Extracts ordered `KoalaPublic` statements from a contiguous slice of shielded transactions.
+/// Rejects `fee_sponsor.is_some()` and `target_contract == Some(Address::ZERO)` because those
+/// fields affect `TxBody::tx_hash()` while not being distinct inside `ShieldedPublicInputs` (`[CRIT-03]`).
 pub fn extract_shielded_koala_publics(
     txs: &[TxBody],
     genesis_hash: [u8; 32],
 ) -> Result<Vec<KoalaPublic>> {
     let mut pubs = Vec::new();
-    for body in txs {
-        if let TxKind::Shielded(_) = &body.kind {
+    for (i, body) in txs.iter().enumerate() {
+        if let TxKind::Shielded(ref s) = &body.kind {
+            ensure!(
+                s.fee_sponsor.is_none(),
+                "batch-sealed shielded tx[{i}] cannot carry fee_sponsor"
+            );
+            ensure!(
+                s.target_contract != Some(Address::ZERO),
+                "batch-sealed shielded tx[{i}] cannot use Address::ZERO target_contract"
+            );
             if let Some(spi) = body.shielded_public_inputs(genesis_hash) {
                 let kp = spi.to_koala_inputs()?;
                 pubs.push(kp);
@@ -270,7 +280,7 @@ impl ProverNetworkEngine {
         allow_multi_batch_seal: bool,
         max_batch_seals: usize,
     ) -> Result<(Vec<([u8; 32], u64)>, usize)> {
-        self.verify_block_seals_with_cache(
+        let (res, covered, _) = self.verify_block_seals_with_cache_detailed(
             chain_id,
             genesis_hash,
             height,
@@ -280,11 +290,12 @@ impl ProverNetworkEngine {
             allow_multi_batch_seal,
             max_batch_seals,
             None,
-        )
+        )?;
+        Ok((res, covered))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn verify_block_seals_with_cache(
+    pub fn verify_block_seals_with_cache_detailed(
         &self,
         chain_id: u64,
         genesis_hash: [u8; 32],
@@ -294,10 +305,10 @@ impl ProverNetworkEngine {
         seals: &[&KoalaBatchSeal],
         allow_multi_batch_seal: bool,
         max_batch_seals: usize,
-        preverified_cache: Option<&std::collections::HashMap<[u8; 32], SealedBatch>>,
-    ) -> Result<(Vec<([u8; 32], u64)>, usize)> {
+        preverified_cache: Option<&std::collections::HashMap<[u8; 32], Arc<SealedBatch>>>,
+    ) -> Result<(Vec<([u8; 32], u64)>, usize, bool)> {
         if seals.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), 0, true));
         }
         if !allow_multi_batch_seal {
             ensure!(
@@ -313,7 +324,7 @@ impl ProverNetworkEngine {
                 txs,
                 seals[0],
             )?;
-            return Ok((vec![(bid, w)], w as usize));
+            return Ok((vec![(bid, w)], w as usize, false));
         }
         let active_cap = max_batch_seals.clamp(1, MAX_BATCH_SEALS_PER_BLOCK_CEILING);
         ensure!(
@@ -337,11 +348,33 @@ impl ProverNetworkEngine {
             "batch_seals total batch_size {total_covered} out of bounds for {} txs",
             txs.len()
         );
+        // `[CRIT-01]` All batch-sealed transactions MUST form a contiguous all-shielded prefix
+        // `txs[0..total_covered]` so cache-hit slices (`txs[offset..offset+len]`), cold-verified
+        // `pubs[start..end]`, and `parallel_pre_verify_with_seals` (`tx_idx < total_covered`)
+        // operate over the exact same 1-to-1 transaction index domain!
+        for (i, body) in txs[..total_covered].iter().enumerate() {
+            let TxKind::Shielded(ref s) = body.kind else {
+                bail!(
+                    "batch_seals require contiguous shielded tx prefix 0..{total_covered}; tx[{i}] is not shielded"
+                );
+            };
+            ensure!(
+                s.fee_sponsor.is_none(),
+                "batch-sealed tx[{i}] cannot carry fee_sponsor"
+            );
+            ensure!(
+                s.target_contract != Some(Address::ZERO),
+                "batch-sealed tx[{i}] cannot use Address::ZERO target_contract"
+            );
+        }
 
         let mut seen_batch_ids = HashSet::with_capacity(seals.len());
         let mut seen_stmt_roots = HashSet::with_capacity(seals.len());
-        let mut cache_hit_results: Vec<([u8; 32], u64)> = Vec::new();
-        let mut work_items: Vec<(usize, usize, BatchTreeShape, [u8; 32], Vec<u8>, &KoalaBatchSeal)> =
+        // `[CRIT-02]` Pre-allocate slot array indexed by seal position `0..seals.len()` so mixed
+        // cache hits and cold-verified misses ALWAYS preserve exact deterministic `seals` order!
+        let mut ordered_results: Vec<Option<([u8; 32], u64)>> = vec![None; seals.len()];
+        let mut all_cache_hits = true;
+        let mut work_items: Vec<(usize, usize, usize, BatchTreeShape, [u8; 32], Vec<u8>, &KoalaBatchSeal)> =
             Vec::new();
         let mut offset = 0usize;
         for (idx, seal) in seals.iter().enumerate() {
@@ -374,57 +407,59 @@ impl ProverNetworkEngine {
                 "duplicate batch_seal[{idx}] replay rejected"
             );
             let len = seal.batch_size as usize;
-            // Fast path: if this exact `(txs, seal)` was ALREADY cold-verified by `submit_sealed_batch`
-            // on ingress under the exact same `(chain_id, genesis_hash)`, exact byte equality proves
-            // both `statements_root` and the FRI STARK seal without re-running Plonky3!
             if seal.context_hash == mempool_ctx {
                 if let Some(cached) = preverified_cache.and_then(|c| c.get(&batch_id)) {
                     if cached.seal == **seal && cached.txs.as_slice() == &txs[offset..offset + len] {
-                        cache_hit_results.push((batch_id, len as u64));
+                        ordered_results[idx] = Some((batch_id, len as u64));
                         offset += len;
                         continue;
                     }
                 }
             }
+            all_cache_hits = false;
             let desc_bytes =
                 self.resolve_descriptor(chain_id_u32, shape, &seal.verifier_id, true)?;
-            work_items.push((offset, offset + len, shape, batch_id, desc_bytes, *seal));
+            work_items.push((idx, offset, offset + len, shape, batch_id, desc_bytes, *seal));
             offset += len;
         }
 
-        if work_items.is_empty() {
-            return Ok((cache_hit_results, total_covered));
+        if !work_items.is_empty() {
+            let pubs = extract_shielded_koala_publics(&txs[..total_covered], genesis_hash)?;
+            ensure!(
+                pubs.len() == total_covered,
+                "batch_seals total batch_size {total_covered} != extracted shielded prefix {}",
+                pubs.len()
+            );
+
+            // Parallel cold verification across all non-cached outer seals.
+            let verified: Vec<(usize, ([u8; 32], u64))> = work_items
+                .into_par_iter()
+                .map(|(orig_idx, start, end, shape, batch_id, desc_bytes, seal)| {
+                    let slice = &pubs[start..end];
+                    let expected_stmt_root = koala_digest_to_bytes32(
+                        &compute_batch_statements_root(seal.chain_id, shape, slice)?,
+                    );
+                    ensure!(
+                        seal.statements_root == expected_stmt_root,
+                        "batch_seal[{orig_idx}] statements_root does not match block shielded transactions {start}..{end}"
+                    );
+                    verify_koala_batch_seal(&desc_bytes, seal).map_err(|e| {
+                        anyhow::anyhow!("cold KoalaBatchSeal[{orig_idx}] verification failed: {e}")
+                    })?;
+                    Ok((orig_idx, (batch_id, slice.len() as u64)))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            for (orig_idx, res) in verified {
+                ordered_results[orig_idx] = Some(res);
+            }
         }
 
-        let pubs = extract_shielded_koala_publics(txs, genesis_hash)?;
-        ensure!(
-            total_covered <= pubs.len(),
-            "batch_seals total batch_size {total_covered} out of bounds for {} shielded txs",
-            pubs.len()
-        );
-
-        // Parallel cold verification across all non-cached outer seals.
-        let mut verified: Vec<([u8; 32], u64)> = work_items
-            .into_par_iter()
-            .enumerate()
-            .map(|(idx, (start, end, shape, batch_id, desc_bytes, seal))| {
-                let slice = &pubs[start..end];
-                let expected_stmt_root = koala_digest_to_bytes32(
-                    &compute_batch_statements_root(seal.chain_id, shape, slice)?,
-                );
-                ensure!(
-                    seal.statements_root == expected_stmt_root,
-                    "batch_seal[{idx}] statements_root does not match block shielded transactions {start}..{end}"
-                );
-                verify_koala_batch_seal(&desc_bytes, seal).map_err(|e| {
-                    anyhow::anyhow!("cold KoalaBatchSeal[{idx}] verification failed: {e}")
-                })?;
-                Ok((batch_id, slice.len() as u64))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        cache_hit_results.append(&mut verified);
-        Ok((cache_hit_results, total_covered))
+        let final_results: Vec<([u8; 32], u64)> = ordered_results
+            .into_iter()
+            .map(|opt| opt.expect("every seal index populated"))
+            .collect();
+        Ok((final_results, total_covered, all_cache_hits))
     }
 
     /// Cold-verifies a standalone mempool `SealedBatch` on RPC/P2P admission before enqueueing.

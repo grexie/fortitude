@@ -329,6 +329,21 @@ impl QuorumCertificate {
         )
     }
 
+    /// Canonical statement key matching `BftVote::statement_key()` for `RoundVotePool::emitted_qcs` (`[L-01]`).
+    pub fn statement_key(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(240);
+        buf.extend_from_slice(b"fort:bft:stmt-key:v1:");
+        buf.extend_from_slice(&self.protocol_version.to_le_bytes());
+        buf.extend_from_slice(&self.block_hash);
+        buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
+        buf.extend_from_slice(&self.roots.state_root);
+        buf.extend_from_slice(&self.roots.accounts_root);
+        buf.extend_from_slice(&self.roots.note_root);
+        buf.extend_from_slice(&self.roots.nullifier_root);
+        buf.extend_from_slice(&self.manifest_hash);
+        sha3_256(&buf)
+    }
+
     /// Returns the canonical `Commit` QC `statement_hash()` for this QC's statement fields.
     /// Under Protocol V14 Chained HotStuff, `B_{H+1}` commits to `prepare_qc_h.commit_statement_hash()`
     /// in `BlockHeader.parent_qc_hash` so once `B_H` finalizes with its genuine `Commit` QC,

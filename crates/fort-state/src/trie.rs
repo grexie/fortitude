@@ -559,14 +559,27 @@ impl NoteCommitmentTree {
             let prev = &levels[depth];
             let zero = zero_hashes[depth];
             let parent_len = (prev.len() + 1) / 2;
-            let mut next = Vec::with_capacity(parent_len);
-            let mut i = 0usize;
-            while i < prev.len() {
-                let left = &prev[i];
-                let right = prev.get(i + 1).unwrap_or(&zero);
-                next.push(Self::hash_pair(left, right));
-                i += 2;
-            }
+            let next: Vec<[u8; 32]> = if parent_len >= 64 {
+                (0..parent_len)
+                    .into_par_iter()
+                    .map(|p_idx| {
+                        let li = p_idx * 2;
+                        let left = &prev[li];
+                        let right = prev.get(li + 1).unwrap_or(&zero);
+                        Self::hash_pair(left, right)
+                    })
+                    .collect()
+            } else {
+                let mut v = Vec::with_capacity(parent_len);
+                let mut i = 0usize;
+                while i < prev.len() {
+                    let left = &prev[i];
+                    let right = prev.get(i + 1).unwrap_or(&zero);
+                    v.push(Self::hash_pair(left, right));
+                    i += 2;
+                }
+                v
+            };
             levels[depth + 1] = next;
         }
         Self {

@@ -418,6 +418,7 @@ struct P2pInner {
     pending_reqs: Mutex<HashMap<(Address, u64), PendingReq>>,
     handshake_sem: Arc<Semaphore>,
     history_serve_sem: Arc<Semaphore>,
+    compact_prop_sem: Arc<Semaphore>,
     global_reassembly_bytes: AtomicUsize,
     follower_reassembly_bytes: AtomicUsize,
     tx_reject_dedup: Mutex<DedupCache>,
@@ -743,6 +744,7 @@ impl P2pHandle {
             pending_reqs: Mutex::new(HashMap::new()),
             handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
             history_serve_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HISTORY_SERVES)),
+            compact_prop_sem: Arc::new(Semaphore::new(8)),
             global_reassembly_bytes: AtomicUsize::new(0),
             follower_reassembly_bytes: AtomicUsize::new(0),
             tx_reject_dedup: Mutex::new(DedupCache::new()),
@@ -2354,7 +2356,24 @@ fn encode_plaintext_message(msg: &P2pMessage, wire_caps: u32) -> Result<Vec<u8>>
             let meta_bytes = serde_json::to_vec(&meta)?;
             let seals = p.block.all_batch_seals().unwrap_or_default();
             let covered: usize = seals.iter().map(|s| s.batch_size as usize).sum();
-            if !seals.is_empty() && seals.len() <= crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING && covered > 0 && covered <= p.block.txs.len() && p.block.txs.len() == p.block.witnesses.len() {
+            // `[H-03]` Gate `PT_TAG_BFT_PROPOSAL_COMPACT` strictly to Protocol V14+ blocks whose
+            // covered prefix carries empty stripped shielded witnesses (never strip V13 inline proofs!).
+            let all_covered_stripped = p.block.header.protocol_version
+                >= crate::upgrade::PROTOCOL_VERSION_V14_083
+                && covered > 0
+                && covered <= p.block.txs.len()
+                && p.block.txs.len() == p.block.witnesses.len()
+                && p.block.witnesses[..covered].iter().all(|w| {
+                    matches!(
+                        w,
+                        crate::types::TxWitness::Shielded(sp)
+                            if sp.version == 3 && sp.stark_proof.is_empty()
+                    )
+                });
+            if !seals.is_empty()
+                && seals.len() <= crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK_CEILING
+                && all_covered_stripped
+            {
                 let single_seal_mode = p.block.batch_seal.is_some();
                 let batch_ids: Vec<[u8; 32]> = seals
                     .iter()
@@ -3047,13 +3066,31 @@ async fn dispatch_inbound_message(
             }
         }
         P2pMessage::SealedBatch(sb) => {
+            // `[H-05]` Restrict P2P SealedBatch gossip to Validator-plane peers (provers submit via HTTP RPC).
+            if plane != PeerPlane::Validator {
+                return inner.penalize_peer(peer_id, remote_addr.ip(), 25);
+            }
             let bid = crate::prover_network::compute_block_batch_id(
                 sb.seal.chain_id as u64,
                 &sb.seal.statements_root,
                 &sb.seal.context_hash,
             );
+            // `[HIGH-02]` Key `tx_reject_dedup` by full wire content hash (seal + txs), NOT `batch_id`,
+            // so a forged payload sharing `(statements_root, context_hash)` can never censor the real batch!
+            let sb_content_hash = {
+                use sha3::{Digest, Sha3_256};
+                let mut h = Sha3_256::new();
+                h.update(b"fort:sb:wire:v1:");
+                h.update(crate::prover_network::compute_batch_seal_root(&sb.seal));
+                h.update((sb.txs.len() as u32).to_le_bytes());
+                for b in &sb.txs {
+                    h.update(b.tx_hash());
+                }
+                let digest: [u8; 32] = h.finalize().into();
+                digest
+            };
             if inner.tx_dedup.lock().unwrap().contains(&bid)
-                || inner.tx_reject_dedup.lock().unwrap().contains(&bid)
+                || inner.tx_reject_dedup.lock().unwrap().contains(&sb_content_hash)
             {
                 return false;
             }
@@ -3067,13 +3104,15 @@ async fn dispatch_inbound_message(
                     }
                 }
                 Ok(Err(e)) => {
-                    inner.tx_reject_dedup.lock().unwrap().insert_if_new(bid);
                     let msg = format!("{e:#}").to_ascii_lowercase();
-                    let benign_race = msg.contains("duplicate")
+                    let transient_race = msg.contains("anchor") || msg.contains("queue full");
+                    if !transient_race {
+                        inner.tx_reject_dedup.lock().unwrap().insert_if_new(sb_content_hash);
+                    }
+                    let benign_race = transient_race
+                        || msg.contains("duplicate")
                         || msg.contains("already")
-                        || msg.contains("nullifier")
-                        || msg.contains("anchor")
-                        || msg.contains("queue full");
+                        || msg.contains("nullifier");
                     if !benign_race {
                         return inner.penalize_peer(peer_id, remote_addr.ip(), 10);
                     }
@@ -3244,6 +3283,9 @@ async fn dispatch_inbound_message(
             let Ok(meta_peek) = serde_json::from_slice::<BftProposalMetaWire>(&proposal_meta_json) else {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 25);
             };
+            if !trusted_roster.contains(&meta_peek.sender) {
+                return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
+            }
             if meta_peek.height <= inner.node.finalized_height() {
                 return false;
             }
@@ -3296,6 +3338,10 @@ async fn dispatch_inbound_message(
                 }
             } else {
                 // Request missing SealedBatches directly from the sending peer without blocking the reader task!
+                // `[H-05]` Bound concurrent reconstruction tasks to prevent memory/task exhaustion DoS.
+                let Ok(recon_permit) = inner.compact_prop_sem.clone().try_acquire_owned() else {
+                    return false;
+                };
                 let _ = peer_tx.try_send(WriterCmd::Send(P2pMessage::GetSealedBatches {
                     batch_ids: missing,
                 }));
@@ -3303,6 +3349,7 @@ async fn dispatch_inbound_message(
                 let trusted_c = trusted_roster.clone();
                 let retry_tx = peer_tx.clone();
                 tokio::spawn(async move {
+                    let _recon_permit = recon_permit;
                     let notify = inner_c.node.sealed_batch_notify();
                     let start = tokio::time::Instant::now();
                     let deadline = start + Duration::from_millis(10_000);
@@ -3407,11 +3454,11 @@ async fn dispatch_inbound_message(
             let Some(dedup_key) = bft_dedup_key(&P2pMessage::BftVote(v.clone())) else {
                 return false;
             };
-            let is_timeout = v.vote_type == BftVoteType::Timeout;
-            if !is_timeout && inner.bft_dedup.lock().unwrap().contains(&dedup_key) {
+            let is_liveness_vote = matches!(v.vote_type, BftVoteType::Timeout | BftVoteType::Commit);
+            if !is_liveness_vote && inner.bft_dedup.lock().unwrap().contains(&dedup_key) {
                 return false;
             }
-            if is_timeout && !inner.allow_bft_liveness_rebroadcast(dedup_key) {
+            if is_liveness_vote && !inner.allow_bft_liveness_rebroadcast(dedup_key) {
                 return false;
             }
             if !trusted_roster.contains(&v.sig.validator)
@@ -3420,7 +3467,7 @@ async fn dispatch_inbound_message(
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
             let is_first = inner.bft_dedup.lock().unwrap().insert_if_new(dedup_key);
-            if is_first || is_timeout {
+            if is_first || is_liveness_vote {
                 let is_direct_from_voter = peer_id == v.sig.validator;
                 if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
                     let _ = tx.try_send(BftInboundMsg::Vote(v.clone()));
@@ -3449,10 +3496,7 @@ async fn dispatch_inbound_message(
             if !inner.allow_bft_liveness_rebroadcast(dedup_key) {
                 return false;
             }
-            if qc
-                .verify(inner.node.chain_id(), inner.node.genesis_hash(), &trusted_roster)
-                .is_err()
-            {
+            if inner.node.verify_qc_for_height(&qc, &trusted_roster).is_err() {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
             if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
@@ -3476,10 +3520,7 @@ async fn dispatch_inbound_message(
             if !inner.allow_bft_liveness_rebroadcast(dedup_key) {
                 return false;
             }
-            if tc
-                .verify(inner.node.chain_id(), inner.node.genesis_hash(), &trusted_roster)
-                .is_err()
-            {
+            if inner.node.verify_tc_for_height(&tc, &trusted_roster).is_err() {
                 return inner.penalize_peer(peer_id, remote_addr.ip(), 50);
             }
             if let Some(tx) = inner.bft_in_tx.read().unwrap().clone() {
@@ -3523,16 +3564,23 @@ async fn dispatch_inbound_message(
             };
             let inn = inner.clone();
             let ptx = peer_tx.clone();
+            let is_validator_peer = plane == PeerPlane::Validator;
             tokio::spawn(async move {
                 let _permit = permit;
-                let packed_archive = if inn.config.serve_history {
+                let packed_archive = if inn.config.serve_history || is_validator_peer {
                     tokio::task::spawn_blocking(move || {
-                        if height > inn.node.finalized_height() {
-                            return None;
+                        if height <= inn.node.finalized_height() {
+                            inn.node
+                                .get_block(height)
+                                .and_then(|b| crate::packed::encode_archive(b).ok())
+                        } else if is_validator_peer {
+                            // `[C-03]` Serve uncommitted QC-certified Chained HotStuff blocks to validator peers!
+                            inn.node
+                                .get_pending_bft_block(height)
+                                .and_then(|b| crate::packed::encode_archive(b).ok())
+                        } else {
+                            None
                         }
-                        inn.node
-                            .get_block(height)
-                            .and_then(|b| crate::packed::encode_archive(b).ok())
                     })
                     .await
                     .ok()

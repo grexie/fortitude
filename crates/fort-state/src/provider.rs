@@ -1807,235 +1807,17 @@ impl MemoryStateInner {
 
     /// Computes the exact post-commit `manifest_hash` for `batch` WITHOUT mutating `self`
     /// or cloning accounts/storage/tries (`v0.6.0` BFT Commit-vote `StateCheckpoint` binding, `[C-H10]`).
+    /// Delegates to streaming `preview_chained_batch_manifest_hash_in_place` to avoid copying `cached_notes_manifest` (`[HIGH-03]`).
     fn preview_batch_manifest_hash_in_place(
         &self,
         batch: &StateWriteBatch,
         preview_roots: &StateRoots,
     ) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(512);
-        buf.extend_from_slice(b"fort:snap:manifest:v2:");
-        buf.extend_from_slice(&preview_roots.state_root);
-        buf.extend_from_slice(&preview_roots.accounts_root);
-        buf.extend_from_slice(&preview_roots.note_root);
-        buf.extend_from_slice(&preview_roots.nullifier_root);
-
-        // Merged code map (usually tiny: only deployed contracts)
-        if batch.code.is_empty() {
-            buf.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
-            for (h, bytes) in &self.code {
-                buf.extend_from_slice(h);
-                buf.extend_from_slice(&sha3_256(bytes));
-            }
-        } else {
-            let mut merged_code: BTreeMap<[u8; 32], &[u8]> = self
-                .code
-                .iter()
-                .map(|(h, b)| (*h, b.as_slice()))
-                .collect();
-            for (h, b) in &batch.code {
-                merged_code.insert(*h, b.as_slice());
-            }
-            buf.extend_from_slice(&(merged_code.len() as u32).to_le_bytes());
-            for (h, bytes) in &merged_code {
-                buf.extend_from_slice(h);
-                buf.extend_from_slice(&sha3_256(bytes));
-            }
-        }
-
-        // Simulate note additions + automatic epoch rollover (zero clone of notes in the common non-rollover path!)
-        let cap = self
-            .note_tree_epoch_capacity
-            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
-        let will_rollover = !batch.new_notes.is_empty()
-            && ((self.note_tree.len() as u64).saturating_add(batch.new_notes.len() as u64) > cap
-                || (self.note_tree.len() as u64) >= cap);
-
-        let mut sim_meta = batch.meta.clone().unwrap_or_else(|| self.meta.clone());
-        if self.meta.note_tree_epoch > sim_meta.note_tree_epoch {
-            sim_meta.note_tree_epoch = self.meta.note_tree_epoch;
-        }
-        for r in &self.meta.retained_epoch_note_roots {
-            if !sim_meta.retained_epoch_note_roots.contains(r) {
-                sim_meta.retained_epoch_note_roots.push(*r);
-            }
-        }
-
-        let mut sim_root_history = self.note_root_history.clone();
-        let mut sim_known_roots = self.known_note_roots.clone();
-        let mut record_root = |r: [u8; 32]| {
-            if sim_known_roots.insert(r) {
-                sim_root_history.push_back(r);
-                while sim_root_history.len() > MAX_RETAINED_NOTE_ROOTS {
-                    if let Some(ev) = sim_root_history.pop_front() {
-                        sim_known_roots.remove(&ev);
-                    }
-                }
-            }
-        };
-
-        let mut new_rollover_epochs: Vec<ArchivedEpochSnapshot> = Vec::new();
-        if !will_rollover {
-            let total_notes = self.notes.len() + batch.new_notes.len();
-            buf.extend_from_slice(&(total_notes as u32).to_le_bytes());
-            {
-                let cache = self.sync_notes_manifest_cache();
-                buf.extend_from_slice(&cache.2);
-            }
-            let base_idx = self.note_tree.len() as u64;
-            for (off, (cm, enc)) in batch.new_notes.iter().enumerate() {
-                buf.extend_from_slice(&(base_idx + off as u64).to_le_bytes());
-                buf.extend_from_slice(cm);
-                buf.extend_from_slice(&hash_encrypted_note(enc));
-            }
-        } else {
-            let mut sim_tree = self.note_tree.clone();
-            let mut sim_notes = self.notes.clone();
-            let mut sim_epoch = self.meta.note_tree_epoch;
-            for (cm, enc) in &batch.new_notes {
-                if (sim_tree.len() as u64) >= cap {
-                    let archived_root = sim_tree.root();
-                    if !sim_meta.retained_epoch_note_roots.contains(&archived_root) {
-                        sim_meta.retained_epoch_note_roots.push(archived_root);
-                    }
-                    record_root(archived_root);
-                    let archived_notes = std::mem::take(&mut sim_notes);
-                    sim_tree = NoteCommitmentTree::default();
-                    new_rollover_epochs.push(ArchivedEpochSnapshot {
-                        epoch: sim_epoch,
-                        root: archived_root,
-                        notes: archived_notes,
-                    });
-                    sim_epoch = sim_epoch.saturating_add(1);
-                    record_root(sim_tree.root());
-                }
-                let leaf_index = sim_tree.append(*cm);
-                sim_notes.push(ShieldedNoteRecord {
-                    leaf_index,
-                    commitment: *cm,
-                    encrypted_note: enc.clone(),
-                });
-            }
-            if sim_epoch > sim_meta.note_tree_epoch {
-                sim_meta.note_tree_epoch = sim_epoch;
-            }
-            buf.extend_from_slice(&(sim_notes.len() as u32).to_le_bytes());
-            for rec in &sim_notes {
-                buf.extend_from_slice(&rec.leaf_index.to_le_bytes());
-                buf.extend_from_slice(&rec.commitment);
-                buf.extend_from_slice(&hash_encrypted_note(&rec.encrypted_note));
-            }
-        }
-
-        record_root(preview_roots.note_root);
-        buf.extend_from_slice(&(sim_root_history.len() as u32).to_le_bytes());
-        for r in &sim_root_history {
-            buf.extend_from_slice(r);
-        }
-
-        buf.extend_from_slice(&sim_meta.commitment());
-
-        let has_sponsors = !self.sponsor_budgets.is_empty()
-            || !self.sponsor_used_nonces.is_empty()
-            || !self.sponsor_budget_epochs.is_empty()
-            || !batch.sponsor_updates.is_empty()
-            || !batch.sponsor_nonces.is_empty()
-            || !batch.sponsor_epoch_updates.is_empty();
-        if has_sponsors {
-            let mut sb = self.sponsor_budgets.clone();
-            for (id, b) in &batch.sponsor_updates {
-                sb.insert(*id, b.clone());
-            }
-            let mut sn = self.sponsor_used_nonces.clone();
-            for &(id, nonce) in &batch.sponsor_nonces {
-                sn.insert((id, nonce));
-            }
-            let mut se = self.sponsor_budget_epochs.clone();
-            for (id, ep) in &batch.sponsor_epoch_updates {
-                se.insert(*id, *ep);
-            }
-            buf.extend_from_slice(b"fort:snap:sponsors:v1:");
-            buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
-            for b in sb.values() {
-                buf.extend_from_slice(&b.sponsor_id);
-                buf.extend_from_slice(&b.remaining_budget.to_le_bytes());
-                buf.extend_from_slice(&b.max_fee_per_tx.to_le_bytes());
-                buf.extend_from_slice(&b.max_spend_per_epoch.to_le_bytes());
-                buf.extend_from_slice(&b.epoch_spent.to_le_bytes());
-            }
-            buf.extend_from_slice(&(sn.len() as u32).to_le_bytes());
-            for (id, nonce) in &sn {
-                buf.extend_from_slice(id);
-                buf.extend_from_slice(&nonce.to_le_bytes());
-            }
-            buf.extend_from_slice(&(se.len() as u32).to_le_bytes());
-            for (id, ep) in &se {
-                buf.extend_from_slice(id);
-                buf.extend_from_slice(&ep.to_le_bytes());
-            }
-        }
-
-        if !self.cached_historical_epoch_digests.is_empty() || !new_rollover_epochs.is_empty() {
-            let mut merged_digests = self.cached_historical_epoch_digests.clone();
-            for ep in &new_rollover_epochs {
-                let item_digest = compute_archived_epoch_digest(ep.epoch, &ep.root, &ep.notes);
-                merged_digests.insert(ep.epoch, (ep.root, item_digest));
-            }
-            buf.extend_from_slice(b"fort:snap:hist-epochs:v1:");
-            buf.extend_from_slice(&(merged_digests.len() as u32).to_le_bytes());
-            for (&epoch, &(root, item_digest)) in &merged_digests {
-                buf.extend_from_slice(&epoch.to_le_bytes());
-                buf.extend_from_slice(&root);
-                buf.extend_from_slice(&item_digest);
-            }
-        }
-        let has_custody = !self.custody_states.is_empty()
-            || !self.custody_buckets.is_empty()
-            || !batch.custody_updates.is_empty()
-            || !batch.bucket_updates.is_empty();
-        if has_custody {
-            let mut cs = self.custody_states.clone();
-            for (addr, st) in &batch.custody_updates {
-                cs.insert(*addr, st.clone());
-            }
-            let mut cb = self.custody_buckets.clone();
-            for (k, b) in &batch.bucket_updates {
-                cb.insert(*k, b.clone());
-            }
-            if let Some(cr) = compute_custody_commitment(&cs, &cb) {
-                buf.extend_from_slice(b"fort:snap:custody:v1:");
-                buf.extend_from_slice(&cr);
-            }
-        }
-        let has_mode_b = !self.custody_notes.is_empty()
-            || !self.spent_custody_notes.is_empty()
-            || !batch.custody_note_updates.is_empty()
-            || !batch.spent_custody_notes.is_empty();
-        if has_mode_b {
-            let mut cn = self.custody_notes.clone();
-            for (k, v) in &batch.custody_note_updates {
-                match v {
-                    Some(rec) => {
-                        cn.insert(*k, rec.clone());
-                    }
-                    None => {
-                        cn.remove(k);
-                    }
-                }
-            }
-            let mut sp = self.spent_custody_notes.clone();
-            for cm in &batch.spent_custody_notes {
-                sp.insert(*cm);
-            }
-            if let Some(mr) = compute_custody_notes_commitment(&cn, &sp) {
-                buf.extend_from_slice(b"fort:snap:modeb:v1:");
-                buf.extend_from_slice(&mr);
-            }
-        }
-        sha3_256(&buf)
+        self.preview_chained_batch_manifest_hash_in_place(&[], batch, preview_roots)
     }
 
     /// Chained HotStuff (`v0.8.3`): streaming `b"fort:snap:manifest:v2:"` computation for `batch`
-    /// layered on top of uncommitted `ancestors`, producing the exact bit-for-bit manifest hash
+    /// layered on top of 0..=K uncommitted `ancestors`, producing the exact bit-for-bit manifest hash
     /// of committing `ancestors[0]..ancestors[k-1]` followed by `batch` sequentially.
     fn preview_chained_batch_manifest_hash_in_place(
         &self,
@@ -2043,9 +1825,6 @@ impl MemoryStateInner {
         batch: &StateWriteBatch,
         preview_roots: &StateRoots,
     ) -> [u8; 32] {
-        if ancestors.is_empty() {
-            return self.preview_batch_manifest_hash_in_place(batch, preview_roots);
-        }
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
         hasher.update(b"fort:snap:manifest:v2:");
@@ -2338,6 +2117,7 @@ impl MemoryStateInner {
         retain_historical_in_ram: bool,
         base_note_tree: Option<&NoteCommitmentTree>,
         base_nullifiers: Option<&BTreeSet<[u8; 32]>>,
+        build_note_records: bool,
     ) -> AppliedBatchOutput {
         let mut dirty_accounts: BTreeSet<Address> = BTreeSet::new();
 
@@ -2385,6 +2165,12 @@ impl MemoryStateInner {
         });
         if let Some(trie) = reused_nf_trie {
             self.nullifier_trie = trie;
+            // `[C-04]` When applying in-place to `MemoryStateProvider::commit_batch` (`base_nullifiers.is_none()`),
+            // we MUST still record all spent nullifiers in `self.nullifiers` so `has_nullifier` and
+            // `export_snapshot` stay 100% consistent!
+            if base_nullifiers.is_none() {
+                self.nullifiers.extend(batch.nullifiers.iter().copied());
+            }
         } else {
             let mut new_nfs: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(batch.nullifiers.len());
             for nf in &batch.nullifiers {
@@ -2432,14 +2218,16 @@ impl MemoryStateInner {
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
         let note_root = if let Some(base_tree) = base_note_tree {
-            let start_leaf = base_tree.len() as u64;
-            appended_active_notes.reserve(batch.new_notes.len());
-            for (offset, (cm, enc)) in batch.new_notes.iter().enumerate() {
-                appended_active_notes.push(ShieldedNoteRecord {
-                    leaf_index: start_leaf + offset as u64,
-                    commitment: *cm,
-                    encrypted_note: enc.clone(),
-                });
+            if build_note_records {
+                let start_leaf = base_tree.len() as u64;
+                appended_active_notes.reserve(batch.new_notes.len());
+                for (offset, (cm, enc)) in batch.new_notes.iter().enumerate() {
+                    appended_active_notes.push(ShieldedNoteRecord {
+                        leaf_index: start_leaf + offset as u64,
+                        commitment: *cm,
+                        encrypted_note: enc.clone(),
+                    });
+                }
             }
             let reused_note_root = batch.precomputed_transition.as_ref().and_then(|pt| {
                 if pt.base_note_root == base_tree.root()
@@ -2586,7 +2374,7 @@ impl MemoryStateInner {
         batch: &StateWriteBatch,
         retain_historical_in_ram: bool,
     ) -> AppliedBatchOutput {
-        self.apply_batch_incremental_with_base(batch, retain_historical_in_ram, None, None)
+        self.apply_batch_incremental_with_base(batch, retain_historical_in_ram, None, None, true)
     }
 
     /// Validates every field of `snapshot` into an isolated `MemoryStateInner` BEFORE any swap (`[P0-04]`).
@@ -3583,6 +3371,7 @@ impl StateProvider for MemoryStateProvider {
             false,
             if will_rollover { None } else { Some(&guard.note_tree) },
             Some(&guard.nullifiers),
+            false,
         );
         Ok(out.roots)
     }
@@ -3645,6 +3434,7 @@ impl StateProvider for MemoryStateProvider {
             false,
             if will_rollover { None } else { Some(&guard.note_tree) },
             Some(&guard.nullifiers),
+            false,
         );
         if !will_rollover && (batch.nullifiers.len() >= 16 || batch.new_notes.len() >= 16) {
             batch.precomputed_transition = Some(PrecomputedStateTransition {
@@ -3741,13 +3531,18 @@ impl StateProvider for MemoryStateProvider {
                     false,
                     None,
                     Some(&guard.nullifiers),
+                    false,
                 );
+                for nf in &anc.nullifiers {
+                    cloned.nullifiers.insert(*nf);
+                }
             }
             let out = cloned.apply_batch_incremental_with_base(
                 batch,
                 false,
                 None,
                 Some(&guard.nullifiers),
+                false,
             );
             return Ok(out.roots);
         }
@@ -3758,6 +3553,7 @@ impl StateProvider for MemoryStateProvider {
                 false,
                 Some(&guard.note_tree),
                 Some(&guard.nullifiers),
+                false,
             );
             for nf in &anc.nullifiers {
                 cloned.nullifiers.insert(*nf);
@@ -3769,6 +3565,7 @@ impl StateProvider for MemoryStateProvider {
             false,
             Some(&guard.note_tree),
             Some(&guard.nullifiers),
+            false,
         );
 
         let mut all_cms: Vec<[u8; 32]> = Vec::with_capacity(total_new_notes as usize);
@@ -5245,23 +5042,16 @@ impl SqliteStateProvider {
     ) -> Result<Self> {
         let use_wal = std::env::var("FORT_SQLITE_WAL").ok().as_deref() == Some("1");
         if use_wal {
-            let sync_mode = match std::env::var("FORT_SQLITE_WAL_SYNC")
-                .ok()
-                .as_deref()
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("normal") => "NORMAL",
-                _ => "FULL",
-            };
-            conn.execute_batch(&format!(
+            // `[M-03]` Always enforce `synchronous = FULL` for crash-safe durability of BFT signer
+            // watermarks, locks, and finalized state across sudden host power loss.
+            conn.execute_batch(
                 "PRAGMA journal_mode = WAL;\n\
-                 PRAGMA synchronous = {sync_mode};\n\
+                 PRAGMA synchronous = FULL;\n\
                  PRAGMA busy_timeout = 10000;\n\
                  PRAGMA cache_size = -131072;\n\
                  PRAGMA temp_store = MEMORY;\n\
                  PRAGMA wal_autocheckpoint = 10000;"
-            ))?;
+            )?;
         } else {
             conn.execute_batch(
                 "PRAGMA journal_mode = DELETE;\n\
@@ -7436,6 +7226,7 @@ impl StateProvider for SqliteStateProvider {
                     Some(&guard.note_tree)
                 },
                 Some(&guard.nullifiers),
+                true,
             );
             let note_root_history_changed = staged.note_root_history != guard.note_root_history;
             (will_rollover, staged, applied, note_root_history_changed)

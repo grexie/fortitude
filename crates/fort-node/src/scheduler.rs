@@ -560,23 +560,13 @@ pub fn parallel_pre_verify_with_seals(
 ) -> Vec<PreVerifyOutcome> {
     let verifier = StarkShieldedEngine;
     let gas_cap = max_tx_gas.min(MAX_TX_GAS).max(1);
-    // Precompute each transaction's ordinal among shielded transactions so the parallel loop
-    // knows deterministically which leading shielded txs are covered by cold-verified `KoalaBatchSeal`s.
-    let mut shielded_ordinals: Vec<Option<usize>> = Vec::with_capacity(txs.len());
-    let mut s_ord = 0usize;
-    for env in txs {
-        if matches!(env.body.kind, TxKind::Shielded(_)) {
-            shielded_ordinals.push(Some(s_ord));
-            s_ord += 1;
-        } else {
-            shielded_ordinals.push(None);
-        }
-    }
+    // `[CRIT-01]` Batch-sealed shielded txs MUST occupy the contiguous prefix `0..batch_sealed_shielded_count`.
+    // Stripped-witness exemption is strictly bound to `tx_idx < batch_sealed_shielded_count`.
     txs.par_iter()
         .enumerate()
         .map(|(tx_idx, env)| {
-            let is_covered_by_batch_seal = shielded_ordinals[tx_idx]
-                .map_or(false, |ord| ord < batch_sealed_shielded_count);
+            let is_covered_by_batch_seal = tx_idx < batch_sealed_shielded_count
+                && matches!(env.body.kind, TxKind::Shielded(_));
             if env.body.chain_id != expected_chain_id {
                 return PreVerifyOutcome {
                     valid: false,
