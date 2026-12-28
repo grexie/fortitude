@@ -80,8 +80,16 @@ def http_json(
     if headers:
         for k, v in headers.items():
             req.add_header(k, v)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code} {method} {url}: {err_body}") from e
 
 
 def get_controller_cidr() -> str:
@@ -455,8 +463,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             actual_files = 0
             for i in range(start_b, start_b + cnt):
                 src = f"/data/batches/batch_{i:04d}.bin"
+                dst = f"{sub_dir}/batch_{i:04d}.bin"
                 if os.path.exists(src):
-                    os.symlink(src, f"{sub_dir}/batch_{i:04d}.bin")
+                    try:
+                        os.link(src, dst)
+                    except OSError:
+                        shutil.copy2(src, dst)
                     actual_files += 1
             with LOCK:
                 STATE["submitted_txs"] += actual_files * BATCH_SIZE
@@ -467,9 +479,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "--rpcs", rpcs,
                 "--dir", sub_dir,
                 "--target-tps", str(target_tps),
-                f"--track-finality={'true' if track else 'false'}",
                 "--finality-timeout-secs", "90",
             ]
+            if track:
+                cmd.append("--track-finality")
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
             if res.returncode != 0:
                 self._send(500, {"error": (res.stderr or res.stdout)[-1500:]})
@@ -598,7 +611,12 @@ def teardown_chaos3(run_id: str) -> dict:
     terminated: Dict[str, List[str]] = {}
     sgs_deleted: List[str] = []
     errors: List[str] = []
-    # Remove EventBridge watchdog schedule if installed
+    # Remove EventBridge watchdog rule/schedule if installed
+    try:
+        paw.aws(["events", "remove-targets", "--rule", f"fort-chaos2-reap-{run_id}", "--ids", "reaper"], region=paw.BOT_REGION)
+        paw.aws(["events", "delete-rule", "--name", f"fort-chaos2-reap-{run_id}"], region=paw.BOT_REGION)
+    except Exception:
+        pass
     try:
         paw.aws(["scheduler", "delete-schedule", "--name", f"fort-chaos2-reap-{run_id}"], region=paw.BOT_REGION)
     except Exception:
