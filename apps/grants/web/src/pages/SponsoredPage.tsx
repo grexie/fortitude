@@ -53,7 +53,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div className="max-w-2xl">
-          <div className="mb-1.5 flex flex-wrap items-center gap-2">
+          <div className="mb-2 flex flex-col items-start gap-1.5">
             <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-white">
               DAO-Approved Smart Contract Sponsorship Registry
             </h1>
