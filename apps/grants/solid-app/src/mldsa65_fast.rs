@@ -775,3 +775,205 @@ impl FastSigner {
         Ok(None)
     }
 }
+
+#[inline(always)]
+fn use_hint_gamma2(h: u8, r: i32) -> i32 {
+    let (r1, r0) = decompose_gamma2(r);
+    if h == 0 {
+        return r1;
+    }
+    if r0 > 0 {
+        (r1 + 1) & 15
+    } else {
+        (r1 + 15) & 15
+    }
+}
+
+fn unpack_t1(pk_t1: &[u8]) -> [[i32; 256]; K] {
+    let mut t1 = [[0i32; 256]; K];
+    for k in 0..K {
+        let src = &pk_t1[k * 320..(k + 1) * 320];
+        let p = &mut t1[k];
+        for i in 0..64 {
+            let b0 = src[5 * i] as i32;
+            let b1 = src[5 * i + 1] as i32;
+            let b2 = src[5 * i + 2] as i32;
+            let b3 = src[5 * i + 3] as i32;
+            let b4 = src[5 * i + 4] as i32;
+            p[4 * i] = b0 | ((b1 & 0x03) << 8);
+            p[4 * i + 1] = (b1 >> 2) | ((b2 & 0x0f) << 6);
+            p[4 * i + 2] = (b2 >> 4) | ((b3 & 0x3f) << 4);
+            p[4 * i + 3] = (b3 >> 6) | (b4 << 2);
+        }
+    }
+    t1
+}
+
+fn unpack_z(sig_z: &[u8]) -> [[i32; 256]; L] {
+    let mut z = [[0i32; 256]; L];
+    for l in 0..L {
+        let src = &sig_z[l * 640..(l + 1) * 640];
+        let p = &mut z[l];
+        for i in 0..128 {
+            let off = i * 5;
+            let b0 = src[off] as i32;
+            let b1 = src[off + 1] as i32;
+            let b2 = src[off + 2] as i32;
+            let b3 = src[off + 3] as i32;
+            let b4 = src[off + 4] as i32;
+            let t0 = b0 | (b1 << 8) | ((b2 & 0x0f) << 16);
+            let t1 = (b2 >> 4) | (b3 << 4) | (b4 << 12);
+            p[2 * i] = GAMMA1 - t0;
+            p[2 * i + 1] = GAMMA1 - t1;
+        }
+    }
+    z
+}
+
+fn unpack_hints(hints: &[u8]) -> Option<[[u8; 256]; K]> {
+    if hints.len() != OMEGA + K {
+        return None;
+    }
+    let mut h = [[0u8; 256]; K];
+    let mut k_idx = 0usize;
+    for k in 0..K {
+        let end = hints[OMEGA + k] as usize;
+        if end < k_idx || end > OMEGA {
+            return None;
+        }
+        for j in k_idx..end {
+            if j > k_idx && hints[j] <= hints[j - 1] {
+                return None;
+            }
+            h[k][hints[j] as usize] = 1;
+        }
+        k_idx = end;
+    }
+    for &pad in &hints[k_idx..OMEGA] {
+        if pad != 0 {
+            return None;
+        }
+    }
+    Some(h)
+}
+
+/// FIPS 204 `ML-DSA-65.Verify` (Algorithm 3 + Algorithm 8) with context string `ctx`.
+pub fn verify_mldsa65(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+    if pk.len() != PK_LEN || sig.len() != SIG_LEN || ctx.len() > 255 {
+        return false;
+    }
+
+    let mut rho = [0u8; 32];
+    rho.copy_from_slice(&pk[0..32]);
+    let t1 = unpack_t1(&pk[32..]);
+
+    let mut c_tilde = [0u8; LAMBDA_DIV4];
+    c_tilde.copy_from_slice(&sig[0..LAMBDA_DIV4]);
+    let z = unpack_z(&sig[LAMBDA_DIV4..LAMBDA_DIV4 + L * 640]);
+    for l in 0..L {
+        if !check_norm_poly(&z[l], GAMMA1 - BETA) {
+            return false;
+        }
+    }
+    let Some(h) = unpack_hints(&sig[LAMBDA_DIV4 + L * 640..]) else {
+        return false;
+    };
+
+    // tr = SHAKE256(pk, 64)
+    let mut sh_tr = Shake::new_256();
+    sh_tr.absorb(pk);
+    sh_tr.finalize();
+    let mut tr = [0u8; 64];
+    sh_tr.squeeze(&mut tr);
+
+    // mu = SHAKE256(tr || 0x00 || len(ctx) || ctx || msg, 64)
+    let mut sh_mu = Shake::new_256();
+    sh_mu.absorb(&tr);
+    sh_mu.absorb(&[0u8, ctx.len() as u8]);
+    sh_mu.absorb(ctx);
+    sh_mu.absorb(msg);
+    sh_mu.finalize();
+    let mut mu = [0u8; 64];
+    sh_mu.squeeze(&mut mu);
+
+    let mut c_hat = sample_in_ball(&c_tilde);
+    ntt_inplace(&mut c_hat);
+
+    let a_mat = PublicAMatrix::expand(&rho);
+
+    let mut z_hat = z;
+    for l in 0..L {
+        ntt_inplace(&mut z_hat[l]);
+    }
+
+    let mut w1_prime = [0u8; K * 128];
+    for k in 0..K {
+        let mut acc = [0i32; 256];
+        for l in 0..L {
+            let row = &a_mat.a_hat_mont[k][l];
+            let zl = &z_hat[l];
+            for ((dst, &r), &zv) in acc.iter_mut().zip(row.iter()).zip(zl.iter()) {
+                *dst += mont_reduce((r as i64) * (zv as i64));
+            }
+        }
+        let mut t1_2d = [0i32; 256];
+        for n in 0..256 {
+            t1_2d[n] = t1[k][n] << D;
+        }
+        ntt_inplace(&mut t1_2d);
+        for n in 0..256 {
+            let t1_mont = to_mont_elem(t1_2d[n]);
+            acc[n] -= mont_reduce((t1_mont as i64) * (c_hat[n] as i64));
+        }
+        inv_ntt_inplace(&mut acc);
+
+        let dst = &mut w1_prime[k * 128..(k + 1) * 128];
+        for (i, out_b) in dst.iter_mut().enumerate() {
+            let w0 = use_hint_gamma2(h[k][2 * i], acc[2 * i]);
+            let w1 = use_hint_gamma2(h[k][2 * i + 1], acc[2 * i + 1]);
+            *out_b = (w0 as u8) | ((w1 as u8) << 4);
+        }
+    }
+
+    let mut sh_c = Shake::new_256();
+    sh_c.absorb(&mu);
+    sh_c.absorb(&w1_prime);
+    sh_c.finalize();
+    let mut c_tilde_prime = [0u8; LAMBDA_DIV4];
+    sh_c.squeeze(&mut c_tilde_prime);
+
+    let mut diff = 0u8;
+    for i in 0..LAMBDA_DIV4 {
+        diff |= c_tilde[i] ^ c_tilde_prime[i];
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_signer_and_verify_mldsa65_roundtrip() {
+        let seed = [0x42u8; 32];
+        let rho = derive_rho_from_seed(&seed);
+        let a_mat = PublicAMatrix::expand(&rho);
+        let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
+        let msg = b"fort:msg:v1:Fortitude Grants DAO discussion sign-in test";
+        let ctx = b"fort:sig:v1";
+        let sig = signer
+            .sign_bounded(&a_mat, msg, ctx, &[0u8; 32], 0, 64)
+            .expect("sign ok")
+            .expect("signature found");
+
+        assert!(verify_mldsa65(&signer.pk, msg, ctx, &sig));
+        // Wrong message must fail
+        assert!(!verify_mldsa65(&signer.pk, b"fort:msg:v1:tampered", ctx, &sig));
+        // Wrong context must fail
+        assert!(!verify_mldsa65(&signer.pk, msg, b"wrong:ctx", &sig));
+        // Tampered signature byte must fail
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 1;
+        assert!(!verify_mldsa65(&signer.pk, msg, ctx, &bad_sig));
+    }
+}

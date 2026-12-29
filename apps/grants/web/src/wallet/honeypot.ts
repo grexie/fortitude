@@ -32,6 +32,7 @@ export interface HoneypotSession {
   methods: string[];
   accounts: string[]; // e.g. ["fortitude:4314:fort1..."]
   fortAddress: string; // fort1...
+  publicKeyHex?: string; // 1952-byte ML-DSA-65 public key hex (for off-chain discussion sign-in)
   shieldedDisplayId?: string;
   contractTags?: Record<string, string>; // fort1... contract -> 0x<64-hex tag32>
   chainId: number;
@@ -339,6 +340,11 @@ export class HoneypotGrantsWallet {
               /^fort1[a-z0-9]{58}$/.test(fortMeta.shieldedDisplayId)
                 ? fortMeta.shieldedDisplayId
                 : undefined;
+            const publicKeyHex =
+              typeof fortMeta?.publicKeyHex === "string" &&
+              /^(?:0x)?[a-f0-9]{3904}$/i.test(fortMeta.publicKeyHex)
+                ? fortMeta.publicKeyHex.toLowerCase().replace(/^0x/, "")
+                : undefined;
             const contractTags: Record<string, string> = {};
             if (fortMeta?.contractTags && typeof fortMeta.contractTags === "object") {
               for (const [k, v] of Object.entries(
@@ -362,6 +368,7 @@ export class HoneypotGrantsWallet {
               methods: Array.isArray(dec.methods) ? (dec.methods as string[]) : [...GRANTS_WC_METHODS],
               accounts,
               fortAddress,
+              ...(publicKeyHex ? { publicKeyHex } : {}),
               ...(shieldedDisplayId ? { shieldedDisplayId } : {}),
               ...(Object.keys(contractTags).length > 0 ? { contractTags } : {}),
               chainId,
@@ -452,6 +459,56 @@ export class HoneypotGrantsWallet {
       await new Promise((r) => setTimeout(r, 500));
     }
     throw new Error("Timed out waiting for transaction confirmation in Honeypot.");
+  }
+
+  /**
+   * Requests an off-chain domain-separated ML-DSA-65 message signature (`fort_signMessage`)
+   * from Honeypot Wallet (0 gas, never touches funds).
+   */
+  async signMessage(chainId: number, message: string): Promise<string> {
+    if (!this.session) {
+      throw new Error("Connect your Honeypot wallet first.");
+    }
+    const reqId = csprngId("msg");
+    const caipChain = `fortitude:${chainId}`;
+    await this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
+      type: "wc_session_request",
+      id: reqId,
+      chainId: caipChain,
+      method: "fort_signMessage",
+      params: [message, this.session.fortAddress],
+      ts: Date.now(),
+    });
+
+    try {
+      this.walletWindow?.focus();
+    } catch {}
+
+    const deadline = Date.now() + 180_000;
+    while (Date.now() < deadline) {
+      const msgs = await this.poll(this.session.sessionTopic, this.session.sessionKeyHex);
+      for (const m of msgs) {
+        if (m.sender === this.selfId) continue;
+        try {
+          const dec = await e2eDecrypt<Record<string, unknown>>(
+            this.session.sessionKeyHex,
+            m.ciphertext,
+            `${this.session.sessionTopic}:${m.sender}`
+          );
+          if (!isFreshTs(dec.ts)) continue;
+          if (dec.type === "wc_session_response" && dec.id === reqId) {
+            if (m.sk) void this.ack(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk]);
+            const errObj = dec.error as { message?: string } | undefined;
+            if (errObj) throw new Error(errObj.message || "Signature rejected in Honeypot");
+            return String(dec.result ?? "");
+          }
+        } catch (err) {
+          if (err instanceof Error && !err.message.includes("envelope")) throw err;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    throw new Error("Timed out waiting for message signature in Honeypot.");
   }
 
   disconnect(): void {

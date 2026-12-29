@@ -10,6 +10,7 @@
 //! - Enforces per-IP hourly rate limits in `solid:db` and generates collision-free 52-bit
 //!   JS-safe `sponsor_nonce` values across stateless auto-scaling Solid Hosted replicas.
 
+use crate::db;
 use crate::http_client;
 use crate::mldsa65_fast::{derive_rho_from_seed, FastSigner, PublicAMatrix};
 use bech32::{Bech32m, Hrp};
@@ -18,13 +19,6 @@ use sha3::{Digest, Sha3_256};
 use wasi::clocks::wall_clock;
 use wasi::random::random as wasi_random;
 use zeroize::Zeroizing;
-
-wit_bindgen::generate!({
-    path: "wit/db.wit",
-    world: "db-host",
-});
-
-use solid::db::store as db;
 
 pub const DEFAULT_DAO_CONTRACT_4314: &str =
     "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";

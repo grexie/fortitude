@@ -422,6 +422,7 @@ export const App: React.FC = () => {
                 walletSession={walletSession}
                 myCallerTag={myCallerTag}
                 myParticipant={myParticipant}
+                onConnectWallet={handleConnectWallet}
                 onExecuteTx={handleExecuteTx}
               />
             }

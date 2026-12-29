@@ -9,10 +9,18 @@
 //!    All registration, grant proposals, reputation votes, and shielded claims are signed
 //!    directly by users inside Honeypot (`https://honeypot.grexie.com`).
 
+mod comments;
 mod http_client;
 mod mcp;
 mod mldsa65_fast;
 mod sponsor;
+
+wit_bindgen::generate!({
+    path: "wit/db.wit",
+    world: "db-host",
+});
+
+pub(crate) use solid::db::store as db;
 
 use serde_json::{json, Value};
 use wasi::http::types::{
@@ -245,6 +253,72 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 false,
                 cors_origin,
             );
+            return;
+        }
+
+        // Off-chain DynamoDB proposal discussion (comments, replies, likes) & community thumbs up/down
+        if path.starts_with("/api/comments") || path == "/api/proposals/react" {
+            let auth_hdr = request
+                .headers()
+                .get(&"authorization".to_string())
+                .first()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(|s| s.trim().to_string());
+            let (st, val) = match (method, path) {
+                (Method::Post, "/api/comments/auth/challenge") => {
+                    match read_incoming_body(&request, 16 * 1024) {
+                        Ok(b) => comments::handle_auth_challenge(&b),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Post, "/api/comments/auth/verify") => {
+                    match read_incoming_body(&request, 64 * 1024) {
+                        Ok(b) => comments::handle_auth_verify(&b),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Get, "/api/comments/auth/me") => {
+                    comments::handle_auth_me(auth_hdr.as_deref())
+                }
+                (Method::Get, "/api/comments/summary") => {
+                    let chain_id = resolve_chain_id(query);
+                    let ids = parse_query_param(query, "ids").unwrap_or("");
+                    comments::handle_summary(chain_id, ids, auth_hdr.as_deref())
+                }
+                (Method::Get, "/api/comments") => {
+                    let chain_id = resolve_chain_id(query);
+                    let pid = parse_query_param(query, "proposal_id")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    comments::handle_list_comments(chain_id, pid, auth_hdr.as_deref())
+                }
+                (Method::Post, "/api/comments") => {
+                    match read_incoming_body(&request, 32 * 1024) {
+                        Ok(b) => comments::handle_create_comment(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Post, "/api/comments/delete") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_delete_comment(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Post, "/api/comments/like") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_toggle_comment_like(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Post, "/api/proposals/react") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_proposal_react(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                _ => (405, json!({ "error": "method not allowed" })),
+            };
+            send_json(response_out, st, "no-store", &val, false);
             return;
         }
 

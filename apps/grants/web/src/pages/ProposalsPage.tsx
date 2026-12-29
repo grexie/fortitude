@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
@@ -8,12 +8,24 @@ import {
   Clock,
   ExternalLink,
   FilePlus2,
+  MessageCircle,
   ShieldAlert,
   ThumbsDown,
   ThumbsUp,
   Wallet,
   X,
 } from "lucide-react";
+import {
+  clearDiscussionToken,
+  ensureDiscussionSession,
+  fetchProposalDiscussion,
+  fetchProposalsDiscussionSummary,
+  getSavedDiscussionToken,
+  reactToProposal,
+  type ProposalComment,
+  type ProposalDiscussionSummary,
+  type ProposalSentiment,
+} from "../api/commentsApi";
 import {
   DAO_POOLS,
   NETWORKS,
@@ -29,6 +41,7 @@ import {
   encodeSimpleProposalActionCalldata,
   isGrantAuthorityCaller,
 } from "../api/daoClient";
+import { CommentsFeed } from "../components/CommentsFeed";
 import { PoolBadge, StatusPill } from "../components/StatusPill";
 import { VestingChart } from "../components/VestingChart";
 import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
@@ -38,6 +51,7 @@ interface ProposalsPageProps {
   walletSession: HoneypotSession | null;
   myCallerTag: string | null;
   myParticipant: ParticipantRecord | null;
+  onConnectWallet: () => void;
   onExecuteTx: (label: string, dataHex: string, valueWei?: bigint) => Promise<string | null>;
 }
 
@@ -46,6 +60,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   walletSession,
   myCallerTag,
   myParticipant,
+  onConnectWallet,
   onExecuteTx,
 }) => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -65,6 +80,26 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   const [revokeTarget, setRevokeTarget] = useState<GrantProposal | null>(null);
   const [revokeAsFraud, setRevokeAsFraud] = useState<boolean>(false);
 
+  // Off-chain DynamoDB discussion & open community thumbs up/down sentiment
+  const [discussionToken, setDiscussionToken] = useState<string | null>(() =>
+    getSavedDiscussionToken(walletSession?.fortAddress)
+  );
+  const [comments, setComments] = useState<ProposalComment[]>([]);
+  const [sentiment, setSentiment] = useState<ProposalSentiment>({
+    up: 0,
+    down: 0,
+    score: 0,
+    my_reaction: 0,
+  });
+  const [discussionLoading, setDiscussionLoading] = useState(false);
+  const [reactBusy, setReactBusy] = useState(false);
+  const [reactError, setReactError] = useState<string | null>(null);
+  const [summaries, setSummaries] = useState<Record<number, ProposalDiscussionSummary>>({});
+
+  useEffect(() => {
+    setDiscussionToken(getSavedDiscussionToken(walletSession?.fortAddress));
+  }, [walletSession?.fortAddress]);
+
   const filtered = useMemo(() => {
     const q = textQuery.trim().toLowerCase();
     return snapshot.proposals.filter((p) => {
@@ -81,6 +116,123 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   const selectedId = Number(searchParams.get("id") || filtered[0]?.id || 0);
   const selected: GrantProposal | undefined =
     snapshot.proposals.find((p) => p.id === selectedId) ?? filtered[0];
+
+  const proposalIdsKey = useMemo(
+    () => snapshot.proposals.map((p) => p.id).join(","),
+    [snapshot.proposals]
+  );
+
+  // Load lightweight off-chain comment counts & sentiment scores for the directory
+  useEffect(() => {
+    let active = true;
+    const ids = proposalIdsKey
+      ? proposalIdsKey
+          .split(",")
+          .map((s) => Number(s))
+          .filter((n) => Number.isFinite(n) && n > 0)
+      : [];
+    if (ids.length === 0) {
+      setSummaries({});
+      return;
+    }
+    void fetchProposalsDiscussionSummary(snapshot.chainId, ids, discussionToken)
+      .then((res) => {
+        if (active) setSummaries(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [snapshot.chainId, proposalIdsKey, discussionToken]);
+
+  // Load full comments + sentiment for the currently selected proposal
+  useEffect(() => {
+    let active = true;
+    if (!selected) {
+      setComments([]);
+      setSentiment({ up: 0, down: 0, score: 0, my_reaction: 0 });
+      return;
+    }
+    setReactError(null);
+    setDiscussionLoading(true);
+    void fetchProposalDiscussion(snapshot.chainId, selected.id, discussionToken)
+      .then((data) => {
+        if (!active) return;
+        setComments(data.comments);
+        setSentiment(data.sentiment);
+        setSummaries((prev) => ({
+          ...prev,
+          [selected.id]: {
+            comment_count: data.comments.length,
+            ...data.sentiment,
+          },
+        }));
+      })
+      .catch(() => {
+        if (active) {
+          setComments([]);
+          setSentiment({ up: 0, down: 0, score: 0, my_reaction: 0 });
+        }
+      })
+      .finally(() => {
+        if (active) setDiscussionLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [snapshot.chainId, selected?.id, discussionToken]);
+
+  const handleProposalReact = async (dir: 1 | -1) => {
+    if (!selected) return;
+    if (!walletSession) {
+      onConnectWallet();
+      return;
+    }
+    setReactError(null);
+    setReactBusy(true);
+    try {
+      let token = await ensureDiscussionSession(walletSession, snapshot.chainId);
+      setDiscussionToken(token);
+      let next: ProposalSentiment;
+      try {
+        next = await reactToProposal({
+          token,
+          chainId: snapshot.chainId,
+          proposalId: selected.id,
+          reaction: dir,
+        });
+      } catch (err: any) {
+        if (err?.status === 401) {
+          clearDiscussionToken(walletSession.fortAddress);
+          token = await ensureDiscussionSession(walletSession, snapshot.chainId);
+          setDiscussionToken(token);
+          next = await reactToProposal({
+            token,
+            chainId: snapshot.chainId,
+            proposalId: selected.id,
+            reaction: dir,
+          });
+        } else {
+          throw err;
+        }
+      }
+      setSentiment(next);
+      setSummaries((prev) => ({
+        ...prev,
+        [selected.id]: {
+          comment_count: prev[selected.id]?.comment_count ?? comments.length,
+          ...next,
+        },
+      }));
+    } catch (e: unknown) {
+      setReactError(e instanceof Error ? e.message : "Could not save reaction.");
+    } finally {
+      setReactBusy(false);
+    }
+  };
+
+  const formatSignedScore = (score: number): string =>
+    score > 0 ? `+${score}` : String(score);
 
   const isAuthority = Boolean(
     walletSession &&
@@ -251,11 +403,51 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     <div className="mt-1.5 text-[13px] font-semibold text-[#111113] dark:text-white">
                       {p.title}
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-[12px] text-[#71717A] dark:text-[#8B949E]">
-                      <span>{p.applicantHandle || shortHex(p.applicant, 8, 6)}</span>
-                      <span className="font-mono font-medium text-[#111113] dark:text-[#EAECEF]">
-                        {formatFort(p.requestedAmount, 0)} FORT
+                    <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-[#71717A] dark:text-[#8B949E]">
+                      <span className="truncate">
+                        {p.applicantHandle || shortHex(p.applicant, 8, 6)}
                       </span>
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        {(() => {
+                          const sum = summaries[p.id];
+                          if (!sum) return null;
+                          return (
+                            <>
+                              {(sum.up > 0 || sum.down > 0) && (
+                                <span
+                                  className={`inline-flex items-center gap-0.5 font-mono text-[11px] font-semibold ${
+                                    sum.score > 0
+                                      ? "text-[#15803D] dark:text-[#56D39A]"
+                                      : sum.score < 0
+                                        ? "text-[#DC2626] dark:text-[#F87171]"
+                                        : "text-[#71717A] dark:text-[#8B949E]"
+                                  }`}
+                                  title={`Community sentiment: ${sum.up} up, ${sum.down} down`}
+                                >
+                                  {sum.score < 0 ? (
+                                    <ThumbsDown className="h-3 w-3" />
+                                  ) : (
+                                    <ThumbsUp className="h-3 w-3" />
+                                  )}
+                                  {formatSignedScore(sum.score)}
+                                </span>
+                              )}
+                              {sum.comment_count > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]"
+                                  title={`${sum.comment_count} comments`}
+                                >
+                                  <MessageCircle className="h-3 w-3" />
+                                  {sum.comment_count}
+                                </span>
+                              )}
+                            </>
+                          );
+                        })()}
+                        <span className="font-mono font-medium text-[#111113] dark:text-[#EAECEF]">
+                          {formatFort(p.requestedAmount, 0)} FORT
+                        </span>
+                      </div>
                     </div>
                   </button>
                 );
@@ -264,14 +456,15 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
           </div>
         </div>
 
-        {/* Right: Selected Proposal Inspector & Honeypot Actions */}
-        <div className="lg:col-span-7">
+        {/* Right: Selected Proposal Inspector, Sentiment, Actions & Discussion Feed */}
+        <div className="space-y-4 lg:col-span-7">
           {!selected ? (
             <div className="fs-card p-10 text-center text-[13px] text-[#71717A] dark:text-[#8B949E]">
               Select a grant proposal to inspect its per-grant vesting schedule, reputation tally,
               and Honeypot governance actions.
             </div>
           ) : (
+            <>
             <div className="fs-card overflow-hidden">
               <div className="fs-card-header">
                 <div className="flex flex-wrap items-center gap-2">
@@ -315,6 +508,79 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                       SHA3: {shortHex(selected.specHash, 10, 6)}
                     </span>
                   </div>
+
+                  {/* Open Off-Chain Community Sentiment Bar (Thumbs Up / Down + Aggregate Score) */}
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] px-3 py-2 dark:border-[#20242C] dark:bg-[#12141A]">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                        Community Signal
+                      </span>
+                      <span
+                        className={`inline-flex items-center rounded-full px-2 py-0.5 font-mono text-[12px] font-bold tabular-nums ${
+                          sentiment.score > 0
+                            ? "bg-[#DCFCE7] text-[#15803D] dark:bg-[#123322] dark:text-[#6EE7B7]"
+                            : sentiment.score < 0
+                              ? "bg-[#FEE2E2] text-[#B91C1C] dark:bg-[#3A161A] dark:text-[#FCA5A5]"
+                              : "bg-[#EAEAE6] text-[#52525B] dark:bg-[#1F232C] dark:text-[#A1A1AA]"
+                        }`}
+                        title={`Net community score (${sentiment.up} likes − ${sentiment.down} dislikes)`}
+                      >
+                        {formatSignedScore(sentiment.score)}
+                      </span>
+                      <span className="hidden text-[11px] text-[#71717A] sm:inline dark:text-[#8B949E]">
+                        Open to everyone · Off-chain
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={reactBusy}
+                        onClick={() => void handleProposalReact(1)}
+                        title={
+                          walletSession
+                            ? "Thumbs up this proposal (off-chain, no reputation required)"
+                            : "Connect Honeypot wallet to like this proposal"
+                        }
+                        className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-semibold transition-all active:scale-95 ${
+                          sentiment.my_reaction === 1
+                            ? "border-[#15803D] bg-[#15803D] text-white dark:border-[#22C55E] dark:bg-[#16A34A]"
+                            : "border-[#D4D4CE] bg-white text-[#27272A] hover:border-[#15803D] hover:text-[#15803D] dark:border-[#2E323D] dark:bg-[#171A21] dark:text-[#E4E4E7] dark:hover:border-[#34D399] dark:hover:text-[#6EE7B7]"
+                        }`}
+                      >
+                        <ThumbsUp
+                          className={`h-3.5 w-3.5 ${sentiment.my_reaction === 1 ? "fill-current" : ""}`}
+                        />
+                        <span className="font-mono tabular-nums">{sentiment.up}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={reactBusy}
+                        onClick={() => void handleProposalReact(-1)}
+                        title={
+                          walletSession
+                            ? "Thumbs down this proposal (off-chain, no reputation required)"
+                            : "Connect Honeypot wallet to dislike this proposal"
+                        }
+                        className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-semibold transition-all active:scale-95 ${
+                          sentiment.my_reaction === -1
+                            ? "border-[#DC2626] bg-[#DC2626] text-white dark:border-[#EF4444] dark:bg-[#DC2626]"
+                            : "border-[#D4D4CE] bg-white text-[#27272A] hover:border-[#DC2626] hover:text-[#DC2626] dark:border-[#2E323D] dark:bg-[#171A21] dark:text-[#E4E4E7] dark:hover:border-[#F87171] dark:hover:text-[#FCA5A5]"
+                        }`}
+                      >
+                        <ThumbsDown
+                          className={`h-3.5 w-3.5 ${sentiment.my_reaction === -1 ? "fill-current" : ""}`}
+                        />
+                        <span className="font-mono tabular-nums">{sentiment.down}</span>
+                      </button>
+                    </div>
+                  </div>
+                  {reactError && (
+                    <div className="mt-2 rounded-md border border-[#F5C2C7] bg-[#FEF2F2] px-3 py-1.5 text-[11.5px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
+                      {reactError}
+                    </div>
+                  )}
                 </div>
 
                 {/* Pool 4 Sponsorship Metadata */}
@@ -790,6 +1056,32 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                 </div>
               </div>
             </div>
+
+            <CommentsFeed
+              chainId={snapshot.chainId}
+              proposal={selected}
+              snapshot={snapshot}
+              comments={comments}
+              loading={discussionLoading}
+              walletSession={walletSession}
+              myParticipant={myParticipant}
+              onConnectWallet={onConnectWallet}
+              onCommentsChange={(next) => {
+                setComments(next);
+                setSummaries((prev) => ({
+                  ...prev,
+                  [selected.id]: {
+                    comment_count: next.length,
+                    up: prev[selected.id]?.up ?? sentiment.up,
+                    down: prev[selected.id]?.down ?? sentiment.down,
+                    score: prev[selected.id]?.score ?? sentiment.score,
+                    my_reaction: prev[selected.id]?.my_reaction ?? sentiment.my_reaction,
+                  },
+                }));
+              }}
+              onDiscussionAuthenticated={(tok) => setDiscussionToken(tok)}
+            />
+            </>
           )}
         </div>
       </div>
