@@ -342,21 +342,44 @@ fn status_name(status: u8) -> &'static str {
     }
 }
 
-fn parse_status_filter(val: &Value) -> Option<u8> {
-    if let Some(n) = val.as_u64() {
-        return if n >= 1 && n <= 7 { Some(n as u8) } else { None };
+fn parse_status_filter_strict(val: &Value) -> Result<Option<u8>, String> {
+    if val.is_null() {
+        return Ok(None);
     }
-    let s = val.as_str()?.trim().to_ascii_lowercase();
-    match s.as_str() {
-        "" | "all" | "0" => None,
-        "1" | "voting" | "open" => Some(1),
-        "2" | "queued" | "timelock" => Some(2),
-        "3" | "awarded" | "vesting" | "active" => Some(3),
-        "4" | "completed" => Some(4),
-        "5" | "rejected" => Some(5),
-        "6" | "vetoed" => Some(6),
-        "7" | "revoked" => Some(7),
-        _ => None,
+    if let Some(n) = val.as_u64() {
+        return match n {
+            0 => Ok(None),
+            1..=7 => Ok(Some(n as u8)),
+            _ => Err(format!(
+                "invalid `status` code {n} (expected all | voting | queued | awarded | completed | rejected | vetoed | revoked)"
+            )),
+        };
+    }
+    if let Some(s) = val.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "" | "all" | "0" => Ok(None),
+            "1" | "voting" | "open" => Ok(Some(1)),
+            "2" | "queued" | "timelock" => Ok(Some(2)),
+            "3" | "awarded" | "vesting" | "active" => Ok(Some(3)),
+            "4" | "completed" => Ok(Some(4)),
+            "5" | "rejected" => Ok(Some(5)),
+            "6" | "vetoed" => Ok(Some(6)),
+            "7" | "revoked" => Ok(Some(7)),
+            other => Err(format!(
+                "invalid `status` filter `{other}` (expected all | voting | queued | awarded | completed | rejected | vetoed | revoked)"
+            )),
+        };
+    }
+    Err("`status` must be a status name string or integer 1..=7".to_string())
+}
+
+fn parse_optional_nonneg_f64(args: &Value, field: &str) -> Result<Option<f64>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && n >= 0.0 => Ok(Some(n)),
+            _ => Err(format!("`{field}` must be a non-negative number")),
+        },
     }
 }
 
@@ -664,6 +687,12 @@ fn execute_tool(name: &str, args: &Value) -> Value {
             let total_vp = call_view(chain_id, &dao, &fip4_selector("totalActiveVotingPower()"))
                 .map(|b| Fip4Reader::new(&b).read_u128())
                 .unwrap_or(0);
+            let voting_period_ms = call_view(chain_id, &dao, &fip4_selector("votingPeriodMs()"))
+                .map(|b| Fip4Reader::new(&b).read_u64())
+                .unwrap_or(7 * DAY_MS);
+            let timelock_ms = call_view(chain_id, &dao, &fip4_selector("timelockMs()"))
+                .map(|b| Fip4Reader::new(&b).read_u64())
+                .unwrap_or(3 * DAY_MS);
             let quorum_bps = call_view(chain_id, &dao, &fip4_selector("quorumBps()"))
                 .map(|b| Fip4Reader::new(&b).read_u16())
                 .unwrap_or(1500);
@@ -703,6 +732,10 @@ fn execute_tool(name: &str, args: &Value) -> Value {
                 "proposal_count": prop_cnt,
                 "participant_count": part_cnt,
                 "total_active_voting_power": total_vp.to_string(),
+                "voting_period_ms": voting_period_ms,
+                "voting_period_days": voting_period_ms / DAY_MS,
+                "timelock_ms": timelock_ms,
+                "timelock_days": timelock_ms / DAY_MS,
                 "quorum_bps": quorum_bps,
                 "approval_bps": approval_bps,
                 "pools": pools,
@@ -734,28 +767,69 @@ fn execute_tool(name: &str, args: &Value) -> Value {
         }
 
         "grants_list_proposals" => {
-            let count = match call_view(chain_id, &dao, &fip4_selector("proposalCount()")) {
-                Ok(b) => Fip4Reader::new(&b).read_u64(),
-                Err(e) => return mcp_tool_err(format!("failed to read proposalCount(): {e}")),
+            let pool_filter: Option<u8> = match args.get("pool") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (1..=4).contains(&n) => Some(n as u8),
+                    _ => return mcp_tool_err("`pool` must be an integer between 1 and 4"),
+                },
             };
-            let pool_filter = args.get("pool").and_then(|v| v.as_u64()).map(|n| n as u8);
-            let status_filter = args.get("status").and_then(parse_status_filter);
-            let only_open = args
-                .get("only_open_for_voting")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let query = args
-                .get("query")
-                .or_else(|| args.get("search"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
-            let min_fort = args.get("min_fort").and_then(|v| v.as_f64());
-            let max_fort = args.get("max_fort").and_then(|v| v.as_f64());
-            let sort = args.get("sort").and_then(|v| v.as_str()).unwrap_or("newest");
+            let status_filter = match args.get("status") {
+                None => None,
+                Some(v) => match parse_status_filter_strict(v) {
+                    Ok(opt) => opt,
+                    Err(e) => return mcp_tool_err(e),
+                },
+            };
+            let only_open = match args.get("only_open_for_voting") {
+                None | Some(Value::Null) => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return mcp_tool_err("`only_open_for_voting` must be a boolean"),
+                },
+            };
+            let query = match args.get("query").or_else(|| args.get("search")) {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => {
+                        let t = s.trim().to_ascii_lowercase();
+                        if t.len() > 256 {
+                            return mcp_tool_err("`query` must be at most 256 characters");
+                        }
+                        if t.is_empty() { None } else { Some(t) }
+                    }
+                    None => return mcp_tool_err("`query` must be a string"),
+                },
+            };
+            let min_fort = match parse_optional_nonneg_f64(args, "min_fort") {
+                Ok(v) => v,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let max_fort = match parse_optional_nonneg_f64(args, "max_fort") {
+                Ok(v) => v,
+                Err(e) => return mcp_tool_err(e),
+            };
+            if let (Some(lo), Some(hi)) = (min_fort, max_fort) {
+                if lo > hi {
+                    return mcp_tool_err("`min_fort` cannot exceed `max_fort`");
+                }
+            }
+            let sort = match args.get("sort") {
+                None | Some(Value::Null) => "newest",
+                Some(v) => match v.as_str() {
+                    Some(s @ ("newest" | "oldest" | "highest_amount" | "most_votes")) => s,
+                    _ => return mcp_tool_err(
+                        "`sort` must be one of: newest | oldest | highest_amount | most_votes",
+                    ),
+                },
+            };
             let limit = match parse_bounded_u64(args, "limit", 1, 50, 25) {
                 Ok(n) => n as usize,
                 Err(e) => return mcp_tool_err(e),
+            };
+            let count = match call_view(chain_id, &dao, &fip4_selector("proposalCount()")) {
+                Ok(b) => Fip4Reader::new(&b).read_u64(),
+                Err(e) => return mcp_tool_err(format!("failed to read proposalCount(): {e}")),
             };
 
             let start_pid = count.saturating_sub(49).max(1);
@@ -998,13 +1072,25 @@ fn execute_tool(name: &str, args: &Value) -> Value {
                     .unwrap_or("5")
                     .to_string();
                 max_fee_wei = match parse_fort_to_wei(&max_fee_str) {
-                    Ok(v) => v,
+                    Ok(v) if v > 0 => v,
+                    Ok(_) => return mcp_tool_err("`max_fee_per_tx_fort` must be greater than zero"),
                     Err(e) => return mcp_tool_err(e),
                 };
                 max_epoch_wei = match parse_fort_to_wei(&max_epoch_str) {
-                    Ok(v) => v,
+                    Ok(v) if v > 0 => v,
+                    Ok(_) => return mcp_tool_err("`max_spend_per_epoch_fort` must be greater than zero"),
                     Err(e) => return mcp_tool_err(e),
                 };
+                if max_fee_wei > max_epoch_wei {
+                    return mcp_tool_err(
+                        "`max_fee_per_tx_fort` cannot exceed `max_spend_per_epoch_fort`",
+                    );
+                }
+                if max_epoch_wei > amount_wei {
+                    return mcp_tool_err(
+                        "`max_spend_per_epoch_fort` cannot exceed total `amount_fort` cap",
+                    );
+                }
             }
 
             let spec_hash = sha3_256(format!("{title}\n{spec_uri}").as_bytes());
@@ -1158,6 +1244,97 @@ pub fn mcp_info_json() -> Value {
     })
 }
 
+fn handle_single_jsonrpc(req: &Value) -> Option<Value> {
+    let Some(obj) = req.as_object() else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": "Invalid Request" }
+        }));
+    };
+    let Some(id) = obj.get("id").cloned() else {
+        return None;
+    };
+    let method = obj.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    let result = match method {
+        "initialize" => {
+            let req_ver = obj
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            let proto = match req_ver {
+                "2024-11-05" | "2025-03-26" | "2025-06-18" => req_ver,
+                _ => MCP_PROTOCOL_VERSION,
+            };
+            json!({
+                "protocolVersion": proto,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false }
+                },
+                "serverInfo": { "name": "fortitude-grants", "version": "1.0.0" },
+                "instructions": "Fortitude Grants DAO MCP Server (FIP-116). Read resource `grants://skill/SKILL.md` (also at https://grants.fortitude.grexie.com/skill/SKILL.md). Use `grants_list_proposals` with filters to scan proposals, `grants_create_proposal_link` to draft applications, and `grants_create_vote_link` to prepare votes. Always defer transaction signing & execution to the returned Grants / Honeypot Passkey deep link."
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools_list() }),
+        "resources/list" => json!({
+            "resources": [{
+                "uri": SKILL_RESOURCE_URI,
+                "name": "Fortitude Grants DAO Agent Skill (SKILL.md)",
+                "description": "Guide for drafting FIP-116 grant applications, scanning/filtering proposals, and deferring signing to Honeypot deep links.",
+                "mimeType": "text/markdown"
+            }]
+        }),
+        "resources/read" => {
+            let uri = obj
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("");
+            if uri != SKILL_RESOURCE_URI {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32002,
+                        "message": format!("Resource not found: {uri}")
+                    }
+                }));
+            }
+            json!({
+                "contents": [{
+                    "uri": SKILL_RESOURCE_URI,
+                    "mimeType": "text/markdown",
+                    "text": SKILL_MD
+                }]
+            })
+        }
+        "tools/call" => {
+            let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            execute_tool(tool_name, &tool_args)
+        }
+        _ => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }));
+        }
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    }))
+}
+
 pub fn handle_jsonrpc(req_bytes: &[u8]) -> (u16, Option<Vec<u8>>) {
     let parsed: Value = match serde_json::from_slice(req_bytes) {
         Ok(v) => v,
@@ -1175,92 +1352,47 @@ pub fn handle_jsonrpc(req_bytes: &[u8]) -> (u16, Option<Vec<u8>>) {
             );
         }
     };
-    let Some(id) = parsed.get("id").cloned() else {
-        return (202, None);
-    };
-    let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    if method.starts_with("notifications/") {
-        return (202, None);
-    }
-    let result = match method {
-        "initialize" => json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {
-                "tools": { "listChanged": false },
-                "resources": { "subscribe": false, "listChanged": false }
-            },
-            "serverInfo": { "name": "fortitude-grants", "version": "1.0.0" },
-            "instructions": "Fortitude Grants DAO MCP Server (FIP-116). Read resource `grants://skill/SKILL.md` (also at https://grants.fortitude.grexie.com/skill/SKILL.md). Use `grants_list_proposals` with filters to scan proposals, `grants_create_proposal_link` to draft applications, and `grants_create_vote_link` to prepare votes. Always defer transaction signing & execution to the returned Grants / Honeypot Passkey deep link."
-        }),
-        "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools_list() }),
-        "resources/list" => json!({
-            "resources": [{
-                "uri": SKILL_RESOURCE_URI,
-                "name": "Fortitude Grants DAO Agent Skill (SKILL.md)",
-                "description": "Guide for drafting FIP-116 grant applications, scanning/filtering proposals, and deferring signing to Honeypot deep links.",
-                "mimeType": "text/markdown"
-            }]
-        }),
-        "resources/read" => {
-            let uri = parsed
-                .get("params")
-                .and_then(|p| p.get("uri"))
-                .and_then(|u| u.as_str())
-                .unwrap_or("");
-            if uri != SKILL_RESOURCE_URI {
-                return (
-                    200,
-                    Some(
-                        serde_json::to_vec(&json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": -32002,
-                                "message": format!("Resource not found: {uri}")
-                            }
-                        }))
-                        .unwrap_or_else(|_| b"{}".to_vec()),
-                    ),
-                );
-            }
-            json!({
-                "contents": [{
-                    "uri": SKILL_RESOURCE_URI,
-                    "mimeType": "text/markdown",
-                    "text": SKILL_MD
-                }]
-            })
-        }
-        "tools/call" => {
-            let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            execute_tool(tool_name, &tool_args)
-        }
-        _ => {
+    if let Some(batch) = parsed.as_array() {
+        if batch.is_empty() {
             return (
-                200,
+                400,
                 Some(
                     serde_json::to_vec(&json!({
                         "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                        "id": null,
+                        "error": { "code": -32600, "message": "Invalid Request: empty JSON-RPC batch" }
                     }))
                     .unwrap_or_else(|_| b"{}".to_vec()),
                 ),
             );
         }
-    };
-    (
-        200,
-        Some(
-            serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            }))
-            .unwrap_or_else(|_| b"{}".to_vec()),
+        if batch.len() > 16 {
+            return (
+                400,
+                Some(
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32600, "message": "Batch size exceeds maximum of 16 requests" }
+                    }))
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+                ),
+            );
+        }
+        let responses: Vec<Value> = batch.iter().filter_map(handle_single_jsonrpc).collect();
+        if responses.is_empty() {
+            return (202, None);
+        }
+        return (
+            200,
+            Some(serde_json::to_vec(&responses).unwrap_or_else(|_| b"[]".to_vec())),
+        );
+    }
+    match handle_single_jsonrpc(&parsed) {
+        Some(resp) => (
+            200,
+            Some(serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec())),
         ),
-    )
+        None => (202, None),
+    }
 }

@@ -741,7 +741,7 @@ fn send_bytes_with_cors(
         );
         let _ = headers.set(
             &"access-control-allow-headers".to_string(),
-            &[b"Content-Type".to_vec()],
+            &[b"Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version".to_vec()],
         );
         let _ = headers.set(&"vary".to_string(), &[b"Origin".to_vec()]);
     }

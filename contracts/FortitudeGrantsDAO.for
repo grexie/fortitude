@@ -405,7 +405,7 @@ contract FortitudeGrantsDAO {
         require(isRegistered[applicant], "GrantsDAO: register first");
         require(!repFraudSlashed[applicant], "GrantsDAO: fraud slashed");
         require(poolId >= POOL_ECOSYSTEM && poolId <= POOL_SPONSORED, "GrantsDAO: bad poolId");
-        require(bytes(title).length > 0 && bytes(title).length <= 128, "GrantsDAO: bad title");
+        require(bytes(title).length > 0 && bytes(title).length <= 160, "GrantsDAO: bad title");
         require(requestedAmount > 0, "GrantsDAO: zero amount");
         require(upfrontBps <= MAX_UPFRONT_BPS, "GrantsDAO: upfront > 40%");
         require(milestoneCount >= 1 && milestoneCount <= MAX_MILESTONES, "GrantsDAO: milestones 1..12");
