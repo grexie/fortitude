@@ -156,10 +156,12 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
 
       {txResult && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-4 py-2.5 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#7CE0B0]">
-          <span className="flex items-center gap-2 font-medium">
-            <CheckCircle2 className="h-4 w-4" />
-            {txResult.label} submitted via Honeypot, Tx:{" "}
-            <code className="font-mono">{shortHex(txResult.hash, 12, 8)}</code>
+          <span className="flex items-start gap-2 font-medium leading-relaxed">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              {txResult.label} submitted via Honeypot, Tx:{" "}
+              <code className="font-mono">{shortHex(txResult.hash, 12, 8)}</code>
+            </span>
           </span>
           <div className="flex items-center gap-3">
             <a
@@ -505,19 +507,24 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                 {/* Honeypot Interactive Governance & Payout Actions */}
                 <div className="space-y-3 border-t border-[#E5E5E0] pt-3.5 dark:border-[#20242C]">
                   {!walletSession && (
-                    <div className="flex items-center gap-2 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] px-3 py-2 text-[12px] text-[#4B5563] dark:border-[#23272F] dark:bg-[#171A21] dark:text-[#9CA3AF]">
-                      <Wallet className="h-4 w-4 text-[#4E2A9E]" />
-                      Connect your <strong>Honeypot Wallet</strong> in the header to cast reputation
-                      votes, approve milestones, or claim shielded vested FORT payouts.
+                    <div className="flex items-start gap-2.5 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] px-3 py-2.5 text-[12px] leading-relaxed text-[#4B5563] dark:border-[#23272F] dark:bg-[#171A21] dark:text-[#9CA3AF]">
+                      <Wallet className="mt-0.5 h-4 w-4 shrink-0 text-[#4E2A9E]" />
+                      <span>
+                        Connect your <strong>Honeypot Wallet</strong> in the header to cast
+                        reputation votes, approve milestones, or claim shielded vested FORT payouts.
+                      </span>
                     </div>
                   )}
 
                   {walletSession && selected.status === 1 && !canVote && (
-                    <div className="flex items-center gap-2 rounded-lg border border-[#F5D08A] bg-[#FFFBEB] px-3 py-2 text-[12px] text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]">
-                      <AlertTriangle className="h-4 w-4 shrink-0" />
-                      Your connected Honeypot wallet currently has <strong>0 voting reputation</strong>.
-                      Register on the Reputation tab and request initial testnet reputation from Grexie
-                      (Initial Grant Authority) or operate verified storage sectors to vote.
+                    <div className="flex items-start gap-2.5 rounded-lg border border-[#F5D08A] bg-[#FFFBEB] px-3 py-2.5 text-[12px] leading-relaxed text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span>
+                        Your connected Honeypot wallet currently has{" "}
+                        <strong>0 voting reputation</strong>. Register on the Reputation tab and
+                        request initial testnet reputation from Grexie (Initial Grant Authority) or
+                        operate verified storage sectors to vote.
+                      </span>
                     </div>
                   )}
 

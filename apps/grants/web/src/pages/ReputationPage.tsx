@@ -167,10 +167,12 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
 
       {txResult && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-4 py-2.5 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#7CE0B0]">
-          <span className="flex items-center gap-2 font-medium">
-            <CheckCircle2 className="h-4 w-4" />
-            {txResult.label} submitted, Tx:{" "}
-            <code className="font-mono">{shortHex(txResult.hash, 12, 8)}</code>
+          <span className="flex items-start gap-2 font-medium leading-relaxed">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              {txResult.label} submitted, Tx:{" "}
+              <code className="font-mono">{shortHex(txResult.hash, 12, 8)}</code>
+            </span>
           </span>
           <a
             href={`${net.explorerUrl}/tx/${txResult.hash}`}
