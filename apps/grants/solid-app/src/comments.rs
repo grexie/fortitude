@@ -30,6 +30,7 @@ const FORT_MSG_DOMAIN_SEP: &[u8] = b"fort:msg:v1:";
 const FORT_SIG_CONTEXT: &[u8] = b"fort:sig:v1";
 
 const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000; // 5 minutes
+const MCP_AUTH_TTL_MS: u64 = 10 * 60 * 1000; // 10 minutes
 const SESSION_TTL_MS: u64 = 30 * 86_400 * 1000; // 30 days
 const MAX_COMMENT_CHARS: usize = 2000;
 const MAX_HANDLE_CHARS: usize = 32;
@@ -142,6 +143,13 @@ fn validate_comment_id(id: &str) -> bool {
         && id[4..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn validate_mcp_auth_id(id: &str) -> bool {
+    id.starts_with("gma_")
+        && id.len() >= 16
+        && id.len() <= 48
+        && id[4..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn normalize_stance(raw: Option<&str>) -> Result<&'static str, &'static str> {
     match raw.unwrap_or("comment").trim().to_ascii_lowercase().as_str() {
         "" | "comment" | "general" | "neutral" => Ok("comment"),
@@ -164,7 +172,7 @@ fn sanitize_handle(raw: Option<&str>) -> String {
         .to_string()
 }
 
-fn resolve_session_author_id(auth_header: Option<&str>) -> Option<String> {
+fn resolve_session_info(auth_header: Option<&str>) -> Option<(String, String)> {
     let hdr = auth_header?.trim();
     let tok = hdr
         .strip_prefix("Bearer ")
@@ -185,8 +193,13 @@ fn resolve_session_author_id(auth_header: Option<&str>) -> Option<String> {
         let _ = db::delete_item(TABLE_COMMENTS, &key);
         return None;
     }
+    let default_handle = doc
+        .get("default_handle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     if let Some(aid) = doc.get("author_id").and_then(|v| v.as_str()) {
-        return Some(aid.to_string());
+        return Some((aid.to_string(), default_handle));
     }
     // Scrub legacy session item containing `address` into pseudonymous `author_id`
     if let Some(legacy_addr) = doc.get("address").and_then(|v| v.as_str()) {
@@ -197,15 +210,20 @@ fn resolve_session_author_id(auth_header: Option<&str>) -> Option<String> {
             sk: None,
             attributes_json: json!({
                 "author_id": aid,
+                "default_handle": default_handle,
                 "created_at_ms": doc.get("created_at_ms").and_then(|v| v.as_u64()).unwrap_or_else(now_ms),
                 "expires_at_ms": exp,
             })
             .to_string(),
         };
         let _ = db::put_item(TABLE_COMMENTS, &scrubbed);
-        return Some(aid);
+        return Some((aid, default_handle));
     }
     None
+}
+
+fn resolve_session_author_id(auth_header: Option<&str>) -> Option<String> {
+    resolve_session_info(auth_header).map(|(aid, _)| aid)
 }
 
 fn check_rate_limit(author_id: &str, bucket: &str, max_count: u64) -> Result<(), &'static str> {
@@ -268,34 +286,31 @@ pub fn handle_auth_challenge(_body: &[u8]) -> (u16, Value) {
     )
 }
 
-/// `POST /api/comments/auth/verify` -> `{ nonce, public_key_hex, signature_hex }`
-/// Verifies ML-DSA-65 signature in RAM, derives a server-peppered unlinkable `usr_...` ID,
-/// and NEVER stores the user's `fort1...` address or public key.
-pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
-    let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        return (400, json!({ "error": "invalid JSON body" }));
-    };
+fn verify_challenge_and_mint_session(
+    val: &Value,
+    default_handle: &str,
+) -> Result<(String, String, u64), (u16, Value)> {
     let Some(nonce) = val
         .get("nonce")
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
-        return (400, json!({ "error": "invalid or missing `nonce`" }));
+        return Err((400, json!({ "error": "invalid or missing `nonce`" })));
     };
     let Some(pk_hex) = val.get("public_key_hex").and_then(|v| v.as_str()) else {
-        return (400, json!({ "error": "missing `public_key_hex`" }));
+        return Err((400, json!({ "error": "missing `public_key_hex`" })));
     };
     let Some(sig_hex) = val.get("signature_hex").and_then(|v| v.as_str()) else {
-        return (400, json!({ "error": "missing `signature_hex`" }));
+        return Err((400, json!({ "error": "missing `signature_hex`" })));
     };
     let pk_bytes = match decode_hex_bytes(pk_hex) {
         Ok(b) if b.len() == PK_LEN => b,
-        _ => return (400, json!({ "error": "invalid ML-DSA-65 public key (expected 1952 bytes)" })),
+        _ => return Err((400, json!({ "error": "invalid ML-DSA-65 public key (expected 1952 bytes)" }))),
     };
     let sig_bytes = match decode_hex_bytes(sig_hex) {
         Ok(b) if b.len() == SIG_LEN => b,
-        _ => return (400, json!({ "error": "invalid ML-DSA-65 signature (expected 3309 bytes)" })),
+        _ => return Err((400, json!({ "error": "invalid ML-DSA-65 signature (expected 3309 bytes)" }))),
     };
 
     let key = db::KeyValue {
@@ -303,17 +318,17 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
         sk: None,
     };
     let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) else {
-        return (400, json!({ "error": "challenge expired or already used" }));
+        return Err((400, json!({ "error": "challenge expired or already used" })));
     };
     // Single-use challenge: consume immediately
     let _ = db::delete_item(TABLE_COMMENTS, &key);
 
     let Ok(chal) = serde_json::from_str::<Value>(&item.attributes_json) else {
-        return (500, json!({ "error": "corrupt challenge record" }));
+        return Err((500, json!({ "error": "corrupt challenge record" })));
     };
     let exp = chal.get("expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
     if now_ms() > exp {
-        return (400, json!({ "error": "challenge expired — please sign in again" }));
+        return Err((400, json!({ "error": "challenge expired — please sign in again" })));
     }
     let message = chal.get("message").and_then(|v| v.as_str()).unwrap_or("");
     let mut framed_msg = Vec::with_capacity(FORT_MSG_DOMAIN_SEP.len() + message.len());
@@ -321,19 +336,19 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
     framed_msg.extend_from_slice(message.as_bytes());
 
     if !verify_mldsa65(&pk_bytes, &framed_msg, FORT_SIG_CONTEXT, &sig_bytes) {
-        return (403, json!({ "error": "ML-DSA-65 wallet signature verification failed" }));
+        return Err((403, json!({ "error": "ML-DSA-65 wallet signature verification failed" })));
     }
 
     let pepper = match get_or_init_pepper() {
         Ok(p) => p,
-        Err(e) => return (500, json!({ "error": e })),
+        Err(e) => return Err((500, json!({ "error": e }))),
     };
     let addr_bytes = derive_fort_address_bytes(&pk_bytes);
     let author_id = derive_author_id(&pepper, &addr_bytes);
 
     let raw_tok_hex = match random_hex(24) {
         Ok(h) => h,
-        Err(e) => return (500, json!({ "error": e })),
+        Err(e) => return Err((500, json!({ "error": e }))),
     };
     let raw_tok = format!("gc_{raw_tok_hex}");
     let tok_hash = hex::encode(sha3_256(raw_tok.as_bytes()));
@@ -344,31 +359,307 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
         sk: None,
         attributes_json: json!({
             "author_id": author_id,
+            "default_handle": default_handle,
             "created_at_ms": now_ms(),
             "expires_at_ms": sess_exp,
         })
         .to_string(),
     };
     if db::put_item(TABLE_COMMENTS, &sess_item).is_err() {
-        return (500, json!({ "error": "failed to save session" }));
+        return Err((500, json!({ "error": "failed to save session" })));
     }
+    Ok((raw_tok, author_id, sess_exp))
+}
 
+/// `POST /api/comments/auth/verify` -> `{ nonce, public_key_hex, signature_hex }`
+/// Verifies ML-DSA-65 signature in RAM, derives a server-peppered unlinkable `usr_...` ID,
+/// and NEVER stores the user's `fort1...` address or public key.
+pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid JSON body" }));
+    };
+    let default_handle = sanitize_handle(val.get("default_handle").and_then(|v| v.as_str()));
+    match verify_challenge_and_mint_session(&val, &default_handle) {
+        Ok((raw_tok, author_id, sess_exp)) => (
+            200,
+            json!({
+                "token": raw_tok,
+                "author_id": author_id,
+                "default_handle": default_handle,
+                "expires_at_ms": sess_exp,
+            }),
+        ),
+        Err(e) => e,
+    }
+}
+
+/// `GET /api/comments/auth/me`
+pub fn handle_auth_me(auth_header: Option<&str>) -> (u16, Value) {
+    match resolve_session_info(auth_header) {
+        Some((author_id, default_handle)) => (
+            200,
+            json!({
+                "authenticated": true,
+                "author_id": author_id,
+                "default_handle": default_handle,
+            }),
+        ),
+        None => (
+            200,
+            json!({
+                "authenticated": false,
+                "author_id": Value::Null,
+                "default_handle": Value::Null,
+            }),
+        ),
+    }
+}
+
+/// `POST /api/comments/auth/logout` (or MCP `grants_revoke_session`)
+pub fn handle_auth_revoke(auth_header: Option<&str>) -> (u16, Value) {
+    let Some(hdr) = auth_header.map(str::trim) else {
+        return (401, json!({ "error": "missing session token" }));
+    };
+    let Some(tok) = hdr
+        .strip_prefix("Bearer ")
+        .or_else(|| hdr.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| t.starts_with("gc_") && t.len() >= 32 && t.len() <= 128)
+    else {
+        return (401, json!({ "error": "invalid session token" }));
+    };
+    let tok_hash = hex::encode(sha3_256(tok.as_bytes()));
+    let key = db::KeyValue {
+        pk: format!("AUTH_SESSION#{tok_hash}"),
+        sk: None,
+    };
+    let _ = db::delete_item(TABLE_COMMENTS, &key);
+    (200, json!({ "ok": true, "revoked": true }))
+}
+
+/// Starts an ephemeral 10-minute Honeypot wallet authorization flow for MCP agents.
+pub fn start_mcp_wallet_auth(agent_name: Option<&str>) -> Result<Value, &'static str> {
+    let rnd = random_hex(12)?;
+    let auth_id = format!("gma_{rnd}");
+    let clean_name: String = agent_name
+        .unwrap_or("AI Agent")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let label = if clean_name.is_empty() {
+        "AI Agent".to_string()
+    } else {
+        clean_name
+    };
+    let now = now_ms();
+    let exp = now.saturating_add(MCP_AUTH_TTL_MS);
+    let authorize_url = format!("https://grants.fortitude.grexie.com/auth/mcp?id={auth_id}");
+    let item = db::Item {
+        pk: format!("MCP_AUTH#{auth_id}"),
+        sk: None,
+        attributes_json: json!({
+            "auth_id": auth_id,
+            "agent_name": label,
+            "status": "pending",
+            "created_at_ms": now,
+            "expires_at_ms": exp,
+        })
+        .to_string(),
+    };
+    db::put_item(TABLE_COMMENTS, &item).map_err(|_| "failed to store MCP auth request")?;
+    Ok(json!({
+        "auth_id": auth_id,
+        "agent_name": label,
+        "status": "pending",
+        "authorize_url": authorize_url,
+        "expires_at_ms": exp,
+        "next_steps": [
+            format!("Open {authorize_url} in your browser, connect Honeypot, and sign the free off-chain message (0 gas; your fort1... address is never stored or published)."),
+            format!("Once signed, call `grants_poll_wallet_auth` with `auth_id: \"{auth_id}\"` to receive your 30-day pseudonymous `session_token` (`gc_...`).")
+        ]
+    }))
+}
+
+/// `GET /api/comments/auth/mcp?id=gma_...` (public metadata for the browser approval page — never returns session token)
+pub fn handle_mcp_auth_status(auth_id: &str) -> (u16, Value) {
+    let clean = auth_id.trim();
+    if !validate_mcp_auth_id(clean) {
+        return (400, json!({ "error": "invalid auth_id" }));
+    }
+    let key = db::KeyValue {
+        pk: format!("MCP_AUTH#{clean}"),
+        sk: None,
+    };
+    let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) else {
+        return (404, json!({ "error": "authorization request not found or already claimed" }));
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) else {
+        return (500, json!({ "error": "corrupt authorization record" }));
+    };
+    let exp = doc.get("expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    if now_ms() > exp {
+        let _ = db::delete_item(TABLE_COMMENTS, &key);
+        return (410, json!({ "error": "authorization request expired" }));
+    }
     (
         200,
         json!({
-            "token": raw_tok,
+            "auth_id": clean,
+            "agent_name": doc.get("agent_name").and_then(|v| v.as_str()).unwrap_or("AI Agent"),
+            "status": doc.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
+            "expires_at_ms": exp,
+        }),
+    )
+}
+
+/// `POST /api/comments/auth/mcp-approve` -> `{ auth_id, nonce, public_key_hex, signature_hex, default_handle? }`
+pub fn handle_mcp_auth_approve(body: &[u8]) -> (u16, Value) {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid JSON body" }));
+    };
+    let Some(auth_id) = val
+        .get("auth_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| validate_mcp_auth_id(s))
+    else {
+        return (400, json!({ "error": "missing or invalid `auth_id`" }));
+    };
+    let key = db::KeyValue {
+        pk: format!("MCP_AUTH#{auth_id}"),
+        sk: None,
+    };
+    let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) else {
+        return (404, json!({ "error": "authorization request not found or already claimed" }));
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) else {
+        return (500, json!({ "error": "corrupt authorization record" }));
+    };
+    let exp = doc.get("expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    if now_ms() > exp {
+        let _ = db::delete_item(TABLE_COMMENTS, &key);
+        return (410, json!({ "error": "authorization request expired" }));
+    }
+    if doc.get("status").and_then(|v| v.as_str()) != Some("pending") {
+        return (409, json!({ "error": "authorization request has already been approved" }));
+    }
+
+    let default_handle = sanitize_handle(val.get("default_handle").and_then(|v| v.as_str()));
+    let (raw_tok, author_id, sess_exp) = match verify_challenge_and_mint_session(&val, &default_handle)
+    {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+
+    let agent_name = doc
+        .get("agent_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("AI Agent");
+    let updated = db::Item {
+        pk: key.pk,
+        sk: None,
+        attributes_json: json!({
+            "auth_id": auth_id,
+            "agent_name": agent_name,
+            "status": "approved",
+            "session_token": raw_tok,
             "author_id": author_id,
+            "default_handle": default_handle,
+            "session_expires_at_ms": sess_exp,
+            "expires_at_ms": exp,
+        })
+        .to_string(),
+    };
+    if db::put_item(TABLE_COMMENTS, &updated).is_err() {
+        return (500, json!({ "error": "failed to finalize agent authorization" }));
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "auth_id": auth_id,
+            "status": "approved",
+            "author_id": author_id,
+            "default_handle": default_handle,
             "expires_at_ms": sess_exp,
         }),
     )
 }
 
-/// `GET /api/comments/auth/me`
-pub fn handle_auth_me(auth_header: Option<&str>) -> (u16, Value) {
-    match resolve_session_author_id(auth_header) {
-        Some(author_id) => (200, json!({ "authenticated": true, "author_id": author_id })),
-        None => (200, json!({ "authenticated": false, "author_id": Value::Null })),
+/// Polls an ephemeral MCP wallet authorization request. Once approved, atomically consumes and
+/// deletes the staging record so the plaintext `session_token` is handed off once and never lingers.
+pub fn poll_mcp_wallet_auth(auth_id: &str) -> Result<Value, &'static str> {
+    let clean = auth_id.trim();
+    if !validate_mcp_auth_id(clean) {
+        return Err("invalid `auth_id` (expected `gma_...`)");
     }
+    let key = db::KeyValue {
+        pk: format!("MCP_AUTH#{clean}"),
+        sk: None,
+    };
+    let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) else {
+        return Err("authorization request not found, expired, or already claimed");
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) else {
+        return Err("corrupt authorization record");
+    };
+    let exp = doc.get("expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    if now_ms() > exp {
+        let _ = db::delete_item(TABLE_COMMENTS, &key);
+        return Err("authorization request expired — call `grants_start_wallet_auth` again");
+    }
+    let status = doc.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+    if status != "approved" {
+        return Ok(json!({
+            "auth_id": clean,
+            "status": "pending",
+            "authorize_url": format!("https://grants.fortitude.grexie.com/auth/mcp?id={clean}"),
+            "expires_at_ms": exp,
+        }));
+    }
+    // Single pickup: delete staging record immediately
+    let _ = db::delete_item(TABLE_COMMENTS, &key);
+    Ok(json!({
+        "auth_id": clean,
+        "status": "approved",
+        "session_token": doc.get("session_token").and_then(|v| v.as_str()).unwrap_or(""),
+        "author_id": doc.get("author_id").and_then(|v| v.as_str()).unwrap_or(""),
+        "default_handle": doc.get("default_handle").and_then(|v| v.as_str()).unwrap_or(""),
+        "expires_at_ms": doc.get("session_expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+        "usage": "Pass `session_token` as an argument to `grants_post_comment`, `grants_delete_comment`, `grants_toggle_comment_like`, `grants_react_proposal`, `grants_get_proposal_comments`, or `grants_whoami` (or as `Authorization: Bearer <session_token>`)."
+    }))
+}
+
+/// Returns compact comment count + community thumbs up/down sentiment for a proposal.
+pub fn get_proposal_discussion_summary(
+    chain_id: u64,
+    proposal_id: u64,
+    auth_header: Option<&str>,
+) -> Value {
+    let viewer = resolve_session_author_id(auth_header);
+    let cmts_req = db::QueryRequest {
+        table: TABLE_COMMENTS.to_string(),
+        pk: format!("COMMENTS#{chain_id}#{proposal_id}"),
+        sk_prefix: Some("C#".to_string()),
+        limit: Some(500),
+        consistent_read: false,
+    };
+    let comment_count = db::query(&cmts_req)
+        .map(|r| r.items.len() as u64)
+        .unwrap_or(0);
+    let (up, down, score, my_reaction) =
+        load_proposal_sentiment(chain_id, proposal_id, viewer.as_deref());
+    json!({
+        "comment_count": comment_count,
+        "up": up,
+        "down": down,
+        "score": score,
+        "my_reaction": my_reaction,
+    })
 }
 
 fn resolve_item_author_id(v: &Value, pepper: Option<&[u8; 32]>) -> Option<String> {
@@ -635,7 +926,7 @@ pub fn handle_summary(
 
 /// `POST /api/comments` (Bearer `gc_...` required)
 pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some(author_id) = resolve_session_author_id(auth_header) else {
+    let Some((author_id, default_handle)) = resolve_session_info(auth_header) else {
         return (
             401,
             json!({ "error": "sign in with your Honeypot wallet to post a comment" }),
@@ -671,7 +962,12 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
             json!({ "error": "comment body must be between 1 and 2000 characters" }),
         );
     }
-    let author_handle = sanitize_handle(val.get("author_handle").and_then(|v| v.as_str()));
+    let explicit_handle = sanitize_handle(val.get("author_handle").and_then(|v| v.as_str()));
+    let author_handle = if explicit_handle.is_empty() {
+        default_handle
+    } else {
+        explicit_handle
+    };
 
     // Optional parent_id (flatten nested replies to single level like Instagram/TikTok)
     let mut parent_id: Option<String> = None;
@@ -841,36 +1137,50 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
         return (400, json!({ "error": "invalid comment_id" }));
     };
 
+    let action_mode = val
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("toggle")
+        .trim()
+        .to_ascii_lowercase();
     let pk = format!("LIKES#{chain_id}#{proposal_id}");
     let sk = format!("L#{comment_id}#{author_id}");
     let key = db::KeyValue {
         pk: pk.clone(),
         sk: Some(sk.clone()),
     };
-    let liked = match db::get_item(TABLE_COMMENTS, &key, true) {
-        Ok(Some(_)) => {
-            if db::delete_item(TABLE_COMMENTS, &key).is_err() {
-                return (500, json!({ "error": "failed to unlike comment" }));
-            }
-            false
-        }
-        Ok(None) => {
-            let item = db::Item {
-                pk: pk.clone(),
-                sk: Some(sk),
-                attributes_json: json!({
-                    "comment_id": comment_id,
-                    "author_id": author_id,
-                    "created_at_ms": now_ms(),
-                })
-                .to_string(),
-            };
-            if db::put_item(TABLE_COMMENTS, &item).is_err() {
-                return (500, json!({ "error": "failed to like comment" }));
-            }
-            true
-        }
+    let already_liked = match db::get_item(TABLE_COMMENTS, &key, true) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
         Err(_) => return (500, json!({ "error": "storage lookup failed" })),
+    };
+    let want_liked = match action_mode.as_str() {
+        "like" => true,
+        "unlike" => false,
+        _ => !already_liked,
+    };
+    let liked = if want_liked && !already_liked {
+        let item = db::Item {
+            pk: pk.clone(),
+            sk: Some(sk),
+            attributes_json: json!({
+                "comment_id": comment_id,
+                "author_id": author_id,
+                "created_at_ms": now_ms(),
+            })
+            .to_string(),
+        };
+        if db::put_item(TABLE_COMMENTS, &item).is_err() {
+            return (500, json!({ "error": "failed to like comment" }));
+        }
+        true
+    } else if !want_liked && already_liked {
+        if db::delete_item(TABLE_COMMENTS, &key).is_err() {
+            return (500, json!({ "error": "failed to unlike comment" }));
+        }
+        false
+    } else {
+        already_liked
     };
 
     let count_req = db::QueryRequest {
@@ -928,7 +1238,13 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         sk: Some(sk.clone()),
     };
 
-    // Toggle semantics: clicking the same reaction again clears it
+    let set_mode = val
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("set"))
+        .unwrap_or(false);
+
+    // Toggle semantics by default (UI); idempotent set semantics when `mode == "set"` (MCP agents)
     let existing_val = match db::get_item(TABLE_COMMENTS, &key, true) {
         Ok(Some(item)) => serde_json::from_str::<Value>(&item.attributes_json)
             .ok()
@@ -937,7 +1253,9 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         _ => 0,
     };
 
-    let effective = if req_reaction == 0 || existing_val == req_reaction {
+    let effective = if set_mode {
+        req_reaction
+    } else if req_reaction == 0 || existing_val == req_reaction {
         0
     } else {
         req_reaction

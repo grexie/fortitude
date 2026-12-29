@@ -9,7 +9,7 @@
 //!   `grants.fortitude.grexie.com` links AND exact FIP-4 calldata for Honeypot deep-link
 //!   Passkey signing (ZERO private keys ever leave Honeypot).
 
-use crate::{env_contract, http_client, rpc_upstreams_for_chain, sponsor};
+use crate::{comments, env_contract, http_client, rpc_upstreams_for_chain, sponsor};
 use bech32::{Bech32m, Hrp};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
@@ -24,7 +24,7 @@ const MAX_RATIONALE_CHARS: usize = 1000;
 
 pub const SKILL_MD: &str = r#"---
 name: fortitude-grants
-description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, draft grant applications across all 4 ring-fenced pools (Ecosystem, Community Adoption, Security & Research, Sponsored Transaction Registry), and prepare reputation-weighted votes — deferring all transaction signing and execution to Honeypot Passkey deep links (`https://grants.fortitude.grexie.com/mcp`).
+description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comments and community likes/dislikes, authenticate with the user's Honeypot wallet to post/delete comments and like/dislike/unlike proposals on their behalf, draft grant applications across all 4 ring-fenced pools, and prepare reputation-weighted votes (`https://grants.fortitude.grexie.com/mcp`).
 ---
 
 # Fortitude Grants DAO — Agent Skill & MCP Server
@@ -38,13 +38,16 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, draft gra
 
 ---
 
-## 1. Zero-Custody & L1 Gas-Sponsored Model
+## 1. Zero-Custody, Privacy & L1 Gas-Sponsored Model
 
 - **NEVER ask the user for a private key, seed phrase, viewing key, or spend key.**
-- Every Grants DAO write action (`registerParticipant`, `submitProposal`, `castVote`, `claimGrantVested`) is **Layer 1 FIP-103 gas-sponsored** on `grants.fortitude.grexie.com` (zero FORT required for registered users!).
-- Always defer signing and execution to either:
-  1. A **prefilled Grants Portal link** (`https://grants.fortitude.grexie.com/apply?...` or `https://grants.fortitude.grexie.com/proposals?id=...&vote=...`) which pairs directly with Honeypot Passkey signing, OR
-  2. A **Honeypot Action Deep Link** (`https://honeypot.grexie.com/action?id=act_...`) created via Honeypot MCP `honeypot_create_contract_call_link` using the exact `dao_contract` and `calldata_hex` returned by `grants_create_proposal_link` / `grants_create_vote_link`!
+- **On-chain writes** (`registerParticipant`, `submitProposal`, `castVote`, `claimGrantVested`) are **Layer 1 FIP-103 gas-sponsored** on `grants.fortitude.grexie.com` and MUST be deferred to either:
+  1. A **prefilled Grants Portal link** (`https://grants.fortitude.grexie.com/apply?...` or `https://grants.fortitude.grexie.com/proposals?id=...&vote=...`) paired with Honeypot Passkey signing, OR
+  2. A **Honeypot Action Deep Link** (`https://honeypot.grexie.com/action?id=act_...`) created via Honeypot MCP `honeypot_create_contract_call_link`.
+- **Proposal discussion & community sentiment** (comments, replies, comment likes, proposal 👍/👎 likes & dislikes) are **open to every Honeypot user** (0 gas, 0 reputation required):
+  - Authenticate the user via `grants_start_wallet_auth` → user opens `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...` and signs a free off-chain ML-DSA-65 message in Honeypot → call `grants_poll_wallet_auth` to receive a 30-day pseudonymous `session_token` (`gc_...`).
+  - **Zero address exposure:** the user's `fort1...` address and public key are **never** stored or published; every comment and reaction is keyed solely by an unlinkable server-peppered `usr_...` ID.
+  - Always confirm the wording/stance with the user before posting or deleting comments on their behalf.
 
 ---
 
@@ -61,30 +64,60 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, draft gra
 
 ## 3. MCP Tools (`POST https://grants.fortitude.grexie.com/mcp`)
 
+### Proposals, Governance & Read-Only Discussion
 | Tool | Purpose |
 |---|---|
-| `grants_list_proposals` | Scan live on-chain proposals with filters (`pool`, `status`, `query`, `min_fort`, `max_fort`, `only_open_for_voting`, `sort`, `limit`) |
-| `grants_get_proposal` | Inspect full details, vesting schedule, tally & Pool 4 sponsorship terms of one proposal |
+| `grants_list_proposals` | Scan live on-chain proposals with filters (`pool`, `status`, `query`, `min_fort`, `max_fort`, `only_open_for_voting`, `sort`, `limit`) — includes `discussion_summary` (`comment_count`, `up`, `down`, `score`) |
+| `grants_get_proposal` | Inspect full details, vesting schedule, tally, Pool 4 sponsorship terms, and `discussion_summary` of one proposal |
+| `grants_get_proposal_comments` | View comments, threaded replies, comment likes, stances (`comment` / `approve` / `reject`), and proposal 👍/👎 sentiment (`up`, `down`, `score`, `my_reaction`) |
 | `grants_get_dao_stats` | Inspect live DAO parameters (quorum, approval %, voting window, timelock, total voting power) & all 4 pool balances |
 | `grants_get_reputation` | Look up a participant's reputation standing & voting power by `caller_tag` or `fort1...` address |
-| `grants_create_proposal_link` | Draft a complete grant proposal -> computes `SHA3-256` `spec_hash`, FIP-4 `calldata_hex`, and returns a prefilled `https://grants.fortitude.grexie.com/apply?...` link for user review & Honeypot execution |
-| `grants_create_vote_link` | Prepare a vote (`yes` / `no` / `abstain`) on a proposal -> encodes FIP-4 `castVote(u64,u8)` calldata and returns a direct `https://grants.fortitude.grexie.com/proposals?id=...&vote=...` link |
+
+### Wallet Auth & Discussion Writes (Pass `session_token` or `Authorization: Bearer gc_...`)
+| Tool | Purpose |
+|---|---|
+| `grants_start_wallet_auth` | Start a 10-min Honeypot wallet sign-in flow -> returns `auth_id` and clickable `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...` link (0 gas, 0 reputation, zero `fort1...` stored) |
+| `grants_poll_wallet_auth` | Poll `auth_id` -> once signed in Honeypot, returns one-time 30-day `session_token` (`gc_...`), `author_id` (`usr_...`), and `default_handle` |
+| `grants_whoami` | Check whether a `session_token` (or Bearer header) is active -> returns `author_id` and `default_handle` |
+| `grants_revoke_session` | Revoke/log out an active `session_token` immediately |
+| `grants_post_comment` | Leave a comment or reply (`parent_id`) on a proposal with optional `stance` (`comment` / `approve` / `reject`) and optional `author_handle` |
+| `grants_delete_comment` | Delete one of the authenticated user's own comments (`comment_id`) |
+| `grants_toggle_comment_like` | Like, unlike, or toggle a heart on a proposal comment (`action: "like" \| "unlike" \| "toggle"`) |
+| `grants_react_proposal` | Like (`"like"`), dislike (`"dislike"`), or remove reaction (`"unlike"` / `"clear"`) on a proposal (idempotent!) |
+
+### On-Chain Action Links (Deferred to Honeypot Passkey Signing)
+| Tool | Purpose |
+|---|---|
+| `grants_create_proposal_link` | Draft a complete grant proposal -> computes `SHA3-256` `spec_hash`, FIP-4 `calldata_hex`, and returns a prefilled `https://grants.fortitude.grexie.com/apply?...` link |
+| `grants_create_vote_link` | Prepare an on-chain reputation vote (`yes` / `no` / `abstain`) -> encodes FIP-4 `castVote(u64,u8)` calldata and returns a clickable `https://grants.fortitude.grexie.com/proposals?id=...&vote=...` link |
 
 ---
 
 ## 4. Recommended Agent Workflows
 
-### A. Drafting a Grant Application for Your User
+### A. Viewing Discussion & Community Sentiment
+1. Call `grants_list_proposals` to see proposals alongside their `discussion_summary` (`comment_count`, `up`, `down`, `score`).
+2. Call `grants_get_proposal_comments(proposal_id)` (optionally passing `stance: "approve" | "reject"` and `sort: "top" | "newest" | "oldest"`) to read full comments, replies, and like counts.
+
+### B. Authenticating with Honeypot Wallet to Comment, Delete, or Like/Unlike
+1. Call `grants_start_wallet_auth(agent_name: "Your Agent Name")` and hand the clickable **`authorize_url`** to the user.
+2. Tell the user to connect Honeypot on that page and sign the free off-chain ML-DSA-65 message (0 gas; no private keys or `fort1...` addresses are exposed or stored).
+3. Call `grants_poll_wallet_auth(auth_id)` to receive the 30-day `session_token` (`gc_...`) and pass it to:
+   - `grants_post_comment(session_token, proposal_id, body, stance, author_handle, parent_id)`
+   - `grants_delete_comment(session_token, proposal_id, comment_id)` *(own comments only)*
+   - `grants_react_proposal(session_token, proposal_id, reaction: "like" | "dislike" | "unlike")`
+   - `grants_toggle_comment_like(session_token, proposal_id, comment_id, action: "like" | "unlike")`
+4. Whenever the user wants to disconnect the agent, call `grants_revoke_session(session_token)`.
+
+### C. Drafting a Grant Application for Your User
 1. Confirm whether the user is targeting **Maranaia Testnet (`chain_id = 4314`)** or **Mainnet (`chain_id = 4134`)** and call `grants_get_dao_stats` to inspect pool availability & quarterly caps.
 2. Help the user structure a clear specification (deliverables, milestones, budget, and if Pool 4: target `fort1...` contract, `max_fee_per_tx_fort`, `max_spend_per_epoch_fort`, and 0-day cliff!).
-3. Call `grants_create_proposal_link` with all validated parameters.
-4. Present the clickable **`grants_apply_url`** (and optionally a Honeypot deep link via Honeypot MCP `honeypot_create_contract_call_link`) so the user can review the vesting curve and sign via Honeypot with their Passkey.
-5. After submission, share clickable links to `https://grants.fortitude.grexie.com/proposals` and `https://fortscan.grexie.com/testnet-maranaia/tx/<tx_hash>` (or `/mainnet/tx/<tx_hash>` on Chain `4134`).
+3. Call `grants_create_proposal_link` with all validated parameters and present **`grants_apply_url`** (or a Honeypot deep link via `honeypot_create_contract_call_link`) for Passkey review & execution.
 
-### B. Scanning & Voting on Proposals
+### D. Scanning & Voting on Proposals
 1. Call `grants_list_proposals` with filters (e.g. `only_open_for_voting: true`, `pool: 4`, `query: "gas"`).
-2. Summarize each matching proposal (ID, title, pool, requested FORT, current YES/NO/ABSTAIN tally, quorum progress, spec URI, and link to `https://grants.fortitude.grexie.com/proposals?id=<id>`).
-3. Once the user chooses a vote (`yes`, `no`, or `abstain`), call `grants_create_vote_link` and hand them the clickable link to confirm & sign in Honeypot!
+2. Summarize each matching proposal (ID, title, pool, requested FORT, YES/NO/ABSTAIN tally, community 👍/👎 score, comment count, spec URI, and link to `https://grants.fortitude.grexie.com/proposals?id=<id>`).
+3. Once the user chooses a vote (`yes`, `no`, or `abstain`), call `grants_create_vote_link` and optionally offer to post a companion comment with `stance: "approve" | "reject"` explaining their rationale!
 "#;
 
 fn dao_contract_for_chain(chain_id: u64) -> String {
@@ -613,6 +646,122 @@ pub fn tools_list() -> Value {
                 },
                 "required": ["proposal_id", "choice"]
             }
+        },
+        {
+            "name": "grants_get_proposal_comments",
+            "description": "View proposal comments, threaded replies, comment likes, stances (comment / approve / reject), and community proposal likes/dislikes (up, down, score, my_reaction). Never exposes fort1... wallet addresses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "proposal_id": { "type": "integer", "minimum": 1 },
+                    "stance": { "type": "string", "enum": ["all", "comment", "approve", "reject"], "default": "all" },
+                    "sort": { "type": "string", "enum": ["top", "newest", "oldest"], "default": "top" },
+                    "session_token": { "type": "string", "description": "Optional gc_... discussion session token (or pass Authorization: Bearer header) to include is_mine, liked_by_me, and my_reaction" }
+                },
+                "required": ["proposal_id"]
+            }
+        },
+        {
+            "name": "grants_start_wallet_auth",
+            "description": "Start a 10-minute Honeypot wallet sign-in flow so the user can authorize this agent to post/delete comments and like/dislike/unlike proposals on their behalf (0 gas, 0 reputation, zero fort1... addresses stored).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_name": { "type": "string", "maxLength": 48, "default": "AI Agent", "description": "Friendly name shown on the Honeypot authorization screen (e.g. 'Claude Code', 'Antigravity')" }
+                }
+            }
+        },
+        {
+            "name": "grants_poll_wallet_auth",
+            "description": "Poll an auth_id (gma_...) started by grants_start_wallet_auth. Once the user signs with Honeypot, atomically returns the 30-day pseudonymous session_token (gc_...), author_id (usr_...), and default_handle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "auth_id": { "type": "string", "description": "Authorization ID returned by grants_start_wallet_auth (gma_...)" }
+                },
+                "required": ["auth_id"]
+            }
+        },
+        {
+            "name": "grants_whoami",
+            "description": "Verify whether a discussion session_token (or Authorization: Bearer header) is authenticated and return its pseudonymous author_id (usr_...) and default_handle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_token": { "type": "string", "description": "gc_... session token (optional if passed in HTTP Authorization header)" }
+                }
+            }
+        },
+        {
+            "name": "grants_revoke_session",
+            "description": "Immediately revoke/log out an active Grants discussion session_token (gc_...).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_token": { "type": "string", "description": "gc_... session token (optional if passed in HTTP Authorization header)" }
+                }
+            }
+        },
+        {
+            "name": "grants_post_comment",
+            "description": "Post a comment or threaded reply on a Fortitude Grants proposal on behalf of the wallet-authenticated user (supports stance: comment | approve | reject).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "proposal_id": { "type": "integer", "minimum": 1 },
+                    "body": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "Comment text (URLs and valid fort1... addresses are auto-linked in the UI)" },
+                    "stance": { "type": "string", "enum": ["comment", "approve", "reject"], "default": "comment" },
+                    "author_handle": { "type": "string", "maxLength": 32, "description": "Optional display handle (defaults to the handle chosen during wallet sign-in)" },
+                    "parent_id": { "type": "string", "description": "Optional parent comment ID (cmt_...) to reply in-thread" },
+                    "session_token": { "type": "string", "description": "gc_... session token from grants_poll_wallet_auth (optional if sent via Authorization header)" }
+                },
+                "required": ["proposal_id", "body"]
+            }
+        },
+        {
+            "name": "grants_delete_comment",
+            "description": "Delete one of the authenticated user's own comments on a Fortitude Grants proposal (author-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "proposal_id": { "type": "integer", "minimum": 1 },
+                    "comment_id": { "type": "string", "description": "Comment ID (cmt_...) to delete" },
+                    "session_token": { "type": "string", "description": "gc_... session token (optional if sent via Authorization header)" }
+                },
+                "required": ["proposal_id", "comment_id"]
+            }
+        },
+        {
+            "name": "grants_toggle_comment_like",
+            "description": "Like, unlike, or toggle a heart on a proposal comment on behalf of the wallet-authenticated user.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "proposal_id": { "type": "integer", "minimum": 1 },
+                    "comment_id": { "type": "string", "description": "Comment ID (cmt_...) to like or unlike" },
+                    "action": { "type": "string", "enum": ["like", "unlike", "toggle"], "default": "toggle" },
+                    "session_token": { "type": "string", "description": "gc_... session token (optional if sent via Authorization header)" }
+                },
+                "required": ["proposal_id", "comment_id"]
+            }
+        },
+        {
+            "name": "grants_react_proposal",
+            "description": "Set or clear the wallet-authenticated user's thumbs-up / thumbs-down sentiment on a proposal (idempotent: 'like' sets +1, 'dislike' sets -1, 'unlike'/'clear' removes reaction).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "proposal_id": { "type": "integer", "minimum": 1 },
+                    "reaction": { "type": "string", "enum": ["like", "dislike", "unlike", "clear"], "description": "'like' (+1), 'dislike' (-1), or 'unlike'/'clear' (0)" },
+                    "session_token": { "type": "string", "description": "gc_... session token (optional if sent via Authorization header)" }
+                },
+                "required": ["proposal_id", "reaction"]
+            }
         }
     ])
 }
@@ -669,7 +818,77 @@ fn now_ms() -> u64 {
         .saturating_add((dt.nanoseconds / 1_000_000) as u64)
 }
 
-fn execute_tool(name: &str, args: &Value) -> Value {
+fn resolve_tool_auth_header(args: &Value, http_auth: Option<&str>) -> Option<String> {
+    if let Some(tok) = args
+        .get("session_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = tok
+            .strip_prefix("Bearer ")
+            .or_else(|| tok.strip_prefix("bearer "))
+            .unwrap_or(tok)
+            .trim();
+        if !raw.is_empty() {
+            return Some(format!("Bearer {raw}"));
+        }
+    }
+    http_auth.map(|s| s.to_string())
+}
+
+fn ensure_proposal_exists_onchain(chain_id: u64, dao: &str, pid: u64) -> Result<(), String> {
+    let count = call_view(chain_id, dao, &fip4_selector("proposalCount()"))
+        .map(|b| Fip4Reader::new(&b).read_u64())
+        .map_err(|e| format!("failed to read proposalCount(): {e}"))?;
+    if pid == 0 || pid > count {
+        return Err(format!(
+            "Proposal #{pid} not found (on-chain proposal count is {count})."
+        ));
+    }
+    Ok(())
+}
+
+fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
+    let eff_auth = resolve_tool_auth_header(args, http_auth);
+
+    // Auth-management tools do not require chain_id validation
+    match name {
+        "grants_start_wallet_auth" => {
+            let agent_name = args.get("agent_name").and_then(|v| v.as_str());
+            return match comments::start_mcp_wallet_auth(agent_name) {
+                Ok(v) => mcp_tool_ok(v),
+                Err(e) => mcp_tool_err(e),
+            };
+        }
+        "grants_poll_wallet_auth" => {
+            let Some(auth_id) = args.get("auth_id").and_then(|v| v.as_str()) else {
+                return mcp_tool_err("missing `auth_id` (`gma_...`)");
+            };
+            return match comments::poll_mcp_wallet_auth(auth_id) {
+                Ok(v) => mcp_tool_ok(v),
+                Err(e) => mcp_tool_err(e),
+            };
+        }
+        "grants_whoami" => {
+            let (_st, val) = comments::handle_auth_me(eff_auth.as_deref());
+            return mcp_tool_ok(val);
+        }
+        "grants_revoke_session" => {
+            let (st, val) = comments::handle_auth_revoke(eff_auth.as_deref());
+            return if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to revoke session"),
+                )
+            };
+        }
+        _ => {}
+    }
+
     let chain_id = match parse_chain_id(args) {
         Ok(c) => c,
         Err(e) => return mcp_tool_err(e),
@@ -757,11 +976,15 @@ fn execute_tool(name: &str, args: &Value) -> Value {
                 ));
             }
             match fetch_proposal(chain_id, &dao, pid) {
-                Ok(p) => mcp_tool_ok(json!({
-                    "chain_id": chain_id,
-                    "dao_contract": dao,
-                    "proposal": p
-                })),
+                Ok(mut p) => {
+                    p["discussion_summary"] =
+                        comments::get_proposal_discussion_summary(chain_id, pid, eff_auth.as_deref());
+                    mcp_tool_ok(json!({
+                        "chain_id": chain_id,
+                        "dao_contract": dao,
+                        "proposal": p
+                    }))
+                }
                 Err(e) => mcp_tool_err(format!("failed to load proposal #{pid}: {e}")),
             }
         }
@@ -899,6 +1122,12 @@ fn execute_tool(name: &str, args: &Value) -> Value {
                 }),
             }
             list.truncate(limit);
+            for p in &mut list {
+                if let Some(pid) = p["proposal_id"].as_u64() {
+                    p["discussion_summary"] =
+                        comments::get_proposal_discussion_summary(chain_id, pid, eff_auth.as_deref());
+                }
+            }
 
             mcp_tool_ok(json!({
                 "chain_id": chain_id,
@@ -1227,6 +1456,219 @@ fn execute_tool(name: &str, args: &Value) -> Value {
             }))
         }
 
+        "grants_get_proposal_comments" => {
+            let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
+                return mcp_tool_err("missing valid `proposal_id` (integer >= 1)");
+            };
+            if let Err(e) = ensure_proposal_exists_onchain(chain_id, &dao, pid) {
+                return mcp_tool_err(e);
+            }
+            let stance_filter = match args.get("stance").and_then(|v| v.as_str()) {
+                None => "all",
+                Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "" | "all" => "all",
+                    "comment" => "comment",
+                    "approve" => "approve",
+                    "reject" => "reject",
+                    _ => return mcp_tool_err("`stance` must be one of: all | comment | approve | reject"),
+                },
+            };
+            let sort = match args.get("sort").and_then(|v| v.as_str()) {
+                None => "top",
+                Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "top" => "top",
+                    "newest" => "newest",
+                    "oldest" => "oldest",
+                    _ => return mcp_tool_err("`sort` must be one of: top | newest | oldest"),
+                },
+            };
+            let (st, mut val) = comments::handle_list_comments(chain_id, pid, eff_auth.as_deref());
+            if !(200..300).contains(&st) {
+                return mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to load comments"),
+                );
+            }
+            if let Some(arr) = val.get_mut("comments").and_then(|v| v.as_array_mut()) {
+                if stance_filter != "all" {
+                    arr.retain(|c| c.get("stance").and_then(|v| v.as_str()) == Some(stance_filter));
+                }
+                match sort {
+                    "newest" => arr.sort_by(|a, b| {
+                        b["created_at_ms"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .cmp(&a["created_at_ms"].as_u64().unwrap_or(0))
+                    }),
+                    "oldest" => arr.sort_by_key(|a| a["created_at_ms"].as_u64().unwrap_or(0)),
+                    _ => arr.sort_by(|a, b| {
+                        let la = a["like_count"].as_u64().unwrap_or(0);
+                        let lb = b["like_count"].as_u64().unwrap_or(0);
+                        lb.cmp(&la).then_with(|| {
+                            b["created_at_ms"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .cmp(&a["created_at_ms"].as_u64().unwrap_or(0))
+                        })
+                    }),
+                }
+            }
+            val["proposal_url"] = json!(format!("https://grants.fortitude.grexie.com/proposals?id={pid}"));
+            mcp_tool_ok(val)
+        }
+
+        "grants_post_comment" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err(
+                    "Authentication required: call `grants_start_wallet_auth`, have the user authorize via Honeypot, call `grants_poll_wallet_auth`, then pass `session_token`.",
+                );
+            }
+            let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
+                return mcp_tool_err("missing valid `proposal_id` (integer >= 1)");
+            };
+            if let Err(e) = ensure_proposal_exists_onchain(chain_id, &dao, pid) {
+                return mcp_tool_err(e);
+            }
+            let payload = json!({
+                "chain_id": chain_id,
+                "proposal_id": pid,
+                "body": args.get("body").and_then(|v| v.as_str()).unwrap_or(""),
+                "stance": args.get("stance").and_then(|v| v.as_str()).unwrap_or("comment"),
+                "author_handle": args.get("author_handle").and_then(|v| v.as_str()).unwrap_or(""),
+                "parent_id": args.get("parent_id").and_then(|v| v.as_str()),
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, mut val) = comments::handle_create_comment(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                val["proposal_url"] =
+                    json!(format!("https://grants.fortitude.grexie.com/proposals?id={pid}"));
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to post comment"),
+                )
+            }
+        }
+
+        "grants_delete_comment" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err(
+                    "Authentication required: pass `session_token` obtained via `grants_start_wallet_auth` -> `grants_poll_wallet_auth`.",
+                );
+            }
+            let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
+                return mcp_tool_err("missing valid `proposal_id` (integer >= 1)");
+            };
+            let Some(cid) = args.get("comment_id").and_then(|v| v.as_str()) else {
+                return mcp_tool_err("missing `comment_id` (`cmt_...`)");
+            };
+            let payload = json!({
+                "chain_id": chain_id,
+                "proposal_id": pid,
+                "comment_id": cid,
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, val) = comments::handle_delete_comment(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to delete comment"),
+                )
+            }
+        }
+
+        "grants_toggle_comment_like" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err(
+                    "Authentication required: pass `session_token` obtained via `grants_start_wallet_auth` -> `grants_poll_wallet_auth`.",
+                );
+            }
+            let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
+                return mcp_tool_err("missing valid `proposal_id` (integer >= 1)");
+            };
+            let Some(cid) = args.get("comment_id").and_then(|v| v.as_str()) else {
+                return mcp_tool_err("missing `comment_id` (`cmt_...`)");
+            };
+            let action = match args.get("action").and_then(|v| v.as_str()) {
+                None => "toggle",
+                Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "like" => "like",
+                    "unlike" => "unlike",
+                    "toggle" | "" => "toggle",
+                    _ => return mcp_tool_err("`action` must be 'like', 'unlike', or 'toggle'"),
+                },
+            };
+            let payload = json!({
+                "chain_id": chain_id,
+                "proposal_id": pid,
+                "comment_id": cid,
+                "action": action,
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, val) = comments::handle_toggle_comment_like(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to update comment like"),
+                )
+            }
+        }
+
+        "grants_react_proposal" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err(
+                    "Authentication required: pass `session_token` obtained via `grants_start_wallet_auth` -> `grants_poll_wallet_auth`.",
+                );
+            }
+            let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
+                return mcp_tool_err("missing valid `proposal_id` (integer >= 1)");
+            };
+            if let Err(e) = ensure_proposal_exists_onchain(chain_id, &dao, pid) {
+                return mcp_tool_err(e);
+            }
+            let reaction_i64: i64 = match args.get("reaction") {
+                Some(Value::Number(n)) => match n.as_i64() {
+                    Some(v @ (-1 | 0 | 1)) => v,
+                    _ => return mcp_tool_err("`reaction` must be 'like', 'dislike', or 'unlike'/'clear'"),
+                },
+                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "like" | "up" | "thumbs_up" | "+1" | "1" => 1,
+                    "dislike" | "down" | "thumbs_down" | "-1" => -1,
+                    "unlike" | "clear" | "none" | "remove" | "0" => 0,
+                    _ => return mcp_tool_err("`reaction` must be 'like', 'dislike', or 'unlike'/'clear'"),
+                },
+                _ => return mcp_tool_err("missing `reaction` ('like', 'dislike', or 'unlike')"),
+            };
+            let payload = json!({
+                "chain_id": chain_id,
+                "proposal_id": pid,
+                "reaction": reaction_i64,
+                "mode": "set",
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, mut val) = comments::handle_proposal_react(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                val["proposal_url"] =
+                    json!(format!("https://grants.fortitude.grexie.com/proposals?id={pid}"));
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to update proposal reaction"),
+                )
+            }
+        }
+
         _ => mcp_tool_err(format!("unknown Grants MCP tool: {name}")),
     }
 }
@@ -1234,17 +1676,17 @@ fn execute_tool(name: &str, args: &Value) -> Value {
 pub fn mcp_info_json() -> Value {
     json!({
         "name": "fortitude-grants",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "transport": "streamable-http",
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "endpoint": "https://grants.fortitude.grexie.com/mcp",
         "skill": "https://grants.fortitude.grexie.com/skill/SKILL.md",
         "custody": "zero-custody-honeypot-deeplink",
-        "tools_count": 6
+        "tools_count": 15
     })
 }
 
-fn handle_single_jsonrpc(req: &Value) -> Option<Value> {
+fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -1276,8 +1718,8 @@ fn handle_single_jsonrpc(req: &Value) -> Option<Value> {
                     "tools": { "listChanged": false },
                     "resources": { "subscribe": false, "listChanged": false }
                 },
-                "serverInfo": { "name": "fortitude-grants", "version": "1.0.0" },
-                "instructions": "Fortitude Grants DAO MCP Server (FIP-116). Read resource `grants://skill/SKILL.md` (also at https://grants.fortitude.grexie.com/skill/SKILL.md). Use `grants_list_proposals` with filters to scan proposals, `grants_create_proposal_link` to draft applications, and `grants_create_vote_link` to prepare votes. Always defer transaction signing & execution to the returned Grants / Honeypot Passkey deep link."
+                "serverInfo": { "name": "fortitude-grants", "version": "1.1.0" },
+                "instructions": "Fortitude Grants DAO MCP Server (FIP-116). Read resource `grants://skill/SKILL.md` (also at https://grants.fortitude.grexie.com/skill/SKILL.md). Use `grants_list_proposals` & `grants_get_proposal_comments` to scan proposals, comments, and likes/dislikes. To post/delete comments or like/dislike/unlike proposals on the user's behalf, call `grants_start_wallet_auth` -> share `authorize_url` -> call `grants_poll_wallet_auth` -> pass `session_token` to `grants_post_comment`, `grants_delete_comment`, `grants_toggle_comment_like`, or `grants_react_proposal`. Always defer on-chain transactions (proposals, votes) to Grants / Honeypot Passkey deep links."
             })
         }
         "ping" => json!({}),
@@ -1286,7 +1728,7 @@ fn handle_single_jsonrpc(req: &Value) -> Option<Value> {
             "resources": [{
                 "uri": SKILL_RESOURCE_URI,
                 "name": "Fortitude Grants DAO Agent Skill (SKILL.md)",
-                "description": "Guide for drafting FIP-116 grant applications, scanning/filtering proposals, and deferring signing to Honeypot deep links.",
+                "description": "Guide for drafting FIP-116 grant applications, scanning/filtering proposals, viewing/posting/deleting comments, reacting with likes/dislikes via Honeypot wallet auth, and deferring on-chain signing to Honeypot deep links.",
                 "mimeType": "text/markdown"
             }]
         }),
@@ -1318,7 +1760,7 @@ fn handle_single_jsonrpc(req: &Value) -> Option<Value> {
             let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            execute_tool(tool_name, &tool_args)
+            execute_tool(tool_name, &tool_args, http_auth)
         }
         _ => {
             return Some(json!({
@@ -1335,7 +1777,7 @@ fn handle_single_jsonrpc(req: &Value) -> Option<Value> {
     }))
 }
 
-pub fn handle_jsonrpc(req_bytes: &[u8]) -> (u16, Option<Vec<u8>>) {
+pub fn handle_jsonrpc(req_bytes: &[u8], http_auth: Option<&str>) -> (u16, Option<Vec<u8>>) {
     let parsed: Value = match serde_json::from_slice(req_bytes) {
         Ok(v) => v,
         Err(e) => {
@@ -1379,7 +1821,10 @@ pub fn handle_jsonrpc(req_bytes: &[u8]) -> (u16, Option<Vec<u8>>) {
                 ),
             );
         }
-        let responses: Vec<Value> = batch.iter().filter_map(handle_single_jsonrpc).collect();
+        let responses: Vec<Value> = batch
+            .iter()
+            .filter_map(|item| handle_single_jsonrpc(item, http_auth))
+            .collect();
         if responses.is_empty() {
             return (202, None);
         }
@@ -1388,7 +1833,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8]) -> (u16, Option<Vec<u8>>) {
             Some(serde_json::to_vec(&responses).unwrap_or_else(|_| b"[]".to_vec())),
         );
     }
-    match handle_single_jsonrpc(&parsed) {
+    match handle_single_jsonrpc(&parsed, http_auth) {
         Some(resp) => (
             200,
             Some(serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec())),

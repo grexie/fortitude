@@ -17,6 +17,7 @@ import { ProposalsPage } from "./pages/ProposalsPage";
 import { ApplyPage } from "./pages/ApplyPage";
 import { SponsoredPage } from "./pages/SponsoredPage";
 import { ReputationPage } from "./pages/ReputationPage";
+import { McpWalletAuthPage } from "./pages/McpWalletAuthPage";
 import { honeypotWallet, type HoneypotSession } from "./wallet/honeypot";
 
 export const App: React.FC = () => {
@@ -457,6 +458,17 @@ export const App: React.FC = () => {
                 myCallerTag={myCallerTag}
                 myParticipant={myParticipant}
                 onExecuteTx={handleExecuteTx}
+              />
+            }
+          />
+          <Route
+            path="/auth/mcp"
+            element={
+              <McpWalletAuthPage
+                chainId={chainId}
+                walletSession={walletSession}
+                myParticipant={myParticipant}
+                onConnectWallet={handleConnectWallet}
               />
             }
           />

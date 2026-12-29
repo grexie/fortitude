@@ -114,7 +114,13 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                     return;
                 }
             };
-            let (st, resp_opt) = mcp::handle_jsonrpc(&body);
+            let auth_hdr = request
+                .headers()
+                .get(&"authorization".to_string())
+                .first()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(|s| s.trim().to_string());
+            let (st, resp_opt) = mcp::handle_jsonrpc(&body, auth_hdr.as_deref());
             match resp_opt {
                 Some(bytes) => send_bytes_with_cors(
                     response_out,
@@ -279,6 +285,19 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 }
                 (Method::Get, "/api/comments/auth/me") => {
                     comments::handle_auth_me(auth_hdr.as_deref())
+                }
+                (Method::Post, "/api/comments/auth/logout") => {
+                    comments::handle_auth_revoke(auth_hdr.as_deref())
+                }
+                (Method::Get, "/api/comments/auth/mcp") => {
+                    let aid = parse_query_param(query, "id").unwrap_or("");
+                    comments::handle_mcp_auth_status(aid)
+                }
+                (Method::Post, "/api/comments/auth/mcp-approve") => {
+                    match read_incoming_body(&request, 64 * 1024) {
+                        Ok(b) => comments::handle_mcp_auth_approve(&b),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
                 }
                 (Method::Get, "/api/comments/summary") => {
                     let chain_id = resolve_chain_id(query);
