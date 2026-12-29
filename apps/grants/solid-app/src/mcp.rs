@@ -418,6 +418,8 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
     let veto_weight = vtr.read_u128();
     let voter_count = vtr.read_u32();
 
+    let effective_cliff_days = if pool_id == 4 { 0 } else { cliff_ms / DAY_MS };
+
     let mut obj = json!({
         "proposal_id": pid,
         "pool_id": pool_id,
@@ -435,7 +437,7 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
         "claimed_fort": format_fort(claimed_wei),
         "claimable_now_fort": format_fort(claimable_now_wei),
         "upfront_bps": upfront_bps,
-        "cliff_days": cliff_ms / DAY_MS,
+        "cliff_days": effective_cliff_days,
         "vesting_days": vesting_ms / DAY_MS,
         "milestone_count": milestone_count,
         "approved_milestones": approved_milestones,
