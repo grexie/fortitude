@@ -54,7 +54,7 @@ import {
 } from "../components/ExternalLinkGuard";
 import { PoolBadge, StatusPill } from "../components/StatusPill";
 import { VestingChart } from "../components/VestingChart";
-import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
+import { HONEYPOT_ORIGIN, honeypotWallet, type HoneypotSession } from "../wallet/honeypot";
 
 interface ProposalsPageProps {
   snapshot: DaoStateSnapshot;
@@ -689,16 +689,19 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                   {waitingSignIn && reactBusy && (
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C7D2FE] bg-[#EEF2FF] px-3 py-2 text-[12px] text-[#3730A3] dark:border-[#312E81] dark:bg-[#1E1B4B]/60 dark:text-[#C7D2FE]">
                       <span>
-                        Approve the free off-chain sign-in message in your <strong>Honeypot Wallet</strong> tab (0 gas)…
+                        Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas) — or reconnect if you reloaded/closed Honeypot.
                       </span>
-                      <a
-                        href="https://honeypot.grexie.com"
-                        target="honeypot-wallet-tab"
-                        rel="noreferrer"
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearDiscussionToken(walletSession?.fortAddress);
+                          honeypotWallet.disconnect();
+                          onConnectWallet();
+                        }}
                         className="inline-flex items-center gap-1 rounded-full bg-[#4F46E5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4338CA]"
                       >
-                        Open Honeypot <ExternalLink className="h-3 w-3" />
-                      </a>
+                        Reconnect Honeypot
+                      </button>
                     </div>
                   )}
                   {reportProposalFeedback && (

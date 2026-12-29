@@ -16,6 +16,7 @@ import {
   type L1SponsorStatus,
   type NetworkId,
 } from "./api/types";
+import { clearDiscussionToken } from "./api/commentsApi";
 import { Layout } from "./components/Layout";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProposalsPage } from "./pages/ProposalsPage";
@@ -250,6 +251,10 @@ export const App: React.FC = () => {
         },
         daoContract ? [daoContract] : undefined
       );
+      const prevAddr = walletSession?.fortAddress?.toLowerCase();
+      if (prevAddr && prevAddr !== sess.fortAddress.toLowerCase()) {
+        clearDiscussionToken(walletSession?.fortAddress);
+      }
       setWalletSession(sess);
       const directTag = normalizeTag32Hex(sess.contractTags?.[daoContract]);
       if (directTag) setMyCallerTag(directTag);
@@ -262,6 +267,7 @@ export const App: React.FC = () => {
   };
 
   const handleDisconnectWallet = () => {
+    clearDiscussionToken(walletSession?.fortAddress);
     honeypotWallet.disconnect();
     setWalletSession(null);
     setMyCallerTag(null);

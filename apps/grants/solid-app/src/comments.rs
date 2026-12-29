@@ -2071,24 +2071,27 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     )
 }
 
-/// `POST /api/comments/delete` (Bearer `gc_...` or HttpOnly cookie with `comments:write`, author-only)
+/// `POST /api/comments/delete` (Bearer `gc_...` or HttpOnly cookie: author with `comments:write`,
+/// or Bootstrap Grant Authority / appointed Moderator with `moderation:write`)
 pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
     let Some(ctx) = resolve_session_context(auth_header) else {
         return (401, json!({ "error": "sign in required" }));
     };
-    if !ctx.has_scope(SCOPE_COMMENTS_WRITE) {
-        return (
-            403,
-            json!({ "error": "session token lacks `comments:write` scope" }),
-        );
-    }
-    let author_id = ctx.author_id;
+    let author_id = ctx.author_id.clone();
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
     };
     let chain_id = val.get("chain_id").and_then(|v| v.as_u64()).unwrap_or(4314);
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
+    }
+    let can_mod_delete = ctx.has_scope(SCOPE_MODERATION_WRITE)
+        && (ctx.is_bootstrap_authority_on(chain_id) || ctx.is_moderator_on(chain_id));
+    if !ctx.has_scope(SCOPE_COMMENTS_WRITE) && !can_mod_delete {
+        return (
+            403,
+            json!({ "error": "session token lacks `comments:write` scope" }),
+        );
     }
     let proposal_id = val.get("proposal_id").and_then(|v| v.as_u64()).unwrap_or(0);
     let Some(comment_id) = val
@@ -2110,7 +2113,9 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     if let Ok(Some(idx_item)) = db::get_item(TABLE_COMMENTS, &by_id_key, true) {
         if let Ok(v) = serde_json::from_str::<Value>(&idx_item.attributes_json) {
             let item_aid = resolve_item_author_id(&v, pepper.as_ref());
-            if item_aid.as_deref() != Some(author_id.as_str()) {
+            let is_owner = item_aid.as_deref() == Some(author_id.as_str())
+                && ctx.has_scope(SCOPE_COMMENTS_WRITE);
+            if !is_owner && !can_mod_delete {
                 return (403, json!({ "error": "you can only delete your own comments" }));
             }
             target_sk = v
@@ -2127,7 +2132,9 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 if v.get("id").and_then(|x| x.as_str()) == Some(comment_id) {
                     let item_aid = resolve_item_author_id(&v, pepper.as_ref());
-                    if item_aid.as_deref() != Some(author_id.as_str()) {
+                    let is_owner = item_aid.as_deref() == Some(author_id.as_str())
+                        && ctx.has_scope(SCOPE_COMMENTS_WRITE);
+                    if !is_owner && !can_mod_delete {
                         return (403, json!({ "error": "you can only delete your own comments" }));
                     }
                     target_sk = item.sk;

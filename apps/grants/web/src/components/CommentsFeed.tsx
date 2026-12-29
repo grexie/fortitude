@@ -46,7 +46,7 @@ import {
   type GrantProposal,
   type ParticipantRecord,
 } from "../api/types";
-import type { HoneypotSession } from "../wallet/honeypot";
+import { honeypotWallet, type HoneypotSession } from "../wallet/honeypot";
 import { LinkifiedText } from "./ExternalLinkGuard";
 
 interface CommentsFeedProps {
@@ -309,10 +309,11 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
     }
   };
 
-  const handleDelete = async (commentId: string) => {
+  const handleDelete = async (commentId: string, asModerator = false) => {
     setError(null);
     try {
-      await runWithSession((token) =>
+      const runner = asModerator ? runWithModSession : runWithSession;
+      await runner((token) =>
         deleteProposalComment({
           token,
           chainId,
@@ -678,12 +679,12 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                 </button>
               )}
 
-              {isMine &&
+              {(isMine || canModerate) &&
                 (confirmDeleteId === c.id ? (
                   <span className="inline-flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => void handleDelete(c.id)}
+                      onClick={() => void handleDelete(c.id, !isMine && canModerate)}
                       className="font-semibold text-[#DC2626] hover:underline dark:text-[#F87171]"
                     >
                       Confirm delete
@@ -701,7 +702,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                     type="button"
                     onClick={() => setConfirmDeleteId(c.id)}
                     className="inline-flex items-center gap-0.5 hover:text-[#DC2626] dark:hover:text-[#F87171]"
-                    title="Delete your comment"
+                    title={isMine ? "Delete your comment" : "Delete comment (moderator)"}
                   >
                     <Trash2 className="h-3 w-3" />
                     Delete
@@ -1215,16 +1216,19 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                 {waitingSignIn && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C7D2FE] bg-[#EEF2FF] px-3 py-2 text-[12px] text-[#3730A3] dark:border-[#312E81] dark:bg-[#1E1B4B]/60 dark:text-[#C7D2FE]">
                     <span>
-                      Approve the free off-chain sign-in message in your <strong>Honeypot Wallet</strong> tab (0 gas)…
+                      Switch to your connected <strong>Honeypot Wallet</strong> tab to approve the free sign-in message (0 gas) — or reconnect if you reloaded/closed Honeypot.
                     </span>
-                    <a
-                      href="https://honeypot.grexie.com"
-                      target="honeypot-wallet-tab"
-                      rel="noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearDiscussionToken(walletSession?.fortAddress);
+                        honeypotWallet.disconnect();
+                        onConnectWallet();
+                      }}
                       className="inline-flex items-center gap-1 rounded-full bg-[#4F46E5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4338CA]"
                     >
-                      Open Honeypot
-                    </a>
+                      Reconnect Honeypot
+                    </button>
                   </div>
                 )}
 

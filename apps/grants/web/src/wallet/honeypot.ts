@@ -489,8 +489,12 @@ export class HoneypotGrantsWallet {
       this.walletWindow?.focus();
     } catch {}
 
+    const startGen = this.pollAbortGen;
     const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
+      if (this.pollAbortGen !== startGen || !this.session) {
+        throw new Error("Wallet connection reset — reconnect Honeypot and try again.");
+      }
       const msgs = await this.poll(this.session.sessionTopic, this.session.sessionKeyHex);
       for (const m of msgs) {
         if (m.sender === this.selfId) continue;
@@ -501,6 +505,11 @@ export class HoneypotGrantsWallet {
             `${this.session.sessionTopic}:${m.sender}`
           );
           if (!isFreshTs(dec.ts)) continue;
+          if (dec.type === "wc_session_delete") {
+            if (m.sk) void this.ack(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk]);
+            this.saveSession(null);
+            throw new Error("Honeypot wallet disconnected — reconnect Honeypot and try again.");
+          }
           if (dec.type === "wc_session_response" && dec.id === reqId) {
             if (m.sk) void this.ack(this.session.sessionTopic, this.session.sessionKeyHex, [m.sk]);
             const errObj = dec.error as { message?: string } | undefined;
@@ -516,7 +525,10 @@ export class HoneypotGrantsWallet {
     throw new Error("Timed out waiting for message signature in Honeypot.");
   }
 
+  private pollAbortGen = 0;
+
   disconnect(): void {
+    this.pollAbortGen += 1;
     if (this.session) {
       void this.publish(this.session.sessionTopic, this.session.sessionKeyHex, {
         type: "wc_session_delete",
