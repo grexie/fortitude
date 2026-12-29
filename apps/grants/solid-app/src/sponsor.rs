@@ -1137,22 +1137,28 @@ fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSig
         disclosed_value,
     )?;
 
-    // Compute exact non-circular unsigned sponsored body digest matching fort-node::TxBody
+    // Compute exact non-circular v5 unsigned sponsored body digest matching
+    // `fort_crypto::compute_unsigned_sponsored_body_digest_v5` (`ZK-006` / `PQ-004`).
     let enc_notes_hash = match hash_encrypted_notes(enc_notes_arr) {
         Ok(h) => h,
         Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
     };
+    let mut acl_buf = Vec::with_capacity(64 + (read_set.len() + write_set.len()) * 40);
+    acl_buf.extend_from_slice(b"fort:tx:acl:v1:");
+    if let Err(e) = encode_state_keys(&mut acl_buf, read_set, "read_set") {
+        return Err((400, json!({ "ok": false, "error": e })));
+    }
+    if let Err(e) = encode_state_keys(&mut acl_buf, write_set, "write_set") {
+        return Err((400, json!({ "ok": false, "error": e })));
+    }
+    let acl_hash = sha3_256(&acl_buf);
+
     let mut unsigned_buf = Vec::with_capacity(320 + payload.len());
-    unsigned_buf.extend_from_slice(b"fort:tx:body:v4:sponsored-unsigned:");
+    unsigned_buf.extend_from_slice(b"fort:fip103:sponsor:body:v5:");
     unsigned_buf.extend_from_slice(&chain_id.to_le_bytes());
     unsigned_buf.extend_from_slice(&gas_limit.to_le_bytes());
     unsigned_buf.extend_from_slice(&gas_price.to_le_bytes());
-    if let Err(e) = encode_state_keys(&mut unsigned_buf, read_set, "read_set") {
-        return Err((400, json!({ "ok": false, "error": e })));
-    }
-    if let Err(e) = encode_state_keys(&mut unsigned_buf, write_set, "write_set") {
-        return Err((400, json!({ "ok": false, "error": e })));
-    }
+    unsigned_buf.extend_from_slice(&acl_hash);
     unsigned_buf.push(1);
     unsigned_buf.extend_from_slice(&anchor_root);
     unsigned_buf.extend_from_slice(&(nullifiers.len() as u32).to_le_bytes());
@@ -1172,9 +1178,8 @@ fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSig
         }
         None => unsigned_buf.push(0),
     }
-    if has_mode_b_deposit {
-        unsigned_buf.push(1);
-    }
+    // Unconditional 1-byte discriminant (`ZK-006`, `PQ-004`): NEVER omit `0u8`!
+    unsigned_buf.push(u8::from(has_mode_b_deposit));
     unsigned_buf.extend_from_slice(&fee.to_le_bytes());
     unsigned_buf.extend_from_slice(&caller_tag);
     unsigned_buf.push(1);
