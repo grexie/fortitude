@@ -9,7 +9,13 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { NETWORKS, type DaoStateSnapshot, type L1SponsorStatus } from "../api/types";
-import { formatFort, formatFortMetric, formatFortRemaining, shortHex } from "../codec/fip4";
+import {
+  computeL1SponsorTelemetry,
+  formatFort,
+  formatFortMetric,
+  formatFortRemaining,
+  shortHex,
+} from "../codec/fip4";
 import {
   encodeBridgePool4ToL1Calldata,
   encodeReclaimSponsorshipCalldata,
@@ -36,6 +42,17 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
 
   const pool4 = snapshot.pools[4];
   const net = NETWORKS[snapshot.chainId];
+
+  // Aggregate live per-contract L1 FIP-103 spend across bridged grants (kept distinct from DAO settled custody `[DAO-001]`).
+  const liveBridgedL1Spent = snapshot.sponsoredContracts.reduce((sum, sc) => {
+    const l1 = computeL1SponsorTelemetry(
+      sc.approvedAllocation,
+      l1SponsorStatus,
+      sc.targetContract,
+      snapshot.chainId
+    );
+    return l1 ? sum + l1.l1Spent : sum;
+  }, 0n);
 
   const handleBridge = async (target: string) => {
     const sid = l1SponsorStatus?.sponsor_id;
@@ -125,66 +142,21 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
             </div>
           </div>
           <div className="p-4">
-            <div className="fs-label">DAO Pool 4 Settled On-Chain</div>
+            <div className="fs-label">Sponsored Gas Burned</div>
             <div
               className="mt-1 font-mono text-[18px] font-semibold tabular-nums text-[#111113] dark:text-white"
-              title={`${formatFort(pool4.claimed, 18)} FORT`}
+              title={`Active L1 contract budgets burned: ${formatFort(liveBridgedL1Spent, 18)} FORT · Settled in DAO contract: ${formatFort(pool4.claimed, 18)} FORT`}
             >
-              {formatFortMetric(pool4.claimed)}
+              {formatFortMetric(pool4.claimed + liveBridgedL1Spent)}
             </div>
             <div className="mt-0.5 text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
-              Recorded in FortitudeGrantsDAO custody (separate from L1 paymaster telemetry)
+              {liveBridgedL1Spent > 0n
+                ? `${formatFortMetric(liveBridgedL1Spent)} live on L1 · ${formatFortMetric(pool4.claimed)} settled on expiry`
+                : "Burned by contract-scoped FIP-103 budgets"}
             </div>
           </div>
         </div>
       </div>
-
-      {/* `[DAO-001]` Separate Layer-1 FIP-103 Paymaster Telemetry (never conflated with DAO Pool 4 accounting) */}
-      {l1SponsorStatus && l1SponsorStatus.chain_id === snapshot.chainId && (
-        <div className="fs-card overflow-hidden">
-          <div className="fs-card-header">
-            <h2 className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
-              Layer-1 FIP-103 Paymaster Budget (Consensus Node Telemetry)
-            </h2>
-            <span className={l1SponsorStatus.active ? "fs-pill-shielded" : "fs-pill-muted"}>
-              {l1SponsorStatus.active ? "L1 Paymaster Active" : "L1 Paymaster Inactive"}
-            </span>
-          </div>
-          <div className="grid grid-cols-1 divide-y divide-[#E5E5E0] sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:divide-[#20242C]">
-            <div className="p-3.5">
-              <div className="fs-label">L1 Remaining Budget</div>
-              <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#198754] dark:text-[#56D39A]">
-                {formatFortMetric(BigInt(l1SponsorStatus.remaining_budget || "0"))}
-              </div>
-              <div className="mt-0.5 text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                Direct L1 sponsor registry balance
-              </div>
-            </div>
-            <div className="p-3.5">
-              <div className="fs-label">L1 Current Epoch Spent</div>
-              <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#111113] dark:text-white">
-                {formatFortMetric(BigInt(l1SponsorStatus.epoch_spent || "0"))}
-              </div>
-              <div className="mt-0.5 text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                Actual L1 gas burned this epoch
-              </div>
-            </div>
-            <div className="p-3.5">
-              <div className="fs-label">L1 Per-Tx / Per-Epoch Ceiling</div>
-              <div className="mt-1 font-mono text-[13px] font-semibold tabular-nums text-[#111113] dark:text-white">
-                {l1SponsorStatus.max_fee_per_tx
-                  ? `${formatFort(BigInt(l1SponsorStatus.max_fee_per_tx), 8)} / tx`
-                  : "—"}
-              </div>
-              <div className="mt-0.5 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                {l1SponsorStatus.max_spend_per_epoch
-                  ? `${formatFort(BigInt(l1SponsorStatus.max_spend_per_epoch), 2)} / epoch`
-                  : l1SponsorStatus.reason || "Not funded on L1"}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
 
       {msg && (
         <div className="rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-4 py-2.5 text-[12.5px] font-medium text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#7CE0B0]">
@@ -231,8 +203,16 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
                 </tr>
               ) : (
                 snapshot.sponsoredContracts.map((sc) => {
-                  const rem =
-                    sc.approvedAllocation > sc.spentAmount
+                  const l1 = computeL1SponsorTelemetry(
+                    sc.approvedAllocation,
+                    l1SponsorStatus,
+                    sc.targetContract,
+                    snapshot.chainId
+                  );
+                  const displayUsed = l1 && l1.l1Spent > sc.spentAmount ? l1.l1Spent : sc.spentAmount;
+                  const rem = l1
+                    ? l1.l1Remaining
+                    : sc.approvedAllocation > sc.spentAmount
                       ? sc.approvedAllocation - sc.spentAmount
                       : 0n;
                   const expired = snapshot.blockTimestampMs >= sc.expiresAt;
@@ -269,8 +249,14 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
                         {formatFort(sc.approvedAllocation, 2)} FORT
                       </td>
                       <td className="text-right font-mono tabular-nums">
-                        <div title={`${formatFort(sc.spentAmount, 18)} FORT`}>
-                          {formatFortMetric(sc.spentAmount)} used
+                        <div
+                          title={
+                            l1
+                              ? `L1 Paymaster live gas burned: ${formatFort(l1.l1Spent, 18)} FORT (DAO settled: ${formatFort(sc.spentAmount, 18)} FORT)`
+                              : `${formatFort(sc.spentAmount, 18)} FORT`
+                          }
+                        >
+                          {formatFortMetric(displayUsed)} {l1 ? "L1 used" : "used"}
                         </div>
                         <div
                           className="text-[11px] text-[#198754] dark:text-[#56D39A]"
@@ -282,7 +268,9 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
                       <td className="text-right font-mono text-[12px] tabular-nums">
                         <div>{formatFort(sc.maxFeePerTx, 8)} / tx</div>
                         <div className="text-[#71717A] dark:text-[#8B949E]">
-                          {formatFort(sc.maxSpendPerEpoch, 2)} / epoch
+                          {l1 && l1.l1EpochSpent > 0n
+                            ? `${formatFortMetric(l1.l1EpochSpent)} / ${formatFort(sc.maxSpendPerEpoch, 2)} epoch`
+                            : `${formatFort(sc.maxSpendPerEpoch, 2)} / epoch`}
                         </div>
                       </td>
                       <td className="text-right">

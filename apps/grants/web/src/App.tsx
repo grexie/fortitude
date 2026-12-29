@@ -17,7 +17,7 @@ import {
   type NetworkId,
 } from "./api/types";
 import { clearDiscussionToken } from "./api/commentsApi";
-import { isSponsorAllowlistedCalldata } from "./codec/fip4";
+import { computeL1SponsorTelemetry, isSponsorAllowlistedCalldata } from "./codec/fip4";
 import { Layout } from "./components/Layout";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProposalsPage } from "./pages/ProposalsPage";
@@ -100,6 +100,12 @@ export const App: React.FC = () => {
       let scheduleInitialRetry = false;
       try {
         const snap = await fetchDaoSnapshot(chainId, daoContract);
+        void fetch(`/api/sponsor/status?chain=${chainId}`, { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data) setSponsorStatus(data);
+          })
+          .catch(() => {});
         if (snap.isLive) {
           initialRetryCountRef.current = 0;
           setLoadError(null);
@@ -322,6 +328,28 @@ export const App: React.FC = () => {
   // telemetry — NEVER synthesize phantom DAO spend via `approvedAllocation - l1RemainingBudget`.
   const effectiveSnapshot = snapshot;
 
+  // Live L1 paymaster spend shown alongside settled DAO fees in the top-bar Sponsored pill.
+  const navSponsoredUsedWei = useMemo(() => {
+    const settled = effectiveSnapshot?.pools[4]?.claimed ?? 0n;
+    if (!effectiveSnapshot || !sponsorStatus) return settled;
+    const matched = effectiveSnapshot.sponsoredContracts.find(
+      (sc) =>
+        sponsorStatus.dao_contract &&
+        sc.targetContract.toLowerCase() === sponsorStatus.dao_contract.toLowerCase()
+    );
+    const cap =
+      matched?.approvedAllocation ??
+      BigInt(sponsorStatus.dao_grant?.approved_allocation || "0");
+    const l1 = computeL1SponsorTelemetry(
+      cap,
+      sponsorStatus,
+      matched?.targetContract ?? sponsorStatus.dao_contract,
+      effectiveSnapshot.chainId
+    );
+    if (!l1) return settled;
+    return l1.l1Spent > settled ? l1.l1Spent : settled;
+  }, [effectiveSnapshot, sponsorStatus]);
+
   const myParticipant = useMemo(() => {
     if (!effectiveSnapshot || !myCallerTag) return null;
     return (
@@ -369,7 +397,7 @@ export const App: React.FC = () => {
         onChangeDaoContract={handleChangeDaoContract}
         snapshot={effectiveSnapshot}
         wsStatus={wsStatus}
-        sponsoredSettledWei={effectiveSnapshot.pools[4].claimed}
+        sponsoredSettledWei={navSponsoredUsedWei}
         walletSession={walletSession}
         myParticipant={myParticipant}
         connecting={connecting}
@@ -387,6 +415,7 @@ export const App: React.FC = () => {
             element={
               <ProposalsPage
                 snapshot={effectiveSnapshot}
+                l1SponsorStatus={sponsorStatus}
                 walletSession={walletSession}
                 myCallerTag={myCallerTag}
                 myParticipant={myParticipant}

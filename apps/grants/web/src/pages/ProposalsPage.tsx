@@ -35,10 +35,17 @@ import {
   NETWORKS,
   type DaoStateSnapshot,
   type GrantProposal,
+  type L1SponsorStatus,
   type ParticipantRecord,
   type PoolId,
 } from "../api/types";
-import { formatFort, formatFortMetric, formatFortRemaining, shortHex } from "../codec/fip4";
+import {
+  computeL1SponsorTelemetry,
+  formatFort,
+  formatFortMetric,
+  formatFortRemaining,
+  shortHex,
+} from "../codec/fip4";
 import {
   encodeCastVoteCalldata,
   encodeRevokeGrantCalldata,
@@ -58,6 +65,7 @@ import { HONEYPOT_ORIGIN, honeypotWallet, type HoneypotSession } from "../wallet
 
 interface ProposalsPageProps {
   snapshot: DaoStateSnapshot;
+  l1SponsorStatus?: L1SponsorStatus | null;
   walletSession: HoneypotSession | null;
   myCallerTag: string | null;
   myParticipant: ParticipantRecord | null;
@@ -67,6 +75,7 @@ interface ProposalsPageProps {
 
 export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   snapshot,
+  l1SponsorStatus,
   walletSession,
   myCallerTag,
   myParticipant,
@@ -764,8 +773,20 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                       Math.round(selected.vestingDurationMs / 86_400_000) || 90
                     );
                     const approvedCap = sc?.approvedAllocation ?? selected.requestedAmount;
-                    const spent = sc?.spentAmount ?? selected.claimedAmount;
-                    const remaining = approvedCap > spent ? approvedCap - spent : 0n;
+                    const l1 = computeL1SponsorTelemetry(
+                      approvedCap,
+                      l1SponsorStatus,
+                      sc?.targetContract ?? selected.sponsoredContract,
+                      snapshot.chainId
+                    );
+                    const daoSettledSpent = sc?.spentAmount ?? selected.claimedAmount;
+                    const spent =
+                      l1 && l1.l1Spent > daoSettledSpent ? l1.l1Spent : daoSettledSpent;
+                    const remaining = l1
+                      ? l1.l1Remaining
+                      : approvedCap > daoSettledSpent
+                        ? approvedCap - daoSettledSpent
+                        : 0n;
                     const expiresAt =
                       sc?.expiresAt ??
                       (selected.vestingStartAt > 0
@@ -783,19 +804,29 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                         </div>
                         <p className="text-[12px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
                           Pool 4 sponsorship grants activate immediately with no cliff or milestone
-                          payouts. Funds strictly cover Layer 1 <code className="font-mono">FIP-103</code>{" "}
-                          consensus fees for the registered contract; any unspent allowance is
-                          reclaimable back to Pool 4 after expiry.
+                          payouts. Bridging moves this grant&apos;s allocation into a dedicated
+                          contract-scoped <code className="font-mono">FIP-103</code> L1 sponsor
+                          budget (<code className="font-mono">target_scope == Some(contract)</code>);
+                          unspent allowance settles back to Pool 4 on expiry.
                         </p>
                         <div className="grid grid-cols-3 gap-3 border-t border-[#E5E5E0] pt-3 text-[12px] dark:border-[#20242C]">
                           <div>
                             <div className="fs-label">Sponsored Fees Used</div>
                             <div
                               className="font-mono font-semibold tabular-nums"
-                              title={`${formatFort(spent, 18)} FORT`}
+                              title={
+                                l1
+                                  ? `L1 contract sponsor gas burned: ${formatFort(l1.l1Spent, 18)} FORT (DAO settled on expiry: ${formatFort(daoSettledSpent, 18)} FORT)`
+                                  : `${formatFort(spent, 18)} FORT`
+                              }
                             >
                               {formatFortMetric(spent)}
                             </div>
+                            {l1 && (
+                              <div className="mt-0.5 text-[10.5px] text-[#71717A] dark:text-[#8B949E]">
+                                L1 live · {formatFortMetric(l1.l1EpochSpent)} this epoch
+                              </div>
+                            )}
                           </div>
                           <div>
                             <div className="fs-label">Remaining Cap</div>

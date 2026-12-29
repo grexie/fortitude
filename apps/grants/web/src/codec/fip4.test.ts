@@ -8,6 +8,7 @@ import { parseSafeHttpUrl, tokenizeTextWithLinks } from "../components/ExternalL
 import {
   ONE_FORT,
   computeClaimableAt,
+  computeL1SponsorTelemetry,
   computeVestedAt,
   concatBytes,
   fip4SelectorHex,
@@ -71,6 +72,34 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
     expect(isSponsorAllowlistedCalldata("0x2f7c383f")).toBe(false); // setModerator
     expect(isSponsorAllowlistedCalldata("0x00000000")).toBe(false); // init
     expect(isSponsorAllowlistedCalldata("0x1234")).toBe(false); // too short
+  });
+
+  it("computes live L1 paymaster usage telemetry without mutating DAO settled accounting", () => {
+    const daoAddr = "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+    const cap = 10_000n * ONE_FORT;
+    const spent = 1_153_131_000_000n;
+    const rem = cap - spent;
+    const t = computeL1SponsorTelemetry(
+      cap,
+      {
+        active: true,
+        chain_id: 4314,
+        dao_contract: daoAddr,
+        remaining_budget: rem.toString(),
+        epoch_spent: spent.toString(),
+      },
+      daoAddr,
+      4314
+    );
+    expect(t).not.toBeNull();
+    expect(t!.l1Spent).toBe(spent);
+    expect(t!.l1Remaining).toBe(rem);
+    expect(formatFortMetric(t!.l1Spent)).toBe("1.2 μFORT");
+    expect(formatFortRemaining(t!.l1Remaining, cap)).toBe("9,999.99999884 FORT");
+    // Unmatched contract or chain returns null
+    expect(
+      computeL1SponsorTelemetry(cap, { active: true, chain_id: 4134, dao_contract: daoAddr, remaining_budget: rem.toString() }, daoAddr, 4314)
+    ).toBeNull();
   });
 
   it("[DAO-015] parseSafeHttpUrl and tokenizeTextWithLinks block userinfo, punycode, and dangerous schemes", () => {

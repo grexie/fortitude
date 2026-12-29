@@ -494,6 +494,51 @@ export function formatFortRemaining(remaining: bigint, cap: bigint): string {
   return `${formatFort(remaining, maxFrac)} FORT`;
 }
 
+export interface L1SponsorUsageTelemetry {
+  l1Remaining: bigint;
+  l1Spent: bigint;
+  l1EpochSpent: bigint;
+}
+
+/**
+ * Computes live Layer-1 `FIP-103` paymaster spend & remaining balance for a registered Pool 4
+ * contract without mutating or conflating `FortitudeGrantsDAO` contract settlement fields (`[DAO-001]`).
+ */
+export function computeL1SponsorTelemetry(
+  approvedAllocation: bigint,
+  l1Status:
+    | {
+        active?: boolean;
+        chain_id: number;
+        dao_contract?: string;
+        remaining_budget?: string;
+        epoch_spent?: string;
+      }
+    | null
+    | undefined,
+  targetContract: string | undefined,
+  chainId: number
+): L1SponsorUsageTelemetry | null {
+  if (
+    !l1Status ||
+    l1Status.chain_id !== chainId ||
+    !l1Status.dao_contract ||
+    !targetContract ||
+    l1Status.dao_contract.toLowerCase() !== targetContract.toLowerCase() ||
+    l1Status.remaining_budget == null
+  ) {
+    return null;
+  }
+  const l1Remaining = BigInt(l1Status.remaining_budget || "0");
+  const l1EpochSpent = BigInt(l1Status.epoch_spent || "0");
+  if (!l1Status.active && l1Remaining === 0n && l1EpochSpent === 0n) {
+    return null;
+  }
+  const delta = approvedAllocation > l1Remaining ? approvedAllocation - l1Remaining : 0n;
+  const l1Spent = delta >= l1EpochSpent ? delta : l1EpochSpent;
+  return { l1Remaining, l1Spent, l1EpochSpent };
+}
+
 export function parseFortToWei(input: string): bigint {
   const clean = input.trim().replace(/,/g, "");
   if (!/^\d+(\.\d+)?$/.test(clean)) {

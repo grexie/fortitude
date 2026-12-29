@@ -315,6 +315,15 @@ export interface L1SponsorStatus {
   epoch_spent?: string;
   max_gas_limit?: number;
   reason?: string;
+  dao_grant?: {
+    active: boolean;
+    proposal_id: number;
+    approved_allocation: string;
+    spent_amount: string;
+    max_fee_per_tx: string;
+    max_spend_per_epoch: string;
+    expires_at: number;
+  };
 }
 
 export interface DaoStateSnapshot {
