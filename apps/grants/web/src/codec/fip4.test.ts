@@ -40,6 +40,10 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
     expect(fip4SelectorHex("claimGrantVested(u64)")).toBe("0xe5484703");
     expect(fip4SelectorHex("getSponsoredContract(bytes32)")).toBe("0x13daa511");
     expect(fip4SelectorHex("getProposalSponsorship(u64)")).toBe("0xd26f57ef");
+    expect(fip4SelectorHex("setModerator(tag32,bool)")).toMatch(/^0x[0-9a-f]{8}$/);
+    expect(fip4SelectorHex("setProposalBlacklist(tag32,bool)")).toMatch(/^0x[0-9a-f]{8}$/);
+    expect(fip4SelectorHex("setDisplayAddrProposalBlacklist(bytes32,bool)")).toMatch(/^0x[0-9a-f]{8}$/);
+    expect(fip4SelectorHex("isProposalBlacklisted(tag32)")).toMatch(/^0x[0-9a-f]{8}$/);
   });
 
   it("validates canonical KoalaBear forts2: addresses and rejects corrupted checksums", () => {

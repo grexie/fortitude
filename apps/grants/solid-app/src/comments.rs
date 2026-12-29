@@ -15,11 +15,12 @@
 //!   counter races and guaranteeing at most 1 like per comment and 1 reaction per proposal per wallet.
 
 use crate::db;
+use crate::mcp::{call_view, dao_contract_for_chain, fip4_selector};
 use crate::mldsa65_fast::{verify_mldsa65, PK_LEN, SIG_LEN};
 use bech32::Hrp;
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use wasi::clocks::wall_clock;
 use wasi::random::random as wasi_random;
 
@@ -34,9 +35,213 @@ const MCP_AUTH_TTL_MS: u64 = 10 * 60 * 1000; // 10 minutes
 const SESSION_TTL_MS: u64 = 30 * 86_400 * 1000; // 30 days
 const MAX_COMMENT_CHARS: usize = 2000;
 const MAX_HANDLE_CHARS: usize = 32;
+const MAX_REASON_CHARS: usize = 280;
 const COMMENTS_PER_WINDOW: u64 = 20;
 const ACTIONS_PER_WINDOW: u64 = 120;
 const RATE_WINDOW_MS: u64 = 10 * 60 * 1000;
+const PROPOSAL_ACTION_COOLDOWN_MS: u64 = 5 * 60 * 1000; // 5 minutes per proposal
+
+fn check_proposal_cooldown(
+    chain_id: u64,
+    proposal_id: u64,
+    author_id: &str,
+    kind: &str,
+    action_label: &str,
+) -> Result<(), String> {
+    let key = db::KeyValue {
+        pk: format!("COOLDOWN#{kind}#{chain_id}#{proposal_id}#{author_id}"),
+        sk: None,
+    };
+    if let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) {
+            if let Some(last_ms) = doc.get("last_at_ms").and_then(|v| v.as_u64()) {
+                let until_ms = last_ms.saturating_add(PROPOSAL_ACTION_COOLDOWN_MS);
+                let now = now_ms();
+                if now < until_ms {
+                    let rem_sec = (until_ms - now + 999) / 1000;
+                    let mins = rem_sec / 60;
+                    let secs = rem_sec % 60;
+                    return Err(format!(
+                        "Please wait {mins}m {secs:02}s before {action_label} on Proposal #{proposal_id} again (5-minute cooldown)."
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stamp_proposal_cooldown(chain_id: u64, proposal_id: u64, author_id: &str, kind: &str) {
+    let item = db::Item {
+        pk: format!("COOLDOWN#{kind}#{chain_id}#{proposal_id}#{author_id}"),
+        sk: None,
+        attributes_json: json!({
+            "last_at_ms": now_ms(),
+            "cooldown_ms": PROPOSAL_ACTION_COOLDOWN_MS,
+        })
+        .to_string(),
+    };
+    let _ = db::put_item(TABLE_COMMENTS, &item);
+}
+
+fn validate_author_id(id: &str) -> bool {
+    id.starts_with("usr_")
+        && id.len() >= 12
+        && id.len() <= 40
+        && id[4..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sanitize_reason(raw: Option<&str>) -> String {
+    raw.unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_REASON_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Checks live on-chain `FortitudeGrantsDAO` whether `addr_bytes` is the registered display
+/// address of the active Bootstrap Grant Authority (`bootstrapMode() == true` and
+/// `tagByDisplayAddr(addr_bytes) == grantAuthority() != 0`).
+fn lookup_bootstrap_authority_tag(chain_id: u64, addr_bytes: &[u8; 32]) -> Option<String> {
+    let dao = dao_contract_for_chain(chain_id);
+    if dao.is_empty() {
+        return None;
+    }
+    let bm = call_view(chain_id, &dao, &fip4_selector("bootstrapMode()")).ok()?;
+    if bm.first().copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    let ga = call_view(chain_id, &dao, &fip4_selector("grantAuthority()")).ok()?;
+    if ga.len() < 32 || ga[..32].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut tag_call = Vec::with_capacity(36);
+    tag_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
+    tag_call.extend_from_slice(addr_bytes);
+    let caller_tag = call_view(chain_id, &dao, &tag_call).ok()?;
+    if caller_tag.len() < 32 || caller_tag[..32] != ga[..32] {
+        return None;
+    }
+    Some(hex::encode(&ga[..32]))
+}
+
+/// Live on-chain re-check so rotating or renouncing Grant Authority or exiting bootstrap mode
+/// immediately revokes off-chain moderation privileges without waiting for session expiry.
+fn is_live_bootstrap_authority_tag(chain_id: u64, tag_hex: &str) -> bool {
+    if tag_hex.len() != 64 || !tag_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let dao = dao_contract_for_chain(chain_id);
+    if dao.is_empty() {
+        return false;
+    }
+    let Ok(bm) = call_view(chain_id, &dao, &fip4_selector("bootstrapMode()")) else {
+        return false;
+    };
+    if bm.first().copied().unwrap_or(0) == 0 {
+        return false;
+    }
+    let Ok(ga) = call_view(chain_id, &dao, &fip4_selector("grantAuthority()")) else {
+        return false;
+    };
+    if ga.len() < 32 || ga[..32].iter().all(|&b| b == 0) {
+        return false;
+    }
+    hex::encode(&ga[..32]).eq_ignore_ascii_case(tag_hex)
+}
+
+fn onchain_proposal_count(chain_id: u64) -> u64 {
+    let dao = dao_contract_for_chain(chain_id);
+    if dao.is_empty() {
+        return 0;
+    }
+    let Ok(out) = call_view(chain_id, &dao, &fip4_selector("proposalCount()")) else {
+        return 0;
+    };
+    if out.len() < 8 {
+        return 0;
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&out[..8]);
+    u64::from_le_bytes(b)
+}
+
+fn is_user_blocked(chain_id: u64, author_id: &str) -> Option<String> {
+    let key = db::KeyValue {
+        pk: format!("BLOCKED#{chain_id}"),
+        sk: Some(format!("U#{author_id}")),
+    };
+    let item = db::get_item(TABLE_COMMENTS, &key, true).ok()??;
+    let doc: Value = serde_json::from_str(&item.attributes_json).ok()?;
+    Some(
+        doc.get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+fn is_appointed_moderator(chain_id: u64, author_id: &str) -> bool {
+    let key = db::KeyValue {
+        pk: format!("MODERATORS#{chain_id}"),
+        sk: Some(format!("U#{author_id}")),
+    };
+    matches!(db::get_item(TABLE_COMMENTS, &key, true), Ok(Some(_)))
+}
+
+fn is_bootstrap_authority_author_id(chain_id: u64, author_id: &str) -> bool {
+    let key = db::KeyValue {
+        pk: format!("AUTHORITY_ID#{chain_id}"),
+        sk: None,
+    };
+    match db::get_item(TABLE_COMMENTS, &key, true) {
+        Ok(Some(item)) => serde_json::from_str::<Value>(&item.attributes_json)
+            .ok()
+            .and_then(|v| {
+                let stored_aid = v.get("author_id")?.as_str()?;
+                let stored_tag = v.get("authority_tag_hex")?.as_str()?;
+                Some(stored_aid == author_id && is_live_bootstrap_authority_tag(chain_id, stored_tag))
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn record_user_activity(chain_id: u64, author_id: &str, proposal_id: u64) {
+    let item = db::Item {
+        pk: format!("USER_ACTIVITY#{chain_id}#{author_id}"),
+        sk: Some(format!("P#{proposal_id:010}")),
+        attributes_json: json!({
+            "proposal_id": proposal_id,
+            "updated_at_ms": now_ms(),
+        })
+        .to_string(),
+    };
+    let _ = db::put_item(TABLE_COMMENTS, &item);
+}
+
+#[derive(Clone)]
+struct SessionContext {
+    author_id: String,
+    default_handle: String,
+    authority_tags: HashMap<u64, String>,
+}
+
+impl SessionContext {
+    fn is_bootstrap_authority_on(&self, chain_id: u64) -> bool {
+        self.authority_tags
+            .get(&chain_id)
+            .map(|tag| is_live_bootstrap_authority_tag(chain_id, tag))
+            .unwrap_or(false)
+    }
+
+    fn is_moderator_on(&self, chain_id: u64) -> bool {
+        self.is_bootstrap_authority_on(chain_id) || is_appointed_moderator(chain_id, &self.author_id)
+    }
+}
 
 fn now_ms() -> u64 {
     let dt = wall_clock::now();
@@ -172,7 +377,7 @@ fn sanitize_handle(raw: Option<&str>) -> String {
         .to_string()
 }
 
-fn resolve_session_info(auth_header: Option<&str>) -> Option<(String, String)> {
+fn resolve_session_context(auth_header: Option<&str>) -> Option<SessionContext> {
     let hdr = auth_header?.trim();
     let tok = hdr
         .strip_prefix("Bearer ")
@@ -198,8 +403,20 @@ fn resolve_session_info(auth_header: Option<&str>) -> Option<(String, String)> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let mut authority_tags = HashMap::new();
+    if let Some(obj) = doc.get("authority_tags").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let (Ok(cid), Some(tag)) = (k.parse::<u64>(), v.as_str()) {
+                authority_tags.insert(cid, tag.to_string());
+            }
+        }
+    }
     if let Some(aid) = doc.get("author_id").and_then(|v| v.as_str()) {
-        return Some((aid.to_string(), default_handle));
+        return Some(SessionContext {
+            author_id: aid.to_string(),
+            default_handle,
+            authority_tags,
+        });
     }
     // Scrub legacy session item containing `address` into pseudonymous `author_id`
     if let Some(legacy_addr) = doc.get("address").and_then(|v| v.as_str()) {
@@ -217,13 +434,21 @@ fn resolve_session_info(auth_header: Option<&str>) -> Option<(String, String)> {
             .to_string(),
         };
         let _ = db::put_item(TABLE_COMMENTS, &scrubbed);
-        return Some((aid, default_handle));
+        return Some(SessionContext {
+            author_id: aid,
+            default_handle,
+            authority_tags,
+        });
     }
     None
 }
 
+fn resolve_session_info(auth_header: Option<&str>) -> Option<(String, String)> {
+    resolve_session_context(auth_header).map(|c| (c.author_id, c.default_handle))
+}
+
 fn resolve_session_author_id(auth_header: Option<&str>) -> Option<String> {
-    resolve_session_info(auth_header).map(|(aid, _)| aid)
+    resolve_session_context(auth_header).map(|c| c.author_id)
 }
 
 fn check_rate_limit(author_id: &str, bucket: &str, max_count: u64) -> Result<(), &'static str> {
@@ -346,6 +571,28 @@ fn verify_challenge_and_mint_session(
     let addr_bytes = derive_fort_address_bytes(&pk_bytes);
     let author_id = derive_author_id(&pepper, &addr_bytes);
 
+    // Cryptographically check on-chain whether this ML-DSA-65 signer is the live Bootstrap Grant Authority
+    // (addr_bytes stays strictly in RAM and is never persisted).
+    let mut authority_tags_map = serde_json::Map::new();
+    for cid in [4314u64, 4134u64] {
+        if let Some(tag_hex) = lookup_bootstrap_authority_tag(cid, &addr_bytes) {
+            authority_tags_map.insert(cid.to_string(), json!(tag_hex));
+            let _ = db::put_item(
+                TABLE_COMMENTS,
+                &db::Item {
+                    pk: format!("AUTHORITY_ID#{cid}"),
+                    sk: None,
+                    attributes_json: json!({
+                        "author_id": author_id,
+                        "authority_tag_hex": tag_hex,
+                        "updated_at_ms": now_ms(),
+                    })
+                    .to_string(),
+                },
+            );
+        }
+    }
+
     let raw_tok_hex = match random_hex(24) {
         Ok(h) => h,
         Err(e) => return Err((500, json!({ "error": e }))),
@@ -360,6 +607,7 @@ fn verify_challenge_and_mint_session(
         attributes_json: json!({
             "author_id": author_id,
             "default_handle": default_handle,
+            "authority_tags": Value::Object(authority_tags_map),
             "created_at_ms": now_ms(),
             "expires_at_ms": sess_exp,
         })
@@ -395,21 +643,33 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
 
 /// `GET /api/comments/auth/me`
 pub fn handle_auth_me(auth_header: Option<&str>) -> (u16, Value) {
-    match resolve_session_info(auth_header) {
-        Some((author_id, default_handle)) => (
-            200,
-            json!({
-                "authenticated": true,
-                "author_id": author_id,
-                "default_handle": default_handle,
-            }),
-        ),
+    match resolve_session_context(auth_header) {
+        Some(ctx) => {
+            let auth_4314 = ctx.is_bootstrap_authority_on(4314);
+            let auth_4134 = ctx.is_bootstrap_authority_on(4134);
+            let mod_4314 = ctx.is_moderator_on(4314);
+            let mod_4134 = ctx.is_moderator_on(4134);
+            (
+                200,
+                json!({
+                    "authenticated": true,
+                    "author_id": ctx.author_id,
+                    "default_handle": ctx.default_handle,
+                    "is_bootstrap_authority": auth_4314 || auth_4134,
+                    "is_moderator": mod_4314 || mod_4134,
+                    "bootstrap_authority_chains": { "4314": auth_4314, "4134": auth_4134 },
+                    "moderator_chains": { "4314": mod_4314, "4134": mod_4134 },
+                }),
+            )
+        }
         None => (
             200,
             json!({
                 "authenticated": false,
                 "author_id": Value::Null,
                 "default_handle": Value::Null,
+                "is_bootstrap_authority": false,
+                "is_moderator": false,
             }),
         ),
     }
@@ -942,9 +1202,18 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
     }
+    if is_user_blocked(chain_id, &author_id).is_some() {
+        return (
+            403,
+            json!({ "error": "Your account has been blocked from commenting or reacting on Fortitude Grants." }),
+        );
+    }
     let proposal_id = val.get("proposal_id").and_then(|v| v.as_u64()).unwrap_or(0);
     if proposal_id == 0 {
         return (400, json!({ "error": "missing valid proposal_id" }));
+    }
+    if let Err(msg) = check_proposal_cooldown(chain_id, proposal_id, &author_id, "cmt", "commenting") {
+        return (429, json!({ "error": msg }));
     }
     let stance = match normalize_stance(val.get("stance").and_then(|v| v.as_str())) {
         Ok(s) => s,
@@ -1035,6 +1304,8 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     if db::put_item(TABLE_COMMENTS, &item).is_err() {
         return (500, json!({ "error": "failed to store comment" }));
     }
+    record_user_activity(chain_id, &author_id, proposal_id);
+    stamp_proposal_cooldown(chain_id, proposal_id, &author_id, "cmt");
     (
         201,
         json!({
@@ -1125,6 +1396,12 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
     }
+    if is_user_blocked(chain_id, &author_id).is_some() {
+        return (
+            403,
+            json!({ "error": "Your account has been blocked from commenting or reacting on Fortitude Grants." }),
+        );
+    }
     let proposal_id = val.get("proposal_id").and_then(|v| v.as_u64()).unwrap_or(0);
     if proposal_id == 0 {
         return (400, json!({ "error": "missing valid proposal_id" }));
@@ -1159,6 +1436,17 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
         "unlike" => false,
         _ => !already_liked,
     };
+    if want_liked != already_liked {
+        if let Err(msg) = check_proposal_cooldown(
+            chain_id,
+            proposal_id,
+            &author_id,
+            "like",
+            "liking or unliking comments",
+        ) {
+            return (429, json!({ "error": msg }));
+        }
+    }
     let liked = if want_liked && !already_liked {
         let item = db::Item {
             pk: pk.clone(),
@@ -1173,11 +1461,14 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
         if db::put_item(TABLE_COMMENTS, &item).is_err() {
             return (500, json!({ "error": "failed to like comment" }));
         }
+        record_user_activity(chain_id, &author_id, proposal_id);
+        stamp_proposal_cooldown(chain_id, proposal_id, &author_id, "like");
         true
     } else if !want_liked && already_liked {
         if db::delete_item(TABLE_COMMENTS, &key).is_err() {
             return (500, json!({ "error": "failed to unlike comment" }));
         }
+        stamp_proposal_cooldown(chain_id, proposal_id, &author_id, "like");
         false
     } else {
         already_liked
@@ -1222,6 +1513,12 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
     }
+    if is_user_blocked(chain_id, &author_id).is_some() {
+        return (
+            403,
+            json!({ "error": "Your account has been blocked from commenting or reacting on Fortitude Grants." }),
+        );
+    }
     let proposal_id = val.get("proposal_id").and_then(|v| v.as_u64()).unwrap_or(0);
     if proposal_id == 0 {
         return (400, json!({ "error": "missing valid proposal_id" }));
@@ -1261,6 +1558,18 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         req_reaction
     };
 
+    if effective != existing_val {
+        if let Err(msg) = check_proposal_cooldown(
+            chain_id,
+            proposal_id,
+            &author_id,
+            "react",
+            "changing your like or dislike",
+        ) {
+            return (429, json!({ "error": msg }));
+        }
+    }
+
     if effective == 0 {
         let _ = db::delete_item(TABLE_COMMENTS, &key);
     } else {
@@ -1278,6 +1587,10 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         if db::put_item(TABLE_COMMENTS, &item).is_err() {
             return (500, json!({ "error": "failed to store reaction" }));
         }
+        record_user_activity(chain_id, &author_id, proposal_id);
+    }
+    if effective != existing_val {
+        stamp_proposal_cooldown(chain_id, proposal_id, &author_id, "react");
     }
 
     // Recompute exact aggregate counts
@@ -1292,6 +1605,551 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
             "down": down,
             "score": score,
             "my_reaction": my_reaction,
+        }),
+    )
+}
+
+/// Bulk-deletes ALL existing comments, comment likes, and proposal likes/dislikes authored by
+/// `target_author_id` across all proposals on `chain_id` (plus orphan likes on purged comments).
+fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, u64) {
+    let pepper = get_or_init_pepper().ok();
+    let mut proposal_ids: BTreeSet<u64> = BTreeSet::new();
+
+    // 1. Collect proposals from per-user activity index
+    let act_pk = format!("USER_ACTIVITY#{chain_id}#{target_author_id}");
+    let act_req = db::QueryRequest {
+        table: TABLE_COMMENTS.to_string(),
+        pk: act_pk.clone(),
+        sk_prefix: Some("P#".to_string()),
+        limit: Some(1000),
+        consistent_read: true,
+    };
+    let mut act_sks: Vec<String> = Vec::new();
+    if let Ok(res) = db::query(&act_req) {
+        for item in res.items {
+            if let Some(sk) = item.sk {
+                act_sks.push(sk);
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                if let Some(pid) = v.get("proposal_id").and_then(|x| x.as_u64()) {
+                    if pid > 0 {
+                        proposal_ids.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Also cover live on-chain proposals 1..=min(proposalCount(), 100) so pre-index records are scrubbed too
+    let onchain_cnt = onchain_proposal_count(chain_id).min(100);
+    for pid in 1..=onchain_cnt {
+        proposal_ids.insert(pid);
+    }
+
+    let mut purged_comments: u64 = 0;
+    let mut purged_likes: u64 = 0;
+    let mut purged_reactions: u64 = 0;
+
+    for pid in proposal_ids {
+        // A. Delete all comments authored by target_author_id on this proposal
+        let cmts_pk = format!("COMMENTS#{chain_id}#{pid}");
+        let cmts_req = db::QueryRequest {
+            table: TABLE_COMMENTS.to_string(),
+            pk: cmts_pk.clone(),
+            sk_prefix: Some("C#".to_string()),
+            limit: Some(500),
+            consistent_read: true,
+        };
+        let mut deleted_comment_ids: HashSet<String> = HashSet::new();
+        if let Ok(res) = db::query(&cmts_req) {
+            for item in res.items {
+                if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    let aid = resolve_item_author_id(&v, pepper.as_ref());
+                    if aid.as_deref() == Some(target_author_id) {
+                        if let Some(sk) = item.sk {
+                            if db::delete_item(
+                                TABLE_COMMENTS,
+                                &db::KeyValue {
+                                    pk: cmts_pk.clone(),
+                                    sk: Some(sk),
+                                },
+                            )
+                            .is_ok()
+                            {
+                                purged_comments += 1;
+                                if let Some(cid) = v.get("id").and_then(|x| x.as_str()) {
+                                    deleted_comment_ids.insert(cid.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // B. Delete all comment likes cast by target_author_id (and orphan likes on deleted comments)
+        let likes_pk = format!("LIKES#{chain_id}#{pid}");
+        let likes_req = db::QueryRequest {
+            table: TABLE_COMMENTS.to_string(),
+            pk: likes_pk.clone(),
+            sk_prefix: Some("L#".to_string()),
+            limit: Some(2000),
+            consistent_read: true,
+        };
+        if let Ok(res) = db::query(&likes_req) {
+            for item in res.items {
+                if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    let aid = resolve_item_author_id(&v, pepper.as_ref());
+                    let cid = v.get("comment_id").and_then(|x| x.as_str()).unwrap_or("");
+                    if aid.as_deref() == Some(target_author_id) || deleted_comment_ids.contains(cid)
+                    {
+                        if let Some(sk) = item.sk {
+                            if db::delete_item(
+                                TABLE_COMMENTS,
+                                &db::KeyValue {
+                                    pk: likes_pk.clone(),
+                                    sk: Some(sk),
+                                },
+                            )
+                            .is_ok()
+                            {
+                                if aid.as_deref() == Some(target_author_id) {
+                                    purged_likes += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // C. Delete any proposal thumbs up / down reaction cast by target_author_id
+        let react_pk = format!("REACTIONS#{chain_id}#{pid}");
+        let react_req = db::QueryRequest {
+            table: TABLE_COMMENTS.to_string(),
+            pk: react_pk.clone(),
+            sk_prefix: Some("R#".to_string()),
+            limit: Some(1000),
+            consistent_read: true,
+        };
+        if let Ok(res) = db::query(&react_req) {
+            for item in res.items {
+                if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    let aid = resolve_item_author_id(&v, pepper.as_ref());
+                    if aid.as_deref() == Some(target_author_id) {
+                        if let Some(sk) = item.sk {
+                            if db::delete_item(
+                                TABLE_COMMENTS,
+                                &db::KeyValue {
+                                    pk: react_pk.clone(),
+                                    sk: Some(sk),
+                                },
+                            )
+                            .is_ok()
+                            {
+                                purged_reactions += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Clean up the user's activity index entries
+    for sk in act_sks {
+        let _ = db::delete_item(
+            TABLE_COMMENTS,
+            &db::KeyValue {
+                pk: act_pk.clone(),
+                sk: Some(sk),
+            },
+        );
+    }
+
+    (purged_comments, purged_likes, purged_reactions)
+}
+
+fn require_bootstrap_authority(
+    auth_header: Option<&str>,
+    chain_id: u64,
+) -> Result<SessionContext, (u16, Value)> {
+    let Some(ctx) = resolve_session_context(auth_header) else {
+        return Err((
+            401,
+            json!({ "error": "sign in with your Bootstrap Grant Authority Honeypot wallet" }),
+        ));
+    };
+    if !ctx.is_bootstrap_authority_on(chain_id) {
+        return Err((
+            403,
+            json!({ "error": "only the active on-chain Bootstrap Grant Authority can perform this action (if you are the Grant Authority, reconnect/re-sign to refresh your authority claim)" }),
+        ));
+    }
+    Ok(ctx)
+}
+
+fn require_moderator_or_authority(
+    auth_header: Option<&str>,
+    chain_id: u64,
+) -> Result<SessionContext, (u16, Value)> {
+    let Some(ctx) = resolve_session_context(auth_header) else {
+        return Err((
+            401,
+            json!({ "error": "sign in with your Honeypot wallet to moderate" }),
+        ));
+    };
+    if !ctx.is_moderator_on(chain_id) {
+        return Err((
+            403,
+            json!({ "error": "requires active Bootstrap Grant Authority or appointed Moderator privileges" }),
+        ));
+    }
+    Ok(ctx)
+}
+
+fn resolve_target_author_id(val: &Value, chain_id: u64) -> Result<String, (u16, Value)> {
+    if let Some(aid) = val
+        .get("author_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !validate_author_id(aid) {
+            return Err((400, json!({ "error": "invalid `author_id` (expected `usr_...`)" })));
+        }
+        return Ok(aid.to_string());
+    }
+    if let (Some(pid), Some(cid)) = (
+        val.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1),
+        val.get("comment_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| validate_comment_id(s)),
+    ) {
+        let pepper = get_or_init_pepper().ok();
+        let req = db::QueryRequest {
+            table: TABLE_COMMENTS.to_string(),
+            pk: format!("COMMENTS#{chain_id}#{pid}"),
+            sk_prefix: Some("C#".to_string()),
+            limit: Some(500),
+            consistent_read: true,
+        };
+        if let Ok(res) = db::query(&req) {
+            for item in res.items {
+                if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    if v.get("id").and_then(|x| x.as_str()) == Some(cid) {
+                        if let Some(aid) = resolve_item_author_id(&v, pepper.as_ref()) {
+                            return Ok(aid);
+                        }
+                    }
+                }
+            }
+        }
+        return Err((404, json!({ "error": "comment not found to resolve author_id" })));
+    }
+    Err((
+        400,
+        json!({ "error": "provide `author_id` (`usr_...`) or both `proposal_id` and `comment_id`" }),
+    ))
+}
+
+/// `POST /api/comments/mod/block` (Bootstrap Grant Authority or appointed Moderator)
+pub fn handle_mod_block_user(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid JSON body" }));
+    };
+    let chain_id = val.get("chain_id").and_then(|v| v.as_u64()).unwrap_or(4314);
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    let ctx = match require_moderator_or_authority(auth_header, chain_id) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let target_author_id = match resolve_target_author_id(&val, chain_id) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    if target_author_id == ctx.author_id {
+        return (400, json!({ "error": "cannot block your own account" }));
+    }
+    if is_bootstrap_authority_author_id(chain_id, &target_author_id) {
+        return (
+            403,
+            json!({ "error": "cannot block the active Bootstrap Grant Authority" }),
+        );
+    }
+    if is_appointed_moderator(chain_id, &target_author_id) {
+        if !ctx.is_bootstrap_authority_on(chain_id) {
+            return (
+                403,
+                json!({ "error": "moderators cannot block other moderators; ask Bootstrap Grant Authority to revoke them first" }),
+            );
+        }
+        // Bootstrap Grant Authority blocking a moderator automatically revokes their mod role too
+        let _ = db::delete_item(
+            TABLE_COMMENTS,
+            &db::KeyValue {
+                pk: format!("MODERATORS#{chain_id}"),
+                sk: Some(format!("U#{target_author_id}")),
+            },
+        );
+    }
+
+    let reason = sanitize_reason(val.get("reason").and_then(|v| v.as_str()));
+    let purge_existing = val
+        .get("purge_existing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let (purged_comments, purged_likes, purged_reactions) = if purge_existing {
+        purge_all_user_activity(chain_id, &target_author_id)
+    } else {
+        (0, 0, 0)
+    };
+
+    let blocked_at_ms = now_ms();
+    let item = db::Item {
+        pk: format!("BLOCKED#{chain_id}"),
+        sk: Some(format!("U#{target_author_id}")),
+        attributes_json: json!({
+            "chain_id": chain_id,
+            "author_id": target_author_id,
+            "reason": reason,
+            "blocked_by": ctx.author_id,
+            "blocked_at_ms": blocked_at_ms,
+            "purged_comments": purged_comments,
+            "purged_comment_likes": purged_likes,
+            "purged_proposal_reactions": purged_reactions,
+        })
+        .to_string(),
+    };
+    if db::put_item(TABLE_COMMENTS, &item).is_err() {
+        return (500, json!({ "error": "failed to store user block record" }));
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "chain_id": chain_id,
+            "author_id": target_author_id,
+            "blocked": true,
+            "reason": reason,
+            "blocked_at_ms": blocked_at_ms,
+            "purge_existing": purge_existing,
+            "purged": {
+                "comments": purged_comments,
+                "comment_likes": purged_likes,
+                "proposal_reactions": purged_reactions,
+            }
+        }),
+    )
+}
+
+/// `POST /api/comments/mod/unblock` (Bootstrap Grant Authority or appointed Moderator)
+pub fn handle_mod_unblock_user(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid JSON body" }));
+    };
+    let chain_id = val.get("chain_id").and_then(|v| v.as_u64()).unwrap_or(4314);
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    if let Err(e) = require_moderator_or_authority(auth_header, chain_id) {
+        return e;
+    }
+    let Some(target_author_id) = val
+        .get("author_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| validate_author_id(s))
+    else {
+        return (400, json!({ "error": "missing or invalid `author_id` (`usr_...`)" }));
+    };
+    let key = db::KeyValue {
+        pk: format!("BLOCKED#{chain_id}"),
+        sk: Some(format!("U#{target_author_id}")),
+    };
+    if db::delete_item(TABLE_COMMENTS, &key).is_err() {
+        return (500, json!({ "error": "failed to unblock user" }));
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "chain_id": chain_id,
+            "author_id": target_author_id,
+            "blocked": false,
+        }),
+    )
+}
+
+/// `GET /api/comments/mod/blocked?chain=4314` (Bootstrap Grant Authority or appointed Moderator)
+pub fn handle_mod_list_blocked(chain_id: u64, auth_header: Option<&str>) -> (u16, Value) {
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    if let Err(e) = require_moderator_or_authority(auth_header, chain_id) {
+        return e;
+    }
+    let req = db::QueryRequest {
+        table: TABLE_COMMENTS.to_string(),
+        pk: format!("BLOCKED#{chain_id}"),
+        sk_prefix: Some("U#".to_string()),
+        limit: Some(500),
+        consistent_read: true,
+    };
+    let mut users = Vec::new();
+    if let Ok(res) = db::query(&req) {
+        for item in res.items {
+            if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                users.push(v);
+            }
+        }
+    }
+    users.sort_by(|a, b| {
+        b["blocked_at_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["blocked_at_ms"].as_u64().unwrap_or(0))
+    });
+    (
+        200,
+        json!({
+            "chain_id": chain_id,
+            "blocked_count": users.len(),
+            "blocked_users": users,
+        }),
+    )
+}
+
+/// `POST /api/comments/mod/grant` (Bootstrap Grant Authority ONLY)
+pub fn handle_mod_grant_moderator(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid JSON body" }));
+    };
+    let chain_id = val.get("chain_id").and_then(|v| v.as_u64()).unwrap_or(4314);
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    let ctx = match require_bootstrap_authority(auth_header, chain_id) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let target_author_id = match resolve_target_author_id(&val, chain_id) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    if is_user_blocked(chain_id, &target_author_id).is_some() {
+        return (
+            400,
+            json!({ "error": "unblock this user before granting moderator privileges" }),
+        );
+    }
+    let note = sanitize_reason(val.get("note").and_then(|v| v.as_str()));
+    let granted_at_ms = now_ms();
+    let item = db::Item {
+        pk: format!("MODERATORS#{chain_id}"),
+        sk: Some(format!("U#{target_author_id}")),
+        attributes_json: json!({
+            "chain_id": chain_id,
+            "author_id": target_author_id,
+            "note": note,
+            "granted_by": ctx.author_id,
+            "granted_at_ms": granted_at_ms,
+        })
+        .to_string(),
+    };
+    if db::put_item(TABLE_COMMENTS, &item).is_err() {
+        return (500, json!({ "error": "failed to grant moderator privileges" }));
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "chain_id": chain_id,
+            "author_id": target_author_id,
+            "is_moderator": true,
+            "note": note,
+            "granted_at_ms": granted_at_ms,
+        }),
+    )
+}
+
+/// `POST /api/comments/mod/revoke` (Bootstrap Grant Authority ONLY)
+pub fn handle_mod_revoke_moderator(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid JSON body" }));
+    };
+    let chain_id = val.get("chain_id").and_then(|v| v.as_u64()).unwrap_or(4314);
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    if let Err(e) = require_bootstrap_authority(auth_header, chain_id) {
+        return e;
+    }
+    let Some(target_author_id) = val
+        .get("author_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| validate_author_id(s))
+    else {
+        return (400, json!({ "error": "missing or invalid `author_id` (`usr_...`)" }));
+    };
+    let key = db::KeyValue {
+        pk: format!("MODERATORS#{chain_id}"),
+        sk: Some(format!("U#{target_author_id}")),
+    };
+    if db::delete_item(TABLE_COMMENTS, &key).is_err() {
+        return (500, json!({ "error": "failed to revoke moderator privileges" }));
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "chain_id": chain_id,
+            "author_id": target_author_id,
+            "is_moderator": false,
+        }),
+    )
+}
+
+/// `GET /api/comments/mod/moderators?chain=4314` (Bootstrap Grant Authority ONLY)
+pub fn handle_mod_list_moderators(chain_id: u64, auth_header: Option<&str>) -> (u16, Value) {
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    if let Err(e) = require_bootstrap_authority(auth_header, chain_id) {
+        return e;
+    }
+    let req = db::QueryRequest {
+        table: TABLE_COMMENTS.to_string(),
+        pk: format!("MODERATORS#{chain_id}"),
+        sk_prefix: Some("U#".to_string()),
+        limit: Some(200),
+        consistent_read: true,
+    };
+    let mut mods = Vec::new();
+    if let Ok(res) = db::query(&req) {
+        for item in res.items {
+            if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                mods.push(v);
+            }
+        }
+    }
+    mods.sort_by(|a, b| {
+        b["granted_at_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["granted_at_ms"].as_u64().unwrap_or(0))
+    });
+    (
+        200,
+        json!({
+            "chain_id": chain_id,
+            "moderator_count": mods.len(),
+            "moderators": mods,
         }),
     )
 }

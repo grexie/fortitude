@@ -311,3 +311,174 @@ export async function reactToProposal(args: {
     my_reaction: (Number(data.my_reaction ?? 0) as -1 | 0 | 1) || 0,
   };
 }
+
+export interface DiscussionAuthMe {
+  authenticated: boolean;
+  author_id: string | null;
+  default_handle: string | null;
+  is_bootstrap_authority: boolean;
+  is_moderator: boolean;
+}
+
+export interface BlockedUserRecord {
+  chain_id: number;
+  author_id: string;
+  reason: string;
+  blocked_at_ms: number;
+  purged_comments: number;
+  purged_comment_likes: number;
+  purged_proposal_reactions: number;
+}
+
+export interface ModeratorRecord {
+  chain_id: number;
+  author_id: string;
+  note: string;
+  granted_at_ms: number;
+}
+
+export async function fetchDiscussionMe(token: string | null): Promise<DiscussionAuthMe> {
+  if (!token) {
+    return {
+      authenticated: false,
+      author_id: null,
+      default_handle: null,
+      is_bootstrap_authority: false,
+      is_moderator: false,
+    };
+  }
+  const res = await fetch("/api/comments/auth/me", {
+    cache: "no-store",
+    headers: authHeaders(token),
+  });
+  const data = await res.json().catch(() => ({}));
+  return {
+    authenticated: Boolean(data.authenticated),
+    author_id: typeof data.author_id === "string" ? data.author_id : null,
+    default_handle: typeof data.default_handle === "string" ? data.default_handle : null,
+    is_bootstrap_authority: Boolean(data.is_bootstrap_authority),
+    is_moderator: Boolean(data.is_moderator),
+  };
+}
+
+export async function modBlockUser(args: {
+  token: string;
+  chainId: number;
+  authorId: string;
+  reason?: string;
+  purgeExisting?: boolean;
+}): Promise<{
+  author_id: string;
+  purged: { comments: number; comment_likes: number; proposal_reactions: number };
+}> {
+  const res = await fetch("/api/comments/mod/block", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...authHeaders(args.token) },
+    body: JSON.stringify({
+      chain_id: args.chainId,
+      author_id: args.authorId,
+      reason: args.reason || "",
+      purge_existing: args.purgeExisting !== false,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Failed to block user (HTTP ${res.status})`);
+    (err as any).status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+export async function modUnblockUser(args: {
+  token: string;
+  chainId: number;
+  authorId: string;
+}): Promise<void> {
+  const res = await fetch("/api/comments/mod/unblock", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...authHeaders(args.token) },
+    body: JSON.stringify({ chain_id: args.chainId, author_id: args.authorId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Failed to unblock user (HTTP ${res.status})`);
+    (err as any).status = res.status;
+    throw err;
+  }
+}
+
+export async function modListBlocked(
+  chainId: number,
+  token: string
+): Promise<BlockedUserRecord[]> {
+  const res = await fetch(`/api/comments/mod/blocked?chain=${encodeURIComponent(chainId)}`, {
+    cache: "no-store",
+    headers: authHeaders(token),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Failed to load blocked users (HTTP ${res.status})`);
+    (err as any).status = res.status;
+    throw err;
+  }
+  return Array.isArray(data.blocked_users) ? (data.blocked_users as BlockedUserRecord[]) : [];
+}
+
+export async function modGrantModerator(args: {
+  token: string;
+  chainId: number;
+  authorId: string;
+  note?: string;
+}): Promise<void> {
+  const res = await fetch("/api/comments/mod/grant", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...authHeaders(args.token) },
+    body: JSON.stringify({
+      chain_id: args.chainId,
+      author_id: args.authorId,
+      note: args.note || "",
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Failed to grant moderator (HTTP ${res.status})`);
+    (err as any).status = res.status;
+    throw err;
+  }
+}
+
+export async function modRevokeModerator(args: {
+  token: string;
+  chainId: number;
+  authorId: string;
+}): Promise<void> {
+  const res = await fetch("/api/comments/mod/revoke", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...authHeaders(args.token) },
+    body: JSON.stringify({ chain_id: args.chainId, author_id: args.authorId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Failed to revoke moderator (HTTP ${res.status})`);
+    (err as any).status = res.status;
+    throw err;
+  }
+}
+
+export async function modListModerators(
+  chainId: number,
+  token: string
+): Promise<ModeratorRecord[]> {
+  const res = await fetch(`/api/comments/mod/moderators?chain=${encodeURIComponent(chainId)}`, {
+    cache: "no-store",
+    headers: authHeaders(token),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Failed to load moderators (HTTP ${res.status})`);
+    (err as any).status = res.status;
+    throw err;
+  }
+  return Array.isArray(data.moderators) ? (data.moderators as ModeratorRecord[]) : [];
+}

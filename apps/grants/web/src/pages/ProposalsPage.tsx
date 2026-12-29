@@ -1089,6 +1089,10 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
               loading={discussionLoading}
               walletSession={walletSession}
               myParticipant={myParticipant}
+              isBootstrapAuthority={
+                snapshot.bootstrapMode &&
+                isGrantAuthorityCaller(myCallerTag, snapshot.grantAuthority)
+              }
               onConnectWallet={onConnectWallet}
               onCommentsChange={(next) => {
                 setComments(next);
@@ -1105,6 +1109,22 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
               }}
               onDiscussionAuthenticated={(tok) => setDiscussionToken(tok)}
               onOpenExternalLink={(url, source) => setExternalLinkWarning({ url, source })}
+              onModerationChanged={() => {
+                void fetchProposalDiscussion(snapshot.chainId, selected.id, discussionToken).then(
+                  (d) => {
+                    setComments(d.comments);
+                    setSentiment(d.sentiment);
+                  }
+                );
+                const ids = snapshot.proposals.map((p) => p.id);
+                if (ids.length > 0) {
+                  void fetchProposalsDiscussionSummary(
+                    snapshot.chainId,
+                    ids,
+                    discussionToken
+                  ).then((s) => setSummaries(s));
+                }
+              }}
             />
             </>
           )}

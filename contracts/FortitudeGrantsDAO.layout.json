@@ -410,6 +410,24 @@
       "offset": 0,
       "slot": 63,
       "ty": "mapping(bytes32=>u64)"
+    },
+    {
+      "name": "isModerator",
+      "offset": 0,
+      "slot": 64,
+      "ty": "mapping(tag32=>bool)"
+    },
+    {
+      "name": "proposalBlacklisted",
+      "offset": 0,
+      "slot": 65,
+      "ty": "mapping(tag32=>bool)"
+    },
+    {
+      "name": "displayAddrProposalBlacklisted",
+      "offset": 0,
+      "slot": 66,
+      "ty": "mapping(bytes32=>bool)"
     }
   ]
 }

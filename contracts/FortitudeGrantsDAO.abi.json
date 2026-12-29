@@ -492,6 +492,63 @@
     },
     {
       "kind": "function",
+      "name": "isModerator",
+      "signature": "isModerator(tag32)",
+      "selector": "0x581e8391",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "tag32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "proposalBlacklisted",
+      "signature": "proposalBlacklisted(tag32)",
+      "selector": "0x5d051f4f",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "tag32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
+      "name": "displayAddrProposalBlacklisted",
+      "signature": "displayAddrProposalBlacklisted(bytes32)",
+      "selector": "0xb9a92ae9",
+      "inputs": [
+        {
+          "name": "key0",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
+    },
+    {
+      "kind": "function",
       "name": "fundPool",
       "signature": "fundPool(u8)",
       "selector": "0x8d08d739",
@@ -671,6 +728,79 @@
       ],
       "outputs": [],
       "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "setModerator",
+      "signature": "setModerator(tag32,bool)",
+      "selector": "0x2f7c383f",
+      "inputs": [
+        {
+          "name": "account",
+          "type": "tag32"
+        },
+        {
+          "name": "enabled",
+          "type": "bool"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "setProposalBlacklist",
+      "signature": "setProposalBlacklist(tag32,bool)",
+      "selector": "0x175213a8",
+      "inputs": [
+        {
+          "name": "account",
+          "type": "tag32"
+        },
+        {
+          "name": "blacklisted",
+          "type": "bool"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "setDisplayAddrProposalBlacklist",
+      "signature": "setDisplayAddrProposalBlacklist(bytes32,bool)",
+      "selector": "0x34bb24d4",
+      "inputs": [
+        {
+          "name": "displayAddr",
+          "type": "bytes32"
+        },
+        {
+          "name": "blacklisted",
+          "type": "bool"
+        }
+      ],
+      "outputs": [],
+      "mutability": "mutable"
+    },
+    {
+      "kind": "function",
+      "name": "isProposalBlacklisted",
+      "signature": "isProposalBlacklisted(tag32)",
+      "selector": "0x604c7288",
+      "inputs": [
+        {
+          "name": "account",
+          "type": "tag32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "mutability": "view"
     },
     {
       "kind": "function",

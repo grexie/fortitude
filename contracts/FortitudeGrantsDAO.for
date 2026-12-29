@@ -130,8 +130,15 @@ contract FortitudeGrantsDAO {
     mapping(bytes32 => uint128) private _scMaxSpendPerEpoch;
     mapping(bytes32 => uint64) private _scExpiresAt;
 
+    // --- Mainnet Anti-Spam Governance: Delegated Moderators & Proposal Blacklist ---
+    mapping(tag32 => bool) public isModerator;
+    mapping(tag32 => bool) public proposalBlacklisted;
+    mapping(bytes32 => bool) public displayAddrProposalBlacklisted;
+
     // --- Events ---
     event AuthorityUpdated(tag32 indexed newAuthority, bool bootstrapMode);
+    event ModeratorUpdated(tag32 indexed account, bool enabled);
+    event ProposalBlacklistUpdated(tag32 indexed account, bytes32 indexed displayAddr, bool blacklisted);
     event PoolFunded(uint8 indexed poolId, uint128 amount, uint128 newAvailable);
     event ParticipantRegistered(tag32 indexed account, string handle, bytes32 spendPk);
     event ReceivingAddressUpdated(tag32 indexed account, bytes32 newSpendPk);
@@ -360,6 +367,65 @@ contract FortitudeGrantsDAO {
         emit ReputationUpdated(account, 0, 0, 0, 0);
     }
 
+    /// @notice Grants or revokes delegated moderation privileges (Bootstrap Grant Authority only).
+    function setModerator(tag32 account, bool enabled) external onlyAuthority {
+        require(account != bytes32(0), "GrantsDAO: zero account");
+        isModerator[account] = enabled;
+        emit ModeratorUpdated(account, enabled);
+    }
+
+    /// @notice Blacklists or unblacklists a DAO participant tag from submitting new proposals.
+    ///         Callable by Grant Authority or an appointed Moderator.
+    function setProposalBlacklist(tag32 account, bool blacklisted) external {
+        tag32 caller = msg.sender;
+        require(caller == grantAuthority || isModerator[caller], "GrantsDAO: not moderator or authority");
+        require(account != bytes32(0), "GrantsDAO: zero account");
+        if (blacklisted) {
+            require(account != grantAuthority, "GrantsDAO: cannot blacklist authority");
+            require(!isModerator[account] || caller == grantAuthority, "GrantsDAO: revoke moderator first");
+            if (isModerator[account]) {
+                isModerator[account] = false;
+                emit ModeratorUpdated(account, false);
+            }
+        }
+        proposalBlacklisted[account] = blacklisted;
+        bytes32 disp = _partDisplayAddr[account];
+        if (disp != bytes32(0)) {
+            displayAddrProposalBlacklisted[disp] = blacklisted;
+        }
+        emit ProposalBlacklistUpdated(account, disp, blacklisted);
+    }
+
+    /// @notice Blacklists or unblacklists a `fort1...` display address hash (`bytes32`) from
+    ///         submitting new proposals — effective even before registration and across re-links.
+    function setDisplayAddrProposalBlacklist(bytes32 displayAddr, bool blacklisted) external {
+        tag32 caller = msg.sender;
+        require(caller == grantAuthority || isModerator[caller], "GrantsDAO: not moderator or authority");
+        require(displayAddr != bytes32(0), "GrantsDAO: zero display addr");
+        tag32 linked = tagByDisplayAddr[displayAddr];
+        if (blacklisted && linked != bytes32(0)) {
+            require(linked != grantAuthority, "GrantsDAO: cannot blacklist authority");
+            require(!isModerator[linked] || caller == grantAuthority, "GrantsDAO: revoke moderator first");
+            if (isModerator[linked]) {
+                isModerator[linked] = false;
+                emit ModeratorUpdated(linked, false);
+            }
+        }
+        displayAddrProposalBlacklisted[displayAddr] = blacklisted;
+        if (linked != bytes32(0)) {
+            proposalBlacklisted[linked] = blacklisted;
+        }
+        emit ProposalBlacklistUpdated(linked, displayAddr, blacklisted);
+    }
+
+    /// @notice Returns true if `account` (or its linked `fort1...` display address) is blacklisted
+    ///         from issuing new grant proposals.
+    function isProposalBlacklisted(tag32 account) public view returns (bool) {
+        if (proposalBlacklisted[account]) return true;
+        bytes32 disp = _partDisplayAddr[account];
+        return disp != bytes32(0) && displayAddrProposalBlacklisted[disp];
+    }
+
     /// @notice Computes effective non-transferable, time-decaying voting power in exact integers.
     ///         `validatorBps <= 10000` guarantees Sybil non-amplification across split keys.
     function effectiveVotingPower(tag32 account) public view returns (uint128) {
@@ -404,6 +470,7 @@ contract FortitudeGrantsDAO {
         tag32 applicant = msg.sender;
         require(isRegistered[applicant], "GrantsDAO: register first");
         require(!repFraudSlashed[applicant], "GrantsDAO: fraud slashed");
+        require(!isProposalBlacklisted(applicant), "GrantsDAO: proposal blacklisted");
         require(poolId >= POOL_ECOSYSTEM && poolId <= POOL_SPONSORED, "GrantsDAO: bad poolId");
         require(bytes(title).length > 0 && bytes(title).length <= 160, "GrantsDAO: bad title");
         require(requestedAmount > 0, "GrantsDAO: zero amount");

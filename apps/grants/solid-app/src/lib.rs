@@ -329,6 +329,38 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                         Err(e) => (413, json!({ "error": e })),
                     }
                 }
+                (Method::Post, "/api/comments/mod/block") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_mod_block_user(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Post, "/api/comments/mod/unblock") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_mod_unblock_user(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Get, "/api/comments/mod/blocked") => {
+                    let chain_id = resolve_chain_id(query);
+                    comments::handle_mod_list_blocked(chain_id, auth_hdr.as_deref())
+                }
+                (Method::Post, "/api/comments/mod/grant") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_mod_grant_moderator(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Post, "/api/comments/mod/revoke") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_mod_revoke_moderator(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Get, "/api/comments/mod/moderators") => {
+                    let chain_id = resolve_chain_id(query);
+                    comments::handle_mod_list_moderators(chain_id, auth_hdr.as_deref())
+                }
                 (Method::Post, "/api/proposals/react") => {
                     match read_incoming_body(&request, 8 * 1024) {
                         Ok(b) => comments::handle_proposal_react(&b, auth_hdr.as_deref()),

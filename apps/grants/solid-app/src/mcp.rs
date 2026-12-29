@@ -47,7 +47,9 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 - **Proposal discussion & community sentiment** (comments, replies, comment likes, proposal 👍/👎 likes & dislikes) are **open to every Honeypot user** (0 gas, 0 reputation required):
   - Authenticate the user via `grants_start_wallet_auth` → user opens `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...` and signs a free off-chain ML-DSA-65 message in Honeypot → call `grants_poll_wallet_auth` to receive a 30-day pseudonymous `session_token` (`gc_...`).
   - **Zero address exposure:** the user's `fort1...` address and public key are **never** stored or published; every comment and reaction is keyed solely by an unlinkable server-peppered `usr_...` ID.
-  - Always confirm the wording/stance with the user before posting or deleting comments on their behalf.
+  - **5-minute per-proposal cooldown:** commenting, liking/unliking comments, and changing proposal likes/dislikes each enforce a 5-minute cooldown per user per proposal.
+  - **Bootstrap Grant Authority & Delegated Moderation:** Sessions signed by the live on-chain Bootstrap Grant Authority can block/unblock users (including bulk-deleting all existing comments, comment likes, and proposal reactions across all proposals), grant/revoke moderator privileges to other users, and prepare on-chain proposal blacklist/unblacklist transactions (`setProposalBlacklist` / `setDisplayAddrProposalBlacklist`) for Mainnet.
+  - Always confirm the wording/stance with the user before posting, deleting, or moderating on their behalf.
 
 ---
 
@@ -85,11 +87,22 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 | `grants_toggle_comment_like` | Like, unlike, or toggle a heart on a proposal comment (`action: "like" \| "unlike" \| "toggle"`) |
 | `grants_react_proposal` | Like (`"like"`), dislike (`"dislike"`), or remove reaction (`"unlike"` / `"clear"`) on a proposal (idempotent!) |
 
+### Bootstrap Grant Authority & Delegated Moderation Tools
+| Tool | Role | Purpose |
+|---|---|---|
+| `grants_mod_block_user` | Authority / Moderator | Block a user (`author_id` or `proposal_id`+`comment_id`) from commenting/liking/unliking & bulk-delete all their existing comments, comment likes, and proposal likes/dislikes (`purge_existing: true` default) |
+| `grants_mod_unblock_user` | Authority / Moderator | Unblock a previously blocked `author_id` (`usr_...`) |
+| `grants_mod_list_blocked` | Authority / Moderator | List blocked users with reason and purge counts |
+| `grants_mod_grant_moderator` | Bootstrap Grant Authority | Grant discussion moderation privileges to another user (`author_id` or `proposal_id`+`comment_id`) |
+| `grants_mod_revoke_moderator` | Bootstrap Grant Authority | Revoke discussion moderation privileges from an appointed moderator |
+| `grants_mod_list_moderators` | Bootstrap Grant Authority | List all appointed discussion moderators |
+
 ### On-Chain Action Links (Deferred to Honeypot Passkey Signing)
 | Tool | Purpose |
 |---|---|
 | `grants_create_proposal_link` | Draft a complete grant proposal -> computes `SHA3-256` `spec_hash`, FIP-4 `calldata_hex`, and returns a prefilled `https://grants.fortitude.grexie.com/apply?...` link |
 | `grants_create_vote_link` | Prepare an on-chain reputation vote (`yes` / `no` / `abstain`) -> encodes FIP-4 `castVote(u64,u8)` calldata and returns a clickable `https://grants.fortitude.grexie.com/proposals?id=...&vote=...` link |
+| `grants_create_proposal_blacklist_link` | Encode on-chain `setProposalBlacklist(tag32,bool)` or `setDisplayAddrProposalBlacklist(bytes32,bool)` calldata (Mainnet / v1.2+ DAO) to blacklist or unblacklist an address from issuing proposals via Honeypot Passkey |
 
 ---
 
@@ -120,7 +133,7 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 3. Once the user chooses a vote (`yes`, `no`, or `abstain`), call `grants_create_vote_link` and optionally offer to post a companion comment with `stance: "approve" | "reject"` explaining their rationale!
 "#;
 
-fn dao_contract_for_chain(chain_id: u64) -> String {
+pub(crate) fn dao_contract_for_chain(chain_id: u64) -> String {
     let env_val = if chain_id == 4134 {
         env_contract("FORT_GRANTS_CONTRACT_4134", "DAO_CONTRACT_4134")
     } else {
@@ -141,12 +154,12 @@ fn sha3_256(data: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn fip4_selector(sig: &str) -> [u8; 4] {
+pub(crate) fn fip4_selector(sig: &str) -> [u8; 4] {
     let d = sha3_256(sig.as_bytes());
     [d[0], d[1], d[2], d[3]]
 }
 
-fn call_view(chain_id: u64, contract: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn call_view(chain_id: u64, contract: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
     let body = serde_json::to_vec(&json!({
         "to": contract,
         "data": format!("0x{}", hex::encode(payload)),
@@ -751,7 +764,7 @@ pub fn tools_list() -> Value {
         },
         {
             "name": "grants_react_proposal",
-            "description": "Set or clear the wallet-authenticated user's thumbs-up / thumbs-down sentiment on a proposal (idempotent: 'like' sets +1, 'dislike' sets -1, 'unlike'/'clear' removes reaction).",
+            "description": "Set or clear the wallet-authenticated user's thumbs-up / thumbs-down sentiment on a proposal (idempotent: 'like' sets +1, 'dislike' sets -1, 'unlike'/'clear' removes reaction; 5-minute cooldown per proposal).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -761,6 +774,98 @@ pub fn tools_list() -> Value {
                     "session_token": { "type": "string", "description": "gc_... session token (optional if sent via Authorization header)" }
                 },
                 "required": ["proposal_id", "reaction"]
+            }
+        },
+        {
+            "name": "grants_mod_block_user",
+            "description": "Block a user from commenting, liking/unliking comments, and liking/disliking/unliking proposals, and bulk-delete all their existing comments, comment likes, and proposal reactions across all proposals. Requires Bootstrap Grant Authority or appointed Moderator session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "author_id": { "type": "string", "description": "Target pseudonymous author_id (usr_...). Optional if proposal_id + comment_id are provided." },
+                    "proposal_id": { "type": "integer", "minimum": 1, "description": "Optional proposal ID when resolving target author from comment_id" },
+                    "comment_id": { "type": "string", "description": "Optional comment ID (cmt_...) to identify and block its author" },
+                    "reason": { "type": "string", "maxLength": 280, "description": "Optional moderation reason" },
+                    "purge_existing": { "type": "boolean", "default": true, "description": "Bulk-delete all existing comments, comment likes, and proposal likes/dislikes by this user across all proposals" },
+                    "session_token": { "type": "string", "description": "gc_... session token from Bootstrap Grant Authority or Moderator" }
+                }
+            }
+        },
+        {
+            "name": "grants_mod_unblock_user",
+            "description": "Unblock a previously blocked user (author_id usr_...) so they can comment and react again. Requires Bootstrap Grant Authority or appointed Moderator session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "author_id": { "type": "string", "description": "Target pseudonymous author_id (usr_...)" },
+                    "session_token": { "type": "string" }
+                },
+                "required": ["author_id"]
+            }
+        },
+        {
+            "name": "grants_mod_list_blocked",
+            "description": "List all users blocked from Grants discussion/reactions on the given chain. Requires Bootstrap Grant Authority or appointed Moderator session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "session_token": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "grants_mod_grant_moderator",
+            "description": "Grant discussion moderation privileges (block/unblock/bulk-purge users) to another user by author_id (usr_...) or proposal_id + comment_id. Strictly requires active on-chain Bootstrap Grant Authority session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "author_id": { "type": "string", "description": "Target user's pseudonymous author_id (usr_...). Optional if proposal_id + comment_id are provided." },
+                    "proposal_id": { "type": "integer", "minimum": 1 },
+                    "comment_id": { "type": "string" },
+                    "note": { "type": "string", "maxLength": 280, "description": "Optional note about the appointed moderator" },
+                    "session_token": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "grants_mod_revoke_moderator",
+            "description": "Revoke discussion moderation privileges from an appointed moderator (author_id usr_...). Strictly requires active on-chain Bootstrap Grant Authority session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "author_id": { "type": "string", "description": "Moderator's pseudonymous author_id (usr_...)" },
+                    "session_token": { "type": "string" }
+                },
+                "required": ["author_id"]
+            }
+        },
+        {
+            "name": "grants_mod_list_moderators",
+            "description": "List all users granted discussion moderation privileges by the Bootstrap Grant Authority. Strictly requires active on-chain Bootstrap Grant Authority session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "session_token": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "grants_create_proposal_blacklist_link",
+            "description": "Prepare an on-chain transaction (Mainnet / FortitudeGrantsDAO v1.2+) to blacklist or unblacklist a fort1... display address or DAO tag32 from submitting new proposals (setProposalBlacklist / setDisplayAddrProposalBlacklist), deferred to Honeypot Passkey signing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "address_or_tag": { "type": "string", "description": "Bech32m fort1... address OR 64-hex DAO caller_tag (tag32)" },
+                    "action": { "type": "string", "enum": ["blacklist", "unblacklist"], "description": "'blacklist' to block from submitting proposals, or 'unblacklist' to restore" }
+                },
+                "required": ["address_or_tag", "action"]
             }
         }
     ])
@@ -1189,6 +1294,18 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
                     let reviewer_bps = r.read_u16();
                     let voting_power = r.read_u128();
                     let fraud_slashed = r.read_bool();
+                    let mut bl_call = Vec::with_capacity(36);
+                    bl_call.extend_from_slice(&fip4_selector("isProposalBlacklisted(tag32)"));
+                    bl_call.extend_from_slice(&tag_bytes);
+                    let proposal_blacklisted = call_view(chain_id, &dao, &bl_call)
+                        .map(|b| Fip4Reader::new(&b).read_bool())
+                        .unwrap_or(false);
+                    let mut mod_call = Vec::with_capacity(36);
+                    mod_call.extend_from_slice(&fip4_selector("isModerator(tag32)"));
+                    mod_call.extend_from_slice(&tag_bytes);
+                    let onchain_moderator = call_view(chain_id, &dao, &mod_call)
+                        .map(|b| Fip4Reader::new(&b).read_bool())
+                        .unwrap_or(false);
                     mcp_tool_ok(json!({
                         "chain_id": chain_id,
                         "caller_tag": format!("0x{}", hex::encode(tag_bytes)),
@@ -1202,7 +1319,9 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
                         "grantee_bps": grantee_bps,
                         "reviewer_bps": reviewer_bps,
                         "voting_power": voting_power.to_string(),
-                        "fraud_slashed": fraud_slashed
+                        "fraud_slashed": fraud_slashed,
+                        "proposal_blacklisted": proposal_blacklisted,
+                        "onchain_moderator": onchain_moderator
                     }))
                 }
                 Err(e) => mcp_tool_err(format!("getParticipant lookup failed: {e}")),
@@ -1669,6 +1788,182 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
             }
         }
 
+        "grants_mod_block_user" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err(
+                    "Authentication required: sign in with Bootstrap Grant Authority or Moderator wallet via `grants_start_wallet_auth` -> `grants_poll_wallet_auth`.",
+                );
+            }
+            let payload = json!({
+                "chain_id": chain_id,
+                "author_id": args.get("author_id").and_then(|v| v.as_str()),
+                "proposal_id": args.get("proposal_id").and_then(|v| v.as_u64()),
+                "comment_id": args.get("comment_id").and_then(|v| v.as_str()),
+                "reason": args.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+                "purge_existing": args.get("purge_existing").and_then(|v| v.as_bool()).unwrap_or(true),
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, val) = comments::handle_mod_block_user(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to block user"),
+                )
+            }
+        }
+
+        "grants_mod_unblock_user" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err("Authentication required (Bootstrap Grant Authority or Moderator session).");
+            }
+            let payload = json!({
+                "chain_id": chain_id,
+                "author_id": args.get("author_id").and_then(|v| v.as_str()).unwrap_or(""),
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, val) = comments::handle_mod_unblock_user(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to unblock user"),
+                )
+            }
+        }
+
+        "grants_mod_list_blocked" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err("Authentication required (Bootstrap Grant Authority or Moderator session).");
+            }
+            let (st, val) = comments::handle_mod_list_blocked(chain_id, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to list blocked users"),
+                )
+            }
+        }
+
+        "grants_mod_grant_moderator" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err("Authentication required (Bootstrap Grant Authority session).");
+            }
+            let payload = json!({
+                "chain_id": chain_id,
+                "author_id": args.get("author_id").and_then(|v| v.as_str()),
+                "proposal_id": args.get("proposal_id").and_then(|v| v.as_u64()),
+                "comment_id": args.get("comment_id").and_then(|v| v.as_str()),
+                "note": args.get("note").and_then(|v| v.as_str()).unwrap_or(""),
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, val) = comments::handle_mod_grant_moderator(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to grant moderator privileges"),
+                )
+            }
+        }
+
+        "grants_mod_revoke_moderator" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err("Authentication required (Bootstrap Grant Authority session).");
+            }
+            let payload = json!({
+                "chain_id": chain_id,
+                "author_id": args.get("author_id").and_then(|v| v.as_str()).unwrap_or(""),
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, val) = comments::handle_mod_revoke_moderator(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to revoke moderator privileges"),
+                )
+            }
+        }
+
+        "grants_mod_list_moderators" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err("Authentication required (Bootstrap Grant Authority session).");
+            }
+            let (st, val) = comments::handle_mod_list_moderators(chain_id, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to list moderators"),
+                )
+            }
+        }
+
+        "grants_create_proposal_blacklist_link" => {
+            let Some(raw_target) = args
+                .get("address_or_tag")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return mcp_tool_err("missing `address_or_tag` (`fort1...` or 64-hex DAO tag32)");
+            };
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let blacklisted = match action.as_str() {
+                "blacklist" => true,
+                "unblacklist" => false,
+                _ => return mcp_tool_err("`action` must be 'blacklist' or 'unblacklist'"),
+            };
+            let target_bytes = match decode_fort_address_bytes(raw_target) {
+                Ok(b) => b,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let is_display_addr = raw_target.to_ascii_lowercase().starts_with("fort1");
+            let fn_sig = if is_display_addr {
+                "setDisplayAddrProposalBlacklist(bytes32,bool)"
+            } else {
+                "setProposalBlacklist(tag32,bool)"
+            };
+            let mut calldata = Vec::with_capacity(37);
+            calldata.extend_from_slice(&fip4_selector(fn_sig));
+            calldata.extend_from_slice(&target_bytes);
+            calldata.push(if blacklisted { 1 } else { 0 });
+
+            mcp_tool_ok(json!({
+                "chain_id": chain_id,
+                "dao_contract": dao,
+                "target": raw_target,
+                "target_kind": if is_display_addr { "fort1_display_address" } else { "dao_tag32" },
+                "action": action,
+                "blacklisted": blacklisted,
+                "function": fn_sig,
+                "calldata_hex": format!("0x{}", hex::encode(&calldata)),
+                "next_steps": [
+                    "Call Honeypot MCP `honeypot_create_contract_call_link` with `dao_contract`, `calldata_hex`, and `chain_id` so the Grant Authority or on-chain Moderator can review and sign via Honeypot Passkey.",
+                    "Requires FortitudeGrantsDAO v1.2+ (Mainnet contract with on-chain proposal blacklist support)."
+                ]
+            }))
+        }
+
         _ => mcp_tool_err(format!("unknown Grants MCP tool: {name}")),
     }
 }
@@ -1676,13 +1971,13 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
 pub fn mcp_info_json() -> Value {
     json!({
         "name": "fortitude-grants",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "transport": "streamable-http",
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "endpoint": "https://grants.fortitude.grexie.com/mcp",
         "skill": "https://grants.fortitude.grexie.com/skill/SKILL.md",
         "custody": "zero-custody-honeypot-deeplink",
-        "tools_count": 15
+        "tools_count": 22
     })
 }
 

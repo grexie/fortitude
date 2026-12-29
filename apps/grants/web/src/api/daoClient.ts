@@ -300,6 +300,48 @@ export function encodeEnablePermissionlessCalldata(): string {
   return bytesToHex(fip4Selector("enablePermissionlessDaoMode()"), true);
 }
 
+export function encodeSetModeratorCalldata(accountTagHex: string, enabled: boolean): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("setModerator(tag32,bool)"),
+      encodeBytes32(accountTagHex),
+      encodeBool(enabled)
+    ),
+    true
+  );
+}
+
+export function encodeSetProposalBlacklistCalldata(
+  accountTagHex: string,
+  blacklisted: boolean
+): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("setProposalBlacklist(tag32,bool)"),
+      encodeBytes32(accountTagHex),
+      encodeBool(blacklisted)
+    ),
+    true
+  );
+}
+
+export function encodeSetDisplayAddrProposalBlacklistCalldata(
+  fortAddressOrBytes32: string,
+  blacklisted: boolean
+): string {
+  const bytes = fortAddressOrBytes32.trim().toLowerCase().startsWith("fort1")
+    ? decodeFortAddress(fortAddressOrBytes32)
+    : encodeBytes32(fortAddressOrBytes32);
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("setDisplayAddrProposalBlacklist(bytes32,bool)"),
+      bytes,
+      encodeBool(blacklisted)
+    ),
+    true
+  );
+}
+
 // ============================================================================
 // Live Chain + Contract Reader (Strict Live Data — No Dummy Preview Fixtures)
 // ============================================================================

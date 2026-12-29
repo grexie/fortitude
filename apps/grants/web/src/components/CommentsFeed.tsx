@@ -1,22 +1,36 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  Ban,
   CornerDownRight,
   Heart,
   MessageCircle,
   Send,
+  Shield,
+  ShieldAlert,
   ThumbsDown,
   ThumbsUp,
   Trash2,
+  UserCheck,
   Wallet,
+  X,
 } from "lucide-react";
 import {
   clearDiscussionToken,
   deleteProposalComment,
   ensureDiscussionSession,
+  fetchDiscussionMe,
   getSavedDiscussionToken,
+  modBlockUser,
+  modGrantModerator,
+  modListBlocked,
+  modListModerators,
+  modRevokeModerator,
+  modUnblockUser,
   postProposalComment,
   toggleCommentLike,
+  type BlockedUserRecord,
   type CommentStance,
+  type ModeratorRecord,
   type ProposalComment,
 } from "../api/commentsApi";
 import {
@@ -36,10 +50,12 @@ interface CommentsFeedProps {
   loading: boolean;
   walletSession: HoneypotSession | null;
   myParticipant: ParticipantRecord | null;
+  isBootstrapAuthority?: boolean;
   onConnectWallet: () => void;
   onCommentsChange: (next: ProposalComment[]) => void;
   onDiscussionAuthenticated?: (token: string) => void;
   onOpenExternalLink: (url: string, source: string) => void;
+  onModerationChanged?: () => void;
 }
 
 const AVATAR_GRADIENTS = [
@@ -97,10 +113,12 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   loading,
   walletSession,
   myParticipant,
+  isBootstrapAuthority = false,
   onConnectWallet,
   onCommentsChange,
   onDiscussionAuthenticated,
   onOpenExternalLink,
+  onModerationChanged,
 }) => {
   const [sortMode, setSortMode] = useState<"top" | "newest" | "oldest">("top");
   const [stanceFilter, setStanceFilter] = useState<"all" | CommentStance>("all");
@@ -114,7 +132,48 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   const [posting, setPosting] = useState(false);
   const [busyLikeId, setBusyLikeId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Moderation state (Bootstrap Grant Authority & appointed Moderators)
+  const [sessionIsAuthority, setSessionIsAuthority] = useState(false);
+  const [sessionIsModerator, setSessionIsModerator] = useState(false);
+  const [showModPanel, setShowModPanel] = useState(false);
+  const [modLoading, setModLoading] = useState(false);
+  const [blockedUsers, setBlockedUsers] = useState<BlockedUserRecord[]>([]);
+  const [moderators, setModerators] = useState<ModeratorRecord[]>([]);
+  const [newModId, setNewModId] = useState("");
+  const [newModNote, setNewModNote] = useState("");
+  const [blockTarget, setBlockTarget] = useState<{
+    authorId: string;
+    displayName: string;
+  } | null>(null);
+  const [blockReason, setBlockReason] = useState("");
+  const [blockPurgeExisting, setBlockPurgeExisting] = useState(true);
+  const [modBusy, setModBusy] = useState(false);
+
+  const canManageModerators = isBootstrapAuthority || sessionIsAuthority;
+  const canModerate = canManageModerators || sessionIsModerator;
+
+  useEffect(() => {
+    let active = true;
+    const tok = getSavedDiscussionToken(walletSession?.fortAddress);
+    if (!tok) {
+      setSessionIsAuthority(false);
+      setSessionIsModerator(false);
+      return;
+    }
+    void fetchDiscussionMe(tok)
+      .then((me) => {
+        if (!active) return;
+        setSessionIsAuthority(me.is_bootstrap_authority);
+        setSessionIsModerator(me.is_moderator);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [walletSession?.fortAddress, chainId]);
 
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -240,6 +299,128 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       setConfirmDeleteId(null);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Could not delete comment.");
+    }
+  };
+
+  const runWithModSession = async <T,>(fn: (token: string) => Promise<T>): Promise<T> => {
+    if (!walletSession) {
+      throw new Error("Connect your Honeypot wallet to moderate.");
+    }
+    let token = await ensureDiscussionSession(walletSession, chainId);
+    onDiscussionAuthenticated?.(token);
+    try {
+      return await fn(token);
+    } catch (err: any) {
+      // Refresh session once if cached token predates Bootstrap Grant Authority claim or expired
+      if (err?.status === 401 || (err?.status === 403 && isBootstrapAuthority)) {
+        clearDiscussionToken(walletSession.fortAddress);
+        token = await ensureDiscussionSession(walletSession, chainId);
+        onDiscussionAuthenticated?.(token);
+        return await fn(token);
+      }
+      throw err;
+    }
+  };
+
+  const loadModerationLists = async () => {
+    if (!canModerate || !walletSession) return;
+    setModLoading(true);
+    setError(null);
+    try {
+      const blocked = await runWithModSession((tok) => modListBlocked(chainId, tok));
+      setBlockedUsers(blocked);
+      if (canManageModerators) {
+        const mods = await runWithModSession((tok) => modListModerators(chainId, tok));
+        setModerators(mods);
+      }
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Failed to load moderation lists.");
+    } finally {
+      setModLoading(false);
+    }
+  };
+
+  const handleConfirmBlockUser = async () => {
+    if (!blockTarget) return;
+    setError(null);
+    setNotice(null);
+    setModBusy(true);
+    try {
+      const res = await runWithModSession((tok) =>
+        modBlockUser({
+          token: tok,
+          chainId,
+          authorId: blockTarget.authorId,
+          reason: blockReason.trim(),
+          purgeExisting: blockPurgeExisting,
+        })
+      );
+      if (blockPurgeExisting) {
+        onCommentsChange(comments.filter((c) => c.author_id !== blockTarget.authorId));
+      }
+      setNotice(
+        `Blocked ${blockTarget.displayName} (${res.author_id})` +
+          (blockPurgeExisting
+            ? ` — purged ${res.purged.comments} comments, ${res.purged.comment_likes} comment likes, and ${res.purged.proposal_reactions} proposal reactions.`
+            : ".")
+      );
+      setBlockTarget(null);
+      setBlockReason("");
+      onModerationChanged?.();
+      if (showModPanel) void loadModerationLists();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Failed to block user.");
+    } finally {
+      setModBusy(false);
+    }
+  };
+
+  const handleUnblockUser = async (authorId: string) => {
+    setError(null);
+    setNotice(null);
+    setModBusy(true);
+    try {
+      await runWithModSession((tok) => modUnblockUser({ token: tok, chainId, authorId }));
+      setBlockedUsers((prev) => prev.filter((u) => u.author_id !== authorId));
+      setNotice(`Unblocked ${authorId}.`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Failed to unblock user.");
+    } finally {
+      setModBusy(false);
+    }
+  };
+
+  const handleGrantModerator = async (authorId: string, note = "") => {
+    setError(null);
+    setNotice(null);
+    setModBusy(true);
+    try {
+      await runWithModSession((tok) =>
+        modGrantModerator({ token: tok, chainId, authorId: authorId.trim(), note: note.trim() })
+      );
+      setNewModId("");
+      setNewModNote("");
+      setNotice(`Granted moderation privileges to ${authorId.trim()}.`);
+      if (showModPanel) void loadModerationLists();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Failed to grant moderator privileges.");
+    } finally {
+      setModBusy(false);
+    }
+  };
+
+  const handleRevokeModerator = async (authorId: string) => {
+    setError(null);
+    setNotice(null);
+    setModBusy(true);
+    try {
+      await runWithModSession((tok) => modRevokeModerator({ token: tok, chainId, authorId }));
+      setModerators((prev) => prev.filter((m) => m.author_id !== authorId));
+      setNotice(`Revoked moderation privileges from ${authorId}.`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Failed to revoke moderator privileges.");
+    } finally {
+      setModBusy(false);
     }
   };
 
@@ -414,6 +595,35 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                     Delete
                   </button>
                 ))}
+
+              {!isMine && canModerate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBlockReason("");
+                    setBlockPurgeExisting(true);
+                    setBlockTarget({ authorId: c.author_id, displayName });
+                  }}
+                  className="inline-flex items-center gap-0.5 hover:text-[#DC2626] dark:hover:text-[#F87171]"
+                  title="Block user and purge all their comments and likes/dislikes"
+                >
+                  <Ban className="h-3 w-3" />
+                  Block &amp; Purge
+                </button>
+              )}
+
+              {!isMine && canManageModerators && (
+                <button
+                  type="button"
+                  disabled={modBusy}
+                  onClick={() => void handleGrantModerator(c.author_id, displayName)}
+                  className="inline-flex items-center gap-0.5 hover:text-[#4E2A9E] dark:hover:text-[#A78BFA]"
+                  title="Grant discussion moderation privileges to this user"
+                >
+                  <UserCheck className="h-3 w-3" />
+                  Make Mod
+                </button>
+              )}
             </div>
 
             {/* Inline Reply Composer */}
@@ -488,6 +698,24 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+          {canModerate && (
+            <button
+              type="button"
+              onClick={() => {
+                const next = !showModPanel;
+                setShowModPanel(next);
+                if (next) void loadModerationLists();
+              }}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium transition-colors ${
+                showModPanel
+                  ? "border-[#4E2A9E] bg-[#EDE9FE] text-[#4E2A9E] dark:border-[#7C3AED] dark:bg-[#2A204A] dark:text-[#C4B5FD]"
+                  : "border-[#E5E5E0] text-[#52525B] hover:bg-[#F4F4F5] dark:border-[#262932] dark:text-[#A1A1AA] dark:hover:bg-[#1E2129]"
+              }`}
+            >
+              <Shield className="h-3 w-3" />
+              Moderation
+            </button>
+          )}
           {(["top", "newest", "oldest"] as const).map((m) => (
             <button
               key={m}
@@ -545,9 +773,137 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           </div>
         )}
 
+        {notice && (
+          <div className="mb-3 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-3 py-2 text-[12px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
+            {notice}
+          </div>
+        )}
+
         {error && (
           <div className="mb-3 rounded-lg border border-[#F5C2C7] bg-[#FEF2F2] px-3 py-2 text-[12px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
             {error}
+          </div>
+        )}
+
+        {/* Bootstrap Grant Authority / Moderator Drawer */}
+        {canModerate && showModPanel && (
+          <div className="mb-4 space-y-3 rounded-xl border border-[#DDD6FE] bg-[#FAF5FF] p-3.5 text-[12px] dark:border-[#312456] dark:bg-[#151126]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#4E2A9E] dark:text-[#C4B5FD]">
+                <Shield className="h-3.5 w-3.5" />
+                {canManageModerators ? "Bootstrap Grant Authority Moderation" : "Moderator Controls"}
+              </span>
+              <button
+                type="button"
+                disabled={modLoading}
+                onClick={() => void loadModerationLists()}
+                className="text-[11px] font-medium text-[#52525B] hover:underline dark:text-[#A1A1AA]"
+              >
+                {modLoading ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+
+            <div>
+              <div className="mb-1.5 font-medium text-[#27272A] dark:text-[#E4E4E7]">
+                Blocked Users ({blockedUsers.length})
+              </div>
+              {blockedUsers.length === 0 ? (
+                <div className="text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">
+                  No blocked users on this network.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {blockedUsers.map((u) => (
+                    <div
+                      key={u.author_id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E5E0] bg-white px-2.5 py-1.5 dark:border-[#262932] dark:bg-[#101218]"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono text-[11.5px] font-semibold text-[#111113] dark:text-white">
+                          {u.author_id}
+                        </span>
+                        {u.reason && (
+                          <span className="ml-2 text-[11px] text-[#71717A] dark:text-[#9CA3AF]">
+                            — {u.reason}
+                          </span>
+                        )}
+                        <div className="text-[10.5px] text-[#71717A] dark:text-[#8B949E]">
+                          Purged {u.purged_comments} comments · {u.purged_comment_likes} likes ·{" "}
+                          {u.purged_proposal_reactions} reactions
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={modBusy}
+                        onClick={() => void handleUnblockUser(u.author_id)}
+                        className="fs-btn-secondary py-1 text-[11px]"
+                      >
+                        Unblock
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {canManageModerators && (
+              <div className="border-t border-[#E9D5FF] pt-3 dark:border-[#2A204A]">
+                <div className="mb-1.5 font-medium text-[#27272A] dark:text-[#E4E4E7]">
+                  Appointed Moderators ({moderators.length})
+                </div>
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  <input
+                    value={newModId}
+                    onChange={(e) => setNewModId(e.target.value)}
+                    placeholder="usr_... author ID"
+                    className="fs-input h-7 flex-1 font-mono text-[11.5px]"
+                  />
+                  <input
+                    value={newModNote}
+                    onChange={(e) => setNewModNote(e.target.value)}
+                    placeholder="Note (optional)"
+                    className="fs-input h-7 w-36 text-[11.5px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={modBusy || !newModId.trim()}
+                    onClick={() => void handleGrantModerator(newModId, newModNote)}
+                    className="fs-btn-primary h-7 px-2.5 text-[11px]"
+                  >
+                    Grant Mod
+                  </button>
+                </div>
+                {moderators.length > 0 && (
+                  <div className="space-y-1.5">
+                    {moderators.map((m) => (
+                      <div
+                        key={m.author_id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E5E0] bg-white px-2.5 py-1.5 dark:border-[#262932] dark:bg-[#101218]"
+                      >
+                        <div>
+                          <span className="font-mono text-[11.5px] font-semibold text-[#111113] dark:text-white">
+                            {m.author_id}
+                          </span>
+                          {m.note && (
+                            <span className="ml-2 text-[11px] text-[#71717A] dark:text-[#9CA3AF]">
+                              — {m.note}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={modBusy}
+                          onClick={() => void handleRevokeModerator(m.author_id)}
+                          className="fs-btn-danger py-1 text-[11px]"
+                        >
+                          Revoke
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -682,6 +1038,82 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           </div>
         )}
       </div>
+
+      {/* Block & Bulk Purge Confirmation Modal */}
+      {blockTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => !modBusy && setBlockTarget(null)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[#E5E5E0] bg-white shadow-2xl dark:border-[#242934] dark:bg-[#13161C]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
+              <div className="flex items-center gap-2 text-[14px] font-semibold text-[#B91C1C] dark:text-[#FCA5A5]">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>Block User &amp; Purge Activity</span>
+              </div>
+              <button
+                type="button"
+                disabled={modBusy}
+                onClick={() => setBlockTarget(null)}
+                className="rounded-md p-1 text-[#71717A] hover:bg-[#F5F5F2] dark:hover:bg-[#1D212B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3.5 px-5 py-4 text-[12.5px] text-[#3F3F46] dark:text-[#D4D4D8]">
+              <p>
+                Block <strong>{blockTarget.displayName}</strong> (
+                <code className="font-mono text-[11.5px]">{blockTarget.authorId}</code>) from
+                commenting, liking/unliking comments, and liking/disliking proposals?
+              </p>
+              <div>
+                <label className="fs-label mb-1 block">Reason (optional)</label>
+                <input
+                  value={blockReason}
+                  onChange={(e) => setBlockReason(e.target.value)}
+                  maxLength={280}
+                  placeholder="e.g. spam or abusive links"
+                  className="fs-input w-full text-[12.5px]"
+                />
+              </div>
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#F5C2C7] bg-[#FEF2F2] p-3 text-[12px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
+                <input
+                  type="checkbox"
+                  checked={blockPurgeExisting}
+                  onChange={(e) => setBlockPurgeExisting(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[#DC2626]"
+                />
+                <span>
+                  <strong>Bulk-delete all existing activity</strong> — removes all comments,
+                  comment likes, and proposal likes/dislikes by this user across all proposals.
+                </span>
+              </label>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
+              <button
+                type="button"
+                disabled={modBusy}
+                onClick={() => setBlockTarget(null)}
+                className="fs-btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={modBusy}
+                onClick={() => void handleConfirmBlockUser()}
+                className="fs-btn-danger inline-flex items-center gap-1.5"
+              >
+                <Ban className="h-3.5 w-3.5" />
+                {modBusy ? "Blocking…" : blockPurgeExisting ? "Block & Purge All" : "Block User"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
