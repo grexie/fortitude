@@ -10,7 +10,10 @@ import {
 } from "lucide-react";
 import { NETWORKS, type DaoStateSnapshot, type L1SponsorStatus } from "../api/types";
 import { formatFort, formatFortMetric, formatFortRemaining, shortHex } from "../codec/fip4";
-import { encodeReclaimSponsorshipCalldata } from "../api/daoClient";
+import {
+  encodeBridgePool4ToL1Calldata,
+  encodeReclaimSponsorshipCalldata,
+} from "../api/daoClient";
 import { CopyButton } from "../components/StatusPill";
 import type { HoneypotSession } from "../wallet/honeypot";
 
@@ -33,6 +36,28 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
 
   const pool4 = snapshot.pools[4];
   const net = NETWORKS[snapshot.chainId];
+
+  const handleBridge = async (target: string) => {
+    const sid = l1SponsorStatus?.sponsor_id;
+    if (!sid) {
+      setErr("L1 paymaster sponsor_id is not configured on this server.");
+      return;
+    }
+    setBusy(`bridge:${target}`);
+    setMsg(null);
+    setErr(null);
+    try {
+      const hash = await onExecuteTx(
+        "Bridge Pool 4 Allocation to L1 Paymaster",
+        encodeBridgePool4ToL1Calldata(target, sid)
+      );
+      if (hash) setMsg(`Bridged Pool 4 allocation to L1 FIP-103 paymaster! Tx: ${hash}`);
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : "Bridge to L1 failed");
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const handleReclaim = async (target: string) => {
     setBusy(target);
@@ -264,6 +289,22 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
                         <div className="font-mono text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
                           {new Date(sc.expiresAt).toLocaleDateString()}
                         </div>
+                        {sc.active &&
+                          !expired &&
+                          rem > 0n &&
+                          l1SponsorStatus?.sponsor_id &&
+                          l1SponsorStatus.chain_id === snapshot.chainId &&
+                          (l1SponsorStatus.funded === false ||
+                            BigInt(l1SponsorStatus.remaining_budget || "0") === 0n) && (
+                            <button
+                              type="button"
+                              disabled={!walletSession || busy === `bridge:${sc.targetContract}`}
+                              onClick={() => handleBridge(sc.targetContract)}
+                              className="fs-btn-emerald mt-1 py-1 text-[11px]"
+                            >
+                              <Fuel className="h-3 w-3" /> Bridge to L1
+                            </button>
+                          )}
                         {sc.active && expired && (
                           <button
                             type="button"

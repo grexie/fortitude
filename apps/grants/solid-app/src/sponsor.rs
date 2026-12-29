@@ -819,6 +819,7 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
                 "funded": false,
                 "chain_id": chain_id,
                 "dao_contract": dao_contract,
+                "sponsor_id": sponsor_id_hex,
                 "remaining_budget": "0",
                 "max_gas_limit": max_gas,
                 "dao_grant": dao_grant_json,

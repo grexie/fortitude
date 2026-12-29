@@ -307,6 +307,7 @@ export interface L1SponsorStatus {
   funded?: boolean;
   chain_id: number;
   dao_contract?: string;
+  sponsor_id?: string;
   sign_url?: string;
   remaining_budget?: string;
   max_fee_per_tx?: string;
