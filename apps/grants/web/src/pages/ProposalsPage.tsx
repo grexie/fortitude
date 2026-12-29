@@ -209,7 +209,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
               Proposals ({filtered.length})
             </span>
             <span className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-              {snapshot.isLive ? "Live On-Chain" : "Preview"}
+              {snapshot.isLive ? "Live On-Chain" : "Offline"}
             </span>
           </div>
           <div className="divide-y divide-[#F0F1F3] dark:divide-[#1E222A]">
@@ -751,7 +751,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             type="button"
                             disabled={
                               !walletSession ||
-                              (!isAuthority && !isReviewer && snapshot.isLive) ||
+                              (!isAuthority && !isReviewer) ||
                               Boolean(busyAction)
                             }
                             onClick={() =>

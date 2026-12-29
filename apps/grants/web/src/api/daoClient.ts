@@ -8,7 +8,6 @@
 
 import {
   Fip4Reader,
-  ONE_FORT,
   bytesToHex,
   concatBytes,
   decodeFortAddress,
@@ -84,29 +83,49 @@ export async function callContractView(
   contract: string,
   payload: Uint8Array
 ): Promise<Uint8Array> {
-  const res = await fetch(rpcUrl(chainId, "/call"), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      to: contract,
-      data: bytesToHex(payload, true),
-      gas_limit: 2_000_000,
-    }),
+  const body = JSON.stringify({
+    to: contract,
+    data: bytesToHex(payload, true),
+    gas_limit: 2_000_000,
   });
-  if (!res.ok) {
-    throw new Error(`RPC /call failed (HTTP ${res.status})`);
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, attempt === 1 ? 250 : 650));
+    }
+    try {
+      const res = await fetch(rpcUrl(chainId, "/call"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      });
+      if (!res.ok) {
+        const err = new Error(`RPC /call failed (HTTP ${res.status})`);
+        if (res.status >= 500 || res.status === 429 || res.status === 408) {
+          lastErr = err;
+          continue;
+        }
+        throw err;
+      }
+      const json = (await res.json()) as {
+        status?: string;
+        output_hex?: string;
+        output?: string | number[];
+        error?: string;
+      };
+      if (json.error) throw new Error(json.error);
+      if (typeof json.output_hex === "string") return hexToBytes(json.output_hex);
+      if (typeof json.output === "string") return hexToBytes(json.output);
+      if (Array.isArray(json.output)) return Uint8Array.from(json.output);
+      return new Uint8Array(0);
+    } catch (e) {
+      lastErr = e;
+      if (e instanceof Error && e.message.startsWith("RPC /call failed (HTTP 4")) {
+        throw e;
+      }
+    }
   }
-  const json = (await res.json()) as {
-    status?: string;
-    output_hex?: string;
-    output?: string | number[];
-    error?: string;
-  };
-  if (json.error) throw new Error(json.error);
-  if (typeof json.output_hex === "string") return hexToBytes(json.output_hex);
-  if (typeof json.output === "string") return hexToBytes(json.output);
-  if (Array.isArray(json.output)) return Uint8Array.from(json.output);
-  return new Uint8Array(0);
+  throw lastErr instanceof Error ? lastErr : new Error("RPC /call failed");
 }
 
 export function normalizeTag32Hex(tag: string | null | undefined): string | null {
@@ -282,7 +301,7 @@ export function encodeEnablePermissionlessCalldata(): string {
 }
 
 // ============================================================================
-// Live Chain + Contract Reader (With Clean Maranaia Preview Fallback)
+// Live Chain + Contract Reader (Strict Live Data — No Dummy Preview Fixtures)
 // ============================================================================
 
 export async function fetchDaoSnapshot(
@@ -298,6 +317,21 @@ export async function fetchDaoSnapshot(
   let quorumThreshold = 3;
   let genesisHash = net.defaultGenesisHash;
   let supplySnapshot: DaoStateSnapshot["supplySnapshot"] = undefined;
+
+  if (!net.live) {
+    return buildEmptySnapshot(
+      chainId,
+      blockHeight,
+      blockTimestampMs,
+      protocolVersion,
+      activeValidators,
+      totalValidators,
+      quorumThreshold,
+      genesisHash,
+      supplySnapshot,
+      daoContract
+    );
+  }
 
   try {
     const [statusRes, supplyRes] = await Promise.all([
@@ -353,7 +387,7 @@ export async function fetchDaoSnapshot(
   }
 
   if (!daoContract) {
-    return buildMaranaiaPreviewSnapshot(
+    return buildEmptySnapshot(
       chainId,
       blockHeight,
       blockTimestampMs,
@@ -583,7 +617,7 @@ export async function fetchDaoSnapshot(
       supplySnapshot,
     };
   } catch {
-    return buildMaranaiaPreviewSnapshot(
+    return buildEmptySnapshot(
       chainId,
       blockHeight,
       blockTimestampMs,
@@ -598,26 +632,26 @@ export async function fetchDaoSnapshot(
   }
 }
 
-function buildMaranaiaPreviewSnapshot(
+export function buildEmptySnapshot(
   chainId: NetworkId,
-  blockHeight: number,
-  nowMs: number,
-  protocolVersion: number,
-  activeValidators: number,
-  totalValidators: number,
-  quorumThreshold: number,
-  genesisHash: string,
+  blockHeight = 0,
+  nowMs = Date.now(),
+  protocolVersion = 14,
+  activeValidators = 0,
+  totalValidators = 0,
+  quorumThreshold = 0,
+  genesisHash = "",
   supplySnapshot?: DaoStateSnapshot["supplySnapshot"],
   configuredContract = ""
 ): DaoStateSnapshot {
-  const DAY = 86_400_000;
-  const grexieTag =
-    chainId === 4134
-      ? "0x3262b727f46de60095b6a8408ac30d41134fe869aec877612d24e42357747854"
-      : "0xac544e65ad76ed6d448cb6112521c543225e42681e61152924964a27f738d847";
-  const val1Tag = "0x2c8e91a453f0b7d14e6a32c81b9f05e27a4d81c36f90b2e45d1a7c83e9f01202";
-  const val2Tag = "0x6f19d4b072a8e5c391b740f2d8e36a51c904b7e2f8a16d3c50e94b72a1c83303";
-  const builderTag = "0x41b7e903c5d2a6f810e4c7b392d5f1a806e3b9c47d2a58f1c0e6b4d92a7f4404";
+  const emptyPool = (poolId: PoolId): PoolAccounting => ({
+    poolId,
+    available: 0n,
+    allocated: 0n,
+    claimed: 0n,
+    quarterlyCap: 0n,
+    quarterSpent: 0n,
+  });
 
   return {
     isLive: false,
@@ -630,235 +664,22 @@ function buildMaranaiaPreviewSnapshot(
     quorumThreshold,
     genesisHash: genesisHash || NETWORKS[chainId].defaultGenesisHash,
     daoContract: configuredContract,
-    grantAuthority: grexieTag,
-    bootstrapMode: true,
-    votingPeriodMs: 7 * DAY,
-    timelockMs: 3 * DAY,
-    quorumBps: 1500,
-    approvalBps: 5500,
-    totalActiveVotingPower: 96_000n,
+    grantAuthority: "",
+    bootstrapMode: false,
+    votingPeriodMs: 0,
+    timelockMs: 0,
+    quorumBps: 0,
+    approvalBps: 0,
+    totalActiveVotingPower: 0n,
     pools: {
-      1: {
-        poolId: 1,
-        available: 1_450_000n * ONE_FORT,
-        allocated: 42_000n * ONE_FORT,
-        claimed: 8_000n * ONE_FORT,
-        quarterlyCap: 350_000n * ONE_FORT,
-        quarterSpent: 50_000n * ONE_FORT,
-      },
-      2: {
-        poolId: 2,
-        available: 485_000n * ONE_FORT,
-        allocated: 15_000n * ONE_FORT,
-        claimed: 0n,
-        quarterlyCap: 150_000n * ONE_FORT,
-        quarterSpent: 15_000n * ONE_FORT,
-      },
-      3: {
-        poolId: 3,
-        available: 460_000n * ONE_FORT,
-        allocated: 40_000n * ONE_FORT,
-        claimed: 0n,
-        quarterlyCap: 150_000n * ONE_FORT,
-        quarterSpent: 40_000n * ONE_FORT,
-      },
-      4: {
-        poolId: 4,
-        available: 490_000n * ONE_FORT,
-        allocated: 8_750n * ONE_FORT,
-        claimed: 1_250n * ONE_FORT,
-        quarterlyCap: 150_000n * ONE_FORT,
-        quarterSpent: 10_000n * ONE_FORT,
-      },
+      1: emptyPool(1),
+      2: emptyPool(2),
+      3: emptyPool(3),
+      4: emptyPool(4),
     },
-    participants: [
-      {
-        callerTag: grexieTag,
-        registered: true,
-        handle: "grexie.authority",
-        profileUri: "https://fortitude.grexie.com",
-        spendPk: "0x7e147357b39ba3571e1a360301d0f621c554d0605d5bc375a9de904c49d71b0d",
-        registeredAt: nowMs - 45 * DAY,
-        validatorBps: 10_000,
-        storageUnits: 4,
-        granteeBps: 0,
-        reviewerBps: 10_000,
-        votingPower: 40_000n,
-        fraudSlashed: false,
-      },
-      {
-        callerTag: val1Tag,
-        registered: true,
-        handle: "maranaia-root-eu2a",
-        profileUri: "https://fortscan.grexie.com/testnet-maranaia/validators",
-        spendPk: "0x05c0b328f56c3f7ec2ab9633610d0a7e14d07d3e7fa26b61cf09394a9819b86d",
-        registeredAt: nowMs - 38 * DAY,
-        validatorBps: 10_000,
-        storageUnits: 3,
-        granteeBps: 0,
-        reviewerBps: 8_500,
-        votingPower: 30_000n,
-        fraudSlashed: false,
-      },
-      {
-        callerTag: val2Tag,
-        registered: true,
-        handle: "pq-audit-guild",
-        profileUri: "https://grants.fortitude.grexie.com/reviewers",
-        spendPk: "0x74452e4605d42335b16dcc23f1abec00776c9936a26e94366968a05a2e339f52",
-        registeredAt: nowMs - 29 * DAY,
-        validatorBps: 8_666,
-        storageUnits: 3,
-        granteeBps: 7_500,
-        reviewerBps: 9_500,
-        votingPower: 26_000n,
-        fraudSlashed: false,
-      },
-      {
-        callerTag: builderTag,
-        registered: true,
-        handle: "zk-sdk-collective",
-        profileUri: "https://github.com/grexie/fortitude",
-        spendPk: "0xe27fc827247a407eb2b6405c63c9457b89c5182c1823387c1d8cf42b1ca9d33b",
-        registeredAt: nowMs - 18 * DAY,
-        validatorBps: 0,
-        storageUnits: 0,
-        granteeBps: 6_000,
-        reviewerBps: 0,
-        votingPower: 0n,
-        fraudSlashed: false,
-      },
-    ],
-    proposals: [
-      {
-        id: 1,
-        poolId: 1,
-        status: 3,
-        applicant: builderTag,
-        recipient: builderTag,
-        applicantHandle: "zk-sdk-collective",
-        title: "Forlica FIP-114 Level 2 Circuit Debugger & Browser Prover SDK",
-        specUri: "https://fortitude.grexie.com/specs/FIP-114.md",
-        specHash: sha3Hex("proposal-1-forlica-zk-sdk"),
-        requestedAmount: 40_000n * ONE_FORT,
-        claimedAmount: 8_000n * ONE_FORT,
-        upfrontBps: 2000,
-        cliffDurationMs: 14 * DAY,
-        vestingDurationMs: 180 * DAY,
-        milestoneCount: 4,
-        approvedMilestones: 2,
-        createdAt: nowMs - 75 * DAY,
-        votingEndsAt: nowMs - 68 * DAY,
-        timelockEta: nowMs - 65 * DAY,
-        vestingStartAt: nowMs - 65 * DAY,
-        claimableNow: 10_444n * ONE_FORT,
-        yesWeight: 70_000n,
-        noWeight: 0n,
-        abstainWeight: 10_000n,
-        vetoWeight: 0n,
-        voterCount: 3,
-      },
-      {
-        id: 2,
-        poolId: 4,
-        status: 3,
-        applicant: grexieTag,
-        recipient: grexieTag,
-        applicantHandle: "grexie.authority",
-        title: "Honeypot Zero-FORT Onboarding & FRC-135 Alias Sponsorship Grant",
-        specUri: "https://fortitude.grexie.com/specs/FIP-103.md",
-        specHash: sha3Hex("proposal-2-honeypot-sponsorship"),
-        requestedAmount: 10_000n * ONE_FORT,
-        claimedAmount: 1_250n * ONE_FORT,
-        upfrontBps: 0,
-        cliffDurationMs: 0,
-        vestingDurationMs: 180 * DAY,
-        milestoneCount: 1,
-        approvedMilestones: 1,
-        createdAt: nowMs - 30 * DAY,
-        votingEndsAt: nowMs - 23 * DAY,
-        timelockEta: nowMs - 20 * DAY,
-        vestingStartAt: nowMs - 20 * DAY,
-        claimableNow: 0n,
-        yesWeight: 96_000n,
-        noWeight: 0n,
-        abstainWeight: 0n,
-        vetoWeight: 0n,
-        voterCount: 3,
-        sponsoredContract: "fort1fa6hrevkgns0cdpfhy9jq8saw66wve3mhyncqlwcfler39r38rjsmv87q0",
-        maxFeePerTx: 100_000_000_000n,
-        maxSpendPerEpoch: 250n * ONE_FORT,
-      },
-      {
-        id: 3,
-        poolId: 3,
-        status: 1,
-        applicant: val2Tag,
-        recipient: val2Tag,
-        applicantHandle: "pq-audit-guild",
-        title: "Independent KoalaBear FRI Soundness & FIP-115 Mode B Formal Audit",
-        specUri: "https://fortitude.grexie.com/specs/FIP-115.md",
-        specHash: sha3Hex("proposal-3-pq-audit"),
-        requestedAmount: 45_000n * ONE_FORT,
-        claimedAmount: 0n,
-        upfrontBps: 0,
-        cliffDurationMs: 30 * DAY,
-        vestingDurationMs: 90 * DAY,
-        milestoneCount: 3,
-        approvedMilestones: 0,
-        createdAt: nowMs - 2 * DAY,
-        votingEndsAt: nowMs + 5 * DAY,
-        timelockEta: 0,
-        vestingStartAt: 0,
-        claimableNow: 0n,
-        yesWeight: 40_000n,
-        noWeight: 0n,
-        abstainWeight: 0n,
-        vetoWeight: 0n,
-        voterCount: 1,
-      },
-      {
-        id: 4,
-        poolId: 2,
-        status: 2,
-        applicant: builderTag,
-        recipient: builderTag,
-        applicantHandle: "zk-sdk-collective",
-        title: "Forlica Developer Workshops & Shielded dApp Starter Kit",
-        specUri: "https://fortitude.grexie.com/specs/FORLICA.md",
-        specHash: sha3Hex("proposal-4-dev-workshops"),
-        requestedAmount: 15_000n * ONE_FORT,
-        claimedAmount: 0n,
-        upfrontBps: 1500,
-        cliffDurationMs: 14 * DAY,
-        vestingDurationMs: 120 * DAY,
-        milestoneCount: 3,
-        approvedMilestones: 0,
-        createdAt: nowMs - 9 * DAY,
-        votingEndsAt: nowMs - 2 * DAY,
-        timelockEta: nowMs + 1 * DAY,
-        vestingStartAt: 0,
-        claimableNow: 0n,
-        yesWeight: 66_000n,
-        noWeight: 10_000n,
-        abstainWeight: 0n,
-        vetoWeight: 0n,
-        voterCount: 3,
-      },
-    ],
-    sponsoredContracts: [
-      {
-        targetContract: "fort1fa6hrevkgns0cdpfhy9jq8saw66wve3mhyncqlwcfler39r38rjsmv87q0",
-        active: true,
-        proposalId: 2,
-        projectTitle: "Honeypot Zero-FORT Onboarding & FRC-135 Alias Sponsorship Grant",
-        approvedAllocation: 10_000n * ONE_FORT,
-        spentAmount: 1_250n * ONE_FORT,
-        maxFeePerTx: 100_000_000_000n,
-        maxSpendPerEpoch: 250n * ONE_FORT,
-        expiresAt: nowMs + 160 * DAY,
-      },
-    ],
+    participants: [],
+    proposals: [],
+    sponsoredContracts: [],
     supplySnapshot,
   };
 }

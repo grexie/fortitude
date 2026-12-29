@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import {
+  buildEmptySnapshot,
   fetchDaoSnapshot,
   fetchServerConfig,
   getSavedDaoContract,
@@ -25,12 +26,16 @@ export const App: React.FC = () => {
     () => getSavedDaoContract(4314) || NETWORKS[4314].defaultDaoContract
   );
   const [snapshot, setSnapshot] = useState<DaoStateSnapshot | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [wsStatus, setWsStatus] = useState<WsStreamStatus>("connecting");
   const hydratedKeyRef = useRef<string>("");
   const hydratedHeightRef = useRef<number>(0);
+  const liveChainIdRef = useRef<NetworkId | null>(null);
   const lastStateRootRef = useRef<string>("");
   const reloadInFlightRef = useRef<boolean>(false);
   const reloadQueuedRef = useRef<boolean>(false);
+  const initialRetryCountRef = useRef<number>(0);
+  const initialRetryTimerRef = useRef<number | null>(null);
 
   const [walletSession, setWalletSession] = useState<HoneypotSession | null>(
     () => honeypotWallet.session
@@ -80,32 +85,43 @@ export const App: React.FC = () => {
 
   const reloadState = useCallback(
     async (opts?: { force?: boolean }) => {
+      if (!NETWORKS[chainId].live) {
+        liveChainIdRef.current = null;
+        setLoadError(null);
+        setSnapshot(buildEmptySnapshot(chainId));
+        return;
+      }
       if (reloadInFlightRef.current) {
         reloadQueuedRef.current = true;
         return;
       }
       reloadInFlightRef.current = true;
       const scopeKey = `${chainId}:${daoContract}`;
+      let scheduleInitialRetry = false;
       try {
         const snap = await fetchDaoSnapshot(chainId, daoContract);
-        setSnapshot((prev) => {
-          // Never clobber an already-hydrated live snapshot for the same network/contract
-          // if a background re-hydration encounters a transient network blip.
-          if (
-            !opts?.force &&
-            prev &&
-            prev.isLive &&
-            !snap.isLive &&
-            hydratedKeyRef.current === scopeKey
-          ) {
-            return prev;
-          }
+        if (snap.isLive) {
+          initialRetryCountRef.current = 0;
+          setLoadError(null);
+          liveChainIdRef.current = chainId;
           hydratedKeyRef.current = scopeKey;
-          if (snap.isLive) {
-            hydratedHeightRef.current = Math.max(hydratedHeightRef.current, snap.blockHeight);
+          hydratedHeightRef.current = Math.max(hydratedHeightRef.current, snap.blockHeight);
+          setSnapshot(snap);
+        } else {
+          // Never flash empty or dummy data on a live network while initial RPC hydration is still retrying.
+          const hadLiveForChain = liveChainIdRef.current === chainId;
+          if (!hadLiveForChain) {
+            setSnapshot(null);
+            if (initialRetryCountRef.current < 3) {
+              initialRetryCountRef.current += 1;
+              scheduleInitialRetry = true;
+            } else {
+              setLoadError(
+                `Unable to sync live Fortitude Grants DAO state from ${NETWORKS[chainId].name} RPC.`
+              );
+            }
           }
-          return snap;
-        });
+        }
         const directTag = normalizeTag32Hex(walletSession?.contractTags?.[daoContract]);
         if (directTag) {
           setMyCallerTag(directTag);
@@ -116,7 +132,7 @@ export const App: React.FC = () => {
             walletSession.fortAddress
           ).catch(() => null);
           setMyCallerTag(normalizeTag32Hex(tag));
-        } else {
+        } else if (snap.isLive) {
           setMyCallerTag(null);
         }
       } finally {
@@ -124,6 +140,14 @@ export const App: React.FC = () => {
         if (reloadQueuedRef.current) {
           reloadQueuedRef.current = false;
           void reloadState();
+        } else if (scheduleInitialRetry) {
+          if (initialRetryTimerRef.current !== null) {
+            window.clearTimeout(initialRetryTimerRef.current);
+          }
+          initialRetryTimerRef.current = window.setTimeout(() => {
+            initialRetryTimerRef.current = null;
+            void reloadState({ force: opts?.force });
+          }, 1200);
         }
       }
     },
@@ -134,9 +158,29 @@ export const App: React.FC = () => {
   useEffect(() => {
     hydratedHeightRef.current = 0;
     lastStateRootRef.current = "";
+    initialRetryCountRef.current = 0;
+    setLoadError(null);
+    if (initialRetryTimerRef.current !== null) {
+      window.clearTimeout(initialRetryTimerRef.current);
+      initialRetryTimerRef.current = null;
+    }
+    if (!NETWORKS[chainId].live) {
+      liveChainIdRef.current = null;
+      setSnapshot(buildEmptySnapshot(chainId));
+      return;
+    }
+    if (liveChainIdRef.current !== chainId) {
+      liveChainIdRef.current = null;
+    }
     // Clear stale snapshot from another network so we never flash old or dummy data before live load
-    setSnapshot((prev) => (prev && prev.chainId === chainId ? prev : null));
+    setSnapshot((prev) => (prev && prev.chainId === chainId && prev.isLive ? prev : null));
     void reloadState({ force: true });
+    return () => {
+      if (initialRetryTimerRef.current !== null) {
+        window.clearTimeout(initialRetryTimerRef.current);
+        initialRetryTimerRef.current = null;
+      }
+    };
   }, [chainId, reloadState]);
 
   // 2. Real-time updates via WebSocket (/ws) — no periodic REST polling loop.
@@ -185,6 +229,7 @@ export const App: React.FC = () => {
   }, [chainId, reloadState]);
 
   const handleChangeChain = (next: NetworkId) => {
+    if (next === chainId) return;
     setChainId(next);
     const local = getSavedDaoContract(next);
     setDaoContract(local || serverContracts[next] || NETWORKS[next].defaultDaoContract || "");
@@ -320,11 +365,29 @@ export const App: React.FC = () => {
 
   if (!effectiveSnapshot) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F7F7F5] text-[13px] text-[#71717A] dark:bg-[#0C0D10] dark:text-[#8B949E]">
-        <div className="flex items-center gap-2.5">
-          <img src="/logo.png" alt="Fortitude" className="h-6 w-6 rounded-full" />
-          <span>Syncing Fortitude Grants DAO…</span>
-        </div>
+      <div className="flex min-h-screen items-center justify-center bg-[#F7F7F5] px-4 text-[13px] text-[#71717A] dark:bg-[#0C0D10] dark:text-[#8B949E]">
+        {loadError ? (
+          <div className="flex max-w-sm flex-col items-center gap-3 text-center">
+            <img src="/logo.png" alt="Fortitude" className="h-7 w-7 rounded-full" />
+            <p className="text-[#111113] dark:text-[#F4F4F5]">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                initialRetryCountRef.current = 0;
+                setLoadError(null);
+                void reloadState({ force: true });
+              }}
+              className="fs-btn-primary"
+            >
+              Retry Sync
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2.5">
+            <img src="/logo.png" alt="Fortitude" className="h-6 w-6 rounded-full" />
+            <span>Syncing Fortitude Grants DAO…</span>
+          </div>
+        )}
       </div>
     );
   }
