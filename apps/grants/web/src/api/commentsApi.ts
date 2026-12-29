@@ -14,13 +14,14 @@ export interface ProposalComment {
   chain_id: number;
   proposal_id: number;
   parent_id: string | null;
-  author_address: string;
+  author_id: string;
   author_handle: string;
   stance: CommentStance;
   body: string;
   created_at_ms: number;
   like_count: number;
   liked_by_me: boolean;
+  is_mine: boolean;
 }
 
 export interface ProposalDiscussionResponse {
@@ -96,7 +97,7 @@ export async function ensureDiscussionSession(
   const chalRes = await fetch("/api/comments/auth/challenge", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ address: walletSession.fortAddress }),
+    body: JSON.stringify({}),
   });
   const chalData = await chalRes.json().catch(() => ({}));
   if (!chalRes.ok || !chalData.nonce || !chalData.message) {
@@ -110,7 +111,6 @@ export async function ensureDiscussionSession(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       nonce: chalData.nonce,
-      address: walletSession.fortAddress,
       public_key_hex: walletSession.publicKeyHex,
       signature_hex: signatureHex,
     }),

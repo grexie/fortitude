@@ -527,9 +527,6 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                       >
                         {formatSignedScore(sentiment.score)}
                       </span>
-                      <span className="hidden text-[11px] text-[#71717A] sm:inline dark:text-[#8B949E]">
-                        Open to everyone · Off-chain
-                      </span>
                     </div>
 
                     <div className="flex items-center gap-1.5">

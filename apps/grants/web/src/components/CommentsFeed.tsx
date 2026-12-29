@@ -20,7 +20,6 @@ import {
   type ProposalComment,
 } from "../api/commentsApi";
 import type { DaoStateSnapshot, GrantProposal, ParticipantRecord } from "../api/types";
-import { shortHex } from "../codec/fip4";
 import type { HoneypotSession } from "../wallet/honeypot";
 
 interface CommentsFeedProps {
@@ -55,7 +54,7 @@ function avatarGradientFor(addr: string): string {
   return AVATAR_GRADIENTS[h % AVATAR_GRADIENTS.length];
 }
 
-function initialsFor(handle: string, addr: string): string {
+function initialsFor(handle: string, authorId: string): string {
   const clean = handle.trim();
   if (clean.length >= 2) {
     const parts = clean.split(/[\s._-]+/).filter(Boolean);
@@ -65,7 +64,7 @@ function initialsFor(handle: string, addr: string): string {
     return clean.slice(0, 2).toUpperCase();
   }
   if (clean.length === 1) return clean.toUpperCase();
-  const tail = addr.replace(/^fort1/i, "");
+  const tail = authorId.replace(/^usr_/i, "");
   return tail.slice(0, 2).toUpperCase() || "FG";
 }
 
@@ -123,7 +122,6 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   }, [proposal.id, chainId]);
 
   const effectiveHandle = customHandle.trim() || myParticipant?.handle || "";
-  const myAddrLower = walletSession?.fortAddress?.toLowerCase() ?? "";
 
   const runWithSession = async <T,>(fn: (token: string) => Promise<T>): Promise<T> => {
     if (!walletSession) {
@@ -281,14 +279,6 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
     };
   }, [comments, sortMode, stanceFilter]);
 
-  const participantByHandle = useMemo(() => {
-    const map = new Map<string, ParticipantRecord>();
-    for (const p of snapshot.participants) {
-      if (p.handle) map.set(p.handle.toLowerCase(), p);
-    }
-    return map;
-  }, [snapshot.participants]);
-
   const renderStancePill = (s: CommentStance) => {
     if (s === "approve") {
       return (
@@ -310,15 +300,9 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   };
 
   const renderCommentItem = (c: ProposalComment, isReply = false) => {
-    const isMine = Boolean(myAddrLower && c.author_address.toLowerCase() === myAddrLower);
-    const matchedParticipant = c.author_handle
-      ? participantByHandle.get(c.author_handle.toLowerCase())
-      : undefined;
-    const isApplicant =
-      Boolean(proposal.applicantHandle) &&
-      Boolean(c.author_handle) &&
-      c.author_handle.toLowerCase() === (proposal.applicantHandle ?? "").toLowerCase();
-    const displayName = c.author_handle || shortHex(c.author_address, 10, 6);
+    const isMine = Boolean(c.is_mine);
+    const pseudonymousTag = c.author_id.replace(/^usr_/i, "").slice(0, 6);
+    const displayName = c.author_handle || `Member #${pseudonymousTag}`;
     const replies = isReply ? [] : repliesByParent.get(c.id) ?? [];
     const showAllReplies = Boolean(expandedThreads[c.id]) || replies.length <= 2;
     const visibleReplies = showAllReplies ? replies : replies.slice(0, 1);
@@ -329,11 +313,10 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           {/* Avatar */}
           <div
             className={`flex shrink-0 items-center justify-center rounded-full bg-gradient-to-br font-semibold text-white shadow-xs ${avatarGradientFor(
-              c.author_address
+              c.author_id
             )} ${isReply ? "h-7 w-7 text-[10.5px]" : "h-8 w-8 text-[11px]"}`}
-            title={c.author_address}
           >
-            {initialsFor(c.author_handle, c.author_address)}
+            {initialsFor(c.author_handle, c.author_id)}
           </div>
 
           {/* Content Bubble */}
@@ -343,21 +326,6 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                 <span className="text-[12.5px] font-semibold text-[#111113] dark:text-white">
                   {displayName}
                 </span>
-                {c.author_handle && (
-                  <span className="font-mono text-[10.5px] text-[#71717A] dark:text-[#8B949E]">
-                    {shortHex(c.author_address, 7, 4)}
-                  </span>
-                )}
-                {isApplicant && (
-                  <span className="rounded-full bg-[#EDE9FE] px-1.5 py-0.5 text-[10px] font-semibold text-[#5B21B6] dark:bg-[#2A204A] dark:text-[#C4B5FD]">
-                    Author
-                  </span>
-                )}
-                {matchedParticipant && matchedParticipant.reviewerBps >= 5000 && (
-                  <span className="rounded-full bg-[#E0F2FE] px-1.5 py-0.5 text-[10px] font-semibold text-[#0369A1] dark:bg-[#102A3A] dark:text-[#7DD3FC]">
-                    Reviewer
-                  </span>
-                )}
                 {renderStancePill(c.stance)}
               </div>
               <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-[1.45] text-[#27272A] dark:text-[#E4E4E7]">

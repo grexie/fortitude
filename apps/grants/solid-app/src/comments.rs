@@ -1,20 +1,22 @@
 //! Off-chain Proposal Discussion Feed (Comments, Replies, Comment Likes) &
 //! Open Community Sentiment (Proposal Thumbs Up / Thumbs Down) backed by `solid:db` DynamoDB.
 //!
-//! Security & authorization:
+//! Privacy & zero-address-exposure guarantee:
 //! - ANY Fortitude wallet user (including users with 0 on-chain voting reputation and 0 FORT)
 //!   can authenticate off-chain via a single-use challenge signed with Honeypot `fort_signMessage`
-//!   (FIPS 204 ML-DSA-65 verified against `fort1... = bech32m("fort", SHA3-256("fort:addr:v1:" || pk))`).
-//! - Once verified, a random 24-byte session token (`gc_...`) is persisted in DynamoDB (hashed with
-//!   SHA3-256) for 30 days so commenting, replying, liking comments, and toggling thumbs up/down on
-//!   proposals happen instantaneously with zero wallet popups and zero on-chain gas.
+//!   (FIPS 204 ML-DSA-65 verified in RAM).
+//! - The user's `fort1...` address and ML-DSA-65 public key are NEVER stored in DynamoDB and
+//!   NEVER published or returned in API responses.
+//! - Instead, verification immediately derives an unlinkable Grants-scoped pseudonymous ID:
+//!   `author_id = "usr_" || hex(SHA3-256("fort:grants:discussion-author:v1:" || server_pepper || SHA3-256("fort:addr:v1:" || pk)))[..16]`
+//!   where `server_pepper` is a 32-byte CSPRNG secret persisted strictly server-side.
 //! - Exact aggregate counts (`like_count`, `up`, `down`, `score`) are computed directly from
-//!   per-user DynamoDB records (`SK = L#<cmt>#<addr>` and `SK = R#<addr>`), eliminating counter races
-//!   and guaranteeing at most 1 like per comment and 1 thumbs reaction per proposal per wallet.
+//!   per-user DynamoDB records (`SK = L#<cmt>#<author_id>` and `SK = R#<author_id>`), eliminating
+//!   counter races and guaranteeing at most 1 like per comment and 1 reaction per proposal per wallet.
 
 use crate::db;
 use crate::mldsa65_fast::{verify_mldsa65, PK_LEN, SIG_LEN};
-use bech32::{Bech32m, Hrp};
+use bech32::Hrp;
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
 use std::collections::HashMap;
@@ -23,6 +25,7 @@ use wasi::random::random as wasi_random;
 
 const TABLE_COMMENTS: &str = "grants_comments";
 const ADDR_DOMAIN_SEP: &[u8] = b"fort:addr:v1:";
+const AUTHOR_ID_DOMAIN_SEP: &[u8] = b"fort:grants:discussion-author:v1:";
 const FORT_MSG_DOMAIN_SEP: &[u8] = b"fort:msg:v1:";
 const FORT_SIG_CONTEXT: &[u8] = b"fort:sig:v1";
 
@@ -55,21 +58,35 @@ fn random_hex(len: usize) -> Result<String, &'static str> {
     Ok(hex::encode(bytes))
 }
 
-fn normalize_fort1(addr: &str) -> Result<(String, [u8; 32]), &'static str> {
-    let trimmed = addr.trim().to_ascii_lowercase();
-    if !trimmed.starts_with("fort1") {
-        return Err("expected a valid fort1... Fortitude address");
+fn get_or_init_pepper() -> Result<[u8; 32], &'static str> {
+    let key = db::KeyValue {
+        pk: "SYSTEM#PEPPER".to_string(),
+        sk: None,
+    };
+    if let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) {
+            if let Some(hex_str) = doc.get("pepper_hex").and_then(|v| v.as_str()) {
+                if let Ok(bytes) = hex::decode(hex_str) {
+                    if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
+                        return Ok(arr);
+                    }
+                }
+            }
+        }
     }
-    let (hrp, bytes) = bech32::decode(&trimmed).map_err(|_| "invalid fort1 Bech32m address")?;
-    if hrp != Hrp::parse_unchecked("fort") {
-        return Err("unexpected Bech32m HRP");
-    }
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "fort1 address payload must be 32 bytes")?;
-    let canonical =
-        bech32::encode::<Bech32m>(Hrp::parse_unchecked("fort"), &arr).map_err(|_| "bech32 encode error")?;
-    Ok((canonical, arr))
+    let fresh = wasi_random::get_random_bytes(32);
+    let arr: [u8; 32] = fresh.try_into().map_err(|_| "entropy unavailable")?;
+    let item = db::Item {
+        pk: "SYSTEM#PEPPER".to_string(),
+        sk: None,
+        attributes_json: json!({
+            "pepper_hex": hex::encode(arr),
+            "created_at_ms": now_ms(),
+        })
+        .to_string(),
+    };
+    db::put_item(TABLE_COMMENTS, &item).map_err(|_| "failed to persist server pepper")?;
+    Ok(arr)
 }
 
 fn derive_fort_address_bytes(pk: &[u8]) -> [u8; 32] {
@@ -77,6 +94,29 @@ fn derive_fort_address_bytes(pk: &[u8]) -> [u8; 32] {
     h.update(ADDR_DOMAIN_SEP);
     h.update(pk);
     h.finalize().into()
+}
+
+fn derive_author_id(pepper: &[u8; 32], addr_bytes: &[u8; 32]) -> String {
+    let mut h = Sha3_256::new();
+    h.update(AUTHOR_ID_DOMAIN_SEP);
+    h.update(pepper);
+    h.update(addr_bytes);
+    let digest: [u8; 32] = h.finalize().into();
+    format!("usr_{}", &hex::encode(digest)[..16])
+}
+
+/// Only used to migrate & permanently scrub any legacy stored `fort1...` record into `usr_...`.
+fn author_id_from_legacy_fort1(pepper: &[u8; 32], raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if !trimmed.starts_with("fort1") {
+        return None;
+    }
+    let (hrp, bytes) = bech32::decode(&trimmed).ok()?;
+    if hrp != Hrp::parse_unchecked("fort") {
+        return None;
+    }
+    let arr: [u8; 32] = bytes.try_into().ok()?;
+    Some(derive_author_id(pepper, &arr))
 }
 
 fn decode_hex_bytes(raw: &str) -> Result<Vec<u8>, &'static str> {
@@ -124,7 +164,7 @@ fn sanitize_handle(raw: Option<&str>) -> String {
         .to_string()
 }
 
-fn resolve_session_address(auth_header: Option<&str>) -> Option<String> {
+fn resolve_session_author_id(auth_header: Option<&str>) -> Option<String> {
     let hdr = auth_header?.trim();
     let tok = hdr
         .strip_prefix("Bearer ")
@@ -145,13 +185,33 @@ fn resolve_session_address(auth_header: Option<&str>) -> Option<String> {
         let _ = db::delete_item(TABLE_COMMENTS, &key);
         return None;
     }
-    doc.get("address")?.as_str().map(|s| s.to_string())
+    if let Some(aid) = doc.get("author_id").and_then(|v| v.as_str()) {
+        return Some(aid.to_string());
+    }
+    // Scrub legacy session item containing `address` into pseudonymous `author_id`
+    if let Some(legacy_addr) = doc.get("address").and_then(|v| v.as_str()) {
+        let pepper = get_or_init_pepper().ok()?;
+        let aid = author_id_from_legacy_fort1(&pepper, legacy_addr)?;
+        let scrubbed = db::Item {
+            pk: key.pk,
+            sk: None,
+            attributes_json: json!({
+                "author_id": aid,
+                "created_at_ms": doc.get("created_at_ms").and_then(|v| v.as_u64()).unwrap_or_else(now_ms),
+                "expires_at_ms": exp,
+            })
+            .to_string(),
+        };
+        let _ = db::put_item(TABLE_COMMENTS, &scrubbed);
+        return Some(aid);
+    }
+    None
 }
 
-fn check_rate_limit(address: &str, bucket: &str, max_count: u64) -> Result<(), &'static str> {
+fn check_rate_limit(author_id: &str, bucket: &str, max_count: u64) -> Result<(), &'static str> {
     let window = now_ms() / RATE_WINDOW_MS;
     let key = db::KeyValue {
-        pk: format!("RATE#{bucket}#{address}#{window}"),
+        pk: format!("RATE#{bucket}#{author_id}#{window}"),
         sk: None,
     };
     let current = match db::get_item(TABLE_COMMENTS, &key, true) {
@@ -174,18 +234,8 @@ fn check_rate_limit(address: &str, bucket: &str, max_count: u64) -> Result<(), &
     Ok(())
 }
 
-/// `POST /api/comments/auth/challenge` -> `{ address: "fort1..." }`
-pub fn handle_auth_challenge(body: &[u8]) -> (u16, Value) {
-    let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        return (400, json!({ "error": "invalid JSON body" }));
-    };
-    let Some(raw_addr) = val.get("address").and_then(|v| v.as_str()) else {
-        return (400, json!({ "error": "missing `address`" }));
-    };
-    let (addr, _) = match normalize_fort1(raw_addr) {
-        Ok(x) => x,
-        Err(e) => return (400, json!({ "error": e })),
-    };
+/// `POST /api/comments/auth/challenge` -> mints an anonymous single-use challenge (no address stored)
+pub fn handle_auth_challenge(_body: &[u8]) -> (u16, Value) {
     let nonce = match random_hex(16) {
         Ok(n) => n,
         Err(e) => return (500, json!({ "error": e })),
@@ -193,14 +243,13 @@ pub fn handle_auth_challenge(body: &[u8]) -> (u16, Value) {
     let issued_at = now_ms();
     let expires_at = issued_at.saturating_add(CHALLENGE_TTL_MS);
     let message = format!(
-        "Fortitude Grants DAO — Off-Chain Discussion Sign-In\nAddress: {addr}\nDomain: grants.fortitude.grexie.com\nNonce: {nonce}\nIssued: {issued_at}"
+        "Fortitude Grants DAO — Off-Chain Discussion Sign-In\nDomain: grants.fortitude.grexie.com\nPrivacy: Your wallet address is NEVER stored or published.\nNonce: {nonce}\nIssued: {issued_at}"
     );
     let item = db::Item {
         pk: format!("AUTH_CHALLENGE#{nonce}"),
         sk: None,
         attributes_json: json!({
             "nonce": nonce,
-            "address": addr,
             "message": message,
             "expires_at_ms": expires_at,
         })
@@ -213,14 +262,15 @@ pub fn handle_auth_challenge(body: &[u8]) -> (u16, Value) {
         200,
         json!({
             "nonce": nonce,
-            "address": addr,
             "message": message,
             "expires_at_ms": expires_at,
         }),
     )
 }
 
-/// `POST /api/comments/auth/verify` -> `{ nonce, address, public_key_hex, signature_hex }`
+/// `POST /api/comments/auth/verify` -> `{ nonce, public_key_hex, signature_hex }`
+/// Verifies ML-DSA-65 signature in RAM, derives a server-peppered unlinkable `usr_...` ID,
+/// and NEVER stores the user's `fort1...` address or public key.
 pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
@@ -232,13 +282,6 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
         return (400, json!({ "error": "invalid or missing `nonce`" }));
-    };
-    let Some(raw_addr) = val.get("address").and_then(|v| v.as_str()) else {
-        return (400, json!({ "error": "missing `address`" }));
-    };
-    let (addr, addr_bytes) = match normalize_fort1(raw_addr) {
-        Ok(x) => x,
-        Err(e) => return (400, json!({ "error": e })),
     };
     let Some(pk_hex) = val.get("public_key_hex").and_then(|v| v.as_str()) else {
         return (400, json!({ "error": "missing `public_key_hex`" }));
@@ -254,11 +297,6 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
         Ok(b) if b.len() == SIG_LEN => b,
         _ => return (400, json!({ "error": "invalid ML-DSA-65 signature (expected 3309 bytes)" })),
     };
-
-    // Cryptographically bind ML-DSA-65 public key to the claimed fort1... address
-    if derive_fort_address_bytes(&pk_bytes) != addr_bytes {
-        return (403, json!({ "error": "public key does not match Fortitude address" }));
-    }
 
     let key = db::KeyValue {
         pk: format!("AUTH_CHALLENGE#{nonce}"),
@@ -277,10 +315,6 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
     if now_ms() > exp {
         return (400, json!({ "error": "challenge expired — please sign in again" }));
     }
-    let chal_addr = chal.get("address").and_then(|v| v.as_str()).unwrap_or("");
-    if chal_addr != addr {
-        return (403, json!({ "error": "challenge address mismatch" }));
-    }
     let message = chal.get("message").and_then(|v| v.as_str()).unwrap_or("");
     let mut framed_msg = Vec::with_capacity(FORT_MSG_DOMAIN_SEP.len() + message.len());
     framed_msg.extend_from_slice(FORT_MSG_DOMAIN_SEP);
@@ -289,6 +323,13 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
     if !verify_mldsa65(&pk_bytes, &framed_msg, FORT_SIG_CONTEXT, &sig_bytes) {
         return (403, json!({ "error": "ML-DSA-65 wallet signature verification failed" }));
     }
+
+    let pepper = match get_or_init_pepper() {
+        Ok(p) => p,
+        Err(e) => return (500, json!({ "error": e })),
+    };
+    let addr_bytes = derive_fort_address_bytes(&pk_bytes);
+    let author_id = derive_author_id(&pepper, &addr_bytes);
 
     let raw_tok_hex = match random_hex(24) {
         Ok(h) => h,
@@ -302,7 +343,7 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
         pk: format!("AUTH_SESSION#{tok_hash}"),
         sk: None,
         attributes_json: json!({
-            "address": addr,
+            "author_id": author_id,
             "created_at_ms": now_ms(),
             "expires_at_ms": sess_exp,
         })
@@ -316,7 +357,7 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
         200,
         json!({
             "token": raw_tok,
-            "address": addr,
+            "author_id": author_id,
             "expires_at_ms": sess_exp,
         }),
     )
@@ -324,24 +365,38 @@ pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
 
 /// `GET /api/comments/auth/me`
 pub fn handle_auth_me(auth_header: Option<&str>) -> (u16, Value) {
-    match resolve_session_address(auth_header) {
-        Some(address) => (200, json!({ "authenticated": true, "address": address })),
-        None => (200, json!({ "authenticated": false, "address": Value::Null })),
+    match resolve_session_author_id(auth_header) {
+        Some(author_id) => (200, json!({ "authenticated": true, "author_id": author_id })),
+        None => (200, json!({ "authenticated": false, "author_id": Value::Null })),
     }
+}
+
+fn resolve_item_author_id(v: &Value, pepper: Option<&[u8; 32]>) -> Option<String> {
+    if let Some(aid) = v.get("author_id").and_then(|x| x.as_str()) {
+        if !aid.is_empty() {
+            return Some(aid.to_string());
+        }
+    }
+    if let (Some(p), Some(legacy)) = (pepper, v.get("author_address").and_then(|x| x.as_str())) {
+        return author_id_from_legacy_fort1(p, legacy);
+    }
+    None
 }
 
 fn load_proposal_sentiment(
     chain_id: u64,
     proposal_id: u64,
-    viewer_addr: Option<&str>,
+    viewer_id: Option<&str>,
 ) -> (u64, u64, i64, i8) {
+    let pk = format!("REACTIONS#{chain_id}#{proposal_id}");
     let req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
-        pk: format!("REACTIONS#{chain_id}#{proposal_id}"),
+        pk: pk.clone(),
         sk_prefix: Some("R#".to_string()),
         limit: Some(1000),
         consistent_read: false,
     };
+    let pepper = get_or_init_pepper().ok();
     let mut up: u64 = 0;
     let mut down: u64 = 0;
     let mut my_reaction: i8 = 0;
@@ -349,15 +404,41 @@ fn load_proposal_sentiment(
         for item in res.items {
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 let r = v.get("reaction").and_then(|x| x.as_i64()).unwrap_or(0);
-                let addr = v.get("author_address").and_then(|x| x.as_str()).unwrap_or("");
+                let aid = resolve_item_author_id(&v, pepper.as_ref());
+                // Auto-scrub any legacy reaction record containing raw fort1...
+                if v.get("author_address").is_some() {
+                    if let (Some(ref new_aid), Some(ref old_sk)) = (&aid, &item.sk) {
+                        let new_sk = format!("R#{new_aid}");
+                        let migrated = db::Item {
+                            pk: pk.clone(),
+                            sk: Some(new_sk),
+                            attributes_json: json!({
+                                "proposal_id": proposal_id,
+                                "author_id": new_aid,
+                                "reaction": r,
+                                "updated_at_ms": v.get("updated_at_ms").and_then(|x| x.as_u64()).unwrap_or_else(now_ms),
+                            })
+                            .to_string(),
+                        };
+                        if db::put_item(TABLE_COMMENTS, &migrated).is_ok() {
+                            let _ = db::delete_item(
+                                TABLE_COMMENTS,
+                                &db::KeyValue {
+                                    pk: pk.clone(),
+                                    sk: Some(old_sk.clone()),
+                                },
+                            );
+                        }
+                    }
+                }
                 if r > 0 {
                     up += 1;
-                    if viewer_addr == Some(addr) {
+                    if viewer_id.is_some() && aid.as_deref() == viewer_id {
                         my_reaction = 1;
                     }
                 } else if r < 0 {
                     down += 1;
-                    if viewer_addr == Some(addr) {
+                    if viewer_id.is_some() && aid.as_deref() == viewer_id {
                         my_reaction = -1;
                     }
                 }
@@ -380,12 +461,14 @@ pub fn handle_list_comments(
     if proposal_id == 0 {
         return (400, json!({ "error": "missing valid proposal_id" }));
     }
-    let viewer = resolve_session_address(auth_header);
+    let viewer = resolve_session_author_id(auth_header);
+    let pepper = get_or_init_pepper().ok();
 
-    // 1. Load all comment likes for this proposal (race-free exact counts)
+    // 1. Load all comment likes for this proposal (race-free exact counts + auto-scrub legacy)
+    let likes_pk = format!("LIKES#{chain_id}#{proposal_id}");
     let likes_req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
-        pk: format!("LIKES#{chain_id}#{proposal_id}"),
+        pk: likes_pk.clone(),
         sk_prefix: Some("L#".to_string()),
         limit: Some(2000),
         consistent_read: false,
@@ -395,12 +478,36 @@ pub fn handle_list_comments(
     if let Ok(lres) = db::query(&likes_req) {
         for item in lres.items {
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
-                if let (Some(cid), Some(addr)) = (
+                if let (Some(cid), Some(aid)) = (
                     v.get("comment_id").and_then(|x| x.as_str()),
-                    v.get("author_address").and_then(|x| x.as_str()),
+                    resolve_item_author_id(&v, pepper.as_ref()),
                 ) {
+                    if v.get("author_address").is_some() {
+                        if let Some(ref old_sk) = item.sk {
+                            let new_sk = format!("L#{cid}#{aid}");
+                            let migrated = db::Item {
+                                pk: likes_pk.clone(),
+                                sk: Some(new_sk),
+                                attributes_json: json!({
+                                    "comment_id": cid,
+                                    "author_id": aid,
+                                    "created_at_ms": v.get("created_at_ms").and_then(|x| x.as_u64()).unwrap_or_else(now_ms),
+                                })
+                                .to_string(),
+                            };
+                            if db::put_item(TABLE_COMMENTS, &migrated).is_ok() {
+                                let _ = db::delete_item(
+                                    TABLE_COMMENTS,
+                                    &db::KeyValue {
+                                        pk: likes_pk.clone(),
+                                        sk: Some(old_sk.clone()),
+                                    },
+                                );
+                            }
+                        }
+                    }
                     *like_counts.entry(cid.to_string()).or_insert(0) += 1;
-                    if viewer.as_deref() == Some(addr) {
+                    if viewer.as_deref() == Some(aid.as_str()) {
                         liked_by_me.insert(cid.to_string(), true);
                     }
                 }
@@ -408,10 +515,11 @@ pub fn handle_list_comments(
         }
     }
 
-    // 2. Load proposal comments
+    // 2. Load proposal comments (never emit `author_address`; auto-scrub legacy items in-place)
+    let cmts_pk = format!("COMMENTS#{chain_id}#{proposal_id}");
     let cmts_req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
-        pk: format!("COMMENTS#{chain_id}#{proposal_id}"),
+        pk: cmts_pk.clone(),
         sk_prefix: Some("C#".to_string()),
         limit: Some(500),
         consistent_read: false,
@@ -428,11 +536,33 @@ pub fn handle_list_comments(
                 if cid.is_empty() {
                     continue;
                 }
+                let had_legacy_addr = v.get("author_address").is_some();
+                let aid = resolve_item_author_id(&v, pepper.as_ref())
+                    .unwrap_or_else(|| "usr_anonymous".to_string());
+                if had_legacy_addr {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("author_address");
+                        obj.insert("author_id".to_string(), json!(aid));
+                    }
+                    if let Some(ref sk) = item.sk {
+                        let scrubbed = db::Item {
+                            pk: cmts_pk.clone(),
+                            sk: Some(sk.clone()),
+                            attributes_json: v.to_string(),
+                        };
+                        let _ = db::put_item(TABLE_COMMENTS, &scrubbed);
+                    }
+                }
                 let lc = like_counts.get(&cid).copied().unwrap_or(0);
                 let lbm = liked_by_me.get(&cid).copied().unwrap_or(false);
+                let is_mine = viewer.as_deref() == Some(aid.as_str());
                 if let Some(obj) = v.as_object_mut() {
+                    obj.remove("author_address");
+                    obj.remove("sk");
+                    obj.insert("author_id".to_string(), json!(aid));
                     obj.insert("like_count".to_string(), json!(lc));
                     obj.insert("liked_by_me".to_string(), json!(lbm));
+                    obj.insert("is_mine".to_string(), json!(is_mine));
                 }
                 comments.push(v);
             }
@@ -468,7 +598,7 @@ pub fn handle_summary(
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
     }
-    let viewer = resolve_session_address(auth_header);
+    let viewer = resolve_session_author_id(auth_header);
     let mut out = serde_json::Map::new();
     for raw in ids_csv.split(',').take(40) {
         let Ok(pid) = raw.trim().parse::<u64>() else {
@@ -505,13 +635,13 @@ pub fn handle_summary(
 
 /// `POST /api/comments` (Bearer `gc_...` required)
 pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some(author_address) = resolve_session_address(auth_header) else {
+    let Some(author_id) = resolve_session_author_id(auth_header) else {
         return (
             401,
             json!({ "error": "sign in with your Honeypot wallet to post a comment" }),
         );
     };
-    if let Err(e) = check_rate_limit(&author_address, "cmt", COMMENTS_PER_WINDOW) {
+    if let Err(e) = check_rate_limit(&author_id, "cmt", COMMENTS_PER_WINDOW) {
         return (429, json!({ "error": e }));
     }
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
@@ -589,35 +719,48 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     let ts = now_ms();
     let sk = format!("C#{ts:013}#{comment_id}");
 
-    let comment_obj = json!({
+    let stored_obj = json!({
         "id": comment_id,
-        "sk": sk,
         "chain_id": chain_id,
         "proposal_id": proposal_id,
         "parent_id": parent_id,
-        "author_address": author_address,
+        "author_id": author_id,
         "author_handle": author_handle,
         "stance": stance,
         "body": raw_body,
         "created_at_ms": ts,
-        "like_count": 0,
-        "liked_by_me": false,
     });
 
     let item = db::Item {
         pk: format!("COMMENTS#{chain_id}#{proposal_id}"),
         sk: Some(sk),
-        attributes_json: comment_obj.to_string(),
+        attributes_json: stored_obj.to_string(),
     };
     if db::put_item(TABLE_COMMENTS, &item).is_err() {
         return (500, json!({ "error": "failed to store comment" }));
     }
-    (201, comment_obj)
+    (
+        201,
+        json!({
+            "id": comment_id,
+            "chain_id": chain_id,
+            "proposal_id": proposal_id,
+            "parent_id": parent_id,
+            "author_id": author_id,
+            "author_handle": author_handle,
+            "stance": stance,
+            "body": raw_body,
+            "created_at_ms": ts,
+            "like_count": 0,
+            "liked_by_me": false,
+            "is_mine": true,
+        }),
+    )
 }
 
 /// `POST /api/comments/delete` (Bearer `gc_...` required, author-only)
 pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some(author_address) = resolve_session_address(auth_header) else {
+    let Some(author_id) = resolve_session_author_id(auth_header) else {
         return (401, json!({ "error": "sign in required" }));
     };
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
@@ -636,6 +779,7 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         return (400, json!({ "error": "invalid comment_id" }));
     };
 
+    let pepper = get_or_init_pepper().ok();
     let pk = format!("COMMENTS#{chain_id}#{proposal_id}");
     let req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
@@ -651,7 +795,8 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     for item in res.items {
         if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
             if v.get("id").and_then(|x| x.as_str()) == Some(comment_id) {
-                if v.get("author_address").and_then(|x| x.as_str()) != Some(author_address.as_str()) {
+                let item_aid = resolve_item_author_id(&v, pepper.as_ref());
+                if item_aid.as_deref() != Some(author_id.as_str()) {
                     return (403, json!({ "error": "you can only delete your own comments" }));
                 }
                 target_sk = item.sk;
@@ -671,10 +816,10 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
 
 /// `POST /api/comments/like` (Bearer `gc_...` required) -> toggles heart/like on a comment
 pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some(author_address) = resolve_session_address(auth_header) else {
+    let Some(author_id) = resolve_session_author_id(auth_header) else {
         return (401, json!({ "error": "sign in with your Honeypot wallet to like comments" }));
     };
-    if let Err(e) = check_rate_limit(&author_address, "act", ACTIONS_PER_WINDOW) {
+    if let Err(e) = check_rate_limit(&author_id, "act", ACTIONS_PER_WINDOW) {
         return (429, json!({ "error": e }));
     }
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
@@ -697,7 +842,7 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
     };
 
     let pk = format!("LIKES#{chain_id}#{proposal_id}");
-    let sk = format!("L#{comment_id}#{author_address}");
+    let sk = format!("L#{comment_id}#{author_id}");
     let key = db::KeyValue {
         pk: pk.clone(),
         sk: Some(sk.clone()),
@@ -715,7 +860,7 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
                 sk: Some(sk),
                 attributes_json: json!({
                     "comment_id": comment_id,
-                    "author_address": author_address,
+                    "author_id": author_id,
                     "created_at_ms": now_ms(),
                 })
                 .to_string(),
@@ -751,13 +896,13 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
 
 /// `POST /api/proposals/react` (Bearer `gc_...` required) -> open thumbs up (+1) / down (-1) / clear (0)
 pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some(author_address) = resolve_session_address(auth_header) else {
+    let Some(author_id) = resolve_session_author_id(auth_header) else {
         return (
             401,
             json!({ "error": "sign in with your Honeypot wallet to like or dislike proposals" }),
         );
     };
-    if let Err(e) = check_rate_limit(&author_address, "act", ACTIONS_PER_WINDOW) {
+    if let Err(e) = check_rate_limit(&author_id, "act", ACTIONS_PER_WINDOW) {
         return (429, json!({ "error": e }));
     }
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
@@ -777,7 +922,7 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     }
 
     let pk = format!("REACTIONS#{chain_id}#{proposal_id}");
-    let sk = format!("R#{author_address}");
+    let sk = format!("R#{author_id}");
     let key = db::KeyValue {
         pk: pk.clone(),
         sk: Some(sk.clone()),
@@ -806,7 +951,7 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
             sk: Some(sk),
             attributes_json: json!({
                 "proposal_id": proposal_id,
-                "author_address": author_address,
+                "author_id": author_id,
                 "reaction": effective,
                 "updated_at_ms": now_ms(),
             })
@@ -819,7 +964,7 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
 
     // Recompute exact aggregate counts
     let (up, down, score, my_reaction) =
-        load_proposal_sentiment(chain_id, proposal_id, Some(&author_address));
+        load_proposal_sentiment(chain_id, proposal_id, Some(&author_id));
     (
         200,
         json!({
