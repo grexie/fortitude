@@ -15,8 +15,10 @@
 //!   counter races and guaranteeing at most 1 like per comment and 1 reaction per proposal per wallet.
 
 use crate::db;
+use crate::http_client;
 use crate::mcp::{call_view, dao_contract_for_chain, fip4_selector};
 use crate::mldsa65_fast::{verify_mldsa65, PK_LEN, SIG_LEN};
+use crate::rpc_upstreams_for_chain;
 use bech32::Hrp;
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
@@ -25,6 +27,105 @@ use wasi::clocks::wall_clock;
 use wasi::random::random as wasi_random;
 
 const TABLE_COMMENTS: &str = "grants_comments";
+const GENESIS_CACHE_TTL_MS: u64 = 60_000;
+
+/// Fetches the first 16 hex chars of the live chain's `genesis_hash` from RPC `/status`
+/// (cached in DynamoDB per `(chain_id, dao)` for 60s so normal requests add 0 RPC roundtrips,
+/// while a wiped/restarted testnet automatically switches to a brand-new namespace within 60s).
+fn resolve_genesis_short(chain_id: u64, dao: &str) -> String {
+    if let Ok(env_g) = std::env::var(format!("FORT_GRANTS_GENESIS_{chain_id}")) {
+        let clean = env_g.trim().trim_start_matches("0x").to_ascii_lowercase();
+        if clean.len() >= 8 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return clean.chars().take(16).collect();
+        }
+    }
+    let cache_key = db::KeyValue {
+        pk: format!("GENESIS_SCOPE#{chain_id}#{dao}"),
+        sk: None,
+    };
+    let now = now_ms();
+    let mut cached_hash: Option<String> = None;
+    if let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &cache_key, false) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) {
+            if let Some(gh) = doc.get("genesis_short").and_then(|v| v.as_str()) {
+                if !gh.is_empty() {
+                    let checked_at = doc.get("checked_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if now.saturating_sub(checked_at) < GENESIS_CACHE_TTL_MS {
+                        return gh.to_string();
+                    }
+                    cached_hash = Some(gh.to_string());
+                }
+            }
+        }
+    }
+
+    let api_key = std::env::var("FORT_RPC_API_KEY").ok().filter(|s| !s.is_empty());
+    for base in rpc_upstreams_for_chain(chain_id) {
+        let url = format!("{base}/status");
+        let mut hdrs: Vec<(&str, &str)> = vec![("accept", "application/json")];
+        if let Some(ref k) = api_key {
+            hdrs.push(("x-api-key", k.as_str()));
+        }
+        if let Ok((st, bytes)) = http_client::send_request("GET", &url, &hdrs, None, 64 * 1024) {
+            if (200..300).contains(&st) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(gh) = v.get("genesis_hash").and_then(|x| x.as_str()) {
+                        let clean = gh.trim().trim_start_matches("0x").to_ascii_lowercase();
+                        if clean.len() >= 16 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            let short: String = clean.chars().take(16).collect();
+                            let _ = db::put_item(
+                                TABLE_COMMENTS,
+                                &db::Item {
+                                    pk: cache_key.pk,
+                                    sk: None,
+                                    attributes_json: json!({
+                                        "chain_id": chain_id,
+                                        "dao": dao,
+                                        "genesis_short": short,
+                                        "checked_at_ms": now,
+                                    })
+                                    .to_string(),
+                                },
+                            );
+                            return short;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    cached_hash.unwrap_or_else(|| "unlaunched".to_string())
+}
+
+/// Canonical, collision-free database scope combining:
+/// 1. `chain_id` (e.g. `4134` Mainnet vs `4314` Maranaia Testnet A vs `4315` Testnet B),
+/// 2. optional explicit network/deployment tag (`FORT_GRANTS_DB_SCOPE_{chain_id}`),
+/// 3. live chain `genesis_hash` prefix (16 hex chars — isolates wiped/restarted testnets even if
+///    they reuse the same `chain_id` AND deployer nonce-0 DAO contract address!), and
+/// 4. deployed `FortitudeGrantsDAO` contract address (`fort1...`).
+///
+/// Guarantees Mainnet Proposal #1, Testnet A Proposal #1, and Testnet B Proposal #1 ALWAYS have
+/// completely distinct partition keys in DynamoDB for comments, likes, reactions, cooldowns,
+/// reports, reporter mutes, blocks, moderators, and authority bindings.
+pub(crate) fn db_scope(chain_id: u64) -> String {
+    let dao = dao_contract_for_chain(chain_id).trim().to_ascii_lowercase();
+    let dao_part = if dao.is_empty() {
+        "unconfigured".to_string()
+    } else {
+        dao
+    };
+    let genesis = resolve_genesis_short(chain_id, &dao_part);
+    let ns = std::env::var(format!("FORT_GRANTS_DB_SCOPE_{chain_id}"))
+        .ok()
+        .or_else(|| std::env::var("FORT_GRANTS_DB_NAMESPACE").ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    match ns {
+        Some(tag) => format!("{chain_id}:{tag}:{genesis}:{dao_part}"),
+        None => format!("{chain_id}:{genesis}:{dao_part}"),
+    }
+}
 const ADDR_DOMAIN_SEP: &[u8] = b"fort:addr:v1:";
 const AUTHOR_ID_DOMAIN_SEP: &[u8] = b"fort:grants:discussion-author:v1:";
 const FORT_MSG_DOMAIN_SEP: &[u8] = b"fort:msg:v1:";
@@ -36,7 +137,130 @@ const SESSION_TTL_MS: u64 = 30 * 86_400 * 1000; // 30 days
 const MAX_COMMENT_CHARS: usize = 2000;
 const MAX_HANDLE_CHARS: usize = 32;
 const MAX_REASON_CHARS: usize = 280;
+const MAX_REPORT_DETAILS_CHARS: usize = 500;
+const REPORTS_PER_WINDOW: u64 = 15;
 const COMMENTS_PER_WINDOW: u64 = 20;
+
+fn validate_report_id(id: &str) -> bool {
+    id.starts_with("rpt_")
+        && id.len() >= 12
+        && id.len() <= 48
+        && id[4..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_report_category(raw: Option<&str>) -> Result<&'static str, &'static str> {
+    match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "phishing" | "malicious" | "malware" => Ok("phishing"),
+        "spam" => Ok("spam"),
+        "offensive" | "harassment" | "abuse" | "hate" => Ok("offensive"),
+        "scam" | "fraud" | "impersonation" => Ok("scam"),
+        "other" => Ok("other"),
+        _ => Err("category must be one of: phishing, spam, offensive, scam, or other"),
+    }
+}
+
+fn sanitize_report_details(raw: Option<&str>) -> String {
+    raw.unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(MAX_REPORT_DETAILS_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn anonymous_reporter_id(client_ip: &str) -> String {
+    let pepper = get_or_init_pepper().unwrap_or([0u8; 32]);
+    let mut h = Sha3_256::new();
+    h.update(b"fort:grants:reporter-ip:v1:");
+    h.update(pepper);
+    h.update(client_ip.as_bytes());
+    let digest: [u8; 32] = h.finalize().into();
+    format!("anon_{}", &hex::encode(digest)[..16])
+}
+
+fn anonymous_browser_reporter_id(hint: &str) -> Option<String> {
+    let clean = hint.trim();
+    if !clean.starts_with("rep_")
+        || clean.len() < 16
+        || clean.len() > 64
+        || !clean[4..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let pepper = get_or_init_pepper().unwrap_or([0u8; 32]);
+    let mut h = Sha3_256::new();
+    h.update(b"fort:grants:reporter-browser:v1:");
+    h.update(pepper);
+    h.update(clean.as_bytes());
+    let digest: [u8; 32] = h.finalize().into();
+    Some(format!("anonb_{}", &hex::encode(digest)[..16]))
+}
+
+/// Loads all `target_author_id` values temporarily hidden from this viewer because they filed an
+/// open report against that user that has not yet been actioned/resolved.
+fn load_reporter_muted_authors(
+    chain_id: u64,
+    viewer_author_id: Option<&str>,
+    client_ip: &str,
+    reporter_hint: Option<&str>,
+) -> HashSet<String> {
+    let mut mute_keys: Vec<String> = Vec::new();
+    if let Some(uid) = viewer_author_id {
+        mute_keys.push(uid.to_string());
+    }
+    if let Some(bk) = reporter_hint.and_then(anonymous_browser_reporter_id) {
+        if !mute_keys.contains(&bk) {
+            mute_keys.push(bk);
+        }
+    } else if !client_ip.is_empty() && client_ip != "unknown" {
+        let ipk = anonymous_reporter_id(client_ip);
+        if !mute_keys.contains(&ipk) {
+            mute_keys.push(ipk);
+        }
+    }
+    let scope = db_scope(chain_id);
+    let mut muted = HashSet::new();
+    for mk in mute_keys {
+        let req = db::QueryRequest {
+            table: TABLE_COMMENTS.to_string(),
+            pk: format!("REPORTER_MUTES#{scope}#{mk}"),
+            sk_prefix: Some("M#".to_string()),
+            limit: Some(200),
+            consistent_read: true,
+        };
+        if let Ok(res) = db::query(&req) {
+            for item in res.items {
+                if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    if let Some(aid) = v.get("target_author_id").and_then(|x| x.as_str()) {
+                        if !aid.is_empty() {
+                            muted.insert(aid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    muted
+}
+
+fn clear_reporter_mute(chain_id: u64, report_doc: &Value, report_id: &str) {
+    let scope = db_scope(chain_id);
+    let mute_key = report_doc
+        .get("reporter_mute_key")
+        .and_then(|x| x.as_str())
+        .or_else(|| report_doc.get("reporter_id").and_then(|x| x.as_str()));
+    if let Some(mk) = mute_key.filter(|s| !s.is_empty()) {
+        let _ = db::delete_item(
+            TABLE_COMMENTS,
+            &db::KeyValue {
+                pk: format!("REPORTER_MUTES#{scope}#{mk}"),
+                sk: Some(format!("M#{report_id}")),
+            },
+        );
+    }
+}
 const ACTIONS_PER_WINDOW: u64 = 120;
 const RATE_WINDOW_MS: u64 = 10 * 60 * 1000;
 const PROPOSAL_ACTION_COOLDOWN_MS: u64 = 5 * 60 * 1000; // 5 minutes per proposal
@@ -48,8 +272,9 @@ fn check_proposal_cooldown(
     kind: &str,
     action_label: &str,
 ) -> Result<(), String> {
+    let scope = db_scope(chain_id);
     let key = db::KeyValue {
-        pk: format!("COOLDOWN#{kind}#{chain_id}#{proposal_id}#{author_id}"),
+        pk: format!("COOLDOWN#{kind}#{scope}#{proposal_id}#{author_id}"),
         sk: None,
     };
     if let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) {
@@ -72,8 +297,9 @@ fn check_proposal_cooldown(
 }
 
 fn stamp_proposal_cooldown(chain_id: u64, proposal_id: u64, author_id: &str, kind: &str) {
+    let scope = db_scope(chain_id);
     let item = db::Item {
-        pk: format!("COOLDOWN#{kind}#{chain_id}#{proposal_id}#{author_id}"),
+        pk: format!("COOLDOWN#{kind}#{scope}#{proposal_id}#{author_id}"),
         sk: None,
         attributes_json: json!({
             "last_at_ms": now_ms(),
@@ -170,8 +396,9 @@ fn onchain_proposal_count(chain_id: u64) -> u64 {
 }
 
 fn is_user_blocked(chain_id: u64, author_id: &str) -> Option<String> {
+    let scope = db_scope(chain_id);
     let key = db::KeyValue {
-        pk: format!("BLOCKED#{chain_id}"),
+        pk: format!("BLOCKED#{scope}"),
         sk: Some(format!("U#{author_id}")),
     };
     let item = db::get_item(TABLE_COMMENTS, &key, true).ok()??;
@@ -185,16 +412,18 @@ fn is_user_blocked(chain_id: u64, author_id: &str) -> Option<String> {
 }
 
 fn is_appointed_moderator(chain_id: u64, author_id: &str) -> bool {
+    let scope = db_scope(chain_id);
     let key = db::KeyValue {
-        pk: format!("MODERATORS#{chain_id}"),
+        pk: format!("MODERATORS#{scope}"),
         sk: Some(format!("U#{author_id}")),
     };
     matches!(db::get_item(TABLE_COMMENTS, &key, true), Ok(Some(_)))
 }
 
 fn is_bootstrap_authority_author_id(chain_id: u64, author_id: &str) -> bool {
+    let scope = db_scope(chain_id);
     let key = db::KeyValue {
-        pk: format!("AUTHORITY_ID#{chain_id}"),
+        pk: format!("AUTHORITY_ID#{scope}"),
         sk: None,
     };
     match db::get_item(TABLE_COMMENTS, &key, true) {
@@ -211,11 +440,13 @@ fn is_bootstrap_authority_author_id(chain_id: u64, author_id: &str) -> bool {
 }
 
 fn record_user_activity(chain_id: u64, author_id: &str, proposal_id: u64) {
+    let scope = db_scope(chain_id);
     let item = db::Item {
-        pk: format!("USER_ACTIVITY#{chain_id}#{author_id}"),
+        pk: format!("USER_ACTIVITY#{scope}#{author_id}"),
         sk: Some(format!("P#{proposal_id:010}")),
         attributes_json: json!({
             "proposal_id": proposal_id,
+            "db_scope": scope,
             "updated_at_ms": now_ms(),
         })
         .to_string(),
@@ -227,19 +458,52 @@ fn record_user_activity(chain_id: u64, author_id: &str, proposal_id: u64) {
 struct SessionContext {
     author_id: String,
     default_handle: String,
-    authority_tags: HashMap<u64, String>,
+    authority_tags: HashMap<String, String>,
 }
 
 impl SessionContext {
-    fn is_bootstrap_authority_on(&self, chain_id: u64) -> bool {
+    fn authority_tag_for(&self, chain_id: u64) -> Option<&str> {
+        let scope = db_scope(chain_id);
         self.authority_tags
-            .get(&chain_id)
+            .get(&scope)
+            .or_else(|| self.authority_tags.get(&chain_id.to_string()))
+            .map(|s| s.as_str())
+    }
+
+    fn is_bootstrap_authority_on(&self, chain_id: u64) -> bool {
+        self.authority_tag_for(chain_id)
             .map(|tag| is_live_bootstrap_authority_tag(chain_id, tag))
             .unwrap_or(false)
     }
 
+    fn ensure_authority_id_recorded(&self, chain_id: u64) {
+        if let Some(tag_hex) = self.authority_tag_for(chain_id) {
+            if is_live_bootstrap_authority_tag(chain_id, tag_hex) {
+                let scope = db_scope(chain_id);
+                let _ = db::put_item(
+                    TABLE_COMMENTS,
+                    &db::Item {
+                        pk: format!("AUTHORITY_ID#{scope}"),
+                        sk: None,
+                        attributes_json: json!({
+                            "author_id": self.author_id,
+                            "authority_tag_hex": tag_hex,
+                            "db_scope": scope,
+                            "updated_at_ms": now_ms(),
+                        })
+                        .to_string(),
+                    },
+                );
+            }
+        }
+    }
+
     fn is_moderator_on(&self, chain_id: u64) -> bool {
-        self.is_bootstrap_authority_on(chain_id) || is_appointed_moderator(chain_id, &self.author_id)
+        if self.is_bootstrap_authority_on(chain_id) {
+            return true;
+        }
+        is_appointed_moderator(chain_id, &self.author_id)
+            && is_user_blocked(chain_id, &self.author_id).is_none()
     }
 }
 
@@ -265,6 +529,13 @@ fn random_hex(len: usize) -> Result<String, &'static str> {
 }
 
 fn get_or_init_pepper() -> Result<[u8; 32], &'static str> {
+    if let Ok(env_hex) = std::env::var("GRANTS_PEPPER_HEX") {
+        if let Ok(bytes) = hex::decode(env_hex.trim()) {
+            if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
+                return Ok(arr);
+            }
+        }
+    }
     let key = db::KeyValue {
         pk: "SYSTEM#PEPPER".to_string(),
         sk: None,
@@ -335,10 +606,18 @@ fn decode_hex_bytes(raw: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 fn validate_chain(chain_id: u64) -> Result<u64, &'static str> {
-    match chain_id {
-        4314 | 4134 => Ok(chain_id),
-        _ => Err("unsupported chain_id (expected 4314 or 4134)"),
+    if chain_id == 0 {
+        return Err("invalid chain_id");
     }
+    if matches!(chain_id, 4314 | 4134)
+        || !dao_contract_for_chain(chain_id).is_empty()
+        || std::env::var(format!("FORT_GRANTS_DB_SCOPE_{chain_id}"))
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    {
+        return Ok(chain_id);
+    }
+    Err("unsupported chain_id")
 }
 
 fn validate_comment_id(id: &str) -> bool {
@@ -406,8 +685,8 @@ fn resolve_session_context(auth_header: Option<&str>) -> Option<SessionContext> 
     let mut authority_tags = HashMap::new();
     if let Some(obj) = doc.get("authority_tags").and_then(|v| v.as_object()) {
         for (k, v) in obj {
-            if let (Ok(cid), Some(tag)) = (k.parse::<u64>(), v.as_str()) {
-                authority_tags.insert(cid, tag.to_string());
+            if let Some(tag) = v.as_str() {
+                authority_tags.insert(k.clone(), tag.to_string());
             }
         }
     }
@@ -576,15 +855,17 @@ fn verify_challenge_and_mint_session(
     let mut authority_tags_map = serde_json::Map::new();
     for cid in [4314u64, 4134u64] {
         if let Some(tag_hex) = lookup_bootstrap_authority_tag(cid, &addr_bytes) {
-            authority_tags_map.insert(cid.to_string(), json!(tag_hex));
+            let scope = db_scope(cid);
+            authority_tags_map.insert(scope.clone(), json!(tag_hex));
             let _ = db::put_item(
                 TABLE_COMMENTS,
                 &db::Item {
-                    pk: format!("AUTHORITY_ID#{cid}"),
+                    pk: format!("AUTHORITY_ID#{scope}"),
                     sk: None,
                     attributes_json: json!({
                         "author_id": author_id,
                         "authority_tag_hex": tag_hex,
+                        "db_scope": scope,
                         "updated_at_ms": now_ms(),
                     })
                     .to_string(),
@@ -647,6 +928,12 @@ pub fn handle_auth_me(auth_header: Option<&str>) -> (u16, Value) {
         Some(ctx) => {
             let auth_4314 = ctx.is_bootstrap_authority_on(4314);
             let auth_4134 = ctx.is_bootstrap_authority_on(4134);
+            if auth_4314 {
+                ctx.ensure_authority_id_recorded(4314);
+            }
+            if auth_4134 {
+                ctx.ensure_authority_id_recorded(4134);
+            }
             let mod_4314 = ctx.is_moderator_on(4314);
             let mod_4134 = ctx.is_moderator_on(4134);
             (
@@ -899,17 +1186,42 @@ pub fn get_proposal_discussion_summary(
     chain_id: u64,
     proposal_id: u64,
     auth_header: Option<&str>,
+    client_ip: &str,
+    reporter_hint: Option<&str>,
 ) -> Value {
     let viewer = resolve_session_author_id(auth_header);
+    let muted_authors =
+        load_reporter_muted_authors(chain_id, viewer.as_deref(), client_ip, reporter_hint);
+    let pepper = if muted_authors.is_empty() {
+        None
+    } else {
+        get_or_init_pepper().ok()
+    };
+    let scope = db_scope(chain_id);
     let cmts_req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
-        pk: format!("COMMENTS#{chain_id}#{proposal_id}"),
+        pk: format!("COMMENTS#{scope}#{proposal_id}"),
         sk_prefix: Some("C#".to_string()),
         limit: Some(500),
         consistent_read: false,
     };
     let comment_count = db::query(&cmts_req)
-        .map(|r| r.items.len() as u64)
+        .map(|r| {
+            if muted_authors.is_empty() {
+                r.items.len() as u64
+            } else {
+                r.items
+                    .iter()
+                    .filter(|item| {
+                        serde_json::from_str::<Value>(&item.attributes_json)
+                            .ok()
+                            .and_then(|v| resolve_item_author_id(&v, pepper.as_ref()))
+                            .map(|aid| !muted_authors.contains(&aid))
+                            .unwrap_or(true)
+                    })
+                    .count() as u64
+            }
+        })
         .unwrap_or(0);
     let (up, down, score, my_reaction) =
         load_proposal_sentiment(chain_id, proposal_id, viewer.as_deref());
@@ -939,39 +1251,48 @@ fn load_proposal_sentiment(
     proposal_id: u64,
     viewer_id: Option<&str>,
 ) -> (u64, u64, i64, i8) {
-    let pk = format!("REACTIONS#{chain_id}#{proposal_id}");
+    let scope = db_scope(chain_id);
+    let pk = format!("REACTIONS#{scope}#{proposal_id}");
     let req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
         pk: pk.clone(),
         sk_prefix: Some("R#".to_string()),
         limit: Some(1000),
-        consistent_read: false,
+        consistent_read: true,
     };
     let pepper = get_or_init_pepper().ok();
-    let mut up: u64 = 0;
-    let mut down: u64 = 0;
-    let mut my_reaction: i8 = 0;
+    // Deduplicate strictly by canonical `author_id` so the same wallet can NEVER be counted twice
+    // even across rolling deployments or legacy record migration.
+    let mut by_author: HashMap<String, (i64, u64)> = HashMap::new();
     if let Ok(res) = db::query(&req) {
         for item in res.items {
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 let r = v.get("reaction").and_then(|x| x.as_i64()).unwrap_or(0);
-                let aid = resolve_item_author_id(&v, pepper.as_ref());
-                // Auto-scrub any legacy reaction record containing raw fort1...
-                if v.get("author_address").is_some() {
-                    if let (Some(ref new_aid), Some(ref old_sk)) = (&aid, &item.sk) {
-                        let new_sk = format!("R#{new_aid}");
+                let ts = v.get("updated_at_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                let Some(aid) = resolve_item_author_id(&v, pepper.as_ref()) else {
+                    continue;
+                };
+                let canonical_sk = format!("R#{aid}");
+                let is_non_canonical = item.sk.as_deref() != Some(canonical_sk.as_str());
+                if v.get("author_address").is_some() || is_non_canonical {
+                    if let Some(ref old_sk) = item.sk {
                         let migrated = db::Item {
                             pk: pk.clone(),
-                            sk: Some(new_sk),
+                            sk: Some(canonical_sk),
                             attributes_json: json!({
                                 "proposal_id": proposal_id,
-                                "author_id": new_aid,
+                                "db_scope": scope,
+                                "proposal_uid": format!("{scope}#{proposal_id}"),
+                                "author_id": aid,
                                 "reaction": r,
-                                "updated_at_ms": v.get("updated_at_ms").and_then(|x| x.as_u64()).unwrap_or_else(now_ms),
+                                "updated_at_ms": if ts > 0 { ts } else { now_ms() },
                             })
                             .to_string(),
                         };
-                        if db::put_item(TABLE_COMMENTS, &migrated).is_ok() {
+                        if !by_author.contains_key(&aid) {
+                            let _ = db::put_item(TABLE_COMMENTS, &migrated);
+                        }
+                        if old_sk != &format!("R#{aid}") {
                             let _ = db::delete_item(
                                 TABLE_COMMENTS,
                                 &db::KeyValue {
@@ -982,17 +1303,28 @@ fn load_proposal_sentiment(
                         }
                     }
                 }
-                if r > 0 {
-                    up += 1;
-                    if viewer_id.is_some() && aid.as_deref() == viewer_id {
-                        my_reaction = 1;
-                    }
-                } else if r < 0 {
-                    down += 1;
-                    if viewer_id.is_some() && aid.as_deref() == viewer_id {
-                        my_reaction = -1;
+                match by_author.get(&aid) {
+                    Some(&(_, prev_ts)) if prev_ts > ts => {}
+                    _ => {
+                        by_author.insert(aid, (r, ts));
                     }
                 }
+            }
+        }
+    }
+    let mut up: u64 = 0;
+    let mut down: u64 = 0;
+    let mut my_reaction: i8 = 0;
+    for (aid, (r, _)) in by_author {
+        if r > 0 {
+            up += 1;
+            if viewer_id == Some(aid.as_str()) {
+                my_reaction = 1;
+            }
+        } else if r < 0 {
+            down += 1;
+            if viewer_id == Some(aid.as_str()) {
+                my_reaction = -1;
             }
         }
     }
@@ -1005,6 +1337,8 @@ pub fn handle_list_comments(
     chain_id: u64,
     proposal_id: u64,
     auth_header: Option<&str>,
+    client_ip: &str,
+    reporter_hint: Option<&str>,
 ) -> (u16, Value) {
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
@@ -1012,18 +1346,22 @@ pub fn handle_list_comments(
     if proposal_id == 0 {
         return (400, json!({ "error": "missing valid proposal_id" }));
     }
+    let scope = db_scope(chain_id);
     let viewer = resolve_session_author_id(auth_header);
+    let muted_authors =
+        load_reporter_muted_authors(chain_id, viewer.as_deref(), client_ip, reporter_hint);
     let pepper = get_or_init_pepper().ok();
 
-    // 1. Load all comment likes for this proposal (race-free exact counts + auto-scrub legacy)
-    let likes_pk = format!("LIKES#{chain_id}#{proposal_id}");
+    // 1. Load all comment likes for this proposal (strictly deduplicated by (comment_id, author_id))
+    let likes_pk = format!("LIKES#{scope}#{proposal_id}");
     let likes_req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
         pk: likes_pk.clone(),
         sk_prefix: Some("L#".to_string()),
         limit: Some(2000),
-        consistent_read: false,
+        consistent_read: true,
     };
+    let mut seen_likes: HashSet<(String, String)> = HashSet::new();
     let mut like_counts: HashMap<String, u64> = HashMap::new();
     let mut liked_by_me: HashMap<String, bool> = HashMap::new();
     if let Ok(lres) = db::query(&likes_req) {
@@ -1033,20 +1371,24 @@ pub fn handle_list_comments(
                     v.get("comment_id").and_then(|x| x.as_str()),
                     resolve_item_author_id(&v, pepper.as_ref()),
                 ) {
-                    if v.get("author_address").is_some() {
+                    let canonical_sk = format!("L#{cid}#{aid}");
+                    let is_non_canonical = item.sk.as_deref() != Some(canonical_sk.as_str());
+                    if v.get("author_address").is_some() || is_non_canonical {
                         if let Some(ref old_sk) = item.sk {
-                            let new_sk = format!("L#{cid}#{aid}");
                             let migrated = db::Item {
                                 pk: likes_pk.clone(),
-                                sk: Some(new_sk),
+                                sk: Some(canonical_sk.clone()),
                                 attributes_json: json!({
                                     "comment_id": cid,
+                                    "db_scope": scope,
+                                    "proposal_uid": format!("{scope}#{proposal_id}"),
                                     "author_id": aid,
                                     "created_at_ms": v.get("created_at_ms").and_then(|x| x.as_u64()).unwrap_or_else(now_ms),
                                 })
                                 .to_string(),
                             };
-                            if db::put_item(TABLE_COMMENTS, &migrated).is_ok() {
+                            let _ = db::put_item(TABLE_COMMENTS, &migrated);
+                            if old_sk != &canonical_sk {
                                 let _ = db::delete_item(
                                     TABLE_COMMENTS,
                                     &db::KeyValue {
@@ -1056,6 +1398,9 @@ pub fn handle_list_comments(
                                 );
                             }
                         }
+                    }
+                    if !seen_likes.insert((cid.to_string(), aid.clone())) {
+                        continue;
                     }
                     *like_counts.entry(cid.to_string()).or_insert(0) += 1;
                     if viewer.as_deref() == Some(aid.as_str()) {
@@ -1067,13 +1412,13 @@ pub fn handle_list_comments(
     }
 
     // 2. Load proposal comments (never emit `author_address`; auto-scrub legacy items in-place)
-    let cmts_pk = format!("COMMENTS#{chain_id}#{proposal_id}");
+    let cmts_pk = format!("COMMENTS#{scope}#{proposal_id}");
     let cmts_req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
         pk: cmts_pk.clone(),
         sk_prefix: Some("C#".to_string()),
         limit: Some(500),
-        consistent_read: false,
+        consistent_read: true,
     };
     let mut comments = Vec::new();
     if let Ok(cres) = db::query(&cmts_req) {
@@ -1120,6 +1465,37 @@ pub fn handle_list_comments(
         }
     }
 
+    // Filter out comments authored by users this viewer has an active open report against
+    // (temporarily blocked from view for the reporter until the report is actioned).
+    let mut hidden_reported_count: u64 = 0;
+    if !muted_authors.is_empty() {
+        let muted_comment_ids: HashSet<String> = comments
+            .iter()
+            .filter_map(|c| {
+                let aid = c.get("author_id").and_then(|x| x.as_str())?;
+                if muted_authors.contains(aid) {
+                    c.get("id").and_then(|x| x.as_str()).map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let before = comments.len();
+        comments.retain(|c| {
+            let aid = c.get("author_id").and_then(|x| x.as_str()).unwrap_or("");
+            if muted_authors.contains(aid) {
+                return false;
+            }
+            if let Some(pid) = c.get("parent_id").and_then(|x| x.as_str()) {
+                if muted_comment_ids.contains(pid) {
+                    return false;
+                }
+            }
+            true
+        });
+        hidden_reported_count = (before.saturating_sub(comments.len())) as u64;
+    }
+
     // 3. Load proposal thumbs up / down sentiment
     let (up, down, score, my_reaction) =
         load_proposal_sentiment(chain_id, proposal_id, viewer.as_deref());
@@ -1135,6 +1511,7 @@ pub fn handle_list_comments(
                 "score": score,
                 "my_reaction": my_reaction,
             },
+            "hidden_reported_count": hidden_reported_count,
             "comments": comments,
         }),
     )
@@ -1145,11 +1522,21 @@ pub fn handle_summary(
     chain_id: u64,
     ids_csv: &str,
     auth_header: Option<&str>,
+    client_ip: &str,
+    reporter_hint: Option<&str>,
 ) -> (u16, Value) {
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
     }
+    let scope = db_scope(chain_id);
     let viewer = resolve_session_author_id(auth_header);
+    let muted_authors =
+        load_reporter_muted_authors(chain_id, viewer.as_deref(), client_ip, reporter_hint);
+    let pepper = if muted_authors.is_empty() {
+        None
+    } else {
+        get_or_init_pepper().ok()
+    };
     let mut out = serde_json::Map::new();
     for raw in ids_csv.split(',').take(40) {
         let Ok(pid) = raw.trim().parse::<u64>() else {
@@ -1160,13 +1547,28 @@ pub fn handle_summary(
         }
         let cmts_req = db::QueryRequest {
             table: TABLE_COMMENTS.to_string(),
-            pk: format!("COMMENTS#{chain_id}#{pid}"),
+            pk: format!("COMMENTS#{scope}#{pid}"),
             sk_prefix: Some("C#".to_string()),
             limit: Some(500),
             consistent_read: false,
         };
         let comment_count = db::query(&cmts_req)
-            .map(|r| r.items.len() as u64)
+            .map(|r| {
+                if muted_authors.is_empty() {
+                    r.items.len() as u64
+                } else {
+                    r.items
+                        .iter()
+                        .filter(|item| {
+                            serde_json::from_str::<Value>(&item.attributes_json)
+                                .ok()
+                                .and_then(|v| resolve_item_author_id(&v, pepper.as_ref()))
+                                .map(|aid| !muted_authors.contains(&aid))
+                                .unwrap_or(true)
+                        })
+                        .count() as u64
+                }
+            })
             .unwrap_or(0);
         let (up, down, score, my_reaction) =
             load_proposal_sentiment(chain_id, pid, viewer.as_deref());
@@ -1238,6 +1640,7 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         explicit_handle
     };
 
+    let scope = db_scope(chain_id);
     // Optional parent_id (flatten nested replies to single level like Instagram/TikTok)
     let mut parent_id: Option<String> = None;
     if let Some(raw_pid) = val
@@ -1251,7 +1654,7 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         }
         let lookup = db::QueryRequest {
             table: TABLE_COMMENTS.to_string(),
-            pk: format!("COMMENTS#{chain_id}#{proposal_id}"),
+            pk: format!("COMMENTS#{scope}#{proposal_id}"),
             sk_prefix: Some("C#".to_string()),
             limit: Some(500),
             consistent_read: true,
@@ -1287,7 +1690,9 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     let stored_obj = json!({
         "id": comment_id,
         "chain_id": chain_id,
+        "db_scope": scope,
         "proposal_id": proposal_id,
+        "proposal_uid": format!("{scope}#{proposal_id}"),
         "parent_id": parent_id,
         "author_id": author_id,
         "author_handle": author_handle,
@@ -1297,7 +1702,7 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     });
 
     let item = db::Item {
-        pk: format!("COMMENTS#{chain_id}#{proposal_id}"),
+        pk: format!("COMMENTS#{scope}#{proposal_id}"),
         sk: Some(sk),
         attributes_json: stored_obj.to_string(),
     };
@@ -1346,8 +1751,9 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         return (400, json!({ "error": "invalid comment_id" }));
     };
 
+    let scope = db_scope(chain_id);
     let pepper = get_or_init_pepper().ok();
-    let pk = format!("COMMENTS#{chain_id}#{proposal_id}");
+    let pk = format!("COMMENTS#{scope}#{proposal_id}");
     let req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
         pk: pk.clone(),
@@ -1420,7 +1826,8 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
         .unwrap_or("toggle")
         .trim()
         .to_ascii_lowercase();
-    let pk = format!("LIKES#{chain_id}#{proposal_id}");
+    let scope = db_scope(chain_id);
+    let pk = format!("LIKES#{scope}#{proposal_id}");
     let sk = format!("L#{comment_id}#{author_id}");
     let key = db::KeyValue {
         pk: pk.clone(),
@@ -1453,6 +1860,8 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
             sk: Some(sk),
             attributes_json: json!({
                 "comment_id": comment_id,
+                "db_scope": scope,
+                "proposal_uid": format!("{scope}#{proposal_id}"),
                 "author_id": author_id,
                 "created_at_ms": now_ms(),
             })
@@ -1474,6 +1883,7 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
         already_liked
     };
 
+    let pepper = get_or_init_pepper().ok();
     let count_req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
         pk,
@@ -1482,7 +1892,17 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
         consistent_read: true,
     };
     let like_count = db::query(&count_req)
-        .map(|r| r.items.len() as u64)
+        .map(|r| {
+            let mut uniq: HashSet<String> = HashSet::new();
+            for item in r.items {
+                if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    if let Some(aid) = resolve_item_author_id(&v, pepper.as_ref()) {
+                        uniq.insert(aid);
+                    }
+                }
+            }
+            uniq.len() as u64
+        })
         .unwrap_or(if liked { 1 } else { 0 });
 
     (
@@ -1528,7 +1948,8 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         return (400, json!({ "error": "reaction must be 1 (thumbs up), -1 (thumbs down), or 0 (clear)" }));
     }
 
-    let pk = format!("REACTIONS#{chain_id}#{proposal_id}");
+    let scope = db_scope(chain_id);
+    let pk = format!("REACTIONS#{scope}#{proposal_id}");
     let sk = format!("R#{author_id}");
     let key = db::KeyValue {
         pk: pk.clone(),
@@ -1578,6 +1999,8 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
             sk: Some(sk),
             attributes_json: json!({
                 "proposal_id": proposal_id,
+                "db_scope": scope,
+                "proposal_uid": format!("{scope}#{proposal_id}"),
                 "author_id": author_id,
                 "reaction": effective,
                 "updated_at_ms": now_ms(),
@@ -1612,11 +2035,12 @@ pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Va
 /// Bulk-deletes ALL existing comments, comment likes, and proposal likes/dislikes authored by
 /// `target_author_id` across all proposals on `chain_id` (plus orphan likes on purged comments).
 fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, u64) {
+    let scope = db_scope(chain_id);
     let pepper = get_or_init_pepper().ok();
     let mut proposal_ids: BTreeSet<u64> = BTreeSet::new();
 
     // 1. Collect proposals from per-user activity index
-    let act_pk = format!("USER_ACTIVITY#{chain_id}#{target_author_id}");
+    let act_pk = format!("USER_ACTIVITY#{scope}#{target_author_id}");
     let act_req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
         pk: act_pk.clone(),
@@ -1652,7 +2076,7 @@ fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, 
 
     for pid in proposal_ids {
         // A. Delete all comments authored by target_author_id on this proposal
-        let cmts_pk = format!("COMMENTS#{chain_id}#{pid}");
+        let cmts_pk = format!("COMMENTS#{scope}#{pid}");
         let cmts_req = db::QueryRequest {
             table: TABLE_COMMENTS.to_string(),
             pk: cmts_pk.clone(),
@@ -1688,7 +2112,7 @@ fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, 
         }
 
         // B. Delete all comment likes cast by target_author_id (and orphan likes on deleted comments)
-        let likes_pk = format!("LIKES#{chain_id}#{pid}");
+        let likes_pk = format!("LIKES#{scope}#{pid}");
         let likes_req = db::QueryRequest {
             table: TABLE_COMMENTS.to_string(),
             pk: likes_pk.clone(),
@@ -1724,7 +2148,7 @@ fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, 
         }
 
         // C. Delete any proposal thumbs up / down reaction cast by target_author_id
-        let react_pk = format!("REACTIONS#{chain_id}#{pid}");
+        let react_pk = format!("REACTIONS#{scope}#{pid}");
         let react_req = db::QueryRequest {
             table: TABLE_COMMENTS.to_string(),
             pk: react_pk.clone(),
@@ -1786,6 +2210,7 @@ fn require_bootstrap_authority(
             json!({ "error": "only the active on-chain Bootstrap Grant Authority can perform this action (if you are the Grant Authority, reconnect/re-sign to refresh your authority claim)" }),
         ));
     }
+    ctx.ensure_authority_id_recorded(chain_id);
     Ok(ctx)
 }
 
@@ -1804,6 +2229,9 @@ fn require_moderator_or_authority(
             403,
             json!({ "error": "requires active Bootstrap Grant Authority or appointed Moderator privileges" }),
         ));
+    }
+    if ctx.is_bootstrap_authority_on(chain_id) {
+        ctx.ensure_authority_id_recorded(chain_id);
     }
     Ok(ctx)
 }
@@ -1826,10 +2254,11 @@ fn resolve_target_author_id(val: &Value, chain_id: u64) -> Result<String, (u16, 
             .and_then(|v| v.as_str())
             .filter(|s| validate_comment_id(s)),
     ) {
+        let scope = db_scope(chain_id);
         let pepper = get_or_init_pepper().ok();
         let req = db::QueryRequest {
             table: TABLE_COMMENTS.to_string(),
-            pk: format!("COMMENTS#{chain_id}#{pid}"),
+            pk: format!("COMMENTS#{scope}#{pid}"),
             sk_prefix: Some("C#".to_string()),
             limit: Some(500),
             consistent_read: true,
@@ -1879,18 +2308,21 @@ pub fn handle_mod_block_user(body: &[u8], auth_header: Option<&str>) -> (u16, Va
             json!({ "error": "cannot block the active Bootstrap Grant Authority" }),
         );
     }
+    let scope = db_scope(chain_id);
+    let mut target_was_moderator = false;
     if is_appointed_moderator(chain_id, &target_author_id) {
         if !ctx.is_bootstrap_authority_on(chain_id) {
             return (
                 403,
-                json!({ "error": "moderators cannot block other moderators; ask Bootstrap Grant Authority to revoke them first" }),
+                json!({ "error": "moderators cannot block other moderators" }),
             );
         }
+        target_was_moderator = true;
         // Bootstrap Grant Authority blocking a moderator automatically revokes their mod role too
         let _ = db::delete_item(
             TABLE_COMMENTS,
             &db::KeyValue {
-                pk: format!("MODERATORS#{chain_id}"),
+                pk: format!("MODERATORS#{scope}"),
                 sk: Some(format!("U#{target_author_id}")),
             },
         );
@@ -1910,14 +2342,16 @@ pub fn handle_mod_block_user(body: &[u8], auth_header: Option<&str>) -> (u16, Va
 
     let blocked_at_ms = now_ms();
     let item = db::Item {
-        pk: format!("BLOCKED#{chain_id}"),
+        pk: format!("BLOCKED#{scope}"),
         sk: Some(format!("U#{target_author_id}")),
         attributes_json: json!({
             "chain_id": chain_id,
+            "db_scope": scope,
             "author_id": target_author_id,
             "reason": reason,
             "blocked_by": ctx.author_id,
             "blocked_at_ms": blocked_at_ms,
+            "was_moderator": target_was_moderator,
             "purged_comments": purged_comments,
             "purged_comment_likes": purged_likes,
             "purged_proposal_reactions": purged_reactions,
@@ -1926,6 +2360,45 @@ pub fn handle_mod_block_user(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     };
     if db::put_item(TABLE_COMMENTS, &item).is_err() {
         return (500, json!({ "error": "failed to store user block record" }));
+    }
+
+    // Auto-mark any open reports targeting this blocked user as `actioned` & clear temp mutes
+    let rep_pk = format!("REPORTS#{scope}");
+    let rep_req = db::QueryRequest {
+        table: TABLE_COMMENTS.to_string(),
+        pk: rep_pk.clone(),
+        sk_prefix: Some("REP#".to_string()),
+        limit: Some(500),
+        consistent_read: true,
+    };
+    if let Ok(rres) = db::query(&rep_req) {
+        for ritem in rres.items {
+            if let Ok(mut rv) = serde_json::from_str::<Value>(&ritem.attributes_json) {
+                if rv.get("status").and_then(|x| x.as_str()) == Some("open")
+                    && rv.get("target_author_id").and_then(|x| x.as_str())
+                        == Some(target_author_id.as_str())
+                {
+                    if let Some(rid) = rv.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()) {
+                        clear_reporter_mute(chain_id, &rv, &rid);
+                    }
+                    if let Some(obj) = rv.as_object_mut() {
+                        obj.insert("status".to_string(), json!("actioned"));
+                        obj.insert("resolved_by".to_string(), json!(ctx.author_id));
+                        obj.insert("resolved_at_ms".to_string(), json!(blocked_at_ms));
+                    }
+                    if let Some(sk) = ritem.sk {
+                        let _ = db::put_item(
+                            TABLE_COMMENTS,
+                            &db::Item {
+                                pk: rep_pk.clone(),
+                                sk: Some(sk),
+                                attributes_json: rv.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
     }
 
     (
@@ -1956,9 +2429,10 @@ pub fn handle_mod_unblock_user(body: &[u8], auth_header: Option<&str>) -> (u16, 
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
     }
-    if let Err(e) = require_moderator_or_authority(auth_header, chain_id) {
-        return e;
-    }
+    let ctx = match require_moderator_or_authority(auth_header, chain_id) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let Some(target_author_id) = val
         .get("author_id")
         .and_then(|v| v.as_str())
@@ -1967,10 +2441,23 @@ pub fn handle_mod_unblock_user(body: &[u8], auth_header: Option<&str>) -> (u16, 
     else {
         return (400, json!({ "error": "missing or invalid `author_id` (`usr_...`)" }));
     };
+    let scope = db_scope(chain_id);
     let key = db::KeyValue {
-        pk: format!("BLOCKED#{chain_id}"),
+        pk: format!("BLOCKED#{scope}"),
         sk: Some(format!("U#{target_author_id}")),
     };
+    if let Ok(Some(existing)) = db::get_item(TABLE_COMMENTS, &key, true) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&existing.attributes_json) {
+            if doc.get("was_moderator").and_then(|v| v.as_bool()).unwrap_or(false)
+                && !ctx.is_bootstrap_authority_on(chain_id)
+            {
+                return (
+                    403,
+                    json!({ "error": "only the Bootstrap Grant Authority can unblock a previously removed moderator" }),
+                );
+            }
+        }
+    }
     if db::delete_item(TABLE_COMMENTS, &key).is_err() {
         return (500, json!({ "error": "failed to unblock user" }));
     }
@@ -1993,9 +2480,10 @@ pub fn handle_mod_list_blocked(chain_id: u64, auth_header: Option<&str>) -> (u16
     if let Err(e) = require_moderator_or_authority(auth_header, chain_id) {
         return e;
     }
+    let scope = db_scope(chain_id);
     let req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
-        pk: format!("BLOCKED#{chain_id}"),
+        pk: format!("BLOCKED#{scope}"),
         sk_prefix: Some("U#".to_string()),
         limit: Some(500),
         consistent_read: true,
@@ -2041,19 +2529,29 @@ pub fn handle_mod_grant_moderator(body: &[u8], auth_header: Option<&str>) -> (u1
         Ok(id) => id,
         Err(e) => return e,
     };
+    if target_author_id == ctx.author_id
+        || is_bootstrap_authority_author_id(chain_id, &target_author_id)
+    {
+        return (
+            400,
+            json!({ "error": "Bootstrap Grant Authority already has root moderation privileges" }),
+        );
+    }
     if is_user_blocked(chain_id, &target_author_id).is_some() {
         return (
             400,
             json!({ "error": "unblock this user before granting moderator privileges" }),
         );
     }
+    let scope = db_scope(chain_id);
     let note = sanitize_reason(val.get("note").and_then(|v| v.as_str()));
     let granted_at_ms = now_ms();
     let item = db::Item {
-        pk: format!("MODERATORS#{chain_id}"),
+        pk: format!("MODERATORS#{scope}"),
         sk: Some(format!("U#{target_author_id}")),
         attributes_json: json!({
             "chain_id": chain_id,
+            "db_scope": scope,
             "author_id": target_author_id,
             "note": note,
             "granted_by": ctx.author_id,
@@ -2086,9 +2584,10 @@ pub fn handle_mod_revoke_moderator(body: &[u8], auth_header: Option<&str>) -> (u
     if let Err(e) = validate_chain(chain_id) {
         return (400, json!({ "error": e }));
     }
-    if let Err(e) = require_bootstrap_authority(auth_header, chain_id) {
-        return e;
-    }
+    let ctx = match require_bootstrap_authority(auth_header, chain_id) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let Some(target_author_id) = val
         .get("author_id")
         .and_then(|v| v.as_str())
@@ -2097,8 +2596,12 @@ pub fn handle_mod_revoke_moderator(body: &[u8], auth_header: Option<&str>) -> (u
     else {
         return (400, json!({ "error": "missing or invalid `author_id` (`usr_...`)" }));
     };
+    if target_author_id == ctx.author_id {
+        return (400, json!({ "error": "cannot revoke root Bootstrap Grant Authority" }));
+    }
+    let scope = db_scope(chain_id);
     let key = db::KeyValue {
-        pk: format!("MODERATORS#{chain_id}"),
+        pk: format!("MODERATORS#{scope}"),
         sk: Some(format!("U#{target_author_id}")),
     };
     if db::delete_item(TABLE_COMMENTS, &key).is_err() {
@@ -2123,9 +2626,10 @@ pub fn handle_mod_list_moderators(chain_id: u64, auth_header: Option<&str>) -> (
     if let Err(e) = require_bootstrap_authority(auth_header, chain_id) {
         return e;
     }
+    let scope = db_scope(chain_id);
     let req = db::QueryRequest {
         table: TABLE_COMMENTS.to_string(),
-        pk: format!("MODERATORS#{chain_id}"),
+        pk: format!("MODERATORS#{scope}"),
         sk_prefix: Some("U#".to_string()),
         limit: Some(200),
         consistent_read: true,
@@ -2152,4 +2656,491 @@ pub fn handle_mod_list_moderators(chain_id: u64, auth_header: Option<&str>) -> (
             "moderators": mods,
         }),
     )
+}
+
+/// `POST /api/comments/report` (open to ANY visitor or wallet user; rate-limited & deduplicated)
+/// Reports a comment (`proposal_id` + `comment_id`) or a proposal (`proposal_id`) for
+/// `phishing`, `spam`, `offensive`, `scam`, or `other`.
+/// When reporting a comment, all comments by that reported user are temporarily hidden from
+/// the reporter's view until a moderator actions/resolves the report.
+pub fn handle_submit_report(
+    body: &[u8],
+    auth_header: Option<&str>,
+    client_ip: &str,
+    reporter_hint: Option<&str>,
+) -> (u16, Value) {
+    let signed_in_id = resolve_session_author_id(auth_header);
+    // Always rate-limit anonymous callers by IP hash (never trust client-supplied header for rate limiting)
+    let rate_key = signed_in_id
+        .clone()
+        .unwrap_or_else(|| anonymous_reporter_id(client_ip));
+    if let Err(e) = check_rate_limit(&rate_key, "rpt", REPORTS_PER_WINDOW) {
+        return (429, json!({ "error": e }));
+    }
+    // For personal temporary hiding, prefer signed-in `usr_...`, then anonymous browser ID, then IP hash
+    let reporter_mute_key = signed_in_id
+        .clone()
+        .or_else(|| reporter_hint.and_then(anonymous_browser_reporter_id))
+        .unwrap_or_else(|| anonymous_reporter_id(client_ip));
+    let reporter_id = reporter_mute_key.clone();
+
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid JSON body" }));
+    };
+    let chain_id = val.get("chain_id").and_then(|v| v.as_u64()).unwrap_or(4314);
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    let proposal_id = val.get("proposal_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    if proposal_id == 0 {
+        return (400, json!({ "error": "missing valid proposal_id" }));
+    }
+    let category = match normalize_report_category(val.get("category").and_then(|v| v.as_str())) {
+        Ok(c) => c,
+        Err(e) => return (400, json!({ "error": e })),
+    };
+    let details = sanitize_report_details(val.get("details").and_then(|v| v.as_str()));
+
+    let comment_id_opt = val
+        .get("comment_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let scope = db_scope(chain_id);
+    let (target_type, target_key, target_author_id, target_excerpt) =
+        if let Some(cid) = comment_id_opt {
+            if !validate_comment_id(cid) {
+                return (400, json!({ "error": "invalid comment_id" }));
+            }
+            let pepper = get_or_init_pepper().ok();
+            let req = db::QueryRequest {
+                table: TABLE_COMMENTS.to_string(),
+                pk: format!("COMMENTS#{scope}#{proposal_id}"),
+                sk_prefix: Some("C#".to_string()),
+                limit: Some(500),
+                consistent_read: true,
+            };
+            let mut found_author: Option<String> = None;
+            let mut found_excerpt = String::new();
+            if let Ok(res) = db::query(&req) {
+                for item in res.items {
+                    if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                        if v.get("id").and_then(|x| x.as_str()) == Some(cid) {
+                            found_author = resolve_item_author_id(&v, pepper.as_ref());
+                            found_excerpt = v
+                                .get("body")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .chars()
+                                .take(160)
+                                .collect();
+                            break;
+                        }
+                    }
+                }
+            }
+            if found_author.is_none() {
+                return (404, json!({ "error": "comment not found" }));
+            }
+            if signed_in_id.is_some() && found_author == signed_in_id {
+                return (400, json!({ "error": "cannot report your own comment" }));
+            }
+            ("comment", format!("C#{proposal_id}#{cid}"), found_author, found_excerpt)
+        } else {
+            let onchain_cnt = onchain_proposal_count(chain_id);
+            if onchain_cnt > 0 && proposal_id > onchain_cnt {
+                return (404, json!({ "error": "proposal not found" }));
+            }
+            ("proposal", format!("P#{proposal_id}"), None, format!("Proposal #{proposal_id}"))
+        };
+
+    // Deduplicate: prevent the same reporter from flooding duplicate reports on the same item
+    let dedupe_key = db::KeyValue {
+        pk: format!("REPORT_DEDUPE#{scope}#{target_key}#{reporter_id}"),
+        sk: None,
+    };
+    if matches!(db::get_item(TABLE_COMMENTS, &dedupe_key, true), Ok(Some(_))) {
+        return (
+            200,
+            json!({
+                "ok": true,
+                "duplicate": true,
+                "muted_author_id": target_author_id,
+                "message": "You have already reported this item. Moderators have received your report.",
+            }),
+        );
+    }
+
+    let rpt_hex = match random_hex(8) {
+        Ok(h) => h,
+        Err(e) => return (500, json!({ "error": e })),
+    };
+    let report_id = format!("rpt_{rpt_hex}");
+    let ts = now_ms();
+    let sk = format!("REP#{ts:013}#{report_id}");
+
+    let report_obj = json!({
+        "id": report_id,
+        "chain_id": chain_id,
+        "db_scope": scope,
+        "proposal_uid": format!("{scope}#{proposal_id}"),
+        "target_type": target_type,
+        "proposal_id": proposal_id,
+        "comment_id": comment_id_opt,
+        "target_author_id": target_author_id,
+        "target_excerpt": target_excerpt,
+        "category": category,
+        "details": details,
+        "reporter_id": reporter_id,
+        "reporter_mute_key": reporter_mute_key,
+        "status": "open",
+        "created_at_ms": ts,
+    });
+
+    let item = db::Item {
+        pk: format!("REPORTS#{scope}"),
+        sk: Some(sk),
+        attributes_json: report_obj.to_string(),
+    };
+    if db::put_item(TABLE_COMMENTS, &item).is_err() {
+        return (500, json!({ "error": "failed to store report" }));
+    }
+    // Temporarily hide all comments by the reported author from this reporter's view until actioned
+    if let Some(ref target_aid) = target_author_id {
+        let _ = db::put_item(
+            TABLE_COMMENTS,
+            &db::Item {
+                pk: format!("REPORTER_MUTES#{scope}#{reporter_mute_key}"),
+                sk: Some(format!("M#{report_id}")),
+                attributes_json: json!({
+                    "report_id": report_id,
+                    "target_author_id": target_aid,
+                    "proposal_id": proposal_id,
+                    "comment_id": comment_id_opt,
+                    "created_at_ms": ts,
+                })
+                .to_string(),
+            },
+        );
+    }
+    let _ = db::put_item(
+        TABLE_COMMENTS,
+        &db::Item {
+            pk: dedupe_key.pk,
+            sk: None,
+            attributes_json: json!({ "report_id": report_id, "created_at_ms": ts }).to_string(),
+        },
+    );
+
+    (
+        201,
+        json!({
+            "ok": true,
+            "report_id": report_id,
+            "target_type": target_type,
+            "proposal_id": proposal_id,
+            "comment_id": comment_id_opt,
+            "muted_author_id": target_author_id,
+            "category": category,
+            "status": "open",
+        }),
+    )
+}
+
+/// `GET /api/comments/mod/reports?chain=4314&status=open` (Bootstrap Grant Authority or Moderator)
+pub fn handle_mod_list_reports(
+    chain_id: u64,
+    status_filter: &str,
+    auth_header: Option<&str>,
+) -> (u16, Value) {
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    if let Err(e) = require_moderator_or_authority(auth_header, chain_id) {
+        return e;
+    }
+    let filter = match status_filter.trim().to_ascii_lowercase().as_str() {
+        "" | "open" => "open",
+        "all" => "all",
+        "dismissed" => "dismissed",
+        "actioned" => "actioned",
+        _ => return (400, json!({ "error": "status must be open, dismissed, actioned, or all" })),
+    };
+    let scope = db_scope(chain_id);
+    let req = db::QueryRequest {
+        table: TABLE_COMMENTS.to_string(),
+        pk: format!("REPORTS#{scope}"),
+        sk_prefix: Some("REP#".to_string()),
+        limit: Some(500),
+        consistent_read: true,
+    };
+    let mut reports = Vec::new();
+    if let Ok(res) = db::query(&req) {
+        for item in res.items {
+            if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("open");
+                if filter == "all" || st == filter {
+                    reports.push(v);
+                }
+            }
+        }
+    }
+    reports.sort_by(|a, b| {
+        b["created_at_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["created_at_ms"].as_u64().unwrap_or(0))
+    });
+    (
+        200,
+        json!({
+            "chain_id": chain_id,
+            "status_filter": filter,
+            "report_count": reports.len(),
+            "reports": reports,
+        }),
+    )
+}
+
+/// `POST /api/comments/mod/reports/resolve` (Bootstrap Grant Authority or Moderator)
+/// Supports `action`: `"dismiss"` (default), `"actioned"`, `"delete_comment"` (deletes just the
+/// reported comment + its likes), or `"block_and_purge"` (blocks the reported comment author and
+/// bulk-deletes all their comments, likes, and proposal reactions).
+pub fn handle_mod_resolve_report(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid JSON body" }));
+    };
+    let chain_id = val.get("chain_id").and_then(|v| v.as_u64()).unwrap_or(4314);
+    if let Err(e) = validate_chain(chain_id) {
+        return (400, json!({ "error": e }));
+    }
+    let ctx = match require_moderator_or_authority(auth_header, chain_id) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(report_id) = val
+        .get("report_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| validate_report_id(s))
+    else {
+        return (400, json!({ "error": "missing or invalid `report_id` (`rpt_...`)" }));
+    };
+    let raw_action = val
+        .get("action")
+        .or_else(|| val.get("status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("dismiss")
+        .trim()
+        .to_ascii_lowercase();
+    let action = match raw_action.as_str() {
+        "dismiss" | "dismissed" => "dismiss",
+        "actioned" => "actioned",
+        "delete_comment" => "delete_comment",
+        "block_and_purge" => "block_and_purge",
+        _ => {
+            return (
+                400,
+                json!({ "error": "`action` must be 'dismiss', 'actioned', 'delete_comment', or 'block_and_purge'" }),
+            );
+        }
+    };
+
+    let scope = db_scope(chain_id);
+    let pk = format!("REPORTS#{scope}");
+    let req = db::QueryRequest {
+        table: TABLE_COMMENTS.to_string(),
+        pk: pk.clone(),
+        sk_prefix: Some("REP#".to_string()),
+        limit: Some(500),
+        consistent_read: true,
+    };
+    let Ok(res) = db::query(&req) else {
+        return (500, json!({ "error": "failed to query reports" }));
+    };
+    for item in res.items {
+        if let Ok(mut v) = serde_json::from_str::<Value>(&item.attributes_json) {
+            if v.get("id").and_then(|x| x.as_str()) == Some(report_id) {
+                let mut action_result = json!(null);
+                if action == "delete_comment" {
+                    let pid = v.get("proposal_id").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let Some(cid) = v.get("comment_id").and_then(|x| x.as_str()) else {
+                        return (400, json!({ "error": "delete_comment only applies to comment reports" }));
+                    };
+                    let target_aid = v
+                        .get("target_author_id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    if !target_aid.is_empty() && !ctx.is_bootstrap_authority_on(chain_id) {
+                        if is_bootstrap_authority_author_id(chain_id, target_aid) {
+                            return (
+                                403,
+                                json!({ "error": "moderators cannot delete comments by the Bootstrap Grant Authority" }),
+                            );
+                        }
+                        if is_appointed_moderator(chain_id, target_aid) && target_aid != ctx.author_id {
+                            return (
+                                403,
+                                json!({ "error": "moderators cannot delete comments by other moderators" }),
+                            );
+                        }
+                    }
+                    let pepper = get_or_init_pepper().ok();
+                    let cmts_pk = format!("COMMENTS#{scope}#{pid}");
+                    let cmts_req = db::QueryRequest {
+                        table: TABLE_COMMENTS.to_string(),
+                        pk: cmts_pk.clone(),
+                        sk_prefix: Some("C#".to_string()),
+                        limit: Some(500),
+                        consistent_read: true,
+                    };
+                    let mut deleted = false;
+                    if let Ok(cres) = db::query(&cmts_req) {
+                        for citem in cres.items {
+                            if let Ok(cv) = serde_json::from_str::<Value>(&citem.attributes_json) {
+                                if cv.get("id").and_then(|x| x.as_str()) == Some(cid) {
+                                    if let Some(caid) = resolve_item_author_id(&cv, pepper.as_ref()) {
+                                        if !ctx.is_bootstrap_authority_on(chain_id) {
+                                            if is_bootstrap_authority_author_id(chain_id, &caid) {
+                                                return (
+                                                    403,
+                                                    json!({ "error": "moderators cannot delete comments by the Bootstrap Grant Authority" }),
+                                                );
+                                            }
+                                            if is_appointed_moderator(chain_id, &caid)
+                                                && caid != ctx.author_id
+                                            {
+                                                return (
+                                                    403,
+                                                    json!({ "error": "moderators cannot delete comments by other moderators" }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Some(csk) = citem.sk {
+                                        if db::delete_item(
+                                            TABLE_COMMENTS,
+                                            &db::KeyValue {
+                                                pk: cmts_pk.clone(),
+                                                sk: Some(csk),
+                                            },
+                                        )
+                                        .is_ok()
+                                        {
+                                            deleted = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Clean up likes on the deleted comment
+                    let likes_pk = format!("LIKES#{scope}#{pid}");
+                    let likes_req = db::QueryRequest {
+                        table: TABLE_COMMENTS.to_string(),
+                        pk: likes_pk.clone(),
+                        sk_prefix: Some(format!("L#{cid}#")),
+                        limit: Some(2000),
+                        consistent_read: true,
+                    };
+                    if let Ok(lres) = db::query(&likes_req) {
+                        for litem in lres.items {
+                            if let Some(lsk) = litem.sk {
+                                let _ = db::delete_item(
+                                    TABLE_COMMENTS,
+                                    &db::KeyValue {
+                                        pk: likes_pk.clone(),
+                                        sk: Some(lsk),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    action_result = json!({ "deleted_comment_id": cid, "deleted": deleted });
+                } else if action == "block_and_purge" {
+                    let Some(target_aid) = v
+                        .get("target_author_id")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| validate_author_id(s))
+                    else {
+                        return (
+                            400,
+                            json!({ "error": "block_and_purge requires a comment report with a target_author_id" }),
+                        );
+                    };
+                    let reason_str = val
+                        .get("reason")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Reported as {}",
+                                v.get("category").and_then(|x| x.as_str()).unwrap_or("abuse")
+                            )
+                        });
+                    let block_body = serde_json::to_vec(&json!({
+                        "chain_id": chain_id,
+                        "author_id": target_aid,
+                        "reason": reason_str,
+                        "purge_existing": true,
+                    }))
+                    .unwrap_or_default();
+                    let (bst, bval) = handle_mod_block_user(&block_body, auth_header);
+                    if !(200..300).contains(&bst) {
+                        return (bst, bval);
+                    }
+                    return (
+                        200,
+                        json!({
+                            "ok": true,
+                            "report_id": report_id,
+                            "action": "block_and_purge",
+                            "status": "actioned",
+                            "block_result": bval,
+                        }),
+                    );
+                }
+
+                // Lift temporary per-reporter hide now that the report has been actioned/dismissed
+                clear_reporter_mute(chain_id, &v, report_id);
+
+                let next_status = if action == "dismiss" { "dismissed" } else { "actioned" };
+                let ts = now_ms();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("status".to_string(), json!(next_status));
+                    obj.insert("resolution_action".to_string(), json!(action));
+                    obj.insert("resolved_by".to_string(), json!(ctx.author_id));
+                    obj.insert("resolved_at_ms".to_string(), json!(ts));
+                }
+                if let Some(sk) = item.sk {
+                    if db::put_item(
+                        TABLE_COMMENTS,
+                        &db::Item {
+                            pk,
+                            sk: Some(sk),
+                            attributes_json: v.to_string(),
+                        },
+                    )
+                    .is_err()
+                    {
+                        return (500, json!({ "error": "failed to update report" }));
+                    }
+                    return (
+                        200,
+                        json!({
+                            "ok": true,
+                            "report_id": report_id,
+                            "action": action,
+                            "status": next_status,
+                            "action_result": action_result,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    (404, json!({ "error": "report not found" }))
 }

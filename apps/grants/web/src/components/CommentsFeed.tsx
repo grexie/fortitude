@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Ban,
   CornerDownRight,
+  Flag,
   Heart,
   MessageCircle,
   Send,
@@ -24,14 +25,19 @@ import {
   modGrantModerator,
   modListBlocked,
   modListModerators,
+  modListReports,
+  modResolveReport,
   modRevokeModerator,
   modUnblockUser,
   postProposalComment,
+  submitContentReport,
   toggleCommentLike,
   type BlockedUserRecord,
   type CommentStance,
+  type ContentReportRecord,
   type ModeratorRecord,
   type ProposalComment,
+  type ReportCategory,
 } from "../api/commentsApi";
 import {
   NETWORKS,
@@ -47,6 +53,7 @@ interface CommentsFeedProps {
   proposal: GrantProposal;
   snapshot: DaoStateSnapshot;
   comments: ProposalComment[];
+  hiddenReportedCount?: number;
   loading: boolean;
   walletSession: HoneypotSession | null;
   myParticipant: ParticipantRecord | null;
@@ -110,6 +117,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   chainId,
   proposal,
   comments,
+  hiddenReportedCount = 0,
   loading,
   walletSession,
   myParticipant,
@@ -142,6 +150,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   const [modLoading, setModLoading] = useState(false);
   const [blockedUsers, setBlockedUsers] = useState<BlockedUserRecord[]>([]);
   const [moderators, setModerators] = useState<ModeratorRecord[]>([]);
+  const [openReports, setOpenReports] = useState<ContentReportRecord[]>([]);
   const [newModId, setNewModId] = useState("");
   const [newModNote, setNewModNote] = useState("");
   const [blockTarget, setBlockTarget] = useState<{
@@ -151,6 +160,16 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   const [blockReason, setBlockReason] = useState("");
   const [blockPurgeExisting, setBlockPurgeExisting] = useState(true);
   const [modBusy, setModBusy] = useState(false);
+
+  // Public Report Modal state (open to anyone — no wallet required!)
+  const [reportTarget, setReportTarget] = useState<{
+    commentId: string;
+    displayName: string;
+    excerpt: string;
+  } | null>(null);
+  const [reportCategory, setReportCategory] = useState<ReportCategory>("spam");
+  const [reportDetails, setReportDetails] = useState("");
+  const [reportBusy, setReportBusy] = useState(false);
 
   const canManageModerators = isBootstrapAuthority || sessionIsAuthority;
   const canModerate = canManageModerators || sessionIsModerator;
@@ -242,6 +261,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   };
 
   const handleLike = async (cmt: ProposalComment) => {
+    if (busyLikeId === cmt.id) return;
     if (!walletSession) {
       onConnectWallet();
       return;
@@ -327,8 +347,12 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
     setModLoading(true);
     setError(null);
     try {
-      const blocked = await runWithModSession((tok) => modListBlocked(chainId, tok));
+      const [blocked, reports] = await Promise.all([
+        runWithModSession((tok) => modListBlocked(chainId, tok)),
+        runWithModSession((tok) => modListReports(chainId, tok, "open")),
+      ]);
       setBlockedUsers(blocked);
+      setOpenReports(reports);
       if (canManageModerators) {
         const mods = await runWithModSession((tok) => modListModerators(chainId, tok));
         setModerators(mods);
@@ -337,6 +361,89 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
       setError(e instanceof Error ? e.message : "Failed to load moderation lists.");
     } finally {
       setModLoading(false);
+    }
+  };
+
+  const handleSubmitReport = async () => {
+    if (!reportTarget) return;
+    setError(null);
+    setNotice(null);
+    setReportBusy(true);
+    try {
+      const savedTok = getSavedDiscussionToken(walletSession?.fortAddress);
+      const res = await submitContentReport({
+        chainId,
+        proposalId: proposal.id,
+        commentId: reportTarget.commentId,
+        category: reportCategory,
+        details: reportDetails.trim(),
+        token: savedTok,
+      });
+      if (res.muted_author_id) {
+        const mutedId = res.muted_author_id;
+        const mutedCommentIds = new Set(
+          comments.filter((c) => c.author_id === mutedId).map((c) => c.id)
+        );
+        onCommentsChange(
+          comments.filter(
+            (c) =>
+              c.author_id !== mutedId &&
+              (!c.parent_id || !mutedCommentIds.has(c.parent_id))
+          )
+        );
+      }
+      setNotice(
+        res.duplicate
+          ? res.message || "You have already reported this comment."
+          : "Report submitted — comments from this user are temporarily hidden from your view until a moderator actions your report."
+      );
+      setReportTarget(null);
+      setReportDetails("");
+      onModerationChanged?.();
+      if (showModPanel && canModerate) void loadModerationLists();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Could not submit report.");
+    } finally {
+      setReportBusy(false);
+    }
+  };
+
+  const handleResolveReport = async (
+    report: ContentReportRecord,
+    action: "dismiss" | "delete_comment" | "block_and_purge"
+  ) => {
+    setError(null);
+    setNotice(null);
+    setModBusy(true);
+    try {
+      await runWithModSession((tok) =>
+        modResolveReport({
+          token: tok,
+          chainId,
+          reportId: report.id,
+          action,
+          reason: `Reported as ${report.category}`,
+        })
+      );
+      setOpenReports((prev) => prev.filter((r) => r.id !== report.id));
+      if (action === "delete_comment" && report.comment_id) {
+        onCommentsChange(comments.filter((c) => c.id !== report.comment_id));
+      } else if (action === "block_and_purge" && report.target_author_id) {
+        onCommentsChange(comments.filter((c) => c.author_id !== report.target_author_id));
+      }
+      setNotice(
+        action === "dismiss"
+          ? `Dismissed report ${report.id}.`
+          : action === "delete_comment"
+            ? `Deleted reported comment and closed report ${report.id}.`
+            : `Blocked user and bulk-purged all their comments/likes/reactions.`
+      );
+      onModerationChanged?.();
+      void loadModerationLists();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Failed to act on report.");
+    } finally {
+      setModBusy(false);
     }
   };
 
@@ -596,6 +703,26 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                   </button>
                 ))}
 
+              {!isMine && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReportCategory("phishing");
+                    setReportDetails("");
+                    setReportTarget({
+                      commentId: c.id,
+                      displayName,
+                      excerpt: c.body.slice(0, 140),
+                    });
+                  }}
+                  className="inline-flex items-center gap-0.5 hover:text-[#B45309] dark:hover:text-[#FBBF24]"
+                  title="Report this comment (offensive, spam, phishing)"
+                >
+                  <Flag className="h-3 w-3" />
+                  Report
+                </button>
+              )}
+
               {!isMine && canModerate && (
                 <button
                   type="button"
@@ -779,6 +906,17 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           </div>
         )}
 
+        {hiddenReportedCount > 0 && (
+          <div className="mb-3 flex items-center gap-2 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] px-3 py-2 text-[11.5px] text-[#52525B] dark:border-[#23272F] dark:bg-[#12141A] dark:text-[#A1A1AA]">
+            <Flag className="h-3.5 w-3.5 shrink-0 text-[#B45309] dark:text-[#FBBF24]" />
+            <span>
+              {hiddenReportedCount}{" "}
+              {hiddenReportedCount === 1 ? "comment" : "comments"} temporarily hidden from your
+              view while your report is pending moderator action.
+            </span>
+          </div>
+        )}
+
         {error && (
           <div className="mb-3 rounded-lg border border-[#F5C2C7] bg-[#FEF2F2] px-3 py-2 text-[12px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
             {error}
@@ -804,6 +942,91 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
             </div>
 
             <div>
+              <div className="mb-1.5 font-medium text-[#27272A] dark:text-[#E4E4E7]">
+                Open Reports ({openReports.length})
+              </div>
+              {openReports.length === 0 ? (
+                <div className="text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">
+                  No open community reports.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {openReports.map((r) => (
+                    <div
+                      key={r.id}
+                      className="rounded-lg border border-[#E5E5E0] bg-white p-2.5 dark:border-[#262932] dark:bg-[#101218]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                              r.category === "phishing" || r.category === "scam"
+                                ? "bg-[#FEE2E2] text-[#B91C1C] dark:bg-[#3A161A] dark:text-[#FCA5A5]"
+                                : r.category === "offensive"
+                                  ? "bg-[#FEF3C7] text-[#92400E] dark:bg-[#3A280A] dark:text-[#FCD34D]"
+                                  : "bg-[#F4F4F5] text-[#52525B] dark:bg-[#1F232C] dark:text-[#A1A1AA]"
+                            }`}
+                          >
+                            {r.category}
+                          </span>
+                          <span className="font-mono text-[11px] text-[#52525B] dark:text-[#A1A1AA]">
+                            Proposal #{r.proposal_id}
+                            {r.target_type === "comment" && r.comment_id ? ` · ${r.comment_id}` : ""}
+                          </span>
+                          {r.target_author_id && (
+                            <span className="font-mono text-[10.5px] text-[#71717A]">
+                              ({r.target_author_id})
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {r.target_type === "comment" && r.comment_id && (
+                            <button
+                              type="button"
+                              disabled={modBusy}
+                              onClick={() => void handleResolveReport(r, "delete_comment")}
+                              className="fs-btn-secondary py-0.5 text-[10.5px]"
+                            >
+                              Delete Comment
+                            </button>
+                          )}
+                          {r.target_author_id && (
+                            <button
+                              type="button"
+                              disabled={modBusy}
+                              onClick={() => void handleResolveReport(r, "block_and_purge")}
+                              className="fs-btn-danger py-0.5 text-[10.5px]"
+                            >
+                              Block &amp; Purge
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={modBusy}
+                            onClick={() => void handleResolveReport(r, "dismiss")}
+                            className="fs-btn-secondary py-0.5 text-[10.5px]"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                      {r.target_excerpt && (
+                        <div className="mt-1 truncate text-[11.5px] text-[#3F3F46] dark:text-[#D4D4D8]">
+                          &ldquo;{r.target_excerpt}&rdquo;
+                        </div>
+                      )}
+                      {r.details && (
+                        <div className="mt-0.5 text-[11px] text-[#71717A] dark:text-[#9CA3AF]">
+                          Note: {r.details}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="border-t border-[#E9D5FF] pt-3 dark:border-[#2A204A]">
               <div className="mb-1.5 font-medium text-[#27272A] dark:text-[#E4E4E7]">
                 Blocked Users ({blockedUsers.length})
               </div>
@@ -1038,6 +1261,113 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
           </div>
         )}
       </div>
+
+      {/* Public Report Comment Modal (Anyone Can Click) */}
+      {reportTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => !reportBusy && setReportTarget(null)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[#E5E5E0] bg-white shadow-2xl dark:border-[#242934] dark:bg-[#13161C]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
+              <div className="flex items-center gap-2 text-[14px] font-semibold text-[#92400E] dark:text-[#FBBF24]">
+                <Flag className="h-4 w-4 shrink-0" />
+                <span>Report Comment</span>
+              </div>
+              <button
+                type="button"
+                disabled={reportBusy}
+                onClick={() => setReportTarget(null)}
+                className="rounded-md p-1 text-[#71717A] hover:bg-[#F5F5F2] dark:hover:bg-[#1D212B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3.5 px-5 py-4 text-[12.5px] text-[#3F3F46] dark:text-[#D4D4D8]">
+              <div className="rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-2.5 text-[12px] dark:border-[#242934] dark:bg-[#0D0F14]">
+                <div className="font-semibold text-[#111113] dark:text-white">
+                  {reportTarget.displayName}
+                </div>
+                <div className="mt-0.5 line-clamp-2 text-[#52525B] dark:text-[#9CA3AF]">
+                  {reportTarget.excerpt}
+                </div>
+              </div>
+
+              <div>
+                <div className="fs-label mb-1.5">Reason for reporting</div>
+                <div className="grid grid-cols-1 gap-1.5">
+                  {(
+                    [
+                      { id: "phishing", label: "Phishing / Malicious Link" },
+                      { id: "spam", label: "Spam / Unsolicited Promotion" },
+                      { id: "offensive", label: "Offensive / Harassment / Hate" },
+                      { id: "scam", label: "Scam / Impersonation / Fraud" },
+                      { id: "other", label: "Other" },
+                    ] as const
+                  ).map((opt) => (
+                    <label
+                      key={opt.id}
+                      className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-[12.5px] transition-colors ${
+                        reportCategory === opt.id
+                          ? "border-[#4E2A9E] bg-[#F5F3FF] font-medium text-[#111113] dark:border-[#7C3AED] dark:bg-[#221A3B] dark:text-white"
+                          : "border-[#E5E5E0] hover:bg-[#FAFAF8] dark:border-[#242934] dark:hover:bg-[#171A21]"
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="report-category"
+                        checked={reportCategory === opt.id}
+                        onChange={() => setReportCategory(opt.id)}
+                        className="accent-[#4E2A9E]"
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="fs-label mb-1 block">Additional details (optional)</label>
+                <textarea
+                  value={reportDetails}
+                  onChange={(e) => setReportDetails(e.target.value)}
+                  rows={2}
+                  maxLength={500}
+                  placeholder="Optional context for moderators…"
+                  className="fs-input w-full resize-y py-1.5 text-[12.5px]"
+                />
+              </div>
+
+              <div className="rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] px-3 py-2 text-[11.5px] text-[#52525B] dark:border-[#242934] dark:bg-[#0D0F14] dark:text-[#9CA3AF]">
+                Comments from this user will be temporarily hidden from your view until a moderator
+                actions your report.
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
+              <button
+                type="button"
+                disabled={reportBusy}
+                onClick={() => setReportTarget(null)}
+                className="fs-btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={reportBusy}
+                onClick={() => void handleSubmitReport()}
+                className="fs-btn-primary inline-flex items-center gap-1.5"
+              >
+                <Flag className="h-3.5 w-3.5" />
+                {reportBusy ? "Submitting…" : "Submit Report"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Block & Bulk Purge Confirmation Modal */}
       {blockTarget && (

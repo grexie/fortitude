@@ -28,6 +28,7 @@ export interface ProposalDiscussionResponse {
   chain_id: number;
   proposal_id: number;
   sentiment: ProposalSentiment;
+  hidden_reported_count: number;
   comments: ProposalComment[];
 }
 
@@ -40,6 +41,37 @@ export interface ProposalDiscussionSummary {
 }
 
 const TOKEN_STORAGE_PREFIX = "fortitude_grants:discussion_token:v1:";
+const ANON_REPORTER_ID_KEY = "fortitude_grants:anon_reporter_id:v1";
+
+/**
+ * Generates and persists a random anonymous browser reporter ID (`rep_<24 hex>`) so even
+ * signed-out visitors who file a report have the reported user's comments temporarily hidden
+ * strictly for them until a moderator actions the report.
+ */
+export function getOrCreateReporterId(): string {
+  try {
+    const existing = localStorage.getItem(ANON_REPORTER_ID_KEY);
+    if (existing && /^rep_[0-9a-f]{24}$/i.test(existing)) {
+      return existing;
+    }
+    const buf = new Uint8Array(12);
+    crypto.getRandomValues(buf);
+    const hex = Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+    const next = `rep_${hex}`;
+    localStorage.setItem(ANON_REPORTER_ID_KEY, next);
+    return next;
+  } catch {
+    return "";
+  }
+}
+
+function reporterHeaders(token: string | null): Record<string, string> {
+  const hdrs: Record<string, string> = {};
+  if (token) hdrs.authorization = `Bearer ${token}`;
+  const rid = getOrCreateReporterId();
+  if (rid) hdrs["x-reporter-id"] = rid;
+  return hdrs;
+}
 
 export function getSavedDiscussionToken(address: string | undefined | null): string | null {
   if (!address) return null;
@@ -136,7 +168,7 @@ export async function fetchProposalDiscussion(
     `/api/comments?chain=${encodeURIComponent(chainId)}&proposal_id=${encodeURIComponent(proposalId)}`,
     {
       cache: "no-store",
-      headers: authHeaders(token),
+      headers: reporterHeaders(token),
     }
   );
   const data = await res.json().catch(() => ({}));
@@ -150,6 +182,7 @@ export async function fetchProposalDiscussion(
       score: Number(data.sentiment?.score ?? 0),
       my_reaction: (Number(data.sentiment?.my_reaction ?? 0) as -1 | 0 | 1) || 0,
     },
+    hidden_reported_count: Number(data.hidden_reported_count ?? 0),
     comments: Array.isArray(data.comments) ? (data.comments as ProposalComment[]) : [],
   };
 }
@@ -165,7 +198,7 @@ export async function fetchProposalsDiscussionSummary(
     `/api/comments/summary?chain=${encodeURIComponent(chainId)}&ids=${encodeURIComponent(idsCsv)}`,
     {
       cache: "no-store",
-      headers: authHeaders(token),
+      headers: reporterHeaders(token),
     }
   );
   if (!res.ok) return {};
@@ -481,4 +514,103 @@ export async function modListModerators(
     throw err;
   }
   return Array.isArray(data.moderators) ? (data.moderators as ModeratorRecord[]) : [];
+}
+
+export type ReportCategory = "phishing" | "spam" | "offensive" | "scam" | "other";
+
+export interface ContentReportRecord {
+  id: string;
+  chain_id: number;
+  target_type: "comment" | "proposal";
+  proposal_id: number;
+  comment_id: string | null;
+  target_author_id: string | null;
+  target_excerpt: string;
+  category: ReportCategory;
+  details: string;
+  reporter_id: string;
+  status: "open" | "dismissed" | "actioned";
+  created_at_ms: number;
+}
+
+export async function submitContentReport(args: {
+  chainId: number;
+  proposalId: number;
+  commentId?: string | null;
+  category: ReportCategory;
+  details?: string;
+  token?: string | null;
+}): Promise<{
+  ok: boolean;
+  duplicate?: boolean;
+  message?: string;
+  report_id?: string;
+  muted_author_id?: string | null;
+}> {
+  const res = await fetch("/api/comments/report", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...reporterHeaders(args.token ?? null),
+    },
+    body: JSON.stringify({
+      chain_id: args.chainId,
+      proposal_id: args.proposalId,
+      comment_id: args.commentId || null,
+      category: args.category,
+      details: args.details || "",
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Failed to submit report (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function modListReports(
+  chainId: number,
+  token: string,
+  status: "open" | "all" = "open"
+): Promise<ContentReportRecord[]> {
+  const res = await fetch(
+    `/api/comments/mod/reports?chain=${encodeURIComponent(chainId)}&status=${encodeURIComponent(status)}`,
+    {
+      cache: "no-store",
+      headers: authHeaders(token),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Failed to load reports (HTTP ${res.status})`);
+    (err as any).status = res.status;
+    throw err;
+  }
+  return Array.isArray(data.reports) ? (data.reports as ContentReportRecord[]) : [];
+}
+
+export async function modResolveReport(args: {
+  token: string;
+  chainId: number;
+  reportId: string;
+  action: "dismiss" | "delete_comment" | "block_and_purge" | "actioned";
+  reason?: string;
+}): Promise<any> {
+  const res = await fetch("/api/comments/mod/reports/resolve", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...authHeaders(args.token) },
+    body: JSON.stringify({
+      chain_id: args.chainId,
+      report_id: args.reportId,
+      action: args.action,
+      reason: args.reason || "",
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Failed to resolve report (HTTP ${res.status})`);
+    (err as any).status = res.status;
+    throw err;
+  }
+  return data;
 }

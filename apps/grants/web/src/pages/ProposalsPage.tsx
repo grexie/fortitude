@@ -8,6 +8,7 @@ import {
   Clock,
   ExternalLink,
   FilePlus2,
+  Flag,
   MessageCircle,
   ShieldAlert,
   ThumbsDown,
@@ -22,9 +23,11 @@ import {
   fetchProposalsDiscussionSummary,
   getSavedDiscussionToken,
   reactToProposal,
+  submitContentReport,
   type ProposalComment,
   type ProposalDiscussionSummary,
   type ProposalSentiment,
+  type ReportCategory,
 } from "../api/commentsApi";
 import {
   DAO_POOLS,
@@ -85,12 +88,18 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   const [revokeTarget, setRevokeTarget] = useState<GrantProposal | null>(null);
   const [revokeAsFraud, setRevokeAsFraud] = useState<boolean>(false);
   const [externalLinkWarning, setExternalLinkWarning] = useState<PendingExternalLink | null>(null);
+  const [reportProposalTarget, setReportProposalTarget] = useState<GrantProposal | null>(null);
+  const [reportProposalCategory, setReportProposalCategory] = useState<ReportCategory>("phishing");
+  const [reportProposalDetails, setReportProposalDetails] = useState("");
+  const [reportProposalBusy, setReportProposalBusy] = useState(false);
+  const [reportProposalFeedback, setReportProposalFeedback] = useState<string | null>(null);
 
   // Off-chain DynamoDB discussion & open community thumbs up/down sentiment
   const [discussionToken, setDiscussionToken] = useState<string | null>(() =>
     getSavedDiscussionToken(walletSession?.fortAddress)
   );
   const [comments, setComments] = useState<ProposalComment[]>([]);
+  const [hiddenReportedCount, setHiddenReportedCount] = useState(0);
   const [sentiment, setSentiment] = useState<ProposalSentiment>({
     up: 0,
     down: 0,
@@ -156,6 +165,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
     let active = true;
     if (!selected) {
       setComments([]);
+      setHiddenReportedCount(0);
       setSentiment({ up: 0, down: 0, score: 0, my_reaction: 0 });
       return;
     }
@@ -165,6 +175,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
       .then((data) => {
         if (!active) return;
         setComments(data.comments);
+        setHiddenReportedCount(data.hidden_reported_count);
         setSentiment(data.sentiment);
         setSummaries((prev) => ({
           ...prev,
@@ -177,6 +188,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
       .catch(() => {
         if (active) {
           setComments([]);
+          setHiddenReportedCount(0);
           setSentiment({ up: 0, down: 0, score: 0, my_reaction: 0 });
         }
       })
@@ -189,7 +201,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   }, [snapshot.chainId, selected?.id, discussionToken]);
 
   const handleProposalReact = async (dir: 1 | -1) => {
-    if (!selected) return;
+    if (!selected || reactBusy) return;
     if (!walletSession) {
       onConnectWallet();
       return;
@@ -597,8 +609,28 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                         />
                         <span className="font-mono tabular-nums">{sentiment.down}</span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReportProposalCategory("phishing");
+                          setReportProposalDetails("");
+                          setReportProposalFeedback(null);
+                          setReportProposalTarget(selected);
+                        }}
+                        title="Report this proposal (offensive, spam, phishing)"
+                        className="inline-flex h-8 items-center gap-1 rounded-full border border-[#D4D4CE] bg-white px-2.5 text-[11.5px] font-medium text-[#71717A] transition-colors hover:border-[#D97706] hover:text-[#B45309] dark:border-[#2E323D] dark:bg-[#171A21] dark:text-[#9CA3AF] dark:hover:border-[#F59E0B] dark:hover:text-[#FBBF24]"
+                      >
+                        <Flag className="h-3 w-3" />
+                        <span>Report</span>
+                      </button>
                     </div>
                   </div>
+                  {reportProposalFeedback && (
+                    <div className="mt-2 rounded-md border border-[#D1E7DD] bg-[#F0F9F4] px-3 py-1.5 text-[11.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
+                      {reportProposalFeedback}
+                    </div>
+                  )}
                   {reactError && (
                     <div className="mt-2 rounded-md border border-[#F5C2C7] bg-[#FEF2F2] px-3 py-1.5 text-[11.5px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2A1216] dark:text-[#FCA5A5]">
                       {reactError}
@@ -1086,6 +1118,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
               proposal={selected}
               snapshot={snapshot}
               comments={comments}
+              hiddenReportedCount={hiddenReportedCount}
               loading={discussionLoading}
               walletSession={walletSession}
               myParticipant={myParticipant}
@@ -1113,6 +1146,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                 void fetchProposalDiscussion(snapshot.chainId, selected.id, discussionToken).then(
                   (d) => {
                     setComments(d.comments);
+                    setHiddenReportedCount(d.hidden_reported_count);
                     setSentiment(d.sentiment);
                   }
                 );
@@ -1274,6 +1308,125 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
         pending={externalLinkWarning}
         onClose={() => setExternalLinkWarning(null)}
       />
+
+      {/* Public Report Proposal Modal (Anyone Can Click) */}
+      {reportProposalTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => !reportProposalBusy && setReportProposalTarget(null)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[#E5E5E0] bg-white shadow-2xl dark:border-[#242934] dark:bg-[#13161C]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
+              <div className="flex items-center gap-2 text-[14px] font-semibold text-[#92400E] dark:text-[#FBBF24]">
+                <Flag className="h-4 w-4 shrink-0" />
+                <span>Report Proposal #{reportProposalTarget.id}</span>
+              </div>
+              <button
+                type="button"
+                disabled={reportProposalBusy}
+                onClick={() => setReportProposalTarget(null)}
+                className="rounded-md p-1 text-[#71717A] hover:bg-[#F5F5F2] dark:hover:bg-[#1D212B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3.5 px-5 py-4 text-[12.5px] text-[#3F3F46] dark:text-[#D4D4D8]">
+              <div className="rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-2.5 text-[12px] font-medium text-[#111113] dark:border-[#242934] dark:bg-[#0D0F14] dark:text-white">
+                {reportProposalTarget.title}
+              </div>
+              <div>
+                <div className="fs-label mb-1.5">Reason for reporting</div>
+                <div className="grid grid-cols-1 gap-1.5">
+                  {(
+                    [
+                      { id: "phishing", label: "Phishing / Malicious Link" },
+                      { id: "spam", label: "Spam / Unsolicited Promotion" },
+                      { id: "offensive", label: "Offensive / Harassment / Hate" },
+                      { id: "scam", label: "Scam / Impersonation / Fraud" },
+                      { id: "other", label: "Other" },
+                    ] as const
+                  ).map((opt) => (
+                    <label
+                      key={opt.id}
+                      className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-[12.5px] transition-colors ${
+                        reportProposalCategory === opt.id
+                          ? "border-[#4E2A9E] bg-[#F5F3FF] font-medium text-[#111113] dark:border-[#7C3AED] dark:bg-[#221A3B] dark:text-white"
+                          : "border-[#E5E5E0] hover:bg-[#FAFAF8] dark:border-[#242934] dark:hover:bg-[#171A21]"
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="report-proposal-category"
+                        checked={reportProposalCategory === opt.id}
+                        onChange={() => setReportProposalCategory(opt.id)}
+                        className="accent-[#4E2A9E]"
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="fs-label mb-1 block">Additional details (optional)</label>
+                <textarea
+                  value={reportProposalDetails}
+                  onChange={(e) => setReportProposalDetails(e.target.value)}
+                  rows={2}
+                  maxLength={500}
+                  placeholder="Optional context for moderators…"
+                  className="fs-input w-full resize-y py-1.5 text-[12.5px]"
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-[#E5E5E0] px-5 py-3.5 dark:border-[#20242C]">
+              <button
+                type="button"
+                disabled={reportProposalBusy}
+                onClick={() => setReportProposalTarget(null)}
+                className="fs-btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={reportProposalBusy}
+                onClick={async () => {
+                  setReportProposalBusy(true);
+                  setReactError(null);
+                  try {
+                    const res = await submitContentReport({
+                      chainId: snapshot.chainId,
+                      proposalId: reportProposalTarget.id,
+                      category: reportProposalCategory,
+                      details: reportProposalDetails.trim(),
+                      token: discussionToken,
+                    });
+                    setReportProposalFeedback(
+                      res.duplicate
+                        ? res.message || "You have already reported this proposal."
+                        : "Proposal report submitted — moderators have been notified."
+                    );
+                    setReportProposalTarget(null);
+                  } catch (e: unknown) {
+                    setReactError(
+                      e instanceof Error ? e.message : "Could not submit proposal report."
+                    );
+                  } finally {
+                    setReportProposalBusy(false);
+                  }
+                }}
+                className="fs-btn-primary inline-flex items-center gap-1.5"
+              >
+                <Flag className="h-3.5 w-3.5" />
+                {reportProposalBusy ? "Submitting…" : "Submit Report"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

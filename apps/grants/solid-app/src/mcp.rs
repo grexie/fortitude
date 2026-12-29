@@ -48,7 +48,8 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
   - Authenticate the user via `grants_start_wallet_auth` → user opens `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...` and signs a free off-chain ML-DSA-65 message in Honeypot → call `grants_poll_wallet_auth` to receive a 30-day pseudonymous `session_token` (`gc_...`).
   - **Zero address exposure:** the user's `fort1...` address and public key are **never** stored or published; every comment and reaction is keyed solely by an unlinkable server-peppered `usr_...` ID.
   - **5-minute per-proposal cooldown:** commenting, liking/unliking comments, and changing proposal likes/dislikes each enforce a 5-minute cooldown per user per proposal.
-  - **Bootstrap Grant Authority & Delegated Moderation:** Sessions signed by the live on-chain Bootstrap Grant Authority can block/unblock users (including bulk-deleting all existing comments, comment likes, and proposal reactions across all proposals), grant/revoke moderator privileges to other users, and prepare on-chain proposal blacklist/unblacklist transactions (`setProposalBlacklist` / `setDisplayAddrProposalBlacklist`) for Mainnet.
+  - **Public Reporting & Temporary Auto-Hide:** Anyone can report a comment or proposal (`phishing`, `spam`, `offensive`, `scam`, `other`). When reporting a comment, all comments by the reported author are **temporarily hidden from the reporter's view** until a moderator actions or dismisses the report.
+  - **Bootstrap Grant Authority & Delegated Moderation Hierarchy:** Sessions signed by the live on-chain Bootstrap Grant Authority (root) or appointed moderators can triage reports, block/unblock users (including bulk-deleting all existing comments, comment likes, and proposal reactions across all proposals), and prepare on-chain proposal blacklist/unblacklist transactions (`setProposalBlacklist` / `setDisplayAddrProposalBlacklist`) for Mainnet. **Hierarchy:** moderators cannot block, blacklist, or delete comments of other moderators or the root Bootstrap Grant Authority; the root Bootstrap Grant Authority can block or blacklist any moderator (automatically revoking their moderator privileges) except themselves.
   - Always confirm the wording/stance with the user before posting, deleting, or moderating on their behalf.
 
 ---
@@ -86,10 +87,13 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 | `grants_delete_comment` | Delete one of the authenticated user's own comments (`comment_id`) |
 | `grants_toggle_comment_like` | Like, unlike, or toggle a heart on a proposal comment (`action: "like" \| "unlike" \| "toggle"`) |
 | `grants_react_proposal` | Like (`"like"`), dislike (`"dislike"`), or remove reaction (`"unlike"` / `"clear"`) on a proposal (idempotent!) |
+| `grants_report_content` | Report a comment or proposal as `phishing`, `spam`, `offensive`, `scam`, or `other` (open to anyone; temporarily hides the reported author's comments from the reporter until actioned) |
 
 ### Bootstrap Grant Authority & Delegated Moderation Tools
 | Tool | Role | Purpose |
 |---|---|---|
+| `grants_mod_list_reports` | Authority / Moderator | List open/dismissed/actioned community reports for triage |
+| `grants_mod_resolve_report` | Authority / Moderator | Act on a report: `dismiss`, `delete_comment` (delete only the reported comment), `block_and_purge` (block author & bulk-delete all their comments/likes/reactions), or `actioned` |
 | `grants_mod_block_user` | Authority / Moderator | Block a user (`author_id` or `proposal_id`+`comment_id`) from commenting/liking/unliking & bulk-delete all their existing comments, comment likes, and proposal likes/dislikes (`purge_existing: true` default) |
 | `grants_mod_unblock_user` | Authority / Moderator | Unblock a previously blocked `author_id` (`usr_...`) |
 | `grants_mod_list_blocked` | Authority / Moderator | List blocked users with reason and purge counts |
@@ -134,17 +138,18 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
 "#;
 
 pub(crate) fn dao_contract_for_chain(chain_id: u64) -> String {
-    let env_val = if chain_id == 4134 {
-        env_contract("FORT_GRANTS_CONTRACT_4134", "DAO_CONTRACT_4134")
-    } else {
-        env_contract("FORT_GRANTS_CONTRACT_4314", "DAO_CONTRACT_4314")
-    };
+    let env_val = env_contract(
+        &format!("FORT_GRANTS_CONTRACT_{chain_id}"),
+        &format!("DAO_CONTRACT_{chain_id}"),
+    );
     if !env_val.is_empty() {
         env_val
     } else if chain_id == 4134 {
         sponsor::DEFAULT_DAO_CONTRACT_4134.to_string()
-    } else {
+    } else if chain_id == 4314 {
         sponsor::DEFAULT_DAO_CONTRACT_4314.to_string()
+    } else {
+        String::new()
     }
 }
 
@@ -778,7 +783,7 @@ pub fn tools_list() -> Value {
         },
         {
             "name": "grants_mod_block_user",
-            "description": "Block a user from commenting, liking/unliking comments, and liking/disliking/unliking proposals, and bulk-delete all their existing comments, comment likes, and proposal reactions across all proposals. Requires Bootstrap Grant Authority or appointed Moderator session.",
+            "description": "Block a user from commenting, liking/unliking comments, and liking/disliking/unliking proposals, and bulk-delete all their existing comments, comment likes, and proposal reactions across all proposals. Requires Bootstrap Grant Authority or appointed Moderator session. Moderators cannot block other moderators or the root Bootstrap Grant Authority; root can block any moderator (auto-revoking their role) except themselves.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -853,6 +858,49 @@ pub fn tools_list() -> Value {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
                     "session_token": { "type": "string" }
                 }
+            }
+        },
+        {
+            "name": "grants_report_content",
+            "description": "Report a proposal or comment as phishing, spam, offensive, scam, or other. Open to anyone (session_token optional; rate-limited and deduplicated). Reporting a comment temporarily hides all comments from that user for the reporter until a moderator actions the report.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "proposal_id": { "type": "integer", "minimum": 1 },
+                    "comment_id": { "type": "string", "description": "Optional comment ID (cmt_...) when reporting a specific comment; omit to report the proposal itself" },
+                    "category": { "type": "string", "enum": ["phishing", "spam", "offensive", "scam", "other"] },
+                    "details": { "type": "string", "maxLength": 500, "description": "Optional context explaining why this item was reported" },
+                    "session_token": { "type": "string", "description": "Optional gc_... session token" }
+                },
+                "required": ["proposal_id", "category"]
+            }
+        },
+        {
+            "name": "grants_mod_list_reports",
+            "description": "List community-submitted reports (phishing, spam, offensive, scam, other) for moderation triage. Requires Bootstrap Grant Authority or appointed Moderator session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "status": { "type": "string", "enum": ["open", "dismissed", "actioned", "all"], "default": "open" },
+                    "session_token": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "grants_mod_resolve_report",
+            "description": "Act on a community report (rpt_...): 'dismiss' (no action), 'delete_comment' (remove only the reported comment + its likes), 'block_and_purge' (block the reported comment author & bulk-delete all their comments, likes, and proposal reactions), or 'actioned'. Requires Bootstrap Grant Authority or appointed Moderator session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "report_id": { "type": "string", "description": "Report ID (rpt_...)" },
+                    "action": { "type": "string", "enum": ["dismiss", "delete_comment", "block_and_purge", "actioned"], "default": "dismiss" },
+                    "reason": { "type": "string", "maxLength": 280, "description": "Optional reason when action is 'block_and_purge'" },
+                    "session_token": { "type": "string" }
+                },
+                "required": ["report_id"]
             }
         },
         {
@@ -954,7 +1002,7 @@ fn ensure_proposal_exists_onchain(chain_id: u64, dao: &str, pid: u64) -> Result<
     Ok(())
 }
 
-fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
+fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &str) -> Value {
     let eff_auth = resolve_tool_auth_header(args, http_auth);
 
     // Auth-management tools do not require chain_id validation
@@ -1082,8 +1130,13 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
             }
             match fetch_proposal(chain_id, &dao, pid) {
                 Ok(mut p) => {
-                    p["discussion_summary"] =
-                        comments::get_proposal_discussion_summary(chain_id, pid, eff_auth.as_deref());
+                    p["discussion_summary"] = comments::get_proposal_discussion_summary(
+                        chain_id,
+                        pid,
+                        eff_auth.as_deref(),
+                        client_ip,
+                        None,
+                    );
                     mcp_tool_ok(json!({
                         "chain_id": chain_id,
                         "dao_contract": dao,
@@ -1229,8 +1282,13 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
             list.truncate(limit);
             for p in &mut list {
                 if let Some(pid) = p["proposal_id"].as_u64() {
-                    p["discussion_summary"] =
-                        comments::get_proposal_discussion_summary(chain_id, pid, eff_auth.as_deref());
+                    p["discussion_summary"] = comments::get_proposal_discussion_summary(
+                        chain_id,
+                        pid,
+                        eff_auth.as_deref(),
+                        client_ip,
+                        None,
+                    );
                 }
             }
 
@@ -1601,7 +1659,13 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
                     _ => return mcp_tool_err("`sort` must be one of: top | newest | oldest"),
                 },
             };
-            let (st, mut val) = comments::handle_list_comments(chain_id, pid, eff_auth.as_deref());
+            let (st, mut val) = comments::handle_list_comments(
+                chain_id,
+                pid,
+                eff_auth.as_deref(),
+                client_ip,
+                None,
+            );
             if !(200..300).contains(&st) {
                 return mcp_tool_err(
                     val.get("error")
@@ -1913,6 +1977,75 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
             }
         }
 
+        "grants_report_content" => {
+            let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
+                return mcp_tool_err("missing valid `proposal_id` (integer >= 1)");
+            };
+            let payload = json!({
+                "chain_id": chain_id,
+                "proposal_id": pid,
+                "comment_id": args.get("comment_id").and_then(|v| v.as_str()),
+                "category": args.get("category").and_then(|v| v.as_str()).unwrap_or(""),
+                "details": args.get("details").and_then(|v| v.as_str()).unwrap_or(""),
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, val) = comments::handle_submit_report(
+                &bytes,
+                eff_auth.as_deref(),
+                client_ip,
+                None,
+            );
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to submit report"),
+                )
+            }
+        }
+
+        "grants_mod_list_reports" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err("Authentication required (Bootstrap Grant Authority or Moderator session).");
+            }
+            let st_filter = args.get("status").and_then(|v| v.as_str()).unwrap_or("open");
+            let (st, val) = comments::handle_mod_list_reports(chain_id, st_filter, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to list reports"),
+                )
+            }
+        }
+
+        "grants_mod_resolve_report" => {
+            if eff_auth.is_none() {
+                return mcp_tool_err("Authentication required (Bootstrap Grant Authority or Moderator session).");
+            }
+            let payload = json!({
+                "chain_id": chain_id,
+                "report_id": args.get("report_id").and_then(|v| v.as_str()).unwrap_or(""),
+                "action": args.get("action").or_else(|| args.get("status")).and_then(|v| v.as_str()).unwrap_or("dismiss"),
+                "reason": args.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let (st, val) = comments::handle_mod_resolve_report(&bytes, eff_auth.as_deref());
+            if (200..300).contains(&st) {
+                mcp_tool_ok(val)
+            } else {
+                mcp_tool_err(
+                    val.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to resolve report"),
+                )
+            }
+        }
+
         "grants_create_proposal_blacklist_link" => {
             let Some(raw_target) = args
                 .get("address_or_tag")
@@ -1938,6 +2071,28 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
                 Err(e) => return mcp_tool_err(e),
             };
             let is_display_addr = raw_target.to_ascii_lowercase().starts_with("fort1");
+            // Live on-chain safety check: prevent generating a blacklist call targeting root Grant Authority
+            if let Ok(ga) = call_view(chain_id, &dao, &fip4_selector("grantAuthority()")) {
+                if ga.len() >= 32 && !ga[..32].iter().all(|&b| b == 0) {
+                    if !is_display_addr && target_bytes[..] == ga[..32] {
+                        return mcp_tool_err(
+                            "Cannot blacklist or target the root Bootstrap Grant Authority.",
+                        );
+                    }
+                    if is_display_addr {
+                        let mut tag_call = Vec::with_capacity(36);
+                        tag_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
+                        tag_call.extend_from_slice(&target_bytes);
+                        if let Ok(linked) = call_view(chain_id, &dao, &tag_call) {
+                            if linked.len() >= 32 && linked[..32] == ga[..32] {
+                                return mcp_tool_err(
+                                    "Cannot blacklist or target the root Bootstrap Grant Authority.",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let fn_sig = if is_display_addr {
                 "setDisplayAddrProposalBlacklist(bytes32,bool)"
             } else {
@@ -1958,7 +2113,8 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>) -> Value {
                 "function": fn_sig,
                 "calldata_hex": format!("0x{}", hex::encode(&calldata)),
                 "next_steps": [
-                    "Call Honeypot MCP `honeypot_create_contract_call_link` with `dao_contract`, `calldata_hex`, and `chain_id` so the Grant Authority or on-chain Moderator can review and sign via Honeypot Passkey.",
+                    "Call Honeypot MCP `honeypot_create_contract_call_link` with `dao_contract`, `calldata_hex`, and `chain_id` so the Grant Authority or an on-chain Moderator can review and sign via Honeypot Passkey.",
+                    "Hierarchy enforced on-chain: moderators cannot blacklist other moderators or the root Grant Authority; root can blacklist any moderator (auto-revoking their role) except themselves.",
                     "Requires FortitudeGrantsDAO v1.2+ (Mainnet contract with on-chain proposal blacklist support)."
                 ]
             }))
@@ -1977,11 +2133,11 @@ pub fn mcp_info_json() -> Value {
         "endpoint": "https://grants.fortitude.grexie.com/mcp",
         "skill": "https://grants.fortitude.grexie.com/skill/SKILL.md",
         "custody": "zero-custody-honeypot-deeplink",
-        "tools_count": 22
+        "tools_count": 25
     })
 }
 
-fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>) -> Option<Value> {
+fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>, client_ip: &str) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -2055,7 +2211,7 @@ fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>) -> Option<Value> 
             let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            execute_tool(tool_name, &tool_args, http_auth)
+            execute_tool(tool_name, &tool_args, http_auth, client_ip)
         }
         _ => {
             return Some(json!({
@@ -2072,7 +2228,11 @@ fn handle_single_jsonrpc(req: &Value, http_auth: Option<&str>) -> Option<Value> 
     }))
 }
 
-pub fn handle_jsonrpc(req_bytes: &[u8], http_auth: Option<&str>) -> (u16, Option<Vec<u8>>) {
+pub fn handle_jsonrpc(
+    req_bytes: &[u8],
+    http_auth: Option<&str>,
+    client_ip: &str,
+) -> (u16, Option<Vec<u8>>) {
     let parsed: Value = match serde_json::from_slice(req_bytes) {
         Ok(v) => v,
         Err(e) => {
@@ -2118,7 +2278,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], http_auth: Option<&str>) -> (u16, Option
         }
         let responses: Vec<Value> = batch
             .iter()
-            .filter_map(|item| handle_single_jsonrpc(item, http_auth))
+            .filter_map(|item| handle_single_jsonrpc(item, http_auth, client_ip))
             .collect();
         if responses.is_empty() {
             return (202, None);
@@ -2128,7 +2288,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], http_auth: Option<&str>) -> (u16, Option
             Some(serde_json::to_vec(&responses).unwrap_or_else(|_| b"[]".to_vec())),
         );
     }
-    match handle_single_jsonrpc(&parsed, http_auth) {
+    match handle_single_jsonrpc(&parsed, http_auth, client_ip) {
         Some(resp) => (
             200,
             Some(serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec())),

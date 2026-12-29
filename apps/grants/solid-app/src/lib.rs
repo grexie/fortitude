@@ -120,7 +120,8 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 .first()
                 .and_then(|v| std::str::from_utf8(v).ok())
                 .map(|s| s.trim().to_string());
-            let (st, resp_opt) = mcp::handle_jsonrpc(&body, auth_hdr.as_deref());
+            let client_ip = extract_client_ip(&request);
+            let (st, resp_opt) = mcp::handle_jsonrpc(&body, auth_hdr.as_deref(), &client_ip);
             match resp_opt {
                 Some(bytes) => send_bytes_with_cors(
                     response_out,
@@ -270,6 +271,13 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 .first()
                 .and_then(|v| std::str::from_utf8(v).ok())
                 .map(|s| s.trim().to_string());
+            let reporter_hint = request
+                .headers()
+                .get(&"x-reporter-id".to_string())
+                .first()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(|s| s.trim().to_string());
+            let client_ip = extract_client_ip(&request);
             let (st, val) = match (method, path) {
                 (Method::Post, "/api/comments/auth/challenge") => {
                     match read_incoming_body(&request, 16 * 1024) {
@@ -302,14 +310,26 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 (Method::Get, "/api/comments/summary") => {
                     let chain_id = resolve_chain_id(query);
                     let ids = parse_query_param(query, "ids").unwrap_or("");
-                    comments::handle_summary(chain_id, ids, auth_hdr.as_deref())
+                    comments::handle_summary(
+                        chain_id,
+                        ids,
+                        auth_hdr.as_deref(),
+                        &client_ip,
+                        reporter_hint.as_deref(),
+                    )
                 }
                 (Method::Get, "/api/comments") => {
                     let chain_id = resolve_chain_id(query);
                     let pid = parse_query_param(query, "proposal_id")
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(0);
-                    comments::handle_list_comments(chain_id, pid, auth_hdr.as_deref())
+                    comments::handle_list_comments(
+                        chain_id,
+                        pid,
+                        auth_hdr.as_deref(),
+                        &client_ip,
+                        reporter_hint.as_deref(),
+                    )
                 }
                 (Method::Post, "/api/comments") => {
                     match read_incoming_body(&request, 32 * 1024) {
@@ -360,6 +380,28 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 (Method::Get, "/api/comments/mod/moderators") => {
                     let chain_id = resolve_chain_id(query);
                     comments::handle_mod_list_moderators(chain_id, auth_hdr.as_deref())
+                }
+                (Method::Post, "/api/comments/report") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_submit_report(
+                            &b,
+                            auth_hdr.as_deref(),
+                            &client_ip,
+                            reporter_hint.as_deref(),
+                        ),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
+                }
+                (Method::Get, "/api/comments/mod/reports") => {
+                    let chain_id = resolve_chain_id(query);
+                    let st_filter = parse_query_param(query, "status").unwrap_or("open");
+                    comments::handle_mod_list_reports(chain_id, st_filter, auth_hdr.as_deref())
+                }
+                (Method::Post, "/api/comments/mod/reports/resolve") => {
+                    match read_incoming_body(&request, 8 * 1024) {
+                        Ok(b) => comments::handle_mod_resolve_report(&b, auth_hdr.as_deref()),
+                        Err(e) => (413, json!({ "error": e })),
+                    }
                 }
                 (Method::Post, "/api/proposals/react") => {
                     match read_incoming_body(&request, 8 * 1024) {
@@ -423,35 +465,43 @@ fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 fn resolve_chain_id(query: &str) -> u64 {
     match parse_query_param(query, "chain").and_then(|s| s.parse::<u64>().ok()) {
         Some(4134) => 4134,
+        Some(4314) => 4314,
+        Some(other)
+            if other > 0
+                && (!env_contract(
+                    &format!("FORT_GRANTS_CONTRACT_{other}"),
+                    &format!("DAO_CONTRACT_{other}"),
+                )
+                .is_empty()
+                    || std::env::var(format!("FORT_RPC_{other}_URL"))
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)) =>
+        {
+            other
+        }
         _ => 4314,
     }
 }
 
 pub(crate) fn rpc_upstreams_for_chain(chain_id: u64) -> Vec<String> {
     let mut urls = Vec::new();
-    let env_primary = if chain_id == 4134 {
-        std::env::var("FORT_RPC_4134_URL").ok()
-    } else {
-        std::env::var("FORT_RPC_4314_URL").ok()
-    };
+    let env_primary = std::env::var(format!("FORT_RPC_{chain_id}_URL")).ok();
     if let Some(u) = env_primary.map(|s| s.trim().trim_end_matches('/').to_string()) {
         if !u.is_empty() {
             urls.push(u);
         }
     }
-    let default_url = if chain_id == 4134 {
-        DEFAULT_RPC_4134
-    } else {
-        DEFAULT_RPC_4314
+    let default_url = match chain_id {
+        4134 => Some(DEFAULT_RPC_4134),
+        4314 => Some(DEFAULT_RPC_4314),
+        _ => None,
     };
-    if !urls.iter().any(|u| u == default_url) {
-        urls.push(default_url.to_string());
+    if let Some(du) = default_url {
+        if !urls.iter().any(|u| u == du) {
+            urls.push(du.to_string());
+        }
     }
-    let env_fallback = if chain_id == 4134 {
-        std::env::var("FORT_RPC_4134_FALLBACK_URL").ok()
-    } else {
-        std::env::var("FORT_RPC_4314_FALLBACK_URL").ok()
-    };
+    let env_fallback = std::env::var(format!("FORT_RPC_{chain_id}_FALLBACK_URL")).ok();
     if let Some(u) = env_fallback.map(|s| s.trim().trim_end_matches('/').to_string()) {
         if !u.is_empty() && !urls.iter().any(|x| x == &u) {
             urls.push(u);

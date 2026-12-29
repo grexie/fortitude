@@ -370,23 +370,23 @@ contract FortitudeGrantsDAO {
     /// @notice Grants or revokes delegated moderation privileges (Bootstrap Grant Authority only).
     function setModerator(tag32 account, bool enabled) external onlyAuthority {
         require(account != bytes32(0), "GrantsDAO: zero account");
+        require(account != grantAuthority, "GrantsDAO: is authority");
         isModerator[account] = enabled;
         emit ModeratorUpdated(account, enabled);
     }
 
     /// @notice Blacklists or unblacklists a DAO participant tag from submitting new proposals.
-    ///         Callable by Grant Authority or an appointed Moderator.
+    ///         Moderators cannot blacklist/unblacklist other moderators or Grant Authority;
+    ///         Grant Authority can blacklist any moderator (auto-revoking their role) except themselves.
     function setProposalBlacklist(tag32 account, bool blacklisted) external {
         tag32 caller = msg.sender;
         require(caller == grantAuthority || isModerator[caller], "GrantsDAO: not moderator or authority");
         require(account != bytes32(0), "GrantsDAO: zero account");
-        if (blacklisted) {
-            require(account != grantAuthority, "GrantsDAO: cannot blacklist authority");
-            require(!isModerator[account] || caller == grantAuthority, "GrantsDAO: revoke moderator first");
-            if (isModerator[account]) {
-                isModerator[account] = false;
-                emit ModeratorUpdated(account, false);
-            }
+        require(account != grantAuthority, "GrantsDAO: cannot blacklist authority");
+        require(!isModerator[account] || caller == grantAuthority, "GrantsDAO: cannot moderate moderator");
+        if (blacklisted && isModerator[account]) {
+            isModerator[account] = false;
+            emit ModeratorUpdated(account, false);
         }
         proposalBlacklisted[account] = blacklisted;
         bytes32 disp = _partDisplayAddr[account];
@@ -402,11 +402,12 @@ contract FortitudeGrantsDAO {
         tag32 caller = msg.sender;
         require(caller == grantAuthority || isModerator[caller], "GrantsDAO: not moderator or authority");
         require(displayAddr != bytes32(0), "GrantsDAO: zero display addr");
+        require(displayAddr != _partDisplayAddr[grantAuthority], "GrantsDAO: cannot blacklist authority");
         tag32 linked = tagByDisplayAddr[displayAddr];
-        if (blacklisted && linked != bytes32(0)) {
+        if (linked != bytes32(0)) {
             require(linked != grantAuthority, "GrantsDAO: cannot blacklist authority");
-            require(!isModerator[linked] || caller == grantAuthority, "GrantsDAO: revoke moderator first");
-            if (isModerator[linked]) {
+            require(!isModerator[linked] || caller == grantAuthority, "GrantsDAO: cannot moderate moderator");
+            if (blacklisted && isModerator[linked]) {
                 isModerator[linked] = false;
                 emit ModeratorUpdated(linked, false);
             }
