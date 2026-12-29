@@ -17,12 +17,16 @@ export const PoolBadge: React.FC<{ poolId: PoolId }> = ({ poolId }) => {
   );
 };
 
-export const StatusPill: React.FC<{ status: number }> = ({ status }) => {
+export const StatusPill: React.FC<{ status: number; poolId?: PoolId }> = ({
+  status,
+  poolId,
+}) => {
   const meta =
     PROPOSAL_STATUS[status as keyof typeof PROPOSAL_STATUS] ?? {
       label: `Status ${status}`,
       tone: "slate",
     };
+  const label = status === 3 && poolId === 4 ? "Awarded" : meta.label;
   const cls: Record<string, string> = {
     blue: "fs-pill-certified",
     amber: "fs-pill-amber",
@@ -30,7 +34,7 @@ export const StatusPill: React.FC<{ status: number }> = ({ status }) => {
     red: "fs-pill-red",
     slate: "fs-pill-muted",
   };
-  return <span className={cls[meta.tone]}>{meta.label}</span>;
+  return <span className={cls[meta.tone]}>{label}</span>;
 };
 
 export const CopyButton: React.FC<{ value: string; label?: string }> = ({ value, label }) => {

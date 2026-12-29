@@ -507,9 +507,11 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[#71717A]">
                           <PoolBadge poolId={p.poolId} />
-                          <StatusPill status={p.status} />
+                          <StatusPill status={p.status} poolId={p.poolId} />
                           <span className="font-mono">
-                            {(p.upfrontBps / 100).toFixed(0)}% / {Math.round(p.vestingDurationMs / 86_400_000)}d
+                            {p.poolId === 4
+                              ? `${Math.max(1, Math.round(p.vestingDurationMs / 86_400_000) || 90)}d window`
+                              : `${(p.upfrontBps / 100).toFixed(0)}% / ${Math.round(p.vestingDurationMs / 86_400_000)}d`}
                           </span>
                         </div>
                       </div>
@@ -520,7 +522,9 @@ export const OverviewPage: React.FC<{ snapshot: DaoStateSnapshot }> = ({ snapsho
                         {formatCompactFort(p.requestedAmount)} FORT
                       </div>
                       <div className="mt-1 font-mono text-[11px] text-[#71717A]">
-                        {p.voterCount} voters, {p.yesWeight.toLocaleString()} YES
+                        {p.status >= 3 && p.voterCount === 0 && p.yesWeight === 0n
+                          ? "Bootstrap approved"
+                          : `${p.voterCount} voters, ${p.yesWeight.toLocaleString()} YES`}
                       </div>
                     </div>
                   </Link>

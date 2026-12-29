@@ -154,7 +154,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
             <option value={0}>All Statuses</option>
             <option value={1}>Voting Open</option>
             <option value={2}>Timelock Queued</option>
-            <option value={3}>Awarded, Vesting</option>
+            <option value={3}>Awarded</option>
             <option value={4}>Completed</option>
             <option value={6}>Vetoed</option>
           </select>
@@ -245,7 +245,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                         {isBootstrapApproved(p) && (
                           <span className="fs-pill-purple">Bootstrap</span>
                         )}
-                        <StatusPill status={p.status} />
+                        <StatusPill status={p.status} poolId={p.poolId} />
                       </div>
                     </div>
                     <div className="mt-1.5 text-[13px] font-semibold text-[#111113] dark:text-white">
@@ -279,7 +279,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     Proposal #{selected.id}
                   </span>
                   <PoolBadge poolId={selected.poolId} />
-                  <StatusPill status={selected.status} />
+                  <StatusPill status={selected.status} poolId={selected.poolId} />
                   {isBootstrapApproved(selected) && (
                     <span className="fs-pill-purple">Bootstrap Approved</span>
                   )}
