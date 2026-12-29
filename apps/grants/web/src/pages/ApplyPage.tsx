@@ -104,6 +104,9 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
     try {
       if (!walletSession) throw new Error("Connect your Honeypot wallet first.");
       if (!title.trim()) throw new Error("Enter a proposal title.");
+      if (title.trim().length > 160) {
+        throw new Error("Proposal title must be at most 160 characters.");
+      }
       if (amountWei <= 0n) throw new Error("Requested FORT amount must be greater than zero.");
       if (poolId === 4 && !sponsoredContract.trim()) {
         throw new Error(
@@ -237,11 +240,16 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="sm:col-span-2">
-                <label className="fs-label mb-1 block">2. Proposal Title</label>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="fs-label block">2. Proposal Title</label>
+                  <span className="font-mono text-[10.5px] text-[#71717A] dark:text-[#8B949E]">
+                    {title.length}/160
+                  </span>
+                </div>
                 <input
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  maxLength={128}
+                  maxLength={160}
                   placeholder="e.g. Open-Source Forlica Static Analyzer & VS Code Extension"
                   className="fs-input"
                   required

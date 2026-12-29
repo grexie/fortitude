@@ -378,7 +378,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             Gas Sponsorship Allowance &amp; Validity Window
                           </h3>
                           <span className="font-mono text-[11px] text-[#198754] dark:text-[#56D39A]">
-                            Active Immediately (0d Cliff) · {validityDays}d Validity · Non-Extractable
+                            Active Immediately · {validityDays}d Validity · Non-Extractable
                           </span>
                         </div>
                         <p className="text-[12px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">

@@ -18,6 +18,9 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SKILL_RESOURCE_URI: &str = "grants://skill/SKILL.md";
 const ONE_FORT: u128 = 1_000_000_000_000_000_000;
 const DAY_MS: u64 = 86_400_000;
+const MAX_PROPOSAL_TITLE_CHARS: usize = 160;
+const MAX_SPEC_URI_CHARS: usize = 2048;
+const MAX_RATIONALE_CHARS: usize = 1000;
 
 pub const SKILL_MD: &str = r#"---
 name: fortitude-grants
@@ -393,6 +396,9 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
 
     let pool_id = pr.read_u8();
     let status = pr.read_u8();
+    if pool_id == 0 || status == 0 {
+        return Err(format!("proposal #{pid} does not exist"));
+    }
     let applicant = format!("0x{}", hex::encode(pr.read_bytes32()));
     let recipient = format!("0x{}", hex::encode(pr.read_bytes32()));
     let title = pr.read_string();
@@ -418,7 +424,7 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
     let veto_weight = vtr.read_u128();
     let voter_count = vtr.read_u32();
 
-    let effective_cliff_days = if pool_id == 4 { 0 } else { cliff_ms / DAY_MS };
+    let stored_cliff_days = cliff_ms / DAY_MS;
 
     let mut obj = json!({
         "proposal_id": pid,
@@ -436,8 +442,9 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
         "requested_fort_num": wei_to_fort_f64(requested_wei),
         "claimed_fort": format_fort(claimed_wei),
         "claimable_now_fort": format_fort(claimable_now_wei),
+        "vesting_applicable": pool_id != 4,
         "upfront_bps": upfront_bps,
-        "cliff_days": effective_cliff_days,
+        "cliff_days": stored_cliff_days,
         "vesting_days": vesting_ms / DAY_MS,
         "milestone_count": milestone_count,
         "approved_milestones": approved_milestones,
@@ -456,6 +463,9 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
     });
 
     if pool_id == 4 {
+        obj["effective_cliff_days"] = json!(0);
+        obj["sponsorship_window_days"] = json!(vesting_ms / DAY_MS);
+        obj["cliff_note"] = json!("Pool 4 sponsorship grants activate immediately on award with no vesting or cliff; the stored on-chain cliff_days field is ignored at execution.");
         let mut sp_call = Vec::with_capacity(12);
         sp_call.extend_from_slice(&fip4_selector("getProposalSponsorship(u64)"));
         sp_call.extend_from_slice(&pid.to_le_bytes());
@@ -476,7 +486,7 @@ fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, 
 }
 
 fn mcp_tool_ok(data: Value) -> Value {
-    let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string());
+    let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": data,
@@ -553,8 +563,8 @@ pub fn tools_list() -> Value {
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
                     "pool_id": { "type": "integer", "enum": [1, 2, 3, 4] },
-                    "title": { "type": "string" },
-                    "spec_uri": { "type": "string", "description": "Public URL to the grant specification (GitHub PR, doc, IPFS, etc.)" },
+                    "title": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Proposal title (1..=160 characters)" },
+                    "spec_uri": { "type": "string", "maxLength": 2048, "description": "Public URL to the grant specification (https://, http://, or ipfs://)" },
                     "amount_fort": { "type": "string", "description": "Total requested FORT (e.g. '100' or '25000')" },
                     "upfront_pct": { "type": "integer", "minimum": 0, "maximum": 40, "default": 15, "description": "Forced to 0 for Pool 4 sponsorship grants" },
                     "cliff_days": { "type": "integer", "minimum": 0, "maximum": 365, "default": 30, "description": "Forced to 0 for Pool 4 sponsorship grants" },
@@ -584,15 +594,63 @@ pub fn tools_list() -> Value {
     ])
 }
 
-fn chain_from_args(args: &Value) -> u64 {
-    match args.get("chain_id").and_then(|v| v.as_u64()) {
-        Some(4134) => 4134,
-        _ => 4314,
+fn parse_chain_id(args: &Value) -> Result<u64, String> {
+    match args.get("chain_id") {
+        None | Some(Value::Null) => Ok(4314),
+        Some(v) => match v.as_u64() {
+            Some(4314) => Ok(4314),
+            Some(4134) => Err(
+                "Fortitude Mainnet (chain_id 4134) is not live yet (Coming Soon: expected March–April 2027). Use chain_id 4314 (Maranaia Testnet)."
+                    .to_string(),
+            ),
+            _ => Err("unsupported `chain_id` (currently only 4314 Maranaia Testnet is live)".to_string()),
+        },
     }
 }
 
+fn parse_bounded_u64(
+    args: &Value,
+    field: &str,
+    min: u64,
+    max: u64,
+    default: u64,
+) -> Result<u64, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(format!("`{field}` must be an integer between {min} and {max}"));
+            };
+            if n < min || n > max {
+                return Err(format!("`{field}` must be between {min} and {max} (got {n})"));
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn is_valid_spec_uri(uri: &str) -> bool {
+    if uri.is_empty() || uri.len() > MAX_SPEC_URI_CHARS {
+        return false;
+    }
+    if uri.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return false;
+    }
+    uri.starts_with("https://") || uri.starts_with("http://") || uri.starts_with("ipfs://")
+}
+
+fn now_ms() -> u64 {
+    let dt = wasi::clocks::wall_clock::now();
+    dt.seconds
+        .saturating_mul(1000)
+        .saturating_add((dt.nanoseconds / 1_000_000) as u64)
+}
+
 fn execute_tool(name: &str, args: &Value) -> Value {
-    let chain_id = chain_from_args(args);
+    let chain_id = match parse_chain_id(args) {
+        Ok(c) => c,
+        Err(e) => return mcp_tool_err(e),
+    };
     let dao = dao_contract_for_chain(chain_id);
 
     match name {
@@ -654,8 +712,17 @@ fn execute_tool(name: &str, args: &Value) -> Value {
 
         "grants_get_proposal" => {
             let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
-                return mcp_tool_err("missing valid `proposal_id` (>= 1)");
+                return mcp_tool_err("missing valid `proposal_id` (integer >= 1)");
             };
+            let count = match call_view(chain_id, &dao, &fip4_selector("proposalCount()")) {
+                Ok(b) => Fip4Reader::new(&b).read_u64(),
+                Err(e) => return mcp_tool_err(format!("failed to read proposalCount(): {e}")),
+            };
+            if pid > count {
+                return mcp_tool_err(format!(
+                    "Proposal #{pid} not found (on-chain proposal count is {count})."
+                ));
+            }
             match fetch_proposal(chain_id, &dao, pid) {
                 Ok(p) => mcp_tool_ok(json!({
                     "chain_id": chain_id,
@@ -686,11 +753,10 @@ fn execute_tool(name: &str, args: &Value) -> Value {
             let min_fort = args.get("min_fort").and_then(|v| v.as_f64());
             let max_fort = args.get("max_fort").and_then(|v| v.as_f64());
             let sort = args.get("sort").and_then(|v| v.as_str()).unwrap_or("newest");
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(25)
-                .clamp(1, 50) as usize;
+            let limit = match parse_bounded_u64(args, "limit", 1, 50, 25) {
+                Ok(n) => n as usize,
+                Err(e) => return mcp_tool_err(e),
+            };
 
             let start_pid = count.saturating_sub(49).max(1);
             let mut list: Vec<Value> = Vec::new();
@@ -848,7 +914,18 @@ fn execute_tool(name: &str, args: &Value) -> Value {
             let Some(title) = args.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
                 return mcp_tool_err("missing `title`");
             };
+            let title_chars = title.chars().count();
+            if title_chars > MAX_PROPOSAL_TITLE_CHARS {
+                return mcp_tool_err(format!(
+                    "`title` exceeds maximum length of {MAX_PROPOSAL_TITLE_CHARS} characters (got {title_chars})"
+                ));
+            }
             let spec_uri = args.get("spec_uri").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            if !is_valid_spec_uri(spec_uri) {
+                return mcp_tool_err(format!(
+                    "`spec_uri` must be a valid https://, http://, or ipfs:// URL (<= {MAX_SPEC_URI_CHARS} chars, no whitespace)"
+                ));
+            }
             let amount_str = args
                 .get("amount_fort")
                 .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_f64().map(|n| n.to_string())))
@@ -862,22 +939,36 @@ fn execute_tool(name: &str, args: &Value) -> Value {
             let upfront_pct = if pool_id == 4 {
                 0u16
             } else {
-                args.get("upfront_pct").and_then(|v| v.as_u64()).unwrap_or(15).min(40) as u16
+                match parse_bounded_u64(args, "upfront_pct", 0, 40, 15) {
+                    Ok(n) => n as u16,
+                    Err(e) => return mcp_tool_err(e),
+                }
             };
             let cliff_days = if pool_id == 4 {
                 0u64
             } else {
-                args.get("cliff_days").and_then(|v| v.as_u64()).unwrap_or(30).min(365)
+                match parse_bounded_u64(args, "cliff_days", 0, 365, 30) {
+                    Ok(n) => n,
+                    Err(e) => return mcp_tool_err(e),
+                }
             };
-            let vesting_days = args
-                .get("vesting_days")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(if pool_id == 4 { 90 } else { 180 })
-                .clamp(1, 1460);
+            let vesting_days = match parse_bounded_u64(
+                args,
+                "vesting_days",
+                1,
+                1460,
+                if pool_id == 4 { 90 } else { 180 },
+            ) {
+                Ok(n) => n,
+                Err(e) => return mcp_tool_err(e),
+            };
             let milestones = if pool_id == 4 {
                 1u8
             } else {
-                args.get("milestone_count").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 12) as u8
+                match parse_bounded_u64(args, "milestone_count", 1, 12, 3) {
+                    Ok(n) => n as u8,
+                    Err(e) => return mcp_tool_err(e),
+                }
             };
 
             let mut sponsored_bytes = [0u8; 32];
@@ -975,7 +1066,7 @@ fn execute_tool(name: &str, args: &Value) -> Value {
 
         "grants_create_vote_link" => {
             let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
-                return mcp_tool_err("missing valid `proposal_id` (>= 1)");
+                return mcp_tool_err("missing valid `proposal_id` (integer >= 1)");
             };
             let choice_str = args
                 .get("choice")
@@ -990,6 +1081,40 @@ fn execute_tool(name: &str, args: &Value) -> Value {
                 _ => return mcp_tool_err("`choice` must be 'yes', 'no', or 'abstain'"),
             };
             let rationale = args.get("rationale").and_then(|v| v.as_str()).unwrap_or("");
+            if rationale.chars().count() > MAX_RATIONALE_CHARS {
+                return mcp_tool_err(format!(
+                    "`rationale` exceeds maximum length of {MAX_RATIONALE_CHARS} characters"
+                ));
+            }
+
+            // Verify proposal exists and is currently open for voting on-chain
+            let count = match call_view(chain_id, &dao, &fip4_selector("proposalCount()")) {
+                Ok(b) => Fip4Reader::new(&b).read_u64(),
+                Err(e) => return mcp_tool_err(format!("failed to read proposalCount(): {e}")),
+            };
+            if pid > count {
+                return mcp_tool_err(format!(
+                    "Proposal #{pid} not found (on-chain proposal count is {count})."
+                ));
+            }
+            let prop = match fetch_proposal(chain_id, &dao, pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(format!("failed to load proposal #{pid}: {e}")),
+            };
+            let status_code = prop["status_code"].as_u64().unwrap_or(0);
+            if status_code != 1 {
+                let st_name = prop["status"].as_str().unwrap_or("closed");
+                return mcp_tool_err(format!(
+                    "Proposal #{pid} has status `{st_name}` and is not open for voting (only `voting` proposals accept votes)."
+                ));
+            }
+            let voting_ends_at_ms = prop["voting_ends_at_ms"].as_u64().unwrap_or(0);
+            if voting_ends_at_ms > 0 && now_ms() > voting_ends_at_ms {
+                return mcp_tool_err(format!(
+                    "Voting window for Proposal #{pid} has already closed."
+                ));
+            }
+
             let mut calldata = Vec::with_capacity(13);
             calldata.extend_from_slice(&fip4_selector("castVote(u64,u8)"));
             calldata.extend_from_slice(&pid.to_le_bytes());
@@ -1002,6 +1127,7 @@ fn execute_tool(name: &str, args: &Value) -> Value {
                 "chain_id": chain_id,
                 "dao_contract": dao,
                 "proposal_id": pid,
+                "proposal_title": prop["title"],
                 "choice": choice_str,
                 "choice_code": choice_u8,
                 "rationale": rationale,
@@ -1076,13 +1202,36 @@ pub fn handle_jsonrpc(req_bytes: &[u8]) -> (u16, Option<Vec<u8>>) {
                 "mimeType": "text/markdown"
             }]
         }),
-        "resources/read" => json!({
-            "contents": [{
-                "uri": SKILL_RESOURCE_URI,
-                "mimeType": "text/markdown",
-                "text": SKILL_MD
-            }]
-        }),
+        "resources/read" => {
+            let uri = parsed
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("");
+            if uri != SKILL_RESOURCE_URI {
+                return (
+                    200,
+                    Some(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32002,
+                                "message": format!("Resource not found: {uri}")
+                            }
+                        }))
+                        .unwrap_or_else(|_| b"{}".to_vec()),
+                    ),
+                );
+            }
+            json!({
+                "contents": [{
+                    "uri": SKILL_RESOURCE_URI,
+                    "mimeType": "text/markdown",
+                    "text": SKILL_MD
+                }]
+            })
+        }
         "tools/call" => {
             let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");

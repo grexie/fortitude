@@ -27,6 +27,7 @@ const DEFAULT_RPC_4314: &str = "https://rpc.testnet-maranaia.fortitude.grexie.co
 const DEFAULT_RPC_4134: &str = "https://rpc.mainnet.fortitude.grexie.com";
 const DEFAULT_HONEYPOT_RELAY: &str = "https://honeypot.grexie.com";
 const MAX_REQ_BODY_BYTES: usize = 512 * 1024;
+const MAX_MCP_BODY_BYTES: usize = 32 * 1024;
 
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -91,7 +92,7 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 );
                 return;
             }
-            let body = match read_incoming_body(&request, MAX_REQ_BODY_BYTES) {
+            let body = match read_incoming_body(&request, MAX_MCP_BODY_BYTES) {
                 Ok(b) => b,
                 Err(e) => {
                     send_json_with_cors(
