@@ -259,7 +259,7 @@ fn prove_forlica_circuit(
 
     let compiled = compile_l2_program(&circ.program)?;
     assert_eq!(hex::encode(compiled.verifier_id), circ.verifier_id_hex);
-    compiled.prove(&w, &pub_blocks, zk_seed)
+    compiled.prove_v2(&w, &pub_blocks, TEST_CHAIN_ID, contract_addr.as_bytes(), zk_seed)
 }
 
 struct ContractHarness {
@@ -599,7 +599,7 @@ fn all_five_private_frc_standards_compile_under_64kib_and_never_import_caller_ta
         ("FRC34.for", "FRC34", 5usize),
         ("FRC734.for", "FRC734", 3usize),
         ("FRC3455.for", "FRC3455", 4usize),
-        ("FRC2634.for", "FRC2634", 2usize),
+        ("FRC2634.for", "FRC2634", 3usize),
         ("FRC4634.for", "FRC4634", 5usize),
     ];
     for (file, contract_name, expected_circuits) in files {
@@ -1625,7 +1625,7 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         // Bob consumes permit hiding exact `deadline = 500` via `minBlock = 10, deadlineSlack = 490`,
         // AND cryptographically committing `spendAmount = 6_500` + `owner_cm` into `spendCommit`!
         let root_p = tree.root();
-        let consume_nf = p2_sponge(DOM_FRC2634_CONSUME_NF, &[ds_d, bob_sk, permit_cm]);
+        let consume_nf = p2_sponge(DOM_FRC2634_CONSUME_NF, &[ds_d, permit_cm, salt]);
         let spend_blind = d_hash(b"spend-blind-1");
         let spend_cm = p2_sponge(
             DOM_FRC2634_SPEND,
@@ -1906,13 +1906,13 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
                 ("claimCommitment", d_bytes(&claim_cm)),
                 ("auxHash", aux_r),
             ]),
-            &HashMap::from([("sharesToRedeem", 4_000_000u128)]),
+            &HashMap::from([("sharesToRedeem", 4_000_000u128), ("minAssetsOut", 5_199u128)]),
             &HashMap::new(),
             [0x73; 32],
         )
         .unwrap();
         let mut pl_r = Vec::from(fip4_selector(
-            "shieldedRedeem(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes32,bytes,bytes)",
+            "shieldedRedeem(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,bytes32,bytes32,bytes,bytes)",
         ));
         pl_r.extend_from_slice(&ds_b);
         pl_r.extend_from_slice(&root_r);
@@ -1920,6 +1920,7 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         pl_r.extend_from_slice(&d_bytes(&nf1_r));
         pl_r.extend_from_slice(&d_bytes(&ch_cm));
         pl_r.extend_from_slice(&4_000_000u128.to_le_bytes());
+        pl_r.extend_from_slice(&5_199u128.to_le_bytes());
         pl_r.extend_from_slice(&d_bytes(&claim_cm));
         pl_r.extend_from_slice(&aux_r);
         push_fip4_bytes(&mut pl_r, &enc_r);
@@ -2016,13 +2017,13 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
                 ("claimCommitment", d_bytes(&claim_cm)), // REUSED already-claimed commitment!
                 ("auxHash", aux_r),
             ]),
-            &HashMap::from([("sharesToRedeem", 1_000_000u128)]),
+            &HashMap::from([("sharesToRedeem", 1_000_000u128), ("minAssetsOut", 1u128)]),
             &HashMap::new(),
             [0x75; 32],
         )
         .unwrap();
         let mut pl_r2 = Vec::from(fip4_selector(
-            "shieldedRedeem(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes32,bytes,bytes)",
+            "shieldedRedeem(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,bytes32,bytes32,bytes,bytes)",
         ));
         pl_r2.extend_from_slice(&ds_b);
         pl_r2.extend_from_slice(&root_r2);
@@ -2030,6 +2031,7 @@ async fn frc734_frc3455_frc2634_and_frc4634_hardened_end_to_end_zk_lifecycles() 
         pl_r2.extend_from_slice(&d_bytes(&nf1_r2));
         pl_r2.extend_from_slice(&d_bytes(&ch2_cm));
         pl_r2.extend_from_slice(&1_000_000u128.to_le_bytes());
+        pl_r2.extend_from_slice(&1u128.to_le_bytes());
         pl_r2.extend_from_slice(&d_bytes(&claim_cm));
         pl_r2.extend_from_slice(&aux_r);
         push_fip4_bytes(&mut pl_r2, &enc_r);
@@ -2081,8 +2083,10 @@ async fn fort_node_v8_to_v9_in_place_signaling_upgrade_and_live_frc34_shielded_t
 
     let vote1 = SignedReadinessVote::sign(FINAL_TESTNET_CHAIN_ID, 9, 9, &v1).unwrap();
     let vote2 = SignedReadinessVote::sign(FINAL_TESTNET_CHAIN_ID, 9, 9, &v2).unwrap();
+    let vote3 = SignedReadinessVote::sign(FINAL_TESTNET_CHAIN_ID, 9, 9, &v3).unwrap();
     assert!(node.record_readiness_vote(vote1).unwrap());
     assert!(node.record_readiness_vote(vote2).unwrap());
+    assert!(node.record_readiness_vote(vote3).unwrap());
 
     let blk10 = node.produce_block_now().await.unwrap();
     assert_eq!(blk10.header.height, 10);

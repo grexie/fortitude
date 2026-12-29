@@ -1,6 +1,6 @@
 //! Protocol V13 (`v0.8.0`) `FIP-115` Mode B Hidden-Amount `CustodyTransformAir` (`FTCSTY01`).
 //!
-//! Geometry: `256` rows (`2^8`), `95` main columns, `37` preprocessed columns, `100` public inputs,
+//! Geometry: `256` rows (`2^8`), `95` main columns, `38` preprocessed columns, `100` public inputs,
 //! max constraint degree `4`.
 //!
 //! Proves inside one ZK-blinded KoalaBear + Poseidon2-16 FRI STARK:
@@ -21,8 +21,9 @@ use super::hash::{
     DOM_CUSTODY_NOTE, DOM_NOTE_CM, DOM_VAL_CM, KOALABEAR_MODULUS,
 };
 use super::prover::{
-    make_leaf_config, LeafCfg, LeafProof, LEAF_CAP_HEIGHT, LEAF_COMMIT_POW_BITS, LEAF_LOG_BLOWUP,
-    LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES, LEAF_NUM_RANDOM_CODEWORDS, LEAF_POW_BITS, LEAF_SALT,
+    make_standalone_stark_config, LeafCfg, LeafProof, LEAF_CAP_HEIGHT, LEAF_COMMIT_POW_BITS,
+    LEAF_LOG_BLOWUP, LEAF_LOG_FINAL_POLY_LEN, LEAF_NUM_QUERIES, LEAF_NUM_RANDOM_CODEWORDS,
+    LEAF_POW_BITS, LEAF_SALT, STANDALONE_BATCH_POW_BITS, STANDALONE_OOD_POW_BITS,
 };
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
@@ -53,8 +54,62 @@ pub const CUSTODY_PUB_N: usize = 100;
 
 /// Canonical wire magic for `FIP-115` Mode B `CustodyTransformAir` proofs.
 pub const CUSTODY_PROOF_MAGIC: &[u8; 8] = b"FTCSTY01";
-/// Maximum allowed serialized `FTCSTY01` proof size (128 KiB).
-pub const MAX_CUSTODY_TRANSFORM_PROOF_BYTES: usize = 131_072;
+/// Maximum allowed serialized `FTCSTY01` proof size (192 KiB ceiling for hardened `q = 20` FRI).
+pub const MAX_CUSTODY_TRANSFORM_PROOF_BYTES: usize = 196_608;
+/// Protocol V15+ (`ZK-005`) chain- and genesis-bound Mode B custody transform context domain.
+pub const CUSTODY_CONTEXT_DOMAIN_V2: &[u8] = b"fort:fip115:modeb:ctx:v2:";
+
+/// Computes the canonical `ZK-005` `v2` Mode B custody transform context hash binding
+/// `(chain_id, genesis_hash, contract, in_cms, consume_attached, out_val_cms, out_user_envelopes, burn_amount)`
+/// under `CUSTODY_CONTEXT_DOMAIN_V2` (`b"fort:fip115:modeb:ctx:v2:"`), preventing cross-chain
+/// and post-fork replay of `FTCSTY01` proofs.
+///
+/// Each element of `out_user_envelopes` is `(commitment, kem_ciphertext, ephemeral_tag, mac, ciphertext)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_custody_transform_context_hash_v2_raw(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    contract: &[u8; 32],
+    in_cms: &[[u8; 32]],
+    consume_attached: bool,
+    out_val_cms: &[[u8; 32]],
+    out_user_envelopes: &[([u8; 32], &[u8], [u8; 4], [u8; 32], &[u8])],
+    burn_amount: u128,
+) -> Result<[u8; 32], String> {
+    if in_cms.len() > 2 || out_val_cms.len() > 2 || out_user_envelopes.len() > 2 {
+        return Err("Mode B custody transform supports at most 2 inputs, 2 custody outputs, and 2 user outputs".into());
+    }
+    let mut h = Sha3_256::new();
+    h.update(CUSTODY_CONTEXT_DOMAIN_V2);
+    h.update(chain_id.to_le_bytes());
+    h.update(genesis_hash);
+    h.update(contract);
+    h.update([in_cms.len() as u8]);
+    for cm in in_cms {
+        h.update(cm);
+    }
+    h.update([if consume_attached { 1u8 } else { 0u8 }]);
+    h.update([out_val_cms.len() as u8]);
+    for vc in out_val_cms {
+        h.update(vc);
+    }
+    h.update([out_user_envelopes.len() as u8]);
+    for &(cm, kem_ct, eph_tag, mac, ct) in out_user_envelopes {
+        let kem_len = u16::try_from(kem_ct.len())
+            .map_err(|_| "Mode B user envelope kem_ciphertext exceeds u16::MAX".to_string())?;
+        let ct_len = u16::try_from(ct.len())
+            .map_err(|_| "Mode B user envelope ciphertext exceeds u16::MAX".to_string())?;
+        h.update(cm);
+        h.update(kem_len.to_le_bytes());
+        h.update(kem_ct);
+        h.update(eph_tag);
+        h.update(mac);
+        h.update(ct_len.to_le_bytes());
+        h.update(ct);
+    }
+    h.update(burn_amount.to_le_bytes());
+    Ok(h.finalize().into())
+}
 
 // Main trace columns (95):
 const C_ST: usize = 0; // 0..16  : Poseidon2-16 state
@@ -1214,18 +1269,20 @@ static CUSTODY_PREPROCESSED: OnceLock<CachedCustodyPreprocessed> = OnceLock::new
 
 fn custody_preprocessed() -> &'static CachedCustodyPreprocessed {
     CUSTODY_PREPROCESSED.get_or_init(|| {
-        let (cfg, _, _, _) = make_leaf_config([0u8; 32]);
+        let (cfg, _, _, _) = make_standalone_stark_config([0u8; 32]);
         let air = CustodyTransformAir;
         let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, CUSTODY_LOG_ROWS)
             .expect("CustodyTransformAir preprocessed setup")
             .expect("CustodyTransformAir has preprocessed columns");
 
         let mut hasher = Sha3_256::new();
-        hasher.update(b"fort:v080:verifier:custody-transform:v1:");
+        hasher.update(b"fort:v087:verifier:custody-transform:v2:");
         hasher.update(&(LEAF_LOG_BLOWUP as u32).to_le_bytes());
         hasher.update(&(LEAF_NUM_QUERIES as u32).to_le_bytes());
         hasher.update(&(LEAF_POW_BITS as u32).to_le_bytes());
         hasher.update(&(LEAF_COMMIT_POW_BITS as u32).to_le_bytes());
+        hasher.update(&(STANDALONE_BATCH_POW_BITS as u32).to_le_bytes());
+        hasher.update(&(STANDALONE_OOD_POW_BITS as u32).to_le_bytes());
         hasher.update(&(LEAF_CAP_HEIGHT as u32).to_le_bytes());
         hasher.update(&(LEAF_LOG_FINAL_POLY_LEN as u32).to_le_bytes());
         hasher.update(&(LEAF_NUM_RANDOM_CODEWORDS as u32).to_le_bytes());
@@ -1300,7 +1357,7 @@ pub fn prove_custody_transform(
     validate_custody_transform_witness(witness, pub_in)?;
     let trace = build_custody_main_trace_unchecked(witness, pub_in);
     let pvs = pub_in.to_felts();
-    let (cfg, _, _, _) = make_leaf_config(*seed);
+    let (cfg, _, _, _) = make_standalone_stark_config(*seed);
     drop(seed);
     let prep = custody_preprocessed();
     let proof = prove_with_preprocessed(
@@ -1322,7 +1379,7 @@ pub fn prove_custody_transform_unchecked(
 ) -> Result<Vec<u8>, String> {
     let trace = build_custody_main_trace_unchecked(witness, pub_in);
     let pvs = pub_in.to_felts();
-    let (cfg, _, _, _) = make_leaf_config(zk_seed);
+    let (cfg, _, _, _) = make_standalone_stark_config(zk_seed);
     let prep = custody_preprocessed();
     let proof = prove_with_preprocessed(
         &cfg,
@@ -1438,5 +1495,90 @@ mod tests {
         let mut trailing = proof.clone();
         trailing.push(0x00);
         assert!(verify_custody_transform(&trailing, &pub_in).is_err());
+    }
+
+    #[test]
+    fn zk005_custody_transform_v2_context_blocks_cross_chain_and_cross_fork_replay() {
+        let contract = [0xC1u8; 32];
+        let gen_a = [0x11u8; 32];
+        let gen_b = [0x22u8; 32];
+        let w = CustodyTransformWitness {
+            in_notes: [
+                CustodyNoteWitness {
+                    active: true,
+                    value: 1_000,
+                    blinding: sample_digest(11),
+                },
+                CustodyNoteWitness::default(),
+            ],
+            attached: CustodyNoteWitness::default(),
+            out_notes: [
+                CustodyNoteWitness {
+                    active: true,
+                    value: 1_000,
+                    blinding: sample_digest(12),
+                },
+                CustodyNoteWitness::default(),
+            ],
+            user_outputs: [
+                CustodyUserOutputWitness::default(),
+                CustodyUserOutputWitness::default(),
+            ],
+            burn_amount: 0,
+        };
+        let tmp_pub = derive_custody_transform_public(&w, &contract, &[0u8; 32]);
+        let in_cms = [koala_digest_to_bytes32(&tmp_pub.in_cm0)];
+        let out_val_cms = [koala_digest_to_bytes32(&tmp_pub.out_val_cm0)];
+
+        let ctx_4080_a = compute_custody_transform_context_hash_v2_raw(
+            4080,
+            &gen_a,
+            &contract,
+            &in_cms,
+            false,
+            &out_val_cms,
+            &[],
+            0,
+        )
+        .unwrap();
+        let ctx_4081_a = compute_custody_transform_context_hash_v2_raw(
+            4081,
+            &gen_a,
+            &contract,
+            &in_cms,
+            false,
+            &out_val_cms,
+            &[],
+            0,
+        )
+        .unwrap();
+        let ctx_4080_b = compute_custody_transform_context_hash_v2_raw(
+            4080,
+            &gen_b,
+            &contract,
+            &in_cms,
+            false,
+            &out_val_cms,
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_ne!(ctx_4080_a, ctx_4081_a);
+        assert_ne!(ctx_4080_a, ctx_4080_b);
+
+        let pub_4080_a = derive_custody_transform_public(&w, &contract, &ctx_4080_a);
+        let pub_4081_a = derive_custody_transform_public(&w, &contract, &ctx_4081_a);
+        let pub_4080_b = derive_custody_transform_public(&w, &contract, &ctx_4080_b);
+
+        let proof = prove_custody_transform(&w, &pub_4080_a, [0xA5u8; 32]).unwrap();
+        verify_custody_transform(&proof, &pub_4080_a).expect("matching chain & genesis must verify");
+        assert!(
+            verify_custody_transform(&proof, &pub_4081_a).is_err(),
+            "cross-chain replay (4080 -> 4081) MUST fail"
+        );
+        assert!(
+            verify_custody_transform(&proof, &pub_4080_b).is_err(),
+            "cross-fork replay (gen_a -> gen_b) MUST fail"
+        );
     }
 }

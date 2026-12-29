@@ -26,8 +26,8 @@
 //! - `0x00000000` `init(string,string,u8,string,uint256,tag32) -> bool`
 //!
 //! ### Optional Non-Standard Testnet Faucet Extension (NOT part of FRC-20 interface ID)
-//! - `0x052d988e` `configureFaucet(uint256,u64) -> bool` (admin-only)
-//! - `0x786bbb90` `faucetDrip(tag32) -> uint256` (mints configured testnet drip)
+//! - `0x052d988e` `configureFaucet(uint256,u64)` (+ optional trailing `uint256 globalCap`, admin-only)
+//! - `0x786bbb90` `faucetDrip(tag32) -> uint256` (rate-limited by caller AND recipient + global mint cap)
 
 #![no_std]
 extern crate alloc;
@@ -37,10 +37,12 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
+#[repr(align(16))]
 struct BumpAlloc {
     buf: UnsafeCell<[u8; 256 * 1024]>,
     pos: UnsafeCell<usize>,
 }
+const _: () = assert!(core::mem::align_of::<BumpAlloc>() >= 16);
 unsafe impl Sync for BumpAlloc {}
 
 #[global_allocator]
@@ -106,9 +108,21 @@ struct U256([u64; 4]);
 
 impl U256 {
     const ZERO: Self = Self([0, 0, 0, 0]);
+    const MAX: Self = Self([u64::MAX, u64::MAX, u64::MAX, u64::MAX]);
 
     fn is_zero(&self) -> bool {
         self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
+    }
+
+    fn gt(self, rhs: Self) -> bool {
+        let mut i = 4usize;
+        while i > 0 {
+            i -= 1;
+            if self.0[i] != rhs.0[i] {
+                return self.0[i] > rhs.0[i];
+            }
+        }
+        false
     }
 
     fn from_le_bytes(b: [u8; 32]) -> Self {
@@ -164,6 +178,24 @@ impl U256 {
             Some(Self(res))
         }
     }
+
+    fn saturating_mul_u64(self, rhs: u64) -> Self {
+        let mut res = [0u64; 4];
+        let mut carry: u128 = 0;
+        let m = rhs as u128;
+        let mut i = 0;
+        while i < 4 {
+            let prod = (self.0[i] as u128) * m + carry;
+            res[i] = prod as u64;
+            carry = prod >> 64;
+            i += 1;
+        }
+        if carry != 0 {
+            Self::MAX
+        } else {
+            Self(res)
+        }
+    }
 }
 
 struct Frc20Token;
@@ -183,12 +215,27 @@ const SEL_TRANSFER_FROM: [u8; 4] = [0xbf, 0xaf, 0x92, 0x5b]; // transferFrom(tag
 const SEL_INIT: [u8; 4] = [0x00, 0x00, 0x00, 0x00]; // Protocol V12 reserved init opcode (FIP-4)
 
 // Separate non-standard Testnet Faucet extension selectors (excluded from FRC-20 interface ID)
-const SEL_CONFIGURE_FAUCET: [u8; 4] = [0x05, 0x2d, 0x98, 0x8e]; // configureFaucet(uint256,u64)
+const SEL_CONFIGURE_FAUCET: [u8; 4] = [0x05, 0x2d, 0x98, 0x8e]; // configureFaucet(uint256,u64) [+ optional uint256 globalCap]
 const SEL_FAUCET_DRIP: [u8; 4] = [0x78, 0x6b, 0xbb, 0x90]; // faucetDrip(tag32)
 
 // Canonical FRC-165 Interface IDs (XOR of core method selectors)
 const IFACE_FRC165: [u8; 4] = [0x80, 0xad, 0xa4, 0x1b];
 const IFACE_FRC20: [u8; 4] = [0xb0, 0x3c, 0x30, 0x88];
+
+// Default global faucet mint cap multiplier when caller uses the 40-byte `configureFaucet(drip, cooldown)` form.
+const DEFAULT_FAUCET_CAP_DRIPS: u64 = 10_000;
+
+// Canonical SHA3-256 event topics for deterministic KV event logs (`e:<u64_le>`, `e:len`).
+// SHA3-256("Transfer(tag32,tag32,uint256)")
+const TOPIC_TRANSFER: [u8; 32] = [
+    0x00, 0xf2, 0x9b, 0x5f, 0xd1, 0x61, 0xdf, 0xb9, 0x19, 0x3c, 0x09, 0xc3, 0x61, 0x10, 0x5f, 0x80,
+    0xb0, 0xc5, 0x49, 0x3b, 0x0c, 0x1c, 0x9a, 0x6b, 0x95, 0x91, 0x56, 0xb3, 0xcd, 0xdf, 0x66, 0xd4,
+];
+// SHA3-256("Approval(tag32,tag32,uint256)")
+const TOPIC_APPROVAL: [u8; 32] = [
+    0x08, 0x1c, 0x30, 0xc9, 0x3e, 0xe1, 0x95, 0x3a, 0x87, 0xfa, 0x45, 0x13, 0x45, 0xff, 0x29, 0x8c,
+    0x4f, 0x20, 0xdd, 0x9a, 0x1c, 0x87, 0x71, 0xdf, 0x2c, 0x50, 0xf2, 0x0d, 0x59, 0xb5, 0x49, 0x86,
+];
 
 fn bal_key(owner: &[u8; 32]) -> Vec<u8> {
     let mut k = Vec::with_capacity(34);
@@ -205,11 +252,40 @@ fn allow_key(owner: &[u8; 32], spender: &[u8; 32]) -> Vec<u8> {
     k
 }
 
-fn faucet_last_key(recipient: &[u8; 32]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(34);
-    k.extend_from_slice(b"f:");
+fn faucet_caller_key(caller: &[u8; 32]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(36);
+    k.extend_from_slice(b"f:c:");
+    k.extend_from_slice(caller);
+    k
+}
+
+fn faucet_recipient_key(recipient: &[u8; 32]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(36);
+    k.extend_from_slice(b"f:r:");
     k.extend_from_slice(recipient);
     k
+}
+
+fn emit_kv_event(topic: &[u8; 32], a: &[u8; 32], b: &[u8; 32], amount: U256) {
+    let idx = read_u64(b"e:len");
+    let mut ek = [0u8; 10];
+    ek[0] = b'e';
+    ek[1] = b':';
+    ek[2..10].copy_from_slice(&idx.to_le_bytes());
+    let mut rec = [0u8; 128];
+    rec[0..32].copy_from_slice(topic);
+    rec[32..64].copy_from_slice(a);
+    rec[64..96].copy_from_slice(b);
+    rec[96..128].copy_from_slice(&amount.to_le_bytes());
+    kv::set(&ek, &rec);
+    write_u64(b"e:len", idx.saturating_add(1));
+}
+
+fn require_initialized() -> Result<(), String> {
+    if kv::get(b"m:init").is_none() {
+        return Err("FRC20: contract not initialized".to_string());
+    }
+    Ok(())
 }
 
 fn read_u256(key: &[u8]) -> U256 {
@@ -255,14 +331,27 @@ fn write_opt_u64(key: &[u8], val: u64) {
 
 fn caller_tag_32() -> Result<[u8; 32], String> {
     let raw = context::caller_tag();
-    raw.try_into()
-        .map_err(|_| "FRC20: invalid caller_tag length".to_string())
+    let tag: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "FRC20: invalid caller_tag length".to_string())?;
+    if tag == [0u8; 32] {
+        return Err("FRC20: zero caller_tag".to_string());
+    }
+    Ok(tag)
 }
 
 fn parse_tag(slice: &[u8]) -> Result<[u8; 32], String> {
     slice
         .try_into()
         .map_err(|_| "FRC20: expected 32-byte tag32".to_string())
+}
+
+fn parse_nonzero_tag(slice: &[u8], err: &str) -> Result<[u8; 32], String> {
+    let tag = parse_tag(slice)?;
+    if tag == [0u8; 32] {
+        return Err(err.to_string());
+    }
+    Ok(tag)
 }
 
 fn parse_u256(slice: &[u8]) -> Result<U256, String> {
@@ -328,9 +417,6 @@ impl Guest for Frc20Token {
                     return Err("FRC20: already initialized".to_string());
                 }
                 let admin = caller_tag_32()?;
-                if admin == [0u8; 32] {
-                    return Err("FRC20: zero admin caller_tag".to_string());
-                }
                 let mut pos = 0usize;
                 let name = read_fip4_str(args, &mut pos, 64)?;
                 if name.is_empty() {
@@ -367,6 +453,7 @@ impl Guest for Frc20Token {
                 write_u256(b"m:supply", initial_supply);
                 if !initial_supply.is_zero() {
                     write_u256(&bal_key(&holder), initial_supply);
+                    emit_kv_event(&TOPIC_TRANSFER, &[0u8; 32], &holder, initial_supply);
                 }
                 Ok(alloc::vec![1u8])
             }
@@ -428,42 +515,45 @@ impl Guest for Frc20Token {
 
             // FRC-20: transfer(tag32 to, uint256 amount) -> bool
             SEL_TRANSFER => {
+                require_initialized()?;
                 if args.len() != 64 {
                     return Err("FRC20: transfer expects (tag32, uint256)".to_string());
                 }
                 let from = caller_tag_32()?;
-                let to = parse_tag(&args[0..32])?;
+                let to = parse_nonzero_tag(&args[0..32], "FRC20: zero recipient tag32")?;
                 let amount = parse_u256(&args[32..64])?;
-                if amount.is_zero() {
-                    return Ok(alloc::vec![1u8]);
+                if !amount.is_zero() {
+                    // Always verify `balanceOf[from] >= amount`, even on self-transfer (`from == to`) (`[EX-H07]`).
+                    let fk = bal_key(&from);
+                    let from_bal = read_u256(&fk);
+                    let new_from = from_bal
+                        .checked_sub(amount)
+                        .ok_or_else(|| "FRC20: insufficient balance".to_string())?;
+                    if from != to {
+                        let tk = bal_key(&to);
+                        let to_bal = read_u256(&tk);
+                        let new_to = to_bal
+                            .checked_add(amount)
+                            .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
+                        write_u256(&fk, new_from);
+                        write_u256(&tk, new_to);
+                    }
                 }
-                // Always verify `balanceOf[from] >= amount`, even on self-transfer (`from == to`) (`[EX-H07]`).
-                let fk = bal_key(&from);
-                let from_bal = read_u256(&fk);
-                let new_from = from_bal
-                    .checked_sub(amount)
-                    .ok_or_else(|| "FRC20: insufficient balance".to_string())?;
-                if from != to {
-                    let tk = bal_key(&to);
-                    let to_bal = read_u256(&tk);
-                    let new_to = to_bal
-                        .checked_add(amount)
-                        .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
-                    write_u256(&fk, new_from);
-                    write_u256(&tk, new_to);
-                }
+                emit_kv_event(&TOPIC_TRANSFER, &from, &to, amount);
                 Ok(alloc::vec![1u8])
             }
 
             // FRC-20: approve(tag32 spender, uint256 amount) -> bool
             SEL_APPROVE => {
+                require_initialized()?;
                 if args.len() != 64 {
                     return Err("FRC20: approve expects (tag32, uint256)".to_string());
                 }
                 let owner = caller_tag_32()?;
-                let spender = parse_tag(&args[0..32])?;
+                let spender = parse_nonzero_tag(&args[0..32], "FRC20: zero spender tag32")?;
                 let amount = parse_u256(&args[32..64])?;
                 write_u256(&allow_key(&owner, &spender), amount);
+                emit_kv_event(&TOPIC_APPROVAL, &owner, &spender, amount);
                 Ok(alloc::vec![1u8])
             }
 
@@ -479,60 +569,79 @@ impl Guest for Frc20Token {
 
             // FRC-20: transferFrom(tag32 from, tag32 to, uint256 amount) -> bool
             SEL_TRANSFER_FROM => {
+                require_initialized()?;
                 if args.len() != 96 {
                     return Err("FRC20: transferFrom expects (tag32, tag32, uint256)".to_string());
                 }
                 let spender = caller_tag_32()?;
-                let from = parse_tag(&args[0..32])?;
-                let to = parse_tag(&args[32..64])?;
+                let from = parse_nonzero_tag(&args[0..32], "FRC20: zero sender tag32")?;
+                let to = parse_nonzero_tag(&args[32..64], "FRC20: zero recipient tag32")?;
                 let amount = parse_u256(&args[64..96])?;
-                if amount.is_zero() {
-                    return Ok(alloc::vec![1u8]);
-                }
-                let ak = allow_key(&from, &spender);
-                let cur_allow = read_u256(&ak);
-                let new_allow = cur_allow
-                    .checked_sub(amount)
-                    .ok_or_else(|| "FRC20: insufficient allowance".to_string())?;
-                // Always verify `balanceOf[from] >= amount`, even when `from == to` (`[EX-H07]`).
-                let fk = bal_key(&from);
-                let from_bal = read_u256(&fk);
-                let new_from = from_bal
-                    .checked_sub(amount)
-                    .ok_or_else(|| "FRC20: insufficient balance".to_string())?;
-                write_u256(&ak, new_allow);
+                if !amount.is_zero() {
+                    let ak = allow_key(&from, &spender);
+                    let cur_allow = read_u256(&ak);
+                    let new_allow = cur_allow
+                        .checked_sub(amount)
+                        .ok_or_else(|| "FRC20: insufficient allowance".to_string())?;
+                    // Always verify `balanceOf[from] >= amount`, even when `from == to` (`[EX-H07]`).
+                    let fk = bal_key(&from);
+                    let from_bal = read_u256(&fk);
+                    let new_from = from_bal
+                        .checked_sub(amount)
+                        .ok_or_else(|| "FRC20: insufficient balance".to_string())?;
+                    write_u256(&ak, new_allow);
 
-                if from != to {
-                    let tk = bal_key(&to);
-                    let to_bal = read_u256(&tk);
-                    let new_to = to_bal
-                        .checked_add(amount)
-                        .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
-                    write_u256(&fk, new_from);
-                    write_u256(&tk, new_to);
+                    if from != to {
+                        let tk = bal_key(&to);
+                        let to_bal = read_u256(&tk);
+                        let new_to = to_bal
+                            .checked_add(amount)
+                            .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
+                        write_u256(&fk, new_from);
+                        write_u256(&tk, new_to);
+                    }
                 }
+                emit_kv_event(&TOPIC_TRANSFER, &from, &to, amount);
                 Ok(alloc::vec![1u8])
             }
 
-            // Non-Standard Testnet Faucet Extension: configureFaucet(uint256 dripAmount, u64 cooldownBlocks)
+            // Non-Standard Testnet Faucet Extension:
+            // configureFaucet(uint256 dripAmount, u64 cooldownBlocks [, uint256 globalCap])
             SEL_CONFIGURE_FAUCET => {
-                if args.len() != 40 {
-                    return Err("TestnetFaucet: configureFaucet expects (uint256, u64)".to_string());
+                require_initialized()?;
+                if args.len() != 40 && args.len() != 72 {
+                    return Err("TestnetFaucet: configureFaucet expects (uint256, u64[, uint256])".to_string());
                 }
                 let caller = caller_tag_32()?;
                 let admin = kv::get(b"m:admin").unwrap_or_default();
-                if admin.as_slice() != caller.as_slice() {
+                if admin.len() != 32 || admin.as_slice() != caller.as_slice() {
                     return Err("TestnetFaucet: caller is not token admin".to_string());
                 }
                 let drip = parse_u256(&args[0..32])?;
                 let cooldown = parse_u64(&args[32..40])?;
+                let minted = read_u256(b"f:minted");
+                let cap = if args.len() == 72 {
+                    parse_u256(&args[40..72])?
+                } else if drip.is_zero() {
+                    minted
+                } else {
+                    let default_budget = drip.saturating_mul_u64(DEFAULT_FAUCET_CAP_DRIPS);
+                    minted.checked_add(default_budget).unwrap_or(U256::MAX)
+                };
+                if !drip.is_zero() && minted.gt(cap) {
+                    return Err("TestnetFaucet: globalCap below already minted total".to_string());
+                }
                 write_u256(b"f:amt", drip);
                 write_u64(b"f:cd", cooldown);
+                write_u256(b"f:cap", cap);
                 Ok(alloc::vec![1u8])
             }
 
             // Non-Standard Testnet Faucet Extension: faucetDrip(tag32 to) -> uint256
+            // `[FRC-009]` Enforces cooldown on BOTH `caller_tag` AND `recipient` (blocking ephemeral
+            // `tag_salt` bypasses targeting the same recipient) plus a hard global mint cap `f:cap`.
             SEL_FAUCET_DRIP => {
+                require_initialized()?;
                 if args.len() != 32 {
                     return Err("TestnetFaucet: faucetDrip expects tag32".to_string());
                 }
@@ -541,17 +650,32 @@ impl Guest for Frc20Token {
                     return Err("TestnetFaucet: faucet is disabled on this contract".to_string());
                 }
                 let caller = caller_tag_32()?;
-                let recipient = parse_tag(args)?;
+                let recipient = parse_nonzero_tag(args, "TestnetFaucet: zero recipient tag32")?;
                 let now_h = context::block_height();
                 let cooldown = read_u64(b"f:cd");
-                // Rate-limit strictly by `caller_tag` using an explicit initialized flag (`[EX-H07]`),
-                // preventing Sybil recipient-rotation and block-0 (`last_h == 0`) cooldown bypasses.
-                let fk = faucet_last_key(&caller);
-                if let Some(last_h) = read_opt_u64(&fk) {
+
+                let c_fk = faucet_caller_key(&caller);
+                if let Some(last_h) = read_opt_u64(&c_fk) {
                     if now_h < last_h.saturating_add(cooldown) {
                         return Err("TestnetFaucet: cooldown active for caller".to_string());
                     }
                 }
+                let r_fk = faucet_recipient_key(&recipient);
+                if let Some(last_h) = read_opt_u64(&r_fk) {
+                    if now_h < last_h.saturating_add(cooldown) {
+                        return Err("TestnetFaucet: cooldown active for recipient".to_string());
+                    }
+                }
+
+                let cap = read_u256(b"f:cap");
+                let minted = read_u256(b"f:minted");
+                let new_minted = minted
+                    .checked_add(drip)
+                    .ok_or_else(|| "TestnetFaucet: minted counter overflow".to_string())?;
+                if new_minted.gt(cap) {
+                    return Err("TestnetFaucet: global faucet mint cap reached".to_string());
+                }
+
                 let supply = read_u256(b"m:supply");
                 let new_supply = supply
                     .checked_add(drip)
@@ -561,8 +685,11 @@ impl Guest for Frc20Token {
                     .checked_add(drip)
                     .ok_or_else(|| "FRC20: recipient balance overflow".to_string())?;
                 write_u256(b"m:supply", new_supply);
+                write_u256(b"f:minted", new_minted);
                 write_u256(&bk, new_bal);
-                write_opt_u64(&fk, now_h);
+                write_opt_u64(&c_fk, now_h);
+                write_opt_u64(&r_fk, now_h);
+                emit_kv_event(&TOPIC_TRANSFER, &[0u8; 32], &recipient, drip);
                 Ok(drip.to_le_bytes().to_vec())
             }
 

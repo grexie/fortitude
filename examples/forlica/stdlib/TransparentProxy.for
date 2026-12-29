@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma forlica ^0.1.0;
 
-/// @title FIP-1967 Transparent Admin Proxy (Forlica Stdlib)
-/// @notice Separates admin lifecycle controls (`upgradeTo`, `changeAdmin`, `freezeImplementation`)
-///         from user traffic routed cleanly via `fallback()` `delegatecall`.
+/// @title FIP-1967 Transparent Admin Proxy Interface (Selector Reference Only)
+/// @notice Declares canonical FIP-4 selectors for admin operations handled strictly inside
+///         `TransparentProxy.fallback()` when `msg.sender == admin`.
 interface ITransparentProxy {
     event Upgraded(bytes32 indexed implementation);
     event AdminChanged(tag32 indexed previousAdmin, tag32 indexed newAdmin);
@@ -13,60 +13,98 @@ interface ITransparentProxy {
     function admin() external view returns (tag32);
     function isFrozen() external view returns (bool);
     function upgradeTo(bytes32 newImpl) external returns (bool);
+    function upgradeToAndCall(bytes32 newImpl, bytes memory data) external returns (bytes memory);
     function changeAdmin(tag32 newAdmin) external returns (bool);
     function freezeImplementation() external returns (bool);
 }
 
-contract TransparentProxy is ITransparentProxy {
-    constructor(bytes32 initialImpl, tag32 initialAdmin) {
+/// @title FIP-1967 Transparent Admin Proxy (Forlica Stdlib)
+/// @notice True transparent proxy: exposes ZERO external dispatch selectors ahead of `fallback()`.
+///         - Constructor atomically executes optional `initData` via `delegatecall` so proxied
+///           `Initializable` implementations are NEVER left uninitialized across transactions.
+///         - When `msg.sender == admin` (non-zero), `fallback()` dispatches ONLY admin lifecycle
+///           selectors (`implementation`, `admin`, `isFrozen`, `upgradeTo`, `upgradeToAndCall`,
+///           `changeAdmin`, `freezeImplementation`) and reverts on any other selector.
+///         - For ALL non-admin callers (even on colliding selectors such as `admin()` or
+///           `implementation()`), `fallback()` delegates transparently to `FIP1967_IMPL_SLOT`.
+contract TransparentProxy {
+    event Upgraded(bytes32 indexed implementation);
+    event AdminChanged(tag32 indexed previousAdmin, tag32 indexed newAdmin);
+    event ImplementationFrozen(bytes32 indexed implementation);
+
+    constructor(bytes32 initialImpl, tag32 initialAdmin, bytes memory initData) {
         require(initialImpl != bytes32(0), "TransparentProxy: zero impl");
+        require(initialImpl != bytes32(this.address), "TransparentProxy: self impl");
         require(initialAdmin != tag32(0), "TransparentProxy: zero admin");
         sstore(FIP1967_IMPL_SLOT, initialImpl);
         sstore(FIP1967_ADMIN_SLOT, bytes32(initialAdmin));
+        if (initData.length > 0) {
+            delegatecall(initialImpl, initData);
+        }
     }
 
-    function implementation() external view returns (bytes32) {
-        return sload(FIP1967_IMPL_SLOT);
-    }
-
-    function admin() external view returns (tag32) {
-        return tag32(sload(FIP1967_ADMIN_SLOT));
-    }
-
-    function isFrozen() external view returns (bool) {
-        return sload(FIP1967_FROZEN_SLOT) != bytes32(0);
-    }
-
-    function upgradeTo(bytes32 newImpl) external returns (bool) {
-        require(bytes32(msg.sender) == sload(FIP1967_ADMIN_SLOT), "TransparentProxy: only admin");
-        require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "TransparentProxy: frozen");
-        require(newImpl != bytes32(0), "TransparentProxy: zero impl");
-        require(newImpl != this.address, "TransparentProxy: self impl");
-        sstore(FIP1967_IMPL_SLOT, newImpl);
-        emit Upgraded(newImpl);
-        return true;
-    }
-
-    function changeAdmin(tag32 newAdmin) external returns (bool) {
-        bytes32 cur = sload(FIP1967_ADMIN_SLOT);
-        require(bytes32(msg.sender) == cur, "TransparentProxy: only admin");
-        require(newAdmin != tag32(0), "TransparentProxy: zero admin");
-        sstore(FIP1967_ADMIN_SLOT, bytes32(newAdmin));
-        emit AdminChanged(tag32(cur), newAdmin);
-        return true;
-    }
-
-    function freezeImplementation() external returns (bool) {
-        require(bytes32(msg.sender) == sload(FIP1967_ADMIN_SLOT), "TransparentProxy: only admin");
-        bytes32 impl = sload(FIP1967_IMPL_SLOT);
-        require(impl != bytes32(0), "TransparentProxy: zero impl");
-        sstore(FIP1967_FROZEN_SLOT, bytes32(uint256(1)));
-        emit ImplementationFrozen(impl);
-        return true;
+    function _handleAdminCall() internal returns (bytes memory) {
+        bytes4 sel = msg.sig;
+        if (sel == ITransparentProxy.implementation.selector) {
+            require(msg.data.length == 4, "TransparentProxy: bad calldata");
+            return abi.encode(sload(FIP1967_IMPL_SLOT));
+        }
+        if (sel == ITransparentProxy.admin.selector) {
+            require(msg.data.length == 4, "TransparentProxy: bad calldata");
+            return abi.encode(tag32(sload(FIP1967_ADMIN_SLOT)));
+        }
+        if (sel == ITransparentProxy.isFrozen.selector) {
+            require(msg.data.length == 4, "TransparentProxy: bad calldata");
+            return abi.encode(sload(FIP1967_FROZEN_SLOT) != bytes32(0));
+        }
+        if (sel == ITransparentProxy.upgradeTo.selector) {
+            (bytes4 _s0, bytes32 newImpl0) = abi.decode(msg.data, (bytes4, bytes32));
+            require(_s0 == sel, "TransparentProxy: bad selector");
+            require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "TransparentProxy: frozen");
+            require(newImpl0 != bytes32(0), "TransparentProxy: zero impl");
+            require(newImpl0 != bytes32(this.address), "TransparentProxy: self impl");
+            sstore(FIP1967_IMPL_SLOT, newImpl0);
+            emit Upgraded(newImpl0);
+            return abi.encode(true);
+        }
+        if (sel == ITransparentProxy.upgradeToAndCall.selector) {
+            (bytes4 _s1, bytes32 newImpl1, bytes memory data) = abi.decode(msg.data, (bytes4, bytes32, bytes));
+            require(_s1 == sel, "TransparentProxy: bad selector");
+            require(sload(FIP1967_FROZEN_SLOT) == bytes32(0), "TransparentProxy: frozen");
+            require(newImpl1 != bytes32(0), "TransparentProxy: zero impl");
+            require(newImpl1 != bytes32(this.address), "TransparentProxy: self impl");
+            sstore(FIP1967_IMPL_SLOT, newImpl1);
+            emit Upgraded(newImpl1);
+            if (data.length > 0) {
+                return delegatecall(newImpl1, data);
+            }
+            return abi.encode(true);
+        }
+        if (sel == ITransparentProxy.changeAdmin.selector) {
+            (bytes4 _s2, tag32 newAdmin) = abi.decode(msg.data, (bytes4, tag32));
+            require(_s2 == sel, "TransparentProxy: bad selector");
+            require(newAdmin != tag32(0), "TransparentProxy: zero admin");
+            bytes32 cur = sload(FIP1967_ADMIN_SLOT);
+            sstore(FIP1967_ADMIN_SLOT, bytes32(newAdmin));
+            emit AdminChanged(tag32(cur), newAdmin);
+            return abi.encode(true);
+        }
+        if (sel == ITransparentProxy.freezeImplementation.selector) {
+            require(msg.data.length == 4, "TransparentProxy: bad calldata");
+            bytes32 impl = sload(FIP1967_IMPL_SLOT);
+            require(impl != bytes32(0), "TransparentProxy: zero impl");
+            sstore(FIP1967_FROZEN_SLOT, bytes32(uint256(1)));
+            emit ImplementationFrozen(impl);
+            return abi.encode(true);
+        }
+        revert("TransparentProxy: admin cannot fallback");
     }
 
     fallback() external returns (bytes memory) {
-        require(bytes32(msg.sender) != sload(FIP1967_ADMIN_SLOT), "TransparentProxy: admin cannot fallback");
+        bytes32 adminSlot = sload(FIP1967_ADMIN_SLOT);
+        if (msg.sender != tag32(0) && adminSlot != bytes32(0) && bytes32(msg.sender) == adminSlot) {
+            return _handleAdminCall();
+        }
         bytes32 impl = sload(FIP1967_IMPL_SLOT);
         require(impl != bytes32(0), "TransparentProxy: impl not set");
         return delegatecall(impl, msg.data);

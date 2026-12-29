@@ -25,6 +25,12 @@ fn string(b: &[u8]) -> Vec<u8> {
 }
 impl Fixture {
     fn new(source: &str) -> Self {
+        Self::new_for_protocol(source, 7)
+    }
+    fn new_v13(source: &str) -> Self {
+        Self::new_for_protocol(source, 13)
+    }
+    fn new_for_protocol(source: &str, protocol_version: u32) -> Self {
         let compiled = compile_for(source, None, StorageTarget::Slots).unwrap();
         assert!(compiled.wat.contains("solid:chain-state/slots@"));
         assert!(!compiled.wat.contains("solid:chain-state/kv@"));
@@ -34,7 +40,7 @@ impl Fixture {
             serde_json::to_value(&legacy.abi).unwrap()
         );
         let old = FortVm::with_defaults().unwrap();
-        let vm = old.for_protocol(7);
+        let vm = old.for_protocol(protocol_version);
         let code = vm
             .prepare_contract_onchain(&compiled.component_wasm)
             .unwrap();
@@ -102,7 +108,7 @@ impl Fixture {
 }
 #[tokio::test]
 async fn token_abi_storage_and_atomicity() {
-    let f = Fixture::new(include_str!("../../../examples/forlica/FRC20.for"));
+    let f = Fixture::new_v13(include_str!("../../../examples/forlica/FRC20.for"));
     let name = string(b"Example");
     let symbol = string(b"EX");
     let url = string(&[9; 65]);
@@ -118,9 +124,9 @@ async fn token_abi_storage_and_atomicity() {
     assert_eq!(f.ok(1, "decimals()", &[]).await, [18]);
     assert_eq!(f.ok(1, "totalSupply()", &[]).await, wire(1000));
     assert_eq!(f.get(word(4)).unwrap(), word(1000));
-    let a = mapping_slot([1; 32], word(7));
-    let b = mapping_slot([2; 32], word(7));
-    let allowance = mapping_slot([3; 32], mapping_slot([1; 32], word(8)));
+    let a = mapping_slot([1; 32], word(5));
+    let b = mapping_slot([2; 32], word(5));
+    let allowance = mapping_slot([3; 32], mapping_slot([1; 32], word(6)));
     assert_eq!(f.get(a).unwrap(), word(1000));
     assert_eq!(f.get(b), None);
     assert_eq!(

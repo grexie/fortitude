@@ -128,9 +128,13 @@ contract ZkLevel1Vault {
 
     function verifyProof(
         bytes32 verifierId,
-        bytes memory proof,
+        bytes memory proofA,
+        bytes memory proofB,
+        bytes memory proofC,
+        bytes memory proofD,
         bytes memory pubInputs
     ) external returns (bool) {
+        bytes memory proof = abi.encodePacked(proofA, proofB, proofC, proofD);
         bool ok = zk.verify(verifierId, proof, pubInputs);
         if (ok) {
             verifiedCount += 1;
@@ -167,8 +171,23 @@ fn decode_u256_le(b: &[u8]) -> u128 {
 }
 
 fn push_fip4_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+    assert!(
+        data.len() <= u16::MAX as usize,
+        "FIP-4 bytes chunk exceeds u16::MAX ({} bytes)",
+        data.len()
+    );
     buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
     buf.extend_from_slice(data);
+}
+
+fn push_fip4_chunked4(buf: &mut Vec<u8>, data: &[u8]) {
+    const CHUNK: usize = 65_535;
+    assert!(data.len() <= CHUNK * 4, "proof too large: {} bytes", data.len());
+    for i in 0..4 {
+        let start = (i * CHUNK).min(data.len());
+        let end = ((i + 1) * CHUNK).min(data.len());
+        push_fip4_bytes(buf, &data[start..end]);
+    }
 }
 
 #[tokio::test]
@@ -459,7 +478,7 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
                     &comp,
                     ctx,
                     payload,
-                    5_000_000,
+                    10_000_000,
                     StateSnapshot::from_provider(provider.clone()),
                     AccessScope::Unrestricted,
                     payout_budget,
@@ -557,9 +576,9 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
     let koala_pub_bytes = pub_in.to_koala_inputs().unwrap().to_bytes();
 
     // Positive verification inside Forlica contract!
-    let mut vp = Vec::from(fip4_selector("verifyProof(bytes32,bytes,bytes)"));
+    let mut vp = Vec::from(fip4_selector("verifyProof(bytes32,bytes,bytes,bytes,bytes,bytes)"));
     vp.extend_from_slice(&koala_leaf_verifier_id());
-    push_fip4_bytes(&mut vp, &proof.stark_proof);
+    push_fip4_chunked4(&mut vp, &proof.stark_proof);
     push_fip4_bytes(&mut vp, &koala_pub_bytes);
     let r = exec(&provider, &vm, vp, [0u8; 32], None, 0).await;
     let VmStatus::Success(out) = r.status else {
@@ -575,9 +594,9 @@ async fn fip114_level1_forlica_poseidon2_zk_verify_and_shielded_helpers() {
     let mut bad_proof = proof.stark_proof.clone();
     let mid = bad_proof.len() / 2;
     bad_proof[mid] ^= 0x01;
-    let mut bad_vp = Vec::from(fip4_selector("verifyProof(bytes32,bytes,bytes)"));
+    let mut bad_vp = Vec::from(fip4_selector("verifyProof(bytes32,bytes,bytes,bytes,bytes,bytes)"));
     bad_vp.extend_from_slice(&koala_leaf_verifier_id());
-    push_fip4_bytes(&mut bad_vp, &bad_proof);
+    push_fip4_chunked4(&mut bad_vp, &bad_proof);
     push_fip4_bytes(&mut bad_vp, &koala_pub_bytes);
     let r = exec(&provider, &vm, bad_vp, [0u8; 32], None, 0).await;
     let VmStatus::Success(out) = r.status else {

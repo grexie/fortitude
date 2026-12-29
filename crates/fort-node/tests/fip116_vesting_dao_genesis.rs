@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use fort_crypto::{
-    compute_value_commitment, random_bytes, sha3_256, Address, EncryptedNote, PqKeypair,
-    ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
+    compute_fip103_sponsor_pop_digest, compute_value_commitment, random_bytes, sha3_256, Address,
+    EncryptedNote, PqKeypair, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
+    NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
     bft::{BftVote, BftVoteType, QuorumCertificate},
@@ -14,7 +15,7 @@ use fort_node::{
 use fort_state::{
     treasury::{
         dao_treasury_address_for_chain, vesting_contract_address_for_chain,
-        DEFAULT_MARANAIA_VESTING_GENESIS_MS, MARANAIA_CHAIN_ID,
+        DEFAULT_MARANAIA_VESTING_GENESIS_MS, MAINNET_CHAIN_ID, MARANAIA_CHAIN_ID,
     },
     vesting::FORT,
     MemoryStateProvider,
@@ -254,4 +255,1147 @@ async fn maranaia_genesis_vesting_feeds_grants_dao_pools_and_preserves_fip104() 
     println!("  Pool 2 Community (2): {}", v_addrs[2].to_bech32m());
     println!("  Pool 3 Security  (3): {}", v_addrs[3].to_bech32m());
     println!("  Pool 4 Sponsored (4): {}", v_addrs[4].to_bech32m());
+}
+
+fn build_dao001_bridge_component() -> Vec<u8> {
+    let wat = r#"
+(component
+  (import "solid:chain-ctx/context@0.1.0"
+    (instance $ctx
+      (export "call-contract" (func (param "target-addr" (list u8)) (param "payload" (list u8)) (param "value-le" (list u8)) (result (result (list u8) (error string)))))
+    )
+  )
+  (alias export $ctx "call-contract" (func $call-contract))
+
+  (core module $mem_mod
+    (memory (export "memory") 4 16)
+    (global $bump (mut i32) (i32.const 65536))
+    (func (export "cabi_realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.xor (i32.sub (local.get $align) (i32.const 1)) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+  (core func $c_call_contract (canon lower (func $call-contract) (memory $mem) (realloc $realloc)))
+
+  (core module $logic
+    (import "env" "memory" (memory 4 16))
+    (import "env" "cabi_realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+    (import "host" "call-contract" (func $call_contract (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 1056) "bad-cmd")
+
+    (func $memcpy (param $dst i32) (param $src i32) (param $len i32)
+      (local $i i32)
+      (block $brk
+        (loop $lp
+          (br_if $brk (i32.ge_u (local.get $i) (local.get $len)))
+          (i32.store8 (i32.add (local.get $dst) (local.get $i))
+            (i32.load8_u (i32.add (local.get $src) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp))))
+
+    (func $ret_ok (param $ptr i32) (param $len i32) (result i32)
+      (i32.store (i32.const 2048) (i32.const 0))
+      (i32.store (i32.const 2052) (local.get $ptr))
+      (i32.store (i32.const 2056) (local.get $len))
+      (i32.const 2048))
+
+    (func $ret_err (param $ptr i32) (param $len i32) (result i32)
+      (i32.store (i32.const 2048) (i32.const 1))
+      (i32.store (i32.const 2052) (local.get $ptr))
+      (i32.store (i32.const 2056) (local.get $len))
+      (i32.const 2048))
+
+    (func (export "execute") (param $ptr i32) (param $len i32) (result i32)
+      (local $cmd i32) (local $out i32) (local $rptr i32) (local $rlen i32)
+      (local $val_len i32) (local $v_nonzero i32) (local $i i32)
+      (if (i32.eqz (local.get $len))
+        (then (return (call $ret_err (i32.const 1056) (i32.const 7)))))
+      (local.set $cmd (i32.load8_u (local.get $ptr)))
+
+      ;; 0x0A: call-contract(target[1..33], inner[49..], value_le[33..49]); propagates Err as contract revert!
+      (if (i32.eq (local.get $cmd) (i32.const 10))
+        (then
+          (local.set $v_nonzero (i32.const 0))
+          (local.set $i (i32.const 0))
+          (block $vb (loop $vl
+            (br_if $vb (i32.ge_u (local.get $i) (i32.const 16)))
+            (if (i32.ne (i32.load8_u (i32.add (i32.add (local.get $ptr) (i32.const 33)) (local.get $i))) (i32.const 0))
+              (then (local.set $v_nonzero (i32.const 1))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $vl)))
+          (local.set $val_len (select (i32.const 16) (i32.const 0) (local.get $v_nonzero)))
+          (call $call_contract
+            (i32.add (local.get $ptr) (i32.const 1)) (i32.const 32)
+            (i32.add (local.get $ptr) (i32.const 49)) (i32.sub (local.get $len) (i32.const 49))
+            (i32.add (local.get $ptr) (i32.const 33)) (local.get $val_len)
+            (i32.const 4096))
+          (local.set $rptr (i32.load (i32.const 4100)))
+          (local.set $rlen (i32.load (i32.const 4104)))
+          (if (i32.ne (i32.load8_u (i32.const 4096)) (i32.const 0))
+            (then (return (call $ret_err (local.get $rptr) (local.get $rlen)))))
+          (local.set $out (call $realloc (i32.const 0) (i32.const 0) (i32.const 1) (local.get $rlen)))
+          (call $memcpy (local.get $out) (local.get $rptr) (local.get $rlen))
+          (return (call $ret_ok (local.get $out) (local.get $rlen)))))
+
+      (call $ret_err (i32.const 1056) (i32.const 7))
+    )
+  )
+
+  (core instance $host (export "call-contract" (func $c_call_contract)))
+  (core instance $env
+    (export "memory" (memory $mem))
+    (export "cabi_realloc" (func $realloc))
+  )
+  (core instance $inst (instantiate $logic (with "env" (instance $env)) (with "host" (instance $host))))
+  (alias core export $inst "execute" (core func $core_exec))
+  (func $exec (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $core_exec) (memory $mem) (realloc $realloc)))
+  (export "execute" (func $exec))
+)
+"#;
+    wat::parse_str(wat).expect("parse dao001 bridge WAT")
+}
+
+#[tokio::test]
+async fn dao_001_grants_dao_fort103f_and_fort103r_block_execution_and_conservation() {
+    use fort_crypto::ShieldedProof;
+    use fort_node::types::FeeSponsorAuth;
+    use fort_state::{
+        fip103_sponsor_registry_address, Account, ChainMeta, ContractCustodyState, StateProvider,
+        StateWriteBatch, SupplyState, SupplyStateExt,
+    };
+
+    const DAY_MS: u64 = 86_400_000;
+    let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let val_addr = val_kp.address();
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.chain_id = MARANAIA_CHAIN_ID;
+    cfg.genesis_hash = fort_node::types::default_genesis_hash(MARANAIA_CHAIN_ID);
+    cfg.validator_key = val_kp.clone();
+    cfg.trusted_validators = vec![val_addr];
+    cfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let comp = build_dao001_bridge_component();
+    let prep = vm.prepare_contract_onchain(&comp).unwrap();
+    let dao_addr = dao_treasury_address_for_chain(MARANAIA_CHAIN_ID);
+    let other_contract = Address([0xD1; 32]);
+    let eoa_addr = Address([0xE0; 32]);
+    let vesting0_addr = vesting_contract_address_for_chain(MARANAIA_CHAIN_ID, 0);
+    let initial_custody = 10_000 * FORT;
+
+    // Seed genesis custody contract at canonical `dao_treasury_address_for_chain(MARANAIA_CHAIN_ID)`
+    // (`10,000 FORT`) + secondary contract + vesting placeholder + matching FIP-104 SupplySnapshot & SupplyStateExt
+    let mut init_supply = SupplySnapshot::genesis_baseline(MARANAIA_CHAIN_ID);
+    init_supply.total_contract_custody = initial_custody;
+    let mut seed = StateWriteBatch::default();
+    seed.code
+        .insert(prep.code_hash, prep.component_bytes.clone());
+    seed.accounts.insert(
+        dao_addr,
+        Account {
+            nonce: 0,
+            balance: initial_custody,
+            storage_root: [0; 32],
+            code_hash: Some(prep.code_hash),
+        },
+    );
+    seed.accounts.insert(
+        other_contract,
+        Account {
+            nonce: 0,
+            balance: 0,
+            storage_root: [0; 32],
+            code_hash: Some(prep.code_hash),
+        },
+    );
+    seed.accounts.insert(
+        vesting0_addr,
+        Account {
+            nonce: 0,
+            balance: 0,
+            storage_root: [0; 32],
+            code_hash: Some(prep.code_hash),
+        },
+    );
+    seed.custody_updates.insert(
+        dao_addr,
+        ContractCustodyState {
+            custody_balance: initial_custody,
+            ..Default::default()
+        },
+    );
+    let mut init_meta = ChainMeta::default();
+    init_meta.supply_snapshot = Some(SupplyState::from(init_supply));
+    seed.meta = Some(init_meta);
+    seed.supply_ext = Some(SupplyStateExt {
+        unspent_sponsor_budgets: 0,
+        testnet_genesis_liquid: initial_custody,
+    });
+    provider.commit_batch(seed).unwrap();
+
+    let node = FortNode::new(cfg, provider.clone(), vm);
+    let user_wallet = ShieldedWallet::generate().unwrap();
+    node.mint_genesis_shielded_note_deterministic(
+        &user_wallet.payment_address(),
+        100 * FORT,
+        b"dao001-gas",
+        &[0x31; 32],
+        [0x32; 32],
+    )
+    .unwrap();
+
+    let sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let sponsor_id = FeeSponsorAuth::derive_sponsor_id(&sponsor_kp.pubkey);
+    let reg_addr = fip103_sponsor_registry_address();
+    let base_ts = DEFAULT_MARANAIA_VESTING_GENESIS_MS + 1_000;
+    let expires_ms = base_ts + 60 * DAY_MS;
+
+    let build_fort103f_call = |amount: u128| {
+        let mut f103 = Vec::with_capacity(112);
+        f103.extend_from_slice(b"FORT103F");
+        f103.extend_from_slice(&sponsor_id);
+        f103.extend_from_slice(&(5_000_000_000_000u128).to_le_bytes()); // max_fee_per_tx
+        f103.extend_from_slice(&(100 * FORT).to_le_bytes()); // max_spend_per_epoch
+        f103.extend_from_slice(dao_addr.as_bytes()); // target_contract = dao_addr
+        f103.extend_from_slice(&expires_ms.to_le_bytes());
+        let mut pl = vec![0x0A];
+        pl.extend_from_slice(reg_addr.as_bytes());
+        pl.extend_from_slice(&amount.to_le_bytes());
+        pl.extend_from_slice(&f103);
+        pl
+    };
+
+    let build_fort103r_call = || {
+        let mut r103 = Vec::with_capacity(72);
+        r103.extend_from_slice(b"FORT103R");
+        r103.extend_from_slice(&sponsor_id);
+        r103.extend_from_slice(dao_addr.as_bytes());
+        let mut pl = vec![0x0A];
+        pl.extend_from_slice(reg_addr.as_bytes());
+        pl.extend_from_slice(&0u128.to_le_bytes());
+        pl.extend_from_slice(&r103);
+        pl
+    };
+
+    let exec_shielded_to = |target: Address,
+                            payload: Vec<u8>,
+                            disclosed_value: Option<u128>,
+                            height: u64,
+                            ts: u64| {
+        let node = node.clone();
+        let val_kp = val_kp.clone();
+        let user_wallet = user_wallet.clone();
+        async move {
+            let fee = 5_000_000_000_000u128;
+            let attached = disclosed_value.unwrap_or(0);
+            let total_spend = fee + attached;
+            let notes = node.list_notes(0, 1000).unwrap();
+            let mut chosen = None;
+            for rec in notes.iter().rev() {
+                if let Some(n) = user_wallet.try_open_note(&rec.commitment, &rec.encrypted_note) {
+                    let nf = user_wallet.nullifier_for(&n);
+                    if n.asset_id == NATIVE_FORT_ASSET_ID
+                        && n.value >= total_spend
+                        && !node.provider().has_nullifier(&nf).unwrap()
+                    {
+                        chosen = Some((rec.leaf_index, n, nf));
+                        break;
+                    }
+                }
+            }
+            let (leaf_idx, spend_note, nf0) = chosen.expect("unspent caller note");
+            let path0 = node
+                .provider()
+                .note_merkle_path(leaf_idx)
+                .unwrap()
+                .expect("merkle path");
+            let anchor_root = path0.compute_root(&spend_note.commitment());
+            let (change_note, enc_change) = EncryptedNote::seal(
+                &user_wallet.payment_address(),
+                spend_note.value - total_spend,
+                NATIVE_FORT_ASSET_ID,
+                b"chg",
+            )
+            .unwrap();
+            let (dummy_note, enc_dummy) = EncryptedNote::seal_decoy().unwrap();
+            let (dummy_w, dummy_nf) = user_wallet.dummy_spend().unwrap();
+            let val_blinding = random_bytes::<32>().unwrap();
+            let val_cm = compute_value_commitment(attached, &val_blinding);
+            let caller_tag = user_wallet.derive_caller_tag(&target, None);
+            let body = TxBody {
+                chain_id: MARANAIA_CHAIN_ID,
+                gas_limit: 5_000_000,
+                gas_price: 1,
+                read_set: vec![],
+                write_set: vec![],
+                kind: TxKind::Shielded(ShieldedTxBody {
+                    anchor_root,
+                    nullifiers: vec![nf0, dummy_nf],
+                    output_commitments: vec![change_note.commitment(), dummy_note.commitment()],
+                    encrypted_notes: vec![enc_change, enc_dummy],
+                    fee,
+                    attached_value_commitment: val_cm,
+                    disclosed_value,
+                    has_mode_b_deposit: false,
+                    caller_tag,
+                    target_contract: Some(target),
+                    deploy_salt: None,
+                    payload,
+                    fee_sponsor: None,
+                }),
+            };
+            let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
+            let proof = StarkShieldedEngine::prove(
+                &user_wallet,
+                &[SpendWitness::real(spend_note, path0), dummy_w],
+                &[change_note, dummy_note],
+                attached,
+                &val_blinding,
+                None,
+                &pub_inputs,
+            )
+            .unwrap();
+            let env = TxEnvelope {
+                body,
+                witness: TxWitness::Shielded(proof),
+            };
+            node.submit_tx(env.clone()).unwrap();
+            let staged = node
+                .build_block_proposal(0, ts, None, vec![])
+                .await
+                .unwrap();
+            let rcpt_opt = staged.block.receipts.first().cloned();
+            let vote = BftVote::sign(
+                node.chain_id(),
+                node.genesis_hash(),
+                staged.block.header.protocol_version,
+                height,
+                0,
+                BftVoteType::Commit,
+                staged.block.header.block_hash(),
+                staged.block.header.timestamp_ms,
+                staged.roots,
+                staged.manifest_hash,
+                None,
+                &val_kp,
+            )
+            .unwrap();
+            node.commit_finalized_block(staged, QuorumCertificate::from_votes(&[vote]).unwrap())
+                .await
+                .unwrap();
+            (rcpt_opt, env)
+        }
+    };
+
+    let exec_shielded_call = |payload: Vec<u8>, height: u64, ts: u64| {
+        let fut = exec_shielded_to(dao_addr, payload, None, height, ts);
+        async move {
+            let (rcpt_opt, _) = fut.await;
+            let rcpt = rcpt_opt.expect("expected 1 receipt");
+            assert_eq!(rcpt.status, "Success", "tx reverted: {rcpt:?}");
+            rcpt
+        }
+    };
+
+    let make_sponsored_tx = |target: Address, nonce: u64, payload: Vec<u8>, height: u64| {
+        let mut body = TxBody {
+            chain_id: MARANAIA_CHAIN_ID,
+            gas_limit: 5_000_000,
+            gas_price: 1,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root: [0; 32],
+                nullifiers: vec![],
+                output_commitments: vec![],
+                encrypted_notes: vec![],
+                attached_value_commitment: [0; 32],
+                disclosed_value: None,
+                has_mode_b_deposit: false,
+                fee: 0,
+                caller_tag: [0; 32],
+                target_contract: Some(target),
+                deploy_salt: None,
+                payload,
+                fee_sponsor: None,
+            }),
+        };
+        let digest = body.unsigned_sponsored_body_digest().unwrap();
+        let auth = FeeSponsorAuth::sign(
+            MARANAIA_CHAIN_ID,
+            node.genesis_hash(),
+            sponsor_id,
+            nonce,
+            5_000_000_000_000,
+            height + 20,
+            Some(target),
+            &digest,
+            &sponsor_kp,
+        )
+        .unwrap();
+        if let TxKind::Shielded(ref mut s) = body.kind {
+            s.fee_sponsor = Some(auth);
+        }
+        TxEnvelope {
+            body,
+            witness: TxWitness::Shielded(ShieldedProof {
+                version: 3,
+                stark_proof: vec![],
+            }),
+        }
+    };
+
+    let exec_sponsored_call = |nonce: u64, payload: Vec<u8>, height: u64, ts: u64| {
+        let node = node.clone();
+        let val_kp = val_kp.clone();
+        let tx = make_sponsored_tx(dao_addr, nonce, payload, height);
+        async move {
+            node.submit_tx_unchecked_for_test(tx).unwrap();
+            let staged = node
+                .build_block_proposal(0, ts, None, vec![])
+                .await
+                .unwrap();
+            assert_eq!(staged.block.receipts.len(), 1);
+            let rcpt = staged.block.receipts[0].clone();
+            let vote = BftVote::sign(
+                node.chain_id(),
+                node.genesis_hash(),
+                staged.block.header.protocol_version,
+                height,
+                0,
+                BftVoteType::Commit,
+                staged.block.header.block_hash(),
+                staged.block.header.timestamp_ms,
+                staged.roots,
+                staged.manifest_hash,
+                None,
+                &val_kp,
+            )
+            .unwrap();
+            node.commit_finalized_block(staged, QuorumCertificate::from_votes(&[vote]).unwrap())
+                .await
+                .unwrap();
+            rcpt
+        }
+    };
+
+    // Block 1 (`DAO-001` FORT103F): Bridge 4,000 FORT from contract custody into L1 sponsor budget!
+    let fund1 = 4_000 * FORT;
+    exec_shielded_call(build_fort103f_call(fund1), 1, base_ts).await;
+    assert_eq!(
+        provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap().remaining_budget,
+        fund1
+    );
+    let dao_meta = provider
+        .get_sponsor_budget_meta(&sponsor_id)
+        .unwrap()
+        .expect("contract FORT103F must persist SponsorBudgetMeta");
+    assert_eq!(dao_meta.funder_contract, Some(dao_addr));
+    assert_eq!(dao_meta.target_contract, Some(dao_addr));
+    assert_eq!(dao_meta.expires_at_ms, expires_ms);
+    assert_eq!(
+        provider.get_account(&dao_addr).unwrap().unwrap().balance,
+        initial_custody - fund1
+    );
+    assert_eq!(
+        node.supply_snapshot().total_contract_custody,
+        initial_custody - fund1
+    );
+    assert_eq!(provider.get_supply_ext().unwrap().unspent_sponsor_budgets, fund1);
+
+    // Block 2 (`DAO-001` Self-Sponsored FORT103F Overlay Merge):
+    // Sponsored tx paid by `sponsor_id` tops up `sponsor_id` by ANOTHER 1,000 FORT via FORT103F!
+    // MUST preserve the +1,000 FORT top-up AND deduct actual tx fee (never clobber with stale pre-tx budget!).
+    let fund2 = 1_000 * FORT;
+    let r2 = exec_sponsored_call(0, build_fort103f_call(fund2), 2, base_ts + 1_000).await;
+    assert!(r2.success, "self-sponsored FORT103F top-up failed: {r2:?}");
+    let fee2 = r2.base_fee_burned;
+    assert!(fee2 > 0);
+    let expected_after_b2 = fund1 + fund2 - fee2;
+    assert_eq!(
+        provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap().remaining_budget,
+        expected_after_b2,
+        "DAO-001: self-sponsored FORT103F must merge overlay top-up instead of clobbering with stale pre-tx budget"
+    );
+    assert_eq!(
+        node.supply_snapshot().total_contract_custody,
+        initial_custody - fund1 - fund2
+    );
+    assert_eq!(
+        provider.get_supply_ext().unwrap().unspent_sponsor_budgets,
+        expected_after_b2
+    );
+
+    // Block 3 (`MONETARY-008` / `DAO-001` Top-Level FORT103F Theft Prevention):
+    // Top-level EOA deposit into active contract-funded `sponsor_id` MUST REVERT (and [H-1]
+    // automatically evicts the zero-gas reverting `disclosed_value > 0` tx from the proposal!).
+    let mut eoa_topup_payload = Vec::with_capacity(112);
+    eoa_topup_payload.extend_from_slice(b"FORT103F");
+    eoa_topup_payload.extend_from_slice(&sponsor_id);
+    eoa_topup_payload.extend_from_slice(&(5_000_000_000_000u128).to_le_bytes());
+    eoa_topup_payload.extend_from_slice(&(100 * FORT).to_le_bytes());
+    eoa_topup_payload.extend_from_slice(dao_addr.as_bytes());
+    eoa_topup_payload.extend_from_slice(&expires_ms.to_le_bytes());
+    let (r3_opt, r3_tx) =
+        exec_shielded_to(reg_addr, eoa_topup_payload, Some(1 * FORT), 3, base_ts + 2_000).await;
+    assert!(
+        r3_opt.is_none(),
+        "MONETARY-008 + [H-1]: reverting top-level FORT103F with disclosed_value > 0 must be evicted cleanly"
+    );
+    let (r3_direct, _) = fort_node::scheduler::execute_block_staged_with_policy(
+        MARANAIA_CHAIN_ID,
+        node.genesis_hash(),
+        3,
+        base_ts + 2_000,
+        val_addr,
+        &[r3_tx.clone()],
+        provider.clone(),
+        &FortVm::with_v13_defaults()
+            .unwrap()
+            .with_chain_context(MARANAIA_CHAIN_ID, node.genesis_hash()),
+        &fort_node::LocalFeeMarket::default(),
+        20_000_000,
+        true,
+        true,
+        true,
+        12_000,
+        true,
+        true,
+        fort_node::scheduler::ProposerTipPolicy::V6Produce(None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !r3_direct.receipts[0].success && r3_direct.receipts[0].status.contains("contract-funded"),
+        "MONETARY-008: top-level FORT103F must reject active contract-funded budget, got: {:?}",
+        r3_direct.receipts[0]
+    );
+    assert_eq!(
+        provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap().remaining_budget,
+        expected_after_b2
+    );
+
+    // Block 4 (`DAO-001` Top-Level FORT103R on Contract-Funded Budget Blocked):
+    let mut top_reclaim_dao = Vec::with_capacity(72);
+    top_reclaim_dao.extend_from_slice(b"FORT103R");
+    top_reclaim_dao.extend_from_slice(&sponsor_id);
+    top_reclaim_dao.extend_from_slice(dao_addr.as_bytes());
+    let (r4_opt, _) = exec_shielded_to(reg_addr, top_reclaim_dao, None, 4, base_ts + 3_000).await;
+    let r4_bad_reclaim = r4_opt.expect("expected 1 receipt for top-level FORT103R");
+    assert!(
+        !r4_bad_reclaim.success && r4_bad_reclaim.status.contains("funder_contract"),
+        "DAO-001: top-level FORT103R must reject contract-funded budgets, got: {r4_bad_reclaim:?}"
+    );
+
+    // Block 5 (`DAO-001` SponsorBudgetMeta target_contract enforcement in BOTH admission AND scheduler):
+    let wrong_target_tx = make_sponsored_tx(other_contract, 1, vec![0xFF], 5);
+    assert!(
+        node.submit_tx(wrong_target_tx.clone()).is_err(),
+        "DAO-001: validate_tx_for_admission must reject wrong-target sponsored tx"
+    );
+    node.submit_tx_unchecked_for_test(wrong_target_tx).unwrap();
+    let staged_wt = node
+        .build_block_proposal(0, base_ts + 4_000, None, vec![])
+        .await
+        .unwrap();
+    assert_eq!(staged_wt.block.receipts.len(), 1);
+    assert!(
+        !staged_wt.block.receipts[0].success
+            && staged_wt.block.receipts[0].status.contains("target_contract"),
+        "DAO-001: scheduler must reject wrong-target sponsored tx, got: {:?}",
+        staged_wt.block.receipts[0]
+    );
+    assert_eq!(staged_wt.block.receipts[0].base_fee_burned, 0);
+    let vote_wt = BftVote::sign(
+        node.chain_id(),
+        node.genesis_hash(),
+        staged_wt.block.header.protocol_version,
+        5,
+        0,
+        BftVoteType::Commit,
+        staged_wt.block.header.block_hash(),
+        staged_wt.block.header.timestamp_ms,
+        staged_wt.roots,
+        staged_wt.manifest_hash,
+        None,
+        &val_kp,
+    )
+    .unwrap();
+    node.commit_finalized_block(staged_wt, QuorumCertificate::from_votes(&[vote_wt]).unwrap())
+        .await
+        .unwrap();
+
+    // Block 6 (`DAO-001` SponsorBudgetMeta Expiry Guard):
+    // After `expires_ms`, any sponsored tx paid by `sponsor_id` MUST be rejected with 0 spend!
+    let expired_ts = expires_ms + 1_000;
+    let r6 = exec_sponsored_call(1, build_fort103r_call(), 6, expired_ts).await;
+    assert!(
+        !r6.success && r6.status.contains("expired"),
+        "DAO-001: expired sponsor budget must reject sponsored tx, got: {r6:?}"
+    );
+    assert_eq!(r6.base_fee_burned, 0);
+    let expected_reclaim = expected_after_b2;
+    assert_eq!(
+        provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap().remaining_budget,
+        expected_reclaim
+    );
+
+    // Block 6b (`DAO-001` Pass 2 P0-A): Even AFTER `expires_ms`, while `remaining_budget > 0`,
+    // a top-level `FORT103F` WITH a valid ML-DSA-65 PoP from `sponsor_kp` MUST be rejected so
+    // the sponsor keyholder cannot steal unspent DAO sponsorship funds before the DAO reclaims via `FORT103R`!
+    {
+        let fee = 5_000_000_000_000u128;
+        let attached = 1 * FORT;
+        let total_spend = fee + attached;
+        let notes = node.list_notes(0, 1000).unwrap();
+        let (leaf_idx, spend_note, nf0) = notes
+            .iter()
+            .rev()
+            .find_map(|rec| {
+                let n = user_wallet.try_open_note(&rec.commitment, &rec.encrypted_note)?;
+                let nf = user_wallet.nullifier_for(&n);
+                (n.asset_id == NATIVE_FORT_ASSET_ID
+                    && n.value >= total_spend
+                    && !node.provider().has_nullifier(&nf).unwrap())
+                .then_some((rec.leaf_index, n, nf))
+            })
+            .expect("unspent caller note for P0-A takeover test");
+        let path0 = node.provider().note_merkle_path(leaf_idx).unwrap().unwrap();
+        let anchor_root = path0.compute_root(&spend_note.commitment());
+        let (change_note, enc_change) = EncryptedNote::seal(
+            &user_wallet.payment_address(),
+            spend_note.value - total_spend,
+            NATIVE_FORT_ASSET_ID,
+            b"chg",
+        )
+        .unwrap();
+        let (dummy_note, enc_dummy) = EncryptedNote::seal_decoy().unwrap();
+        let (dummy_w, dummy_nf) = user_wallet.dummy_spend().unwrap();
+        let val_blinding = random_bytes::<32>().unwrap();
+        let val_cm = compute_value_commitment(attached, &val_blinding);
+        let caller_tag = user_wallet.derive_caller_tag(&reg_addr, None);
+        let takeover_pop_digest = compute_fip103_sponsor_pop_digest(
+            MARANAIA_CHAIN_ID,
+            &node.genesis_hash(),
+            &sponsor_id,
+            &caller_tag,
+            5_000_000_000_000u128,
+            100 * FORT,
+            None,
+        );
+        let takeover_pop_sig = sponsor_kp.sign(&takeover_pop_digest).unwrap();
+        let mut takeover_payload = Vec::new();
+        takeover_payload.extend_from_slice(b"FORT103F");
+        takeover_payload.extend_from_slice(&sponsor_id);
+        takeover_payload.extend_from_slice(&(5_000_000_000_000u128).to_le_bytes());
+        takeover_payload.extend_from_slice(&(100 * FORT).to_le_bytes());
+        takeover_payload.extend_from_slice(&[0u8; 32]);
+        takeover_payload.extend_from_slice(&0u64.to_le_bytes());
+        takeover_payload.extend_from_slice(&(sponsor_kp.pubkey.len() as u16).to_le_bytes());
+        takeover_payload.extend_from_slice(&sponsor_kp.pubkey);
+        takeover_payload.extend_from_slice(&(takeover_pop_sig.len() as u16).to_le_bytes());
+        takeover_payload.extend_from_slice(&takeover_pop_sig);
+        let body = TxBody {
+            chain_id: MARANAIA_CHAIN_ID,
+            gas_limit: 5_000_000,
+            gas_price: 1,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root,
+                nullifiers: vec![nf0, dummy_nf],
+                output_commitments: vec![change_note.commitment(), dummy_note.commitment()],
+                encrypted_notes: vec![enc_change, enc_dummy],
+                fee,
+                attached_value_commitment: val_cm,
+                disclosed_value: Some(attached),
+                has_mode_b_deposit: false,
+                caller_tag,
+                target_contract: Some(reg_addr),
+                deploy_salt: None,
+                payload: takeover_payload,
+                fee_sponsor: None,
+            }),
+        };
+        let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
+        let proof = StarkShieldedEngine::prove(
+            &user_wallet,
+            &[SpendWitness::real(spend_note, path0), dummy_w],
+            &[change_note, dummy_note],
+            attached,
+            &val_blinding,
+            None,
+            &pub_inputs,
+        )
+        .unwrap();
+        let takeover_tx = TxEnvelope {
+            body,
+            witness: TxWitness::Shielded(proof),
+        };
+        let (r6_takeover, _) = fort_node::scheduler::execute_block_staged_with_policy(
+            MARANAIA_CHAIN_ID,
+            node.genesis_hash(),
+            7,
+            expired_ts + 500,
+            val_addr,
+            &[takeover_tx],
+            provider.clone(),
+            &FortVm::with_v13_defaults()
+                .unwrap()
+                .with_chain_context(MARANAIA_CHAIN_ID, node.genesis_hash()),
+            &fort_node::LocalFeeMarket::default(),
+            20_000_000,
+            true,
+            true,
+            true,
+            12_000,
+            true,
+            true,
+            fort_node::scheduler::ProposerTipPolicy::V6Produce(None),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !r6_takeover.receipts[0].success
+                && r6_takeover.receipts[0].status.contains("contract-funded"),
+            "DAO-001 P0-A: expired contract-funded budget with remaining_budget > 0 must block top-level FORT103F takeover even with valid PoP, got: {:?}",
+            r6_takeover.receipts[0]
+        );
+    }
+    assert_eq!(
+        provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap().remaining_budget,
+        expected_reclaim
+    );
+
+    // Block 7 (`DAO-001` Contract FORT103R): Normal shielded tx reclaims exact unspent budget back into DAO custody!
+    let r7 = exec_shielded_call(build_fort103r_call(), 7, expired_ts + 1_000).await;
+    let reclaimed_out = u128::from_le_bytes(r7.output[..16].try_into().unwrap());
+    assert_eq!(reclaimed_out, expected_reclaim);
+    assert_eq!(
+        provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap().remaining_budget,
+        0
+    );
+    assert_eq!(
+        provider.get_account(&dao_addr).unwrap().unwrap().balance,
+        initial_custody - fee2
+    );
+    assert_eq!(
+        provider
+            .get_custody_state(&dao_addr)
+            .unwrap()
+            .unwrap()
+            .custody_balance,
+        initial_custody - fee2
+    );
+    assert_eq!(
+        node.supply_snapshot().total_contract_custody,
+        initial_custody - fee2,
+        "DAO-001: FORT103R must restore exact reclaimed amount to SupplySnapshot.total_contract_custody"
+    );
+    assert_eq!(
+        provider.get_supply_ext().unwrap().unspent_sponsor_budgets,
+        0
+    );
+
+    // Blocks 8-12 (`MONETARY-008` Top-Level PoP FORT103F + Top-Level FORT103R FIP-115 Custody Conservation):
+    let eoa_sp_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let eoa_sp_id = FeeSponsorAuth::derive_sponsor_id(&eoa_sp_kp.pubkey);
+    let eoa_admin_tag = user_wallet.derive_caller_tag(&reg_addr, None);
+    let eoa_max_fee = 5_000_000_000_000u128;
+    let eoa_max_epoch = 50 * FORT;
+    let eoa_expires = expired_ts + 10 * DAY_MS;
+    let pop_digest = compute_fip103_sponsor_pop_digest(
+        MARANAIA_CHAIN_ID,
+        &node.genesis_hash(),
+        &eoa_sp_id,
+        &eoa_admin_tag,
+        eoa_max_fee,
+        eoa_max_epoch,
+        Some(dao_addr),
+    );
+    let pop_sig = eoa_sp_kp.sign(&pop_digest).unwrap();
+    let mut eoa_fund_payload = Vec::new();
+    eoa_fund_payload.extend_from_slice(b"FORT103F");
+    eoa_fund_payload.extend_from_slice(&eoa_sp_id);
+    eoa_fund_payload.extend_from_slice(&eoa_max_fee.to_le_bytes());
+    eoa_fund_payload.extend_from_slice(&eoa_max_epoch.to_le_bytes());
+    eoa_fund_payload.extend_from_slice(dao_addr.as_bytes());
+    eoa_fund_payload.extend_from_slice(&eoa_expires.to_le_bytes());
+    eoa_fund_payload.extend_from_slice(&(eoa_sp_kp.pubkey.len() as u16).to_le_bytes());
+    eoa_fund_payload.extend_from_slice(&eoa_sp_kp.pubkey);
+    eoa_fund_payload.extend_from_slice(&(pop_sig.len() as u16).to_le_bytes());
+    eoa_fund_payload.extend_from_slice(&pop_sig);
+
+    let eoa_deposit = 5 * FORT;
+    let (r8_opt, _) = exec_shielded_to(
+        reg_addr,
+        eoa_fund_payload,
+        Some(eoa_deposit),
+        8,
+        expired_ts + 2_000,
+    )
+    .await;
+    let r8 = r8_opt.expect("expected 1 receipt for valid top-level PoP FORT103F");
+    assert!(r8.success, "top-level PoP FORT103F failed: {r8:?}");
+    let eoa_meta = provider
+        .get_sponsor_budget_meta(&eoa_sp_id)
+        .unwrap()
+        .expect("MONETARY-008: top-level FORT103F must persist SponsorBudgetMeta");
+    assert!(eoa_meta.pop_verified);
+    assert_eq!(eoa_meta.admin_tag, Some(eoa_admin_tag));
+    assert_eq!(eoa_meta.target_contract, Some(dao_addr));
+    assert_eq!(eoa_meta.expires_at_ms, eoa_expires);
+
+    let build_top_reclaim = |target: Address| {
+        let mut p = Vec::with_capacity(72);
+        p.extend_from_slice(b"FORT103R");
+        p.extend_from_slice(&eoa_sp_id);
+        p.extend_from_slice(target.as_bytes());
+        p
+    };
+    // Reject attached value on top-level FORT103R (rejected at BOTH mempool admission AND scheduler!):
+    let r9_tx = {
+        let fee = 5_000_000_000_000u128;
+        let attached = 1u128;
+        let total_spend = fee + attached;
+        let notes = node.list_notes(0, 1000).unwrap();
+        let (leaf_idx, spend_note, nf0) = notes
+            .iter()
+            .rev()
+            .find_map(|rec| {
+                let n = user_wallet.try_open_note(&rec.commitment, &rec.encrypted_note)?;
+                let nf = user_wallet.nullifier_for(&n);
+                if n.asset_id == NATIVE_FORT_ASSET_ID
+                    && n.value >= total_spend
+                    && !node.provider().has_nullifier(&nf).unwrap()
+                {
+                    Some((rec.leaf_index, n, nf))
+                } else {
+                    None
+                }
+            })
+            .expect("unspent caller note");
+        let path0 = node.provider().note_merkle_path(leaf_idx).unwrap().unwrap();
+        let anchor_root = path0.compute_root(&spend_note.commitment());
+        let (change_note, enc_change) = EncryptedNote::seal(
+            &user_wallet.payment_address(),
+            spend_note.value - total_spend,
+            NATIVE_FORT_ASSET_ID,
+            b"chg",
+        )
+        .unwrap();
+        let (dummy_note, enc_dummy) = EncryptedNote::seal_decoy().unwrap();
+        let (dummy_w, dummy_nf) = user_wallet.dummy_spend().unwrap();
+        let val_blinding = random_bytes::<32>().unwrap();
+        let val_cm = compute_value_commitment(attached, &val_blinding);
+        let caller_tag = user_wallet.derive_caller_tag(&reg_addr, None);
+        let body = TxBody {
+            chain_id: MARANAIA_CHAIN_ID,
+            gas_limit: 5_000_000,
+            gas_price: 1,
+            read_set: vec![],
+            write_set: vec![],
+            kind: TxKind::Shielded(ShieldedTxBody {
+                anchor_root,
+                nullifiers: vec![nf0, dummy_nf],
+                output_commitments: vec![change_note.commitment(), dummy_note.commitment()],
+                encrypted_notes: vec![enc_change, enc_dummy],
+                fee,
+                attached_value_commitment: val_cm,
+                disclosed_value: Some(attached),
+                has_mode_b_deposit: false,
+                caller_tag,
+                target_contract: Some(reg_addr),
+                deploy_salt: None,
+                payload: build_top_reclaim(dao_addr),
+                fee_sponsor: None,
+            }),
+        };
+        let pub_inputs = body.shielded_public_inputs(node.genesis_hash()).unwrap();
+        let proof = StarkShieldedEngine::prove(
+            &user_wallet,
+            &[SpendWitness::real(spend_note, path0), dummy_w],
+            &[change_note, dummy_note],
+            attached,
+            &val_blinding,
+            None,
+            &pub_inputs,
+        )
+        .unwrap();
+        TxEnvelope {
+            body,
+            witness: TxWitness::Shielded(proof),
+        }
+    };
+    let r9_admit_err = node.submit_tx(r9_tx.clone()).unwrap_err();
+    assert!(
+        format!("{r9_admit_err:#}").contains("must not attach value"),
+        "MONETARY-008: mempool admission must reject FORT103R with attached value, got: {r9_admit_err:#}"
+    );
+    let (r9_direct, _) = fort_node::scheduler::execute_block_staged_with_policy(
+        MARANAIA_CHAIN_ID,
+        node.genesis_hash(),
+        9,
+        expired_ts + 3_000,
+        val_addr,
+        &[r9_tx],
+        provider.clone(),
+        &FortVm::with_v13_defaults()
+            .unwrap()
+            .with_chain_context(MARANAIA_CHAIN_ID, node.genesis_hash()),
+        &fort_node::LocalFeeMarket::default(),
+        20_000_000,
+        true,
+        true,
+        true,
+        12_000,
+        true,
+        true,
+        fort_node::scheduler::ProposerTipPolicy::V6Produce(None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !r9_direct.receipts[0].success && r9_direct.receipts[0].status.contains("must not attach value"),
+        "MONETARY-008: top-level FORT103R must reject attached value, got: {:?}",
+        r9_direct.receipts[0]
+    );
+    // Reject EOA target on top-level FORT103R:
+    let (r10_opt, _) = exec_shielded_to(
+        reg_addr,
+        build_top_reclaim(eoa_addr),
+        None,
+        9,
+        expired_ts + 4_000,
+    )
+    .await;
+    let r10 = r10_opt.expect("expected 1 receipt for EOA target FORT103R");
+    assert!(
+        !r10.success && r10.status.contains("non-vesting FIP-115 contract"),
+        "MONETARY-008: top-level FORT103R must reject EOA target, got: {r10:?}"
+    );
+    // Reject FIP-101 vesting target on top-level FORT103R:
+    let (r11_opt, _) = exec_shielded_to(
+        reg_addr,
+        build_top_reclaim(vesting0_addr),
+        None,
+        10,
+        expired_ts + 5_000,
+    )
+    .await;
+    let r11 = r11_opt.expect("expected 1 receipt for vesting target FORT103R");
+    assert!(
+        !r11.success && r11.status.contains("non-vesting FIP-115 contract"),
+        "MONETARY-008: top-level FORT103R must reject vesting target, got: {r11:?}"
+    );
+    // Valid top-level FORT103R into FIP-115 contract increments BOTH Account.balance AND ContractCustodyState!
+    let (r12_opt, _) = exec_shielded_to(
+        reg_addr,
+        build_top_reclaim(dao_addr),
+        None,
+        11,
+        expired_ts + 6_000,
+    )
+    .await;
+    let r12 = r12_opt.expect("expected 1 receipt for valid top-level FORT103R");
+    assert!(r12.success, "valid top-level FORT103R failed: {r12:?}");
+    let acct_after = provider.get_account(&dao_addr).unwrap().unwrap();
+    let custody_after = provider.get_custody_state(&dao_addr).unwrap().unwrap();
+    assert_eq!(acct_after.balance, initial_custody - fee2 + eoa_deposit);
+    assert_eq!(
+        custody_after.custody_balance, acct_after.balance,
+        "MONETARY-008: top-level FORT103R MUST keep Account.balance == ContractCustodyState.custody_balance!"
+    );
+    let ext_final = provider.get_supply_ext().unwrap();
+    assert_eq!(
+        ext_final.unspent_sponsor_budgets, 0,
+        "DAO-001: FORT103R must debit SupplyStateExt.unspent_sponsor_budgets back to 0"
+    );
+    node.supply_snapshot()
+        .verify_invariants_for_chain_with_ext(MARANAIA_CHAIN_ID, &ext_final)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mainnet_4134_atomic_dao_genesis_and_block1_sponsored_tx() {
+    use fort_crypto::ShieldedProof;
+    use fort_node::types::FeeSponsorAuth;
+    use fort_state::StateProvider;
+
+    const DAY_MS: u64 = 86_400_000;
+    let val_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let val_addr = val_kp.address();
+    let mut cfg = NodeConfig::devnet_default().unwrap();
+    cfg.chain_id = MAINNET_CHAIN_ID;
+    cfg.genesis_hash = fort_node::types::default_genesis_hash(MAINNET_CHAIN_ID);
+    cfg.validator_key = val_kp.clone();
+    cfg.trusted_validators = vec![val_addr];
+    cfg.protocol_schedule = ProtocolSchedule::v14_083_genesis();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let node = FortNode::new(cfg, provider.clone(), vm);
+
+    let caller_wallet = ShieldedWallet::generate().unwrap();
+    let dao_expected = dao_treasury_address_for_chain(MAINNET_CHAIN_ID);
+    let authority_tag = caller_wallet.derive_caller_tag(&dao_expected, None);
+
+    let boot_sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let boot_sponsor_id = FeeSponsorAuth::derive_sponsor_id(&boot_sponsor_kp.pubkey);
+    let boot_amount = 100 * FORT;
+    let genesis_ms = DEFAULT_MARANAIA_VESTING_GENESIS_MS;
+    let boot_expires_ms = genesis_ms + 30 * DAY_MS;
+
+    // 1. MONETARY-006 + Grok MONETARY-004 + Mainnet 7-day timelock Addendum:
+    //    Atomic single-batch vesting + DAO deploy + DAO init (with 7-day timelock!) + bootstrap sponsor!
+    let (dao_addr, v_addrs, genesis_roots) = node
+        .install_monetary_policy_genesis_with_bootstrap_sponsor(
+            genesis_ms,
+            VESTING_WASM,
+            GRANTS_DAO_WASM,
+            authority_tag,
+            boot_sponsor_id,
+            boot_amount,
+            5_000_000_000_000,
+            100 * FORT,
+            None,
+            boot_expires_ms,
+        )
+        .await
+        .expect("Mainnet 4134 atomic DAO genesis + 7-day timelock init must succeed");
+    assert_eq!(dao_addr, dao_expected);
+    assert_eq!(provider.state_roots().unwrap(), genesis_roots);
+
+    // Verify initialized SupplySnapshot + SupplyStateExt survive atomic commit!
+    let snap0 = node.supply_snapshot();
+    let ext0 = provider.get_supply_ext().unwrap();
+    assert_eq!(snap0.genesis_initial_minted, 0);
+    assert_eq!(snap0.sponsored_transactions_emitted, boot_amount);
+    assert_eq!(snap0.total_emitted, boot_amount);
+    assert_eq!(snap0.issued_net_of_burns, boot_amount);
+    assert_eq!(ext0.unspent_sponsor_budgets, boot_amount);
+    assert_eq!(ext0.testnet_genesis_liquid, 0);
+    snap0
+        .verify_invariants_for_chain_with_ext(MAINNET_CHAIN_ID, &ext0)
+        .expect("Mainnet 4134 genesis SupplySnapshot + SupplyStateExt invariants must hold");
+
+    // 2. MONETARY-006: Liquid genesis minting MUST fail closed on Mainnet 4134!
+    assert!(
+        node.mint_genesis_shielded_note_deterministic(
+            &caller_wallet.payment_address(),
+            1 * FORT,
+            b"forbidden-mainnet-mint",
+            &[0x44; 32],
+            [0x55; 32],
+        )
+        .is_err(),
+        "MONETARY-006: Mainnet 4134 must reject liquid genesis minting"
+    );
+
+    // 3. Execute a real Block-1 sponsored tx on Mainnet 4134 calling permissionless `release()` on
+    //    Pool 1 Ecosystem Vesting (`v_addrs[1]`) -> credits DAO custody + burns exact sponsor fee!
+    let block1_ts = genesis_ms + 1_000;
+    let release_sel = vec![0x21, 0xad, 0x03, 0x09];
+    let mut body = TxBody {
+        chain_id: MAINNET_CHAIN_ID,
+        gas_limit: 2_000_000,
+        gas_price: 1,
+        read_set: vec![],
+        write_set: vec![],
+        kind: TxKind::Shielded(ShieldedTxBody {
+            anchor_root: [0; 32],
+            nullifiers: vec![],
+            output_commitments: vec![],
+            encrypted_notes: vec![],
+            attached_value_commitment: [0; 32],
+            disclosed_value: None,
+            has_mode_b_deposit: false,
+            fee: 0,
+            caller_tag: [0; 32],
+            target_contract: Some(v_addrs[1]),
+            deploy_salt: None,
+            payload: release_sel,
+            fee_sponsor: None,
+        }),
+    };
+    let digest = body.unsigned_sponsored_body_digest().unwrap();
+    let auth = FeeSponsorAuth::sign(
+        MAINNET_CHAIN_ID,
+        node.genesis_hash(),
+        boot_sponsor_id,
+        0,
+        5_000_000_000_000,
+        20,
+        Some(v_addrs[1]),
+        &digest,
+        &boot_sponsor_kp,
+    )
+    .unwrap();
+    if let TxKind::Shielded(ref mut s) = body.kind {
+        s.fee_sponsor = Some(auth);
+    }
+    node.submit_tx(TxEnvelope {
+        body,
+        witness: TxWitness::Shielded(ShieldedProof {
+            version: 3,
+            stark_proof: vec![],
+        }),
+    })
+    .expect("Mainnet 4134 Block-1 bootstrap sponsored tx must pass mempool admission");
+
+    let staged = node
+        .build_block_proposal(0, block1_ts, None, vec![])
+        .await
+        .expect("Mainnet 4134 Block-1 proposal build must succeed");
+    assert_eq!(staged.block.receipts.len(), 1);
+    let rcpt = &staged.block.receipts[0];
+    assert!(
+        rcpt.success,
+        "Mainnet 4134 Block-1 sponsored release() reverted: {rcpt:?}"
+    );
+    assert!(rcpt.base_fee_burned > 0);
+
+    let vote = BftVote::sign(
+        MAINNET_CHAIN_ID,
+        node.genesis_hash(),
+        staged.block.header.protocol_version,
+        1,
+        0,
+        BftVoteType::Commit,
+        staged.block.header.block_hash(),
+        staged.block.header.timestamp_ms,
+        staged.roots,
+        staged.manifest_hash,
+        None,
+        &val_kp,
+    )
+    .unwrap();
+    let expected_state_root = staged.block.header.state_root;
+    let fee1 = rcpt.base_fee_burned;
+    node.commit_finalized_block(staged, QuorumCertificate::from_votes(&[vote]).unwrap())
+        .await
+        .expect("Mainnet 4134 Block-1 commit must succeed");
+
+    // Verify STORAGE-002 exact post-commit state_root parity + Mainnet FIP-104 + SupplyStateExt conservation!
+    assert_eq!(
+        provider.state_roots().unwrap().state_root,
+        expected_state_root,
+        "STORAGE-002: Mainnet 4134 Block-1 committed state_root must match header.state_root"
+    );
+    let snap1 = node.supply_snapshot();
+    let ext1 = provider.get_supply_ext().unwrap();
+    assert_eq!(ext1.unspent_sponsor_budgets, boot_amount - fee1);
+    assert!(snap1.ecosystem_grants_emitted >= 1_500_000 * FORT);
+    assert!(snap1.total_contract_custody >= 1_500_000 * FORT);
+    snap1
+        .verify_invariants_for_chain_with_ext(MAINNET_CHAIN_ID, &ext1)
+        .expect("Mainnet 4134 Block-1 SupplySnapshot + SupplyStateExt invariants must hold");
 }

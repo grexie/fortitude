@@ -9,6 +9,7 @@ Deploy the Fortitude v0.8.0 (Protocol V13) 4-Hour Global Ephemeral Chaos & Adver
   - Hard defense-in-depth automatic teardown at 4h (bot teardown + on-instance 4h15m self-poweroff -> terminate)
 """
 
+import argparse
 import concurrent.futures
 import datetime
 import json
@@ -19,7 +20,10 @@ import sys
 import tempfile
 import time
 
-IMAGE = os.environ.get("CHAOS_IMAGE", "ghcr.io/grexie/fortitude:v0.8.0")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_metrics as bm
+
+IMAGE = os.environ.get("CHAOS_IMAGE", "ghcr.io/grexie/fortitude:v0.8.7")
 S3_BUCKET = os.environ.get("CHAOS_S3_BUCKET", "testnet-maranaia")
 S3_PREFIX = os.environ.get("CHAOS_S3_PREFIX", "chaos-4h-logs")
 CHAIN_ID = int(os.environ.get("CHAOS_CHAIN_ID", "431401"))
@@ -100,7 +104,7 @@ def derive_validator_address(seed_hex: str) -> str:
         return addr
 
 
-def ensure_region_infra(region: str, run_id: str):
+def ensure_region_infra(region: str, run_id: str, ingress_cidr: str):
     """Discover ARM64 Ubuntu 24.04 AMI, default VPC/subnet, and create tagged chaos Security Group."""
     ami = aws([
         "ssm", "get-parameter",
@@ -139,13 +143,14 @@ def ensure_region_infra(region: str, run_id: str):
         "--query", "GroupId", "--output", "text",
     ], region=region)
 
-    # Allow RPC (8545), P2P (9665), metrics (9100) ingress
+    # BENCH-003: Default ephemeral SG ingress (RPC 8545, P2P 9665, metrics 9100) to the
+    # orchestrator's public /32 CIDR (only widening to 0.0.0.0/0 with explicit --allow-world-cidr).
     aws([
         "ec2", "authorize-security-group-ingress", "--group-id", sg_id,
         "--ip-permissions", json.dumps([
-            {"IpProtocol": "tcp", "FromPort": 8545, "ToPort": 8545, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
-            {"IpProtocol": "tcp", "FromPort": 9665, "ToPort": 9665, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
-            {"IpProtocol": "tcp", "FromPort": 9100, "ToPort": 9100, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+            {"IpProtocol": "tcp", "FromPort": 8545, "ToPort": 8545, "IpRanges": [{"CidrIp": ingress_cidr}]},
+            {"IpProtocol": "tcp", "FromPort": 9665, "ToPort": 9665, "IpRanges": [{"CidrIp": ingress_cidr}]},
+            {"IpProtocol": "tcp", "FromPort": 9100, "ToPort": 9100, "IpRanges": [{"CidrIp": ingress_cidr}]},
         ]),
     ], region=region)
 
@@ -374,9 +379,23 @@ def wait_public_ip(region, iid):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Fortitude 4h Global Ephemeral Chaos Testnet Deployer")
+    ap.add_argument("--ingress-cidr", default=None, help="Explicit SG ingress CIDR (default: orchestrator public /32)")
+    ap.add_argument(
+        "--allow-world-cidr",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in to widen ephemeral EC2 SG ingress to 0.0.0.0/0 (BENCH-003).",
+    )
+    args = ap.parse_args()
+
+    ingress_cidr = bm.resolve_ingress_cidr(
+        allow_world_cidr=args.allow_world_cidr,
+        explicit_cidr=args.ingress_cidr,
+    )
     run_id = os.environ.get("CHAOS_RUN_ID", datetime.datetime.utcnow().strftime("run-%Y%m%dT%H%M%SZ"))
     bulk_seed_hex = os.environ.get("CHAOS_BULK_SEED_HEX", secrets.token_hex(32))
-    print(f"=== Fortitude v0.8.0 4h Global Chaos Deployment: {run_id} ===")
+    print(f"=== Fortitude v0.8.7 4h Global Chaos Deployment: {run_id} (ingress={ingress_cidr}) ===")
     print(f"Chain ID: {CHAIN_ID} | Bulk Accounts: {BULK_ACCOUNTS} x 10 FORT | Image: {IMAGE}")
 
     # 1. Generate 3 deterministic root validator seeds & derive fort1... addresses
@@ -389,7 +408,7 @@ def main():
     all_regions = [ROOT_REGION] + GLOBAL_REGIONS
     region_infra = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=11) as ex:
-        futs = {ex.submit(ensure_region_infra, r, run_id): r for r in all_regions}
+        futs = {ex.submit(ensure_region_infra, r, run_id, ingress_cidr): r for r in all_regions}
         for f in concurrent.futures.as_completed(futs):
             r = futs[f]
             try:

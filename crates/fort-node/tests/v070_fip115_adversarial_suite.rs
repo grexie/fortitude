@@ -813,7 +813,11 @@ async fn fip115_gate_8_live_v11_stark_block_sealed_payout_fip104_sqlite_and_snap
     assert_eq!(snap.total_contract_custody, 6 * MIN_BUCKET_AMOUNT);
     snap.verify_invariants_for_chain(node.chain_id()).unwrap();
     let blk1 = node.get_block(1).unwrap();
-    assert_eq!(blk1.header.supply_root, Some(snap.supply_root()));
+    let supply_ext1 = provider.get_supply_ext().unwrap();
+    assert_eq!(
+        blk1.header.supply_root,
+        Some(fort_state::SupplyState::from(snap).supply_root_with_ext(&supply_ext1))
+    );
 
     // 3. Verify SQLite persistence across reopen AND FullStateSnapshot (`FORTSS01`) export/import!
     let expected_roots = provider.state_roots().unwrap();

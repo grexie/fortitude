@@ -9,6 +9,13 @@ description = "Post-quantum KoalaBear + Poseidon2-16 FRI ZK-STARK shielded prove
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = []
+# STORAGE-001: legacy insecure star-graph Winterfell PoRep & 2-layer 1D FTSEAL02 are
+# disabled by default (fail closed) and only compile-unlocked for historical archaeology.
+legacy-winterfell-porep = []
+legacy-ftseal02 = []
+
 [dependencies]
 anyhow = { workspace = true }
 p3-air = { workspace = true }
@@ -42,3 +49,6 @@ p3-maybe-rayon = { workspace = true, features = ["parallel"] }
 p3-poseidon2-circuit-air = { workspace = true }
 p3-recursion = { workspace = true }
 rayon = { workspace = true }
+
+[dev-dependencies]
+p3-security = "=0.9.0-rc.2"

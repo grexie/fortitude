@@ -41,6 +41,8 @@ pub(super) struct Guard {
     chain: u64,
     slots: Semaphore,
     tls: TlsConnector,
+    /// Optional authenticated GitHub API token (`NETWORK-016`: raises quota from 48/hr to 4,000/hr).
+    github_token: Option<String>,
 }
 pub(super) struct Permit {
     account: [u8; 32],
@@ -257,18 +259,31 @@ impl Guard {
             db.execute_batch("COMMIT")?;
         }
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        // `PQ-006`: enforce TLS 1.3 strictly prioritizing hybrid post-quantum `X25519MLKEM768` #1.
+        let mut pq_provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        let mut ordered_kx = Vec::with_capacity(pq_provider.kx_groups.len() + 1);
+        ordered_kx.push(tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+        for grp in pq_provider.kx_groups {
+            if grp.name() != tokio_rustls::rustls::NamedGroup::X25519MLKEM768 {
+                ordered_kx.push(grp);
+            }
+        }
+        pq_provider.kx_groups = ordered_kx;
+        let config = ClientConfig::builder_with_provider(Arc::new(pq_provider))
+            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let github_token = std::env::var("FORT_FAUCET_GITHUB_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             key,
             chain,
             slots: Semaphore::new(4),
             tls: Arc::new(config).into(),
+            github_token,
         })
     }
     fn binding(&self, r: &Recipient, nonce: &[u8]) -> Hmac256 {
@@ -315,12 +330,15 @@ impl Guard {
         let stream = TcpStream::connect((HOST, 443)).await?;
         let stream = self.tls.connect(HOST.try_into()?, stream).await?;
         let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        let request = http::Request::get(format!("/gists/{id}"))
+        let mut req_builder = http::Request::get(format!("/gists/{id}"))
             .header("Host", HOST)
             .header("User-Agent", "Fortitude-Testnet-Faucet")
             .header("Accept", "application/vnd.github+json")
-            .header("Connection", "close")
-            .body(Empty::<Bytes>::new())?;
+            .header("Connection", "close");
+        if let Some(ref tok) = self.github_token {
+            req_builder = req_builder.header("Authorization", format!("Bearer {tok}"));
+        }
+        let request = req_builder.body(Empty::<Bytes>::new())?;
         // Poll the connection in this future so a deadline also cancels socket IO.
         let response = async {
             let res = tx.send_request(request).await?;
@@ -377,6 +395,7 @@ impl Guard {
         m.update(client.as_bytes());
         let client: [u8; 32] = m.finalize().into_bytes().into();
         let db = Arc::clone(&self.db);
+        let authenticated = self.github_token.is_some();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut db = db.lock().map_err(|_| anyhow!("faucet store unavailable"))?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -391,14 +410,19 @@ impl Guard {
             {
                 return Err(Invalid(INVALID).into());
             }
-            Self::admit_lookup(&tx, &client, i64::try_from(current)?)?;
+            Self::admit_lookup(&tx, &client, i64::try_from(current)?, authenticated)?;
             tx.commit()?;
             Ok(())
         })
         .await?
     }
 
-    fn admit_lookup(tx: &rusqlite::Transaction<'_>, client: &[u8; 32], at: i64) -> Result<()> {
+    fn admit_lookup(
+        tx: &rusqlite::Transaction<'_>,
+        client: &[u8; 32],
+        at: i64,
+        authenticated_github: bool,
+    ) -> Result<()> {
         tx.execute("DELETE FROM lookups WHERE at<=?", [at.saturating_sub(3600)])?;
         let (count, oldest, newest): (i64, i64, i64) = tx.query_row(
             "SELECT count(*),coalesce(min(at),0),coalesce(max(at),0) FROM lookups WHERE client=?",
@@ -410,14 +434,18 @@ impl Guard {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        // `NETWORK-016`: tighten per-IP rate limits (4/hr unauthenticated, 6/hr authenticated)
+        // and expand global cap to 4,000/hr when `FORT_FAUCET_GITHUB_TOKEN` is configured.
+        let per_ip_cap = if authenticated_github { 6 } else { 4 };
+        let global_cap = if authenticated_github { 4_000 } else { 48 };
         let mut retry = 0i64;
         if count > 0 {
             retry = newest.saturating_add(30).saturating_sub(at);
         }
-        if count >= 6 {
+        if count >= per_ip_cap {
             retry = retry.max(oldest.saturating_add(3600).saturating_sub(at));
         }
-        if total >= 48 {
+        if total >= global_cap {
             retry = retry.max(first.saturating_add(3600).saturating_sub(at));
         }
         if retry > 0 {
@@ -437,8 +465,9 @@ impl Guard {
         token: &str,
         link: &str,
     ) -> Result<Permit> {
-        let (raw, expires) = self.check(r, token, now()?)?;
+        // `NETWORK-016`: validate gist URL & hex ID syntax BEFORE checking or reserving GitHub lookup quota!
         let (name, id) = gist_path(link)?;
+        let (raw, expires) = self.check(r, token, now()?)?;
         let _slot = self.slots.try_acquire().map_err(|_| Cooldown(3))?;
         self.reserve_lookup(client, Sha256::digest(raw).into(), expires)
             .await?;
@@ -748,7 +777,7 @@ mod tests {
         let mut db = g.db.lock().unwrap();
         let mut charge = |client, at| -> Result<()> {
             let tx = db.transaction()?;
-            Guard::admit_lookup(&tx, &[client; 32], at)?;
+            Guard::admit_lookup(&tx, &[client; 32], at, false)?;
             tx.commit()?;
             Ok(())
         };
@@ -757,18 +786,20 @@ mod tests {
             charge(0, 5029).unwrap_err().downcast_ref(),
             Some(Cooldown(1))
         ));
-        for i in 1..6 {
+        // `NETWORK-016`: unauthenticated per-IP cap is 4/hr (initial + 3 more).
+        for i in 1..4 {
             charge(0, 5000 + i * 30).unwrap();
         }
         assert!(matches!(
             charge(0, 5200).unwrap_err().downcast_ref(),
             Some(Cooldown(3400))
         ));
-        for i in 1..=42 {
+        // Global unauthenticated cap is 48/hr (4 already recorded + 44 distinct clients).
+        for i in 1..=44 {
             charge(i, 5200).unwrap();
         }
         assert!(matches!(
-            charge(43, 5201).unwrap_err().downcast_ref(),
+            charge(45, 5201).unwrap_err().downcast_ref(),
             Some(Cooldown(3399))
         ));
         charge(0, 8600).unwrap();

@@ -4,12 +4,12 @@
 //! replay can never instantiate custody-importing bytecode.
 
 use crate::proxy::{is_immutable_vesting_contract, MAX_DELEGATE_DEPTH, MAX_DELEGATE_PAYLOAD_BYTES};
-use crate::{ContractCallState, MAX_RETURN_DATA_BYTES};
+use crate::{map_nested_vm_err, ContractCallState, HostTrapCode, HostTrapError, StorageIoError, MAX_RETURN_DATA_BYTES};
 use fort_crypto::{
     compute_note_commitment, sha3_256, try_koala_compute_custody_note_commitment_bytes,
-    verify_custody_transform, Address, CustodyTransformPublic, EncryptedNote,
-    ShieldedPaymentAddress, KOALABEAR_MODULUS, MAX_CUSTODY_TRANSFORM_PROOF_BYTES,
-    NATIVE_FORT_ASSET_ID,
+    validate_stealth_pk_hash_distinct_from_spend_pk, verify_custody_transform, Address,
+    CustodyTransformPublic, EncryptedNote, ShieldedPaymentAddress, KOALABEAR_MODULUS,
+    MAX_CUSTODY_TRANSFORM_PROOF_BYTES, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{
     BucketState, CustodyNoteRecord, RebalanceOp, TxOverlay, FUEL_CUSTODY_MUTATE,
@@ -105,9 +105,16 @@ pub struct WitRebalanceOp {
     pub new_acceptance_expiry: Option<u64>,
 }
 
+/// Caller-sealed `FIP-115` Mode A note envelope (`PQ-005`).
+///
+/// **CRITICAL (`PQ-005`):** The WIT field named `spend-pk` MUST carry the derived one-time
+/// `stealth_pk_hash = P2Sponge(DOM_STEALTH_PK, [recipient_spend_pk, stealth_tweak])`, NEVER the
+/// recipient's raw static `spend_pk` (passing raw `spend_pk` produces an unspendable note that
+/// fails `EncryptedNote::try_open` and `FortV05KoalaAir`!).
 #[derive(Debug, Clone, ComponentType, Lift, Lower)]
 #[component(record)]
 pub struct WitSealedNoteEnvelope {
+    /// Derived 32-byte `stealth_pk_hash` (named `spend-pk` in WIT `v0.1.0` for ABI stability; see `PQ-005`).
     #[component(name = "spend-pk")]
     pub spend_pk: Vec<u8>,
     #[component(name = "blinding")]
@@ -116,6 +123,16 @@ pub struct WitSealedNoteEnvelope {
     pub kem_ciphertext: Vec<u8>,
     #[component(name = "aead-ciphertext")]
     pub aead_ciphertext: Vec<u8>,
+}
+
+/// Defense-in-depth `PQ-005` guard ensuring a sealed note's `stealth_pk_hash` is distinct from
+/// a known raw recipient `spend_pk` (which would otherwise permanently burn funds).
+pub fn verify_sealed_envelope_stealth_distinct(
+    stealth_pk_hash: &[u8; 32],
+    recipient_spend_pk: &[u8; 32],
+) -> Result<(), String> {
+    validate_stealth_pk_hash_distinct_from_spend_pk(stealth_pk_hash, recipient_spend_pk)
+        .map_err(|e| e.to_string())
 }
 
 fn parse_bytes32(raw: &[u8], label: &str) -> Result<[u8; 32], String> {
@@ -231,6 +248,8 @@ fn build_deterministic_push_note(
         blinding,
     )
     .map_err(|e| format!("invalid recipient viewing_ek: {e}"))?;
+    validate_stealth_pk_hash_distinct_from_spend_pk(&note.stealth_pk_hash, &spend_pk)
+        .map_err(|e| e.to_string())?;
     Ok((note.commitment(), enc))
 }
 
@@ -906,9 +925,37 @@ pub struct WitCustodyNoteInfo {
     pub created_height: u64,
 }
 
-/// Deterministic context hash binding a Mode B `CustodyTransformAir` (`FTCSTY01`) proof to the
-/// contract address, inputs, outputs, encrypted user envelopes, and burn amount (without `tx_hash`,
-/// so wallets can generate the proof off-chain before signing/submitting the transaction).
+/// Deterministic `ZK-005` v2 context hash binding `(chain_id, genesis_hash)` into Mode B
+/// `CustodyTransformAir` (`FTCSTY01`) proofs under `b"fort:fip115:modeb:ctx:v2:"` (Protocol V15+).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_custody_transform_context_hash_v2(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    contract: &Address,
+    in_cms: &[[u8; 32]],
+    consume_attached: bool,
+    out_val_cms: &[[u8; 32]],
+    out_user_notes: &[([u8; 32], EncryptedNote)],
+    burn_amount: u128,
+) -> Result<[u8; 32], String> {
+    let refs: Vec<([u8; 32], &EncryptedNote)> = out_user_notes
+        .iter()
+        .map(|(cm, enc)| (*cm, enc))
+        .collect();
+    fort_crypto::compute_custody_transform_context_hash_v2(
+        chain_id,
+        genesis_hash,
+        contract,
+        in_cms,
+        consume_attached,
+        out_val_cms,
+        &refs,
+        burn_amount,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Legacy V13–V14 deterministic context hash (preserved for historical replay prior to V15).
 pub fn compute_custody_transform_context_hash(
     contract: &Address,
     in_cms: &[[u8; 32]],
@@ -1137,11 +1184,16 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 }
             };
 
-            let (contract, block_height, att_val_cm) = {
+            let (contract, block_height, att_val_cm, v15_features, chain_id, genesis_hash) = {
                 let st = store
                     .data()
                     .get_extension::<ContractCallState>()
-                    .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                    .ok_or_else(|| {
+                        wasmtime::Error::new(HostTrapError::new(
+                            HostTrapCode::HostError,
+                            "missing ContractCallState",
+                        ))
+                    })?;
                 if st.overlay.is_read_only() {
                     return Ok((Err(
                         "static-call: transform-custody-notes forbidden in read-only context"
@@ -1159,10 +1211,27 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     return Ok((Err("duplicate input CustodyNote commitment".to_string()),));
                 }
                 for cm in &in_cms {
-                    if st.overlay.has_spent_custody_note(cm).unwrap_or(true) {
+                    if st
+                        .overlay
+                        .has_spent_custody_note(cm)
+                        .map_err(|e| {
+                            wasmtime::Error::new(StorageIoError(format!(
+                                "spent custody note lookup failed: {e}"
+                            )))
+                        })?
+                    {
                         return Ok((Err("input CustodyNote already spent".to_string()),));
                     }
-                    if st.overlay.get_custody_note(cm).ok().flatten().is_none() {
+                    if st
+                        .overlay
+                        .get_custody_note(cm)
+                        .map_err(|e| {
+                            wasmtime::Error::new(StorageIoError(format!(
+                                "custody note lookup failed: {e}"
+                            )))
+                        })?
+                        .is_none()
+                    {
                         return Ok((Err("input CustodyNote not found".to_string()),));
                     }
                 }
@@ -1182,17 +1251,40 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 } else {
                     None
                 };
-                (st.overlay.contract(), st.ctx.block_height, att)
+                (
+                    st.overlay.contract(),
+                    st.ctx.block_height,
+                    att,
+                    st.v15_features,
+                    st.chain_id,
+                    st.genesis_hash,
+                )
             };
 
-            let ctx_hash = compute_custody_transform_context_hash(
-                &contract,
-                &in_cms,
-                consume_attached,
-                &out_val_cms,
-                &out_user_notes,
-                burn_amount,
-            );
+            let ctx_hash = if v15_features {
+                match compute_custody_transform_context_hash_v2(
+                    chain_id,
+                    &genesis_hash,
+                    &contract,
+                    &in_cms,
+                    consume_attached,
+                    &out_val_cms,
+                    &out_user_notes,
+                    burn_amount,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => return Ok((Err(e),)),
+                }
+            } else {
+                compute_custody_transform_context_hash(
+                    &contract,
+                    &in_cms,
+                    consume_attached,
+                    &out_val_cms,
+                    &out_user_notes,
+                    burn_amount,
+                )
+            };
             let pub_in = match CustodyTransformPublic::from_host_bytes(
                 contract.as_bytes(),
                 &in_cms,
@@ -1334,8 +1426,11 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     if st
                         .overlay
                         .get_extra_storage(&sys_addr, &sys_key)
-                        .ok()
-                        .flatten()
+                        .map_err(|e| {
+                            wasmtime::Error::new(StorageIoError(format!(
+                                "pending init lookup failed: {e}"
+                            )))
+                        })?
                         .is_some()
                     {
                         return Ok((Err(
@@ -1343,18 +1438,20 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                                 .to_string(),
                         ),));
                     }
-                    let acct = match st.overlay.get_account_with_overlay(&target_addr) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            return Ok((Err(format!("target account lookup failed: {e}")),))
-                        }
-                    };
+                    let acct = st
+                        .overlay
+                        .get_account_with_overlay(&target_addr)
+                        .map_err(|e| wasmtime::Error::new(StorageIoError(e.to_string())))?;
                     let Some(code_hash) = acct.code_hash else {
                         return Ok((Err(
                             "forward-custody-note target has no deployed code".to_string(),
                         ),));
                     };
-                    let Some(code) = st.overlay.snapshot().get_code(&code_hash).ok().flatten()
+                    let Some(code) = st
+                        .overlay
+                        .snapshot()
+                        .get_code(&code_hash)
+                        .map_err(|e| wasmtime::Error::new(StorageIoError(e.to_string())))?
                     else {
                         return Ok((Err(
                             "forward-custody-note target code bytes missing".to_string(),
@@ -1378,7 +1475,12 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     let st = store
                         .data_mut()
                         .get_extension_mut::<ContractCallState>()
-                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                        .ok_or_else(|| {
+                            wasmtime::Error::new(HostTrapError::new(
+                                HostTrapCode::HostError,
+                                "missing ContractCallState",
+                            ))
+                        })?;
                     std::mem::replace(
                         &mut st.overlay,
                         TxOverlay::new(ctx.contract_address, dummy_snap),
@@ -1387,6 +1489,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                 let journal_cp = store.data().get_extension::<crate::slots::Journal>().cloned();
                 let parent_journal = journal_cp.clone();
                 let remaining_fuel = store.get_fuel().unwrap_or(0);
+                let child_gas = crate::host::eip150_child_fuel(remaining_fuel, None);
 
                 let child_ctx = crate::ChainCallContext {
                     block_height: ctx.block_height,
@@ -1405,7 +1508,7 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                         &target_component,
                         child_ctx,
                         payload,
-                        remaining_fuel,
+                        child_gas,
                         parent_overlay,
                         parent_journal,
                         depth + 1,
@@ -1414,30 +1517,36 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                         false,
                     )
                     .await
-                    .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+                    .map_err(map_nested_vm_err)?;
 
+                // `[FORLICA-017]` Charge host copy fuel for full unclamped reason length BEFORE truncating!
                 let ret_bytes_len = match &res {
                     Ok(out) => out.len(),
-                    Err(reason) => reason.len().min(1_024),
+                    Err(reason) => reason.len(),
                 };
-                let succeeded = matches!(res, Ok(ref out) if out.len() <= MAX_RETURN_DATA_BYTES);
-                let final_res = match res {
-                    Ok(out) if out.len() > MAX_RETURN_DATA_BYTES => Err(format!(
-                        "forward-custody-note return data {} exceeds limit {}",
-                        out.len(),
-                        MAX_RETURN_DATA_BYTES
-                    )),
-                    Err(mut reason) => {
-                        if reason.len() > 1_024 {
-                            let mut end = 1_024;
-                            while !reason.is_char_boundary(end) {
-                                end = end.saturating_sub(1);
+                let succeeded =
+                    !child_oof && matches!(res, Ok(ref out) if out.len() <= MAX_RETURN_DATA_BYTES);
+                let final_res = if child_oof {
+                    Err("out of fuel".to_string())
+                } else {
+                    match res {
+                        Ok(out) if out.len() > MAX_RETURN_DATA_BYTES => Err(format!(
+                            "forward-custody-note return data {} exceeds limit {}",
+                            out.len(),
+                            MAX_RETURN_DATA_BYTES
+                        )),
+                        Err(mut reason) => {
+                            if reason.len() > 1_024 {
+                                let mut end = 1_024;
+                                while !reason.is_char_boundary(end) {
+                                    end = end.saturating_sub(1);
+                                }
+                                reason.truncate(end);
                             }
-                            reason.truncate(end);
+                            Err(reason)
                         }
-                        Err(reason)
+                        other => other,
                     }
-                    other => other,
                 };
                 if !succeeded {
                     returned_overlay.rollback(pre_cp);
@@ -1446,7 +1555,12 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     let st = store
                         .data_mut()
                         .get_extension_mut::<ContractCallState>()
-                        .ok_or_else(|| wasmtime::Error::msg("missing ContractCallState"))?;
+                        .ok_or_else(|| {
+                            wasmtime::Error::new(HostTrapError::new(
+                                HostTrapCode::HostError,
+                                "missing ContractCallState",
+                            ))
+                        })?;
                     st.overlay = returned_overlay;
                 }
                 if succeeded {
@@ -1465,14 +1579,14 @@ pub(crate) fn link_custody_notes(linker: &mut Linker<WorkerState>) -> anyhow::Re
                     }
                 }
 
-                if child_oof {
-                    let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
-                    store.data_mut().out_of_fuel = true;
-                    return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
-                }
+                let copy_len = if child_oof {
+                    "out of fuel".len()
+                } else {
+                    ret_bytes_len
+                };
                 consume_host_fuel(
                     &mut store,
-                    child_fuel_used.saturating_add(crate::host::host_copy_fuel(ret_bytes_len)),
+                    child_fuel_used.saturating_add(crate::host::host_copy_fuel(copy_len)),
                 )?;
                 Ok((final_res,))
             })

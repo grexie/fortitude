@@ -148,6 +148,7 @@ contract FRC734 is IFRC734, IFRC165 {
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC734: domain mismatch");
         require(minterComm == minterCommitment, "FRC734: invalid minter");
+        require(tokenIdHash != bytes32(0), "FRC734: zero tokenId");
         require(!mintedTokens[tokenIdHash], "FRC734: duplicate tokenId");
         require(!seenCommitments[outCm], "FRC734: commitment already exists");
         require(

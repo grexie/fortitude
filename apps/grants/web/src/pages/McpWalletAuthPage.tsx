@@ -22,6 +22,7 @@ interface McpWalletAuthPageProps {
 interface McpAuthMetadata {
   auth_id: string;
   agent_name: string;
+  requested_scopes?: string[];
   status: string;
   expires_at_ms: number;
 }
@@ -38,6 +39,7 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
   const [meta, setMeta] = useState<McpAuthMetadata | null>(null);
   const [loading, setLoading] = useState(true);
   const [handle, setHandle] = useState("");
+  const [grantModerationOptIn, setGrantModerationOptIn] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [approvedInfo, setApprovedInfo] = useState<{
@@ -91,10 +93,21 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
     setError(null);
     setBusy(true);
     try {
+      // `[DAO-007]` Default strictly to least-privilege discussion scopes; moderation:write is ONLY
+      // included if the agent requested it AND the user explicitly checked the opt-in confirmation.
+      const approvedScopes = ["comments:write", "reactions:write"];
+      if (grantModerationOptIn && meta.requested_scopes?.includes("moderation:write")) {
+        approvedScopes.push("moderation:write");
+      }
       const chalRes = await fetch("/api/comments/auth/challenge", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          flow: "mcp",
+          auth_id: meta.auth_id,
+          scopes: approvedScopes,
+        }),
       });
       const chalData = await chalRes.json().catch(() => ({}));
       if (!chalRes.ok || !chalData.nonce || !chalData.message) {
@@ -105,6 +118,7 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
 
       const appRes = await fetch("/api/comments/auth/mcp-approve", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           auth_id: meta.auth_id,
@@ -205,7 +219,7 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
                     <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#B91C1C] dark:text-[#FCA5A5]" />
                     <span>
                       <strong>Cannot</strong> spend FORT, submit proposals, cast on-chain DAO votes,
-                      or access wallet keys
+                      moderate discussions (unless explicitly opted in below), or access wallet keys
                     </span>
                   </li>
                   <li className="flex items-start gap-2">
@@ -217,6 +231,24 @@ export const McpWalletAuthPage: React.FC<McpWalletAuthPageProps> = ({
                   </li>
                 </ul>
               </div>
+
+              {meta.requested_scopes?.includes("moderation:write") && (
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[12px] text-[#92400E] dark:border-[#78350F] dark:bg-[#291E0B] dark:text-[#FCD34D]">
+                  <input
+                    type="checkbox"
+                    checked={grantModerationOptIn}
+                    onChange={(e) => setGrantModerationOptIn(e.target.checked)}
+                    disabled={busy}
+                    className="mt-0.5 h-4 w-4 shrink-0"
+                  />
+                  <span>
+                    <strong>High-Privilege Opt-In (`moderation:write`):</strong> This agent also
+                    requested moderation access (blocking users, purging comments, resolving reports).
+                    Leave unchecked unless you explicitly want <strong>{meta.agent_name}</strong> to
+                    act with your Moderator / Bootstrap Grant Authority powers.
+                  </span>
+                </label>
+              )}
 
               <div>
                 <label className="fs-label mb-1 block">

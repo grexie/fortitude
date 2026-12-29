@@ -13,10 +13,12 @@ use winterfell::{
 };
 
 pub fn storage_seal_proof_options() -> ProofOptions {
+    // STORAGE-007: Raised from (28 queries, blowup 8, grinding 8 -> ~50-bit Johnson)
+    // to (52 queries, blowup 16, grinding 16 -> 120-bit Johnson / 224-bit conjectured FRI soundness).
     ProofOptions::new(
-        28, // num_queries
-        8,  // blowup_factor (degree-3 carry transition)
-        8,  // grinding_factor
+        52, // num_queries
+        16, // blowup_factor (degree-3 carry transition, rate 1/16)
+        16, // grinding_factor
         FieldExtension::Quadratic,
         4,  // fri_folding_factor
         31, // fri_max_remainder_degree

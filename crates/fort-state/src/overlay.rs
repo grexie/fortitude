@@ -3,7 +3,9 @@ use crate::custody::{
     CustodyNoteRecord, RebalanceOp, ReservedBucket, MAX_BUCKETS_PER_CONTRACT, MAX_EXTENSION_WINDOW,
     MAX_REBALANCE_OPS, MIN_BUCKET_AMOUNT,
 };
-use crate::provider::{StateProvider, StateWriteBatch};
+use crate::provider::{
+    FeeSponsorBudget, SponsorBudget, SponsorBudgetMeta, StateProvider, StateWriteBatch,
+};
 use crate::trie::Account;
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{Address, EncryptedNote};
@@ -15,6 +17,7 @@ pub struct BlockOverlay {
     base: Arc<dyn StateProvider>,
     pending: StateWriteBatch,
     pending_nullifiers: BTreeSet<[u8; 32]>,
+    pending_note_commitments: BTreeSet<[u8; 32]>,
 }
 
 impl BlockOverlay {
@@ -23,6 +26,7 @@ impl BlockOverlay {
             base,
             pending: StateWriteBatch::default(),
             pending_nullifiers: BTreeSet::new(),
+            pending_note_commitments: BTreeSet::new(),
         }
     }
 
@@ -58,6 +62,13 @@ impl BlockOverlay {
         self.base.has_nullifier(nf)
     }
 
+    pub fn has_note_commitment(&self, commitment: &[u8; 32]) -> Result<bool> {
+        if self.pending_note_commitments.contains(commitment) {
+            return Ok(true);
+        }
+        self.base.has_note_commitment(commitment)
+    }
+
     pub fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
         self.base.is_known_note_root(root)
     }
@@ -65,11 +76,34 @@ impl BlockOverlay {
     pub fn get_sponsor_budget(
         &self,
         sponsor_id: &[u8; 32],
-    ) -> Result<Option<crate::provider::SponsorBudget>> {
+    ) -> Result<Option<SponsorBudget>> {
         if let Some(b) = self.pending.sponsor_updates.get(sponsor_id) {
             return Ok(Some(b.clone()));
         }
         self.base.get_sponsor_budget(sponsor_id)
+    }
+
+    pub fn get_sponsor_budget_meta(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<SponsorBudgetMeta>> {
+        if let Some(m) = self.pending.sponsor_meta_updates.get(sponsor_id) {
+            return Ok(m.clone());
+        }
+        self.base.get_sponsor_budget_meta(sponsor_id)
+    }
+
+    pub fn get_fee_sponsor_budget(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<FeeSponsorBudget>> {
+        let Some(budget) = self.get_sponsor_budget(sponsor_id)? else {
+            return Ok(None);
+        };
+        let meta = self
+            .get_sponsor_budget_meta(sponsor_id)?
+            .unwrap_or_default();
+        Ok(Some(FeeSponsorBudget::from_parts(budget, meta)))
     }
 
     pub fn get_sponsor_epoch(&self, sponsor_id: &[u8; 32]) -> Result<u64> {
@@ -136,11 +170,13 @@ impl BlockOverlay {
                 storage: self.pending.storage.clone(),
                 code: self.pending.code.clone(),
                 sponsors: self.pending.sponsor_updates.clone(),
+                sponsor_meta: self.pending.sponsor_meta_updates.clone(),
                 sponsor_epochs: self.pending.sponsor_epoch_updates.clone(),
                 custody_states: self.pending.custody_updates.clone(),
                 custody_buckets: self.pending.bucket_updates.clone(),
                 custody_notes: self.pending.custody_note_updates.clone(),
                 spent_custody_notes: self.pending.spent_custody_notes.iter().copied().collect(),
+                note_commitments: self.pending_note_commitments.clone(),
             }),
         }
     }
@@ -149,6 +185,9 @@ impl BlockOverlay {
     pub fn apply_tx_batch(&mut self, batch: StateWriteBatch) {
         for nf in &batch.nullifiers {
             self.pending_nullifiers.insert(*nf);
+        }
+        for (cm, _) in &batch.new_notes {
+            self.pending_note_commitments.insert(*cm);
         }
         self.pending.merge(batch);
     }
@@ -169,12 +208,14 @@ struct SnapshotOverlay {
     accounts: BTreeMap<Address, Account>,
     storage: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     code: BTreeMap<[u8; 32], Vec<u8>>,
-    sponsors: BTreeMap<[u8; 32], crate::provider::SponsorBudget>,
+    sponsors: BTreeMap<[u8; 32], SponsorBudget>,
+    sponsor_meta: BTreeMap<[u8; 32], Option<SponsorBudgetMeta>>,
     sponsor_epochs: BTreeMap<[u8; 32], u64>,
     custody_states: BTreeMap<Address, ContractCustodyState>,
     custody_buckets: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
     custody_notes: BTreeMap<(Address, [u8; 32]), Option<CustodyNoteRecord>>,
     spent_custody_notes: BTreeSet<[u8; 32]>,
+    note_commitments: BTreeSet<[u8; 32]>,
 }
 
 /// Immutable read snapshot shared safely (`Send + Sync`) via `Arc` across concurrent pooled
@@ -217,11 +258,41 @@ impl StateSnapshot {
     pub fn get_sponsor_budget(
         &self,
         sponsor_id: &[u8; 32],
-    ) -> Result<Option<crate::provider::SponsorBudget>> {
+    ) -> Result<Option<SponsorBudget>> {
         if let Some(b) = self.overlay.sponsors.get(sponsor_id) {
             return Ok(Some(b.clone()));
         }
         self.base.get_sponsor_budget(sponsor_id)
+    }
+
+    pub fn get_sponsor_budget_meta(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<SponsorBudgetMeta>> {
+        if let Some(m) = self.overlay.sponsor_meta.get(sponsor_id) {
+            return Ok(m.clone());
+        }
+        self.base.get_sponsor_budget_meta(sponsor_id)
+    }
+
+    pub fn get_fee_sponsor_budget(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<FeeSponsorBudget>> {
+        let Some(budget) = self.get_sponsor_budget(sponsor_id)? else {
+            return Ok(None);
+        };
+        let meta = self
+            .get_sponsor_budget_meta(sponsor_id)?
+            .unwrap_or_default();
+        Ok(Some(FeeSponsorBudget::from_parts(budget, meta)))
+    }
+
+    pub fn has_note_commitment(&self, commitment: &[u8; 32]) -> Result<bool> {
+        if self.overlay.note_commitments.contains(commitment) {
+            return Ok(true);
+        }
+        self.base.has_note_commitment(commitment)
     }
 
     pub fn get_sponsor_epoch(&self, sponsor_id: &[u8; 32]) -> Result<u64> {
@@ -403,13 +474,21 @@ pub struct TxOverlay {
     access_scope: AccessScope,
     payout_budget: u128,
     emitted_value_total: u128,
-    /// Legacy non-custody emissions from `root_contract` only (excludes child FIP-115 custody emissions — `[HIGH-03]`).
+    /// Legacy non-custody emissions from `root_contract` only (excludes child FIP-115 custody emissions — `MONETARY-009`).
     legacy_root_emitted_total: u128,
+    /// `FIP-115` Mode A custody/bucket emissions across root and child contracts (disjoint from `legacy_root_emitted_total` — `MONETARY-009`).
+    custody_emitted_total: u128,
     /// Total value forwarded directly from an immutable `FIP-101` vesting contract to a `FIP-116` DAO contract.
     vesting_forwarded_total: u128,
     emit_seq: u32,
     storage_writes: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     emitted_notes: Vec<([u8; 32], EncryptedNote)>,
+    emitted_note_commitments: BTreeSet<[u8; 32]>,
+    // FIP-103 / DAO-001 contract-to-L1 sponsor budget overlay
+    sponsor_updates: BTreeMap<[u8; 32], SponsorBudget>,
+    sponsor_meta_updates: BTreeMap<[u8; 32], Option<SponsorBudgetMeta>>,
+    sponsor_custody_funded: u128,
+    sponsor_custody_reclaimed: u128,
     // FIP-115 host-enforced Mode A custody & bucket overlay (`v0.7.0` V11 + V13 multi-contract)
     attached_value: u128,
     target_exclusive: bool,
@@ -442,10 +521,15 @@ pub struct TxOverlay {
 pub struct TxOverlayCheckpoint {
     emitted_value_total: u128,
     legacy_root_emitted_total: u128,
+    custody_emitted_total: u128,
     vesting_forwarded_total: u128,
     emit_seq: u32,
     storage_writes: BTreeMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     emitted_notes_len: usize,
+    sponsor_updates: BTreeMap<[u8; 32], SponsorBudget>,
+    sponsor_meta_updates: BTreeMap<[u8; 32], Option<SponsorBudgetMeta>>,
+    sponsor_custody_funded: u128,
+    sponsor_custody_reclaimed: u128,
     custody_accepted: bool,
     custody_accepted_amount: u128,
     top_level_custody_accepted_amount: u128,
@@ -463,7 +547,14 @@ pub struct TxOverlayCheckpoint {
 /// Summary returned by `TxOverlay::into_write_batch_with_custody`.
 pub struct TxOverlayCommit {
     pub batch: StateWriteBatch,
+    /// Sum of `legacy_root_emitted_total + custody_emitted_total` (retained for backward compatibility).
     pub emitted_value_total: u128,
+    /// Disjoint legacy non-custody emissions from `root_contract` ONLY (`MONETARY-009`).
+    /// For `FIP-101` vesting contracts, debit `V.balance` strictly by `vesting_forwarded_total + legacy_root_emitted_total`.
+    pub legacy_root_emitted_total: u128,
+    /// Disjoint `FIP-115` Mode A custody/bucket emissions across root and child contracts (`MONETARY-009`).
+    /// Unconditionally included in `FIP-104` `custody_debit` even when the top-level caller is a vesting contract.
+    pub custody_emitted_total: u128,
     /// Total principal forwarded atomically from an immutable `FIP-101` vesting contract into `FIP-115` custody (`FIP-116`).
     pub vesting_forwarded_total: u128,
     pub custody_accepted_amount: u128,
@@ -471,6 +562,10 @@ pub struct TxOverlayCommit {
     pub custody_burned: u128,
     /// Mode B hidden-amount `CustodyNote` burn (added to `total_contract_burned` ONLY — `[CRIT-01]`).
     pub mode_b_custody_burned: u128,
+    /// Total Mode A contract custody debited into L1 `FORT103F` `SponsorBudget`s during this tx (`DAO-001`).
+    pub sponsor_custody_funded: u128,
+    /// Total unspent L1 `FORT103R` `SponsorBudget` balance reclaimed back into contract custody (`DAO-001`).
+    pub sponsor_custody_reclaimed: u128,
     pub custody_final_balance: Option<u128>,
     /// All contracts whose Mode A `custody_balance` was modified in this transaction (`v0.8.0` V13 multi-contract).
     pub custody_final_balances: BTreeMap<Address, u128>,
@@ -496,10 +591,16 @@ impl TxOverlay {
             payout_budget,
             emitted_value_total: 0,
             legacy_root_emitted_total: 0,
+            custody_emitted_total: 0,
             vesting_forwarded_total: 0,
             emit_seq: 0,
             storage_writes: BTreeMap::new(),
             emitted_notes: Vec::new(),
+            emitted_note_commitments: BTreeSet::new(),
+            sponsor_updates: BTreeMap::new(),
+            sponsor_meta_updates: BTreeMap::new(),
+            sponsor_custody_funded: 0,
+            sponsor_custody_reclaimed: 0,
             attached_value: 0,
             target_exclusive,
             fip115_active: false,
@@ -622,7 +723,7 @@ impl TxOverlay {
                 "FIP-101 vesting cross-contract release requires top-level exclusive execution"
             );
             let next_spent = self
-                .emitted_value_total
+                .legacy_root_emitted_total
                 .checked_add(self.vesting_forwarded_total)
                 .and_then(|s| s.checked_add(value))
                 .ok_or_else(|| anyhow::anyhow!("vesting forward value overflow"))?;
@@ -657,10 +758,15 @@ impl TxOverlay {
         TxOverlayCheckpoint {
             emitted_value_total: self.emitted_value_total,
             legacy_root_emitted_total: self.legacy_root_emitted_total,
+            custody_emitted_total: self.custody_emitted_total,
             vesting_forwarded_total: self.vesting_forwarded_total,
             emit_seq: self.emit_seq,
             storage_writes: self.storage_writes.clone(),
             emitted_notes_len: self.emitted_notes.len(),
+            sponsor_updates: self.sponsor_updates.clone(),
+            sponsor_meta_updates: self.sponsor_meta_updates.clone(),
+            sponsor_custody_funded: self.sponsor_custody_funded,
+            sponsor_custody_reclaimed: self.sponsor_custody_reclaimed,
             custody_accepted: self.custody_accepted,
             custody_accepted_amount: self.custody_accepted_amount,
             top_level_custody_accepted_amount: self.top_level_custody_accepted_amount,
@@ -677,14 +783,22 @@ impl TxOverlay {
     }
 
     /// Atomically restores all multi-contract storage writes, `FIP-115` Mode A & Mode B custody/bucket state,
-    /// V12 cloned contracts, and emitted shielded notes to a prior savepoint if a nested frame reverts or traps.
+    /// `FIP-103` sponsor bridge updates, V12 cloned contracts, and emitted shielded notes to a prior savepoint
+    /// if a nested frame reverts or traps.
     pub fn rollback(&mut self, cp: TxOverlayCheckpoint) {
         self.emitted_value_total = cp.emitted_value_total;
         self.legacy_root_emitted_total = cp.legacy_root_emitted_total;
+        self.custody_emitted_total = cp.custody_emitted_total;
         self.vesting_forwarded_total = cp.vesting_forwarded_total;
         self.emit_seq = cp.emit_seq;
         self.storage_writes = cp.storage_writes;
-        self.emitted_notes.truncate(cp.emitted_notes_len);
+        for (cm, _) in self.emitted_notes.drain(cp.emitted_notes_len..) {
+            self.emitted_note_commitments.remove(&cm);
+        }
+        self.sponsor_updates = cp.sponsor_updates;
+        self.sponsor_meta_updates = cp.sponsor_meta_updates;
+        self.sponsor_custody_funded = cp.sponsor_custody_funded;
+        self.sponsor_custody_reclaimed = cp.sponsor_custody_reclaimed;
         self.custody_accepted = cp.custody_accepted;
         self.custody_accepted_amount = cp.custody_accepted_amount;
         self.top_level_custody_accepted_amount = cp.top_level_custody_accepted_amount;
@@ -750,6 +864,9 @@ impl TxOverlay {
             && self.bucket_writes.is_empty()
             && self.custody_note_updates.is_empty()
             && self.spent_custody_notes.is_empty()
+            && self.sponsor_updates.is_empty()
+            && self.sponsor_meta_updates.is_empty()
+            && self.emitted_note_commitments.is_empty()
         {
             return self.snapshot.clone();
         }
@@ -771,6 +888,15 @@ impl TxOverlay {
         }
         for cm in &self.spent_custody_notes {
             ov.spent_custody_notes.insert(*cm);
+        }
+        for (id, b) in &self.sponsor_updates {
+            ov.sponsors.insert(*id, b.clone());
+        }
+        for (id, m) in &self.sponsor_meta_updates {
+            ov.sponsor_meta.insert(*id, m.clone());
+        }
+        for cm in &self.emitted_note_commitments {
+            ov.note_commitments.insert(*cm);
         }
         StateSnapshot {
             base: self.snapshot.base.clone(),
@@ -832,8 +958,10 @@ impl TxOverlay {
         if !self.is_top_level_frame {
             return 0;
         }
-        self.payout_budget
-            .saturating_sub(self.emitted_value_total.saturating_add(self.vesting_forwarded_total))
+        self.payout_budget.saturating_sub(
+            self.legacy_root_emitted_total
+                .saturating_add(self.vesting_forwarded_total),
+        )
     }
 
     pub fn can_emit_value(&self, value: u128) -> bool {
@@ -851,7 +979,7 @@ impl TxOverlay {
         if !self.is_top_level_frame {
             return false;
         }
-        self.emitted_value_total
+        self.legacy_root_emitted_total
             .checked_add(self.vesting_forwarded_total)
             .and_then(|s| s.checked_add(value))
             .is_some_and(|total| total <= self.payout_budget)
@@ -863,6 +991,252 @@ impl TxOverlay {
 
     pub fn emitted_value_total(&self) -> u128 {
         self.emitted_value_total
+    }
+
+    pub fn legacy_root_emitted_total(&self) -> u128 {
+        self.legacy_root_emitted_total
+    }
+
+    pub fn custody_emitted_total(&self) -> u128 {
+        self.custody_emitted_total
+    }
+
+    pub fn sponsor_custody_funded(&self) -> u128 {
+        self.sponsor_custody_funded
+    }
+
+    pub fn sponsor_custody_reclaimed(&self) -> u128 {
+        self.sponsor_custody_reclaimed
+    }
+
+    fn ensure_note_commitment_unique(&self, commitment: &[u8; 32]) -> Result<()> {
+        ensure!(
+            !self.emitted_note_commitments.contains(commitment)
+                && !self.snapshot.has_note_commitment(commitment)?,
+            "MONETARY-005: duplicate shielded note commitment 0x{} rejected",
+            hex::encode(commitment)
+        );
+        Ok(())
+    }
+
+    pub fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
+        if let Some(b) = self.sponsor_updates.get(sponsor_id) {
+            return Ok(Some(b.clone()));
+        }
+        self.snapshot.get_sponsor_budget(sponsor_id)
+    }
+
+    pub fn get_sponsor_budget_meta(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<SponsorBudgetMeta>> {
+        if let Some(m) = self.sponsor_meta_updates.get(sponsor_id) {
+            return Ok(m.clone());
+        }
+        self.snapshot.get_sponsor_budget_meta(sponsor_id)
+    }
+
+    pub fn get_fee_sponsor_budget(
+        &self,
+        sponsor_id: &[u8; 32],
+    ) -> Result<Option<FeeSponsorBudget>> {
+        let Some(budget) = self.get_sponsor_budget(sponsor_id)? else {
+            return Ok(None);
+        };
+        let meta = self
+            .get_sponsor_budget_meta(sponsor_id)?
+            .unwrap_or_default();
+        Ok(Some(FeeSponsorBudget::from_parts(budget, meta)))
+    }
+
+    /// Atomically bridges `amount` from the active contract's `FIP-115` `free_balance` into a
+    /// target-contract-scoped, expiry-enforced, funder-owned L1 `FORT103F` `FeeSponsorBudget` (`DAO-001`).
+    /// Delegates to `fund_sponsor_budget_from_custody_with_pop(..., false)` so `pop_verified` is
+    /// NEVER fabricated without an actual verified ML-DSA-65 Proof-of-Possession (`MONETARY-008`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fund_sponsor_budget_from_custody(
+        &mut self,
+        sponsor_id: [u8; 32],
+        amount: u128,
+        max_fee_per_tx: u128,
+        max_spend_per_epoch: u128,
+        target_contract: Option<Address>,
+        expires_at_ms: u64,
+        block_ms: u64,
+    ) -> Result<FeeSponsorBudget> {
+        self.fund_sponsor_budget_from_custody_with_pop(
+            sponsor_id,
+            amount,
+            max_fee_per_tx,
+            max_spend_per_epoch,
+            target_contract,
+            expires_at_ms,
+            block_ms,
+            false,
+        )
+    }
+
+    /// Atomically bridges `amount` from the active contract's `FIP-115` `free_balance` into a
+    /// target-contract-scoped, expiry-enforced, funder-owned L1 `FORT103F` `FeeSponsorBudget`
+    /// (`DAO-001`, `MONETARY-008`), recording the truthful `pop_verified` attestation result
+    /// (`prev_meta.pop_verified || pop_verified` on top-up, `pop_verified` on creation).
+    /// Preserves 1-for-1 supply conservation: `custody_balance -= amount`, `unspent_sponsor_budgets += amount`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fund_sponsor_budget_from_custody_with_pop(
+        &mut self,
+        sponsor_id: [u8; 32],
+        amount: u128,
+        max_fee_per_tx: u128,
+        max_spend_per_epoch: u128,
+        target_contract: Option<Address>,
+        expires_at_ms: u64,
+        block_ms: u64,
+        pop_verified: bool,
+    ) -> Result<FeeSponsorBudget> {
+        self.ensure_custody_allowed(true)?;
+        ensure!(sponsor_id != [0u8; 32], "sponsor_id cannot be all-zero");
+        ensure!(amount > 0, "sponsor funding amount must be > 0");
+        ensure!(max_fee_per_tx > 0, "max_fee_per_tx must be > 0");
+        ensure!(
+            max_spend_per_epoch >= max_fee_per_tx,
+            "max_spend_per_epoch must be >= max_fee_per_tx"
+        );
+        if expires_at_ms > 0 {
+            ensure!(
+                expires_at_ms > block_ms,
+                "sponsor expires_at_ms ({expires_at_ms}) must be > current block_ms ({block_ms})"
+            );
+        }
+
+        let caller_contract = self.contract;
+        let existing_budget = self.get_sponsor_budget(&sponsor_id)?;
+        let existing_meta = self.get_sponsor_budget_meta(&sponsor_id)?;
+        let (next_budget, next_meta) = match existing_budget {
+            Some(prev) => {
+                let prev_meta = existing_meta.unwrap_or_default();
+                ensure!(
+                    prev_meta.funder_contract == Some(caller_contract),
+                    "DAO-001: sponsor_id already owned by a different funder"
+                );
+                if prev_meta.target_contract.is_some() && target_contract.is_some() {
+                    ensure!(
+                        prev_meta.target_contract == target_contract,
+                        "DAO-001: cannot change target_contract of existing sponsor budget"
+                    );
+                }
+                let next_rem = prev
+                    .remaining_budget
+                    .checked_add(amount)
+                    .ok_or_else(|| anyhow::anyhow!("sponsor remaining_budget overflow"))?;
+                (
+                    SponsorBudget {
+                        sponsor_id,
+                        remaining_budget: next_rem,
+                        max_fee_per_tx,
+                        max_spend_per_epoch,
+                        epoch_spent: prev.epoch_spent,
+                    },
+                    SponsorBudgetMeta {
+                        funder_contract: Some(caller_contract),
+                        admin_tag: prev_meta.admin_tag,
+                        target_contract: target_contract.or(prev_meta.target_contract),
+                        expires_at_ms: if expires_at_ms > 0 {
+                            expires_at_ms
+                        } else {
+                            prev_meta.expires_at_ms
+                        },
+                        pop_verified: prev_meta.pop_verified || pop_verified,
+                    },
+                )
+            }
+            None => (
+                SponsorBudget {
+                    sponsor_id,
+                    remaining_budget: amount,
+                    max_fee_per_tx,
+                    max_spend_per_epoch,
+                    epoch_spent: 0,
+                },
+                SponsorBudgetMeta {
+                    funder_contract: Some(caller_contract),
+                    admin_tag: None,
+                    target_contract,
+                    expires_at_ms,
+                    pop_verified,
+                },
+            ),
+        };
+
+        let cs = self.load_custody_state_mut()?;
+        let free = cs.free_balance()?;
+        ensure!(
+            amount <= free,
+            "insufficient free_balance for FORT103F custody bridge: requested {amount}, free {free}"
+        );
+        cs.custody_balance = cs
+            .custody_balance
+            .checked_sub(amount)
+            .ok_or_else(|| anyhow::anyhow!("custody_balance underflow"))?;
+        self.custody_dirty.insert(caller_contract);
+        self.sponsor_updates.insert(sponsor_id, next_budget.clone());
+        self.sponsor_meta_updates
+            .insert(sponsor_id, Some(next_meta.clone()));
+        self.sponsor_custody_funded = self
+            .sponsor_custody_funded
+            .checked_add(amount)
+            .ok_or_else(|| anyhow::anyhow!("sponsor_custody_funded overflow"))?;
+        Ok(FeeSponsorBudget::from_parts(next_budget, next_meta))
+    }
+
+    /// Atomically reclaims unspent L1 `FORT103R` sponsor balance back into `self.contract`'s
+    /// `FIP-115` `custody_balance` (`DAO-001`). Enforces `funder_contract == Some(self.contract)`,
+    /// matching `target_contract`, and `force_revoke || (expires_at_ms > 0 && block_ms >= expires_at_ms)`.
+    pub fn reclaim_sponsor_budget_to_custody(
+        &mut self,
+        sponsor_id: [u8; 32],
+        target_contract: Address,
+        block_ms: u64,
+        force_revoke: bool,
+    ) -> Result<u128> {
+        self.ensure_custody_allowed(true)?;
+        let caller_contract = self.contract;
+        let mut budget = self
+            .get_sponsor_budget(&sponsor_id)?
+            .ok_or_else(|| anyhow::anyhow!("DAO-001: sponsor budget not found for reclaim"))?;
+        let meta = self
+            .get_sponsor_budget_meta(&sponsor_id)?
+            .ok_or_else(|| anyhow::anyhow!("DAO-001: sponsor budget has no funder metadata"))?;
+        ensure!(
+            meta.funder_contract == Some(caller_contract),
+            "DAO-001: only funder_contract may reclaim sponsor budget via FORT103R"
+        );
+        if let Some(scoped_target) = meta.target_contract {
+            ensure!(
+                scoped_target == target_contract,
+                "DAO-001: FORT103R target_contract mismatch"
+            );
+        }
+        ensure!(
+            force_revoke || (meta.expires_at_ms > 0 && block_ms >= meta.expires_at_ms),
+            "DAO-001: sponsor budget has not yet expired ({block_ms} < {})",
+            meta.expires_at_ms
+        );
+        let reclaimed = budget.remaining_budget;
+        budget.remaining_budget = 0;
+        if reclaimed > 0 {
+            let cs = self.load_custody_state_mut()?;
+            cs.custody_balance = cs
+                .custody_balance
+                .checked_add(reclaimed)
+                .ok_or_else(|| anyhow::anyhow!("custody_balance overflow on FORT103R reclaim"))?;
+            self.custody_dirty.insert(caller_contract);
+            self.sponsor_custody_reclaimed = self
+                .sponsor_custody_reclaimed
+                .checked_add(reclaimed)
+                .ok_or_else(|| anyhow::anyhow!("sponsor_custody_reclaimed overflow"))?;
+        }
+        self.sponsor_updates.insert(sponsor_id, budget);
+        Ok(reclaimed)
     }
 
     fn check_read_allowed(&self, key: &[u8]) -> Result<()> {
@@ -1059,6 +1433,7 @@ impl TxOverlay {
     ) -> Result<()> {
         self.ensure_custody_allowed(true)?;
         ensure!(value > 0, "payout value must be > 0");
+        self.ensure_note_commitment_unique(&commitment)?;
         let cs = self.load_custody_state_mut()?;
         let free = cs.free_balance()?;
         ensure!(
@@ -1073,6 +1448,11 @@ impl TxOverlay {
             .emitted_value_total
             .checked_add(value)
             .ok_or_else(|| anyhow::anyhow!("emitted_value_total overflow"))?;
+        self.custody_emitted_total = self
+            .custody_emitted_total
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_emitted_total overflow"))?;
+        self.emitted_note_commitments.insert(commitment);
         self.emitted_notes.push((commitment, encrypted_note));
         self.custody_dirty.insert(self.contract);
         Ok(())
@@ -1331,6 +1711,7 @@ impl TxOverlay {
             from_encumbered <= value,
             "from_encumbered ({from_encumbered}) cannot exceed payout value ({value})"
         );
+        self.ensure_note_commitment_unique(&commitment)?;
         let mut bucket = self
             .get_bucket(&bucket_id)?
             .ok_or_else(|| anyhow::anyhow!("bucket not found"))?;
@@ -1367,7 +1748,12 @@ impl TxOverlay {
             .emitted_value_total
             .checked_add(value)
             .ok_or_else(|| anyhow::anyhow!("emitted_value_total overflow"))?;
+        self.custody_emitted_total = self
+            .custody_emitted_total
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("custody_emitted_total overflow"))?;
         bucket.validate()?;
+        self.emitted_note_commitments.insert(commitment);
         self.emitted_notes.push((commitment, encrypted_note));
         self.bucket_writes.insert((self.contract, bucket_id), bucket);
         self.custody_dirty.insert(self.contract);
@@ -1734,6 +2120,8 @@ impl TxOverlay {
                     .insert((self.contract, rec.note_cm), Some(rec));
             }
             for (cm, enc) in out_user_notes {
+                self.ensure_note_commitment_unique(&cm)?;
+                self.emitted_note_commitments.insert(cm);
                 self.emitted_notes.push((cm, enc));
             }
             if burn_amount > 0 {
@@ -1779,11 +2167,12 @@ impl TxOverlay {
             self.is_top_level_frame,
             "legacy payout_budget fallback forbidden in nested call-contract frame (CRIT-03)"
         );
-        let next_total = self
-            .emitted_value_total
+        self.ensure_note_commitment_unique(&commitment)?;
+        let next_legacy = self
+            .legacy_root_emitted_total
             .checked_add(value)
-            .ok_or_else(|| anyhow::anyhow!("shielded payout value overflow"))?;
-        let next_combined = next_total
+            .ok_or_else(|| anyhow::anyhow!("legacy_root_emitted_total overflow"))?;
+        let next_combined = next_legacy
             .checked_add(self.vesting_forwarded_total)
             .ok_or_else(|| anyhow::anyhow!("shielded payout combined overflow"))?;
         if next_combined > self.payout_budget {
@@ -1792,17 +2181,18 @@ impl TxOverlay {
                 self.payout_budget
             );
         }
-        self.emitted_value_total = next_total;
-        self.legacy_root_emitted_total = self
-            .legacy_root_emitted_total
+        self.emitted_value_total = self
+            .emitted_value_total
             .checked_add(value)
-            .ok_or_else(|| anyhow::anyhow!("legacy_root_emitted_total overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("shielded payout value overflow"))?;
+        self.legacy_root_emitted_total = next_legacy;
+        self.emitted_note_commitments.insert(commitment);
         self.emitted_notes.push((commitment, encrypted_note));
         Ok(())
     }
 
     /// Converts all buffered multi-contract writes, `FIP-115` Mode A & Mode B custody/bucket updates,
-    /// and emitted shielded notes into a `StateWriteBatch` on success.
+    /// `FIP-103` sponsor bridge updates, and emitted shielded notes into a `StateWriteBatch` on success.
     pub fn into_write_batch_with_custody(self) -> TxOverlayCommit {
         let mut batch = StateWriteBatch::default();
         for (k, v) in self.storage_writes {
@@ -1812,6 +2202,12 @@ impl TxOverlay {
             batch.accounts.insert(addr, acct);
         }
         batch.new_notes = self.emitted_notes;
+        for (id, b) in self.sponsor_updates {
+            batch.sponsor_updates.insert(id, b);
+        }
+        for (id, m) in self.sponsor_meta_updates {
+            batch.sponsor_meta_updates.insert(id, m);
+        }
         let mut custody_final_balances = BTreeMap::new();
         for addr in &self.custody_dirty {
             if let Some(cs) = self.custody_states.get(addr) {
@@ -1832,10 +2228,14 @@ impl TxOverlay {
         TxOverlayCommit {
             batch,
             emitted_value_total: self.emitted_value_total,
+            legacy_root_emitted_total: self.legacy_root_emitted_total,
+            custody_emitted_total: self.custody_emitted_total,
             vesting_forwarded_total: self.vesting_forwarded_total,
             custody_accepted_amount: self.top_level_custody_accepted_amount,
             custody_burned: self.custody_burned,
             mode_b_custody_burned: self.mode_b_custody_burned,
+            sponsor_custody_funded: self.sponsor_custody_funded,
+            sponsor_custody_reclaimed: self.sponsor_custody_reclaimed,
             custody_final_balance,
             custody_final_balances,
         }

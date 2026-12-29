@@ -14,7 +14,8 @@ contract ArchiveRegistry {
     }
 
     function registerSegment(bytes32 segmentKey, bytes32 manifestDigest) external returns (bool) {
-        require(msg.sender == registrar, "ArchiveRegistry: unauthorized registrar");
+        require(msg.sender != tag32(0) && msg.sender == registrar, "ArchiveRegistry: unauthorized registrar");
+        require(segmentKey != bytes32(0), "ArchiveRegistry: zero segment key");
         require(manifestDigest != bytes32(0), "ArchiveRegistry: zero manifest digest");
         require(manifests[segmentKey] == bytes32(0), "ArchiveRegistry: already registered");
         manifests[segmentKey] = manifestDigest;

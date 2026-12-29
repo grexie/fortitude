@@ -1,15 +1,18 @@
 # syntax=docker/dockerfile:1
-# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.4 Operator & Compiler Image (fort + forc)
+# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.7 Operator & Compiler Image (fort + forc)
 # Zero AWS/S3 dependency required (pure-Rust SigV4 built in for optional S3 archival; no awscli).
+# Base images are pinned by immutable multi-arch OCI manifest digest (`NETWORK-014`).
 
-ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm
-ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim
+ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 FROM ${RUST_BUILDER_IMAGE} AS builder
 ARG FORT_GIT_SHA=unknown
+ARG SOLID_WASM_GIT_SHA=unknown
 ARG CARGO_BUILD_JOBS=2
 ARG RUSTFLAGS=""
 ENV FORT_GIT_SHA=${FORT_GIT_SHA}
+ENV SOLID_WASM_GIT_SHA=${SOLID_WASM_GIT_SHA}
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 ENV RUSTFLAGS=${RUSTFLAGS}
 WORKDIR /src
@@ -18,9 +21,16 @@ COPY fort ./fort
 COPY solid-wasm ./solid-wasm
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --manifest-path /src/fort/Cargo.toml --release -p fort-cli -p forc -j "${CARGO_BUILD_JOBS}"
+    cargo build --manifest-path /src/fort/Cargo.toml --release --locked -p fort-cli -p forc -j "${CARGO_BUILD_JOBS}"
 
 FROM ${RUNTIME_BASE_IMAGE}
+ARG FORT_GIT_SHA=unknown
+ARG SOLID_WASM_GIT_SHA=unknown
+LABEL org.opencontainers.image.title="Fortitude Node & Forlica Compiler" \
+      org.opencontainers.image.version="0.8.7" \
+      org.opencontainers.image.revision="${FORT_GIT_SHA}" \
+      com.fortitude.solid-wasm.revision="${SOLID_WASM_GIT_SHA}"
+
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \

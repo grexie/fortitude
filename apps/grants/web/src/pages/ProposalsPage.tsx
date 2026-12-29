@@ -42,6 +42,7 @@ import {
   encodeCastVoteCalldata,
   encodeRevokeGrantCalldata,
   encodeSimpleProposalActionCalldata,
+  fetchProposalsRange,
   isGrantAuthorityCaller,
 } from "../api/daoClient";
 import { CommentsFeed } from "../components/CommentsFeed";
@@ -110,6 +111,46 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   const [reactBusy, setReactBusy] = useState(false);
   const [reactError, setReactError] = useState<string | null>(null);
   const [summaries, setSummaries] = useState<Record<number, ProposalDiscussionSummary>>({});
+  // `[DAO-004]` Cursor-paginated older proposals beyond the initial 50-item window
+  const [olderProposals, setOlderProposals] = useState<GrantProposal[]>([]);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
+  useEffect(() => {
+    setOlderProposals([]);
+  }, [snapshot.chainId, snapshot.daoContract]);
+
+  const allProposals = useMemo(() => {
+    if (olderProposals.length === 0) return snapshot.proposals;
+    const seen = new Set(snapshot.proposals.map((p) => p.id));
+    return [...snapshot.proposals, ...olderProposals.filter((p) => !seen.has(p.id))];
+  }, [snapshot.proposals, olderProposals]);
+
+  const oldestLoadedId = useMemo(
+    () => (allProposals.length > 0 ? Math.min(...allProposals.map((p) => p.id)) : 0),
+    [allProposals]
+  );
+
+  const handleLoadOlderProposals = async () => {
+    if (loadingOlder || !snapshot.daoContract || oldestLoadedId <= 1) return;
+    setLoadingOlder(true);
+    try {
+      const handleByTag = new Map(
+        snapshot.participants.map((p) => [p.callerTag.toLowerCase(), p.handle])
+      );
+      const endPid = oldestLoadedId - 1;
+      const startPid = Math.max(1, endPid - 49);
+      const { proposals: nextBatch } = await fetchProposalsRange(
+        snapshot.chainId,
+        snapshot.daoContract,
+        startPid,
+        endPid,
+        handleByTag
+      );
+      setOlderProposals((prev) => [...prev, ...nextBatch]);
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   useEffect(() => {
     setDiscussionToken(getSavedDiscussionToken(walletSession?.fortAddress));
@@ -117,7 +158,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
 
   const filtered = useMemo(() => {
     const q = textQuery.trim().toLowerCase();
-    return snapshot.proposals.filter((p) => {
+    return allProposals.filter((p) => {
       if (poolFilter !== 0 && p.poolId !== poolFilter) return false;
       if (statusFilter !== 0 && p.status !== statusFilter) return false;
       if (q) {
@@ -126,15 +167,15 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
       }
       return true;
     });
-  }, [snapshot.proposals, poolFilter, statusFilter, textQuery]);
+  }, [allProposals, poolFilter, statusFilter, textQuery]);
 
   const selectedId = Number(searchParams.get("id") || filtered[0]?.id || 0);
   const selected: GrantProposal | undefined =
-    snapshot.proposals.find((p) => p.id === selectedId) ?? filtered[0];
+    allProposals.find((p) => p.id === selectedId) ?? filtered[0];
 
   const proposalIdsKey = useMemo(
-    () => snapshot.proposals.map((p) => p.id).join(","),
-    [snapshot.proposals]
+    () => allProposals.map((p) => p.id).join(","),
+    [allProposals]
   );
 
   // Load lightweight off-chain comment counts & sentiment scores for the directory
@@ -424,6 +465,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-[#71717A] dark:text-[#8B949E]">
                       <span className="truncate">
                         {p.applicantHandle || shortHex(p.applicant, 8, 6)}
+                        {p.voterCount > 0 ? ` · ${p.voterCount} on-chain vote${p.voterCount === 1 ? "" : "s"}` : ""}
                       </span>
                       <div className="flex shrink-0 items-center gap-2.5">
                         {(() => {
@@ -470,6 +512,20 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                   </button>
                 );
               })
+            )}
+            {oldestLoadedId > 1 && (
+              <div className="p-3 text-center">
+                <button
+                  type="button"
+                  disabled={loadingOlder}
+                  onClick={() => void handleLoadOlderProposals()}
+                  className="fs-btn-secondary w-full justify-center text-[12px]"
+                >
+                  {loadingOlder
+                    ? "Loading Older Proposals…"
+                    : `Load Older Proposals (#1–#${oldestLoadedId - 1} of ${snapshot.totalProposalCount})`}
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -525,21 +581,21 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                             </span>
                           );
                         }
+                        // `[DAO-015]` Render as <button type="button"> with NO href attribute so
+                        // middle/Cmd/right-click cannot bypass the external link warning modal.
                         return (
-                          <a
-                            href={safeSpecUrl.href}
-                            rel="noopener noreferrer nofollow"
-                            onClick={(e) => {
-                              e.preventDefault();
+                          <button
+                            type="button"
+                            onClick={() => {
                               setExternalLinkWarning({
                                 url: safeSpecUrl.href,
                                 source: `Proposal #${selected.id} Specification`,
                               });
                             }}
-                            className="fs-link inline-flex items-center gap-1"
+                            className="fs-link inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0"
                           >
                             Specification <ExternalLink className="h-3 w-3" />
-                          </a>
+                          </button>
                         );
                       })()}
                     <span className="font-mono text-[11px]">
@@ -551,7 +607,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] px-3 py-2 dark:border-[#20242C] dark:bg-[#12141A]">
                     <div className="flex items-center gap-2">
                       <span className="text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
-                        Community Signal
+                        Off-Chain Community Signal (Non-Binding)
                       </span>
                       <span
                         className={`inline-flex items-center rounded-full px-2 py-0.5 font-mono text-[12px] font-bold tabular-nums ${

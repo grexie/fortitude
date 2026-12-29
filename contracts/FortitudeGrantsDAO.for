@@ -1,187 +1,119 @@
 // SPDX-License-Identifier: MIT
 pragma forlica ^0.8.0;
 
-/// @title FIP-116: Fortitude Grants DAO, Reputation-Weighted Voting, Per-Grant Vesting &
-///        DAO-Approved Smart Contract Sponsorship Registry
-/// @notice Implements Fortitude's 30% ring-fenced Grants DAO (15% Ecosystem, 5% Community Adoption,
-///         5% Security & Research, 5% Sponsored Transaction Pool) on Maranaia Testnet (Chain 4314)
-///         and Mainnet (Chain 4134):
-///         - Grexie initializes as the Initial Grant Authority during bootstrap (`bootstrapMode = true`)
-///           with explicit transition to pure permissionless storage-weighted DAO governance.
-///         - Anyone can register with a validated KoalaBear `forts2:` Honeypot shielded receiving address
-///           and submit grant proposals with explicit per-grant vesting terms (upfront %, cliff,
-///           linear vesting duration, and milestone count).
-///         - Anyone with positive non-transferable, time-decaying reputation (`effectiveVotingPower > 0`)
-///           can vote (`YES` / `NO` / `ABSTAIN`) or trigger the `> 1/3` emergency veto brake.
-///         - Awarded grants (Pools 1-3) vest deterministically by `block.timestamp` and disburse
-///           directly into recipients' Honeypot shielded wallets via `shielded.emitNote`.
-///         - Pool 4 awards non-extractable `FIP-103` sponsored-transaction grants strictly from
-///           already-vested funds via the on-chain DAO-Approved Smart Contract Sponsorship Registry.
+/// @title FIP-116: Fortitude Grants DAO v0.8.7 — Hardened Governance, Rolling Caps,
+///        Multi-Reviewer Milestones, ML-DSA-65 Display PoP & Pool 4 L1 FORT103F Bridge
+/// @notice On-chain `castVote` uses visible ballots and `claimGrantVested(uint64)` uses
+///         deterministic 1-arg `shielded.emitNote` push payouts during Maranaia/v0.8.7; full
+///         FIP-114 L2 commit-reveal voting and `custody.emitSealedOutput` envelopes activate in v1.0.0.
 contract FortitudeGrantsDAO {
-    // --- Ring-fenced DAO pools (FIP-101 / FIP-116) ---
-    uint8 public constant POOL_ECOSYSTEM = 1;  // 15M FORT (15%, 20y vesting)
-    uint8 public constant POOL_COMMUNITY = 2;  //  5M FORT ( 5%, 20y vesting)
-    uint8 public constant POOL_SECURITY  = 3;  //  5M FORT ( 5%, 20y vesting)
-    uint8 public constant POOL_SPONSORED = 4;  //  5M FORT ( 5%, 20y vesting, non-extractable)
+    uint8 private constant POOL_SPONSORED = 4;
+    uint8 private constant ST_VOTE = 1;
+    uint8 private constant ST_QUEUE = 2;
+    uint8 private constant ST_AWARD = 3;
+    uint8 private constant ST_DONE = 4;
+    uint8 private constant ST_REJ = 5;
+    uint8 private constant ST_VETO = 6;
+    uint8 private constant ST_REV = 7;
 
-    // --- Proposal lifecycle states ---
-    uint8 public constant STATUS_NONE      = 0;
-    uint8 public constant STATUS_VOTING    = 1;
-    uint8 public constant STATUS_QUEUED    = 2;
-    uint8 public constant STATUS_AWARDED   = 3;
-    uint8 public constant STATUS_COMPLETED = 4;
-    uint8 public constant STATUS_REJECTED  = 5;
-    uint8 public constant STATUS_VETOED    = 6;
-    uint8 public constant STATUS_REVOKED   = 7;
-
-    // --- Vote choices ---
-    uint8 public constant VOTE_YES     = 1;
-    uint8 public constant VOTE_NO      = 2;
-    uint8 public constant VOTE_ABSTAIN = 3;
-
-    // --- Bounds & constants ---
-    uint16 public constant BPS_DENOM = 10000;
-    uint16 public constant MAX_UPFRONT_BPS = 4000; // <= 40% upfront unlock per FIP-116
-    uint8 public constant MAX_MILESTONES = 12;
-    uint64 public constant QUARTER_MS = 7776000000; // 90 days in ms
-    uint64 public constant REP_FRESH_MS = 7776000000; // 90 days full freshness + 90 days linear decay
-    uint64 public constant KOALABEAR_PRIME = 2130706433; // 2^31 - 2^24 + 1
-    uint256 public constant VIEWING_EK_LEN = 1184;
+    uint16 private constant BPS = 10000;
+    uint64 private constant DAY_MS = 86400000;
+    uint64 private constant WEEK_MS = 604800000;
+    uint64 private constant QTR_MS = 7776000000;
+    uint64 private constant BOOT_MAX_MS = 15552000000; // 180d
+    uint64 private constant MAX_CLIFF_MS = 157680000000; // 5y
+    uint64 private constant MAX_VEST_MS = 630720000000; // 20y
+    uint64 private constant MAX_P4_MS = 31536000000; // 365d
+    uint128 private constant F10K  = 10000000000000000000000;
+    uint128 private constant F50K  = 50000000000000000000000;
+    uint128 private constant F75K  = 75000000000000000000000;
+    uint128 private constant F100K = 100000000000000000000000;
+    uint128 private constant F150K = 150000000000000000000000;
+    uint128 private constant F350K = 350000000000000000000000;
+    uint128 private constant F450K = 450000000000000000000000;
+    uint128 private constant F1M   = 1000000000000000000000000;
 
     // --- Governance configuration ---
     uint64 public chainId;
     tag32 public grantAuthority;
+    tag32 private _pendAuth;
     bool public bootstrapMode;
+    uint64 public bootstrapSunsetMs;
     uint64 public votingPeriodMs;
     uint64 public timelockMs;
     uint16 public quorumBps;
     uint16 public approvalBps;
-    uint128 public totalActiveVotingPower;
+    uint64 private _totPow;
+    uint64 private _qualVoters;
+    uint64 private _pVT;  // vMs(32) | tlMs(32<<32)
+    uint64 private _pQAE; // q(16) | a(16<<16)
+    uint64 private _pEta;
 
-    // --- Ring-fenced treasury custody accounting (FIP-115 backed) ---
+    // --- Ring-fenced treasury custody & rolling caps ---
     mapping(uint8 => uint128) public poolAvailable;
-    mapping(uint8 => uint128) public poolAllocated;
-    mapping(uint8 => uint128) public poolClaimed;
-    mapping(uint8 => uint128) public poolQuarterlyCap;
-    mapping(uint8 => uint64) public poolQuarterIndex;
-    mapping(uint8 => uint128) public poolQuarterSpent;
+    mapping(uint8 => uint128) private _pAlloc;
+    mapping(uint8 => uint128) private _pClaim;
+    mapping(uint8 => uint128) private _pQCap;
+    mapping(uint8 => mapping(uint64 => uint128)) private _pBkt;
+    uint128 private _escrow;
 
-    // --- Open participant & Honeypot forts2: receiving registry ---
+    // --- Open participant & forts2 registry ---
     uint64 public participantCount;
-    mapping(uint64 => tag32) private _participantAt;
-    mapping(tag32 => bool) public isRegistered;
-    mapping(tag32 => string) private _partHandle;
-    mapping(tag32 => string) private _partProfileUri;
-    mapping(tag32 => bytes32) private _partSpendPk;
-    mapping(tag32 => bytes) private _partViewingEk;
-    mapping(tag32 => bytes4) private _partChecksum;
-    mapping(tag32 => uint64) private _partRegisteredAt;
-    mapping(tag32 => bytes32) private _partDisplayAddr;
+    mapping(uint64 => tag32) private _pAt;
+    // _pR[a]: reg(1) | slash(1<<1) | valBps(14<<2) | granBps(14<<16) | revBps(14<<30) | units(20<<44)
+    mapping(tag32 => uint64) private _pR;
+    mapping(tag32 => uint64) private _pRegAt;
+    mapping(tag32 => uint64) private _pUpdAt;
+    mapping(tag32 => uint64) private _pTrkPow;
+    mapping(tag32 => uint64) private _pPrevBase;
+    mapping(tag32 => uint64) private _pChgAt;
+    mapping(tag32 => string) private _pHandle;
+    mapping(tag32 => string) private _pUri;
+    mapping(tag32 => bytes32) private _pSpk;
+    mapping(tag32 => bytes) private _pVek;
+    mapping(tag32 => bytes32) private _pDisp;
     mapping(bytes32 => tag32) public tagByDisplayAddr;
+    mapping(bytes32 => tag32) private _spkOwner;
+    mapping(bytes32 => uint8) private _spkFl; // bit0=bl, bit1=slash, bits2..7=activeProps
 
-    // --- Three-dimensional sound reputation (R_val, R_grant, R_rev) ---
-    mapping(tag32 => uint16) public repValidatorBps;  // 0..=10000 attenuation (<= 1.0x, Sybil split-invariant)
-    mapping(tag32 => uint64) public repStorageUnits;  // linear in verified sectors (>= 1 for active voters)
-    mapping(tag32 => uint16) public repGranteeBps;    // 0..=10000 delivery track record (0 voting power)
-    mapping(tag32 => uint16) public repReviewerBps;   // 0..=10000 milestone reviewer standing
-    mapping(tag32 => uint64) public repUpdatedAt;
-    mapping(tag32 => bool) public repFraudSlashed;
-    mapping(tag32 => uint128) private _trackedPower;
-
-    // --- Grant proposals & per-grant vesting terms ---
+    // --- Grant proposals & vesting ---
     uint64 public proposalCount;
-    mapping(uint64 => uint8) private _propPool;
-    mapping(uint64 => uint8) private _propStatus;
-    mapping(uint64 => tag32) private _propApplicant;
-    mapping(uint64 => tag32) private _propRecipient;
-    mapping(uint64 => string) private _propTitle;
-    mapping(uint64 => string) private _propSpecUri;
-    mapping(uint64 => bytes32) private _propSpecHash;
-    mapping(uint64 => uint128) private _propRequested;
-    mapping(uint64 => uint128) private _propClaimed;
-    mapping(uint64 => uint16) private _propUpfrontBps;
-    mapping(uint64 => uint64) private _propCliffMs;
-    mapping(uint64 => uint64) private _propVestingMs;
-    mapping(uint64 => uint8) private _propMilestones;
-    mapping(uint64 => uint8) private _propApprovedMilestones;
-    mapping(uint64 => uint64) private _propCreatedAt;
-    mapping(uint64 => uint64) private _propVotingEndsAt;
-    mapping(uint64 => uint64) private _propTimelockEta;
-    mapping(uint64 => uint64) private _propVestingStartAt;
+    // _prC[id]: pool(3) | st(3<<3) | upf(14<<6) | ms(4<<20) | msOk(4<<24) | awWk(16<<28) | vCnt(20<<44)
+    mapping(uint64 => uint64) private _prC;
+    mapping(uint64 => tag32) private _prApp;
+    mapping(uint64 => string) private _prTitle;
+    mapping(uint64 => string) private _prUri;
+    mapping(uint64 => bytes32) private _prHash;
+    mapping(uint64 => uint128) private _prReq;
+    mapping(uint64 => uint128) private _prClm;
+    mapping(uint64 => uint64) private _prCliff;
+    mapping(uint64 => uint64) private _prVest;
+    mapping(uint64 => uint64) private _prCrt;
+    mapping(uint64 => uint64) private _prEnd;
+    mapping(uint64 => uint64) private _prEta;
+    mapping(uint64 => uint64) private _prVst;
+    mapping(uint64 => uint64) private _prSnapP;
+    mapping(uint64 => uint64) private _prSnapC; // q(14)|a(14<<14)|tlSec(32<<28)|cap(1<<60)
 
-    // --- Voting & emergency veto state ---
-    mapping(uint64 => uint128) private _propYes;
-    mapping(uint64 => uint128) private _propNo;
-    mapping(uint64 => uint128) private _propAbstain;
-    mapping(uint64 => uint128) private _propVeto;
-    mapping(uint64 => uint32) private _propVoterCount;
-    mapping(uint64 => mapping(tag32 => uint8)) public voteOf;
-    mapping(uint64 => mapping(tag32 => bool)) public vetoedBy;
+    // --- Milestones, voting & disputes ---
+    mapping(uint64 => uint64) private _msS; // cnt(8) | ep(8<<8) | readyAt(48<<16)
+    mapping(bytes32 => bool) private _bk;
+    mapping(uint64 => uint64) private _prY;
+    mapping(uint64 => uint64) private _prN;
+    mapping(uint64 => uint64) private _prA;
+    mapping(uint64 => uint64) private _prV;
+    mapping(uint64 => uint64) private _prRevW;
 
-    // --- Pool 4: DAO-Approved Smart Contract Sponsorship Registry ---
-    mapping(uint64 => bytes32) private _propSponsoredContract;
-    mapping(uint64 => uint128) private _propMaxFeePerTx;
-    mapping(uint64 => uint128) private _propMaxSpendPerEpoch;
-    mapping(bytes32 => bool) private _scActive;
-    mapping(bytes32 => uint64) private _scProposalId;
-    mapping(bytes32 => uint128) private _scApproved;
-    mapping(bytes32 => uint128) private _scSpent;
-    mapping(bytes32 => uint128) private _scMaxFeePerTx;
-    mapping(bytes32 => uint128) private _scMaxSpendPerEpoch;
-    mapping(bytes32 => uint64) private _scExpiresAt;
+    // --- Pool 4 sponsorship & L1 FORT103F bridge ---
+    mapping(uint64 => bytes32) private _prSc;
+    mapping(uint64 => uint128) private _prFee;
+    mapping(uint64 => uint128) private _prEp;
+    mapping(bytes32 => uint64) private _scM; // fl(8) | pid(56<<8)
+    mapping(bytes32 => bytes32) private _scSid;
 
-    // --- Mainnet Anti-Spam Governance: Delegated Moderators & Proposal Blacklist ---
+    // --- Moderators & blacklist ---
     mapping(tag32 => bool) public isModerator;
-    mapping(tag32 => bool) public proposalBlacklisted;
-    mapping(bytes32 => bool) public displayAddrProposalBlacklisted;
 
-    // --- Events ---
-    event AuthorityUpdated(tag32 indexed newAuthority, bool bootstrapMode);
-    event ModeratorUpdated(tag32 indexed account, bool enabled);
-    event ProposalBlacklistUpdated(tag32 indexed account, bytes32 indexed displayAddr, bool blacklisted);
-    event PoolFunded(uint8 indexed poolId, uint128 amount, uint128 newAvailable);
-    event ParticipantRegistered(tag32 indexed account, string handle, bytes32 spendPk);
-    event ReceivingAddressUpdated(tag32 indexed account, bytes32 newSpendPk);
-    event ReputationUpdated(
-        tag32 indexed account,
-        uint16 validatorBps,
-        uint64 storageUnits,
-        uint16 reviewerBps,
-        uint128 newVotingPower
-    );
-    event ProposalSubmitted(
-        uint64 indexed proposalId,
-        uint8 indexed poolId,
-        tag32 indexed applicant,
-        uint128 requestedAmount,
-        uint16 upfrontBps,
-        uint64 cliffDurationMs,
-        uint64 vestingDurationMs,
-        uint8 milestoneCount
-    );
-    event VoteCast(uint64 indexed proposalId, tag32 indexed voter, uint8 choice, uint128 weight);
-    event ProposalQueued(uint64 indexed proposalId, uint64 timelockEta);
-    event ProposalVetoed(uint64 indexed proposalId, uint128 vetoWeight);
-    event GrantAwarded(uint64 indexed proposalId, uint8 indexed poolId, tag32 indexed recipient, uint128 amount);
-    event MilestoneApproved(uint64 indexed proposalId, uint8 approvedMilestones, tag32 indexed reviewer);
-    event GrantVestedClaimed(uint64 indexed proposalId, tag32 indexed recipient, uint128 amount, bytes32 noteCm);
-    event GrantRevoked(uint64 indexed proposalId, uint128 reclaimedAmount, bool fraudSlash);
-    event SponsoredContractRegistered(
-        bytes32 indexed targetContract,
-        uint64 indexed proposalId,
-        uint128 approvedAllocation,
-        uint64 expiresAt
-    );
-    event SponsoredUsageRecorded(bytes32 indexed targetContract, uint128 delta, uint128 totalSpent);
-    event SponsoredAllowanceReclaimed(bytes32 indexed targetContract, uint128 reclaimed);
-
-    modifier onlyAuthority() {
-        require(msg.sender != bytes32(0) && msg.sender == grantAuthority, "GrantsDAO: not authority");
-        _;
-    }
-
-    /// @notice Initializes the Fortitude Grants DAO with the deployer (Grexie on Maranaia bootstrap)
-    ///         as the initial grant authority and initial reputation seed.
     constructor(
         uint64 _chainId,
         uint64 _votingPeriodMs,
@@ -189,855 +121,777 @@ contract FortitudeGrantsDAO {
         uint16 _quorumBps,
         uint16 _approvalBps
     ) {
-        require(_chainId != 0, "GrantsDAO: zero chainId");
-        require(msg.sender != bytes32(0), "GrantsDAO: zero deployer");
-        require(_votingPeriodMs > 0, "GrantsDAO: zero voting period");
-        require(_quorumBps <= BPS_DENOM && _approvalBps <= BPS_DENOM, "GrantsDAO: bad bps");
-
+        _r(_chainId != 0 && msg.sender != bytes32(0));
         chainId = _chainId;
+        _chkGov(_votingPeriodMs, _timelockMs, _quorumBps, _approvalBps);
+
         grantAuthority = msg.sender;
         bootstrapMode = true;
+        bootstrapSunsetMs = block.timestamp + BOOT_MAX_MS;
         votingPeriodMs = _votingPeriodMs;
         timelockMs = _timelockMs;
         quorumBps = _quorumBps;
         approvalBps = _approvalBps;
 
-        // Seed Grexie initial authority with baseline reputation (10000 bps x 1 unit)
-        repValidatorBps[msg.sender] = BPS_DENOM;
-        repStorageUnits[msg.sender] = 1;
-        repReviewerBps[msg.sender] = BPS_DENOM;
-        repUpdatedAt[msg.sender] = block.timestamp;
-        _trackedPower[msg.sender] = uint128(BPS_DENOM);
-        totalActiveVotingPower = uint128(BPS_DENOM);
-
-        emit AuthorityUpdated(msg.sender, true);
+        _pR[msg.sender] = 28329604324416;
+        _pUpdAt[msg.sender] = block.timestamp;
+        _pTrkPow[msg.sender] = 10000;
+        _totPow = 10000;
+        _qualVoters = 1;
     }
 
     // =========================================================================
-    // 1. Treasury Custody Funding & Ring-Fenced Pool Controls
+    // 1. Treasury, Timelocked Params & Authority Retirement
     // =========================================================================
 
-    /// @notice Deposits attached shielded FORT (`FIP-115` Mode A) into a specific ring-fenced
-    ///         already-vested DAO pool (`1..=4`). Anyone (or a vesting feed) may fund a pool.
+    function totalActiveVotingPower() external view returns (uint128) {
+        return uint128(_totPow);
+    }
+
     function fundPool(uint8 poolId) external returns (uint128) {
-        require(poolId >= POOL_ECOSYSTEM && poolId <= POOL_SPONSORED, "GrantsDAO: bad poolId");
-        uint128 received = custody.accept();
-        require(received > 0, "GrantsDAO: zero deposit");
-        uint128 nextAvail = poolAvailable[poolId] + received;
-        poolAvailable[poolId] = nextAvail;
-        emit PoolFunded(poolId, received, nextAvail);
-        return received;
+        _r(poolId >= 1 && poolId <= 4);
+        uint128 v = custody.accept();
+        _r(v > 0);
+        poolAvailable[poolId] = poolAvailable[poolId] + v;
+        return v;
     }
 
-    function setPoolQuarterlyCap(uint8 poolId, uint128 cap) external onlyAuthority {
-        require(poolId >= POOL_ECOSYSTEM && poolId <= POOL_SPONSORED, "GrantsDAO: bad poolId");
-        poolQuarterlyCap[poolId] = cap;
+    function setPoolQuarterlyCap(uint8 poolId, uint128 cap) external {
+        _rba();
+        _r(poolId >= 1 && poolId <= 4 && cap > 0 && cap <= _aCap(poolId));
+        _pQCap[poolId] = cap;
     }
 
-    function setGovernanceParams(
-        uint64 _votingPeriodMs,
-        uint64 _timelockMs,
-        uint16 _quorumBps,
-        uint16 _approvalBps
-    ) external onlyAuthority {
-        require(_votingPeriodMs > 0, "GrantsDAO: zero voting period");
-        require(_quorumBps <= BPS_DENOM && _approvalBps <= BPS_DENOM, "GrantsDAO: bad bps");
-        votingPeriodMs = _votingPeriodMs;
-        timelockMs = _timelockMs;
-        quorumBps = _quorumBps;
-        approvalBps = _approvalBps;
+    function setGovernanceParams(uint64 v, uint64 t, uint16 q, uint16 a) external {
+        _rba();
+        _chkGov(v, t, q, a);
+        _pVT = v | (t << 32);
+        _pQAE = uint64(q) | (uint64(a) << 16);
+        _pEta = block.timestamp + timelockMs;
     }
 
-    /// @notice Transfers initial grant authority (e.g. from Grexie to a storage-weighted committee).
-    function transferGrantAuthority(tag32 newAuthority) external onlyAuthority {
-        require(newAuthority != bytes32(0), "GrantsDAO: zero authority");
-        grantAuthority = newAuthority;
-        emit AuthorityUpdated(newAuthority, bootstrapMode);
+    function executeGovernanceParams() external {
+        uint64 e = _pEta;
+        _r(e > 0 && block.timestamp >= e);
+        _pEta = 0;
+        uint64 vt = _pVT;
+        uint64 qa = _pQAE;
+        votingPeriodMs = vt & 0xFFFFFFFF;
+        timelockMs = vt >> 32;
+        quorumBps = uint16(qa & 0xFFFF);
+        approvalBps = uint16(qa >> 16);
     }
 
-    /// @notice Permanently disables bootstrap authority ratification so awards execute strictly
-    ///         through reputation/storage-weighted voting + execution timelock.
-    function enablePermissionlessDaoMode() external onlyAuthority {
-        bootstrapMode = false;
-        emit AuthorityUpdated(grantAuthority, false);
+    function transferGrantAuthority(tag32 n) external {
+        _r(_ib() && n != bytes32(0));
+        if (msg.sender == grantAuthority) { _pendAuth = n; }
+        else { _r(msg.sender == _pendAuth && n == msg.sender); grantAuthority = n; _pendAuth = bytes32(0); }
     }
+
+    function enablePermissionlessDaoMode() external { _ret(); }
+    function renounceGrantAuthority() external { _ret(); }
 
     // =========================================================================
-    // 2. Open Participant Registration & Honeypot forts2: Address Validation
+    // 2. Open Registration & ML-DSA-65 Display PoP
     // =========================================================================
 
-    /// @notice Open registration for anyone holding a Honeypot wallet. Validates canonical
-    ///         KoalaBear `spendPk` (32B) + `ML-KEM-768` `viewingEk` (1184B) + 4-byte `forts2` checksum
-    ///         and indexes `fortDisplayAddr` (optional connected `fort1...` 32B digest) for instant UI lookup.
     function registerParticipant(
-        string memory handle,
-        string memory profileUri,
-        bytes32 fortDisplayAddr,
-        bytes32 spendPk,
-        bytes memory viewingEk,
-        bytes4 forts2Checksum
+        string memory h,
+        string memory u,
+        bytes32 d,
+        bytes32 s,
+        bytes memory v,
+        bytes4 c
     ) external {
-        tag32 caller = msg.sender;
-        require(caller != bytes32(0), "GrantsDAO: zero caller");
-        require(bytes(handle).length > 0 && bytes(handle).length <= 64, "GrantsDAO: bad handle");
-        _validateForts2(spendPk, viewingEk, forts2Checksum);
+        tag32 m = msg.sender;
+        _r(m != bytes32(0) && d == bytes32(0) && bytes(h).length > 0 && bytes(h).length <= 64 && bytes(u).length <= 256);
+        _setRecv(m, s, v, c);
 
-        if (fortDisplayAddr != bytes32(0)) {
-            tag32 prevOwner = tagByDisplayAddr[fortDisplayAddr];
-            require(prevOwner == bytes32(0) || prevOwner == caller, "GrantsDAO: display addr already linked");
-            bytes32 oldDisplay = _partDisplayAddr[caller];
-            if (oldDisplay != bytes32(0) && oldDisplay != fortDisplayAddr) {
-                tagByDisplayAddr[oldDisplay] = bytes32(0);
-            }
-            _partDisplayAddr[caller] = fortDisplayAddr;
-            tagByDisplayAddr[fortDisplayAddr] = caller;
+        uint64 r = _pR[m];
+        if ((r & 1) == 0) {
+            uint64 i = participantCount;
+            _pAt[i] = m;
+            participantCount = i + 1;
+            _pR[m] = r | 1;
+            _pRegAt[m] = block.timestamp;
         }
-
-        if (!isRegistered[caller]) {
-            uint64 idx = participantCount;
-            _participantAt[idx] = caller;
-            participantCount = idx + 1;
-            isRegistered[caller] = true;
-            _partRegisteredAt[caller] = block.timestamp;
-        }
-        _partHandle[caller] = handle;
-        _partProfileUri[caller] = profileUri;
-        _partSpendPk[caller] = spendPk;
-        _partViewingEk[caller] = viewingEk;
-        _partChecksum[caller] = forts2Checksum;
-
-        emit ParticipantRegistered(caller, handle, spendPk);
+        _pHandle[m] = h;
+        _pUri[m] = u;
     }
 
-    /// @notice Rotates the caller's Honeypot `forts2:` shielded receiving address for future grant claims.
-    function updateReceivingAddress(
-        bytes32 spendPk,
-        bytes memory viewingEk,
-        bytes4 forts2Checksum
-    ) external {
-        tag32 caller = msg.sender;
-        require(isRegistered[caller], "GrantsDAO: not registered");
-        _validateForts2(spendPk, viewingEk, forts2Checksum);
-        _partSpendPk[caller] = spendPk;
-        _partViewingEk[caller] = viewingEk;
-        _partChecksum[caller] = forts2Checksum;
-        emit ReceivingAddressUpdated(caller, spendPk);
+    function linkDisplayAddress(bytes32 d, bytes memory pk, bytes memory sig) external {
+        tag32 m = msg.sender;
+        _r((_pR[m] & 1) != 0 && d != bytes32(0) && pk.length == 1952 && sig.length == 3309);
+        _r(!_bk[_fk(240, 0, d)] && !isProposalBlacklisted(m));
+        _r(sha3(abi.encodePacked("fort:addr:v1:", pk)) == d);
+        bytes32 dg = sha3(abi.encodePacked("fort:grants:pop:v1:", chainId, this.address, m, d));
+        _r(crypto.verifyMlDsa65(pk, abi.encodePacked(dg), sig));
+        tag32 pr = tagByDisplayAddr[d];
+        _r(pr == bytes32(0) || pr == m);
+        bytes32 od = _pDisp[m];
+        if (od != bytes32(0) && od != d) tagByDisplayAddr[od] = bytes32(0);
+        _pDisp[m] = d;
+        tagByDisplayAddr[d] = m;
+    }
+
+    function updateReceivingAddress(bytes32 s, bytes memory v, bytes4 c) external {
+        tag32 m = msg.sender;
+        _r((_pR[m] & 1) != 0);
+        _setRecv(m, s, v, c);
     }
 
     // =========================================================================
-    // 3. Sound Multi-Dimensional Reputation Model
+    // 3. Reputation, Decay Sync & Moderation
     // =========================================================================
 
-    /// @notice Sets objective validator standing (`<= 10000` bps attenuation), linear storage units,
-    ///         and milestone reviewer standing. Callable by Initial Grant Authority (Grexie on
-    ///         Maranaia bootstrap) or delegated storage-proof oracle.
-    function setReputation(
-        tag32 account,
-        uint16 validatorBps,
-        uint64 storageUnits,
-        uint16 reviewerBps
-    ) external onlyAuthority {
-        require(account != bytes32(0), "GrantsDAO: zero account");
-        require(validatorBps <= BPS_DENOM && reviewerBps <= BPS_DENOM, "GrantsDAO: bps > 10000");
-
-        uint128 oldPower = _trackedPower[account];
-        uint128 newPower = 0;
-        if (!repFraudSlashed[account] && validatorBps > 0 && storageUnits > 0) {
-            newPower = uint128(storageUnits) * uint128(validatorBps);
+    function setReputation(tag32 a, uint16 vb, uint64 su, uint16 rb) public {
+        _rba();
+        _r(a != bytes32(0) && vb <= BPS && rb <= BPS && su <= 1000000);
+        uint64 r = _pR[a];
+        bool sl = (r & 2) != 0;
+        uint64 np = (!sl && vb > 0 && su > 0) ? (su * uint64(vb)) : 0;
+        uint64 pe = _effR(r, a);
+        uint64 nt = block.timestamp;
+        uint64 pb = _pPrevBase[a];
+        uint64 nb = pb;
+        if (np > pe) {
+            uint64 ca = _pChgAt[a];
+            if (ca == 0 || nt >= ca + votingPeriodMs + timelockMs || pe < pb) nb = pe;
+            _pChgAt[a] = nt;
+        } else if (np < pb) {
+            nb = np;
         }
-
-        repValidatorBps[account] = validatorBps;
-        repStorageUnits[account] = storageUnits;
-        repReviewerBps[account] = reviewerBps;
-        repUpdatedAt[account] = block.timestamp;
-        _trackedPower[account] = newPower;
-        totalActiveVotingPower = totalActiveVotingPower - oldPower + newPower;
-
-        emit ReputationUpdated(account, validatorBps, storageUnits, reviewerBps, newPower);
+        if (nb != pb) _pPrevBase[a] = nb;
+        _pR[a] = (r & 0x3FFF0003) | (uint64(vb) << 2) | (sl ? 0 : (uint64(rb) << 30)) | (su << 44);
+        _pUpdAt[a] = nt;
+        _setTP(a, np);
     }
 
-    /// @notice Immediately zeroes voting standing on proven equivocation / severe misconduct.
-    function slashValidatorStanding(tag32 account) external onlyAuthority {
-        uint128 oldPower = _trackedPower[account];
-        repValidatorBps[account] = 0;
-        repStorageUnits[account] = 0;
-        repReviewerBps[account] = 0;
-        _trackedPower[account] = 0;
-        totalActiveVotingPower = totalActiveVotingPower - oldPower;
-        emit ReputationUpdated(account, 0, 0, 0, 0);
+    function slashValidatorStanding(tag32 a) external { setReputation(a, 0, 0, 0); }
+
+    function syncDecayedReputation(tag32 a) public returns (uint128) {
+        uint64 e = _effR(_pR[a], a);
+        if (e != _pTrkPow[a]) _setTP(a, e);
+        return uint128(e);
     }
 
-    /// @notice Grants or revokes delegated moderation privileges (Bootstrap Grant Authority only).
-    function setModerator(tag32 account, bool enabled) external onlyAuthority {
-        require(account != bytes32(0), "GrantsDAO: zero account");
-        require(account != grantAuthority, "GrantsDAO: is authority");
-        isModerator[account] = enabled;
-        emit ModeratorUpdated(account, enabled);
+    function setModerator(tag32 a, bool en) external {
+        _rba();
+        _r(a != bytes32(0) && a != grantAuthority);
+        isModerator[a] = en;
     }
 
-    /// @notice Blacklists or unblacklists a DAO participant tag from submitting new proposals.
-    ///         Moderators cannot blacklist/unblacklist other moderators or Grant Authority;
-    ///         Grant Authority can blacklist any moderator (auto-revoking their role) except themselves.
-    function setProposalBlacklist(tag32 account, bool blacklisted) external {
-        tag32 caller = msg.sender;
-        require(caller == grantAuthority || isModerator[caller], "GrantsDAO: not moderator or authority");
-        require(account != bytes32(0), "GrantsDAO: zero account");
-        require(account != grantAuthority, "GrantsDAO: cannot blacklist authority");
-        require(!isModerator[account] || caller == grantAuthority, "GrantsDAO: cannot moderate moderator");
-        if (blacklisted && isModerator[account]) {
-            isModerator[account] = false;
-            emit ModeratorUpdated(account, false);
-        }
-        proposalBlacklisted[account] = blacklisted;
-        bytes32 disp = _partDisplayAddr[account];
-        if (disp != bytes32(0)) {
-            displayAddrProposalBlacklisted[disp] = blacklisted;
-        }
-        emit ProposalBlacklistUpdated(account, disp, blacklisted);
+    function setProposalBlacklist(tag32 a, bool bl) external {
+        _r(a != bytes32(0));
+        _bl(a, _pDisp[a], bl);
     }
 
-    /// @notice Blacklists or unblacklists a `fort1...` display address hash (`bytes32`) from
-    ///         submitting new proposals — effective even before registration and across re-links.
-    function setDisplayAddrProposalBlacklist(bytes32 displayAddr, bool blacklisted) external {
-        tag32 caller = msg.sender;
-        require(caller == grantAuthority || isModerator[caller], "GrantsDAO: not moderator or authority");
-        require(displayAddr != bytes32(0), "GrantsDAO: zero display addr");
-        require(displayAddr != _partDisplayAddr[grantAuthority], "GrantsDAO: cannot blacklist authority");
-        tag32 linked = tagByDisplayAddr[displayAddr];
-        if (linked != bytes32(0)) {
-            require(linked != grantAuthority, "GrantsDAO: cannot blacklist authority");
-            require(!isModerator[linked] || caller == grantAuthority, "GrantsDAO: cannot moderate moderator");
-            if (blacklisted && isModerator[linked]) {
-                isModerator[linked] = false;
-                emit ModeratorUpdated(linked, false);
-            }
-        }
-        displayAddrProposalBlacklisted[displayAddr] = blacklisted;
-        if (linked != bytes32(0)) {
-            proposalBlacklisted[linked] = blacklisted;
-        }
-        emit ProposalBlacklistUpdated(linked, displayAddr, blacklisted);
+    function setDisplayAddrProposalBlacklist(bytes32 d, bool bl) external {
+        _r(d != bytes32(0) && d != _pDisp[grantAuthority]);
+        _bl(tagByDisplayAddr[d], d, bl);
     }
 
-    /// @notice Returns true if `account` (or its linked `fort1...` display address) is blacklisted
-    ///         from issuing new grant proposals.
-    function isProposalBlacklisted(tag32 account) public view returns (bool) {
-        if (proposalBlacklisted[account]) return true;
-        bytes32 disp = _partDisplayAddr[account];
-        return disp != bytes32(0) && displayAddrProposalBlacklisted[disp];
+    function isProposalBlacklisted(tag32 a) public view returns (bool) {
+        if (_bk[_fk(241, 0, a)]) return true;
+        bytes32 d = _pDisp[a];
+        if (d != bytes32(0) && _bk[_fk(240, 0, d)]) return true;
+        bytes32 s = _pSpk[a];
+        return s != bytes32(0) && ((_spkFl[s] & 1) != 0);
     }
 
-    /// @notice Computes effective non-transferable, time-decaying voting power in exact integers.
-    ///         `validatorBps <= 10000` guarantees Sybil non-amplification across split keys.
-    function effectiveVotingPower(tag32 account) public view returns (uint128) {
-        if (repFraudSlashed[account]) return 0;
-        uint16 vBps = repValidatorBps[account];
-        uint64 units = repStorageUnits[account];
-        if (vBps == 0 || units == 0) return 0;
-
-        uint128 basePower = uint128(units) * uint128(vBps);
-        uint64 updated = repUpdatedAt[account];
-        uint64 nowTs = block.timestamp;
-        if (nowTs <= updated) return basePower;
-        uint64 elapsed = nowTs - updated;
-        if (elapsed <= REP_FRESH_MS) return basePower;
-        if (elapsed >= REP_FRESH_MS * 2) return 0;
-
-        uint64 remaining = (REP_FRESH_MS * 2) - elapsed;
-        return (basePower * uint128(remaining)) / uint128(REP_FRESH_MS);
+    function effectiveVotingPower(tag32 a) public view returns (uint128) {
+        return uint128(_effR(_pR[a], a));
     }
 
     // =========================================================================
-    // 4. Open Grant Applications (With Explicit Per-Grant Vesting Terms)
+    // 4. Open Grant Applications
     // =========================================================================
 
-    /// @notice Anyone registered may propose a grant application with explicit vesting terms
-    ///         (upfront unlock bps, cliff duration, linear vesting duration, milestone count)
-    ///         and optional Pool 4 Smart Contract Sponsorship Registry parameters.
     function submitProposal(
-        uint8 poolId,
-        string memory title,
-        string memory specUri,
-        bytes32 specHash,
-        uint128 requestedAmount,
-        uint16 upfrontBps,
-        uint64 cliffDurationMs,
-        uint64 vestingDurationMs,
-        uint8 milestoneCount,
-        bytes32 sponsoredContract,
-        uint128 maxFeePerTx,
-        uint128 maxSpendPerEpoch
+        uint8 p,
+        string memory t,
+        string memory u,
+        bytes32 h,
+        uint128 amt,
+        uint16 upf,
+        uint64 cl,
+        uint64 vs,
+        uint8 ms,
+        bytes32 sc,
+        uint128 fee,
+        uint128 ep
     ) external returns (uint64) {
-        tag32 applicant = msg.sender;
-        require(isRegistered[applicant], "GrantsDAO: register first");
-        require(!repFraudSlashed[applicant], "GrantsDAO: fraud slashed");
-        require(!isProposalBlacklisted(applicant), "GrantsDAO: proposal blacklisted");
-        require(poolId >= POOL_ECOSYSTEM && poolId <= POOL_SPONSORED, "GrantsDAO: bad poolId");
-        require(bytes(title).length > 0 && bytes(title).length <= 160, "GrantsDAO: bad title");
-        require(requestedAmount > 0, "GrantsDAO: zero amount");
-        require(upfrontBps <= MAX_UPFRONT_BPS, "GrantsDAO: upfront > 40%");
-        require(milestoneCount >= 1 && milestoneCount <= MAX_MILESTONES, "GrantsDAO: milestones 1..12");
-        if (poolId == POOL_SPONSORED) {
-            require(sponsoredContract != bytes32(0), "GrantsDAO: missing sponsored contract");
-            require(upfrontBps == 0, "GrantsDAO: sponsored pool has 0 upfront payout");
+        tag32 a = msg.sender;
+        bytes32 s = _pSpk[a];
+        uint8 fl = _spkFl[s];
+        _r((_pR[a] & 3) == 1 && s != bytes32(0) && (fl & 3) == 0 && !isProposalBlacklisted(a) && (fl >> 2) < 2 && p >= 1 && p <= 4 && bytes(t).length > 0 && bytes(t).length <= 160 && bytes(u).length <= 512 && amt > 0 && amt <= (p == 2 ? F75K : (p == 4 ? F100K : F150K)) && ms >= 1 && ms <= 12);
+
+        uint8 tr = amt > F50K ? 2 : (amt > F10K ? 1 : 0);
+        uint16 tu = 4000 - uint16(tr) * 1000;
+        uint8 tm = 1 + tr;
+        uint16 sq = quorumBps;
+        uint16 sa = approvalBps;
+        uint64 stl = timelockMs;
+        if (tr > 0) {
+            uint16 mq = tr == 2 ? 3500 : 2500;
+            uint16 ma = tr == 2 ? 6667 : 6000;
+            uint64 mt = (tr == 2 ? 21 : 14) * DAY_MS;
+            if (sq < mq) sq = mq;
+            if (sa < ma) sa = ma;
+            if (chainId == 4134 && stl < mt) stl = mt;
         }
-
-        uint64 pid = proposalCount + 1;
-        proposalCount = pid;
-
-        _propPool[pid] = poolId;
-        _propStatus[pid] = STATUS_VOTING;
-        _propApplicant[pid] = applicant;
-        _propRecipient[pid] = applicant;
-        _propTitle[pid] = title;
-        _propSpecUri[pid] = specUri;
-        _propSpecHash[pid] = specHash;
-        _propRequested[pid] = requestedAmount;
-        _propUpfrontBps[pid] = upfrontBps;
-        _propCliffMs[pid] = cliffDurationMs;
-        _propVestingMs[pid] = vestingDurationMs;
-        _propMilestones[pid] = milestoneCount;
-        _propCreatedAt[pid] = block.timestamp;
-        _propVotingEndsAt[pid] = block.timestamp + votingPeriodMs;
-
-        if (poolId == POOL_SPONSORED) {
-            _propSponsoredContract[pid] = sponsoredContract;
-            _propMaxFeePerTx[pid] = maxFeePerTx;
-            _propMaxSpendPerEpoch[pid] = maxSpendPerEpoch;
-        }
-
-        emit ProposalSubmitted(
-            pid,
-            poolId,
-            applicant,
-            requestedAmount,
-            upfrontBps,
-            cliffDurationMs,
-            vestingDurationMs,
-            milestoneCount
-        );
-        return pid;
-    }
-
-    // =========================================================================
-    // 5. Reputation-Based Voting, Timelock, >1/3 Veto & Award Execution
-    // =========================================================================
-
-    /// @notice Anyone with positive reputation (`effectiveVotingPower > 0`) may vote once per proposal.
-    ///         Dissenting votes (`NO` / `ABSTAIN`) never reduce voter reputation.
-    function castVote(uint64 proposalId, uint8 choice) external {
-        require(_propStatus[proposalId] == STATUS_VOTING, "GrantsDAO: not voting");
-        require(block.timestamp < _propVotingEndsAt[proposalId], "GrantsDAO: voting ended");
-        require(choice >= VOTE_YES && choice <= VOTE_ABSTAIN, "GrantsDAO: bad choice");
-
-        tag32 voter = msg.sender;
-        require(voteOf[proposalId][voter] == 0, "GrantsDAO: already voted");
-        uint128 power = effectiveVotingPower(voter);
-        require(power > 0, "GrantsDAO: no voting reputation");
-
-        voteOf[proposalId][voter] = choice;
-        _propVoterCount[proposalId] = _propVoterCount[proposalId] + 1;
-        if (choice == VOTE_YES) {
-            _propYes[proposalId] = _propYes[proposalId] + power;
-        } else if (choice == VOTE_NO) {
-            _propNo[proposalId] = _propNo[proposalId] + power;
+        _r(upf <= tu);
+        if (p == POOL_SPONSORED) {
+            _r(sc != bytes32(0) && upf == 0 && cl == 0 && vs <= MAX_P4_MS && fee > 0 && ep >= fee);
         } else {
-            _propAbstain[proposalId] = _propAbstain[proposalId] + power;
-        }
-        emit VoteCast(proposalId, voter, choice, power);
-    }
-
-    /// @notice Closes voting and queues passing proposals into the mandatory execution timelock.
-    function queueProposal(uint64 proposalId) external {
-        require(_propStatus[proposalId] == STATUS_VOTING, "GrantsDAO: not voting");
-        require(block.timestamp >= _propVotingEndsAt[proposalId], "GrantsDAO: voting still open");
-
-        uint128 yesW = _propYes[proposalId];
-        uint128 noW = _propNo[proposalId];
-        uint128 partW = yesW + noW + _propAbstain[proposalId];
-        uint128 denom = totalActiveVotingPower;
-
-        bool quorumOk = denom > 0 && (partW * uint128(BPS_DENOM) >= denom * uint128(quorumBps));
-        bool approvedOk = (yesW + noW > 0) && (yesW * uint128(BPS_DENOM) > (yesW + noW) * uint128(approvalBps));
-
-        if (quorumOk && approvedOk) {
-            uint64 eta = block.timestamp + timelockMs;
-            _propStatus[proposalId] = STATUS_QUEUED;
-            _propTimelockEta[proposalId] = eta;
-            emit ProposalQueued(proposalId, eta);
-        } else {
-            _propStatus[proposalId] = STATUS_REJECTED;
-        }
-    }
-
-    /// @notice `> 1/3` reputation-weighted emergency veto brake during execution timelock.
-    function vetoProposal(uint64 proposalId) external {
-        require(_propStatus[proposalId] == STATUS_QUEUED, "GrantsDAO: not queued");
-        require(block.timestamp < _propTimelockEta[proposalId], "GrantsDAO: timelock passed");
-
-        tag32 voter = msg.sender;
-        require(!vetoedBy[proposalId][voter], "GrantsDAO: already vetoed");
-        uint128 power = effectiveVotingPower(voter);
-        require(power > 0, "GrantsDAO: no voting reputation");
-
-        vetoedBy[proposalId][voter] = true;
-        uint128 newVeto = _propVeto[proposalId] + power;
-        _propVeto[proposalId] = newVeto;
-
-        if (newVeto * 3 > totalActiveVotingPower) {
-            _propStatus[proposalId] = STATUS_VETOED;
-            emit ProposalVetoed(proposalId, newVeto);
-        }
-    }
-
-    /// @notice Permissionless award finalization after timelock expiry without veto.
-    function finalizeAndAward(uint64 proposalId) external {
-        require(_propStatus[proposalId] == STATUS_QUEUED, "GrantsDAO: not queued");
-        require(block.timestamp >= _propTimelockEta[proposalId], "GrantsDAO: timelock active");
-        _executeAward(proposalId);
-    }
-
-    /// @notice Initial Grant Authority (Grexie on Maranaia bootstrap) ratification for active or
-    ///         queued proposals. Disabled permanently once `enablePermissionlessDaoMode()` runs.
-    function authorityAwardGrant(uint64 proposalId) external onlyAuthority {
-        require(bootstrapMode, "GrantsDAO: bootstrap mode disabled");
-        uint8 st = _propStatus[proposalId];
-        require(st == STATUS_VOTING || st == STATUS_QUEUED, "GrantsDAO: invalid status");
-        _executeAward(proposalId);
-    }
-
-    function _executeAward(uint64 proposalId) internal {
-        uint8 poolId = _propPool[proposalId];
-        uint128 amt = _propRequested[proposalId];
-
-        // Strictly allocate ONLY from already-vested pool balance!
-        require(poolAvailable[poolId] >= amt, "GrantsDAO: insufficient vested pool funds");
-
-        // Enforce rolling 90-day quarterly expenditure limit when configured
-        uint128 qCap = poolQuarterlyCap[poolId];
-        if (qCap > 0) {
-            uint64 curQ = block.timestamp / QUARTER_MS;
-            if (curQ > poolQuarterIndex[poolId]) {
-                poolQuarterIndex[poolId] = curQ;
-                poolQuarterSpent[poolId] = 0;
-            }
-            uint128 nextSpent = poolQuarterSpent[poolId] + amt;
-            require(nextSpent <= qCap, "GrantsDAO: quarterly cap exceeded");
-            poolQuarterSpent[poolId] = nextSpent;
+            _r(ms >= tm && cl <= MAX_CLIFF_MS && vs <= MAX_VEST_MS);
         }
 
-        poolAvailable[poolId] = poolAvailable[poolId] - amt;
-        poolAllocated[poolId] = poolAllocated[poolId] + amt;
-        _propStatus[proposalId] = STATUS_AWARDED;
-        _propVestingStartAt[proposalId] = block.timestamp;
+        uint64 id = proposalCount + 1;
+        proposalCount = id;
+        _spkFl[s] = fl + 4;
 
-        if (poolId == POOL_SPONSORED) {
-            bytes32 target = _propSponsoredContract[proposalId];
-            require(!_scActive[target], "GrantsDAO: contract already sponsored");
-            uint64 dur = _propVestingMs[proposalId];
-            uint64 exp = dur > 0 ? (block.timestamp + dur) : (block.timestamp + QUARTER_MS);
-            _scActive[target] = true;
-            _scProposalId[target] = proposalId;
-            _scApproved[target] = amt;
-            _scSpent[target] = 0;
-            _scMaxFeePerTx[target] = _propMaxFeePerTx[proposalId];
-            _scMaxSpendPerEpoch[target] = _propMaxSpendPerEpoch[proposalId];
-            _scExpiresAt[target] = exp;
-            emit SponsoredContractRegistered(target, proposalId, amt, exp);
-        }
-
-        emit GrantAwarded(proposalId, poolId, _propRecipient[proposalId], amt);
-    }
-
-    // =========================================================================
-    // 6. Milestones, Per-Grant Vesting & Shielded Honeypot Payouts
-    // =========================================================================
-
-    /// @notice Approves the next deliverable milestone on an awarded grant.
-    ///         Enforces conflict-of-interest recusal (recipient cannot self-approve).
-    function approveMilestone(uint64 proposalId) external {
-        require(_propStatus[proposalId] == STATUS_AWARDED, "GrantsDAO: not awarded");
-        tag32 caller = msg.sender;
-        require(
-            caller == grantAuthority || repReviewerBps[caller] >= 5000,
-            "GrantsDAO: not reviewer or authority"
-        );
-        require(caller != _propRecipient[proposalId], "GrantsDAO: self-approval forbidden");
-
-        uint8 cur = _propApprovedMilestones[proposalId];
-        uint8 total = _propMilestones[proposalId];
-        require(cur < total, "GrantsDAO: all milestones approved");
-        cur = cur + 1;
-        _propApprovedMilestones[proposalId] = cur;
-
-        // Accrue progressive Grantee Delivery Reputation (R_grant <= 10000, zero voting power)
-        tag32 rec = _propRecipient[proposalId];
-        uint16 curRep = repGranteeBps[rec];
-        uint16 nextRep = curRep + 1500;
-        if (nextRep > BPS_DENOM) nextRep = BPS_DENOM;
-        repGranteeBps[rec] = nextRep;
-
-        emit MilestoneApproved(proposalId, cur, caller);
-    }
-
-    /// @notice Computes the exact claimable vested native FORT base units for an awarded grant
-    ///         honoring upfront %, cliff duration, linear vesting duration, and milestone gate.
-    function claimableGrant(uint64 proposalId) public view returns (uint128) {
-        if (_propStatus[proposalId] != STATUS_AWARDED) return 0;
-        if (_propPool[proposalId] == POOL_SPONSORED) return 0;
-
-        uint128 total = _propRequested[proposalId];
-        uint128 claimed = _propClaimed[proposalId];
-        if (claimed >= total) return 0;
-
-        uint64 start = _propVestingStartAt[proposalId];
+        _prC[id] = uint64(p) | (uint64(ST_VOTE) << 3) | (uint64(upf) << 6) | (uint64(ms) << 20);
+        _prApp[id] = a;
+        _prTitle[id] = t;
+        _prUri[id] = u;
+        _prHash[id] = h;
+        _prReq[id] = amt;
+        _prCliff[id] = cl;
+        _prVest[id] = vs;
         uint64 nowTs = block.timestamp;
-        if (nowTs < start) return 0;
+        _prCrt[id] = nowTs;
+        _prEnd[id] = nowTs + votingPeriodMs;
+        _prSnapP[id] = _totPow;
+        uint64 cb = _qualVoters >= 20 ? (uint64(1) << 60) : 0;
+        _prSnapC[id] = uint64(sq) | (uint64(sa) << 14) | ((stl / 1000) << 28) | cb;
 
-        uint128 upfront = (total * uint128(_propUpfrontBps[proposalId])) / uint128(BPS_DENOM);
-        uint64 cliffEnd = start + _propCliffMs[proposalId];
-        uint64 vestDur = _propVestingMs[proposalId];
-
-        uint128 timeVested = upfront;
-        if (nowTs >= cliffEnd) {
-            if (vestDur == 0) {
-                timeVested = total;
-            } else {
-                uint64 elapsed = nowTs - cliffEnd;
-                if (elapsed >= vestDur) {
-                    timeVested = total;
-                } else {
-                    uint128 rem = total - upfront;
-                    timeVested = upfront + (rem * uint128(elapsed)) / uint128(vestDur);
-                }
-            }
+        if (p == POOL_SPONSORED) {
+            _prSc[id] = sc;
+            _prFee[id] = fee;
+            _prEp[id] = ep;
         }
-
-        // Apply milestone gating when milestoneCount > 1
-        uint8 msTotal = _propMilestones[proposalId];
-        uint128 msCap = total;
-        if (msTotal > 1) {
-            uint8 msDone = _propApprovedMilestones[proposalId];
-            uint128 msUnlocked = (total * uint128(msDone)) / uint128(msTotal);
-            msCap = msUnlocked > upfront ? msUnlocked : upfront;
-        }
-
-        uint128 vested = timeVested < msCap ? timeVested : msCap;
-        if (vested <= claimed) return 0;
-        return vested - claimed;
+        return id;
     }
 
-    /// @notice Claims all currently vested FORT for an awarded grant directly into the recipient's
-    ///         registered Honeypot `forts2:` shielded wallet via `shielded.emitNote`.
-    function claimGrantVested(uint64 proposalId) external returns (uint128) {
-        require(_propStatus[proposalId] == STATUS_AWARDED, "GrantsDAO: not awarded");
-        uint8 poolId = _propPool[proposalId];
-        require(poolId != POOL_SPONSORED, "GrantsDAO: sponsored pool is non-extractable");
+    // =========================================================================
+    // 5. Voting, Timelock, Veto & Award
+    // =========================================================================
 
-        tag32 rec = _propRecipient[proposalId];
-        require(msg.sender == rec, "GrantsDAO: not grant recipient");
+    function castVote(uint64 id, uint8 ch) external {
+        uint64 c = _prC[id];
+        _r(((c >> 3) & 7) == ST_VOTE && block.timestamp < _prEnd[id] && ch >= 1 && ch <= 3);
+        tag32 v = msg.sender;
+        bytes32 vk = _fk(0, id, v);
+        _r(!_bk[vk]);
+        _noSelf(v, id);
+        uint64 pw = _capPow(id, v);
+        _r(pw > 0);
 
-        uint128 due = claimableGrant(proposalId);
-        require(due > 0, "GrantsDAO: nothing claimable yet");
-
-        bytes32 spendPk = _partSpendPk[rec];
-        bytes memory viewingEk = _partViewingEk[rec];
-        require(viewingEk.length == VIEWING_EK_LEN, "GrantsDAO: missing forts2 address");
-
-        // Checks-effects-interactions
-        uint128 newClaimed = _propClaimed[proposalId] + due;
-        _propClaimed[proposalId] = newClaimed;
-        poolAllocated[poolId] = poolAllocated[poolId] - due;
-        poolClaimed[poolId] = poolClaimed[poolId] + due;
-        if (newClaimed == _propRequested[proposalId]) {
-            _propStatus[proposalId] = STATUS_COMPLETED;
-        }
-
-        bytes32 noteCm = shielded.emitNote(viewingEk, spendPk, due, "FIP-116 Grant");
-        emit GrantVestedClaimed(proposalId, rec, due, noteCm);
-        return due;
+        _bk[vk] = true;
+        _prC[id] = c + (uint64(1) << 44);
+        if (ch == 1) _prY[id] = _prY[id] + pw;
+        else if (ch == 2) _prN[id] = _prN[id] + pw;
+        else _prA[id] = _prA[id] + pw;
     }
 
-    /// @notice Revokes an abandoned or fraudulent grant, reclaiming 100% of unvested/unclaimed
-    ///         funds back into the originating ring-fenced pool and slashing grantee reputation.
-    function revokeGrant(uint64 proposalId, bool fraudSlash) external onlyAuthority {
-        require(_propStatus[proposalId] == STATUS_AWARDED, "GrantsDAO: not awarded");
-        uint8 poolId = _propPool[proposalId];
-        uint128 unclaimed = _propRequested[proposalId] - _propClaimed[proposalId];
+    function queueProposal(uint64 id) external {
+        uint64 c = _prC[id];
+        _r(((c >> 3) & 7) == ST_VOTE && block.timestamp >= _prEnd[id]);
+        uint64 y = _prY[id];
+        uint64 n = _prN[id];
+        uint64 pt = y + n + _prA[id];
+        uint64 dn = _prSnapP[id];
+        uint64 sc = _prSnapC[id];
+        uint64 sq = sc & 0x3FFF;
+        uint64 sa = (sc >> 14) & 0x3FFF;
+        uint64 stl = ((sc >> 28) & 0xFFFFFFFF) * 1000;
 
-        if (poolId == POOL_SPONSORED) {
-            bytes32 target = _propSponsoredContract[proposalId];
-            if (_scActive[target]) {
-                unclaimed = _scApproved[target] - _scSpent[target];
-                _scActive[target] = false;
-            }
-        }
-
-        _propStatus[proposalId] = STATUS_REVOKED;
-        if (unclaimed > 0) {
-            poolAllocated[poolId] = poolAllocated[poolId] - unclaimed;
-            poolAvailable[poolId] = poolAvailable[poolId] + unclaimed;
-        }
-
-        tag32 rec = _propRecipient[proposalId];
-        if (fraudSlash) {
-            repGranteeBps[rec] = 0;
-            repFraudSlashed[rec] = true;
-            uint128 oldPower = _trackedPower[rec];
-            if (oldPower > 0) {
-                _trackedPower[rec] = 0;
-                totalActiveVotingPower = totalActiveVotingPower - oldPower;
-            }
+        if (dn > 0 && pt * 10000 >= dn * sq && (y + n > 0) && y * 10000 > (y + n) * sa) {
+            _prC[id] = _setSt(c, ST_QUEUE);
+            _prEta[id] = block.timestamp + stl;
         } else {
-            uint16 cur = repGranteeBps[rec];
-            repGranteeBps[rec] = cur > 2500 ? (cur - 2500) : 0;
+            _prC[id] = _setSt(c, ST_REJ);
+            _relSlot(id);
+        }
+    }
+
+    function vetoProposal(uint64 id) external {
+        uint64 c = _prC[id];
+        _r(((c >> 3) & 7) == ST_QUEUE && block.timestamp < _prEta[id]);
+        bytes32 k = _fk(1, id, msg.sender);
+        _r(!_bk[k]);
+        uint64 pw = _capPow(id, msg.sender);
+        _r(pw > 0);
+        _bk[k] = true;
+        uint64 nv = _prV[id] + pw;
+        _prV[id] = nv;
+        if (nv * 3 > _prSnapP[id]) {
+            _prC[id] = _setSt(c, ST_VETO);
+            _relSlot(id);
+        }
+    }
+
+    function finalizeAndAward(uint64 id) external {
+        uint64 c = _prC[id];
+        _r(((c >> 3) & 7) == ST_QUEUE && block.timestamp >= _prEta[id]);
+        _award(id, c);
+    }
+
+    function authorityAwardGrant(uint64 id) external {
+        _rba();
+        uint64 c = _prC[id];
+        uint64 st = (c >> 3) & 7;
+        _r(st == ST_VOTE || st == ST_QUEUE);
+        _award(id, c);
+    }
+
+    function _award(uint64 id, uint64 c) internal {
+        uint8 p = uint8(c & 7);
+        uint128 amt = _prReq[id];
+        uint128 pa = poolAvailable[p];
+        uint64 w = block.timestamp / WEEK_MS;
+        _r(pa >= amt && _rSum(p, w, 13) + amt <= _qCap(p) && _rSum(p, w, 52) + amt <= _aCap(p));
+        _pBkt[p][w] = _pBkt[p][w] + amt;
+        poolAvailable[p] = pa - amt;
+        _pAlloc[p] = _pAlloc[p] + amt;
+        _prC[id] = _setSt(c, ST_AWARD) | ((w & 0xFFFF) << 28);
+        _prVst[id] = block.timestamp;
+        _escrow = _escrow + amt;
+
+        (uint128 ht, , ) = custody.balances();
+        _r(ht >= _escrow);
+
+        if (p == POOL_SPONSORED) {
+            bytes32 tg = _prSc[id];
+            _r((_scM[tg] & 1) == 0);
+            _scM[tg] = 1 | (id << 8);
+        }
+    }
+
+    // =========================================================================
+    // 6. Milestones, Challenge Window, Vesting & Revocation
+    // =========================================================================
+
+    
+
+    function approveMilestone(uint64 id) external {
+        uint64 c = _prC[id];
+        _r(((c >> 3) & 7) == ST_AWARD && (c & 7) != POOL_SPONSORED);
+        uint64 st = _msS[id];
+        if ((st >> 16) > 0 && block.timestamp >= (st >> 16)) { c = _finMs(id, c); st = 0; }
+        tag32 m = msg.sender;
+        uint64 r = _pR[m];
+        bytes32 s = _pSpk[m];
+        _r((r & 2) == 0 && (s == bytes32(0) || (_spkFl[s] & 2) == 0) && (_ia() || (((r >> 30) & 0x3FFF) >= 5000 && block.timestamp < _pUpdAt[m] + QTR_MS * 2)));
+        _noSelf(m, id);
+
+        uint8 cur = uint8((c >> 24) & 0xF);
+        _r(cur < uint8((c >> 20) & 0xF) && (st >> 16) == 0);
+        uint8 ep = uint8((st >> 8) & 0xFF);
+        bytes32 ak = _fk(65536 | (uint64(cur) << 8) | uint64(ep), id, m);
+        _r(!_bk[ak]);
+
+        uint8 cnt = uint8(st & 0xFF);
+
+        _bk[ak] = true;
+        cnt = cnt + 1;
+        uint64 rd = cnt >= 2 ? (block.timestamp + WEEK_MS) : 0;
+        _msS[id] = uint64(cnt) | (uint64(ep) << 8) | (rd << 16);
+    }
+
+    function challengeMilestone(uint64 id) external {
+        uint64 st = _msS[id];
+        uint64 rd = st >> 16;
+        _r(rd > 0 && block.timestamp < rd);
+        uint64 pw = _capPow(id, msg.sender);
+        _r(pw > 0 && pw * 25 >= _prSnapP[id]);
+        _msS[id] = uint64(((st >> 8) + 1) & 0xFF) << 8;
+    }
+
+    function _finMs(uint64 id, uint64 c) internal returns (uint64) {
+        _msS[id] = 0;
+        c = c + (uint64(1) << 24);
+        _prC[id] = c;
+        tag32 rec = _prApp[id];
+        uint64 r = _pR[rec];
+        uint64 g = ((r >> 16) & 0x3FFF) + 1500;
+        if (g > BPS) g = BPS;
+        _pR[rec] = (r ^ (((r >> 16) & 0x3FFF) << 16)) | (g << 16);
+        return c;
+    }
+
+    function claimableGrant(uint64 id) public view returns (uint128) {
+        uint64 c = _prC[id];
+        if (((c >> 3) & 7) != ST_AWARD || (c & 7) == POOL_SPONSORED) return 0;
+        uint128 tot = _prReq[id];
+        uint128 clm = _prClm[id];
+        uint64 st = _prVst[id];
+        uint64 nowTs = block.timestamp;
+        if (clm >= tot || nowTs < st) return 0;
+
+        uint128 upf = uint128((uint256(tot) * uint256((c >> 6) & 0x3FFF)) / 10000);
+        uint64 ce = st + _prCliff[id];
+        uint64 vd = _prVest[id];
+        uint128 tv = upf;
+        if (nowTs >= ce) {
+            if (vd == 0 || (nowTs - ce) >= vd) tv = tot;
+            else tv = upf + uint128((uint256(tot - upf) * uint256(nowTs - ce)) / uint256(vd));
         }
 
-        emit GrantRevoked(proposalId, unclaimed, fraudSlash);
-    }
-
-    // =========================================================================
-    // 7. Pool 4: DAO-Approved Smart Contract Sponsorship Registry Operations
-    // =========================================================================
-
-    /// @notice Records verified sponsored fee usage against a DAO-registered smart contract.
-    function recordSponsoredUsage(bytes32 targetContract, uint128 spentDelta) external onlyAuthority {
-        require(_scActive[targetContract], "GrantsDAO: contract not active");
-        require(block.timestamp < _scExpiresAt[targetContract], "GrantsDAO: sponsorship expired");
-        uint128 nextSpent = _scSpent[targetContract] + spentDelta;
-        require(nextSpent <= _scApproved[targetContract], "GrantsDAO: exceeds grant allocation");
-
-        _scSpent[targetContract] = nextSpent;
-        uint64 pid = _scProposalId[targetContract];
-        _propClaimed[pid] = nextSpent;
-        poolAllocated[POOL_SPONSORED] = poolAllocated[POOL_SPONSORED] - spentDelta;
-        poolClaimed[POOL_SPONSORED] = poolClaimed[POOL_SPONSORED] + spentDelta;
-
-        emit SponsoredUsageRecorded(targetContract, spentDelta, nextSpent);
-    }
-
-    /// @notice Permissionlessly reclaims unused sponsorship allocation back to Pool 4 after expiry.
-    function reclaimExpiredSponsorship(bytes32 targetContract) external returns (uint128) {
-        require(_scActive[targetContract], "GrantsDAO: not active");
-        require(block.timestamp >= _scExpiresAt[targetContract], "GrantsDAO: not expired");
-
-        uint128 rem = _scApproved[targetContract] - _scSpent[targetContract];
-        uint64 pid = _scProposalId[targetContract];
-        _scActive[targetContract] = false;
-        _propStatus[pid] = STATUS_COMPLETED;
-
-        if (rem > 0) {
-            poolAllocated[POOL_SPONSORED] = poolAllocated[POOL_SPONSORED] - rem;
-            poolAvailable[POOL_SPONSORED] = poolAvailable[POOL_SPONSORED] + rem;
+        uint8 mt = uint8((c >> 20) & 0xF);
+        uint128 mc = tot;
+        if (mt > 1) {
+            uint8 md = uint8((c >> 24) & 0xF);
+            uint64 rd = _msS[id] >> 16;
+            if (rd > 0 && nowTs >= rd && md < mt) md = md + 1;
+            uint128 mu = uint128((uint256(tot) * uint256(md)) / uint256(mt));
+            mc = mu > upf ? mu : upf;
         }
-        emit SponsoredAllowanceReclaimed(targetContract, rem);
-        return rem;
+        uint128 vs = tv < mc ? tv : mc;
+        return vs <= clm ? 0 : (vs - clm);
     }
 
-    // =========================================================================
-    // 8. Public Read Views (For grants.fortitude.grexie.com & Honeypot)
-    // =========================================================================
+    function claimGrantVested(uint64 id) external returns (uint128) {
+        uint64 c = _prC[id];
+        uint8 p = uint8(c & 7);
+        tag32 rec = _prApp[id];
+        _r(((c >> 3) & 7) == ST_AWARD && p != POOL_SPONSORED && msg.sender == rec);
+        uint64 rd = _msS[id] >> 16;
+        if (rd > 0 && block.timestamp >= rd) c = _finMs(id, c);
+        uint128 d = claimableGrant(id);
+        _r(d > 0 && _pVek[rec].length == 1184);
 
-    function participantAt(uint64 index) external view returns (tag32) {
-        require(index < participantCount, "GrantsDAO: index out of bounds");
-        return _participantAt[index];
+        uint128 nc = _prClm[id] + d;
+        _prClm[id] = nc;
+        _escrow = _escrow - d;
+        _pClm(p, d);
+        if (nc == _prReq[id]) {
+            _prC[id] = _setSt(c, ST_DONE);
+            _relSlot(id);
+        }
+        shielded.emitNote(_pVek[rec], _pSpk[rec], d, "FIP-116 Grant");
+        return d;
     }
 
-    function getParticipant(tag32 account)
-        external
-        view
-        returns (
-            bool registered,
-            string memory handle,
-            string memory profileUri,
-            bytes32 spendPk,
-            uint64 registeredAt,
-            uint16 validatorBps,
-            uint64 storageUnits,
-            uint16 granteeBps,
-            uint16 reviewerBps,
-            uint128 votingPower,
-            bool fraudSlashed
-        )
-    {
-        return (
-            isRegistered[account],
-            _partHandle[account],
-            _partProfileUri[account],
-            _partSpendPk[account],
-            _partRegisteredAt[account],
-            repValidatorBps[account],
-            repStorageUnits[account],
-            repGranteeBps[account],
-            repReviewerBps[account],
-            effectiveVotingPower(account),
-            repFraudSlashed[account]
-        );
+    function revokeGrant(uint64 id, bool fs) external { _rba(); _rev(id, fs); }
+
+    function voteRevokeGrant(uint64 id, bool fs) external {
+        _r(((_prC[id] >> 3) & 7) == ST_AWARD);
+        bytes32 k = _fk(fs ? 201 : 200, id, msg.sender);
+        uint64 pw = _effR(_pR[msg.sender], msg.sender);
+        _r(!_bk[k] && pw > 0 && _totPow > 0);
+        if (_qualVoters >= 20) {
+            uint64 cp = _totPow / 20;
+            if (pw > cp) pw = cp;
+        }
+        _bk[k] = true;
+        uint64 rk = id * 2 + (fs ? 1 : 0);
+        uint64 nw = _prRevW[rk] + pw;
+        _prRevW[rk] = nw;
+        if (nw * 3 > _totPow * 2) _rev(id, fs);
     }
 
-    function getProposal(uint64 proposalId)
-        external
-        view
-        returns (
-            uint8 poolId,
-            uint8 status,
-            tag32 applicant,
-            tag32 recipient,
-            string memory title,
-            string memory specUri,
-            bytes32 specHash,
-            uint128 requestedAmount,
-            uint128 claimedAmount
-        )
-    {
-        return (
-            _propPool[proposalId],
-            _propStatus[proposalId],
-            _propApplicant[proposalId],
-            _propRecipient[proposalId],
-            _propTitle[proposalId],
-            _propSpecUri[proposalId],
-            _propSpecHash[proposalId],
-            _propRequested[proposalId],
-            _propClaimed[proposalId]
-        );
-    }
+    function _rev(uint64 id, bool fs) internal {
+        uint64 c = _prC[id];
+        _r(((c >> 3) & 7) == ST_AWARD);
+        uint8 p = uint8(c & 7);
+        uint128 u = _prReq[id] - _prClm[id];
 
-    function getProposalVesting(uint64 proposalId)
-        external
-        view
-        returns (
-            uint16 upfrontBps,
-            uint64 cliffDurationMs,
-            uint64 vestingDurationMs,
-            uint8 milestoneCount,
-            uint8 approvedMilestones,
-            uint64 createdAt,
-            uint64 votingEndsAt,
-            uint64 timelockEta,
-            uint64 vestingStartAt,
-            uint128 claimableNow
-        )
-    {
-        return (
-            _propUpfrontBps[proposalId],
-            _propCliffMs[proposalId],
-            _propVestingMs[proposalId],
-            _propMilestones[proposalId],
-            _propApprovedMilestones[proposalId],
-            _propCreatedAt[proposalId],
-            _propVotingEndsAt[proposalId],
-            _propTimelockEta[proposalId],
-            _propVestingStartAt[proposalId],
-            claimableGrant(proposalId)
-        );
-    }
-
-    function getProposalVotes(uint64 proposalId)
-        external
-        view
-        returns (
-            uint128 yesWeight,
-            uint128 noWeight,
-            uint128 abstainWeight,
-            uint128 vetoWeight,
-            uint32 voterCount
-        )
-    {
-        return (
-            _propYes[proposalId],
-            _propNo[proposalId],
-            _propAbstain[proposalId],
-            _propVeto[proposalId],
-            _propVoterCount[proposalId]
-        );
-    }
-
-    function getPoolAccounting(uint8 poolId)
-        external
-        view
-        returns (
-            uint128 available,
-            uint128 allocated,
-            uint128 claimed,
-            uint128 quarterlyCap,
-            uint128 quarterSpent
-        )
-    {
-        return (
-            poolAvailable[poolId],
-            poolAllocated[poolId],
-            poolClaimed[poolId],
-            poolQuarterlyCap[poolId],
-            poolQuarterSpent[poolId]
-        );
-    }
-
-    function getSponsoredContract(bytes32 targetContract)
-        external
-        view
-        returns (
-            bool active,
-            uint64 proposalId,
-            uint128 approvedAllocation,
-            uint128 spentAmount,
-            uint128 maxFeePerTx,
-            uint128 maxSpendPerEpoch,
-            uint64 expiresAt
-        )
-    {
-        return (
-            _scActive[targetContract],
-            _scProposalId[targetContract],
-            _scApproved[targetContract],
-            _scSpent[targetContract],
-            _scMaxFeePerTx[targetContract],
-            _scMaxSpendPerEpoch[targetContract],
-            _scExpiresAt[targetContract]
-        );
-    }
-
-    function getProposalSponsorship(uint64 proposalId)
-        external
-        view
-        returns (bytes32 sponsoredContract, uint128 maxFeePerTx, uint128 maxSpendPerEpoch)
-    {
-        return (
-            _propSponsoredContract[proposalId],
-            _propMaxFeePerTx[proposalId],
-            _propMaxSpendPerEpoch[proposalId]
-        );
-    }
-
-    function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
-        return interfaceId == 0x80ada41b || interfaceId == 0x46495074;
-    }
-
-    // =========================================================================
-    // Internal KoalaBear forts2: validation (matching FIP-101 / FRC-135)
-    // =========================================================================
-
-    function _validateForts2(
-        bytes32 spendPk,
-        bytes memory viewingEk,
-        bytes4 forts2Checksum
-    ) internal pure {
-        require(viewingEk.length == VIEWING_EK_LEN, "GrantsDAO: viewingEk must be 1184 bytes");
-        uint256 spkVal = uint256(spendPk);
-        require(spkVal != 0, "GrantsDAO: zero spendPk");
-
-        // Verify all 8 little-endian u32 limbs of spendPk are strictly < KoalaBear prime
-        for (uint256 limb = 0; limb < 8; limb = limb + 1) {
-            uint64 v = uint64((spkVal >> (limb * 32)) & 0xFFFFFFFF);
-            require(v < KOALABEAR_PRIME, "GrantsDAO: non-canonical KoalaBear spendPk");
+        if (p == POOL_SPONSORED) {
+            bytes32 stg = _prSc[id]; u = _p4Rec(stg, _scM[stg], ST_REV);
+        } else {
+            _prC[id] = _setSt(c, ST_REV);
+            if (u > 0) { _escrow = _escrow - u; _retP(p, (c >> 28) & 0xFFFF, u); }
+            _relSlot(id);
         }
 
-        bytes32 h = sha3(abi.encodePacked("fort:forts2:v1:", spendPk, viewingEk));
-        uint256 hv = uint256(h);
-        uint32 expectedBe = (uint32(hv & 0xFF) << 24)
-            | (uint32((hv >> 8) & 0xFF) << 16)
-            | (uint32((hv >> 16) & 0xFF) << 8)
-            | uint32((hv >> 24) & 0xFF);
-        require(bytes4(expectedBe) == forts2Checksum, "GrantsDAO: invalid forts2 checksum");
+        tag32 rec = _prApp[id];
+        uint64 r = _pR[rec];
+        if (fs) {
+            _pPrevBase[rec] = 0;
+            _pR[rec] = (r & 1) | 2; // keep isReg, set fraudSlashed, zero all bps & units
+            bytes32 s = _pSpk[rec];
+            if (s != bytes32(0)) _spkFl[s] = _spkFl[s] | 2;
+            _setTP(rec, 0);
+        } else {
+            uint64 g = (r >> 16) & 0x3FFF;
+            uint64 ng = g > 2500 ? (g - 2500) : 0;
+            _pR[rec] = (r ^ (g << 16)) | (ng << 16);
+        }
     }
+
+    // =========================================================================
+    // 7. Pool 4: Smart Contract Sponsorship & L1 FORT103F Bridge
+    // =========================================================================
+
+    function bridgePool4ToL1(bytes32 tg, bytes32 sid) external {
+        uint64 m = _scM[tg];
+        uint64 id = m >> 8;
+        uint64 ex = _scExp(id);
+        _r((m & 0xFF) == 1 && sid != bytes32(0) && block.timestamp < ex && (msg.sender == _prApp[id] || _ia()));
+        uint128 rm = _prReq[id] - _prClm[id];
+        _r(rm > 0);
+        _escrow = _escrow - rm;
+        _scM[tg] = 3 | (id << 8);
+        _scSid[tg] = sid;
+        callContract(_l1(), abi.encodePacked("FORT103F", sid, _prFee[id], _prEp[id], tg, ex), rm);
+    }
+
+    function recordSponsoredUsage(bytes32 tg, uint128 d) external {
+        _rba();
+        uint64 m = _scM[tg];
+        uint64 id = m >> 8;
+        uint128 ns = _prClm[id] + d;
+        _r((m & 3) == 1 && block.timestamp < _scExp(id) && d > 0 && ns <= _prReq[id]);
+        _prClm[id] = ns;
+        _pClm(POOL_SPONSORED, d);
+        _escrow = _escrow - d;
+        custody.burn(d);
+    }
+
+    function reclaimExpiredSponsorship(bytes32 tg) external returns (uint128) {
+        uint64 m = _scM[tg];
+        _r((m & 1) != 0 && block.timestamp >= _scExp(m >> 8));
+        return _p4Rec(tg, m, ST_DONE);
+    }
+
+    function _p4Rec(bytes32 tg, uint64 m, uint8 st) internal returns (uint128) {
+        uint64 id = m >> 8;
+        uint128 ap = _prReq[id];
+        uint128 ps = _prClm[id];
+        uint128 rm = ap - ps;
+
+        _scM[tg] = id << 8;
+        if ((m & 2) != 0) {
+            bytes memory rt = callContract(_l1(), abi.encodePacked("FORT103R", _scSid[tg], tg), 0);
+            uint128 lr = abi.decode(rt, (uint128));
+            _r(lr <= rm);
+            uint128 tb = ap - lr;
+            if (tb > ps) {
+                _prClm[id] = tb;
+                _pClm(POOL_SPONSORED, tb - ps);
+            }
+            rm = lr;
+        } else if (rm > 0) {
+            _escrow = _escrow - rm;
+        }
+        uint64 c = _prC[id];
+        _prC[id] = _setSt(c, st);
+        if (rm > 0) _retP(POOL_SPONSORED, (c >> 28) & 0xFFFF, rm);
+        _relSlot(id);
+        return rm;
+    }
+
+    // =========================================================================
+    // 8. Public Read Views
+    // =========================================================================
+
+    function participantAt(uint64 i) external view returns (tag32) {
+        _r(i < participantCount);
+        return _pAt[i];
+    }
+
+    function getParticipant(tag32 a)
+        external
+        view
+        returns (bool, string memory, string memory, bytes32, uint64, uint16, uint64, uint16, uint16, uint128, bool)
+    {
+        uint64 r = _pR[a];
+        return (
+            (r & 1) != 0, _pHandle[a], _pUri[a], _pSpk[a], _pRegAt[a],
+            uint16((r >> 2) & 0x3FFF), r >> 44, uint16((r >> 16) & 0x3FFF),
+            uint16((r >> 30) & 0x3FFF), uint128(_effR(r, a)), (r & 2) != 0
+        );
+    }
+
+    function getProposal(uint64 id)
+        external
+        view
+        returns (uint8, uint8, tag32, tag32, string memory, string memory, bytes32, uint128, uint128)
+    {
+        uint64 c = _prC[id];
+        tag32 a = _prApp[id];
+        return (uint8(c & 7), uint8((c >> 3) & 7), a, a, _prTitle[id], _prUri[id], _prHash[id], _prReq[id], _prClm[id]);
+    }
+
+    function getProposalVesting(uint64 id)
+        external
+        view
+        returns (uint16, uint64, uint64, uint8, uint8, uint64, uint64, uint64, uint64, uint128)
+    {
+        uint64 c = _prC[id];
+        return (
+            uint16((c >> 6) & 0x3FFF), _prCliff[id], _prVest[id],
+            uint8((c >> 20) & 0xF), uint8((c >> 24) & 0xF), _prCrt[id],
+            _prEnd[id], _prEta[id], _prVst[id], claimableGrant(id)
+        );
+    }
+
+    function getProposalVotes(uint64 id)
+        external
+        view
+        returns (uint128, uint128, uint128, uint128, uint32)
+    {
+        return (uint128(_prY[id]), uint128(_prN[id]), uint128(_prA[id]), uint128(_prV[id]), uint32(_prC[id] >> 44));
+    }
+
+    function getPoolAccounting(uint8 p)
+        external
+        view
+        returns (uint128, uint128, uint128, uint128, uint128)
+    {
+        return (poolAvailable[p], _pAlloc[p], _pClaim[p], _qCap(p), _rSum(p, block.timestamp / WEEK_MS, 13));
+    }
+
+    function getSponsoredContract(bytes32 tg)
+        external
+        view
+        returns (bool, uint64, uint128, uint128, uint128, uint128, uint64)
+    {
+        uint64 m = _scM[tg];
+        uint64 id = m >> 8;
+        return ((m & 1) != 0, id, _prReq[id], _prClm[id], _prFee[id], _prEp[id], _scExp(id));
+    }
+
+    function getProposalSponsorship(uint64 id) external view returns (bytes32, uint128, uint128) {
+        return (_prSc[id], _prFee[id], _prEp[id]);
+    }
+
+    function supportsInterface(bytes4 id) external pure returns (bool) {
+        return id == 0x80ada41b || id == 0x46495074;
+    }
+
+    // =========================================================================
+    // Compact Internal Helpers
+    // =========================================================================
+
+    function _r(bool ok) internal pure { require(ok, "G"); }
+    function _l1() internal pure returns (tag32) { return tag32(bytes32(0x06e1b3bcad723b6dc1ac0fdd62184577f3996f9c8144bb19e163c2ea8317b627)); }
+    function _pClm(uint8 p, uint128 d) internal { _pAlloc[p] = _pAlloc[p] - d; _pClaim[p] = _pClaim[p] + d; }
+    function _setSt(uint64 c, uint8 st) internal pure returns (uint64) { return (c ^ (c & 56)) | (uint64(st) << 3); }
+    function _ib() internal view returns (bool) { return bootstrapMode && grantAuthority != bytes32(0) && block.timestamp < bootstrapSunsetMs; }
+    function _ia() internal view returns (bool) { return _ib() && msg.sender == grantAuthority; }
+    function _rba() internal view { _r(_ia()); }
+    function _fk(uint64 k, uint64 id, tag32 w) internal pure returns (bytes32) { return sha3(abi.encodePacked(k, id, w)); }
+    function _aCap(uint8 p) internal pure returns (uint128) { return p == 1 ? F1M : F450K; }
+    function _qCap(uint8 p) internal view returns (uint128) { uint128 q = _pQCap[p]; return q > 0 ? q : (p == 1 ? F350K : F150K); }
+    function _scExp(uint64 id) internal view returns (uint64) { uint64 s = _prVst[id]; if (s == 0) return 0; uint64 d = _prVest[id]; return s + (d > 0 ? d : QTR_MS); }
+
+    function _ret() internal {
+        _r(grantAuthority != bytes32(0) && (msg.sender == grantAuthority || block.timestamp >= bootstrapSunsetMs));
+        bootstrapMode = false;
+        bootstrapSunsetMs = block.timestamp;
+        grantAuthority = bytes32(0);
+        _pendAuth = bytes32(0);
+    }
+
+    function _chkGov(uint64 v, uint64 t, uint16 q, uint16 a) internal view {
+        uint64 mt = chainId == 4134 ? (7 * DAY_MS) : (3 * DAY_MS);
+        _r(v >= DAY_MS && v <= 30 * DAY_MS && t >= mt && t <= 30 * DAY_MS && q >= 1000 && q <= 8000 && a >= 5000 && a <= 9000);
+    }
+
+    function _bl(tag32 a, bytes32 d, bool b) internal {
+        tag32 c = msg.sender;
+        _r(c != bytes32(0) && (_ia() || isModerator[c]));
+        if (a != bytes32(0)) {
+            bool im = isModerator[a];
+            _r(a != grantAuthority && (!im || c == grantAuthority));
+            if (b && im) isModerator[a] = false;
+            _bk[_fk(241, 0, a)] = b;
+            bytes32 s = _pSpk[a];
+            if (s != bytes32(0)) {
+                uint8 fl = _spkFl[s];
+                _spkFl[s] = b ? (fl | 1) : (fl & 254);
+            }
+        }
+        if (d != bytes32(0)) _bk[_fk(240, 0, d)] = b;
+    }
+
+    function _setRecv(tag32 m, bytes32 s, bytes memory v, bytes4 c) internal {
+        _r(v.length == 1184 && s != bytes32(0));
+        bytes memory sb = abi.encodePacked(s);
+        for (uint64 i = 0; i < 32; i = i + 4) {
+            uint32 le = uint32(uint8(sb[i])) | (uint32(uint8(sb[i + 1])) << 8) | (uint32(uint8(sb[i + 2])) << 16) | (uint32(uint8(sb[i + 3])) << 24);
+            _r(le < 2130706433);
+        }
+        _r(bytes4(sha3(abi.encodePacked("fort:forts2:v1:", s, v))) == c);
+    
+        tag32 ow = _spkOwner[s];
+        _r((_spkFl[s] & 3) == 0 && (ow == bytes32(0) || ow == m));
+        _pVek[m] = v;
+        bytes32 os = _pSpk[m];
+        if (os != bytes32(0) && os != s) {
+            _r((_spkFl[os] >> 2) == 0);
+            _spkOwner[os] = bytes32(0);
+        }
+        _pSpk[m] = s;
+        _spkOwner[s] = m;
+    }
+
+    function _noSelf(tag32 m, uint64 id) internal view {
+        tag32 rc = _prApp[id];
+        bytes32 cs = _pSpk[m];
+        _r(m != rc && (cs == bytes32(0) || cs != _pSpk[rc]));
+    }
+
+    function _setTP(tag32 a, uint64 np) internal {
+        uint64 op = _pTrkPow[a];
+        if (op == 0 && np > 0) _qualVoters = _qualVoters + 1;
+        else if (op > 0 && np == 0 && _qualVoters > 0) _qualVoters = _qualVoters - 1;
+        _pTrkPow[a] = np;
+        _totPow = _totPow - op + np;
+    }
+
+    function _dec(uint64 bp, uint64 u, uint64 ts) internal pure returns (uint64) {
+        if (bp == 0 || ts <= u) return bp;
+        uint64 e = ts - u;
+        if (e <= QTR_MS) return bp;
+        if (e >= QTR_MS * 2) return 0;
+        return (bp * ((QTR_MS * 2 - e) / 1000)) / (QTR_MS / 1000);
+    }
+
+    function _effR(uint64 r, tag32 a) internal view returns (uint64) {
+        if ((r & 2) != 0) return 0;
+        return _dec((r >> 44) * ((r >> 2) & 0x3FFF), _pUpdAt[a], block.timestamp);
+    }
+
+    function _capPow(uint64 id, tag32 v) internal view returns (uint64) {
+        uint64 r = _pR[v];
+        if ((r & 2) != 0) return 0;
+        uint64 st = _prCrt[id];
+        uint64 pw = _dec((r >> 44) * ((r >> 2) & 0x3FFF), _pUpdAt[v], st);
+        if (_pChgAt[v] > st && _pPrevBase[v] < pw) pw = _pPrevBase[v];
+        if (pw == 0) return 0;
+        if ((_prSnapC[id] >> 60) != 0) {
+            uint64 cp = _prSnapP[id] / 20;
+            if (pw > cp) pw = cp;
+        }
+        return pw;
+    }
+
+    function _rSum(uint8 p, uint64 eb, uint64 n) internal view returns (uint128) {
+        uint128 s = 0;
+        uint64 i = 0;
+        while (i < n) {
+            if (eb < i) break;
+            s = s + _pBkt[p][eb - i];
+            i = i + 1;
+        }
+        return s;
+    }
+
+    function _retP(uint8 p, uint64 aw, uint128 a) internal {
+        _pAlloc[p] = _pAlloc[p] - a;
+        poolAvailable[p] = poolAvailable[p] + a;
+        uint128 w = _pBkt[p][aw];
+        _pBkt[p][aw] = w > a ? (w - a) : 0;
+    }
+
+    function _relSlot(uint64 id) internal {
+        bytes32 s = _pSpk[_prApp[id]];
+        uint8 fl = _spkFl[s];
+        if (s != bytes32(0) && fl >= 4) _spkFl[s] = fl - 4;
+    }
+
 }

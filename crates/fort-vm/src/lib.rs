@@ -35,6 +35,174 @@ use tokio::sync::Semaphore;
 use wasmtime::component::{Component, InstancePre};
 use wasmtime::Trap;
 
+/// Typed internal error raised when Wasmtime's pooling allocator exhausts capacity (`FORLICA-015`).
+/// MUST NEVER be converted into a guest `VmStatus::Trapped` or committed as a failed `"VmError"` receipt!
+#[derive(Debug, Clone)]
+pub struct PoolExhaustedError(pub String);
+
+impl std::fmt::Display for PoolExhaustedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "internal VM pooling capacity exhausted: {}", self.0)
+    }
+}
+
+impl std::error::Error for PoolExhaustedError {}
+
+/// Typed fatal error raised when the underlying `StateProvider` returns a storage I/O error
+/// (`Grok SOLID-002`: never exposed as a guest-catchable failure).
+#[derive(Debug, Clone)]
+pub struct StorageIoError(pub String);
+
+impl std::fmt::Display for StorageIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fatal state storage I/O error: {}", self.0)
+    }
+}
+
+impl std::error::Error for StorageIoError {}
+
+/// Fixed canonical host trap categories returned deterministically across platforms (`Grok SOLID-002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostTrapCode {
+    ReadOnlyWrite,
+    UndeclaredStorageAccess,
+    InvalidFip4Header,
+    ProtocolVersionRequired,
+    EventLimit,
+    SizeLimit,
+    InvalidWord,
+    OutOfFuel,
+    HostError,
+}
+
+/// Deterministic typed host trap error preventing raw Wasmtime backtraces from crossing
+/// the consensus boundary into guest callers (`Grok SOLID-002`).
+#[derive(Debug, Clone)]
+pub struct HostTrapError {
+    pub code: HostTrapCode,
+    pub detail: &'static str,
+}
+
+impl HostTrapError {
+    pub const fn new(code: HostTrapCode, detail: &'static str) -> Self {
+        Self { code, detail }
+    }
+
+    pub const fn read_only_write() -> Self {
+        Self {
+            code: HostTrapCode::ReadOnlyWrite,
+            detail: "static-call: storage write forbidden in read-only context",
+        }
+    }
+}
+
+impl std::fmt::Display for HostTrapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail)
+    }
+}
+
+impl std::error::Error for HostTrapError {}
+
+/// Returns `true` iff `err` represents Wasmtime pooling allocator exhaustion (`FORLICA-015`).
+/// Callers (e.g. `fort-node/src/scheduler.rs`) MUST abort / retry block execution instead of
+/// committing a `"VmError"` transaction receipt!
+pub fn is_pool_exhausted_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<PoolExhaustedError>().is_some()
+        || err
+            .chain()
+            .any(|cause| cause.downcast_ref::<PoolExhaustedError>().is_some())
+}
+
+/// Returns `true` iff `err` represents a fatal underlying storage I/O error (`Grok SOLID-002`).
+pub fn is_storage_io_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<StorageIoError>().is_some()
+        || err
+            .chain()
+            .any(|cause| cause.downcast_ref::<StorageIoError>().is_some())
+}
+
+/// Checks whether a Wasmtime error raised strictly during `instantiate_async` (before any guest
+/// code executes) is a pooling allocator capacity exhaustion fault (`FORLICA-015`).
+pub(crate) fn is_instantiate_pool_error(err: &wasmtime::Error) -> bool {
+    if err.downcast_ref::<PoolExhaustedError>().is_some()
+        || err
+            .chain()
+            .any(|c| c.downcast_ref::<PoolExhaustedError>().is_some())
+    {
+        return true;
+    }
+    let msg = format!("{err:#}");
+    msg.contains("maximum concurrent")
+        || msg.contains("pooling allocator")
+        || msg.contains("pooling capacity")
+        || msg.contains("allocation limit")
+        || msg.contains("failed to allocate")
+}
+
+/// Extracts a typed fatal VM error (`PoolExhaustedError` or `StorageIoError`) that bubbled out
+/// of a nested hostcall so it is NEVER downgraded to a guest trap or revert (`FORLICA-015`, `SOLID-002`).
+pub(crate) fn extract_fatal_vm_error(err: &wasmtime::Error) -> Option<anyhow::Error> {
+    for cause in err.chain() {
+        if let Some(pe) = cause.downcast_ref::<PoolExhaustedError>() {
+            return Some(anyhow::Error::new(pe.clone()));
+        }
+        if let Some(se) = cause.downcast_ref::<StorageIoError>() {
+            return Some(anyhow::Error::new(se.clone()));
+        }
+    }
+    None
+}
+
+/// Maps an `anyhow::Error` returned by a nested `FortVm::execute_*_frame` into a `wasmtime::Error`
+/// while preserving typed `PoolExhaustedError` and `StorageIoError` across async host frames.
+pub(crate) fn map_nested_vm_err(err: anyhow::Error) -> wasmtime::Error {
+    for cause in err.chain() {
+        if let Some(pe) = cause.downcast_ref::<PoolExhaustedError>() {
+            return wasmtime::Error::new(pe.clone());
+        }
+        if let Some(se) = cause.downcast_ref::<StorageIoError>() {
+            return wasmtime::Error::new(se.clone());
+        }
+    }
+    wasmtime::Error::new(HostTrapError::new(
+        HostTrapCode::HostError,
+        "trap:host-error",
+    ))
+}
+
+/// Classifies any non-fatal Wasmtime execution error into a fixed, platform-independent
+/// deterministic `(is_out_of_fuel, canonical_code)` pair (`Grok SOLID-002`).
+/// NEVER exposes raw Wasmtime backtraces or inspects arbitrary diagnostic text substrings!
+pub(crate) fn classify_guest_trap(err: &wasmtime::Error, out_of_fuel: bool) -> (bool, &'static str) {
+    if out_of_fuel {
+        return (true, "out of fuel");
+    }
+    for cause in err.chain() {
+        if let Some(h) = cause.downcast_ref::<HostTrapError>() {
+            return if h.code == HostTrapCode::OutOfFuel {
+                (true, "out of fuel")
+            } else {
+                (false, h.detail)
+            };
+        }
+        if let Some(trap) = cause.downcast_ref::<Trap>() {
+            return match trap {
+                Trap::OutOfFuel => (true, "out of fuel"),
+                Trap::UnreachableCodeReached => (false, "trap:unreachable"),
+                Trap::MemoryOutOfBounds => (false, "trap:memory-oob"),
+                Trap::TableOutOfBounds => (false, "trap:table-oob"),
+                Trap::IntegerOverflow => (false, "trap:int-overflow"),
+                Trap::IntegerDivisionByZero => (false, "trap:div-by-zero"),
+                Trap::StackOverflow => (false, "trap:stack-overflow"),
+                Trap::IndirectCallToNull | Trap::BadSignature => (false, "trap:indirect-call"),
+                _ => (false, "trap:wasm-trap"),
+            };
+        }
+    }
+    (false, "trap:host-error")
+}
+
 /// Maximum number of precompiled contracts kept hot in native memory (`[M-04]`).
 pub const MAX_CACHED_CONTRACTS: usize = 1024;
 const WASM_BINARY_MAGIC: &[u8; 4] = b"\0asm";
@@ -125,8 +293,8 @@ struct CachedContract {
     storage_mode: StorageMode,
 }
 
-// A compiled V7/V8/V9/V11/V12/V13 component must never make a new import linkable in older protocol replay.
-type CacheKey = ([u8; 32], bool, bool, bool, bool, bool, bool);
+// A compiled V7/V8/V9/V11/V12/V13/V15 component must never make a new import linkable in older protocol replay.
+type CacheKey = ([u8; 32], bool, bool, bool, bool, bool, bool, bool);
 
 #[derive(Default)]
 struct BoundedContractCache {
@@ -188,6 +356,10 @@ pub struct VmExecutionResult {
     pub write_batch: Option<StateWriteBatch>,
     /// Total shielded payout value emitted by the contract on success (deducted from contract balance).
     pub emitted_value_total: u128,
+    /// Disjoint legacy non-custody emissions from root contract only (`MONETARY-009`).
+    pub legacy_root_emitted_total: u128,
+    /// Disjoint `FIP-115` Mode A custody/bucket emissions across root and child contracts (`MONETARY-009`).
+    pub custody_emitted_total: u128,
     /// Total prefunded principal forwarded atomically from an immutable `FIP-101` vesting contract (`FIP-116`).
     pub vesting_forwarded_total: u128,
     /// Total shielded `attached_value` accepted into `FIP-115` custody during this call (`v0.7.0`).
@@ -196,10 +368,36 @@ pub struct VmExecutionResult {
     pub custody_burned: u128,
     /// Total native FORT permanently burned via `FIP-115` Mode B `transform-custody-notes` (`v0.8.0`, `[CRIT-01]`).
     pub mode_b_custody_burned: u128,
+    /// Total Mode A contract custody debited into L1 `FORT103F` sponsor budgets (`DAO-001`).
+    pub sponsor_custody_funded: u128,
+    /// Total unspent L1 `FORT103R` sponsor budget reclaimed back into contract custody (`DAO-001`).
+    pub sponsor_custody_reclaimed: u128,
     /// Updated `ContractCustodyState.custody_balance` when `FIP-115` custody state was mutated (`v0.7.0`).
     pub custody_final_balance: Option<u128>,
     /// All contracts whose Mode A `custody_balance` was modified in this transaction (`v0.8.0`, V13 multi-contract).
     pub custody_final_balances: BTreeMap<fort_crypto::Address, u128>,
+}
+
+impl VmExecutionResult {
+    fn failed(status: VmStatus, fuel_consumed: u64) -> Self {
+        Self {
+            events: vec![],
+            status,
+            fuel_consumed,
+            write_batch: None,
+            emitted_value_total: 0,
+            legacy_root_emitted_total: 0,
+            custody_emitted_total: 0,
+            vesting_forwarded_total: 0,
+            custody_accepted_amount: 0,
+            custody_burned: 0,
+            mode_b_custody_burned: 0,
+            sponsor_custody_funded: 0,
+            sponsor_custody_reclaimed: 0,
+            custody_final_balance: None,
+            custody_final_balances: BTreeMap::new(),
+        }
+    }
 }
 
 /// Deterministic integer-only smart-contract VM wrapping `solid-core`'s Chain Mode.
@@ -215,6 +413,9 @@ pub struct FortVm {
     v11_fip115: bool,
     v12_clone_init: bool,
     v13_l3_composability: bool,
+    v15_features: bool,
+    chain_id: u64,
+    genesis_hash: [u8; 32],
     max_bytecode_bytes: usize,
     slot_semaphore: Arc<Semaphore>,
     cache: Arc<RwLock<BoundedContractCache>>,
@@ -227,26 +428,34 @@ impl FortVm {
         pq_fuel: PqFuelSchedule,
     ) -> Result<Self> {
         let max_bytecode_bytes = chain_config.max_bytecode_bytes;
-        // Reserve `MAX_DELEGATE_DEPTH + 1` pool instances per top-level permit (`[VM-C01]`, `[VM-AUD-04]`)
-        // and ensure core-instance/memory/table/stack pool ceilings accommodate multi-core-instance
-        // components across all concurrent top-level permits without nondeterministic pool exhaustion!
+        // Reserve `MAX_DELEGATE_DEPTH + 1` pool instances per top-level permit (`[VM-C01]`, `[VM-AUD-04]`,
+        // `FORLICA-015` / `SOLID-001`) and ensure core-instance/memory/table/stack pool ceilings strictly
+        // match `ChainConfig`'s per-component validation caps across all concurrent permits.
         let slots_per_call = (MAX_DELEGATE_DEPTH as usize) + 1;
+        let core_per_comp = chain_config.max_core_instances_per_component.max(4);
+        let mem_per_comp = chain_config.max_memories_per_component.max(4);
+        let tbl_per_comp = chain_config.max_tables_per_component.max(4);
         if let Some(ref mut p) = chain_config.pooling {
             if (p.total_component_instances as usize) < slots_per_call {
                 p.total_component_instances = slots_per_call as u32;
             }
-            let min_core_slots = p.total_component_instances.saturating_mul(4);
+            let min_core_slots = p.total_component_instances.saturating_mul(core_per_comp);
+            let min_mem_slots = p.total_component_instances.saturating_mul(mem_per_comp);
+            let min_tbl_slots = p.total_component_instances.saturating_mul(tbl_per_comp);
+            let min_stack_slots = p
+                .total_component_instances
+                .saturating_mul(core_per_comp.max(2));
             if p.total_core_instances < min_core_slots {
                 p.total_core_instances = min_core_slots;
             }
-            if p.total_memories < min_core_slots {
-                p.total_memories = min_core_slots;
+            if p.total_memories < min_mem_slots {
+                p.total_memories = min_mem_slots;
             }
-            if p.total_tables < min_core_slots {
-                p.total_tables = min_core_slots;
+            if p.total_tables < min_tbl_slots {
+                p.total_tables = min_tbl_slots;
             }
-            if p.total_stacks < min_core_slots {
-                p.total_stacks = min_core_slots;
+            if p.total_stacks < min_stack_slots {
+                p.total_stacks = min_stack_slots;
             }
         }
         let pool_slots = chain_config
@@ -286,6 +495,9 @@ impl FortVm {
             v11_fip115: false,
             v12_clone_init: false,
             v13_l3_composability: false,
+            v15_features: false,
+            chain_id: 4314,
+            genesis_hash: [0u8; 32],
             max_bytecode_bytes,
             slot_semaphore: Arc::new(Semaphore::new(top_level_permits)),
             cache: Arc::new(RwLock::new(BoundedContractCache::default())),
@@ -331,6 +543,33 @@ impl FortVm {
         Ok(Self::with_defaults()?.for_protocol(13))
     }
 
+    /// Convenience constructor with Protocol V15 (`v0.8.7`: FTL2ST02 domain binding, Mode B v2 ctx hash,
+    /// EIP-150 63/64 gas reserve, and L1 FORT103F/R precompile bridge) enabled.
+    pub fn with_v15_defaults() -> Result<Self> {
+        Ok(Self::with_defaults()?.for_protocol(15))
+    }
+
+    /// Configures the consensus `chain_id` exposed to `verify-stark` (`ZK-010`), `chain-id()`,
+    /// Mode B `CustodyTransformAir` v2 (`ZK-005`), and `FORT103F` PoP verification (`MONETARY-008`).
+    pub fn with_chain_id(mut self, chain_id: u64) -> Self {
+        self.chain_id = chain_id;
+        self
+    }
+
+    /// Configures the consensus `genesis_hash` bound into Mode B v2 custody transforms (`ZK-005`)
+    /// and `FORT103F` PoP verification (`MONETARY-008`).
+    pub fn with_genesis_hash(mut self, genesis_hash: [u8; 32]) -> Self {
+        self.genesis_hash = genesis_hash;
+        self
+    }
+
+    /// Configures both `(chain_id, genesis_hash)` on this `FortVm` view.
+    pub fn with_chain_context(mut self, chain_id: u64, genesis_hash: [u8; 32]) -> Self {
+        self.chain_id = chain_id;
+        self.genesis_hash = genesis_hash;
+        self
+    }
+
     /// Node callers derive the version from the consensus schedule for this block.
     /// A cheap view shares the engine, bounded cache and concurrency semaphore.
     pub fn for_protocol(&self, version: u32) -> Self {
@@ -341,7 +580,21 @@ impl FortVm {
         vm.v11_fip115 = version >= 11;
         vm.v12_clone_init = version >= 12;
         vm.v13_l3_composability = version >= 13;
+        vm.v15_features = version >= 15;
         vm
+    }
+
+    /// Returns `true` when Protocol V15 (`v0.8.7` security remediations) is active.
+    pub fn v15_features(&self) -> bool {
+        self.v15_features
+    }
+
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    pub fn genesis_hash(&self) -> [u8; 32] {
+        self.genesis_hash
     }
 
     /// Returns `true` when Protocol V12 (`v0.7.1`: code-copying & creator-only init) is active.
@@ -445,6 +698,7 @@ impl FortVm {
             self.v11_fip115,
             self.v12_clone_init,
             self.v13_l3_composability,
+            self.v15_features,
         );
         if let Some(existing) = self.cache.read().unwrap().get(&key) {
             return Ok(existing);
@@ -521,6 +775,7 @@ impl FortVm {
             self.v11_fip115,
             self.v12_clone_init,
             self.v13_l3_composability,
+            self.v15_features,
         ))
     }
 
@@ -613,6 +868,9 @@ impl FortVm {
             v11_fip115: self.v11_fip115,
             v12_clone_init: self.v12_clone_init,
             v13_l3_composability: self.v13_l3_composability,
+            v15_features: self.v15_features,
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
             is_init_frame,
             vm_handle: Some(vm_clone),
             storage_mode: child_storage_mode,
@@ -626,13 +884,14 @@ impl FortVm {
         let instance = match cached.instance_pre.instantiate_async(&mut store).await {
             Ok(inst) => inst,
             Err(err) => {
-                let msg = format!("{err:#}");
-                if msg.contains("maximum concurrent")
-                    || msg.contains("pooling")
-                    || msg.contains("allocation limit")
-                {
-                    // Internal pool fault MUST NOT surface as a nondeterministic guest `Ok(Err(...))` (`[VM-C01]`).
-                    bail!("internal VM pooling capacity exhausted during delegate-call: {msg}");
+                if is_instantiate_pool_error(&err) {
+                    // Internal pool fault MUST NOT surface as a nondeterministic guest `Ok(Err(...))` (`FORLICA-015`).
+                    return Err(anyhow::Error::new(PoolExhaustedError(format!(
+                        "delegate-call instantiate: {err:#}"
+                    ))));
+                }
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
                 }
                 let remaining = store.get_fuel().unwrap_or(0);
                 let fuel_used = gas_limit.saturating_sub(remaining);
@@ -645,12 +904,9 @@ impl FortVm {
                     TxOverlay::new(contract_addr, snapshot_clone),
                 );
                 let out_journal = store.data().get_extension::<slots::Journal>().cloned();
-                let is_oof = store.data().out_of_fuel
-                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
-                    || msg.contains("all fuel consumed")
-                    || msg.contains("OutOfFuel");
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
                 return Ok((
-                    Err(format!("delegate-call trapped: {err}")),
+                    Err(code.to_string()),
                     out_overlay,
                     out_journal,
                     fuel_used,
@@ -673,9 +929,10 @@ impl FortVm {
                 func.call_async(&mut store, ()).await?;
                 Ok(Ok(Vec::new()))
             } else {
-                Err(wasmtime::Error::msg(
+                Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::HostError,
                     "delegate-call target exports neither `execute` nor `run`",
-                ))
+                )))
             }
         }
         .await;
@@ -701,18 +958,12 @@ impl FortVm {
             Ok(Ok(bytes)) => (Ok(bytes), out_overlay, out_journal, fuel_used, false, effective_storage_mode),
             Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false, caller_storage_mode),
             Err(err) => {
-                let err_chain = format!("{err:#}");
-                let is_oof = store.data().out_of_fuel
-                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
-                    || err_chain.contains("all fuel consumed")
-                    || err_chain.contains("OutOfFuel");
-                let reason = if err_chain.contains("static-call: storage write forbidden in read-only context") {
-                    "static-call: storage write forbidden in read-only context".to_string()
-                } else {
-                    format!("delegate-call trapped: {err_chain}")
-                };
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
+                }
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
                 (
-                    Err(reason),
+                    Err(code.to_string()),
                     out_overlay,
                     out_journal,
                     fuel_used,
@@ -786,6 +1037,9 @@ impl FortVm {
             v11_fip115: self.v11_fip115,
             v12_clone_init: self.v12_clone_init,
             v13_l3_composability: self.v13_l3_composability,
+            v15_features: self.v15_features,
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
             is_init_frame: false,
             vm_handle: Some(vm_clone),
             storage_mode: cached.storage_mode,
@@ -799,12 +1053,13 @@ impl FortVm {
         let instance = match cached.instance_pre.instantiate_async(&mut store).await {
             Ok(inst) => inst,
             Err(err) => {
-                let msg = format!("{err:#}");
-                if msg.contains("maximum concurrent")
-                    || msg.contains("pooling")
-                    || msg.contains("allocation limit")
-                {
-                    bail!("internal VM pooling capacity exhausted during call-contract: {msg}");
+                if is_instantiate_pool_error(&err) {
+                    return Err(anyhow::Error::new(PoolExhaustedError(format!(
+                        "call-contract instantiate: {err:#}"
+                    ))));
+                }
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
                 }
                 let remaining = store.get_fuel().unwrap_or(0);
                 let fuel_used = gas_limit.saturating_sub(remaining);
@@ -818,13 +1073,9 @@ impl FortVm {
                 );
                 out_overlay.pop_call_frame(frame_save);
                 let out_journal = store.data().get_extension::<slots::Journal>().cloned();
-                let is_oof = store.data().out_of_fuel
-                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
-                    || msg.contains("all fuel consumed")
-                    || msg.contains("OutOfFuel");
-                let call_kind = if read_only { "static-call" } else { "call-contract" };
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
                 return Ok((
-                    Err(format!("{call_kind} trapped: {err}")),
+                    Err(code.to_string()),
                     out_overlay,
                     out_journal,
                     fuel_used,
@@ -846,9 +1097,10 @@ impl FortVm {
                 func.call_async(&mut store, ()).await?;
                 Ok(Ok(Vec::new()))
             } else {
-                Err(wasmtime::Error::msg(
+                Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::HostError,
                     "call-contract target exports neither `execute` nor `run`",
-                ))
+                )))
             }
         }
         .await;
@@ -898,19 +1150,12 @@ impl FortVm {
             }
             Ok(Err(reason)) => (Err(reason), out_overlay, out_journal, fuel_used, false),
             Err(err) => {
-                let err_chain = format!("{err:#}");
-                let is_oof = store.data().out_of_fuel
-                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
-                    || err_chain.contains("all fuel consumed")
-                    || err_chain.contains("OutOfFuel");
-                let call_kind = if read_only { "static-call" } else { "call-contract" };
-                let reason = if err_chain.contains("static-call: storage write forbidden in read-only context") {
-                    "static-call: storage write forbidden in read-only context".to_string()
-                } else {
-                    format!("{call_kind} trapped: {err_chain}")
-                };
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
+                }
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
                 (
-                    Err(reason),
+                    Err(code.to_string()),
                     out_overlay,
                     out_journal,
                     fuel_used,
@@ -959,6 +1204,9 @@ impl FortVm {
                     v11_fip115: self.v11_fip115,
                     v12_clone_init: self.v12_clone_init,
                     v13_l3_composability: self.v13_l3_composability,
+                    v15_features: self.v15_features,
+                    chain_id: self.chain_id,
+                    genesis_hash: self.genesis_hash,
                     is_init_frame: true,
                     vm_handle: Some(vm_clone),
                     storage_mode: cached.storage_mode,
@@ -972,19 +1220,17 @@ impl FortVm {
         let instance = match cached.instance_pre.instantiate_async(&mut store).await {
             Ok(inst) => inst,
             Err(err) => {
-                let msg = format!("{err:#}");
-                if msg.contains("maximum concurrent")
-                    || msg.contains("pooling")
-                    || msg.contains("allocation limit")
-                {
-                    bail!("internal VM pooling capacity exhausted during cloned init: {msg}");
+                if is_instantiate_pool_error(&err) {
+                    return Err(anyhow::Error::new(PoolExhaustedError(format!(
+                        "cloned init instantiate: {err:#}"
+                    ))));
+                }
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
                 }
                 let fuel_used = gas_limit.saturating_sub(store.get_fuel().unwrap_or(0));
-                let is_oof = store.data().out_of_fuel
-                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
-                    || msg.contains("all fuel consumed")
-                    || msg.contains("OutOfFuel");
-                return Ok((Err(format!("cloned init trapped: {err}")), None, vec![], fuel_used, is_oof));
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
+                return Ok((Err(code.to_string()), None, vec![], fuel_used, is_oof));
             }
         };
 
@@ -1001,9 +1247,10 @@ impl FortVm {
                 func.call_async(&mut store, ()).await?;
                 Ok(Ok(Vec::new()))
             } else {
-                Err(wasmtime::Error::msg(
+                Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::HostError,
                     "cloned contract exports neither `execute` nor `run`",
-                ))
+                )))
             }
         }
         .await;
@@ -1040,11 +1287,11 @@ impl FortVm {
             )),
             Ok(Err(reason)) => Ok((Err(reason), None, vec![], fuel_used, false)),
             Err(err) => {
-                let is_oof = store.data().out_of_fuel
-                    || matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel))
-                    || err.to_string().contains("all fuel consumed")
-                    || err.to_string().contains("OutOfFuel");
-                Ok((Err(format!("cloned init trapped: {err}")), None, vec![], fuel_used, is_oof))
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
+                }
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
+                Ok((Err(code.to_string()), None, vec![], fuel_used, is_oof))
             }
         }
     }
@@ -1102,6 +1349,9 @@ impl FortVm {
                     v11_fip115: self.v11_fip115,
                     v12_clone_init: self.v12_clone_init,
                     v13_l3_composability: self.v13_l3_composability,
+                    v15_features: self.v15_features,
+                    chain_id: self.chain_id,
+                    genesis_hash: self.genesis_hash,
                     is_init_frame: payload.len() >= 4 && payload[..4] == fort_crypto::INIT_SELECTOR,
                     vm_handle: Some(vm_clone),
                     storage_mode,
@@ -1112,9 +1362,30 @@ impl FortVm {
             })
             .context("failed to build isolated chain store")?;
 
-        let exec_res: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
-            let instance = cached.instance_pre.instantiate_async(&mut store).await?;
+        let instance = match cached.instance_pre.instantiate_async(&mut store).await {
+            Ok(inst) => inst,
+            Err(err) => {
+                if is_instantiate_pool_error(&err) {
+                    return Err(anyhow::Error::new(PoolExhaustedError(format!(
+                        "top-level instantiate: {err:#}"
+                    ))));
+                }
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
+                }
+                let remaining = store.get_fuel().unwrap_or(0);
+                let fuel_consumed = gas_limit.saturating_sub(remaining);
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
+                let status = if is_oof {
+                    VmStatus::OutOfFuel
+                } else {
+                    VmStatus::Trapped(code.to_string())
+                };
+                return Ok(VmExecutionResult::failed(status, fuel_consumed));
+            }
+        };
 
+        let exec_res: wasmtime::Result<std::result::Result<Vec<u8>, String>> = async {
             if let Ok(func) = instance
                 .get_typed_func::<(Vec<u8>,), (std::result::Result<Vec<u8>, String>,)>(
                     &mut store,
@@ -1127,9 +1398,10 @@ impl FortVm {
                 func.call_async(&mut store, ()).await?;
                 Ok(Ok(Vec::new()))
             } else {
-                Err(wasmtime::Error::msg(
+                Err(wasmtime::Error::new(HostTrapError::new(
+                    HostTrapCode::HostError,
                     "contract component exports neither `execute` nor `run`",
-                ))
+                )))
             }
         }
         .await;
@@ -1140,23 +1412,14 @@ impl FortVm {
         match exec_res {
             Ok(Ok(output)) => {
                 if output.len() > MAX_RETURN_DATA_BYTES {
-                    return Ok(VmExecutionResult {
-                        status: VmStatus::Trapped(format!(
+                    return Ok(VmExecutionResult::failed(
+                        VmStatus::Trapped(format!(
                             "return data size {} exceeds limit {}",
                             output.len(),
                             MAX_RETURN_DATA_BYTES
                         )),
                         fuel_consumed,
-                        events: vec![],
-                        write_batch: None,
-                        emitted_value_total: 0,
-                        vesting_forwarded_total: 0,
-                        custody_accepted_amount: 0,
-                        custody_burned: 0,
-                        mode_b_custody_burned: 0,
-                        custody_final_balance: None,
-                        custody_final_balances: BTreeMap::new(),
-                    });
+                    ));
                 }
 
                 let overlay = std::mem::replace(
@@ -1176,22 +1439,13 @@ impl FortVm {
                 // If Protocol V11 is active and attached_value > 0 was NOT accepted via `accept-custody()`,
                 // the entire top-level call MUST revert atomically!
                 if self.v11_fip115 && attached_value > 0 && !overlay.custody_accepted() {
-                    return Ok(VmExecutionResult {
-                        status: VmStatus::Reverted(
+                    return Ok(VmExecutionResult::failed(
+                        VmStatus::Reverted(
                             "FIP-115: positive attached shielded value was not accepted via accept-custody()"
                                 .to_string(),
                         ),
                         fuel_consumed,
-                        events: vec![],
-                        write_batch: None,
-                        emitted_value_total: 0,
-                        vesting_forwarded_total: 0,
-                        custody_accepted_amount: 0,
-                        custody_burned: 0,
-                        mode_b_custody_burned: 0,
-                        custody_final_balance: None,
-                        custody_final_balances: BTreeMap::new(),
-                    });
+                    ));
                 }
                 // `[CRIT-2]` FIP-115 Mode B Mandatory Explicit Acceptance (No Trapped Hidden Deposits):
                 // When the STARK proof declares `has_mode_b_deposit == true`, the target contract MUST
@@ -1200,21 +1454,12 @@ impl FortVm {
                     && ctx_has_mode_b_deposit
                     && !overlay.custody_note_consumed()
                 {
-                    return Ok(VmExecutionResult {
-                        status: VmStatus::Reverted(
+                    return Ok(VmExecutionResult::failed(
+                        VmStatus::Reverted(
                             "FIP-115 Mode B: attached hidden value was not accepted".to_string(),
                         ),
                         fuel_consumed,
-                        events: vec![],
-                        write_batch: None,
-                        emitted_value_total: 0,
-                        vesting_forwarded_total: 0,
-                        custody_accepted_amount: 0,
-                        custody_burned: 0,
-                        mode_b_custody_burned: 0,
-                        custody_final_balance: None,
-                        custody_final_balances: BTreeMap::new(),
-                    });
+                    ));
                 }
                 let commit = overlay.into_write_batch_with_custody();
                 // Refund only successful calls. It never increases executable fuel.
@@ -1227,10 +1472,14 @@ impl FortVm {
                     fuel_consumed: fuel_consumed - refund,
                     write_batch: Some(commit.batch),
                     emitted_value_total: commit.emitted_value_total,
+                    legacy_root_emitted_total: commit.legacy_root_emitted_total,
+                    custody_emitted_total: commit.custody_emitted_total,
                     vesting_forwarded_total: commit.vesting_forwarded_total,
                     custody_accepted_amount: commit.custody_accepted_amount,
                     custody_burned: commit.custody_burned,
                     mode_b_custody_burned: commit.mode_b_custody_burned,
+                    sponsor_custody_funded: commit.sponsor_custody_funded,
+                    sponsor_custody_reclaimed: commit.sponsor_custody_reclaimed,
                     custody_final_balance: commit.custody_final_balance,
                     custody_final_balances: commit.custody_final_balances,
                 })
@@ -1245,62 +1494,24 @@ impl FortVm {
                     }
                     reason.truncate(end);
                 }
-                Ok(VmExecutionResult {
-                    status: VmStatus::Reverted(reason),
+                Ok(VmExecutionResult::failed(
+                    VmStatus::Reverted(reason),
                     fuel_consumed,
-                    events: vec![],
-                    write_batch: None,
-                    emitted_value_total: 0,
-                    vesting_forwarded_total: 0,
-                    custody_accepted_amount: 0,
-                    custody_burned: 0,
-                    mode_b_custody_burned: 0,
-                    custody_final_balance: None,
-                    custody_final_balances: BTreeMap::new(),
-                })
+                ))
             }
             Err(err) => {
-                // `[VM-AUD-04]` `[MED-02]` Never convert Wasmtime pooling/allocator exhaustion into a guest
-                // `VmStatus::Trapped` (which would cause nondeterministic state-root divergence!).
-                let err_msg = format!("{err:#}");
-                if err_msg.contains("maximum concurrent")
-                    || err_msg.contains("pooling allocator")
-                    || err_msg.contains("pooling capacity")
-                    || err_msg.contains("allocation limit")
-                    || err_msg.contains("failed to allocate")
-                {
-                    return Err(anyhow::anyhow!(
-                        "internal VM pooling exhaustion (fail-closed to prevent nondeterminism): {err_msg}"
-                    ));
+                // `[FORLICA-015]` `[SOLID-002]` Propagate typed pooling exhaustion and storage I/O
+                // errors as fatal `Err(anyhow::Error)` — NEVER commit them as guest `VmStatus::Trapped`!
+                if let Some(fatal) = extract_fatal_vm_error(&err) {
+                    return Err(fatal);
                 }
-                let status = if store.data().out_of_fuel {
+                let (is_oof, code) = classify_guest_trap(&err, store.data().out_of_fuel);
+                let status = if is_oof {
                     VmStatus::OutOfFuel
-                } else if let Some(trap) = err.downcast_ref::<Trap>() {
-                    match trap {
-                        Trap::OutOfFuel => VmStatus::OutOfFuel,
-                        other => VmStatus::Trapped(other.to_string()),
-                    }
                 } else {
-                    let msg = format!("{err:#}");
-                    if msg.contains("all fuel consumed") || msg.contains("OutOfFuel") {
-                        VmStatus::OutOfFuel
-                    } else {
-                        VmStatus::Trapped(msg)
-                    }
+                    VmStatus::Trapped(code.to_string())
                 };
-                Ok(VmExecutionResult {
-                    status,
-                    fuel_consumed,
-                    events: vec![],
-                    write_batch: None,
-                    emitted_value_total: 0,
-                    vesting_forwarded_total: 0,
-                    custody_accepted_amount: 0,
-                    custody_burned: 0,
-                    mode_b_custody_burned: 0,
-                    custody_final_balance: None,
-                    custody_final_balances: BTreeMap::new(),
-                })
+                Ok(VmExecutionResult::failed(status, fuel_consumed))
             }
         }
     }

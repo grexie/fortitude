@@ -21,7 +21,65 @@ pub const MAX_TX_SERIALIZED_BYTES: usize = 512 * 1024;
 /// (2 MiB JSON = matching `rpc.rs::max_body_bytes`, while raw binary size remains capped at 512 KiB).
 pub const MAX_TX_JSON_BYTES_V9: usize = 2 * 1024 * 1024;
 
-/// Computes the deterministic default genesis hash for a given `chain_id`.
+/// Canonical Genesis Document (`CONSENSUS-006`) committing to chain ID, unique genesis nonce,
+/// sorted initial validator set, initial protocol version, vesting timestamp, and allocations root
+/// so independent chains or testnets sharing `chain_id` NEVER collide on `genesis_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisDocument {
+    pub chain_id: u64,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
+    pub genesis_nonce: [u8; 32],
+    pub initial_validators: Vec<Address>,
+    pub initial_protocol_version: u32,
+    pub vesting_genesis_ms: u64,
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
+    pub allocations_root: [u8; 32],
+}
+
+impl GenesisDocument {
+    /// Deterministic canonical SHA3-256 commitment over the full genesis document (`fort:genesis:v2:`).
+    pub fn canonical_hash(&self) -> [u8; 32] {
+        let mut validators = self.initial_validators.clone();
+        validators.sort();
+        validators.dedup();
+        let mut buf = Vec::with_capacity(128 + validators.len() * 32);
+        buf.extend_from_slice(b"fort:genesis:v2:");
+        buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.genesis_nonce);
+        buf.extend_from_slice(&(validators.len() as u32).to_le_bytes());
+        for v in &validators {
+            buf.extend_from_slice(v.as_bytes());
+        }
+        buf.extend_from_slice(&self.initial_protocol_version.to_le_bytes());
+        buf.extend_from_slice(&self.vesting_genesis_ms.to_le_bytes());
+        buf.extend_from_slice(&self.allocations_root);
+        sha3_256(&buf)
+    }
+
+    /// Convenience constructor for a chain with explicit validator roster and genesis nonce.
+    pub fn new(
+        chain_id: u64,
+        genesis_nonce: [u8; 32],
+        mut initial_validators: Vec<Address>,
+        initial_protocol_version: u32,
+        vesting_genesis_ms: u64,
+        allocations_root: [u8; 32],
+    ) -> Self {
+        initial_validators.sort();
+        initial_validators.dedup();
+        Self {
+            chain_id,
+            genesis_nonce,
+            initial_validators,
+            initial_protocol_version,
+            vesting_genesis_ms,
+            allocations_root,
+        }
+    }
+}
+
+/// Computes the deterministic default genesis hash for a given `chain_id` (legacy fallback when
+/// no explicit `GenesisDocument` or `genesis_hash` override is supplied).
 pub fn default_genesis_hash(chain_id: u64) -> [u8; 32] {
     let mut buf = Vec::with_capacity(24);
     buf.extend_from_slice(b"fort:genesis:v1:");
@@ -80,8 +138,18 @@ pub struct FeeSponsorAuth {
 }
 
 impl FeeSponsorAuth {
-    /// Derives `sponsor_id = SHA3-256("fort:sponsor:id:v1:" || sponsor_pubkey)` (`FIP-103` §2).
+    /// Derives canonical `sponsor_id = SHA3-256("fort:fip103:sponsor-id:v1:" || sponsor_pubkey)`
+    /// (`FIP-103` §2, `MONETARY-008`, matching `fort_crypto::derive_fip103_sponsor_id`).
     pub fn derive_sponsor_id(sponsor_pubkey: &[u8]) -> [u8; 32] {
+        let mut buf =
+            Vec::with_capacity(fort_crypto::DOMAIN_FIP103_SPONSOR_ID.len() + sponsor_pubkey.len());
+        buf.extend_from_slice(fort_crypto::DOMAIN_FIP103_SPONSOR_ID);
+        buf.extend_from_slice(sponsor_pubkey);
+        sha3_256(&buf)
+    }
+
+    /// Legacy pre-v0.8.7 `sponsor_id` derivation retained strictly for verifying pre-existing sponsors.
+    fn derive_legacy_sponsor_id(sponsor_pubkey: &[u8]) -> [u8; 32] {
         let mut buf = Vec::with_capacity(20 + sponsor_pubkey.len());
         buf.extend_from_slice(b"fort:sponsor:id:v1:");
         buf.extend_from_slice(sponsor_pubkey);
@@ -168,7 +236,9 @@ impl FeeSponsorAuth {
         if self.sig_alg != fort_crypto::SigAlg::MlDsa65 {
             return false;
         }
-        if Self::derive_sponsor_id(&self.sponsor_pubkey) != self.sponsor_id {
+        if Self::derive_sponsor_id(&self.sponsor_pubkey) != self.sponsor_id
+            && Self::derive_legacy_sponsor_id(&self.sponsor_pubkey) != self.sponsor_id
+        {
             return false;
         }
         let digest = Self::signing_digest(
@@ -311,6 +381,14 @@ pub enum SystemTxAction {
         manifest_hash: [u8; 32],
         #[serde(with = "fort_crypto::hex_serde::array10_bytes32")]
         shard_roots: [[u8; 32]; 10],
+        #[serde(default)]
+        compressed_len: u64,
+        #[serde(default)]
+        shard_len: u64,
+        #[serde(default)]
+        chunks_per_shard: u32,
+        #[serde(default, with = "fort_crypto::hex_serde::bytes32")]
+        segment_root: [u8; 32],
     },
     ConfirmShardRepair {
         #[serde(with = "fort_crypto::hex_serde::bytes32")]
@@ -330,6 +408,19 @@ pub enum SystemTxAction {
         epoch: u64,
         #[serde(with = "fort_crypto::hex_serde::bytes32")]
         secret: [u8; 32],
+    },
+    /// `MONETARY-004` / `PRIVACY-002`: Registers a spendable `forts2:` payout address bound to
+    /// `prover_payout` (authorized by `sender` whose derived `prover_payout` or provider key matches).
+    RegisterProverPayoutAddress {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
+        prover_payout: [u8; 32],
+        forts2_address: String,
+    },
+    /// `MONETARY-004` / `PRIVACY-002`: Claims user-funded escrowed prover fees into a spendable
+    /// shielded note addressed to the registered `forts2:` payout address for `prover_payout`.
+    ClaimProverEscrow {
+        #[serde(with = "fort_crypto::hex_serde::bytes32")]
+        prover_payout: [u8; 32],
     },
 }
 
@@ -375,33 +466,40 @@ impl SystemTxAction {
                 proof_bytes,
                 porep_signature,
             } => {
-                h.update([2u8]);
-                h.update(record.chain_id.to_le_bytes());
-                h.update(record.genesis_hash);
-                h.update(record.profile);
-                h.update((record.provider_pubkey.len() as u32).to_le_bytes());
-                h.update(&record.provider_pubkey);
-                h.update(record.sector_number.to_le_bytes());
-                h.update(record.reg_epoch.to_le_bytes());
-                h.update(record.reg_anchor);
-                h.update(record.beacon_0);
-                h.update([record.kind]);
-                h.update(record.assignment_id);
-                h.update(record.comm_d);
-                h.update(record.comm_c);
-                h.update(record.comm_r);
-                h.update(record.replaces_pc_id);
-                h.update(record.precommit_height.to_le_bytes());
-                h.update(record.min_delay.to_le_bytes());
-                h.update(claimed_pc_id);
-                h.update((openings.len() as u32).to_le_bytes());
+                // ZK-003: Delegate to canonical `fort_crypto::compute_precommit_sector_digest_v2`
+                // so `record.prove_window` is unconditionally bound into the signed system tx digest.
+                let mut oh = Sha3_256::new();
+                oh.update(b"fort:systx:openings:v2:");
+                oh.update((openings.len() as u32).to_le_bytes());
                 for o in openings {
-                    hash_opening(&mut h, o);
+                    hash_opening(&mut oh, o);
                 }
-                h.update((proof_bytes.len() as u32).to_le_bytes());
-                h.update(proof_bytes);
-                h.update((porep_signature.len() as u32).to_le_bytes());
-                h.update(porep_signature);
+                let openings_digest: [u8; 32] = oh.finalize().into();
+                return fort_crypto::compute_precommit_sector_digest_v2(
+                    &fort_crypto::Fip106PreCommitDigestFields {
+                        chain_id: record.chain_id,
+                        genesis_hash: &record.genesis_hash,
+                        profile: &record.profile,
+                        provider_pubkey: &record.provider_pubkey,
+                        sector_number: record.sector_number,
+                        reg_epoch: record.reg_epoch,
+                        reg_anchor: &record.reg_anchor,
+                        beacon_0: &record.beacon_0,
+                        kind: record.kind,
+                        assignment_id: &record.assignment_id,
+                        comm_d: &record.comm_d,
+                        comm_c: &record.comm_c,
+                        comm_r: &record.comm_r,
+                        replaces_pc_id: &record.replaces_pc_id,
+                        precommit_height: record.precommit_height,
+                        min_delay: record.min_delay,
+                        prove_window: record.prove_window,
+                        claimed_pc_id,
+                        openings_digest: &openings_digest,
+                        proof_bytes,
+                        porep_signature,
+                    },
+                );
             }
             Self::ProveCommitSector {
                 pc_id,
@@ -464,6 +562,10 @@ impl SystemTxAction {
                 end_height,
                 manifest_hash,
                 shard_roots,
+                compressed_len,
+                shard_len,
+                chunks_per_shard,
+                segment_root,
             } => {
                 h.update([8u8]);
                 h.update(segment_id);
@@ -472,6 +574,12 @@ impl SystemTxAction {
                 h.update(manifest_hash);
                 for sr in shard_roots {
                     h.update(sr);
+                }
+                if *compressed_len > 0 || *shard_len > 0 || *chunks_per_shard > 0 || *segment_root != [0u8; 32] {
+                    h.update(compressed_len.to_le_bytes());
+                    h.update(shard_len.to_le_bytes());
+                    h.update(chunks_per_shard.to_le_bytes());
+                    h.update(segment_root);
                 }
             }
             Self::ConfirmShardRepair {
@@ -495,6 +603,19 @@ impl SystemTxAction {
                 h.update([11u8]);
                 h.update(epoch.to_le_bytes());
                 h.update(secret);
+            }
+            Self::RegisterProverPayoutAddress {
+                prover_payout,
+                forts2_address,
+            } => {
+                h.update([12u8]);
+                h.update(prover_payout);
+                h.update((forts2_address.len() as u32).to_le_bytes());
+                h.update(forts2_address.as_bytes());
+            }
+            Self::ClaimProverEscrow { prover_payout } => {
+                h.update([13u8]);
+                h.update(prover_payout);
             }
         }
         h.finalize().into()
@@ -547,6 +668,10 @@ impl SystemTxAction {
             Self::RegisterArchiveSegment { .. } => 416,
             Self::ConfirmShardRepair { .. } => 104,
             Self::BeaconCommit { .. } | Self::BeaconReveal { .. } => 48,
+            Self::RegisterProverPayoutAddress { forts2_address, .. } => {
+                48usize.saturating_add(forts2_address.len())
+            }
+            Self::ClaimProverEscrow { .. } => 40,
         }
     }
 }
@@ -591,77 +716,83 @@ impl TxBody {
 
     /// Computes canonical binary SHA3-256 digest of a shielded transaction body **excluding**
     /// `fee_sponsor` so the sponsor can independently sign without circular hashing (`FIP-103` §2, `[A15]`).
+    /// Uses canonical v5 framing (`PQ-004`) unconditionally writing `0`/`1` for `has_mode_b_deposit`.
     pub fn unsigned_sponsored_body_digest(&self) -> Option<[u8; 32]> {
         let TxKind::Shielded(s) = &self.kind else {
             return None;
         };
-        let mut buf = Vec::with_capacity(288);
-        buf.extend_from_slice(b"fort:tx:body:v4:sponsored-unsigned:");
-        buf.extend_from_slice(&self.chain_id.to_le_bytes());
-        buf.extend_from_slice(&self.gas_limit.to_le_bytes());
-        buf.extend_from_slice(&self.gas_price.to_le_bytes());
-        push_state_keys(&mut buf, &self.read_set);
-        push_state_keys(&mut buf, &self.write_set);
-        buf.push(1);
-        buf.extend_from_slice(&s.anchor_root);
-        buf.extend_from_slice(&(s.nullifiers.len() as u32).to_le_bytes());
-        for nf in &s.nullifiers {
-            buf.extend_from_slice(nf);
-        }
-        buf.extend_from_slice(&(s.output_commitments.len() as u32).to_le_bytes());
-        for cm in &s.output_commitments {
-            buf.extend_from_slice(cm);
-        }
-        buf.extend_from_slice(&hash_encrypted_notes(&s.encrypted_notes));
-        buf.extend_from_slice(&s.attached_value_commitment);
-        match s.disclosed_value {
-            Some(v) => {
-                buf.push(1);
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            None => buf.push(0),
-        }
-        if s.has_mode_b_deposit {
-            buf.push(1);
-        }
-        buf.extend_from_slice(&s.fee.to_le_bytes());
-        buf.extend_from_slice(&s.caller_tag);
-        match s.target_contract {
-            Some(addr) => {
-                buf.push(1);
-                buf.extend_from_slice(addr.as_bytes());
-            }
-            None => buf.push(0),
-        }
-        match s.deploy_salt {
-            Some(salt) => {
-                buf.push(1);
-                buf.extend_from_slice(&salt);
-            }
-            None => buf.push(0),
-        }
-        push_bytes(&mut buf, &s.payload);
-        Some(sha3_256(&buf))
+        let acl_hash = self.access_list_hash();
+        Some(fort_crypto::compute_unsigned_sponsored_body_digest_v5(
+            &fort_crypto::ShieldedTxDigestFields {
+                chain_id: self.chain_id,
+                gas_limit: self.gas_limit,
+                gas_price: self.gas_price,
+                access_list_hash: &acl_hash,
+                anchor_root: &s.anchor_root,
+                nullifiers: &s.nullifiers,
+                output_commitments: &s.output_commitments,
+                encrypted_notes: &s.encrypted_notes,
+                attached_value_commitment: &s.attached_value_commitment,
+                disclosed_value: s.disclosed_value,
+                has_mode_b_deposit: s.has_mode_b_deposit,
+                fee: s.fee,
+                caller_tag: &s.caller_tag,
+                target_contract: s.target_contract,
+                deploy_salt: s.deploy_salt.as_ref(),
+                payload: &s.payload,
+                fee_sponsor: None,
+            },
+        ))
     }
 
     /// Computes canonical binary SHA3-256 signing & identifier digest of this transaction body
-    /// (zero JSON serialization in consensus hashing — `[L-03]`).
+    /// (zero JSON serialization in consensus hashing — `[L-03]`, `ZK-006`).
     ///
+    /// - Shielded transactions unconditionally use collision-free `v5` framing
+    ///   (`fort_crypto::compute_shielded_tx_hash_v5`), binding `has_mode_b_deposit` (`0`/`1`) and
+    ///   optional `fee_sponsor` cleanly (`ZK-006`).
     /// - Public v3 transactions (`sender: Some(addr)`) use `fort:tx:body:v3:`.
-    /// - Sponsored shielded v4 transactions (`fee_sponsor: Some(_)`) use `fort:tx:body:v4:sponsored:` (`[A15]`).
-    /// - Unsponsored shielded transactions continue using `fort:tx:body:v2:` unchanged so all
-    ///   Chain `4080` V1–V6 hashes remain bit-for-bit identical!
+    /// - System transactions use `fort:tx:body:v5:system:`.
     pub fn tx_hash(&self) -> [u8; 32] {
+        if let TxKind::Shielded(s) = &self.kind {
+            let acl_hash = self.access_list_hash();
+            let sponsor_fields = s.fee_sponsor.as_ref().map(|sp| {
+                fort_crypto::FeeSponsorDigestFields {
+                    sponsor_id: &sp.sponsor_id,
+                    profile: &sp.profile,
+                    sponsor_nonce: sp.sponsor_nonce,
+                    max_sponsored_fee: sp.max_sponsored_fee,
+                    expiry_height: sp.expiry_height,
+                    target_scope: sp.target_scope,
+                }
+            });
+            return fort_crypto::compute_shielded_tx_hash_v5(&fort_crypto::ShieldedTxDigestFields {
+                chain_id: self.chain_id,
+                gas_limit: self.gas_limit,
+                gas_price: self.gas_price,
+                access_list_hash: &acl_hash,
+                anchor_root: &s.anchor_root,
+                nullifiers: &s.nullifiers,
+                output_commitments: &s.output_commitments,
+                encrypted_notes: &s.encrypted_notes,
+                attached_value_commitment: &s.attached_value_commitment,
+                disclosed_value: s.disclosed_value,
+                has_mode_b_deposit: s.has_mode_b_deposit,
+                fee: s.fee,
+                caller_tag: &s.caller_tag,
+                target_contract: s.target_contract,
+                deploy_salt: s.deploy_salt.as_ref(),
+                payload: &s.payload,
+                fee_sponsor: sponsor_fields,
+            });
+        }
         let mut buf = Vec::with_capacity(320);
         let is_v3_public = matches!(&self.kind, TxKind::Public(p) if p.sender.is_some());
-        let is_v4_sponsored = matches!(&self.kind, TxKind::Shielded(s) if s.fee_sponsor.is_some());
         let is_v5_system = matches!(&self.kind, TxKind::System(_));
         if is_v5_system {
             buf.extend_from_slice(b"fort:tx:body:v5:system:");
         } else if is_v3_public {
             buf.extend_from_slice(b"fort:tx:body:v3:");
-        } else if is_v4_sponsored {
-            buf.extend_from_slice(b"fort:tx:body:v4:sponsored:");
         } else {
             buf.extend_from_slice(b"fort:tx:body:v2:");
         }
@@ -671,58 +802,7 @@ impl TxBody {
         push_state_keys(&mut buf, &self.read_set);
         push_state_keys(&mut buf, &self.write_set);
         match &self.kind {
-            TxKind::Shielded(s) => {
-                buf.push(1);
-                buf.extend_from_slice(&s.anchor_root);
-                buf.extend_from_slice(&(s.nullifiers.len() as u32).to_le_bytes());
-                for nf in &s.nullifiers {
-                    buf.extend_from_slice(nf);
-                }
-                buf.extend_from_slice(&(s.output_commitments.len() as u32).to_le_bytes());
-                for cm in &s.output_commitments {
-                    buf.extend_from_slice(cm);
-                }
-                buf.extend_from_slice(&hash_encrypted_notes(&s.encrypted_notes));
-                buf.extend_from_slice(&s.attached_value_commitment);
-                match s.disclosed_value {
-                    Some(v) => {
-                        buf.push(1);
-                        buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                    None => buf.push(0),
-                }
-                buf.extend_from_slice(&s.fee.to_le_bytes());
-                buf.extend_from_slice(&s.caller_tag);
-                match s.target_contract {
-                    Some(addr) => {
-                        buf.push(1);
-                        buf.extend_from_slice(addr.as_bytes());
-                    }
-                    None => buf.push(0),
-                }
-                match s.deploy_salt {
-                    Some(salt) => {
-                        buf.push(1);
-                        buf.extend_from_slice(&salt);
-                    }
-                    None => buf.push(0),
-                }
-                push_bytes(&mut buf, &s.payload);
-                if let Some(ref sp) = s.fee_sponsor {
-                    buf.extend_from_slice(&sp.sponsor_id);
-                    buf.extend_from_slice(&sp.profile);
-                    buf.extend_from_slice(&sp.sponsor_nonce.to_le_bytes());
-                    buf.extend_from_slice(&sp.max_sponsored_fee.to_le_bytes());
-                    buf.extend_from_slice(&sp.expiry_height.to_le_bytes());
-                    match sp.target_scope {
-                        Some(addr) => {
-                            buf.push(1);
-                            buf.extend_from_slice(addr.as_bytes());
-                        }
-                        None => buf.push(0),
-                    }
-                }
-            }
+            TxKind::Shielded(_) => unreachable!(),
             TxKind::Public(p) => {
                 buf.push(2);
                 if let Some(sender) = p.sender {
@@ -1061,6 +1141,11 @@ pub struct BlockHeader {
     /// Protocol V13 (`v0.8.0`): canonical SHA3-256 commitment to the distributed `6`-of-`10` archive manifest registry (`None` on V1–V12).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub archive_manifest_root: Option<[u8; 32]>,
+    /// `CONSENSUS-010`: canonical `genesis_hash` bound into `fort:blk:hdr:v7:` signing preimage
+    /// so headers and `DoubleProposal` evidence cannot be replayed across re-genesis chains sharing `chain_id`.
+    /// Omitted (`None`) on legacy pre-v0.8.7 blocks so historical replay hashes remain bit-for-bit identical.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub genesis_hash: Option<[u8; 32]>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -1072,16 +1157,43 @@ fn default_protocol_version() -> u32 {
 }
 
 impl BlockHeader {
-    /// Computes canonical binary SHA3-256 signing digest over all header fields excluding `proposer_sig` (`[L-03]`, `[U-01]`).
+    /// Builds the canonical domain-separated preimage for `ValidatorSigner` (`PQ-007`) and header hashing.
     ///
-    /// - Protocol `V1..=V9`: strictly uses `b"fort:blk:hdr:v3:"` byte-for-byte unchanged so historical
-    ///   Chain `4080` and `4314` replay hashes remain identical!
-    /// - Protocol `V10` (`PROTOCOL_VERSION_V10_BFT`): uses `b"fort:blk:hdr:v4:"` committing to
-    ///   `round`, `parent_qc_hash`, `evidence_root`, and `committee_root`.
-    /// - Protocol `V11..=V12`: uses `b"fort:blk:hdr:v5:"` committing to all V4 fields plus `FIP-104` `supply_root`.
-    /// - Protocol `V13+` (`PROTOCOL_VERSION_V13_080`): uses `b"fort:blk:hdr:v6:"` committing to all V5 fields
-    ///   plus `batch_seal_root`, `beacon_root`, `storage_root`, and `archive_manifest_root`.
-    pub fn signing_digest(&self) -> [u8; 32] {
+    /// - When `self.genesis_hash` is `Some(gh)`, uses `b"fort:blk:hdr:v7:"` (`CONSENSUS-010`) binding `genesis_hash`.
+    /// - When `self.genesis_hash` is `None`, preserves exact historical `v3`/`v4`/`v5`/`v6` preimages.
+    pub fn signing_preimage(&self) -> Vec<u8> {
+        if let Some(ref gh) = self.genesis_hash {
+            return fort_crypto::block_header_v7_preimage(&fort_crypto::BlockHeaderV7Fields {
+                chain_id: self.chain_id,
+                genesis_hash: gh,
+                protocol_version: self.protocol_version,
+                upgrade_signal: self.upgrade_signal,
+                height: self.height,
+                timestamp_ms: self.timestamp_ms,
+                parent_hash: &self.parent_hash,
+                state_root: &self.state_root,
+                accounts_root: &self.accounts_root,
+                note_root: &self.note_root,
+                nullifier_root: &self.nullifier_root,
+                txs_root: &self.txs_root,
+                witness_root: &self.witness_root,
+                receipts_root: &self.receipts_root,
+                base_fee_burned: self.base_fee_burned,
+                priority_tips: self.priority_tips,
+                proposer: self.proposer,
+                proposer_sig_alg: self.proposer_sig_alg,
+                proposer_pubkey: &self.proposer_pubkey,
+                round: self.round,
+                parent_qc_hash: self.parent_qc_hash.as_ref(),
+                evidence_root: self.evidence_root.as_ref(),
+                committee_root: self.committee_root.as_ref(),
+                supply_root: self.supply_root.as_ref(),
+                batch_seal_root: self.batch_seal_root.as_ref(),
+                beacon_root: self.beacon_root.as_ref(),
+                storage_root: self.storage_root.as_ref(),
+                archive_manifest_root: self.archive_manifest_root.as_ref(),
+            });
+        }
         let is_v6 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080;
         let is_v5 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V11_GENESIS_ECON;
         let is_v4 = self.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V10_BFT;
@@ -1168,7 +1280,25 @@ impl BlockHeader {
                 }
             }
         }
-        sha3_256(&buf)
+        buf
+    }
+
+    /// Computes canonical binary SHA3-256 signing digest over all header fields excluding `proposer_sig` (`[L-03]`, `[U-01]`, `CONSENSUS-010`).
+    pub fn signing_digest(&self) -> [u8; 32] {
+        sha3_256(&self.signing_preimage())
+    }
+
+    /// Signs this block header through the domain-enforced `ValidatorSigner` abstraction (`PQ-007`).
+    pub fn sign_with_signer(
+        &mut self,
+        signer: &dyn fort_crypto::ValidatorSigner,
+    ) -> anyhow::Result<()> {
+        self.proposer = signer.address();
+        self.proposer_sig_alg = signer.sig_alg();
+        self.proposer_pubkey = signer.pubkey().to_vec();
+        let preimage = self.signing_preimage();
+        self.proposer_sig = signer.sign_block_header_preimage(&preimage)?;
+        Ok(())
     }
 
     pub fn block_hash(&self) -> [u8; 32] {
@@ -1222,8 +1352,19 @@ impl ProposerTipNote {
         })
     }
 
-    /// Independently verifies that `self.commitment` commits to exact `expected_value` of `NATIVE_FORT_ASSET_ID`.
+    /// Independently verifies that `self.commitment` commits to exact `expected_value` of
+    /// `NATIVE_FORT_ASSET_ID` AND satisfies `MONETARY-014` KoalaBear field canonicality and
+    /// exact `EncryptedNote` wire sizes (preventing storage bloat and non-canonical limb forgery).
     pub fn verify_value(&self, expected_value: u128) -> bool {
+        if fort_crypto::validate_proposer_tip_note(
+            &self.stealth_pk_hash,
+            &self.commitment,
+            &self.encrypted_note,
+        )
+        .is_err()
+        {
+            return false;
+        }
         let expected = compute_note_commitment(
             expected_value,
             &self.stealth_pk_hash,

@@ -19,6 +19,14 @@ use std::time::{Duration, Instant};
 
 const RECENTLY_RELAYED_NULLIFIER_TTL: Duration = Duration::from_secs(10);
 
+/// Domain label for `PQ-010` domain-separated faucet shielded wallet derivation.
+pub const FAUCET_WALLET_KDF_DOMAIN: &[u8] = b"fort:faucet:wallet:v2:";
+
+/// Derives the domain-separated `ShieldedWallet` used by the testnet faucet (`PQ-010`).
+pub fn faucet_wallet_from_seed(seed32: &[u8; 32]) -> Result<ShieldedWallet> {
+    ShieldedWallet::from_master_seed_domain_separated(seed32, FAUCET_WALLET_KDF_DOMAIN)
+}
+
 /// One verified submission per numeric GitHub user and asset per rolling 24h.
 /// Both assets use 18 decimal places. Only the writer chooses the amounts.
 pub const MAX_FORT_DRIP: u128 = 500_000_000_000_000_000;
@@ -382,7 +390,8 @@ impl TestnetFaucet {
                     .as_slice()
                     .try_into()
                     .map_err(|_| anyhow!("faucet key must have a 32-byte seed for shielded treasury"))?;
-                let faucet_wallet = ShieldedWallet::from_master_seed(&seed32)?;
+                let faucet_wallet = faucet_wallet_from_seed(&seed32)?;
+                let legacy_wallet = ShieldedWallet::from_master_seed(&seed32)?;
 
                 let _guard = self.nonce_lock.lock().await;
                 let gas_limit: u64 = 200_000;
@@ -400,22 +409,36 @@ impl TestnetFaucet {
                 let skip_nfs = self.active_relayed_nullifiers();
                 let node_c = self.node.clone();
                 let wallet_c = faucet_wallet.clone();
-                let (spend_note, nf0, merkle_path) = tokio::task::spawn_blocking(move || {
-                    let (leaf_idx, spend_note, nf0) =
-                        Self::select_unspent_treasury_note(&node_c, &wallet_c, needed, &skip_nfs)?;
-                    let merkle_path = node_c
-                        .note_merkle_path(leaf_idx)?
-                        .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
-                    Ok::<_, anyhow::Error>((spend_note, nf0, merkle_path))
-                })
-                .await
-                .map_err(|e| anyhow!("faucet note selection task failed: {e}"))??;
+                let legacy_c = legacy_wallet.clone();
+                let (spending_wallet, spend_note, nf0, merkle_path) =
+                    tokio::task::spawn_blocking(move || {
+                        let (active_wallet, leaf_idx, spend_note, nf0) =
+                            match Self::select_unspent_treasury_note(
+                                &node_c, &wallet_c, needed, &skip_nfs,
+                            ) {
+                                Ok((idx, note, nf)) => (wallet_c, idx, note, nf),
+                                Err(_) => {
+                                    // Migrate any pre-v0.8.7 legacy treasury note into the domain-separated wallet.
+                                    let (idx, note, nf) = Self::select_unspent_treasury_note(
+                                        &node_c, &legacy_c, needed, &skip_nfs,
+                                    )?;
+                                    (legacy_c, idx, note, nf)
+                                }
+                            };
+                        let merkle_path = node_c
+                            .note_merkle_path(leaf_idx)?
+                            .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
+                        Ok::<_, anyhow::Error>((active_wallet, spend_note, nf0, merkle_path))
+                    })
+                    .await
+                    .map_err(|e| anyhow!("faucet note selection task failed: {e}"))??;
 
                 self.check_and_record_cooldown(ip, target)?;
 
                 let drip_amount = self.cfg.fort_drip_amount;
                 let chain_id = self.node.chain_id();
                 let genesis_hash = self.node.genesis_hash();
+                let change_addr = faucet_wallet.payment_address();
                 let env = tokio::task::spawn_blocking(move || {
                     // Derive anchor_root directly from `(merkle_path, commitment)` to avoid block-commit race (`[NODE-M07]`).
                     let anchor_root = merkle_path.compute_root(&spend_note.commitment());
@@ -429,7 +452,7 @@ impl TestnetFaucet {
                     )?;
                     let (out_change, enc_change) = if change > 0 {
                         EncryptedNote::seal(
-                            &faucet_wallet.payment_address(),
+                            &change_addr,
                             change,
                             NATIVE_FORT_ASSET_ID,
                             b"faucet-treasury-change",
@@ -437,12 +460,18 @@ impl TestnetFaucet {
                     } else {
                         EncryptedNote::seal_decoy()?
                     };
+                    // PRIVACY-007: Randomize recipient/change output slot positions uniformly.
+                    let ([(out0, enc0), (out1, enc1)], _) = fort_crypto::randomize_output_pair(
+                        (out_recip, enc_recip),
+                        (out_change, enc_change),
+                    )?;
 
-                    let (dummy_sw, nf1) = faucet_wallet.dummy_spend()?;
+                    let (dummy_sw, nf1) = spending_wallet.dummy_spend()?;
                     let val_blinding = random_bytes::<32>()?;
                     let val_cm = compute_value_commitment(0, &val_blinding);
                     let tag_salt = random_bytes::<32>()?;
-                    let caller_tag = faucet_wallet.derive_caller_tag(&Address::ZERO, Some(tag_salt));
+                    let caller_tag =
+                        spending_wallet.derive_caller_tag(&Address::ZERO, Some(tag_salt));
 
                     let body = TxBody {
                         chain_id,
@@ -453,8 +482,8 @@ impl TestnetFaucet {
                         kind: TxKind::Shielded(ShieldedTxBody {
                             anchor_root,
                             nullifiers: vec![nf0, nf1],
-                            output_commitments: vec![out_recip.commitment(), out_change.commitment()],
-                            encrypted_notes: vec![enc_recip, enc_change],
+                            output_commitments: vec![out0.commitment(), out1.commitment()],
+                            encrypted_notes: vec![enc0, enc1],
                             attached_value_commitment: val_cm,
                             disclosed_value: None,
                             has_mode_b_deposit: false,
@@ -470,9 +499,9 @@ impl TestnetFaucet {
                         .shielded_public_inputs(genesis_hash)
                         .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
                     let proof = StarkShieldedEngine::prove(
-                        &faucet_wallet,
+                        &spending_wallet,
                         &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                        &[out_recip, out_change],
+                        &[out0, out1],
                         0,
                         &val_blinding,
                         Some(tag_salt),
@@ -512,14 +541,10 @@ impl TestnetFaucet {
                     .as_slice()
                     .try_into()
                     .map_err(|_| anyhow!("faucet key must have a 32-byte seed for shielded treasury"))?;
-                let faucet_wallet = ShieldedWallet::from_master_seed(&seed32)?;
+                let faucet_wallet = faucet_wallet_from_seed(&seed32)?;
+                let legacy_wallet = ShieldedWallet::from_master_seed(&seed32)?;
 
                 let _guard = self.nonce_lock.lock().await;
-                let caller_tag = faucet_wallet.derive_caller_tag(&contract, None);
-                // The deployed token treats self transfers as successful no-ops.
-                if caller_tag == owner_tag {
-                    return Err(FaucetRejection::Invalid("Choose a different tFRC20 recipient").into());
-                }
                 let gas_limit: u64 = 1_500_000;
                 let next_params = self
                     .node
@@ -536,27 +561,46 @@ impl TestnetFaucet {
                 let skip_nfs = self.active_relayed_nullifiers();
                 let node_c = self.node.clone();
                 let wallet_c = faucet_wallet.clone();
-                let (spend_note, nf0, merkle_path) = tokio::task::spawn_blocking(move || {
-                    let (leaf_idx, spend_note, nf0) =
-                        Self::select_unspent_treasury_note(&node_c, &wallet_c, fee, &skip_nfs)?;
-                    let merkle_path = node_c
-                        .note_merkle_path(leaf_idx)?
-                        .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
-                    Ok::<_, anyhow::Error>((spend_note, nf0, merkle_path))
-                })
-                .await
-                .map_err(|e| anyhow!("faucet note selection task failed: {e}"))??;
+                let legacy_c = legacy_wallet.clone();
+                let (spending_wallet, spend_note, nf0, merkle_path) =
+                    tokio::task::spawn_blocking(move || {
+                        let (active_wallet, leaf_idx, spend_note, nf0) =
+                            match Self::select_unspent_treasury_note(
+                                &node_c, &wallet_c, fee, &skip_nfs,
+                            ) {
+                                Ok((idx, note, nf)) => (wallet_c, idx, note, nf),
+                                Err(_) => {
+                                    let (idx, note, nf) = Self::select_unspent_treasury_note(
+                                        &node_c, &legacy_c, fee, &skip_nfs,
+                                    )?;
+                                    (legacy_c, idx, note, nf)
+                                }
+                            };
+                        let merkle_path = node_c
+                            .note_merkle_path(leaf_idx)?
+                            .ok_or_else(|| anyhow!("missing Merkle path for treasury leaf {leaf_idx}"))?;
+                        Ok::<_, anyhow::Error>((active_wallet, spend_note, nf0, merkle_path))
+                    })
+                    .await
+                    .map_err(|e| anyhow!("faucet note selection task failed: {e}"))??;
+
+                let caller_tag = spending_wallet.derive_caller_tag(&contract, None);
+                // The deployed token treats self transfers as successful no-ops.
+                if caller_tag == owner_tag {
+                    return Err(FaucetRejection::Invalid("Choose a different tFRC20 recipient").into());
+                }
 
                 self.check_and_record_cooldown(ip, target)?;
 
                 let chain_id = self.node.chain_id();
                 let genesis_hash = self.node.genesis_hash();
+                let change_addr = faucet_wallet.payment_address();
                 let tx = tokio::task::spawn_blocking(move || {
                     let anchor_root = merkle_path.compute_root(&spend_note.commitment());
                     let change = spend_note.value - fee;
                     let (out_change, enc_change) = if change > 0 {
                         EncryptedNote::seal(
-                            &faucet_wallet.payment_address(),
+                            &change_addr,
                             change,
                             NATIVE_FORT_ASSET_ID,
                             b"faucet-frc20-change",
@@ -565,7 +609,12 @@ impl TestnetFaucet {
                         EncryptedNote::seal_decoy()?
                     };
                     let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
-                    let (dummy_sw, nf1) = faucet_wallet.dummy_spend()?;
+                    // PRIVACY-007: Randomize change/decoy output slot positions uniformly.
+                    let ([(out0, enc0), (out1, enc1)], _) = fort_crypto::randomize_output_pair(
+                        (out_change, enc_change),
+                        (out_decoy, enc_decoy),
+                    )?;
+                    let (dummy_sw, nf1) = spending_wallet.dummy_spend()?;
                     let val_blinding = random_bytes::<32>()?;
                     let val_cm = compute_value_commitment(0, &val_blinding);
 
@@ -578,8 +627,8 @@ impl TestnetFaucet {
                         kind: TxKind::Shielded(ShieldedTxBody {
                             anchor_root,
                             nullifiers: vec![nf0, nf1],
-                            output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
-                            encrypted_notes: vec![enc_change, enc_decoy],
+                            output_commitments: vec![out0.commitment(), out1.commitment()],
+                            encrypted_notes: vec![enc0, enc1],
                             attached_value_commitment: val_cm,
                             disclosed_value: None,
                             has_mode_b_deposit: false,
@@ -595,9 +644,9 @@ impl TestnetFaucet {
                         .shielded_public_inputs(genesis_hash)
                         .ok_or_else(|| anyhow!("missing shielded public inputs"))?;
                     let proof = StarkShieldedEngine::prove(
-                        &faucet_wallet,
+                        &spending_wallet,
                         &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                        &[out_change, out_decoy],
+                        &[out0, out1],
                         0,
                         &val_blinding,
                         None,

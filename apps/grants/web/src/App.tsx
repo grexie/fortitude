@@ -10,7 +10,12 @@ import {
   setSavedDaoContract,
 } from "./api/daoClient";
 import { subscribeFortitudeHead, type WsStreamStatus } from "./api/wsClient";
-import { NETWORKS, type DaoStateSnapshot, type NetworkId } from "./api/types";
+import {
+  NETWORKS,
+  type DaoStateSnapshot,
+  type L1SponsorStatus,
+  type NetworkId,
+} from "./api/types";
 import { Layout } from "./components/Layout";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProposalsPage } from "./pages/ProposalsPage";
@@ -41,15 +46,7 @@ export const App: React.FC = () => {
   const [walletSession, setWalletSession] = useState<HoneypotSession | null>(
     () => honeypotWallet.session
   );
-  const [sponsorStatus, setSponsorStatus] = useState<{
-    enabled: boolean;
-    active: boolean;
-    chain_id: number;
-    dao_contract?: string;
-    sign_url?: string;
-    remaining_budget?: string;
-    epoch_spent?: string;
-  } | null>(null);
+  const [sponsorStatus, setSponsorStatus] = useState<L1SponsorStatus | null>(null);
   const [myCallerTag, setMyCallerTag] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [pendingLink, setPendingLink] = useState<{ uri: string; url: string } | null>(null);
@@ -294,13 +291,17 @@ export const App: React.FC = () => {
         sponsorStatus.dao_contract &&
         sponsorStatus.dao_contract.toLowerCase() === daoContract.toLowerCase()
     );
+    const sponsorMaxGas =
+      typeof sponsorStatus?.max_gas_limit === "number" && sponsorStatus.max_gas_limit >= 150_000
+        ? sponsorStatus.max_gas_limit
+        : 2_000_000;
     const txHash = await honeypotWallet.signAndSendContractCall({
       chainId,
       genesisHash: snapshot.genesisHash,
       contractAddress: daoContract,
       dataHex,
       attachedValueWei,
-      gasLimit: 2_500_000,
+      gasLimit: canSponsor ? Math.min(2_000_000, sponsorMaxGas) : 2_000_000,
       sponsored: canSponsor,
       sponsorUrl: canSponsor ? sponsorStatus?.sign_url : undefined,
     });
@@ -308,52 +309,9 @@ export const App: React.FC = () => {
     return txHash;
   };
 
-  const effectiveSnapshot = useMemo(() => {
-    if (!snapshot) return null;
-    if (
-      !sponsorStatus ||
-      sponsorStatus.chain_id !== chainId ||
-      !sponsorStatus.dao_contract
-    ) {
-      return snapshot;
-    }
-    const targetLower = sponsorStatus.dao_contract.toLowerCase();
-    const epochSpent = sponsorStatus.epoch_spent ? BigInt(sponsorStatus.epoch_spent) : 0n;
-    const remBudget = sponsorStatus.remaining_budget
-      ? BigInt(sponsorStatus.remaining_budget)
-      : null;
-    const updatedContracts = snapshot.sponsoredContracts.map((sc) => {
-      if (sc.targetContract.toLowerCase() !== targetLower) return sc;
-      const fromRemaining =
-        remBudget !== null && sc.approvedAllocation > remBudget
-          ? sc.approvedAllocation - remBudget
-          : 0n;
-      let mergedSpent = sc.spentAmount;
-      if (epochSpent > mergedSpent) mergedSpent = epochSpent;
-      if (fromRemaining > mergedSpent) mergedSpent = fromRemaining;
-      return mergedSpent === sc.spentAmount ? sc : { ...sc, spentAmount: mergedSpent };
-    });
-    const totalSettled = updatedContracts.reduce((sum, sc) => sum + sc.spentAmount, 0n);
-    const pool4 = snapshot.pools[4];
-    const nextClaimed = totalSettled > pool4.claimed ? totalSettled : pool4.claimed;
-    if (
-      nextClaimed === pool4.claimed &&
-      updatedContracts.every((sc, i) => sc === snapshot.sponsoredContracts[i])
-    ) {
-      return snapshot;
-    }
-    return {
-      ...snapshot,
-      sponsoredContracts: updatedContracts,
-      pools: {
-        ...snapshot.pools,
-        4: {
-          ...pool4,
-          claimed: nextClaimed,
-        },
-      },
-    };
-  }, [snapshot, sponsorStatus, chainId]);
+  // `[DAO-001]` Keep DAO Pool 4 contract accounting strictly separated from L1 FIP-103 paymaster
+  // telemetry — NEVER synthesize phantom DAO spend via `approvedAllocation - l1RemainingBudget`.
+  const effectiveSnapshot = snapshot;
 
   const myParticipant = useMemo(() => {
     if (!effectiveSnapshot || !myCallerTag) return null;
@@ -444,6 +402,7 @@ export const App: React.FC = () => {
             element={
               <SponsoredPage
                 snapshot={effectiveSnapshot}
+                l1SponsorStatus={sponsorStatus}
                 walletSession={walletSession}
                 onExecuteTx={handleExecuteTx}
               />

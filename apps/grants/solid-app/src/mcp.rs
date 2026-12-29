@@ -45,7 +45,7 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, view comm
   1. A **prefilled Grants Portal link** (`https://grants.fortitude.grexie.com/apply?...` or `https://grants.fortitude.grexie.com/proposals?id=...&vote=...`) paired with Honeypot Passkey signing, OR
   2. A **Honeypot Action Deep Link** (`https://honeypot.grexie.com/action?id=act_...`) created via Honeypot MCP `honeypot_create_contract_call_link`.
 - **Proposal discussion & community sentiment** (comments, replies, comment likes, proposal 👍/👎 likes & dislikes) are **open to every Honeypot user** (0 gas, 0 reputation required):
-  - Authenticate the user via `grants_start_wallet_auth` → user opens `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...` and signs a free off-chain ML-DSA-65 message in Honeypot → call `grants_poll_wallet_auth` to receive a 30-day pseudonymous `session_token` (`gc_...`).
+  - Authenticate the user via `grants_start_wallet_auth` → user opens `https://grants.fortitude.grexie.com/auth/mcp?id=gma_...`, reviews the exact requested scopes (default least-privilege `comments:write`, `reactions:write`; `moderation:write` is NEVER granted unless explicitly opted in), and signs a flow-bound off-chain ML-DSA-65 message in Honeypot → call `grants_poll_wallet_auth` to receive a 30-day scoped pseudonymous `session_token` (`gc_...`).
   - **Zero address exposure:** the user's `fort1...` address and public key are **never** stored or published; every comment and reaction is keyed solely by an unlinkable server-peppered `usr_...` ID.
   - **5-minute per-proposal cooldown:** commenting, liking/unliking comments, and changing proposal likes/dislikes each enforce a 5-minute cooldown per user per proposal.
   - **Public Reporting & Temporary Auto-Hide:** Anyone can report a comment or proposal (`phishing`, `spam`, `offensive`, `scam`, `other`). When reporting a comment, all comments by the reported author are **temporarily hidden from the reporter's view** until a moderator actions or dismisses the report.
@@ -591,6 +591,7 @@ pub fn tools_list() -> Value {
                     "max_fort": { "type": "number", "description": "Maximum requested FORT amount" },
                     "only_open_for_voting": { "type": "boolean", "default": false },
                     "sort": { "type": "string", "enum": ["newest", "oldest", "highest_amount", "most_votes"], "default": "newest" },
+                    "before_proposal_id": { "type": "integer", "minimum": 1, "description": "Cursor pagination: scan proposals strictly older than this proposal_id (enables reaching all historical proposals when >50 exist)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 25 }
                 }
             }
@@ -682,11 +683,16 @@ pub fn tools_list() -> Value {
         },
         {
             "name": "grants_start_wallet_auth",
-            "description": "Start a 10-minute Honeypot wallet sign-in flow so the user can authorize this agent to post/delete comments and like/dislike/unlike proposals on their behalf (0 gas, 0 reputation, zero fort1... addresses stored).",
+            "description": "Start a 10-minute Honeypot wallet sign-in flow so the user can authorize this agent to post/delete comments and like/dislike/unlike proposals on their behalf (0 gas, 0 reputation, zero fort1... addresses stored). Defaults strictly to least-privilege scopes ['comments:write', 'reactions:write'].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "agent_name": { "type": "string", "maxLength": 48, "default": "AI Agent", "description": "Friendly name shown on the Honeypot authorization screen (e.g. 'Claude Code', 'Antigravity')" }
+                    "agent_name": { "type": "string", "maxLength": 48, "default": "AI Agent", "description": "Friendly name shown on the Honeypot authorization screen (e.g. 'Claude Code', 'Antigravity')" },
+                    "scopes": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["comments:write", "reactions:write", "moderation:write"] },
+                        "description": "Optional requested scopes (defaults strictly to ['comments:write', 'reactions:write']; 'moderation:write' requires explicit user opt-in on the approval screen)"
+                    }
                 }
             }
         },
@@ -1009,7 +1015,8 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
     match name {
         "grants_start_wallet_auth" => {
             let agent_name = args.get("agent_name").and_then(|v| v.as_str());
-            return match comments::start_mcp_wallet_auth(agent_name) {
+            let requested_scopes = args.get("scopes");
+            return match comments::start_mcp_wallet_auth(agent_name, requested_scopes, client_ip) {
                 Ok(v) => mcp_tool_ok(v),
                 Err(e) => mcp_tool_err(e),
             };
@@ -1208,56 +1215,75 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 Ok(n) => n as usize,
                 Err(e) => return mcp_tool_err(e),
             };
+            let before_pid = match args.get("before_proposal_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n),
+                    _ => return mcp_tool_err("`before_proposal_id` must be an integer >= 1"),
+                },
+            };
             let count = match call_view(chain_id, &dao, &fip4_selector("proposalCount()")) {
                 Ok(b) => Fip4Reader::new(&b).read_u64(),
                 Err(e) => return mcp_tool_err(format!("failed to read proposalCount(): {e}")),
             };
 
-            let start_pid = count.saturating_sub(49).max(1);
+            // `[DAO-004]` Cursor-paginated 50-item scan window so every proposal down to #1 is reachable
+            // even when proposalCount() > 50.
+            let upper_pid = match before_pid {
+                Some(b) => b.saturating_sub(1).min(count),
+                None => count,
+            };
+            let start_pid = if upper_pid == 0 {
+                1
+            } else {
+                upper_pid.saturating_sub(49).max(1)
+            };
             let mut list: Vec<Value> = Vec::new();
-            for pid in (start_pid..=count).rev() {
-                let Ok(p) = fetch_proposal(chain_id, &dao, pid) else {
-                    continue;
-                };
-                if let Some(pf) = pool_filter {
-                    if p["pool_id"].as_u64() != Some(pf as u64) {
+            if upper_pid >= 1 {
+                for pid in (start_pid..=upper_pid).rev() {
+                    let Ok(p) = fetch_proposal(chain_id, &dao, pid) else {
+                        continue;
+                    };
+                    if let Some(pf) = pool_filter {
+                        if p["pool_id"].as_u64() != Some(pf as u64) {
+                            continue;
+                        }
+                    }
+                    let st_code = p["status_code"].as_u64().unwrap_or(0) as u8;
+                    if only_open && st_code != 1 {
                         continue;
                     }
-                }
-                let st_code = p["status_code"].as_u64().unwrap_or(0) as u8;
-                if only_open && st_code != 1 {
-                    continue;
-                }
-                if let Some(sf) = status_filter {
-                    if st_code != sf {
-                        continue;
+                    if let Some(sf) = status_filter {
+                        if st_code != sf {
+                            continue;
+                        }
                     }
-                }
-                if let Some(ref q) = query {
-                    let hay = format!(
-                        "{} {} {} {}",
-                        pid,
-                        p["title"].as_str().unwrap_or(""),
-                        p["spec_uri"].as_str().unwrap_or(""),
-                        p["applicant"].as_str().unwrap_or("")
-                    )
-                    .to_ascii_lowercase();
-                    if !hay.contains(q.as_str()) {
-                        continue;
+                    if let Some(ref q) = query {
+                        let hay = format!(
+                            "{} {} {} {}",
+                            pid,
+                            p["title"].as_str().unwrap_or(""),
+                            p["spec_uri"].as_str().unwrap_or(""),
+                            p["applicant"].as_str().unwrap_or("")
+                        )
+                        .to_ascii_lowercase();
+                        if !hay.contains(q.as_str()) {
+                            continue;
+                        }
                     }
-                }
-                let amt = p["requested_fort_num"].as_f64().unwrap_or(0.0);
-                if let Some(min) = min_fort {
-                    if amt < min {
-                        continue;
+                    let amt = p["requested_fort_num"].as_f64().unwrap_or(0.0);
+                    if let Some(min) = min_fort {
+                        if amt < min {
+                            continue;
+                        }
                     }
-                }
-                if let Some(max) = max_fort {
-                    if amt > max {
-                        continue;
+                    if let Some(max) = max_fort {
+                        if amt > max {
+                            continue;
+                        }
                     }
+                    list.push(p);
                 }
-                list.push(p);
             }
 
             match sort {
@@ -1292,10 +1318,16 @@ fn execute_tool(name: &str, args: &Value, http_auth: Option<&str>, client_ip: &s
                 }
             }
 
+            let has_more = upper_pid >= 1 && start_pid > 1;
+            let next_before = if has_more { Some(start_pid) } else { None };
             mcp_tool_ok(json!({
                 "chain_id": chain_id,
                 "dao_contract": dao,
                 "total_onchain_proposals": count,
+                "scanned_from_id": if upper_pid >= 1 { start_pid } else { 0 },
+                "scanned_to_id": upper_pid,
+                "has_more": has_more,
+                "next_before_proposal_id": next_before,
                 "matched_count": list.len(),
                 "proposals": list
             }))

@@ -248,7 +248,9 @@ async fn scenario(lost: usize) {
             .unwrap();
         assert_eq!(exit.code(), Some(73));
         assert!(SqliteStateProvider::open(db(0)).is_err());
-        tokio::time::sleep(Duration::from_millis(15500)).await;
+        // Minimum enforced quorum freshness window is 45s (`[NEW-O1]`); wait past it so `/readyz` flips 503.
+        reader.set_quorum_freshness_window(Duration::from_secs(45));
+        tokio::time::sleep(Duration::from_millis(45500)).await;
         assert!(!reader.rpc_ready());
         get(rpc.local_addr(), "healthz", 200).await;
         get(rpc.local_addr(), "status", 503).await;

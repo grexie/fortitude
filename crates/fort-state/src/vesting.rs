@@ -19,6 +19,8 @@ pub const TERM_MS_20Y: u64 = 630_720_000_000;
 /// Alias for the 10-year Grexie Development Treasury term (`TERM_MS_10Y`).
 pub const TERM_MS: u64 = TERM_MS_10Y;
 pub const FORT: u128 = 1_000_000_000_000_000_000;
+/// Total genesis vesting principal across all 5 `FIP-101` / `FIP-116` contracts (`40,000,000 FORT`).
+pub const TOTAL_GENESIS_VESTING_FORT: u128 = 40_000_000 * FORT;
 pub const CAPS: [u128; 5] = [
     10_000_000 * FORT, // 0: grexie_treasury (10%, 10y)
     15_000_000 * FORT, // 1: ecosystem_grants (15%, 20y)
@@ -26,6 +28,14 @@ pub const CAPS: [u128; 5] = [
     5_000_000 * FORT,  // 3: security_research (5%, 20y)
     5_000_000 * FORT,  // 4: sponsored_transactions (5%, 20y)
 ];
+/// Initial 10% releasable slice of Role 4 Pool 4 (`500,000 FORT`), upper bound for Mainnet Block-0
+/// protocol-carved bootstrap sponsor allowance (`MONETARY-006`).
+pub const ROLE4_INITIAL_RELEASE_FORT: u128 = CAPS[4] / 10;
+
+const _: () = assert!(
+    CAPS[0] + CAPS[1] + CAPS[2] + CAPS[3] + CAPS[4] == TOTAL_GENESIS_VESTING_FORT,
+    "FIP-101/116 CAPS must sum to exactly 40,000,000 FORT"
+);
 
 /// Returns the deterministic vesting horizon in milliseconds for `role`:
 /// - `0` (`grexie_treasury`): `TERM_MS_10Y` (10 years)

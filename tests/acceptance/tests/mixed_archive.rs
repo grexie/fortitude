@@ -63,7 +63,10 @@ async fn mixed_format_archive() {
                                 }
                             );
                             let body = req.into_body().collect().await.unwrap().to_bytes();
-                            assert_eq!(packed, body.starts_with(fort_node::packed::ARCHIVE_MAGIC));
+                            let is_archive_magic = body
+                                .starts_with(fort_node::packed::ARCHIVE_MAGIC)
+                                || body.starts_with(fort_node::packed::ARCHIVE_MAGIC_V2);
+                            assert_eq!(packed, is_archive_magic);
                             mock.lock().unwrap().insert(path, body);
                             Bytes::new()
                         } else {

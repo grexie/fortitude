@@ -149,13 +149,44 @@ pub type OutConfig =
 pub type OuterSealProof = BatchStarkProof<OutConfig>;
 pub type OuterSealVerifier = CircuitVerifier<OutConfig>;
 
-/// Outer BLAKE3 FRI parameters (120-bit Grover-adjusted conjectured security: `5 * 22 + 20/2 = 120`,
-/// 130-bit classical conjectured + 8-bit commit PoW).
+/// Outer BLAKE3 FRI parameters (`ZK-002` v0.8.7 hardened, gated in CI by `p3-security`):
+/// `log_blowup = 5`, `num_queries = 28`, `query_pow_bits = 20`, `commit_pow_bits = 12`,
+/// `batch_pow_bits = 18`, `ood_pow_bits = 12`, `lookup_pow_bits = 12`.
+/// Achieves >= 88-bit proven Johnson LDR / >= 112-bit conjectured soundness at `deg_bits = 16` (`Batch1024`).
 pub const OUTER_LOG_BLOWUP: usize = 5;
-pub const OUTER_NUM_QUERIES: usize = 22;
+pub const OUTER_NUM_QUERIES: usize = 28;
 pub const OUTER_POW_BITS: usize = 20;
-pub const OUTER_COMMIT_POW_BITS: usize = 8;
+pub const OUTER_COMMIT_POW_BITS: usize = 12;
+pub const OUTER_BATCH_POW_BITS: usize = 18;
+pub const OUTER_OOD_POW_BITS: usize = 12;
+pub const OUTER_LOOKUP_POW_BITS: usize = 12;
 pub const OUTER_CAP_HEIGHT: usize = 2;
+
+/// Canonical Fortitude network chain IDs with embedded O(1) verifier descriptors (`Grok ZK-002`):
+/// - `4134`: Mainnet
+/// - `4314`: Maranaia Testnet
+/// - `4080`: Devnet
+pub const CANONICAL_CHAIN_ID_MAINNET: u32 = 4134;
+pub const CANONICAL_CHAIN_ID_TESTNET: u32 = 4314;
+pub const CANONICAL_CHAIN_ID_DEVNET: u32 = 4080;
+
+/// Recursive inner stage FRI parameters (`ZK-002` v0.8.7 hardened; `batch_pow`/`ood_pow` = 0 per `p3-recursion`).
+pub const L1_BIN_LOG_BLOWUP: u32 = 3;
+pub const L1_BIN_NUM_QUERIES: u32 = 46;
+pub const L1_BIN_COMMIT_POW_BITS: u32 = 10;
+pub const L1_BIN_QUERY_POW_BITS: u32 = 20;
+pub const L1_QUAT_LOG_BLOWUP: u32 = 2;
+pub const L1_QUAT_NUM_QUERIES: u32 = 80;
+pub const L1_QUAT_COMMIT_POW_BITS: u32 = 10;
+pub const L1_QUAT_QUERY_POW_BITS: u32 = 20;
+pub const L2_QUAT_LOG_BLOWUP: u32 = 2;
+pub const L2_QUAT_NUM_QUERIES: u32 = 72;
+pub const L2_QUAT_COMMIT_POW_BITS: u32 = 10;
+pub const L2_QUAT_QUERY_POW_BITS: u32 = 20;
+pub const L3_BIN_LOG_BLOWUP: u32 = 3;
+pub const L3_BIN_NUM_QUERIES: u32 = 46;
+pub const L3_BIN_COMMIT_POW_BITS: u32 = 10;
+pub const L3_BIN_QUERY_POW_BITS: u32 = 20;
 
 /// Supported canonical recursive batch tree topologies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,7 +453,7 @@ pub fn make_out_cfg() -> OutConfig {
         log_final_poly_len: 1,
         max_log_arity: 2,
         num_queries: OUTER_NUM_QUERIES,
-        batch_proof_of_work_bits: 0,
+        batch_proof_of_work_bits: OUTER_BATCH_POW_BITS,
         commit_proof_of_work_bits: OUTER_COMMIT_POW_BITS,
         query_proof_of_work_bits: OUTER_POW_BITS,
         mmcs: OutChallengeMmcs::new(mmcs.clone()),
@@ -431,6 +462,8 @@ pub fn make_out_cfg() -> OutConfig {
         TwoAdicFriPcs::new(Dft::default(), mmcs, fp),
         OutChallenger::from_hasher(vec![], bh),
     )
+    .with_ood_proof_of_work_bits(OUTER_OOD_POW_BITS)
+    .with_lookup_proof_of_work_bits(OUTER_LOOKUP_POW_BITS)
 }
 
 fn verify_pinned_batch_child<SC, InputProof, OpeningProof>(
@@ -584,10 +617,10 @@ struct CompactKoalaDescriptor {
     preprocessed: GlobalPrepWire,
 }
 
-/// Computes the deterministic 32-byte verifier ID for a compact descriptor.
+/// Computes the deterministic 32-byte verifier ID for a compact descriptor (v0.8.7 hardened FRI domain).
 pub fn descriptor_verifier_id(descriptor_bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"fort:v05:verifier:koala-seal:v1:");
+    h.update(b"fort:v087:verifier:koala-seal:v2:");
     h.update(descriptor_bytes);
     h.finalize().into()
 }
@@ -1190,7 +1223,46 @@ pub fn decode_outer_seal(bytes: &[u8]) -> Result<p3_batch_stark::BatchProof<OutC
     Ok(batch)
 }
 
-/// Cold-verifies a `KoalaBatchSeal` against its compact `<= 4,096 B` `FTDESC01` descriptor.
+/// Clears the in-process `COLD_VERIFIER_CACHE` so benchmarks and tests can measure true uncached
+/// cold descriptor decoding + outer seal verification (`BENCH-002`).
+pub fn clear_cold_verifier_cache() {
+    if let Some(cache) = COLD_VERIFIER_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.map.clear();
+            guard.order.clear();
+        }
+    }
+}
+
+/// Strictly uncached cold verification of a `KoalaBatchSeal` against its compact `FTDESC01`
+/// descriptor (`BENCH-002`): always decodes the descriptor from raw bytes and never reads or
+/// populates `COLD_VERIFIER_CACHE`.
+pub fn verify_koala_batch_seal_uncached(
+    descriptor_bytes: &[u8],
+    seal: &KoalaBatchSeal,
+) -> Result<()> {
+    let expected_vid = descriptor_verifier_id(descriptor_bytes);
+    ensure!(
+        seal.verifier_id == expected_vid,
+        "batch seal verifier_id mismatch"
+    );
+    let root = super::hash::bytes32_to_koala_strict(&seal.statements_root)
+        .map_err(|e| anyhow::anyhow!("invalid statements_root: {e}"))?;
+    let batch = decode_outer_seal(&seal.seal_bytes)?;
+    let (chain_id, batch_size, verifier) = decode_koala_descriptor(descriptor_bytes)?;
+    ensure!(
+        chain_id == seal.chain_id && batch_size == seal.batch_size,
+        "batch seal chain_id/batch_size mismatch against descriptor"
+    );
+    let ctx = bytes32_to_koala_hashed(&seal.context_hash);
+    let payout = bytes32_to_koala_hashed(&seal.prover_payout);
+    let expected = compute_outer_statement(chain_id, root, batch_size as usize, ctx, payout);
+    verifier.verify(&batch, &expected)?;
+    Ok(())
+}
+
+/// Verifies a `KoalaBatchSeal` against its compact `<= 4,096 B` `FTDESC01` descriptor using the
+/// bounded 32-entry verified descriptor cache (`COLD_VERIFIER_CACHE`).
 pub fn verify_koala_batch_seal(descriptor_bytes: &[u8], seal: &KoalaBatchSeal) -> Result<()> {
     let expected_vid = descriptor_verifier_id(descriptor_bytes);
     ensure!(
@@ -1478,6 +1550,19 @@ fn build_leaf_agg_circuit(
         }
         constrain_target_const(&mut cb, acc, F::ONE);
     }
+    // [MONETARY-005] Enforce `out_cm0 != out_cm1` inside the L1 recursive circuit for every
+    // aggregated leaf (`out_cm0` at indices `24..32`, `out_cm1` at indices `32..40`), preventing
+    // intra-transaction duplicate output commitments from being aggregated into a valid batch seal.
+    for vi in &vis {
+        let inv_w = cb.alloc_private_input_array::<8>("cm_diff_inv");
+        let d0 = cb.sub(vi.air_public_targets[24], vi.air_public_targets[32]);
+        let mut acc = cb.mul(d0, inv_w[0]);
+        for k in 1..8 {
+            let diff = cb.sub(vi.air_public_targets[24 + k], vi.air_public_targets[32 + k]);
+            acc = cb.mul_add(diff, inv_w[k], acc);
+        }
+        constrain_target_const(&mut cb, acc, F::ONE);
+    }
     let root = hash_node_circuit(&mut cb, &digests, arity);
     let cnt = cb.define_const(Challenge::from(F::from_u32(arity as u32)));
     let mut exp: Vec<_> = root.into_iter().map(StatementExport::Base).collect();
@@ -1501,7 +1586,13 @@ struct PreparedL1Bin {
 #[inline(never)]
 fn prepare_l1_bin(chain_id: u32, arity: usize, sample_leaf: &LeafProof) -> Result<PreparedL1Bin> {
     let (circ, schema, vis, ops) = build_leaf_agg_circuit(chain_id, arity, sample_leaf)?;
-    let cfg = make_bin_cfg(3, 37, 0, 20, 5);
+    let cfg = make_bin_cfg(
+        L1_BIN_LOG_BLOWUP,
+        L1_BIN_NUM_QUERIES,
+        L1_BIN_COMMIT_POW_BITS,
+        L1_BIN_QUERY_POW_BITS,
+        5,
+    );
     let p2_w16_sh = Poseidon2Config::KOALA_BEAR_D4_W16.for_shared_challenger_table();
     let preps: Vec<Box<dyn NpoPreprocessor<F>>> = vec![
         Box::new(Poseidon2SharedPreprocessor::new(vec![p2_w16_sh])),
@@ -1512,7 +1603,11 @@ fn prepare_l1_bin(chain_id: u32, arity: usize, sample_leaf: &LeafProof) -> Resul
     ab.push(Box::new(RecomposeAirBuilder::<4>::new(1, true)));
     ab.push(Box::new(StatementAirBuilder::<4>::new(schema.clone())));
     let mut p = BatchStarkProver::new(cfg.clone())
-        .with_table_packing(TablePacking::new(2, 4).with_fri_params(3, 0).with_min_trace_height(64))
+        .with_table_packing(
+            TablePacking::new(2, 4)
+                .with_fri_params(L1_BIN_LOG_BLOWUP as usize, 0)
+                .with_min_trace_height(64),
+        )
         .with_alu_variant(AirVariant::Optimized);
     p.register_table_prover(Box::new(Poseidon2Prover::new(
         p2_w16_sh,
@@ -1539,7 +1634,13 @@ struct PreparedL1Quat {
 #[inline(never)]
 fn prepare_l1_quat(chain_id: u32, sample_leaf: &LeafProof) -> Result<PreparedL1Quat> {
     let (circ, schema, vis, ops) = build_leaf_agg_circuit(chain_id, 16, sample_leaf)?;
-    let cfg = make_quat_cfg(1, 100, 0, 20, 5);
+    let cfg = make_quat_cfg(
+        L1_QUAT_LOG_BLOWUP,
+        L1_QUAT_NUM_QUERIES,
+        L1_QUAT_COMMIT_POW_BITS,
+        L1_QUAT_QUERY_POW_BITS,
+        5,
+    );
     let p2_w16_sh = Poseidon2Config::KOALA_BEAR_D4_W16.for_shared_challenger_table();
     let preps: Vec<Box<dyn NpoPreprocessor<F>>> = vec![
         Box::new(Poseidon2SharedPreprocessor::new(vec![p2_w16_sh])),
@@ -1550,7 +1651,11 @@ fn prepare_l1_quat(chain_id: u32, sample_leaf: &LeafProof) -> Result<PreparedL1Q
     ab.push(Box::new(RecomposeAirBuilder::<4>::new(1, true)));
     ab.push(Box::new(StatementAirBuilder::<4>::new(schema.clone())));
     let mut p = BatchStarkProver::new(cfg.clone())
-        .with_table_packing(TablePacking::new(2, 4).with_fri_params(1, 0).with_min_trace_height(64))
+        .with_table_packing(
+            TablePacking::new(2, 4)
+                .with_fri_params(L1_QUAT_LOG_BLOWUP as usize, 0)
+                .with_min_trace_height(64),
+        )
         .with_alu_variant(AirVariant::Optimized);
     p.register_table_prover(Box::new(Poseidon2Prover::new(
         p2_w16_sh,
@@ -1595,6 +1700,15 @@ fn run_leaf_traces(
             bail!("leaf {idx} has duplicate nullifiers (nf0 == nf1)");
         };
         inv_w[k] = Challenge::from((pvs[8 + k] - pvs[16 + k]).inverse());
+        privs.extend(inv_w);
+    }
+    // [MONETARY-005] Provide exact inverse witnesses proving `out_cm0 != out_cm1` for every leaf.
+    for (idx, (_, pvs)) in chunk.iter().enumerate() {
+        let mut inv_w = [Challenge::ZERO; 8];
+        let Some(k) = (0..8).find(|&k| pvs[24 + k] != pvs[32 + k]) else {
+            bail!("leaf {idx} has duplicate output commitments (out_cm0 == out_cm1)");
+        };
+        inv_w[k] = Challenge::from((pvs[24 + k] - pvs[32 + k]).inverse());
         privs.extend(inv_w);
     }
     let mut runner = circ.runner();
@@ -1737,7 +1851,13 @@ fn prepare_l2_quat(
     sample_st: &[F],
 ) -> Result<PreparedL2Quat> {
     let (circ, schema, vis, ops) = build_quat_children_circuit(l1_cfg, l1_v, sample_pf, sample_st, 8, 16)?;
-    let cfg = make_quat_cfg(2, 55, 0, 20, 5);
+    let cfg = make_quat_cfg(
+        L2_QUAT_LOG_BLOWUP,
+        L2_QUAT_NUM_QUERIES,
+        L2_QUAT_COMMIT_POW_BITS,
+        L2_QUAT_QUERY_POW_BITS,
+        5,
+    );
     let p2_q_cfgs = vec![
         Poseidon2Config::KOALA_BEAR_D4_W16.for_challenger(),
         Poseidon2Config::KOALA_BEAR_D4_W32,
@@ -1799,7 +1919,13 @@ fn prepare_l3_bin(
     let span = arity * 128;
     let (circ, schema, vis, ops) =
         build_quat_children_circuit(l2_cfg, l2_v, sample_pf, sample_st, arity, 128)?;
-    let cfg = make_bin_cfg(3, 37, 0, 20, 5);
+    let cfg = make_bin_cfg(
+        L3_BIN_LOG_BLOWUP,
+        L3_BIN_NUM_QUERIES,
+        L3_BIN_COMMIT_POW_BITS,
+        L3_BIN_QUERY_POW_BITS,
+        5,
+    );
     let p2_q_cfgs = vec![
         Poseidon2Config::KOALA_BEAR_D4_W16.for_challenger(),
         Poseidon2Config::KOALA_BEAR_D4_W32,
@@ -2087,13 +2213,136 @@ fn get_or_build_stages(
     Ok(map.entry(key).or_insert_with(|| built.clone()).clone())
 }
 
-/// Returns the deterministic canonical `FTDESC01` verifier descriptor bytes for `(chain_id, shape)`,
-/// cached in RAM across all subsequent verifications and aggregations.
+// ===========================================================================
+// Grok ZK-002: Embedded Precomputed Canonical Descriptor Allowlist (O(1) Cold Path)
+// ===========================================================================
+
+/// Precomputed canonical `FTDESC01` verifier descriptors for standard Fortitude networks
+/// (`4134` mainnet, `4314` Maranaia testnet, `4080` devnet) so cold validators NEVER synthesize
+/// full multi-level recursion prover stages when validating or rejecting batch seal `verifier_id`s.
+///
+/// Populated deterministically from `encode_koala_descriptor` for v0.8.7 hardened FRI parameters
+/// and verified byte-for-byte by `grok_zk002_cold_unknown_verifier_id_rejects_o1_without_building_prover_stages`.
+static EMBEDDED_CANONICAL_DESCRIPTORS: &[(u32, u32, &[u8])] = &[
+    // Maranaia Testnet (chain_id = 4314)
+    (4314, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd2\x02\x9f\x01\xee\x9d\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x86\x47\x01\x02\x08\x05\x04\x4b\x06\xc7\x16\xdb\xb5\x86\x33\xe9\x88\x5f\x67\x31\xc9\x21\xff\x1b\x46\x87\xd8\xf6\x86\x03\x4d\xd4\x50\xf7\x2e\x39\xf4\xdb\x9e\xa5\x7b\xcf\xa5\xbb\x5e\xe4\x97\x31\x3b\xb3\xa6\x1f\x78\x54\x2a\xb5\x08\xdc\xe0\x77\x59\x69\x4d\xea\x10\xe1\x03\x83\x32\x11\x16\xde\xca\x76\x06\x0d\x1c\xb5\x2d\xef\x29\x53\xa0\xbc\x59\x89\xae\xc7\xac\xc8\x80\x37\x66\x16\xbd\xd2\xb5\x81\x39\x6e\xdf\x21\xf1\xce\xad\x71\xf7\xc5\xe9\x6a\xb3\xf6\xc5\x05\xe5\x74\x36\x96\xce\x58\xa9\xed\x2b\xf8\x7e\x5f\x39\x99\x04\x00\xc2\xf1\xad\x67\xac\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4314, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x10\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd8\x02\xa8\x01\xca\xbf\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x8c\x47\x01\x02\x08\x05\x04\x90\x09\x77\x9b\xec\x43\x17\x28\x2e\x4b\xfb\xd2\xa8\x50\x29\xe2\x26\x93\xd8\x87\x39\x14\x5d\xfd\x5c\xf0\x20\x17\x03\xe4\xb8\xe8\xcb\x25\x51\x90\x67\xa7\x22\x82\x52\xda\x7d\x39\x97\x47\x13\x60\x0b\xd6\x40\x62\x5e\xda\x20\x55\x8b\x3f\xee\x40\xa0\xd0\x9b\x81\x73\x70\x6a\x08\xd0\x63\x1a\xe7\x41\x22\xe7\x4d\xae\xc2\xf5\x93\x89\x15\xfd\xcc\xd6\xee\xe4\xa8\xe0\x7c\xf1\x01\x32\xbe\xf6\xc2\x8f\x50\xd5\x6b\x8b\x81\x0e\x21\xb4\x91\xe7\x2b\x5a\xd6\x5d\xab\x92\x39\x59\x25\x94\x33\x7b\x90\xe5\x6f\xa4\x35\x79\x4d\xdd\x79\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4314, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8a\x05\xa0\x01\xea\x9a\x05\x06\x0a\x08\x0f\x0f\x0e\x08\x03\x00\x80\x80\x02\x01\x01\xce\x79\x01\x02\x08\x05\x04\x1e\x1c\x8a\x1b\x78\x6d\x96\xe5\xc0\xe8\x96\x45\x87\x16\xb6\x82\xe5\x7e\x28\x9c\xe0\xf8\xd3\x73\x5e\x06\xac\x51\xd0\x6f\xd5\x9e\x89\x6e\x8e\x17\x9c\x27\x6d\xa7\x9f\x85\xca\x8b\x16\x63\x36\xac\x10\x8e\x55\x6a\xf3\xdc\x51\x0f\xc9\x59\xc6\x6c\xbe\xbb\xa5\x98\xe7\x7c\x5a\xb8\xa7\x90\x71\x48\x97\xc1\x8a\xcb\x4e\x50\x0e\x57\x13\x1f\x4a\x93\x85\x72\xc9\x63\xb3\xcd\x57\xf2\x24\x35\xd1\x79\x80\x25\x1b\x29\x33\x4c\xf4\x39\xbf\x39\x44\x94\x5f\x73\x04\x20\xea\xcf\xeb\x8e\xde\x74\x16\x5e\x67\x06\x51\x42\x57\xa4\x15\xae\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0f\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4314, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xda\x21\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8c\x05\xd4\x02\xd5\xc1\x0a\x06\x0a\x09\x10\x10\x0f\x08\x03\x00\x80\x80\x04\x01\x01\xb2\xf3\x01\x01\x02\x08\x05\x04\x42\x00\x16\x98\x5e\x13\x9d\x49\x6f\x9a\xb4\xe7\xc9\xbe\x03\x6a\xb8\xdb\xdc\x23\x2e\xa3\x2d\xab\x84\x3a\x65\x46\x3c\x4d\x3a\x62\x77\xe5\x18\x06\x5a\x5c\xc1\xcd\x66\x3f\x83\x65\xf7\xa4\x8a\x5b\x0d\xbe\xdf\x43\xf5\x02\x2b\xaa\xea\xe9\x69\x3d\x76\xb6\x54\x95\xc1\x44\x6c\x43\x2d\x7b\xe3\x2d\xac\x83\xe5\x9b\x58\xf2\x6d\x9f\xbc\x40\xef\x73\x5d\xd7\xb5\x8b\xc0\xe4\x32\xb0\x2c\xd4\xd5\x75\x70\xe8\x1d\xa4\x80\x5e\x06\x73\x37\x43\xb0\x9b\xac\x0c\x25\x8b\x95\x72\x89\x78\x4a\xa6\x63\x9b\x87\xc9\xb5\xbd\xa3\xdc\x93\x88\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x10\x01\x03\x18\x10\x01\x04\x0a\x0f\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    // Mainnet (chain_id = 4134)
+    (4134, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd2\x02\x9f\x01\xee\x9d\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x86\x47\x01\x02\x08\x05\x04\xc5\xbf\xa2\x41\xb7\x94\x4a\xe4\xda\x62\x87\x45\x04\xf3\xb4\xbc\x8e\x98\x45\xa2\x2d\x58\x8c\x0e\xa1\x96\xdf\x94\x12\x6b\x74\x47\xd1\xba\x9a\x76\x72\x10\x77\x4d\x27\x5e\xba\x3d\xc6\x6a\xa2\x26\x64\xee\x72\xec\x26\xf9\x20\x35\x6b\x64\x7b\x83\x94\xbe\x05\x61\xbb\xbb\x8b\xbc\x3c\x15\x7e\x38\xbb\xaf\x24\x5d\xb5\xac\x65\x26\xe9\x16\x34\xb5\x15\x9e\xc5\xbf\x03\x6c\x29\xe3\x17\x2b\x22\x87\x3d\xfe\x5e\x45\xb9\x53\x9d\x85\xe9\x0f\x2a\x84\x44\x2e\x75\x25\xb0\xb4\x5d\xd3\x27\x5b\x8c\x72\x42\x30\x6c\xbc\x22\x6a\x80\x30\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4134, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x10\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd8\x02\xa8\x01\xca\xbf\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x8c\x47\x01\x02\x08\x05\x04\x40\x1b\x35\x53\xbe\x47\x87\x57\x37\xc4\x53\x10\x61\xd7\x83\xd3\xc8\x47\x05\x50\x02\x0c\xae\xe3\x29\x25\x14\xc9\xdb\x3e\x7e\xab\x51\x44\x51\x20\xb6\x57\xd9\x22\x5a\x81\x85\x92\x71\xcb\x50\x9a\xa7\xf8\x85\x77\x01\xa7\x9e\x3b\x4c\x01\x10\xe0\xd1\x27\xd5\x77\xe9\xb2\xf2\x64\xeb\xb1\xc3\x8e\x3c\x76\x69\x40\xc0\xd1\xba\x7d\x5d\x06\x12\x69\x28\x59\xde\x47\x9b\xd4\xf5\x69\x7a\xfa\xd3\xee\x71\x19\x5f\xb0\xe3\xfb\xd7\xaf\x3d\xd2\x4c\x4e\x3a\xe4\xeb\xb4\x1c\x43\xed\xfb\xac\xde\x9a\x0b\x2a\x9b\xba\xbe\xab\xac\x0a\xbd\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4134, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8a\x05\xa0\x01\xea\x9a\x05\x06\x0a\x08\x0f\x0f\x0e\x08\x03\x00\x80\x80\x02\x01\x01\xce\x79\x01\x02\x08\x05\x04\x6c\xd9\x8b\x73\xb3\x4e\xbf\x84\xfc\x3f\x9a\x84\x26\x9c\x05\x91\x76\x12\xaa\xa7\xd6\x46\xab\xf2\x67\xee\xe4\x28\x6d\x2b\x68\xf2\x24\xed\xc8\xa5\x27\xcf\x8c\x86\xba\x6c\xf0\x07\xc8\x94\x3f\xd6\xbd\xaa\xa0\xce\x3b\xfe\xed\x1a\x1f\x6e\x6a\xce\xb5\x52\x12\x8f\x90\x10\xcf\x20\x73\x8a\xde\xa2\x84\xc1\x2c\xd4\x5f\x8d\xa3\xaa\x84\xdc\x3c\xa8\x43\xe4\x3c\x8a\x35\xd9\x14\x83\xb9\x09\x37\xdd\xfb\x8e\x20\x74\x4a\x7f\xd2\xbd\xd7\x20\x13\x9f\x2a\xd9\xec\xf9\x43\xea\x4e\x58\x25\xec\x01\xb2\x30\x8b\xc9\xec\x62\x19\xfc\x34\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0f\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4134, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xa6\x20\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8c\x05\xd4\x02\xd5\xc1\x0a\x06\x0a\x09\x10\x10\x0f\x08\x03\x00\x80\x80\x04\x01\x01\xb2\xf3\x01\x01\x02\x08\x05\x04\x60\x60\x55\x85\x17\x8c\xc1\x96\xbc\x5a\x10\x1c\xcb\xb0\xb8\xef\x64\x8a\x64\x63\xf2\x3e\x8d\xa1\x1f\xd6\x49\x7f\x2e\x6b\x55\x85\x78\x43\x95\x6c\x42\xc9\x15\xbf\x7e\x5d\x91\x79\xc9\x54\x83\x02\xc9\x4d\x18\x7b\x64\x0f\xac\x75\x73\x67\xff\x22\x19\x79\x79\x22\x40\x82\xc4\xab\x8c\x69\xad\x2d\x10\x60\xfb\x9f\xca\x1c\x52\xa5\xce\xdd\xc1\xe9\xdc\xbc\xa3\x33\x88\x6f\xb2\xb1\x7f\xbb\xb5\xe4\xe9\x32\xca\xb1\x35\x4e\xbd\xff\xc1\xe7\xfc\x2d\x2f\x6f\xd0\x4b\xac\x05\x5d\x16\x02\x5b\xb3\x45\x38\x7a\xc6\xdc\x24\xd5\xf7\xee\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x10\x01\x03\x18\x10\x01\x04\x0a\x0f\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    // Devnet (chain_id = 4080)
+    (4080, 2, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd2\x02\x9f\x01\xee\x9d\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x86\x47\x01\x02\x08\x05\x04\x79\x1a\x3c\x39\x1a\x0e\xdb\xe8\x38\x39\xfc\x77\xe5\x8a\xfd\x8a\x17\xa7\x47\x09\xee\x09\x61\xe7\x31\x5f\xaa\x73\x99\xec\x96\x73\xb7\xde\x7d\x76\xa5\xa4\xf2\x26\xc5\x29\x1a\x07\x13\x89\x45\xdd\xd6\x1f\xb4\x31\x7e\xfc\x11\xbc\x32\x3d\x9a\xd6\x0e\xa1\x87\xfc\x85\x64\xff\x85\xb1\x2f\x96\x8d\x7b\xd7\x25\xf1\x1f\x2b\x02\x70\xd4\x73\xee\x63\x76\xc6\xe4\x02\x4c\xb6\xb5\x2f\x4d\xa4\xba\x7f\xca\x7c\xf6\xc3\x20\x43\x37\x9e\xf0\x9a\x1a\xc8\x3b\xec\x6d\xb2\xc2\x74\xa8\x56\xb0\xe7\xb2\x75\x96\x7a\x00\x87\x08\x3b\xc7\xf2\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4080, 16, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x10\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\xd8\x02\xa8\x01\xca\xbf\x03\x06\x09\x08\x0f\x0e\x0e\x08\x03\x00\x80\x80\x01\x01\x01\x8c\x47\x01\x02\x08\x05\x04\xa9\x07\x2d\x9b\xf7\xb5\x0a\x2b\xe1\x7e\x57\x2b\x6a\x5e\xbe\xff\xc6\x85\x30\x5f\xeb\xc4\xa6\x81\xd0\xb4\xa0\x9c\x66\xd5\x2d\x28\x69\xba\x8b\x32\x0e\x94\xf8\x3b\xce\x95\x34\x88\xf4\xf8\xef\xdc\x04\xfe\xdf\x4d\x98\x31\x61\xab\x00\x45\xbf\x19\x70\x37\x28\x6f\x42\x3d\x2d\x09\x20\x15\x87\xc8\x86\x57\x3f\x15\x22\xd1\x45\xb5\x72\x93\x61\x0f\xb1\x2f\x7f\x1b\x3f\xf5\xc8\x43\x2a\x9a\xc3\xfe\xd2\x7f\x31\x46\x7e\xb6\x55\xf1\x2d\x06\x47\xe5\xba\x02\xf0\x73\xfc\x6c\xf8\x7a\x36\xc4\x0a\x39\xbd\xf3\x08\x72\x85\x2a\x4d\x50\x06\x01\x00\x06\x09\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0e\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4080, 256, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x80\x02\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8a\x05\xa0\x01\xea\x9a\x05\x06\x0a\x08\x0f\x0f\x0e\x08\x03\x00\x80\x80\x02\x01\x01\xce\x79\x01\x02\x08\x05\x04\xcd\xe1\x5c\x5a\x55\xe5\x30\xdc\x68\x5c\xce\x87\x6b\x75\x4c\x98\x70\x99\x08\x2d\x97\xc0\xf2\x49\x95\xaf\x02\x8b\xb9\x03\xbe\x54\x69\x4b\x76\x30\x3e\x57\x5b\x57\xdc\xbc\xa3\x19\xee\xfd\xfa\x19\x6b\x31\x35\x1c\x7c\xe9\x79\x96\x34\x27\xe0\x2d\x11\x05\x14\xde\x51\x2a\x8e\x98\xae\x87\x26\x38\xce\x65\xb3\xc3\x21\xee\x29\x09\x30\xe1\x79\x00\x0e\x03\x72\x6a\x12\x63\xbe\x56\x5a\x59\xff\x16\x2e\x43\x03\x85\x51\x3e\xf9\xc6\x82\x7c\x32\x90\x10\xb7\xdb\x6d\x21\x70\x9d\x90\x76\xf2\xda\x38\x4a\x09\xcf\x8f\x69\x48\xf9\x3a\x06\x01\x00\x06\x0a\x01\x01\x02\x08\x01\x02\x21\x0f\x01\x03\x18\x0f\x01\x04\x0a\x0e\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+    (4080, 1024, b"\x46\x54\x44\x45\x53\x43\x30\x31\xf0\x1f\x80\x08\x01\x02\x00\x00\x00\x00\x00\x80\x02\x02\x00\x8c\x05\xd4\x02\xd5\xc1\x0a\x06\x0a\x09\x10\x10\x0f\x08\x03\x00\x80\x80\x04\x01\x01\xb2\xf3\x01\x01\x02\x08\x05\x04\x93\x85\x7e\xc7\x33\x42\xfa\x76\x6b\xdc\x51\x80\x06\x49\x26\x7a\xed\xdb\x12\xd2\x4e\x27\x43\x43\x8b\x01\x41\xec\xc2\xc1\xe1\xe5\xb5\xdf\xa3\x06\xd0\xce\x72\x57\x42\x16\xfa\xbd\x4e\x0b\xca\xb7\x7a\x54\x43\x60\x89\xba\x28\xbd\x04\xf9\x48\xeb\xd0\x5f\x09\x17\x34\xa5\x41\x9d\x34\x09\xb2\x69\x05\xf3\x7b\x53\x82\xe2\x62\x03\x94\x51\xe0\xb9\x55\xfc\xac\x6a\x7b\x2e\x81\x58\x5a\x60\xb3\xd9\x16\xf1\xef\x77\xa2\x18\x67\x40\x98\xef\xb1\xb7\xa3\x4f\xf9\x37\x21\x62\xda\xe3\x36\x95\xff\x35\x6e\xac\x12\x16\xe0\x85\xc0\x3d\x06\x01\x00\x06\x0a\x01\x01\x02\x09\x01\x02\x21\x10\x01\x03\x18\x10\x01\x04\x0a\x0f\x01\x05\x09\x08\x06\x00\x01\x02\x03\x04\x05"),
+];
+
+/// Returns the precomputed canonical `FTDESC01` verifier descriptor bytes in O(1) without
+/// constructing any recursive prover stages (`Grok ZK-002`).
+pub fn embedded_koala_descriptor(chain_id: u32, shape: BatchTreeShape) -> Option<&'static [u8]> {
+    let bs = shape.batch_size() as u32;
+    EMBEDDED_CANONICAL_DESCRIPTORS
+        .iter()
+        .find(|&&(cid, batch_size, _)| cid == chain_id && batch_size == bs)
+        .map(|&(_, _, bytes)| bytes)
+}
+
+/// Returns the canonical `verifier_id` for `(chain_id, shape)` in O(1) from the embedded allowlist.
+pub fn embedded_koala_verifier_id(chain_id: u32, shape: BatchTreeShape) -> Option<[u8; 32]> {
+    embedded_koala_descriptor(chain_id, shape).map(descriptor_verifier_id)
+}
+
+/// Returns `true` iff `verifier_id` matches the embedded canonical descriptor or an already-cached
+/// prover stage for `(chain_id, shape)` — strictly O(1), never synthesizes prover stages (`Grok ZK-002`).
+pub fn is_known_canonical_verifier_id(
+    chain_id: u32,
+    shape: BatchTreeShape,
+    verifier_id: &[u8; 32],
+) -> bool {
+    if let Some(vid) = embedded_koala_verifier_id(chain_id, shape) {
+        return vid == *verifier_id;
+    }
+    let key = (chain_id, shape.batch_size() as u32);
+    if let Ok(map) = cached_stages_map().lock() {
+        if let Some(stages) = map.get(&key) {
+            let desc = match stages.as_ref() {
+                CachedStages::Small {
+                    descriptor_bytes, ..
+                }
+                | CachedStages::Large {
+                    descriptor_bytes, ..
+                } => descriptor_bytes.as_slice(),
+            };
+            return descriptor_verifier_id(desc) == *verifier_id;
+        }
+    }
+    false
+}
+
+/// Cold-path O(1) canonical descriptor lookup (`Grok ZK-002`).
+///
+/// Validates `expected_verifier_id` against the embedded static allowlist (or an already-warmed
+/// in-memory stage cache entry) and FAILS CLOSED immediately on unknown `verifier_id`s without
+/// ever invoking `get_or_build_stages` or constructing recursive prover circuits!
+pub fn resolve_canonical_koala_descriptor_cold(
+    chain_id: u32,
+    shape: BatchTreeShape,
+    expected_verifier_id: &[u8; 32],
+) -> Result<Vec<u8>> {
+    ensure!(
+        chain_id < KOALABEAR_MODULUS,
+        "chain_id {chain_id} >= KOALABEAR_MODULUS {KOALABEAR_MODULUS}"
+    );
+    if let Some(desc) = embedded_koala_descriptor(chain_id, shape) {
+        ensure!(
+            descriptor_verifier_id(desc) == *expected_verifier_id,
+            "Grok ZK-002: unknown batch seal verifier_id {} for canonical (chain_id={chain_id}, shape={shape:?})",
+            hex::encode(expected_verifier_id)
+        );
+        return Ok(desc.to_vec());
+    }
+    let key = (chain_id, shape.batch_size() as u32);
+    if let Ok(map) = cached_stages_map().lock() {
+        if let Some(stages) = map.get(&key) {
+            let desc = match stages.as_ref() {
+                CachedStages::Small {
+                    descriptor_bytes, ..
+                }
+                | CachedStages::Large {
+                    descriptor_bytes, ..
+                } => descriptor_bytes.as_slice(),
+            };
+            ensure!(
+                descriptor_verifier_id(desc) == *expected_verifier_id,
+                "Grok ZK-002: unknown batch seal verifier_id {} for cached (chain_id={chain_id}, shape={shape:?})",
+                hex::encode(expected_verifier_id)
+            );
+            return Ok(desc.to_vec());
+        }
+    }
+    bail!(
+        "Grok ZK-002: unembedded/unknown batch seal verifier_id {} for (chain_id={chain_id}, shape={shape:?}); refusing cold-path recursive prover synthesis",
+        hex::encode(expected_verifier_id)
+    )
+}
+
+/// Returns the deterministic canonical `FTDESC01` verifier descriptor bytes for `(chain_id, shape)`.
+///
+/// Serves canonical Fortitude networks (`4134` mainnet, `4314` Maranaia testnet, `4080` devnet)
+/// in O(1) directly from the embedded static allowlist without constructing recursive prover stages
+/// (`Grok ZK-002`). Falls back to building/caching stages only for non-embedded custom chain IDs.
 pub fn canonical_koala_descriptor(chain_id: u32, shape: BatchTreeShape) -> Result<Vec<u8>> {
     ensure!(
         chain_id < KOALABEAR_MODULUS,
         "chain_id {chain_id} >= KOALABEAR_MODULUS {KOALABEAR_MODULUS}"
     );
+    if let Some(desc) = embedded_koala_descriptor(chain_id, shape) {
+        return Ok(desc.to_vec());
+    }
     let stages = get_or_build_stages(chain_id, shape, None)?;
     Ok(match stages.as_ref() {
         CachedStages::Small {
@@ -2139,6 +2388,10 @@ pub fn aggregate_koala_batch(
             ensure!(
                 pub_in.nf0 != pub_in.nf1,
                 "leaf {i} has duplicate nullifiers (nf0 == nf1)"
+            );
+            ensure!(
+                pub_in.out_cm0 != pub_in.out_cm1,
+                "leaf {i} has duplicate output commitments (out_cm0 == out_cm1)"
             );
             let lp = decode_koala_leaf_proof(raw)
                 .map_err(|e| anyhow::anyhow!("leaf {i} decode failed: {e}"))?;
@@ -2244,27 +2497,91 @@ pub fn aggregate_koala_batch(
 }
 
 /// Exact per-stage timing and byte-budget measurements for a production 4-level `Batch1024`
-/// (`L1(16) -> L2(128) -> L3(512) -> Outer BLAKE3-256(1024)`) proof tree.
+/// (`L1(16) -> L2(128) -> L3(512) -> Outer BLAKE3-256(1024)`) proof tree (`BENCH-002` v0.8.7).
+///
+/// Explicitly separates:
+/// - `uncached_cold_verify_ms` (fresh descriptor decode + verify with cache bypassed) vs.
+///   `cached_warm_verify_ms` (verify hitting warm `COLD_VERIFIER_CACHE`).
+/// - `agg_ms_per_tx` (recursive folding only, cloning representative stage proofs) vs.
+///   `agg_ms_per_tx_with_leaf_verify` (including per-leaf decode + STARK verify + outer encode + self-verify).
+///
+/// NOTE (`BENCH-002`): For real wall-clock multi-core folding throughput across `N` distinct
+/// leaves (including Amdahl `64 -> 8 -> 2 -> 1` parallel barriers and full-process RSS), use
+/// [`benchmark_koala_end_to_end_batch`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KoalaStageEconomics {
     pub leaf_bytes: usize,
     pub wallet_payment_ms: f64,
     pub wallet_contract_ms: f64,
     pub wallet_verify_ms: f64,
+    /// Per-leaf decode + STARK verification cost incurred by aggregators before L1 folding.
+    #[serde(default)]
+    pub leaf_decode_and_verify_ms: f64,
     pub l1_16_ms: f64,
     pub l2_128_ms: f64,
     pub l3_512_ms: f64,
     pub outer_1024_ms: f64,
+    /// Serialization cost of `encode_outer_seal(&proofo)`.
+    #[serde(default)]
+    pub outer_seal_encode_ms: f64,
+    /// Single-thread folding-only amortized core-ms/tx (`L1/16 + L2/128 + L3/512 + Outer/1024`).
     pub agg_ms_per_tx: f64,
+    /// Single-thread full aggregator core-ms/tx including leaf decode/verify, folding, encode, and self-verify.
+    #[serde(default)]
+    pub agg_ms_per_tx_with_leaf_verify: f64,
     pub l1_share_fraction: f64,
     pub seal_bytes: usize,
     pub descriptor_bytes: usize,
+    /// True uncached cold verification time (descriptor decode + outer verify, cache bypassed; `BENCH-002`).
     pub cold_verify_ms: f64,
+    /// Explicit alias for true uncached cold verification time (`BENCH-002`).
+    #[serde(default)]
+    pub uncached_cold_verify_ms: f64,
+    /// Warm verification time when `COLD_VERIFIER_CACHE` already holds the decoded descriptor (`BENCH-002`).
+    #[serde(default)]
+    pub cached_warm_verify_ms: f64,
     pub verifier_id_hex: String,
 }
 
+/// Real end-to-end multi-core `aggregate_koala_batch` benchmark result across `shape.batch_size()`
+/// cryptographically distinct wallet leaves (`BENCH-002`).
+///
+/// Captures the full production aggregator hot path without leaf/proof cloning or linear
+/// vCPU extrapolation: parallel decode + verify of every distinct leaf, real `L1 -> L2 -> L3 -> Outer`
+/// Amdahl parallel barriers, `encode_outer_seal`, self-verification, and separated uncached cold
+/// vs. warm-cached verification timings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KoalaEndToEndBatchMetrics {
+    pub chain_id: u32,
+    pub shape: BatchTreeShape,
+    pub distinct_leaves: usize,
+    pub distinct_leaf_nullifiers: usize,
+    pub distinct_output_commitments: usize,
+    pub iterations: usize,
+    pub leaf_bytes: usize,
+    pub leaf_gen_total_ms: f64,
+    pub stage_warmup_ms: f64,
+    pub aggregate_wall_ms_per_batch: f64,
+    /// Honest measured wall-clock end-to-end folding throughput on this machine (`N / batch_s`).
+    pub aggregate_tps: f64,
+    pub seal_bytes: usize,
+    pub descriptor_bytes: usize,
+    pub uncached_cold_verify_ms: f64,
+    pub cached_warm_verify_ms: f64,
+    pub verifier_id_hex: String,
+}
+
+#[inline]
+fn bench_seed_bytes(seed: u32, tag: u8) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"fort:bench:leaf:v2:");
+    h.update(seed.to_le_bytes());
+    h.update([tag]);
+    h.finalize().into()
+}
+
 #[inline(never)]
-fn make_bench_leaf_pair(seed: u8, is_contract: bool) -> Result<(Vec<u8>, KoalaPublic)> {
+fn make_bench_leaf_pair_u32(seed: u32, is_contract: bool) -> Result<(Vec<u8>, KoalaPublic)> {
     use super::air::{derive_koala_public, KoalaOutputNote, KoalaSpendInput, KoalaWitness};
     use super::hash::{
         bytes32_to_koala_hashed, koala_asset_id_to_digest, koala_derive_spend_pk,
@@ -2274,10 +2591,10 @@ fn make_bench_leaf_pair(seed: u8, is_contract: bool) -> Result<(Vec<u8>, KoalaPu
     use super::prover::prove_koala_shielded_leaf;
     use p3_koala_bear::KoalaBear;
 
-    let sk_raw = [seed.wrapping_add(0x11); 32];
+    let sk_raw = bench_seed_bytes(seed, 0x11);
     let (sk, spk) = koala_derive_spend_pk(&sk_raw);
-    let ss_raw = [seed.wrapping_add(0x22); 32];
-    let blind_raw = [seed.wrapping_add(0x33); 32];
+    let ss_raw = bench_seed_bytes(seed, 0x22);
+    let blind_raw = bench_seed_bytes(seed, 0x33);
     let tweak = koala_derive_stealth_tweak(&ss_raw, &blind_raw);
     let blind = bytes32_to_koala_hashed(&blind_raw);
     let stealth = koala_derive_stealth_pk_hash(&spk, &tweak);
@@ -2287,17 +2604,20 @@ fn make_bench_leaf_pair(seed: u8, is_contract: bool) -> Result<(Vec<u8>, KoalaPu
     let mut siblings = [(false, [KoalaBear::ZERO; 8]); KOALA_TREE_DEPTH];
     for (lvl, slot) in siblings.iter_mut().enumerate() {
         let dir = ((seed as usize + lvl) & 1) == 1;
-        let sib = bytes32_to_koala_hashed(&[(lvl as u8).wrapping_add(seed); 32]);
+        let sib = bytes32_to_koala_hashed(&bench_seed_bytes(seed, 0xD0u8.wrapping_add(lvl as u8)));
         *slot = (dir, sib);
     }
 
-    let dummy_tweak =
-        koala_derive_stealth_tweak(&[seed.wrapping_add(0x44); 32], &[seed.wrapping_add(0x55); 32]);
-    let dummy_blind = bytes32_to_koala_hashed(&[seed.wrapping_add(0x66); 32]);
+    let dummy_tweak = koala_derive_stealth_tweak(
+        &bench_seed_bytes(seed, 0x44),
+        &bench_seed_bytes(seed, 0x55),
+    );
+    let dummy_blind = bytes32_to_koala_hashed(&bench_seed_bytes(seed, 0x66));
+    let salt_bytes = bench_seed_bytes(seed, 0x77);
     let (target_raw, salt_opt, attached_val, disc_opt, fee) = if is_contract {
         ([0xAB; 32], None, 250_000_000u128, Some(250_000_000u128), 10_000_000u128)
     } else {
-        ([0u8; 32], Some([seed.wrapping_add(0x77); 32]), 0u128, None, 5_000_000u128)
+        ([0u8; 32], Some(salt_bytes), 0u128, None, 5_000_000u128)
     };
     let send_val = if is_contract { 0u128 } else { 1_000_000_000_000u128 };
     let change_val = in_val - send_val - attached_val - fee;
@@ -2322,19 +2642,19 @@ fn make_bench_leaf_pair(seed: u8, is_contract: bool) -> Result<(Vec<u8>, KoalaPu
         ],
         outputs: [
             KoalaOutputNote {
-                owner_pk: bytes32_to_koala_hashed(&[seed.wrapping_add(0x88); 32]),
+                owner_pk: bytes32_to_koala_hashed(&bench_seed_bytes(seed, 0x88)),
                 value: send_val,
-                blinding: bytes32_to_koala_hashed(&[seed.wrapping_add(0x89); 32]),
+                blinding: bytes32_to_koala_hashed(&bench_seed_bytes(seed, 0x89)),
             },
             KoalaOutputNote {
                 owner_pk: stealth,
                 value: change_val,
-                blinding: bytes32_to_koala_hashed(&[seed.wrapping_add(0x8A); 32]),
+                blinding: bytes32_to_koala_hashed(&bench_seed_bytes(seed, 0x8A)),
             },
         ],
         fee,
         attached_value: attached_val,
-        attached_blinding: bytes32_to_koala_hashed(&[seed.wrapping_add(0x99); 32]),
+        attached_blinding: bytes32_to_koala_hashed(&bench_seed_bytes(seed, 0x99)),
         tag_salt: koala_tag_salt_to_digest(salt_opt.as_ref()),
     };
     let pub_in = derive_koala_public(
@@ -2342,15 +2662,150 @@ fn make_bench_leaf_pair(seed: u8, is_contract: bool) -> Result<(Vec<u8>, KoalaPu
         asset,
         koala_target_contract_to_digest(&target_raw),
         disc_opt,
-        bytes32_to_koala_hashed(&[seed.wrapping_add(0xA1); 32]),
+        bytes32_to_koala_hashed(&bench_seed_bytes(seed, 0xA1)),
     );
-    let proof = prove_koala_shielded_leaf(&w, &pub_in, [seed.wrapping_add(0xC3); 32])
+    let mut zk_seed = bench_seed_bytes(seed, 0xC3);
+    if zk_seed == [0u8; 32] {
+        zk_seed[0] = 1;
+    }
+    let proof = prove_koala_shielded_leaf(&w, &pub_in, zk_seed)
         .map_err(|e| anyhow::anyhow!("bench leaf prove: {e}"))?;
     Ok((proof, pub_in))
 }
 
-/// Benchmarks every stage of the production v0.5.0 `Batch1024` 4-level recursive pipeline.
+#[inline(never)]
+fn make_bench_leaf_pair(seed: u8, is_contract: bool) -> Result<(Vec<u8>, KoalaPublic)> {
+    make_bench_leaf_pair_u32(seed as u32, is_contract)
+}
+
+/// Benchmarks a REAL end-to-end `aggregate_koala_batch` across `shape.batch_size()` distinct
+/// blinded wallet leaf proofs (`BENCH-002`, zero leaf or proof cloning!).
+///
+/// Measures:
+/// 1. Parallel generation of `N = shape.batch_size()` cryptographically distinct leaves (asserting
+///    all `2N` nullifiers and `2N` output commitments are pairwise distinct).
+/// 2. One-time stage circuit warmup (`stage_warmup_ms`).
+/// 3. `iterations` real end-to-end `aggregate_koala_batch` executions (including parallel decode +
+///    STARK verify of every leaf, all real `L1 -> L2 -> L3 -> Outer` Amdahl parallel barriers,
+///    `encode_outer_seal`, and self-verification).
+/// 4. Separated `uncached_cold_verify_ms` (bypassing `COLD_VERIFIER_CACHE`) and
+///    `cached_warm_verify_ms` (with warm `COLD_VERIFIER_CACHE`).
+pub fn benchmark_koala_end_to_end_batch(
+    chain_id: u32,
+    shape: BatchTreeShape,
+    iterations: usize,
+) -> Result<KoalaEndToEndBatchMetrics> {
+    use rayon::prelude::*;
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    ensure!(
+        iterations >= 1,
+        "benchmark_koala_end_to_end_batch requires iterations >= 1"
+    );
+    let n = shape.batch_size();
+
+    let t_gen = Instant::now();
+    let leaves: Vec<(Vec<u8>, KoalaPublic)> = (0..n as u32)
+        .into_par_iter()
+        .map(|i| make_bench_leaf_pair_u32(i.wrapping_add(1), (i & 1) == 1))
+        .collect::<Result<Vec<_>>>()?;
+    let leaf_gen_total_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
+
+    // Verify every single generated leaf is cryptographically distinct (no cloning!).
+    let mut unique_nfs = HashSet::with_capacity(n * 2);
+    let mut unique_cms = HashSet::with_capacity(n * 2);
+    for (_, p) in &leaves {
+        unique_nfs.insert(super::hash::koala_digest_to_bytes32(&p.nf0));
+        unique_nfs.insert(super::hash::koala_digest_to_bytes32(&p.nf1));
+        unique_cms.insert(super::hash::koala_digest_to_bytes32(&p.out_cm0));
+        unique_cms.insert(super::hash::koala_digest_to_bytes32(&p.out_cm1));
+    }
+    ensure!(
+        unique_nfs.len() == n * 2 && unique_cms.len() == n * 2,
+        "BENCH-002 invariant violated: expected {} distinct nullifiers/commitments, got {}/{}",
+        n * 2,
+        unique_nfs.len(),
+        unique_cms.len()
+    );
+
+    let leaf_bytes = leaves[0].0.len();
+    let leaf_refs: Vec<(&[u8], &KoalaPublic)> =
+        leaves.iter().map(|(pf, pub_in)| (pf.as_slice(), pub_in)).collect();
+
+    // Warm up prover stages once (tracked separately from steady-state batch aggregation).
+    let t_warm = Instant::now();
+    let _ = get_or_build_stages(chain_id, shape, Some((leaves[0].0.as_slice(), leaves[0].1.to_felts())))?;
+    let stage_warmup_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+    let mut last_seal = None;
+    let mut last_desc = None;
+    let t_agg = Instant::now();
+    for iter in 0..iterations {
+        let mut ctx = [0x42u8; 32];
+        ctx[0..8].copy_from_slice(&(iter as u64).to_le_bytes());
+        let payout = [0x77u8; 32];
+        let (seal, desc) = aggregate_koala_batch(chain_id, shape, &leaf_refs, ctx, payout)?;
+        last_seal = Some(seal);
+        last_desc = Some(desc);
+    }
+    let agg_total_s = t_agg.elapsed().as_secs_f64();
+    let aggregate_wall_ms_per_batch = (agg_total_s * 1000.0) / (iterations as f64);
+    let aggregate_tps = (n * iterations) as f64 / agg_total_s;
+
+    let seal = last_seal.expect("iterations >= 1");
+    let desc = last_desc.expect("iterations >= 1");
+
+    // Measure TRUE uncached cold verification (cache cleared + uncached verifier).
+    clear_cold_verifier_cache();
+    let cold_runs = 5usize;
+    let mut cold_times = Vec::with_capacity(cold_runs);
+    for _ in 0..cold_runs {
+        let t0 = Instant::now();
+        verify_koala_batch_seal_uncached(&desc, &seal)?;
+        cold_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let uncached_cold_verify_ms = cold_times.iter().sum::<f64>() / cold_times.len() as f64;
+
+    // Warm COLD_VERIFIER_CACHE once, then measure warm-cached verification separately.
+    verify_koala_batch_seal(&desc, &seal)?;
+    let warm_runs = 10usize;
+    let mut warm_times = Vec::with_capacity(warm_runs);
+    for _ in 0..warm_runs {
+        let t0 = Instant::now();
+        verify_koala_batch_seal(&desc, &seal)?;
+        warm_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let cached_warm_verify_ms = warm_times.iter().sum::<f64>() / warm_times.len() as f64;
+
+    Ok(KoalaEndToEndBatchMetrics {
+        chain_id,
+        shape,
+        distinct_leaves: n,
+        distinct_leaf_nullifiers: unique_nfs.len(),
+        distinct_output_commitments: unique_cms.len(),
+        iterations,
+        leaf_bytes,
+        leaf_gen_total_ms,
+        stage_warmup_ms,
+        aggregate_wall_ms_per_batch,
+        aggregate_tps,
+        seal_bytes: seal.seal_bytes.len(),
+        descriptor_bytes: desc.len(),
+        uncached_cold_verify_ms,
+        cached_warm_verify_ms,
+        verifier_id_hex: hex::encode(seal.verifier_id),
+    })
+}
+
+/// Benchmarks individual stage costs of the production v0.8.7 `Batch1024` 4-level recursive pipeline.
 /// Run with `RAYON_NUM_THREADS=1` for exact uncontended per-core `core-ms/tx`.
+///
+/// NOTE (`BENCH-002`): This microbenchmark clones representative L1/L2/L3 proofs to measure
+/// per-stage single-core costs in seconds; it now explicitly includes `leaf_decode_and_verify_ms`,
+/// `outer_seal_encode_ms`, and strictly separates `uncached_cold_verify_ms` from
+/// `cached_warm_verify_ms`. For real multi-core `Batch1024` wall-clock throughput across 1,024
+/// distinct leaves, use [`benchmark_koala_end_to_end_batch`].
 pub fn benchmark_koala_1024_stages() -> Result<KoalaStageEconomics> {
     use std::time::Instant;
 
@@ -2383,10 +2838,25 @@ pub fn benchmark_koala_1024_stages() -> Result<KoalaStageEconomics> {
     let wallet_contract_ms = avg(&ctl_ms);
     let wallet_verify_ms = avg(&vfy_ms);
 
+    let t_dec = Instant::now();
     let decoded_leaves: Vec<(LeafProof, [F; PUB_N])> = leaves
         .iter()
-        .map(|(b, p)| Ok((decode_koala_leaf_proof(b).map_err(|e| anyhow::anyhow!(e))?, p.to_felts())))
+        .map(|(b, p)| {
+            let lp = decode_koala_leaf_proof(b).map_err(|e| anyhow::anyhow!(e))?;
+            let pvs = p.to_felts();
+            let (leaf_cfg, _, _, _) = make_leaf_config([0u8; 32]);
+            p3_uni_stark::verify_with_preprocessed(
+                &leaf_cfg,
+                &FortV05KoalaAir,
+                &lp,
+                &pvs,
+                Some(koala_leaf_preprocessed_vk()),
+            )
+            .map_err(|e| anyhow::anyhow!("bench leaf verify: {e:?}"))?;
+            Ok((lp, pvs))
+        })
         .collect::<Result<Vec<_>>>()?;
+    let leaf_decode_and_verify_ms = (t_dec.elapsed().as_secs_f64() * 1000.0) / leaves.len() as f64;
 
     let st1 = prepare_l1_quat(chain_id, &decoded_leaves[0].0)?;
     let (pf1, stmt1) = prove_l1_quat(&st1, chain_id, &decoded_leaves)?;
@@ -2454,7 +2924,9 @@ pub fn benchmark_koala_1024_stages() -> Result<KoalaStageEconomics> {
 
     let descriptor_bytes = encode_koala_descriptor(chain_id, 1024, &sto.verifier)?;
     let verifier_id = descriptor_verifier_id(&descriptor_bytes);
+    let t_enc = Instant::now();
     let seal_bytes = encode_outer_seal(&proofo)?;
+    let outer_seal_encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
     let seal = KoalaBatchSeal {
         chain_id,
         batch_size: 1024,
@@ -2464,17 +2936,33 @@ pub fn benchmark_koala_1024_stages() -> Result<KoalaStageEconomics> {
         verifier_id,
         seal_bytes: seal_bytes.clone(),
     };
+
+    // `[BENCH-002]` Strictly separate TRUE uncached cold verification (descriptor decoded fresh,
+    // cache cleared and bypassed) from warm-cached verification (`COLD_VERIFIER_CACHE` hit)!
+    clear_cold_verifier_cache();
+    let mut cold_cv_times = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        verify_koala_batch_seal_uncached(&descriptor_bytes, &seal)?;
+        cold_cv_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let uncached_cold_verify_ms = avg(&cold_cv_times);
+
+    // Populate cache once, then measure warm-cached verification.
     verify_koala_batch_seal(&descriptor_bytes, &seal)?;
-    let mut cv_times = Vec::new();
+    let mut warm_cv_times = Vec::with_capacity(10);
     for _ in 0..10 {
         let t0 = Instant::now();
         verify_koala_batch_seal(&descriptor_bytes, &seal)?;
-        cv_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        warm_cv_times.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
-    let cold_verify_ms = avg(&cv_times);
+    let cached_warm_verify_ms = avg(&warm_cv_times);
 
     let l1_per_tx = l1_16_ms / 16.0;
     let agg_ms_per_tx = l1_per_tx + l2_128_ms / 128.0 + l3_512_ms / 512.0 + outer_1024_ms / 1024.0;
+    let agg_ms_per_tx_with_leaf_verify = agg_ms_per_tx
+        + leaf_decode_and_verify_ms
+        + (outer_seal_encode_ms + cached_warm_verify_ms) / 1024.0;
     let l1_share_fraction = l1_per_tx / agg_ms_per_tx;
 
     Ok(KoalaStageEconomics {
@@ -2482,15 +2970,20 @@ pub fn benchmark_koala_1024_stages() -> Result<KoalaStageEconomics> {
         wallet_payment_ms,
         wallet_contract_ms,
         wallet_verify_ms,
+        leaf_decode_and_verify_ms,
         l1_16_ms,
         l2_128_ms,
         l3_512_ms,
         outer_1024_ms,
+        outer_seal_encode_ms,
         agg_ms_per_tx,
+        agg_ms_per_tx_with_leaf_verify,
         l1_share_fraction,
         seal_bytes: seal_bytes.len(),
         descriptor_bytes: descriptor_bytes.len(),
-        cold_verify_ms,
+        cold_verify_ms: uncached_cold_verify_ms,
+        uncached_cold_verify_ms,
+        cached_warm_verify_ms,
         verifier_id_hex: hex::encode(verifier_id),
     })
 }
@@ -2718,6 +3211,13 @@ mod descriptor_audit_tests {
         inv0[k0] = Challenge::from((pvs0[8 + k0] - pvs0[16 + k0]).inverse());
         privs.extend(inv0);
         privs.extend([Challenge::ONE; 8]);
+        // Output commitment inequality inverse witnesses (both leaves valid for out_cm0 != out_cm1).
+        for pvs in [pvs0, dup_p1.to_felts()] {
+            let mut cm_inv = [Challenge::ZERO; 8];
+            let kc = (0..8).find(|&k| pvs[24 + k] != pvs[32 + k]).unwrap();
+            cm_inv[kc] = Challenge::from((pvs[24 + kc] - pvs[32 + kc]).inverse());
+            privs.extend(cm_inv);
+        }
         let mut runner = circ.runner();
         runner.set_public_inputs(&pis).unwrap();
         runner.set_private_inputs(&privs).unwrap();
@@ -2726,7 +3226,25 @@ mod descriptor_audit_tests {
             "L1 circuit must fail satisfaction when nf0 == nf1 regardless of private witness"
         );
 
-        // 3. Verify L1_quat trace degree remains <= 16 (no FRI degree regression!).
+        // 2b. [MONETARY-005] Duplicate output commitments (out_cm0 == out_cm1) MUST be rejected
+        //     both in aggregate_koala_batch and inside the L1 recursive circuit itself.
+        let mut dup_cm_p1 = p1.clone();
+        dup_cm_p1.out_cm1 = dup_cm_p1.out_cm0;
+        assert!(aggregate_koala_batch(
+            4314,
+            BatchTreeShape::Compact2,
+            &[(&pf0, &p0), (&pf1, &dup_cm_p1)],
+            [0x11; 32],
+            [0x22; 32]
+        )
+        .is_err());
+        let chunk_cm = [
+            (decode_koala_leaf_proof(&pf0).unwrap(), p0.to_felts()),
+            (decode_koala_leaf_proof(&pf1).unwrap(), dup_cm_p1.to_felts()),
+        ];
+        assert!(run_leaf_traces(4314, &circ, &vis, &ops, &chunk_cm).is_err());
+
+        // 3. Verify L1_quat trace degree remains bounded (<= 17 under hardened LEAF_NUM_QUERIES = 20).
         let st1 = prepare_l1_quat(4314, &chunk[0].0).unwrap();
         let l1_max_deg = st1
             .verifier
@@ -2736,9 +3254,592 @@ mod descriptor_audit_tests {
             .copied()
             .max()
             .unwrap_or(0);
-        assert_eq!(
-            l1_max_deg, 16,
-            "L1_quat max trace degree regressed from 16 to {l1_max_deg}"
+        assert!(
+            l1_max_deg <= 17,
+            "L1_quat max trace degree regressed beyond 17: {l1_max_deg}"
         );
+    }
+
+    #[test]
+    fn grok_zk002_cold_unknown_verifier_id_rejects_o1_without_building_prover_stages() {
+        // 1. Every canonical network (4314/4134/4080) x every shape (Compact2/Standard16/Batch256/Batch1024)
+        //    resolves in O(1) from the embedded static allowlist without constructing prover stages!
+        for cid in [
+            CANONICAL_CHAIN_ID_MAINNET,
+            CANONICAL_CHAIN_ID_TESTNET,
+            CANONICAL_CHAIN_ID_DEVNET,
+        ] {
+            for shape in [
+                BatchTreeShape::Compact2,
+                BatchTreeShape::Standard16,
+                BatchTreeShape::Batch256,
+                BatchTreeShape::Batch1024,
+            ] {
+                let desc = embedded_koala_descriptor(cid, shape)
+                    .expect("canonical network/shape must have embedded descriptor");
+                let (d_cid, d_bs, _v) = decode_koala_descriptor(desc).unwrap();
+                assert_eq!(d_cid, cid);
+                assert_eq!(d_bs, shape.batch_size() as u32);
+                let vid = embedded_koala_verifier_id(cid, shape).unwrap();
+                assert_eq!(vid, descriptor_verifier_id(desc));
+                assert!(is_known_canonical_verifier_id(cid, shape, &vid));
+
+                // Cold resolve accepts true embedded verifier_id and rejects bogus verifier_id in O(1).
+                let resolved = resolve_canonical_koala_descriptor_cold(cid, shape, &vid).unwrap();
+                assert_eq!(resolved.as_slice(), desc);
+                let bogus = [0xDEu8; 32];
+                assert!(resolve_canonical_koala_descriptor_cold(cid, shape, &bogus)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Grok ZK-002"));
+                assert!(!is_known_canonical_verifier_id(cid, shape, &bogus));
+            }
+        }
+
+        // 2. Assert Batch1024 canonical lookup on mainnet did NOT populate `cached_stages_map()`!
+        let desc_1024 = canonical_koala_descriptor(
+            CANONICAL_CHAIN_ID_MAINNET,
+            BatchTreeShape::Batch1024,
+        )
+        .unwrap();
+        assert_eq!(
+            desc_1024.as_slice(),
+            embedded_koala_descriptor(CANONICAL_CHAIN_ID_MAINNET, BatchTreeShape::Batch1024)
+                .unwrap()
+        );
+        assert!(
+            !cached_stages_map()
+                .lock()
+                .unwrap()
+                .contains_key(&(CANONICAL_CHAIN_ID_MAINNET, 1024)),
+            "Grok ZK-002 regression: canonical_koala_descriptor(4134, Batch1024) built prover stages!"
+        );
+
+        // 3. Unembedded custom chain_id with unknown verifier_id MUST reject in O(1) without synthesis!
+        let cold_cid = 99_123u32;
+        let bogus_vid = [0xDEu8; 32];
+        let err = resolve_canonical_koala_descriptor_cold(
+            cold_cid,
+            BatchTreeShape::Batch1024,
+            &bogus_vid,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Grok ZK-002"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !cached_stages_map()
+                .lock()
+                .unwrap()
+                .contains_key(&(cold_cid, 1024)),
+            "Grok ZK-002 regression: unknown verifier_id triggered recursive prover stage synthesis!"
+        );
+        assert!(!is_known_canonical_verifier_id(
+            cold_cid,
+            BatchTreeShape::Batch1024,
+            &bogus_vid
+        ));
+
+        // 4. Embedded Compact2 descriptor matches dynamically synthesized stages byte-for-byte!
+        let synth = get_or_build_stages(CANONICAL_CHAIN_ID_MAINNET, BatchTreeShape::Compact2, None)
+            .unwrap();
+        let synth_desc = match synth.as_ref() {
+            CachedStages::Small {
+                descriptor_bytes, ..
+            }
+            | CachedStages::Large {
+                descriptor_bytes, ..
+            } => descriptor_bytes.as_slice(),
+        };
+        assert_eq!(
+            synth_desc,
+            embedded_koala_descriptor(CANONICAL_CHAIN_ID_MAINNET, BatchTreeShape::Compact2)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn bench002_e2e_distinct_leaf_benchmark_and_cold_vs_warm_verify_separation() {
+        // 1. Verify u32 seed generator produces distinct leaves well past u8::MAX (e.g. 0, 256, 512, 1023).
+        let (_, p0) = make_bench_leaf_pair_u32(1, false).unwrap();
+        let (_, p256) = make_bench_leaf_pair_u32(257, false).unwrap();
+        let (_, p1023) = make_bench_leaf_pair_u32(1024, true).unwrap();
+        assert_ne!(p0.nf0, p256.nf0);
+        assert_ne!(p0.nf0, p1023.nf0);
+        assert_ne!(p256.nf0, p1023.nf0);
+        assert_ne!(p0.out_cm0, p256.out_cm0);
+
+        // 2. Run real end-to-end distinct-leaf benchmark (Compact2 for fast CI execution) and verify
+        //    all distinct-leaf counts and separated uncached-cold vs warm-cached verification metrics.
+        let m = benchmark_koala_end_to_end_batch(
+            CANONICAL_CHAIN_ID_MAINNET,
+            BatchTreeShape::Compact2,
+            1,
+        )
+        .expect("e2e Compact2 benchmark must succeed");
+        assert_eq!(m.distinct_leaves, 2);
+        assert_eq!(m.distinct_leaf_nullifiers, 4);
+        assert_eq!(m.distinct_output_commitments, 4);
+        assert!(m.aggregate_tps > 0.0 && m.aggregate_wall_ms_per_batch > 0.0);
+        assert!(m.seal_bytes <= MAX_OUTER_SEAL_BYTES && m.descriptor_bytes <= MAX_DESCRIPTOR_BYTES);
+        assert!(m.uncached_cold_verify_ms > 0.0 && m.cached_warm_verify_ms > 0.0);
+
+        // 3. Verify `verify_koala_batch_seal_uncached` does NOT populate `COLD_VERIFIER_CACHE`,
+        //    whereas `verify_koala_batch_seal` populates it after `clear_cold_verifier_cache()`.
+        let (pf0, pub0) = make_bench_leaf_pair_u32(5001, false).unwrap();
+        let (pf1, pub1) = make_bench_leaf_pair_u32(5002, true).unwrap();
+        let (seal, desc) = aggregate_koala_batch(
+            CANONICAL_CHAIN_ID_MAINNET,
+            BatchTreeShape::Compact2,
+            &[(&pf0, &pub0), (&pf1, &pub1)],
+            [0x11; 32],
+            [0x22; 32],
+        )
+        .unwrap();
+        let vid = descriptor_verifier_id(&desc);
+
+        clear_cold_verifier_cache();
+        assert!(lookup_cached_koala_descriptor(&vid).is_none());
+        verify_koala_batch_seal_uncached(&desc, &seal).unwrap();
+        assert!(
+            lookup_cached_koala_descriptor(&vid).is_none(),
+            "BENCH-002: uncached cold verify must not populate COLD_VERIFIER_CACHE"
+        );
+        verify_koala_batch_seal(&desc, &seal).unwrap();
+        assert!(
+            lookup_cached_koala_descriptor(&vid).is_some(),
+            "warm verify path must populate COLD_VERIFIER_CACHE after verification succeeds"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn print_canonical_descriptors_for_embedding() {
+        let (raw_leaf, pub_in) = make_bench_leaf_pair(1, false).unwrap();
+        let pvs = pub_in.to_felts();
+        for chain_id in [
+            CANONICAL_CHAIN_ID_MAINNET,
+            CANONICAL_CHAIN_ID_TESTNET,
+            CANONICAL_CHAIN_ID_DEVNET,
+        ] {
+            // Compact2 & Standard16
+            for shape in [BatchTreeShape::Compact2, BatchTreeShape::Standard16] {
+                let stages = get_or_build_stages(chain_id, shape, Some((&raw_leaf, pvs))).unwrap();
+                let desc = match stages.as_ref() {
+                    CachedStages::Small { descriptor_bytes, .. }
+                    | CachedStages::Large { descriptor_bytes, .. } => descriptor_bytes.as_slice(),
+                };
+                println!(
+                    "EMBED_DESC {} {} {} {}",
+                    chain_id,
+                    shape.batch_size(),
+                    hex::encode(descriptor_verifier_id(desc)),
+                    hex::encode(desc)
+                );
+            }
+            // Share L1_quat + L2_quat across Batch256 and Batch1024 to compute both cleanly!
+            let decode_one = || {
+                (
+                    decode_koala_leaf_proof(&raw_leaf).unwrap(),
+                    pvs,
+                )
+            };
+            let dummy_l1: Vec<_> = (0..16).map(|_| decode_one()).collect();
+            let st1 = prepare_l1_quat(chain_id, &dummy_l1[0].0).unwrap();
+            let (pf1, stmt1) = prove_l1_quat(&st1, chain_id, &dummy_l1).unwrap();
+            let st2 = prepare_l2_quat(&st1.cfg, &st1.verifier, &pf1, &stmt1).unwrap();
+            let l1_p_refs = vec![&pf1; 8];
+            let l1_s_refs = vec![stmt1.as_slice(); 8];
+            let (pf2, stmt2) =
+                prove_l2_quat(&st2, &st1.cfg, &st1.verifier, &l1_p_refs, &l1_s_refs).unwrap();
+            for (shape, l3_arity, num_l3) in [
+                (BatchTreeShape::Batch256, 2usize, 1usize),
+                (BatchTreeShape::Batch1024, 4usize, 2usize),
+            ] {
+                let st3 = prepare_l3_bin(&st2.cfg, &st2.verifier, &pf2, &stmt2, l3_arity).unwrap();
+                let l2_p_refs = vec![&pf2; l3_arity];
+                let l2_s_refs = vec![stmt2.as_slice(); l3_arity];
+                let (pf3, stmt3) =
+                    prove_l3_bin(&st3, &st2.cfg, &st2.verifier, &l2_p_refs, &l2_s_refs).unwrap();
+                let sto = prepare_outer_seal(
+                    chain_id,
+                    shape.batch_size(),
+                    &st3.cfg,
+                    &st3.verifier,
+                    &pf3,
+                    &stmt3,
+                    num_l3,
+                    st3.span,
+                )
+                .unwrap();
+                let desc =
+                    encode_koala_descriptor(chain_id, shape.batch_size() as u32, &sto.verifier)
+                        .unwrap();
+                println!(
+                    "EMBED_DESC {} {} {} {}",
+                    chain_id,
+                    shape.batch_size(),
+                    hex::encode(descriptor_verifier_id(&desc)),
+                    hex::encode(&desc)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zk002_p3_security_soundness_gate() {
+        use p3_air::symbolic::AirLayout;
+        use p3_field::BasedVectorSpace;
+        use p3_security::fri::FriRegime;
+        use p3_security::grinding::GrindingSites;
+        use p3_security::shape::{InstanceShape, StarkAirParams};
+        use p3_security::stark::{conjectured_security_report, proven_security_report};
+        use p3_uni_stark::{OpeningShape, StarkSecurityParams};
+
+        // Accurate KoalaBear^4 extension & hash collision-resistance bounds (`ZK-002`):
+        // - `|F_{p^4}| = (2^31 - 2^24 + 1)^4 ~= 2^123.9548` (`ext_bits = 124`).
+        // - Poseidon2-16 8-felt digest = `247.91` bits -> classical collision resistance `123.95`
+        //   bits (`p2_hash_cr = 123` conservative integer floor; NOT 128!).
+        // - BLAKE3-256 (`OutConfig`) = 256-bit digest -> classical collision resistance `128` bits.
+        let ext_bits = 124usize;
+        let p2_hash_cr = 123usize;
+        let blake3_hash_cr = 128usize;
+
+        // 1. FortV05KoalaAir (recursive leaf, HidingFriPcs, 4 random codewords)
+        //    In `Batch1024`, 1,024 leaves incur a `-log2(1024) = -10.0`-bit union bound.
+        //    (Single-proof: ~82.96b proven LDR / ~97.80b conjectured; post-Batch1024 union bound:
+        //    ~72.96b proven LDR / ~87.80b conjectured — capped by `batch_pow = 0` in `p3-recursion@3a69ba6`.)
+        let leaf_regime = FriRegime {
+            log_blowup: LEAF_LOG_BLOWUP,
+            num_queries: LEAF_NUM_QUERIES,
+            log_final_poly_len: LEAF_LOG_FINAL_POLY_LEN,
+            max_log_arity: 2,
+            commit_pow_bits: LEAF_COMMIT_POW_BITS,
+            query_pow_bits: LEAF_POW_BITS,
+        };
+        let (leaf_cfg, _, _, _) = make_leaf_config([0u8; 32]);
+        let leaf_domain = p3_commit::Pcs::<Challenge, P2Challenger>::natural_domain_for_degree(
+            leaf_cfg.pcs(),
+            1usize << super::super::air::LOG_ROWS,
+        );
+        let leaf_air = FortV05KoalaAir;
+        let leaf_layout = AirLayout {
+            main_width: BaseAir::<F>::width(&leaf_air),
+            preprocessed_width: BaseAir::<F>::preprocessed_width(&leaf_air),
+            num_public_values: BaseAir::<F>::num_public_values(&leaf_air),
+            ..Default::default()
+        };
+        let leaf_params = StarkSecurityParams::from_air::<F, Challenge, FortV05KoalaAir>(
+            leaf_regime,
+            &leaf_air,
+            leaf_layout,
+            leaf_domain,
+            ext_bits,
+            p2_hash_cr,
+            2,
+            OpeningShape::hiding(4),
+            GrindingSites::NONE,
+        );
+        let leaf_air_shape = StarkAirParams {
+            num_constraints: leaf_params.num_constraints,
+            max_constraint_degree: leaf_params.air_max_constraint_degree,
+            num_quotient_chunks: leaf_params.num_quotient_chunks,
+            max_combo: leaf_params.max_combo,
+        };
+        let leaf_inst = InstanceShape {
+            log_trace_length: super::super::air::LOG_ROWS + 1, // ZK padded degree
+            modulus_bits: ext_bits,
+            collision_resistance: p2_hash_cr,
+            num_batched_functions: leaf_params.num_batched_functions,
+        };
+        let leaf_proven = proven_security_report(
+            &leaf_regime,
+            &leaf_air_shape,
+            &leaf_inst,
+            &[],
+            &leaf_params.grinding,
+        );
+        let leaf_conj = conjectured_security_report(
+            &leaf_regime,
+            &leaf_air_shape,
+            &leaf_inst,
+            &[],
+            &leaf_params.grinding,
+        );
+        let leaf_proven_u = leaf_proven.security_bits() - 10.0; // -log2(1024 leaves)
+        let leaf_conj_u = leaf_conj.security_bits() - 10.0;
+        println!(
+            "p3-security FortV05KoalaAir (p2_cr={p2_hash_cr}): single=(proven={:.2}, conj={:.2}), Batch1024_union[-10b]=(proven={:.2}, conj={:.2}) (constraints={}, deg={}, batched={})",
+            leaf_proven.security_bits(),
+            leaf_conj.security_bits(),
+            leaf_proven_u,
+            leaf_conj_u,
+            leaf_params.num_constraints,
+            leaf_params.air_max_constraint_degree,
+            leaf_params.num_batched_functions,
+        );
+        assert!(
+            leaf_proven.security_bits() >= 80.0,
+            "FortV05KoalaAir single-proof proven security {:.2} < 80 bits",
+            leaf_proven.security_bits()
+        );
+        assert!(
+            leaf_proven_u >= 72.0,
+            "FortV05KoalaAir Batch1024 union-bound proven security {:.2} < 72 bits",
+            leaf_proven_u
+        );
+        assert!(
+            leaf_conj.security_bits() >= 96.0 && leaf_conj_u >= 86.0,
+            "FortV05KoalaAir conjectured security single={:.2}/union={:.2} below floor",
+            leaf_conj.security_bits(),
+            leaf_conj_u
+        );
+
+        // 2. Standalone non-recursive STARKs (CustodyTransformAir, KoalaSdrSealAir, Fip114L2Air)
+        //    Use `batch_pow = 18` and `ood_pow = 12` (no recursive union bound) -> >= 95b proven / >= 112b conjectured.
+        let standalone_grinding = GrindingSites {
+            batch_combination: super::super::prover::STANDALONE_BATCH_POW_BITS,
+            out_of_domain: super::super::prover::STANDALONE_OOD_POW_BITS,
+            ..GrindingSites::NONE
+        };
+        let standalone_inst_cases = [
+            (
+                "CustodyTransformAir",
+                super::super::custody_air::CUSTODY_LOG_ROWS + 1,
+                250usize,
+                5usize,
+                4usize,
+                260usize,
+            ),
+            (
+                "KoalaSdrSealAir",
+                super::super::storage_seal::KOALA_SDR_LOG_ROWS + 1,
+                400usize,
+                5usize,
+                4usize,
+                460usize,
+            ),
+            (
+                "Fip114L2Air(2048)",
+                super::super::l2::MAX_L2_LOG_ROWS + 1,
+                500usize,
+                5usize,
+                4usize,
+                480usize,
+            ),
+        ];
+        for (name, deg_bits, num_constraints, max_deg, q_chunks, batched) in standalone_inst_cases {
+            let air_s = StarkAirParams {
+                num_constraints,
+                max_constraint_degree: max_deg,
+                num_quotient_chunks: q_chunks,
+                max_combo: 2,
+            };
+            let inst_s = InstanceShape {
+                log_trace_length: deg_bits,
+                modulus_bits: ext_bits,
+                collision_resistance: p2_hash_cr,
+                num_batched_functions: batched,
+            };
+            let prov = proven_security_report(
+                &leaf_regime,
+                &air_s,
+                &inst_s,
+                &[],
+                &standalone_grinding,
+            );
+            let conj = conjectured_security_report(
+                &leaf_regime,
+                &air_s,
+                &inst_s,
+                &[],
+                &standalone_grinding,
+            );
+            println!(
+                "p3-security {name} (p2_cr={p2_hash_cr}): proven={:.2} bits, conjectured={:.2} bits",
+                prov.security_bits(),
+                conj.security_bits()
+            );
+            assert!(
+                prov.security_bits() >= 95.0,
+                "{name} proven security {:.2} < 95 bits",
+                prov.security_bits()
+            );
+            assert!(
+                conj.security_bits() >= 112.0,
+                "{name} conjectured security {:.2} < 112 bits",
+                conj.security_bits()
+            );
+        }
+
+        // 3. Recursive batch-STARK stages (`Batch1024`: 64×L1_quat [-6b], 8×L2_quat [-3b],
+        //    2×L3_bin [-1b], 1×OutConfig(BLAKE3) at true `deg_bits = 16` [-0b]; plus `L1_bin` [-0b]).
+        let _dim = <Challenge as BasedVectorSpace<F>>::DIMENSION;
+        let rec_stages = [
+            (
+                "L1_bin",
+                FriRegime {
+                    log_blowup: L1_BIN_LOG_BLOWUP as usize,
+                    num_queries: L1_BIN_NUM_QUERIES as usize,
+                    log_final_poly_len: 5,
+                    max_log_arity: 2,
+                    commit_pow_bits: L1_BIN_COMMIT_POW_BITS as usize,
+                    query_pow_bits: L1_BIN_QUERY_POW_BITS as usize,
+                },
+                16usize,
+                p2_hash_cr,
+                GrindingSites::NONE,
+                0.0f64,
+                80.0f64,
+                95.0f64,
+                80.0f64,
+                95.0f64,
+            ),
+            (
+                "L1_quat",
+                FriRegime {
+                    log_blowup: L1_QUAT_LOG_BLOWUP as usize,
+                    num_queries: L1_QUAT_NUM_QUERIES as usize,
+                    log_final_poly_len: 5,
+                    max_log_arity: 2,
+                    commit_pow_bits: L1_QUAT_COMMIT_POW_BITS as usize,
+                    query_pow_bits: L1_QUAT_QUERY_POW_BITS as usize,
+                },
+                17usize,
+                p2_hash_cr,
+                GrindingSites::NONE,
+                6.0f64, // -log2(64 L1_quat proofs in Batch1024)
+                80.0f64,
+                95.0f64,
+                80.0f64,
+                90.0f64,
+            ),
+            (
+                "L2_quat",
+                FriRegime {
+                    log_blowup: L2_QUAT_LOG_BLOWUP as usize,
+                    num_queries: L2_QUAT_NUM_QUERIES as usize,
+                    log_final_poly_len: 5,
+                    max_log_arity: 2,
+                    commit_pow_bits: L2_QUAT_COMMIT_POW_BITS as usize,
+                    query_pow_bits: L2_QUAT_QUERY_POW_BITS as usize,
+                },
+                17usize,
+                p2_hash_cr,
+                GrindingSites::NONE,
+                3.0f64, // -log2(8 L2_quat proofs in Batch1024)
+                80.0f64,
+                95.0f64,
+                81.0f64,
+                93.0f64,
+            ),
+            (
+                "L3_bin",
+                FriRegime {
+                    log_blowup: L3_BIN_LOG_BLOWUP as usize,
+                    num_queries: L3_BIN_NUM_QUERIES as usize,
+                    log_final_poly_len: 5,
+                    max_log_arity: 2,
+                    commit_pow_bits: L3_BIN_COMMIT_POW_BITS as usize,
+                    query_pow_bits: L3_BIN_QUERY_POW_BITS as usize,
+                },
+                17usize,
+                p2_hash_cr,
+                GrindingSites::NONE,
+                1.0f64, // -log2(2 L3_bin proofs in Batch1024)
+                80.0f64,
+                95.0f64,
+                82.0f64,
+                94.0f64,
+            ),
+            (
+                "OutConfig(BLAKE3,deg16)",
+                FriRegime {
+                    log_blowup: OUTER_LOG_BLOWUP,
+                    num_queries: OUTER_NUM_QUERIES,
+                    log_final_poly_len: 1,
+                    max_log_arity: 2,
+                    commit_pow_bits: OUTER_COMMIT_POW_BITS,
+                    query_pow_bits: OUTER_POW_BITS,
+                },
+                16usize, // Exact Batch1024 outer trace max degree_bits (`0x10` in embedded FTDESC01)
+                blake3_hash_cr,
+                GrindingSites {
+                    batch_combination: OUTER_BATCH_POW_BITS,
+                    out_of_domain: OUTER_OOD_POW_BITS,
+                    lookup_challenge: OUTER_LOOKUP_POW_BITS,
+                    ..GrindingSites::NONE
+                },
+                0.0f64, // 1 outer seal per Batch1024
+                85.0f64,
+                112.0f64,
+                85.0f64,
+                112.0f64,
+            ),
+        ];
+        let mut batch1024_min_proven = leaf_proven_u;
+        let mut batch1024_min_conj = leaf_conj_u;
+        for (
+            name,
+            regime,
+            deg_bits,
+            cr,
+            grinding,
+            union_loss,
+            min_single_prov,
+            min_single_conj,
+            min_union_prov,
+            min_union_conj,
+        ) in rec_stages
+        {
+            let air_s = StarkAirParams {
+                num_constraints: 256,
+                max_constraint_degree: 5,
+                num_quotient_chunks: 4,
+                max_combo: 2,
+            };
+            let inst_s = InstanceShape {
+                log_trace_length: deg_bits,
+                modulus_bits: ext_bits,
+                collision_resistance: cr,
+                num_batched_functions: 320,
+            };
+            let prov = proven_security_report(&regime, &air_s, &inst_s, &[], &grinding);
+            let conj = conjectured_security_report(&regime, &air_s, &inst_s, &[], &grinding);
+            let prov_u = prov.security_bits() - union_loss;
+            let conj_u = conj.security_bits() - union_loss;
+            if name != "L1_bin" {
+                batch1024_min_proven = batch1024_min_proven.min(prov_u);
+                batch1024_min_conj = batch1024_min_conj.min(conj_u);
+            }
+            println!(
+                "p3-security {name} (cr={cr}): single=(proven={:.2}, conj={:.2}), union[-{:.0}b]=(proven={:.2}, conj={:.2})",
+                prov.security_bits(),
+                conj.security_bits(),
+                union_loss,
+                prov_u,
+                conj_u,
+            );
+            assert!(
+                prov.security_bits() >= min_single_prov && prov_u >= min_union_prov,
+                "{name} proven security single={:.2}/union={:.2} below floor {min_single_prov}/{min_union_prov}",
+                prov.security_bits(),
+                prov_u,
+            );
+            assert!(
+                conj.security_bits() >= min_single_conj && conj_u >= min_union_conj,
+                "{name} conjectured security single={:.2}/union={:.2} below floor {min_single_conj}/{min_union_conj}",
+                conj.security_bits(),
+                conj_u,
+            );
+        }
+        println!(
+            "p3-security Batch1024 composite (union-bound min over 1024 leaves + 64 L1 + 8 L2 + 2 L3 + 1 Outer): proven={:.2} bits, conjectured={:.2} bits",
+            batch1024_min_proven,
+            batch1024_min_conj,
+        );
+        assert!(batch1024_min_proven >= 72.0);
+        assert!(batch1024_min_conj >= 86.0);
     }
 }

@@ -1,19 +1,21 @@
 //! Lossless cold storage for finalized SQLite history. Each mounted root gets
 //! one of ten fragments. A shared store costs the same for any number of readers.
 //! The canonical FIP-108 segment format, S3 mirror and pruning rules are unchanged.
-use crate::{cauchy_decode_6_10, cauchy_encode_6_10, packed, Block};
+use crate::{cauchy_decode_6_10, cauchy_encode_6_10, packed};
 use anyhow::{ensure, Context, Result};
-use fort_state::provider::HistoryTier;
+use fort_state::{provider::HistoryTier, StateProvider};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub struct ShardedHistory {
     roots: [PathBuf; 10],
     chain: u64,
+    provider: Option<Arc<dyn StateProvider>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -87,7 +89,14 @@ impl ShardedHistory {
         Ok(Self {
             chain,
             roots: paths.try_into().unwrap(),
+            provider: None,
         })
+    }
+
+    /// Attaches a `StateProvider` so `FORTBK02:` compact blocks can be rehydrated during `cool_history()` (`STORAGE-012`).
+    pub fn with_provider(mut self, provider: Arc<dyn StateProvider>) -> Self {
+        self.provider = Some(provider);
+        self
     }
 }
 
@@ -95,13 +104,20 @@ impl ShardedHistory {
 /// with no separate mount and no dependency on another reader.
 pub struct InlineHistory(pub u64);
 
+/// Variant of [`InlineHistory`] with a `StateProvider` for rehydrating `FORTBK02:` compact blocks (`STORAGE-012`).
+pub struct InlineHistoryWithProvider {
+    pub chain: u64,
+    pub provider: Arc<dyn StateProvider>,
+}
+
 impl HistoryTier for InlineHistory {
     fn id(&self) -> String {
         format!("packed-v1/{}", self.0)
     }
 
     fn encode(&self, height: u64, json: &str) -> Result<Vec<u8>> {
-        let block: Block = serde_json::from_str(json)?;
+        // `STORAGE-012`: decode `FORTBK01:` binary and plain JSON uniformly (never raw `serde_json::from_str`).
+        let block = packed::decode_block_storage(json)?;
         ensure!(
             block.header.chain_id == self.0 && block.header.height == height,
             "misplaced block"
@@ -130,13 +146,35 @@ impl HistoryTier for InlineHistory {
     }
 }
 
+impl HistoryTier for InlineHistoryWithProvider {
+    fn id(&self) -> String {
+        format!("packed-v1/{}", self.chain)
+    }
+
+    fn encode(&self, height: u64, json: &str) -> Result<Vec<u8>> {
+        let block = packed::decode_block_storage_with_provider(json, Some(self.provider.as_ref()))?;
+        ensure!(
+            block.header.chain_id == self.chain && block.header.height == height,
+            "misplaced block"
+        );
+        let mut packet = packed::encode_archive(block)?;
+        packet.extend_from_slice(&Sha256::digest(&packet));
+        Ok(packet)
+    }
+
+    fn decode(&self, height: u64, bytes: &[u8]) -> Result<String> {
+        InlineHistory(self.chain).decode(height, bytes)
+    }
+}
+
 impl HistoryTier for ShardedHistory {
     fn id(&self) -> String {
         format!("sharded-v1/{}", self.chain)
     }
 
     fn encode(&self, height: u64, json: &str) -> Result<Vec<u8>> {
-        let block: Block = serde_json::from_str(json)?;
+        // `STORAGE-012`: decode `FORTBK01:`, `FORTBK02:` (with provider), and JSON uniformly.
+        let block = packed::decode_block_storage_with_provider(json, self.provider.as_deref())?;
         ensure!(
             block.header.chain_id == self.chain && block.header.height == height,
             "misplaced block"

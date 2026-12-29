@@ -2152,14 +2152,14 @@ fn node_c03_fip113_chunk_proof_binds_chunk_index_and_depth() {
 
 #[test]
 fn node_h04_decode_archived_block_gz_rejects_gzip_bomb() {
-    // Compress 65 MiB of zeros (exceeds 64 MiB ARCHIVE_LIMIT) into a small gzip stream.
-    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+    // Compress 257 MiB of zeros (exceeds 256 MiB ARCHIVE_LIMIT) into a small gzip stream.
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     let chunk = vec![0u8; 1024 * 1024];
-    for _ in 0..65 {
+    for _ in 0..257 {
         enc.write_all(&chunk).unwrap();
     }
     let bomb = enc.finish().unwrap();
-    assert!(bomb.len() < 512 * 1024);
+    assert!(bomb.len() < 1024 * 1024);
     let err = decode_archived_block_gz(&bomb).unwrap_err();
     assert!(err.to_string().contains("ARCHIVE_LIMIT"));
 }

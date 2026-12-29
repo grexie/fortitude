@@ -8,10 +8,13 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
 /// Minimal deterministic bump allocator inside bounded Wasm linear memory (zero WASI imports!).
+/// `[FRC-009]` Explicitly 16-byte aligned so 8- and 16-byte allocations inside `heap` never cause UB.
+#[repr(align(16))]
 struct BumpAlloc<const N: usize> {
     heap: UnsafeCell<[u8; N]>,
     offset: UnsafeCell<usize>,
 }
+const _: () = assert!(core::mem::align_of::<BumpAlloc<16>>() >= 16);
 
 unsafe impl<const N: usize> Sync for BumpAlloc<N> {}
 
@@ -19,7 +22,7 @@ unsafe impl<const N: usize> GlobalAlloc for BumpAlloc<N> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let off = &mut *self.offset.get();
         let align = layout.align().max(8);
-        let start = (*off + align - 1) & !(align - 1);
+        let start = (*off).saturating_add(align - 1) & !(align - 1);
         let end = start.saturating_add(layout.size());
         if end > N {
             return core::ptr::null_mut();
@@ -49,17 +52,20 @@ pub unsafe extern "C" fn cabi_realloc(
     align: usize,
     new_size: usize,
 ) -> *mut u8 {
-    use alloc::alloc::{alloc, realloc};
-    if new_size == 0 {
-        return align as *mut u8;
+    // `[FRC-009]` Validate power-of-two alignment and trap on OOM instead of returning null.
+    let eff_align = align.max(1);
+    if !eff_align.is_power_of_two() {
+        core::arch::wasm32::unreachable();
     }
-    let layout = Layout::from_size_align_unchecked(new_size, align.max(1));
-    if old_size == 0 {
-        alloc(layout)
-    } else {
-        let old_layout = Layout::from_size_align_unchecked(old_size, align.max(1));
-        realloc(old_ptr, old_layout, new_size)
+    let layout = Layout::from_size_align_unchecked(new_size.max(1), eff_align);
+    let new_ptr = ALLOC.alloc(layout);
+    if new_ptr.is_null() {
+        core::arch::wasm32::unreachable();
     }
+    if !old_ptr.is_null() && old_size > 0 {
+        core::ptr::copy_nonoverlapping(old_ptr, new_ptr, old_size.min(new_size));
+    }
+    new_ptr
 }
 
 wit_bindgen::generate!({

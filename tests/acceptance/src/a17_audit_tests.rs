@@ -95,6 +95,7 @@ fn build_v5_shielded_tx(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract,
@@ -470,26 +471,72 @@ async fn a03_peerless_archive_bootstrap_resume_and_gap_detection() {
 
 /// `[A06]` Real Protocol V5 (`shielded_only = true`, ZERO public transactions!) token migration
 /// exercising BOTH published artifact identities:
-/// 1. Reference `examples/forlica/FRC20.for` (owner-authorized `freeze()` + on-chain `sha3_pair`
+/// 1. Opt-in freezable Forlica FRC-20 V1 (owner-authorized `freeze()` + on-chain `sha3_pair`
 ///    `allocations_root` verification in V2, allowance reset to 0, replay protection, V5 shielded spends).
 /// 2. Actual live `examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm` (SHA3-256
-///    `431cb73ed35dc58f...`, which has NO `freeze()` method!) using the accessible holder-driven
+///    `ee31fea4e9467211...`, which has NO `freeze()` method!) using the accessible holder-driven
 ///    burn-and-claim retirement path to provably unspendable burn tags under V5 shielded calls!
 #[tokio::test]
 async fn a06_v5_shielded_token_migration_both_artifacts() {
-    let forlica_v1_src = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/forlica/FRC20.for"),
-    )
-    .unwrap();
-    let forlica_v1_wasm = forc::compile_source(&forlica_v1_src, None).unwrap().component_wasm;
+    // Opt-in freezable V1 FRC-20 migration source (base `examples/forlica/FRC20.for` is unfreezable per `FRC-009`).
+    let forlica_v1_src = r#"
+        pragma forlica ^0.8.0;
+        contract FreezableFRC20V1 {
+            string public name;
+            string public symbol;
+            uint8 public decimals;
+            string public iconUrl;
+            uint256 public totalSupply;
+            tag32 public owner;
+            bool public frozen;
+            mapping(tag32 => uint256) public balanceOf;
+            mapping(tag32 => mapping(tag32 => uint256)) public allowance;
+
+            constructor(
+                string memory _name,
+                string memory _symbol,
+                uint8 _decimals,
+                string memory _iconUrl,
+                uint256 _initialSupply,
+                tag32 _initialHolder
+            ) {
+                name = _name;
+                symbol = _symbol;
+                decimals = _decimals;
+                iconUrl = _iconUrl;
+                totalSupply = _initialSupply;
+                owner = msg.sender;
+                frozen = false;
+                balanceOf[_initialHolder] = _initialSupply;
+            }
+            function freeze() external returns (bool) {
+                require(msg.sender == owner, "FRC20: only owner");
+                frozen = true;
+                return true;
+            }
+            function transfer(tag32 to, uint256 amount) external returns (bool) {
+                require(!frozen, "FRC20: frozen");
+                require(balanceOf[msg.sender] >= amount, "FRC20: insufficient");
+                balanceOf[msg.sender] -= amount;
+                balanceOf[to] += amount;
+                return true;
+            }
+            function approve(tag32 spender, uint256 amount) external returns (bool) {
+                require(!frozen, "FRC20: frozen");
+                allowance[msg.sender][spender] = amount;
+                return true;
+            }
+        }
+    "#;
+    let forlica_v1_wasm = forc::compile_source(forlica_v1_src, None).unwrap().component_wasm;
 
     let fir1_wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/fir1-token/target/wasm32-wasip2/release/fir1_token.wasm");
     let fir1_wasm = std::fs::read(&fir1_wasm_path).expect("compiled fir1_token.wasm missing");
     assert_eq!(
         hex::encode(sha3_256(&fir1_wasm))[..16],
-        *"431cb73ed35dc58f",
-        "must test exact published Rust fir1-token artifact identity"
+        *"ee31fea4e9467211",
+        "must test exact published v0.8.7 Rust fir1-token artifact identity"
     );
 
     // V2 Successor reconstructing `allocations_root` ON-CHAIN using `sha3_pair` over actual
@@ -634,7 +681,7 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     let bob_v2 = bob.derive_caller_tag(&v2_forlica, None);
 
     // Init V1 (supply 1,000 -> Alice), transfer 300 -> Bob, approve 250 -> Bob (ALL V5 shielded!)
-    let mut init1 = fort_crypto::fip4_selector("init(string,string,u8,string,uint256,tag32)").to_vec();
+    let mut init1 = fort_crypto::INIT_SELECTOR.to_vec();
     for s in ["ForlicaRef", "FRF"] {
         init1.extend_from_slice(&(s.len() as u16).to_le_bytes());
         init1.extend_from_slice(s.as_bytes());
@@ -673,13 +720,19 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     assert!(!node.produce_block_now().await.unwrap().receipts[0].success, "frozen V1 transfer MUST fail");
 
     // Compute exact on-chain `allocations_root` over `(alice_v1, alice_v2, 700)` and `(bob_v1, bob_v2, 300)`
+    // (`FORLICA-001`: `uint256` -> `bytes32` coercion in `sha3_pair` uses canonical big-endian 32-byte encoding).
+    let u256_be = |v: u128| -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[16..32].copy_from_slice(&v.to_be_bytes());
+        b
+    };
     let schema_id = sha3_256(b"fort:schema:v5-frc20:allowance-reset-0");
-    let leaf1 = sha3_pair_host(&sha3_pair_host(&alice_v1, &alice_v2), &u256(700));
-    let leaf2 = sha3_pair_host(&sha3_pair_host(&bob_v1, &bob_v2), &u256(300));
+    let leaf1 = sha3_pair_host(&sha3_pair_host(&alice_v1, &alice_v2), &u256_be(700));
+    let leaf2 = sha3_pair_host(&sha3_pair_host(&bob_v1, &bob_v2), &u256_be(300));
     let alloc_root = sha3_pair_host(&leaf1, &leaf2);
     let manifest_hash = sha3_256(&[schema_id, alloc_root].concat());
 
-    let mut init2 = fort_crypto::fip4_selector("init(tag32,bytes32,bytes32)").to_vec();
+    let mut init2 = fort_crypto::INIT_SELECTOR.to_vec();
     init2.extend_from_slice(&owner_v2);
     init2.extend_from_slice(&schema_id);
     init2.extend_from_slice(&alloc_root);
@@ -767,7 +820,7 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     let alice_f2 = alice.derive_caller_tag(&v2_fir1, None);
     let bob_f2 = bob.derive_caller_tag(&v2_fir1, None);
 
-    let mut init_f1 = fort_crypto::fip4_selector("init(string,string,u8,string,uint256,tag32)").to_vec();
+    let mut init_f1 = fort_crypto::INIT_SELECTOR.to_vec();
     for s in ["Fortitude Test Token", "tFRC20"] {
         init_f1.extend_from_slice(&(s.len() as u16).to_le_bytes());
         init_f1.extend_from_slice(s.as_bytes());
@@ -817,13 +870,13 @@ async fn a06_v5_shielded_token_migration_both_artifacts() {
     assert_eq!(af1_after, 0, "Alice V1 fir1 balance retired to 0");
 
     // V2 verifies the burn-bound `allocations_root` on-chain and credits remapped V2 tags!
-    let f_leaf1 = sha3_pair_host(&sha3_pair_host(&alice_burn, &alice_f2), &u256(700));
-    let f_leaf2 = sha3_pair_host(&sha3_pair_host(&bob_burn, &bob_f2), &u256(300));
+    let f_leaf1 = sha3_pair_host(&sha3_pair_host(&alice_burn, &alice_f2), &u256_be(700));
+    let f_leaf2 = sha3_pair_host(&sha3_pair_host(&bob_burn, &bob_f2), &u256_be(300));
     let f_root = sha3_pair_host(&f_leaf1, &f_leaf2);
     let f_schema = sha3_256(b"fort:schema:v5-fir1-burn-claim:v1");
     let f_manifest = sha3_256(&[f_schema, f_root].concat());
 
-    let mut init_f2 = fort_crypto::fip4_selector("init(tag32,bytes32,bytes32)").to_vec();
+    let mut init_f2 = fort_crypto::INIT_SELECTOR.to_vec();
     init_f2.extend_from_slice(&owner_f2);
     init_f2.extend_from_slice(&f_schema);
     init_f2.extend_from_slice(&f_root);
@@ -947,6 +1000,7 @@ async fn a07_note_tree_epoch_rollover_and_bounded_perf() {
                 encrypted_notes: vec![enc0, enc1],
                 attached_value_commitment: vcm,
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee,
                 caller_tag,
                 target_contract: None,
@@ -1487,44 +1541,104 @@ fn a13_committee_selection_fixed_denominator_and_handover() {
     );
 }
 
-/// `[A14]` Every public FIP-101 recipient must match its own draft section.
+/// `[A14]` Every public FIP-101 / FIP-116 5-pool manifest entry & KoalaBear `forts2:` pin must match spec.
 #[test]
 fn a14_mainnet_treasury_pins_and_vesting_vectors() {
     use fort_state::treasury::MainnetTreasury::*;
     let spec = include_str!("../../../specs/FIP-101.md");
     let manifest: serde_json::Value =
         serde_json::from_str(include_str!("../../../specs/FIP-101-treasuries.json")).unwrap();
-    let mut spend_keys = std::collections::BTreeSet::new();
-    let mut viewing_keys = std::collections::BTreeSet::new();
-    let mut total = 0;
-    for (role, name, bucket, cap) in [
-        (GrexieTreasury, "Grexie Development Treasury", "grexie_treasury", 10_000_000u64),
-        (EcosystemGrants, "Ecosystem Development", "ecosystem_grants", 15_000_000u64),
-        (CommunityAdoption, "Community Adoption & Fee Sponsorship", "community_adoption", 10_000_000u64),
-        (SecurityResearch, "Security & Research", "security_research", 5_000_000u64),
+    assert_eq!(manifest["schedule_version"], "fip101-dao-v2");
+    assert_eq!(manifest["total_allocation_fort"], 40_000_000);
+
+    // 1. Canonical Role 0 (`grexie_treasury`) KoalaBear `forts2:` wallet pin matches both JSON & FIP-101.md!
+    let grexie = GrexieTreasury.recipient().unwrap();
+    grexie
+        .validate_koala_spend_pk()
+        .expect("grexie_treasury must carry canonical KoalaBear spend_pk");
+    let grexie_addr = grexie.to_forts2().unwrap();
+    assert_eq!(grexie_addr.len(), 1634);
+    let grexie_pool = &manifest["pools"]["grexie_treasury"];
+    assert_eq!(grexie_pool["role_index"], 0);
+    assert_eq!(grexie_pool["allocation_fort"], 10_000_000);
+    assert_eq!(grexie_pool["vesting_years"], 10);
+    assert_eq!(grexie_pool["beneficiary_kind"], "shielded_wallet");
+    assert_eq!(grexie_pool["address"], grexie_addr);
+    assert_eq!(grexie_pool["display_id"], grexie.display_id.to_bech32m());
+    assert_eq!(grexie_pool["spend_pk"], hex::encode(grexie.spend_pk));
+    assert_eq!(
+        grexie_pool["address_sha3_256"],
+        hex::encode(sha3_256(grexie_addr.as_bytes()))
+    );
+    let grexie_section = spec
+        .split_once("### 1. Grexie Development Treasury")
+        .unwrap()
+        .1
+        .split("\n### ")
+        .next()
+        .unwrap();
+    assert!(grexie_section.contains("`grexie_treasury`"));
+    assert!(grexie_section.lines().any(|line| line == grexie_addr));
+    assert!(grexie_section.contains(&grexie.display_id.to_bech32m()));
+    assert!(grexie_section.contains(&hex::encode(grexie.spend_pk)));
+    assert!(grexie_section.contains(&hex::encode(sha3_256(grexie_addr.as_bytes()))));
+
+    // 2. All 5 FIP-101/FIP-116 pools sum to 40,000,000 FORT (10M Grexie 10y + 30M DAO 20y across Pools 1..=4).
+    let mut total: u64 = grexie_pool["allocation_fort"].as_u64().unwrap();
+    for (idx, bucket, cap) in [
+        (1u64, "ecosystem_grants", 15_000_000u64),
+        (2u64, "community_adoption", 5_000_000u64),
+        (3u64, "security_research", 5_000_000u64),
+        (4u64, "sponsored_transactions", 5_000_000u64),
     ] {
-        let recipient = role.recipient().unwrap();
-        // Draft mainnet pins carry legacy Goldilocks spend_pk pending KoalaBear custody re-derivation (SPEC-C01).
-        assert!(recipient.to_forts1().is_err(), "strict KoalaBear encoder must reject legacy Goldilocks pin");
-        let address = recipient.to_forts1_legacy().unwrap();
-        let section = spec.split_once(&format!("### {name}\n")).unwrap().1
-            .split("\n##").next().unwrap();
-        assert_eq!(manifest[bucket]["allocation_fort"], cap);
-        assert_eq!(manifest[bucket]["address"], address);
-        assert!(section.contains(&format!("`{bucket}`")));
-        assert!(section.lines().any(|line| line == address));
-        assert!(section.contains(&recipient.display_id.to_bech32m()));
-        assert!(section.contains(&hex::encode(recipient.spend_pk)));
-        assert!(section.contains(&hex::encode(sha3_256(address.as_bytes()))));
-        assert!(spend_keys.insert(recipient.spend_pk));
-        assert!(viewing_keys.insert(recipient.viewing_ek));
-        total += manifest[bucket]["allocation_fort"].as_u64().unwrap();
+        let pool = &manifest["pools"][bucket];
+        assert_eq!(pool["role_index"], idx);
+        assert_eq!(pool["allocation_fort"], cap);
+        assert_eq!(pool["vesting_years"], 20);
+        assert_eq!(pool["beneficiary_kind"], "grants_dao_pool");
+        assert_eq!(pool["dao_pool_id"], idx);
+        assert!(spec.contains(&format!("`{bucket}`")));
+        total += cap;
     }
     assert_eq!(total, 40_000_000);
 
-    use fort_state::vesting::{vested, FORT, TERM_MS};
-    for (time, amount) in [(0,4_000_000), (TERM_MS/2,22_000_000), (TERM_MS,40_000_000)] {
-        assert_eq!((0..4).map(|role|vested(role,0,time).unwrap()).sum::<u128>(), amount*FORT);
+    // 3. All 4 Vault KoalaBear forts2: entries are distinct canonical KoalaBear pins, with pre-DAO roles 1..=3 marked retired.
+    let mut spend_keys = std::collections::BTreeSet::new();
+    let mut viewing_keys = std::collections::BTreeSet::new();
+    for (role, bucket, retired) in [
+        (GrexieTreasury, "grexie_treasury", false),
+        (EcosystemGrants, "ecosystem_grants", true),
+        (CommunityAdoption, "community_adoption", true),
+        (SecurityResearch, "security_research", true),
+    ] {
+        let recipient = role.recipient().unwrap();
+        recipient.validate_koala_spend_pk().unwrap();
+        let addr = recipient.to_forts2().unwrap();
+        let entry = &manifest["legacy_pre_dao_v07_recipients"][bucket];
+        assert_eq!(entry["retired_for_mainnet_genesis"], retired);
+        assert_eq!(entry["address"], addr);
+        assert_eq!(entry["display_id"], recipient.display_id.to_bech32m());
+        assert_eq!(entry["spend_pk"], hex::encode(recipient.spend_pk));
+        assert_eq!(
+            entry["address_sha3_256"],
+            hex::encode(sha3_256(addr.as_bytes()))
+        );
+        assert!(spend_keys.insert(recipient.spend_pk));
+        assert!(viewing_keys.insert(recipient.viewing_ek));
+    }
+
+    // 4. Multi-horizon 5-pool vesting vectors (10y Grexie + 20y DAO pools).
+    use fort_state::vesting::{vested, FORT, TERM_MS_10Y, TERM_MS_20Y};
+    for (time, amount) in [
+        (0, 4_000_000u128),               // Genesis: 10% of 40M = 4M (1M Grexie + 3M DAO)
+        (TERM_MS_10Y / 2, 15_250_000u128), // Year 5: 5.5M Grexie + 9.75M DAO
+        (TERM_MS_10Y, 26_500_000u128),     // Year 10: 10M Grexie (100%) + 16.5M DAO (55%)
+        (TERM_MS_20Y, 40_000_000u128),     // Year 20: 10M Grexie + 30M DAO (100%)
+    ] {
+        assert_eq!(
+            (0..5u8).map(|role| vested(role, 0, time).unwrap()).sum::<u128>(),
+            amount * FORT
+        );
     }
 }
 

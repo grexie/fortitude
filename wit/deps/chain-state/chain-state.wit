@@ -21,4 +21,9 @@ interface slots {
     /// Transaction-local event. Only successful receipts retain records.
     emit-event: func(data: list<u8>);
     mapping-slot: func(key: list<u8>, parent: list<u8>) -> list<u8>;
+    /// EIP-1153 transaction-local transient storage (`FORLICA-002`): scoped per
+    /// `(tx, contract_address)`, cleared at transaction end, rolled back atomically
+    /// on subcall revert/trap, and forbidden in read-only (`static-call`) frames.
+    tload: func(key: list<u8>) -> list<u8>;
+    tstore: func(key: list<u8>, value: list<u8>);
 }

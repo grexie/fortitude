@@ -461,6 +461,7 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RBrace)?;
+        let own_functions = functions.clone();
         Ok(InterfaceDecl {
             name,
             bases,
@@ -469,6 +470,7 @@ impl Parser {
             errors,
             udvts,
             functions,
+            own_functions,
             events,
         })
     }
@@ -477,10 +479,16 @@ impl Parser {
         self.expect(&TokenKind::Contract)?;
         let name = self.expect_ident()?;
         let mut bases = Vec::new();
+        let mut inline_base_calls = Vec::new();
         if *self.peek_kind() == TokenKind::Is {
             self.bump();
             loop {
-                bases.push(self.expect_ident()?);
+                let base_name = self.expect_ident()?;
+                bases.push(base_name.clone());
+                if *self.peek_kind() == TokenKind::LParen {
+                    let args = self.parse_arg_list()?;
+                    inline_base_calls.push(BaseCtorCall { base_name, args });
+                }
                 if *self.peek_kind() == TokenKind::Comma {
                     self.bump();
                 } else {
@@ -557,6 +565,7 @@ impl Parser {
             name,
             is_abstract,
             bases,
+            inline_base_calls,
             usings,
             enums,
             structs,
@@ -878,6 +887,7 @@ impl Parser {
                         object: Box::new(Expr::Ident("msg".into())),
                         field: "data".into(),
                     }),
+                    is_storage_ref: false,
                 },
             );
         }
@@ -1099,7 +1109,7 @@ impl Parser {
                     false
                 };
                 let ty = self.parse_type()?;
-                self.skip_data_location();
+                let is_storage_ref = self.take_data_location_is_storage();
                 let name = match self.peek_kind() {
                     TokenKind::Ident(_) => self.expect_ident()?,
                     _ => format!("_arg{}", params.len()),
@@ -1108,6 +1118,7 @@ impl Parser {
                     ty,
                     name,
                     is_private,
+                    is_storage_ref,
                 });
                 if *self.peek_kind() == TokenKind::Comma {
                     self.bump();
@@ -1120,13 +1131,22 @@ impl Parser {
         Ok(params)
     }
 
-    fn skip_data_location(&mut self) {
+    fn take_data_location_is_storage(&mut self) -> bool {
+        let mut is_storage = false;
         while matches!(
             self.peek_kind(),
             TokenKind::Memory | TokenKind::Calldata | TokenKind::Storage
         ) {
+            if *self.peek_kind() == TokenKind::Storage {
+                is_storage = true;
+            }
             self.bump();
         }
+        is_storage
+    }
+
+    fn skip_data_location(&mut self) {
+        let _ = self.take_data_location_is_storage();
     }
 
     fn parse_builtin_type_name(s: &str) -> Option<Type> {
@@ -1151,33 +1171,19 @@ impl Parser {
             "bytes" => Some(Type::Bytes),
             "merkle20" | "MerklePath20" => Some(Type::MerklePath(20)),
             _ => {
+                // `FORLICA-007` / `Codex FORLICA-001`: preserve exact bit width (multiples of 8 in 8..=256)
+                // instead of rounding up to power-of-two widths!
                 if let Some(rest) = s.strip_prefix("uint") {
                     if let Ok(bits) = rest.parse::<u16>() {
-                        if bits >= 8 && bits <= 256 && bits % 8 == 0 {
-                            let canonical = match bits {
-                                8 => 8,
-                                16 => 16,
-                                24 | 32 => 32,
-                                40 | 48 | 56 | 64 => 64,
-                                72..=128 => 128,
-                                _ => 256,
-                            };
-                            return Some(Type::Uint(canonical));
+                        if (8..=256).contains(&bits) && bits % 8 == 0 {
+                            return Some(Type::Uint(bits));
                         }
                     }
                 }
                 if let Some(rest) = s.strip_prefix("int") {
                     if let Ok(bits) = rest.parse::<u16>() {
-                        if bits >= 8 && bits <= 256 && bits % 8 == 0 {
-                            let canonical = match bits {
-                                8 => 8,
-                                16 => 16,
-                                24 | 32 => 32,
-                                40 | 48 | 56 | 64 => 64,
-                                72..=128 => 128,
-                                _ => 256,
-                            };
-                            return Some(Type::Int(canonical));
+                        if (8..=256).contains(&bits) && bits % 8 == 0 {
+                            return Some(Type::Int(bits));
                         }
                     }
                 }
@@ -1352,7 +1358,7 @@ impl Parser {
             if ty.contains_merkle_path() {
                 bail!("`merkle20` cannot be declared as a local variable");
             }
-            self.skip_data_location();
+            let is_storage_ref = self.take_data_location_is_storage();
             let name = self.expect_ident()?;
             let init = if *self.peek_kind() == TokenKind::Eq {
                 self.bump();
@@ -1360,7 +1366,12 @@ impl Parser {
             } else {
                 None
             };
-            return Ok(Stmt::VarDecl { ty, name, init });
+            return Ok(Stmt::VarDecl {
+                ty,
+                name,
+                init,
+                is_storage_ref,
+            });
         }
 
         let expr = self.parse_expr()?;
@@ -1389,6 +1400,10 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
+        self.with_depth(|p| p.parse_stmt_inner())
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt> {
         match self.peek_kind() {
             TokenKind::LBrace => {
                 let body = self.parse_block()?;
@@ -1456,7 +1471,12 @@ impl Parser {
                     let t = self.bump();
                     match t.kind {
                         TokenKind::StrLit(s) => s,
-                        _ => "reverted".into(),
+                        other => bail!(
+                            "line {}:{}: `revert(...)` requires a string literal (found {:?}); use a string literal or custom error `revert MyError(...)`",
+                            t.line,
+                            t.col,
+                            other
+                        ),
                     }
                 } else {
                     "reverted".into()
@@ -1538,57 +1558,9 @@ impl Parser {
                 };
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_block()?;
-
-                // Preserve `Stmt::For` for bounded static `circuit` loops (`start..end <= 32`)!
-                if let (
-                    Some(init_s),
-                    Some(Expr::Binary {
-                        op: BinaryOp::Lt,
-                        lhs,
-                        rhs,
-                    }),
-                    Some(post_s),
-                ) = (&init, &cond, &post)
-                {
-                    if let (
-                        Stmt::VarDecl {
-                            ty: Type::Uint(8 | 16 | 32 | 64),
-                            name,
-                            init: Some(Expr::IntLit(start_s)),
-                        },
-                        Expr::Ident(cvar),
-                        Expr::IntLit(end_s),
-                    ) = (init_s.as_ref(), lhs.as_ref(), rhs.as_ref())
-                    {
-                        let step_ok = match post_s.as_ref() {
-                            Stmt::Assign {
-                                target: LValue::Var(sv),
-                                op: AssignOp::AddAssign,
-                                value: Expr::IntLit(step),
-                            } => sv == name && step == "1",
-                            Stmt::ExprStmt(Expr::Update {
-                                target,
-                                inc: true,
-                                ..
-                            }) => matches!(target.as_ref(), LValue::Var(sv) if sv == name),
-                            _ => false,
-                        };
-                        if cvar == name && step_ok {
-                            if let (Ok(start), Ok(end)) =
-                                (start_s.parse::<u32>(), end_s.parse::<u32>())
-                            {
-                                if end >= start && (end - start) <= 32 {
-                                    return Ok(Stmt::For {
-                                        var: name.clone(),
-                                        start,
-                                        end,
-                                        body,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+                // `FORLICA-011`: always emit `Stmt::GeneralFor` so loop index types (`uint8`/`uint16`/etc.)
+                // and body mutations of the loop variable are preserved verbatim; `circuit.rs` recognizes
+                // statically bounded `GeneralFor` loops when unrolling `circuit {}` blocks.
                 Ok(Stmt::GeneralFor {
                     init,
                     cond,
@@ -1648,9 +1620,7 @@ impl Parser {
             Vec::new()
         };
         let then_body = self.parse_block()?;
-        let mut catch_err_var = None;
-        let mut catch_err_body = Vec::new();
-        let mut catch_any_body = Vec::new();
+        let mut catch_clauses = Vec::new();
         if *self.peek_kind() != TokenKind::Catch {
             bail!("`try` statement must have at least one `catch` clause");
         }
@@ -1659,26 +1629,33 @@ impl Parser {
             if self.is_ident_str("Error") && *self.peek_n(1) == TokenKind::LParen {
                 self.bump();
                 let params = self.parse_params()?;
-                catch_err_var = params.first().map(|p| p.name.clone());
-                catch_err_body = self.parse_block()?;
+                if params.len() != 1 || params[0].ty != Type::String {
+                    bail!("`catch Error(...)` requires a single `string memory` parameter");
+                }
+                let var = params.first().map(|p| p.name.clone());
+                let body = self.parse_block()?;
+                catch_clauses.push(CatchClause::Error { var, body });
+            } else if self.is_ident_str("Panic") && *self.peek_n(1) == TokenKind::LParen {
+                bail!("`catch Panic(uint)` is not supported in Forlica (use `catch Error(string memory)` or `catch (bytes memory)` / `catch {{ ... }}`)");
             } else if *self.peek_kind() == TokenKind::LParen {
                 // `catch (bytes memory lowLevelData)`
                 let params = self.parse_params()?;
-                if catch_err_var.is_none() {
-                    catch_err_var = params.first().map(|p| p.name.clone());
+                if params.len() != 1 || params[0].ty != Type::Bytes {
+                    bail!("`catch (...)` requires a single `bytes memory` parameter");
                 }
-                catch_any_body = self.parse_block()?;
+                let var = params.first().map(|p| p.name.clone());
+                let body = self.parse_block()?;
+                catch_clauses.push(CatchClause::Bytes { var, body });
             } else {
-                catch_any_body = self.parse_block()?;
+                let body = self.parse_block()?;
+                catch_clauses.push(CatchClause::Any { body });
             }
         }
         Ok(Stmt::TryCatch {
             call,
             returns,
             then_body,
-            catch_err_var,
-            catch_err_body,
-            catch_any_body,
+            catch_clauses,
         })
     }
 
@@ -1736,20 +1713,22 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr> {
-        let cond = self.parse_or()?;
-        if *self.peek_kind() == TokenKind::Question {
-            self.bump();
-            let then_expr = self.parse_expr()?;
-            self.expect(&TokenKind::Colon)?;
-            let else_expr = self.parse_ternary()?;
-            Ok(Expr::Ternary {
-                cond: Box::new(cond),
-                then_expr: Box::new(then_expr),
-                else_expr: Box::new(else_expr),
-            })
-        } else {
-            Ok(cond)
-        }
+        self.with_depth(|p| {
+            let cond = p.parse_or()?;
+            if *p.peek_kind() == TokenKind::Question {
+                p.bump();
+                let then_expr = p.parse_expr()?;
+                p.expect(&TokenKind::Colon)?;
+                let else_expr = p.parse_ternary()?;
+                Ok(Expr::Ternary {
+                    cond: Box::new(cond),
+                    then_expr: Box::new(then_expr),
+                    else_expr: Box::new(else_expr),
+                })
+            } else {
+                Ok(cond)
+            }
+        })
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
@@ -1922,18 +1901,20 @@ impl Parser {
 
     /// Right-associative exponentiation `a ** b ** c == a ** (b ** c)` (exact Solidity 0.8.x).
     fn parse_exp(&mut self) -> Result<Expr> {
-        let lhs = self.parse_unary()?;
-        if *self.peek_kind() == TokenKind::StarStar {
-            self.bump();
-            let rhs = self.parse_exp()?;
-            Ok(Expr::Binary {
-                op: BinaryOp::Exp,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            })
-        } else {
-            Ok(lhs)
-        }
+        self.with_depth(|p| {
+            let lhs = p.parse_unary()?;
+            if *p.peek_kind() == TokenKind::StarStar {
+                p.bump();
+                let rhs = p.parse_exp()?;
+                Ok(Expr::Binary {
+                    op: BinaryOp::Exp,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                })
+            } else {
+                Ok(lhs)
+            }
+        })
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
@@ -1995,12 +1976,17 @@ impl Parser {
                     {
                         self.bump(); // {
                         let mut val_expr = None;
+                        let mut gas_expr = None;
                         while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
                             let opt_key = self.expect_ident()?;
                             self.expect(&TokenKind::Colon)?;
                             let opt_val = self.parse_expr()?;
                             if opt_key == "value" {
                                 val_expr = Some(Box::new(opt_val));
+                            } else if opt_key == "gas" {
+                                gas_expr = Some(Box::new(opt_val));
+                            } else {
+                                bail!("unsupported call option `{opt_key}` (only `value` and `gas` are supported)");
                             }
                             if *self.peek_kind() == TokenKind::Comma {
                                 self.bump();
@@ -2014,6 +2000,7 @@ impl Parser {
                             receiver: Box::new(expr),
                             method: field,
                             value_opt: val_expr,
+                            gas_opt: gas_expr,
                             args,
                         };
                     } else if *self.peek_kind() == TokenKind::LParen {
@@ -2030,6 +2017,7 @@ impl Parser {
                                     receiver: Box::new(other),
                                     method: field,
                                     value_opt: None,
+                                    gas_opt: None,
                                     args,
                                 };
                             }

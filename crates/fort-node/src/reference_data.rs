@@ -176,9 +176,18 @@ pub struct ArchivePiece<'a> {
     pub bytes: &'a [u8],
 }
 
-/// Compute the data root only. Membership, payment and seals are separate.
+/// Compute the data root only (using default 4 KiB FIP-113 chunking). Membership, payment and seals are separate.
 pub fn archive_comm_d(pieces: &[ArchivePiece<'_>]) -> anyhow::Result<Node> {
+    archive_comm_d_with_chunk_bytes(pieces, crate::archive_service::DEFAULT_ARCHIVE_CHUNK_BYTES)
+}
+
+/// Parameterized `archive_comm_d` verifying each shard's FIP-113 Merkle root with `chunk_bytes` (`STORAGE-007`).
+pub fn archive_comm_d_with_chunk_bytes(
+    pieces: &[ArchivePiece<'_>],
+    chunk_bytes: usize,
+) -> anyhow::Result<Node> {
     use anyhow::ensure;
+    ensure!(chunk_bytes > 0, "chunk_bytes must be > 0");
     ensure!(!pieces.is_empty(), "empty archive assignment");
     let mut seen = std::collections::BTreeSet::new();
     let mut tree = Frontier::new();
@@ -200,7 +209,7 @@ pub fn archive_comm_d(pieces: &[ArchivePiece<'_>]) -> anyhow::Result<Node> {
             "sector overflow"
         );
         ensure!(
-            crate::archive::fip113_merkle_root_chunks(p.bytes, 4096).0 == p.root,
+            crate::archive::fip113_merkle_root_chunks(p.bytes, chunk_bytes).0 == p.root,
             "wrong shard root"
         );
         tree.pad(p.offset / 32);

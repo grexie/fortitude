@@ -23,10 +23,13 @@ wit_bindgen::generate!({
 pub(crate) use solid::db::store as db;
 
 use serde_json::{json, Value};
+use sha3::{Digest, Sha3_256};
+use wasi::clocks::wall_clock;
 use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
 };
 use wasi::io::streams::StreamError;
+use wasi::random::random as wasi_random;
 
 pub const INDEX_HTML: &[u8] = include_bytes!("../../web/dist/index.html");
 include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
@@ -36,6 +39,30 @@ const DEFAULT_RPC_4134: &str = "https://rpc.mainnet.fortitude.grexie.com";
 const DEFAULT_HONEYPOT_RELAY: &str = "https://honeypot.grexie.com";
 const MAX_REQ_BODY_BYTES: usize = 512 * 1024;
 const MAX_MCP_BODY_BYTES: usize = 32 * 1024;
+const MAX_RPC_CALL_GAS_LIMIT: u64 = 2_500_000;
+const SESSION_COOKIE_NAME: &str = "grants_session";
+const TABLE_RPC_RL: &str = "grants_sponsor";
+const DEFAULT_RPC_CALL_LIMIT_PER_MIN: u64 = 60;
+const DEFAULT_RPC_GET_LIMIT_PER_MIN: u64 = 120;
+
+/// Canonical FIP-101 genesis vesting contracts on Maranaia (`4314`) queried read-only by the Grants UI.
+const MARANAIA_VESTING_CONTRACTS: &[&str] = &[
+    "fort139vp02lu2tqs500pp4z4u370rkf009u8ep07nnez785r0hjzpzwqjuggce",
+    "fort1f6k6u80mzafr5fkpyvx4faav0vq6nvmhkuq93cygswhw4wg9wt5sm7l6cl",
+    "fort1z9y57ydhdjf4gh3gpk4eac0uq0a2rh7r9dmhhzjxr02r6gjwk8gqngqw78",
+    "fort194f9z8dhxhse8qywg355cxfztdcnxqqr5lu9dpdl9nudffn4t9ns7zhdg8",
+    "fort16hq2jdgx8yuxwe73ru0wsan0p3k2g6vfmv025rpp8cafdrpvddjqq2m5vx",
+];
+
+/// Canonical FIP-101 genesis vesting contracts on Mainnet (`4134`) queried read-only by the Grants UI
+/// (`sha3("fort:4134:fip101:vesting:v1:" || role_index)` for roles 1, 2, 3, 4, 0).
+const MAINNET_VESTING_CONTRACTS: &[&str] = &[
+    "fort137tlhw0lxxzszpd5m9ct4waxd5xg542k89h45elq2wjdtacdnfds2a7te6",
+    "fort1gtm5mafsy52xtyfvcny5rvp0k89xkcrcae6qdn79vksdvktgwy8q8gzusd",
+    "fort1ld4qq80kaw3swpajwh3rm3evs0pgkqt4gpnaa62zep88sq6htalqtrqvtc",
+    "fort15yesn88vdnf46tszddvdr3f0naxp8c9dshag03ndt60j2x397jyqltuxp6",
+    "fort1ws36qfsnf78605j2g70kwqxrsy7868j9tkzm094l449f8yacvfeszalr78",
+];
 
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://honeypot.grexie.com wss://honeypot.grexie.com https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -265,9 +292,10 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
 
         // Off-chain DynamoDB proposal discussion (comments, replies, likes) & community thumbs up/down
         if path.starts_with("/api/comments") || path == "/api/proposals/react" {
-            let auth_hdr = request
+            let (auth_hdr, used_cookie) = extract_session_auth(&request);
+            let referer_hdr = request
                 .headers()
-                .get(&"authorization".to_string())
+                .get(&"referer".to_string())
                 .first()
                 .and_then(|v| std::str::from_utf8(v).ok())
                 .map(|s| s.trim().to_string());
@@ -278,16 +306,53 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 .and_then(|v| std::str::from_utf8(v).ok())
                 .map(|s| s.trim().to_string());
             let client_ip = extract_client_ip(&request);
-            let (st, val) = match (method, path) {
+
+            // `[DAO-015]` Enforce strict Origin/Referer CSRF check on cookie-authenticated POSTs.
+            if matches!(method, Method::Post)
+                && used_cookie
+                && !is_allowed_csrf_origin(origin_hdr.as_deref(), referer_hdr.as_deref())
+            {
+                send_json(
+                    response_out,
+                    403,
+                    "no-store",
+                    &json!({ "error": "cross-site request blocked (invalid Origin)" }),
+                    false,
+                );
+                return;
+            }
+
+            let mut set_cookie_hdr: Option<String> = None;
+            let (st, mut val) = match (method, path) {
                 (Method::Post, "/api/comments/auth/challenge") => {
                     match read_incoming_body(&request, 16 * 1024) {
-                        Ok(b) => comments::handle_auth_challenge(&b),
+                        Ok(b) => comments::handle_auth_challenge(&b, &client_ip),
                         Err(e) => (413, json!({ "error": e })),
                     }
                 }
                 (Method::Post, "/api/comments/auth/verify") => {
                     match read_incoming_body(&request, 64 * 1024) {
-                        Ok(b) => comments::handle_auth_verify(&b),
+                        Ok(b) => {
+                            let (code, mut res) = comments::handle_auth_verify(&b);
+                            if code == 200 {
+                                // `[DAO-015]` Deliver browser session strictly via HttpOnly; Secure;
+                                // SameSite=Strict cookie and omit raw bearer token from JSON body.
+                                if let Some(tok) = res
+                                    .get("token")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string())
+                                {
+                                    set_cookie_hdr = Some(format!(
+                                        "{SESSION_COOKIE_NAME}={tok}; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=2592000"
+                                    ));
+                                    if let Some(obj) = res.as_object_mut() {
+                                        obj.remove("token");
+                                        obj.insert("cookie_auth".to_string(), json!(true));
+                                    }
+                                }
+                            }
+                            (code, res)
+                        }
                         Err(e) => (413, json!({ "error": e })),
                     }
                 }
@@ -295,6 +360,9 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                     comments::handle_auth_me(auth_hdr.as_deref())
                 }
                 (Method::Post, "/api/comments/auth/logout") => {
+                    set_cookie_hdr = Some(format!(
+                        "{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=0"
+                    ));
                     comments::handle_auth_revoke(auth_hdr.as_deref())
                 }
                 (Method::Get, "/api/comments/auth/mcp") => {
@@ -411,7 +479,15 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 }
                 _ => (405, json!({ "error": "method not allowed" })),
             };
-            send_json(response_out, st, "no-store", &val, false);
+            let _ = &mut val;
+            send_json_with_cookie(
+                response_out,
+                st,
+                "no-store",
+                &val,
+                false,
+                set_cookie_hdr.as_deref(),
+            );
             return;
         }
 
@@ -511,11 +587,18 @@ pub(crate) fn rpc_upstreams_for_chain(chain_id: u64) -> Vec<String> {
 }
 
 fn is_allowed_rpc_subpath(subpath: &str) -> bool {
+    // `[DAO-013]` Strictly forbid percent-encoding, query/fragment injection, traversal, and non-path chars.
     if !subpath.starts_with('/')
         || subpath.starts_with("//")
         || subpath.contains("..")
         || subpath.contains('\\')
-        || subpath.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        || subpath.contains('%')
+        || subpath.contains('?')
+        || subpath.contains('#')
+        || subpath.contains("//")
+        || !subpath
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-'))
     {
         return false;
     }
@@ -536,6 +619,72 @@ fn is_allowed_rpc_subpath(subpath: &str) -> bool {
         || subpath.starts_with("/tx-status/")
 }
 
+fn allowed_rpc_call_targets(chain_id: u64) -> Vec<[u8; 32]> {
+    let mut allowed = Vec::new();
+    if let Some(dao) = sponsor::configured_dao_contract(chain_id) {
+        if let Ok(b) = sponsor::decode_fort_address(&dao) {
+            allowed.push(b);
+        }
+    }
+    let vesting_addrs: &[&str] = match chain_id {
+        4314 => MARANAIA_VESTING_CONTRACTS,
+        4134 => MAINNET_VESTING_CONTRACTS,
+        _ => &[],
+    };
+    for addr in vesting_addrs {
+        if let Ok(b) = sponsor::decode_fort_address(addr) {
+            if !allowed.contains(&b) {
+                allowed.push(b);
+            }
+        }
+    }
+    if let Ok(frc135) = std::env::var(format!("FORT_FRC135_CONTRACT_{chain_id}")) {
+        if let Ok(b) = sponsor::decode_fort_address(frc135.trim()) {
+            if !allowed.contains(&b) {
+                allowed.push(b);
+            }
+        }
+    }
+    if let Ok(extra) = std::env::var(format!("FORT_RPC_ALLOWED_CALL_TARGETS_{chain_id}")) {
+        for tok in extra.split(',') {
+            if let Ok(b) = sponsor::decode_fort_address(tok.trim()) {
+                if !allowed.contains(&b) {
+                    allowed.push(b);
+                }
+            }
+        }
+    }
+    allowed
+}
+
+/// `[DAO-013]` Validates `POST /rpc/call` payload: target `to` MUST be in the Grants DAO /
+/// canonical vesting allowlist and `gas_limit` MUST be `<= MAX_RPC_CALL_GAS_LIMIT`.
+fn validate_rpc_call_body(chain_id: u64, body: &[u8]) -> Result<(), (u16, &'static str)> {
+    let val: Value = serde_json::from_slice(body).map_err(|_| (400, "invalid JSON body"))?;
+    let to_str = val
+        .get("to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or((400, "missing `to` contract address"))?;
+    let to_bytes = sponsor::decode_fort_address(to_str)
+        .map_err(|_| (400, "invalid `to` contract address"))?;
+    let allowed = allowed_rpc_call_targets(chain_id);
+    if !allowed.contains(&to_bytes) {
+        return Err((403, "target contract is not allowlisted for Grants RPC /call proxy"));
+    }
+    if let Some(gl) = val.get("gas_limit") {
+        let g = gl
+            .as_u64()
+            .or_else(|| gl.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .ok_or((400, "invalid `gas_limit`"))?;
+        if g == 0 || g > MAX_RPC_CALL_GAS_LIMIT {
+            return Err((400, "gas_limit exceeds maximum allowed for read-only /call"));
+        }
+    }
+    Ok(())
+}
+
 fn strip_chain_from_query(query: &str) -> String {
     let mut parts = Vec::new();
     for pair in query.split('&') {
@@ -545,6 +694,68 @@ fn strip_chain_from_query(query: &str) -> String {
         parts.push(pair);
     }
     parts.join("&")
+}
+
+fn rpc_rate_limit_cfg(is_call: bool) -> u64 {
+    let (var_name, default_lim) = if is_call {
+        ("FORT_RPC_CALL_LIMIT_PER_MIN", DEFAULT_RPC_CALL_LIMIT_PER_MIN)
+    } else {
+        ("FORT_RPC_GET_LIMIT_PER_MIN", DEFAULT_RPC_GET_LIMIT_PER_MIN)
+    };
+    std::env::var(var_name)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0 && v <= 999)
+        .unwrap_or(default_lim)
+}
+
+/// `[DAO-013]` Per-IP sliding-minute fail-closed rate limit for `/rpc/*` proxy routes
+/// (using atomic unique-SK rows in `solid:db`, matching `sponsor.rs` / `comments.rs`).
+fn enforce_rpc_rate_limit(client_ip: &str, is_call: bool) -> Result<(), (u16, &'static str)> {
+    let limit = rpc_rate_limit_cfg(is_call);
+    let bucket = if is_call { "call" } else { "get" };
+    let now = wall_clock::now();
+    let minute_bucket = now.seconds / 60;
+    let now_ms = now
+        .seconds
+        .saturating_mul(1000)
+        .saturating_add(u64::from(now.nanoseconds) / 1_000_000);
+    let mut h = Sha3_256::new();
+    h.update(b"fort:grants:rpc-rl:v1:");
+    h.update(client_ip.as_bytes());
+    let digest = h.finalize();
+    let ip_hash = hex::encode(&digest[0..8]);
+    let pk = format!("rpc_rl:{bucket}:{ip_hash}:{minute_bucket}");
+    let count = db::query(&db::QueryRequest {
+        table: TABLE_RPC_RL.to_string(),
+        pk: pk.clone(),
+        sk_prefix: Some("R#".to_string()),
+        limit: Some((limit.saturating_add(1)).min(1000) as u32),
+        consistent_read: true,
+    })
+    .map_err(|_| (503, "RPC proxy rate-limit storage temporarily unavailable"))?
+    .items
+    .len() as u64;
+    if count >= limit {
+        return Err((429, "RPC proxy rate limit exceeded — slow down and retry shortly"));
+    }
+    let rnd = wasi_random::get_random_u64();
+    let item = db::Item {
+        pk,
+        sk: Some(format!("R#{now_ms:013}#{rnd:016x}")),
+        attributes_json: json!({ "m": minute_bucket }).to_string(),
+    };
+    db::put_item(TABLE_RPC_RL, &item)
+        .map_err(|_| (503, "RPC proxy rate-limit reservation failed"))?;
+    Ok(())
+}
+
+/// `[DAO-013]` Resolves ONLY the dedicated unprivileged `FORT_RPC_PUBLIC_API_KEY` for public
+/// `/rpc/*` proxying. NEVER falls back to the privileged `FORT_RPC_API_KEY`.
+fn resolve_public_rpc_api_key_from(public_key: Option<String>) -> Option<String> {
+    public_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn handle_rpc_proxy(
@@ -584,9 +795,21 @@ fn handle_rpc_proxy(
         return;
     }
 
+    let client_ip = extract_client_ip(request);
+    if let Err((code, msg)) = enforce_rpc_rate_limit(&client_ip, is_post) {
+        send_json(out, code, "no-store", &json!({ "error": msg }), false);
+        return;
+    }
+
     let req_body = if is_post {
         match read_incoming_body(request, MAX_REQ_BODY_BYTES) {
-            Ok(b) => Some(b),
+            Ok(b) => {
+                if let Err((code, msg)) = validate_rpc_call_body(chain_id, &b) {
+                    send_json(out, code, "no-store", &json!({ "error": msg }), false);
+                    return;
+                }
+                Some(b)
+            }
             Err(e) => {
                 send_json(out, 413, "no-store", &json!({ "error": e }), false);
                 return;
@@ -603,9 +826,9 @@ fn handle_rpc_proxy(
         format!("{subpath}?{clean_q}")
     };
 
-    let api_key = std::env::var("FORT_RPC_API_KEY")
-        .ok()
-        .filter(|s| !s.is_empty());
+    // `[DAO-013]` Strictly use ONLY `FORT_RPC_PUBLIC_API_KEY` on public `/rpc/*` proxy;
+    // NEVER fall back to the privileged `FORT_RPC_API_KEY`.
+    let api_key = resolve_public_rpc_api_key_from(std::env::var("FORT_RPC_PUBLIC_API_KEY").ok());
     let upstreams = rpc_upstreams_for_chain(chain_id);
     let mut last_status = 502u16;
     let mut last_body: Vec<u8> =
@@ -859,19 +1082,147 @@ fn allowed_sponsor_cors_origin(origin: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn extract_client_ip(request: &IncomingRequest) -> String {
-    let hdrs = request.headers();
-    for name in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
-        if let Some(raw) = hdrs.get(&name.to_string()).first() {
-            if let Ok(s) = std::str::from_utf8(raw) {
-                let first = s.split(',').next().unwrap_or("").trim();
-                if !first.is_empty() {
-                    return first.to_string();
+/// `[DAO-015]` Parses `grants_session=gc_...` from a `Cookie` header value.
+fn extract_cookie_token(cookie_header: &str) -> Option<String> {
+    for part in cookie_header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == SESSION_COOKIE_NAME {
+                let tok = v.trim();
+                if tok.starts_with("gc_")
+                    && tok.len() >= 32
+                    && tok.len() <= 128
+                    && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Some(tok.to_string());
                 }
             }
         }
     }
+    None
+}
+
+fn extract_session_auth(request: &IncomingRequest) -> (Option<String>, bool) {
+    let hdrs = request.headers();
+    if let Some(auth) = hdrs
+        .get(&"authorization".to_string())
+        .first()
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return (Some(auth), false);
+    }
+    for raw in hdrs.get(&"cookie".to_string()) {
+        if let Ok(s) = std::str::from_utf8(&raw) {
+            if let Some(tok) = extract_cookie_token(s) {
+                return (Some(format!("Bearer {tok}")), true);
+            }
+        }
+    }
+    (None, false)
+}
+
+fn is_exact_localhost_origin(low: &str) -> bool {
+    for prefix in ["http://localhost", "http://127.0.0.1"] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with('/') {
+                return true;
+            }
+            if let Some(port_and_path) = rest.strip_prefix(':') {
+                let port_str = port_and_path
+                    .split_once('/')
+                    .map(|(p, _)| p)
+                    .unwrap_or(port_and_path);
+                if !port_str.is_empty()
+                    && port_str.len() <= 5
+                    && port_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `[DAO-015]` Gates `http://localhost` / `http://127.0.0.1` strictly behind explicit dev opt-in
+/// (`GRANTS_ALLOW_LOCALHOST_CSRF=1`). Production only accepts `https://grants.fortitude.grexie.com`.
+fn is_allowed_csrf_origin_with_flag(
+    origin: Option<&str>,
+    referer: Option<&str>,
+    allow_localhost: bool,
+) -> bool {
+    let check = |s: &str| -> bool {
+        let low = s.trim().to_ascii_lowercase();
+        if low == "https://grants.fortitude.grexie.com"
+            || low.starts_with("https://grants.fortitude.grexie.com/")
+        {
+            return true;
+        }
+        allow_localhost && is_exact_localhost_origin(&low)
+    };
+    if let Some(o) = origin.filter(|s| !s.trim().is_empty()) {
+        return check(o);
+    }
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        return check(r);
+    }
+    false
+}
+
+fn is_allowed_csrf_origin(origin: Option<&str>, referer: Option<&str>) -> bool {
+    let allow_localhost = std::env::var("GRANTS_ALLOW_LOCALHOST_CSRF")
+        .ok()
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    is_allowed_csrf_origin_with_flag(origin, referer, allow_localhost)
+}
+
+/// `[DAO-006]` `[DAO-013]` Extracts client IP strictly from trusted edge headers in priority
+/// order (`x-solid-client-ip`, `cf-connecting-ip`, `x-real-ip`), validating `IpAddr` syntax.
+/// Never trusts spoofable leftmost `x-forwarded-for`.
+fn select_client_ip_from_headers<'a>(
+    solid_ip: Option<&'a str>,
+    cf_ip: Option<&'a str>,
+    real_ip: Option<&'a str>,
+    xff: Option<&'a str>,
+) -> String {
+    for cand in [solid_ip, cf_ip, real_ip].into_iter().flatten() {
+        let t = cand.trim();
+        if let Ok(ip) = t.parse::<std::net::IpAddr>() {
+            return ip.to_string();
+        }
+    }
+    // Only if no trusted single-IP header is set, take the RIGHTMOST valid IP in X-Forwarded-For
+    // (appended by the nearest reverse proxy, NOT the spoofable leftmost client value).
+    if let Some(xff_val) = xff {
+        for part in xff_val.rsplit(',') {
+            if let Ok(ip) = part.trim().parse::<std::net::IpAddr>() {
+                return ip.to_string();
+            }
+        }
+    }
     "unknown".to_string()
+}
+
+fn extract_client_ip(request: &IncomingRequest) -> String {
+    let hdrs = request.headers();
+    let get = |name: &str| -> Option<String> {
+        hdrs.get(&name.to_string())
+            .first()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .map(|s| s.to_string())
+    };
+    let solid_ip = get("x-solid-client-ip");
+    let cf_ip = get("cf-connecting-ip");
+    let real_ip = get("x-real-ip");
+    let xff = get("x-forwarded-for");
+    select_client_ip_from_headers(
+        solid_ip.as_deref(),
+        cf_ip.as_deref(),
+        real_ip.as_deref(),
+        xff.as_deref(),
+    )
 }
 
 fn send_json_with_cors(
@@ -921,6 +1272,28 @@ fn send_bytes_with_cors(
         let _ = headers.set(&"vary".to_string(), &[b"Origin".to_vec()]);
     }
     write_response(out, status, headers, body, is_head);
+}
+
+fn send_json_with_cookie(
+    out: ResponseOutparam,
+    status: u16,
+    cache_control: &str,
+    value: &Value,
+    is_head: bool,
+    set_cookie: Option<&str>,
+) {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let headers = Fields::new();
+    security_headers(
+        &headers,
+        "application/json; charset=utf-8",
+        cache_control,
+        bytes.len(),
+    );
+    if let Some(cookie) = set_cookie {
+        let _ = headers.set(&"set-cookie".to_string(), &[cookie.as_bytes().to_vec()]);
+    }
+    write_response(out, status, headers, &bytes, is_head);
 }
 
 fn send_json(
@@ -991,4 +1364,131 @@ fn write_response(
         }
     }
     let _ = OutgoingBody::finish(out_body, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dao013_rpc_subpath_blocks_percent_encoding_and_traversal() {
+        assert!(is_allowed_rpc_subpath("/status"));
+        assert!(is_allowed_rpc_subpath("/call"));
+        assert!(is_allowed_rpc_subpath("/sponsor/deadbeef"));
+        assert!(!is_allowed_rpc_subpath("/tx/%2e%2e/admin"));
+        assert!(!is_allowed_rpc_subpath("/status?foo=bar"));
+        assert!(!is_allowed_rpc_subpath("/status#frag"));
+        assert!(!is_allowed_rpc_subpath("/tx//admin"));
+        assert!(!is_allowed_rpc_subpath("/tx/../admin"));
+        assert!(!is_allowed_rpc_subpath("/admin/keys"));
+    }
+
+    #[test]
+    fn dao013_rpc_call_target_allowlist_and_gas_cap() {
+        let ok_dao = serde_json::to_vec(&json!({
+            "to": sponsor::DEFAULT_DAO_CONTRACT_4314,
+            "data": "0x02bd1509",
+            "gas_limit": 500_000
+        }))
+        .unwrap();
+        assert!(validate_rpc_call_body(4314, &ok_dao).is_ok());
+
+        let ok_vesting = serde_json::to_vec(&json!({
+            "to": MARANAIA_VESTING_CONTRACTS[0],
+            "data": "0x02bd1509",
+            "gas_limit": 500_000
+        }))
+        .unwrap();
+        assert!(validate_rpc_call_body(4314, &ok_vesting).is_ok());
+
+        // Mainnet 4134 genesis vesting contracts MUST also be allowlisted and match FIP-101 derivation
+        for (idx, addr) in MAINNET_VESTING_CONTRACTS.iter().enumerate() {
+            let role: u8 = if idx < 4 { (idx + 1) as u8 } else { 0 };
+            let mut h = Sha3_256::new();
+            h.update(b"fort:4134:fip101:vesting:v1:");
+            h.update([role]);
+            let expected: [u8; 32] = h.finalize().into();
+            assert_eq!(sponsor::decode_fort_address(addr).unwrap(), expected);
+
+            let ok_4134 = serde_json::to_vec(&json!({
+                "to": addr,
+                "data": "0x02bd1509",
+                "gas_limit": 500_000
+            }))
+            .unwrap();
+            assert!(validate_rpc_call_body(4134, &ok_4134).is_ok());
+        }
+
+        // Public RPC proxy MUST NEVER fall back to privileged FORT_RPC_API_KEY
+        assert_eq!(resolve_public_rpc_api_key_from(None), None);
+        assert_eq!(resolve_public_rpc_api_key_from(Some("  ".into())), None);
+        assert_eq!(
+            resolve_public_rpc_api_key_from(Some("pub_readonly_key".into())),
+            Some("pub_readonly_key".to_string())
+        );
+
+        // Arbitrary contract MUST be rejected with 403
+        let bad_target = serde_json::to_vec(&json!({
+            "to": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "data": "0x02bd1509",
+            "gas_limit": 500_000
+        }))
+        .unwrap();
+        assert_eq!(validate_rpc_call_body(4314, &bad_target).unwrap_err().0, 403);
+
+        // Excessive gas_limit MUST be rejected
+        let bad_gas = serde_json::to_vec(&json!({
+            "to": sponsor::DEFAULT_DAO_CONTRACT_4314,
+            "data": "0x02bd1509",
+            "gas_limit": 99_000_000
+        }))
+        .unwrap();
+        assert_eq!(validate_rpc_call_body(4314, &bad_gas).unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn dao006_client_ip_prefers_trusted_headers_and_ignores_spoofed_leftmost_xff() {
+        assert_eq!(
+            select_client_ip_from_headers(Some("203.0.113.5"), Some("198.51.100.2"), None, Some("1.2.3.4, 5.6.7.8")),
+            "203.0.113.5"
+        );
+        assert_eq!(
+            select_client_ip_from_headers(None, Some("198.51.100.2"), None, Some("1.2.3.4, 5.6.7.8")),
+            "198.51.100.2"
+        );
+        // When only XFF is present, rightmost proxy-appended IP is chosen, NOT spoofed leftmost!
+        assert_eq!(
+            select_client_ip_from_headers(None, None, None, Some("9.9.9.9, 198.51.100.99")),
+            "198.51.100.99"
+        );
+        assert_eq!(
+            select_client_ip_from_headers(Some("not-an-ip"), None, None, None),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn dao015_cookie_session_extraction_and_csrf_origin_check() {
+        let tok = "gc_0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            extract_cookie_token(&format!("other=1; grants_session={tok}; theme=dark")),
+            Some(tok.to_string())
+        );
+        assert_eq!(extract_cookie_token("grants_session=short"), None);
+        assert_eq!(extract_cookie_token("grants_session=gc_bad!chars01234567890123456789012345"), None);
+
+        assert!(is_allowed_csrf_origin_with_flag(Some("https://grants.fortitude.grexie.com"), None, false));
+        assert!(is_allowed_csrf_origin_with_flag(None, Some("https://grants.fortitude.grexie.com/proposals"), false));
+        assert!(!is_allowed_csrf_origin_with_flag(Some("https://evil.example"), None, false));
+        assert!(!is_allowed_csrf_origin_with_flag(Some("https://grants.fortitude.grexie.com.evil.com"), None, false));
+        assert!(!is_allowed_csrf_origin_with_flag(None, None, false));
+
+        // `[DAO-015]` Localhost MUST be rejected unless GRANTS_ALLOW_LOCALHOST_CSRF=1
+        assert!(!is_allowed_csrf_origin_with_flag(Some("http://localhost:5173"), None, false));
+        assert!(!is_allowed_csrf_origin_with_flag(Some("http://127.0.0.1:8080"), None, false));
+        assert!(is_allowed_csrf_origin_with_flag(Some("http://localhost:5173"), None, true));
+        assert!(is_allowed_csrf_origin_with_flag(Some("http://127.0.0.1:8080"), None, true));
+        assert!(!is_allowed_csrf_origin_with_flag(Some("http://localhost:5173.evil.com"), None, true));
+        assert!(!is_allowed_csrf_origin_with_flag(Some("http://localhost.evil.com"), None, true));
+    }
 }

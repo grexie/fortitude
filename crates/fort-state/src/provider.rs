@@ -21,6 +21,10 @@ use std::sync::{Arc, Mutex, RwLock};
 pub const MAX_RETAINED_NOTE_ROOTS: usize = 1024;
 /// Default depth-20 shielded note-tree leaf capacity before deterministic automatic epoch rollover (`[A07]`).
 pub const DEFAULT_NOTE_TREE_EPOCH_CAPACITY: u64 = 1u64 << 20;
+/// Protocol version at which `BlockHeader.state_root` commits `chain_meta_root` in addition to
+/// `accounts_root`, `note_root`, `nullifier_root`, `custody_root`, `custody_notes_root`, and
+/// `sponsor_root` (`STORAGE-002`).
+pub const STATE_ROOT_V2_PROTOCOL_VERSION: u32 = 15;
 /// Maximum finality certificates kept in hot RAM cache (SQLite retains full unbounded history `[A02]`, `[A07]`).
 const MAX_RAM_FINALITY_CERTS: usize = 256;
 /// Safe upper bound on SQLite query `LIMIT` clauses so `limit as i64` never wraps negative (`[VM-M01]`).
@@ -28,7 +32,7 @@ const MAX_QUERY_LIMIT: usize = 100_000;
 /// Binary storage header for compact `postcard`-encoded shielded notes (`FORTNT01`, backward-compatible with legacy JSON `TEXT`).
 const NOTE_STORAGE_BIN_MAGIC: &[u8; 8] = b"FORTNT01";
 
-fn encode_encrypted_note_storage(enc: &EncryptedNote) -> Result<Vec<u8>> {
+pub(crate) fn encode_encrypted_note_storage(enc: &EncryptedNote) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(NOTE_STORAGE_BIN_MAGIC.len() + enc.kem_ciphertext.len() + enc.ciphertext.len() + 64);
     out.extend_from_slice(NOTE_STORAGE_BIN_MAGIC);
     let bin = postcard::to_allocvec(enc)?;
@@ -36,7 +40,7 @@ fn encode_encrypted_note_storage(enc: &EncryptedNote) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_encrypted_note_sql_value(val: SqlValue) -> Result<EncryptedNote> {
+pub(crate) fn decode_encrypted_note_sql_value(val: SqlValue) -> Result<EncryptedNote> {
     match val {
         SqlValue::Blob(bytes) if bytes.starts_with(NOTE_STORAGE_BIN_MAGIC) => {
             postcard::from_bytes(&bytes[NOTE_STORAGE_BIN_MAGIC.len()..])
@@ -252,6 +256,205 @@ impl SupplyState {
         }
         sha3_256(&buf)
     }
+
+    /// Explicit `FIP-104` v3 `supply_root` binding `unspent_sponsor_budgets` (`MONETARY-008`, `DAO-001`)
+    /// and `testnet_genesis_liquid` (`MONETARY-011`) alongside all 15 canonical `SupplyState` counters.
+    pub fn supply_root_v3(&self, ext: &SupplyStateExt) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(15 + 17 * 16);
+        buf.extend_from_slice(b"fort:supply:v3:");
+        for v in [
+            self.genesis_initial_minted,
+            self.validator_rewards_emitted,
+            self.validator_pending_liabilities,
+            self.ecosystem_grants_emitted,
+            self.community_adoption_emitted,
+            self.grexie_treasury_emitted,
+            self.security_research_emitted,
+            self.sponsored_transactions_emitted,
+            self.total_base_fee_burned,
+            self.total_contract_burned,
+            self.total_contract_custody,
+            self.total_priority_tips_paid,
+            self.legacy_v5_frozen_public_tips,
+            self.total_emitted,
+            self.issued_net_of_burns,
+            ext.unspent_sponsor_budgets,
+            ext.testnet_genesis_liquid,
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        sha3_256(&buf)
+    }
+
+    /// Versioned `FIP-104` root preserving v1/v2 bit-for-bit when `ext` is zero and using v3
+    /// once `unspent_sponsor_budgets > 0 || testnet_genesis_liquid > 0`.
+    pub fn supply_root_with_ext(&self, ext: &SupplyStateExt) -> [u8; 32] {
+        if !ext.is_empty() {
+            self.supply_root_v3(ext)
+        } else {
+            self.supply_root()
+        }
+    }
+
+    /// Verifies `FIP-104` conservation invariants including `unspent_sponsor_budgets` (`MONETARY-008`,
+    /// `DAO-001`) and non-mainnet `testnet_genesis_liquid` (`MONETARY-006`, `MONETARY-011`).
+    pub fn verify_conservation_with_ext(
+        &self,
+        chain_id: u64,
+        ext: &SupplyStateExt,
+    ) -> Result<()> {
+        if chain_id == crate::treasury::MAINNET_CHAIN_ID {
+            ensure!(
+                ext.testnet_genesis_liquid == 0,
+                "MONETARY-006: mainnet (4134) must have testnet_genesis_liquid == 0"
+            );
+        }
+        let locked_l1 = self
+            .total_contract_custody
+            .checked_add(ext.unspent_sponsor_budgets)
+            .ok_or_else(|| anyhow::anyhow!("supply custody + unspent_sponsor_budgets overflow"))?;
+        let available_supply = self
+            .issued_net_of_burns
+            .checked_add(ext.testnet_genesis_liquid)
+            .ok_or_else(|| anyhow::anyhow!("supply issued_net_of_burns + testnet_genesis_liquid overflow"))?;
+        ensure!(
+            locked_l1 <= available_supply,
+            "FIP-104 conservation violated: total_contract_custody ({}) + unspent_sponsor_budgets ({}) = {} > issued_net_of_burns ({}) + testnet_genesis_liquid ({}) = {}",
+            self.total_contract_custody,
+            ext.unspent_sponsor_budgets,
+            locked_l1,
+            self.issued_net_of_burns,
+            ext.testnet_genesis_liquid,
+            available_supply
+        );
+        Ok(())
+    }
+}
+
+/// Extended `FIP-104` supply counters persisted alongside `ChainMeta` (`MONETARY-008`, `MONETARY-011`, `DAO-001`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupplyStateExt {
+    /// Total unspent native FORT currently held across all `FIP-103` `SponsorBudget` entries.
+    /// Automatically reconciled against `SUM(sponsor_budgets.remaining_budget)` on commit & import.
+    #[serde(default)]
+    pub unspent_sponsor_budgets: u128,
+    /// Non-mainnet (testnet/devnet) genesis faucet/bulk liquid supply (`MONETARY-011`),
+    /// strictly `0` on Mainnet (`Chain 4134`).
+    #[serde(default)]
+    pub testnet_genesis_liquid: u128,
+}
+
+impl SupplyStateExt {
+    pub fn is_empty(&self) -> bool {
+        self.unspent_sponsor_budgets == 0 && self.testnet_genesis_liquid == 0
+    }
+
+    pub fn commitment(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(20 + 32);
+        buf.extend_from_slice(b"fort:supply-ext:v1:");
+        buf.extend_from_slice(&self.unspent_sponsor_budgets.to_le_bytes());
+        buf.extend_from_slice(&self.testnet_genesis_liquid.to_le_bytes());
+        sha3_256(&buf)
+    }
+}
+
+/// Persisted weighted BFT committee seat (`CONSENSUS-001`, `CONSENSUS-009`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCommitteeSeat {
+    pub validator: Address,
+    pub operator_id: Address,
+    pub weight: u64,
+}
+
+/// Persisted epoch weighted BFT committee snapshot used across restarts & portable snapshots to
+/// enforce `FIP-109` `MAX_CHURN_SEATS` and unified weighted verification (`CONSENSUS-001`, `CONSENSUS-009`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCommitteeSnapshot {
+    pub epoch: u64,
+    pub total_weight: u64,
+    pub frozen_fallback: bool,
+    pub seats: Vec<PersistedCommitteeSeat>,
+}
+
+impl PersistedCommitteeSnapshot {
+    fn encode_into(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
+        buf.extend_from_slice(&self.total_weight.to_le_bytes());
+        buf.push(u8::from(self.frozen_fallback));
+        let mut sorted = self.seats.clone();
+        sorted.sort_by_key(|s| (s.validator, s.operator_id, s.weight));
+        buf.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+        for s in &sorted {
+            buf.extend_from_slice(s.validator.as_bytes());
+            buf.extend_from_slice(s.operator_id.as_bytes());
+            buf.extend_from_slice(&s.weight.to_le_bytes());
+        }
+    }
+}
+
+/// Consensus-critical extended `ChainMeta` state (`CONSENSUS-005`, `CONSENSUS-009`, `STORAGE-002`):
+/// persisted atomically in SQLite, carried in portable snapshots, and committed into `chain_meta_root`
+/// and `manifest_hash`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMetaExt {
+    /// Deterministic upgrade signaling voter map (`protocol_version -> (validator -> signaled_height)`),
+    /// ensuring snapshot-hydrated and stateless nodes compute exact identical activation heights (`CONSENSUS-005`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signaling_voters: BTreeMap<u32, BTreeMap<Address, u64>>,
+    /// Persisted previous epoch weighted committee used to enforce `FIP-109` `MAX_CHURN_SEATS` (`CONSENSUS-009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_committee: Option<PersistedCommitteeSnapshot>,
+    /// Persisted active epoch weighted committee snapshot (`CONSENSUS-001`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_committee: Option<PersistedCommitteeSnapshot>,
+}
+
+impl ChainMetaExt {
+    pub fn is_empty(&self) -> bool {
+        self.signaling_voters.is_empty()
+            && self.prev_committee.is_none()
+            && self.active_committee.is_none()
+    }
+
+    /// Canonical SHA3-256 commitment over `signaling_voters`, `prev_committee`, and `active_committee`.
+    pub fn commitment(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"fort:meta-ext:v1:");
+        buf.extend_from_slice(&(self.signaling_voters.len() as u32).to_le_bytes());
+        for (&ver, voters) in &self.signaling_voters {
+            buf.extend_from_slice(&ver.to_le_bytes());
+            buf.extend_from_slice(&(voters.len() as u32).to_le_bytes());
+            for (addr, &h) in voters {
+                buf.extend_from_slice(addr.as_bytes());
+                buf.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        match &self.prev_committee {
+            Some(c) => {
+                buf.push(1);
+                c.encode_into(&mut buf);
+            }
+            None => buf.push(0),
+        }
+        match &self.active_committee {
+            Some(c) => {
+                buf.push(1);
+                c.encode_into(&mut buf);
+            }
+            None => buf.push(0),
+        }
+        sha3_256(&buf)
+    }
+}
+
+/// Durable pending BFT equivocation evidence record persisted in SQLite across restarts (`CONSENSUS-011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEvidenceRecord {
+    #[serde(with = "fort_crypto::hex_serde::bytes32")]
+    pub evidence_id: [u8; 32],
+    pub height: u64,
+    pub offender: Address,
+    pub evidence_json: String,
 }
 
 /// Durable BFT validator lock state persisted & fsynced before transmitting consensus votes (`v0.6.0`, `FIP-109`).
@@ -343,6 +546,25 @@ fn validate_bft_lock_transition(prev: Option<&BftLockState>, next: &BftLockState
         }
     }
     Ok(())
+}
+
+/// Validates monotonic BFT lock-state transitions for a single height slot keyed by
+/// `(chain_id, validator, height)` so V14 Chained HotStuff pipelines can persist independent
+/// locks for `H`, `H+1`, `H+2` concurrently without cross-height regression (`CONSENSUS-003`).
+pub fn validate_bft_lock_for_height_transition(
+    prev: Option<&BftLockState>,
+    next: &BftLockState,
+) -> Result<()> {
+    let Some(p) = prev else {
+        return Ok(());
+    };
+    ensure!(
+        next.height == p.height,
+        "bft per-height lock mismatch: expected height {}, got {}",
+        p.height,
+        next.height
+    );
+    validate_bft_lock_transition(Some(p), next)
 }
 
 /// Progress ordering key for reconciling WAL vs SQLite `BftLockState` on startup (`[A-C03]`).
@@ -448,6 +670,242 @@ impl ChainMeta {
         }
         sha3_256(&buf)
     }
+
+    /// Canonical SHA3-256 commitment over consensus-critical `ChainMeta` execution parameters
+    /// (`STORAGE-002`): `active_protocol_version`, `min_base_fee`, `hotspot_base_fees`,
+    /// `activated_upgrades`, `note_tree_epoch`, `retained_epoch_note_roots`, `known_note_roots`,
+    /// `historical_epoch_digests`, `excluded_validators`, and `ChainMetaExt` (`signaling_voters`,
+    /// `prev_committee`, `active_committee`). Intentionally excludes `last_block_hash` and local
+    /// finality watermarks so `BlockHeader.state_root` has zero circularity with `BlockHeader::hash()`.
+    pub fn execution_params_commitment(
+        &self,
+        known_note_roots: &VecDeque<[u8; 32]>,
+        historical_epoch_digests: &BTreeMap<u64, ([u8; 32], [u8; 32])>,
+        ext: &ChainMetaExt,
+    ) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(256 + self.hotspot_base_fees.len() * 48);
+        buf.extend_from_slice(b"fort:chain-meta-root:v1:");
+        buf.extend_from_slice(&self.active_protocol_version.to_le_bytes());
+        buf.extend_from_slice(&self.min_base_fee.to_le_bytes());
+        buf.extend_from_slice(&(self.hotspot_base_fees.len() as u32).to_le_bytes());
+        for (addr, fee) in &self.hotspot_base_fees {
+            buf.extend_from_slice(addr.as_bytes());
+            buf.extend_from_slice(&fee.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.activated_upgrades.len() as u32).to_le_bytes());
+        for (ver, h) in &self.activated_upgrades {
+            buf.extend_from_slice(&ver.to_le_bytes());
+            buf.extend_from_slice(&h.to_le_bytes());
+        }
+        buf.extend_from_slice(&self.note_tree_epoch.to_le_bytes());
+        buf.extend_from_slice(&(self.retained_epoch_note_roots.len() as u32).to_le_bytes());
+        for r in &self.retained_epoch_note_roots {
+            buf.extend_from_slice(r);
+        }
+        buf.extend_from_slice(&(known_note_roots.len() as u32).to_le_bytes());
+        for r in known_note_roots {
+            buf.extend_from_slice(r);
+        }
+        buf.extend_from_slice(&(historical_epoch_digests.len() as u32).to_le_bytes());
+        for (&ep, &(root, digest)) in historical_epoch_digests {
+            buf.extend_from_slice(&ep.to_le_bytes());
+            buf.extend_from_slice(&root);
+            buf.extend_from_slice(&digest);
+        }
+        let mut sorted_excl = self.excluded_validators.clone();
+        sorted_excl.sort();
+        sorted_excl.dedup();
+        buf.extend_from_slice(&(sorted_excl.len() as u32).to_le_bytes());
+        for addr in &sorted_excl {
+            buf.extend_from_slice(addr.as_bytes());
+        }
+        if !ext.is_empty() {
+            buf.push(1);
+            buf.extend_from_slice(&ext.commitment());
+        } else {
+            buf.push(0);
+        }
+        sha3_256(&buf)
+    }
+}
+
+/// Deterministic cryptographic commitment over all `FIP-103` sponsorship tables
+/// (`sponsor_budgets`, `sponsor_used_nonces`, `sponsor_budget_epochs`, and `sponsor_meta`) (`STORAGE-002`).
+/// Returns `None` when all sponsorship tables are empty so V1–V10 empty-sponsor roots remain identical.
+pub fn compute_sponsor_commitment(
+    sponsor_budgets: &BTreeMap<[u8; 32], SponsorBudget>,
+    sponsor_used_nonces: &BTreeSet<([u8; 32], u64)>,
+    sponsor_budget_epochs: &BTreeMap<[u8; 32], u64>,
+    sponsor_meta: &BTreeMap<[u8; 32], SponsorBudgetMeta>,
+) -> Option<[u8; 32]> {
+    if sponsor_budgets.is_empty()
+        && sponsor_used_nonces.is_empty()
+        && sponsor_budget_epochs.is_empty()
+        && sponsor_meta.is_empty()
+    {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(
+        64 + sponsor_budgets.len() * 96
+            + sponsor_used_nonces.len() * 40
+            + sponsor_budget_epochs.len() * 40
+            + sponsor_meta.len() * 112,
+    );
+    buf.extend_from_slice(b"fort:fip103:sponsor-root:v1:");
+    buf.extend_from_slice(&(sponsor_budgets.len() as u32).to_le_bytes());
+    for b in sponsor_budgets.values() {
+        buf.extend_from_slice(&b.sponsor_id);
+        buf.extend_from_slice(&b.remaining_budget.to_le_bytes());
+        buf.extend_from_slice(&b.max_fee_per_tx.to_le_bytes());
+        buf.extend_from_slice(&b.max_spend_per_epoch.to_le_bytes());
+        buf.extend_from_slice(&b.epoch_spent.to_le_bytes());
+    }
+    buf.extend_from_slice(&(sponsor_used_nonces.len() as u32).to_le_bytes());
+    for (id, nonce) in sponsor_used_nonces {
+        buf.extend_from_slice(id);
+        buf.extend_from_slice(&nonce.to_le_bytes());
+    }
+    buf.extend_from_slice(&(sponsor_budget_epochs.len() as u32).to_le_bytes());
+    for (id, ep) in sponsor_budget_epochs {
+        buf.extend_from_slice(id);
+        buf.extend_from_slice(&ep.to_le_bytes());
+    }
+    if !sponsor_meta.is_empty() {
+        buf.extend_from_slice(b"fort:fip103:sponsor-meta:v1:");
+        buf.extend_from_slice(&(sponsor_meta.len() as u32).to_le_bytes());
+        for (id, m) in sponsor_meta {
+            buf.extend_from_slice(id);
+            m.encode_into(&mut buf);
+        }
+    }
+    Some(sha3_256(&buf))
+}
+
+/// Folds `sponsor_root` into `state_root` when any `FIP-103` sponsorship state exists (`STORAGE-002`).
+/// Identity function when `None` (preserving empty-sponsor historical roots verbatim).
+pub fn fold_sponsor_into_state_root(
+    state_root: [u8; 32],
+    sponsor_root: Option<[u8; 32]>,
+) -> [u8; 32] {
+    match sponsor_root {
+        None => state_root,
+        Some(sr) => {
+            let mut buf = Vec::with_capacity(22 + 64);
+            buf.extend_from_slice(b"fort:state:v4:sponsor:");
+            buf.extend_from_slice(&state_root);
+            buf.extend_from_slice(&sr);
+            sha3_256(&buf)
+        }
+    }
+}
+
+/// Folds `chain_meta_root` into `state_root` at protocol V15+ (`STATE_ROOT_V2_PROTOCOL_VERSION`)
+/// or whenever `ChainMetaExt` is active (`STORAGE-002`).
+pub fn fold_chain_meta_into_state_root(
+    state_root: [u8; 32],
+    chain_meta_root: Option<[u8; 32]>,
+) -> [u8; 32] {
+    match chain_meta_root {
+        None => state_root,
+        Some(mr) => {
+            let mut buf = Vec::with_capacity(19 + 64);
+            buf.extend_from_slice(b"fort:state:v5:meta:");
+            buf.extend_from_slice(&state_root);
+            buf.extend_from_slice(&mr);
+            sha3_256(&buf)
+        }
+    }
+}
+
+/// Extracts the `BlockHeader` JSON object from ANY persisted `blocks.block_json` encoding:
+/// plain JSON (`{"header": {...}}`), `FORTBK01:<hex>` binary postcard, `FORTBK02:<hex>` compact
+/// postcard, or `FORTBK03:<hex>` epoch/position-addressed compact postcard (`STORAGE-003`,
+/// `STORAGE-012`, `BENCH-004`), without requiring full note rehydration!
+pub fn extract_header_json_from_block_storage(raw: &str) -> Result<serde_json::Value> {
+    if let Some(hex_body) = raw.strip_prefix("FORTBK03:") {
+        let bytes = hex::decode(hex_body)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK03 hex payload: {e}"))?;
+        // CompactBlockStorageEnvelopeV3: `(note_tree_epoch: u64, note_positions: Vec<(u64, u64)>, header_json: Vec<u8>, ...)`
+        let ((_epoch, _positions, header_json), _rest): (
+            (u64, Vec<(u64, u64)>, Vec<u8>),
+            &[u8],
+        ) = postcard::take_from_bytes(&bytes)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK03 header postcard prefix: {e}"))?;
+        let val: serde_json::Value = serde_json::from_slice(&header_json)
+            .context("invalid BlockHeader JSON inside FORTBK03")?;
+        ensure!(
+            val.is_object() && (val.get("height").is_some() || val.get("parent_hash").is_some()),
+            "FORTBK03 header payload missing BlockHeader fields"
+        );
+        return Ok(val);
+    }
+    if let Some(hex_body) = raw.strip_prefix("FORTBK01:") {
+        let bytes = hex::decode(hex_body)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK01 hex payload: {e}"))?;
+        let (header_json, _rest): (Vec<u8>, &[u8]) = postcard::take_from_bytes(&bytes)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK01 header postcard prefix: {e}"))?;
+        let val: serde_json::Value = serde_json::from_slice(&header_json)
+            .context("invalid BlockHeader JSON inside FORTBK01")?;
+        return Ok(val);
+    }
+    if let Some(hex_body) = raw.strip_prefix("FORTBK02:") {
+        let bytes = hex::decode(hex_body)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK02 hex payload: {e}"))?;
+        // CompactBlockStorageEnvelope v1: `(first_note_leaf_index: u64, total_stripped_notes: u64, header_json: Vec<u8>, ...)`
+        if let Ok(((_first, _count, header_json), _rest)) =
+            postcard::take_from_bytes::<(u64, u64, Vec<u8>)>(&bytes)
+        {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&header_json) {
+                if val.is_object() && (val.get("height").is_some() || val.get("parent_hash").is_some())
+                {
+                    return Ok(val);
+                }
+            }
+        }
+        // CompactBlockStorageEnvelope v2 (epoch-tagged): `(note_tree_epoch: u64, first_note_leaf_index: u64, total_stripped_notes: u64, header_json: Vec<u8>, ...)`
+        if let Ok(((_epoch, _first, _count, header_json), _rest)) =
+            postcard::take_from_bytes::<(u64, u64, u64, Vec<u8>)>(&bytes)
+        {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&header_json) {
+                if val.is_object() && (val.get("height").is_some() || val.get("parent_hash").is_some())
+                {
+                    return Ok(val);
+                }
+            }
+        }
+        bail!("unable to decode BlockHeader JSON from FORTBK02 compact block");
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(raw).context("invalid raw block JSON")?;
+    if let Some(hdr) = val.get("header") {
+        Ok(hdr.clone())
+    } else {
+        Ok(val)
+    }
+}
+
+/// Extracts a non-zero 32-byte `parent_hash` from ANY persisted block format (plain JSON,
+/// `FORTBK01:`, or `FORTBK02:` — `STORAGE-012`).
+pub fn extract_parent_hash_from_block_storage(raw: &str) -> Option<[u8; 32]> {
+    let hdr = extract_header_json_from_block_storage(raw).ok()?;
+    let ph = hdr.get("parent_hash")?;
+    if let Some(arr) = ph.as_array() {
+        if arr.len() != 32 {
+            return None;
+        }
+        let mut parent = [0u8; 32];
+        for (i, item) in arr.iter().enumerate() {
+            parent[i] = u8::try_from(item.as_u64()?).ok()?;
+        }
+        return (parent != [0u8; 32]).then_some(parent);
+    }
+    if let Some(hex_s) = ph.as_str() {
+        let trimmed = hex_s.strip_prefix("0x").unwrap_or(hex_s);
+        let bytes = hex::decode(trimmed).ok()?;
+        let parent: [u8; 32] = bytes.try_into().ok()?;
+        return (parent != [0u8; 32]).then_some(parent);
+    }
+    None
 }
 
 /// Complete portable state snapshot exchanged during consensus quorum bootstrap (`[U-03]`, `[P0-04]`)
@@ -489,6 +947,15 @@ pub struct FullStateSnapshot {
     /// Authenticated `FIP-115` Mode B spent `CustodyNote` commitments (`v0.8.0`, Protocol V13+).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spent_custody_notes: Vec<[u8; 32]>,
+    /// Authenticated `FIP-103` / `DAO-001` extended sponsor metadata (`funder_contract`, `target_contract`, `expires_at_ms`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sponsor_meta: Vec<([u8; 32], SponsorBudgetMeta)>,
+    /// Authenticated extended `ChainMeta` consensus fields (`signaling_voters`, `prev_committee`, `active_committee`).
+    #[serde(default, skip_serializing_if = "ChainMetaExt::is_empty")]
+    pub chain_meta_ext: ChainMetaExt,
+    /// Authenticated extended `FIP-104` supply counters (`unspent_sponsor_budgets`, `testnet_genesis_liquid`).
+    #[serde(default, skip_serializing_if = "SupplyStateExt::is_empty")]
+    pub supply_ext: SupplyStateExt,
 }
 
 impl FullStateSnapshot {
@@ -609,13 +1076,31 @@ impl FullStateSnapshot {
                 buf.extend_from_slice(&mr);
             }
         }
+        if !self.sponsor_meta.is_empty() {
+            buf.extend_from_slice(b"fort:snap:sponsor-meta:v1:");
+            let mut sm = self.sponsor_meta.clone();
+            sm.sort_by_key(|(id, _)| *id);
+            buf.extend_from_slice(&(sm.len() as u32).to_le_bytes());
+            for (id, m) in &sm {
+                buf.extend_from_slice(id);
+                m.encode_into(&mut buf);
+            }
+        }
+        if !self.chain_meta_ext.is_empty() {
+            buf.extend_from_slice(b"fort:snap:meta-ext:v1:");
+            buf.extend_from_slice(&self.chain_meta_ext.commitment());
+        }
+        if !self.supply_ext.is_empty() {
+            buf.extend_from_slice(b"fort:snap:supply-ext:v1:");
+            buf.extend_from_slice(&self.supply_ext.commitment());
+        }
         sha3_256(&buf)
     }
 }
 
 /// Computes the immutable per-epoch cryptographic commitment over `(epoch, root, notes)` so
 /// manifest hashing stays `O(num_epochs)` instead of `O(total_historical_notes)` (`[C-H10]`).
-fn compute_archived_epoch_digest(
+pub(crate) fn compute_archived_epoch_digest(
     epoch: u64,
     root: &[u8; 32],
     notes: &[ShieldedNoteRecord],
@@ -661,7 +1146,7 @@ fn compute_archived_epoch_digest_from_packed(
 
 /// Streams a legacy archived epoch's notes directly from SQLite into `Sha3_256` without
 /// materializing a multi-GiB `Vec<ShieldedNoteRecord>` in RAM (`[CRIT-02]`).
-fn stream_sqlite_epoch_digest(conn: &Connection, epoch: u64, root: &[u8; 32]) -> Result<[u8; 32]> {
+pub(crate) fn stream_sqlite_epoch_digest(conn: &Connection, epoch: u64, root: &[u8; 32]) -> Result<[u8; 32]> {
     use sha3::{Digest, Sha3_256};
     let count: u64 = conn.query_row(
         "SELECT COUNT(*) FROM historical_epoch_notes WHERE epoch = ?1",
@@ -696,7 +1181,7 @@ fn stream_sqlite_epoch_digest(conn: &Connection, epoch: u64, root: &[u8; 32]) ->
     Ok(hasher.finalize().into())
 }
 
-fn hash_encrypted_note(enc: &EncryptedNote) -> [u8; 32] {
+pub(crate) fn hash_encrypted_note(enc: &EncryptedNote) -> [u8; 32] {
     let mut enc_buf = Vec::with_capacity(36 + enc.kem_ciphertext.len() + enc.ciphertext.len());
     enc_buf.extend_from_slice(&enc.ephemeral_tag);
     enc_buf.extend_from_slice(&(enc.kem_ciphertext.len() as u32).to_le_bytes());
@@ -717,6 +1202,157 @@ pub struct SponsorBudget {
     pub epoch_spent: u128,
 }
 
+/// Extended `FIP-103` / `DAO-001` / `MONETARY-008` metadata associated with a `SponsorBudget`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SponsorBudgetMeta {
+    /// Contract address (e.g., `FortitudeGrantsDAO`) that bridged Pool 4 funds into this budget
+    /// and is authorized to reclaim unspent FORT via `FORT103R` (`DAO-001`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funder_contract: Option<Address>,
+    /// Optional authenticated admin `caller_tag` (`MONETARY-008`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "fort_crypto::hex_serde::opt_bytes32"
+    )]
+    pub admin_tag: Option<[u8; 32]>,
+    /// Optional target contract scoping: when `Some(addr)`, this budget may ONLY sponsor calls to `addr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_contract: Option<Address>,
+    /// Optional expiry timestamp in milliseconds (`0` = no expiry). After `block_ms >= expires_at_ms`,
+    /// new sponsored txs are rejected and unspent funds can be reclaimed (`DAO-001`).
+    #[serde(default)]
+    pub expires_at_ms: u64,
+    /// `true` iff initialized via verified ML-DSA-65 Proof-of-Possession (`MONETARY-008`) or
+    /// contract custody bridge (`DAO-001`).
+    #[serde(default)]
+    pub pop_verified: bool,
+}
+
+impl SponsorBudgetMeta {
+    pub fn is_default(&self) -> bool {
+        self.funder_contract.is_none()
+            && self.admin_tag.is_none()
+            && self.target_contract.is_none()
+            && self.expires_at_ms == 0
+            && !self.pop_verified
+    }
+
+    /// Returns `true` iff this budget has a positive `expires_at_ms` and `block_ms >= expires_at_ms`.
+    pub fn is_expired(&self, block_ms: u64) -> bool {
+        self.expires_at_ms > 0 && block_ms >= self.expires_at_ms
+    }
+
+    /// Returns `true` iff this budget is permitted to sponsor a call targeting `contract`.
+    pub fn allows_target(&self, contract: &Address) -> bool {
+        self.target_contract.map_or(true, |scoped| scoped == *contract)
+    }
+
+    pub(crate) fn encode_into(&self, buf: &mut Vec<u8>) {
+        match self.funder_contract {
+            Some(a) => {
+                buf.push(1);
+                buf.extend_from_slice(a.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        match self.admin_tag {
+            Some(t) => {
+                buf.push(1);
+                buf.extend_from_slice(&t);
+            }
+            None => buf.push(0),
+        }
+        match self.target_contract {
+            Some(a) => {
+                buf.push(1);
+                buf.extend_from_slice(a.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&self.expires_at_ms.to_le_bytes());
+        buf.push(u8::from(self.pop_verified));
+    }
+}
+
+/// Complete `v0.8.7` `FIP-103` fee-sponsor record combining `SponsorBudget` with `SponsorBudgetMeta`
+/// (`DAO-001`, `MONETARY-008`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeeSponsorBudget {
+    pub sponsor_id: [u8; 32],
+    pub remaining_budget: u128,
+    pub max_fee_per_tx: u128,
+    pub max_spend_per_epoch: u128,
+    pub epoch_spent: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funder_contract: Option<Address>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "fort_crypto::hex_serde::opt_bytes32"
+    )]
+    pub admin_tag: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_contract: Option<Address>,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub pop_verified: bool,
+}
+
+impl FeeSponsorBudget {
+    pub fn from_parts(budget: SponsorBudget, meta: SponsorBudgetMeta) -> Self {
+        Self {
+            sponsor_id: budget.sponsor_id,
+            remaining_budget: budget.remaining_budget,
+            max_fee_per_tx: budget.max_fee_per_tx,
+            max_spend_per_epoch: budget.max_spend_per_epoch,
+            epoch_spent: budget.epoch_spent,
+            funder_contract: meta.funder_contract,
+            admin_tag: meta.admin_tag,
+            target_contract: meta.target_contract,
+            expires_at_ms: meta.expires_at_ms,
+            pop_verified: meta.pop_verified,
+        }
+    }
+
+    pub fn to_legacy_budget(&self) -> SponsorBudget {
+        SponsorBudget {
+            sponsor_id: self.sponsor_id,
+            remaining_budget: self.remaining_budget,
+            max_fee_per_tx: self.max_fee_per_tx,
+            max_spend_per_epoch: self.max_spend_per_epoch,
+            epoch_spent: self.epoch_spent,
+        }
+    }
+
+    pub fn to_meta(&self) -> SponsorBudgetMeta {
+        SponsorBudgetMeta {
+            funder_contract: self.funder_contract,
+            admin_tag: self.admin_tag,
+            target_contract: self.target_contract,
+            expires_at_ms: self.expires_at_ms,
+            pop_verified: self.pop_verified,
+        }
+    }
+
+    /// Returns `true` iff this budget has a positive `expires_at_ms` and `block_ms >= expires_at_ms`.
+    pub fn is_expired(&self, block_ms: u64) -> bool {
+        self.expires_at_ms > 0 && block_ms >= self.expires_at_ms
+    }
+
+    /// Returns `true` iff this budget is permitted to sponsor a call targeting `contract`.
+    pub fn allows_target(&self, contract: &Address) -> bool {
+        self.target_contract.map_or(true, |scoped| scoped == *contract)
+    }
+}
+
+impl From<SponsorBudget> for FeeSponsorBudget {
+    fn from(b: SponsorBudget) -> Self {
+        Self::from_parts(b, SponsorBudgetMeta::default())
+    }
+}
+
 /// Atomic changeset produced by a single transaction or block.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateWriteBatch {
@@ -732,6 +1368,9 @@ pub struct StateWriteBatch {
     /// Optional FIP-103 sponsor budget updates committed atomically with the block (`[A15]`).
     #[serde(default)]
     pub sponsor_updates: BTreeMap<[u8; 32], SponsorBudget>,
+    /// Optional FIP-103 / `DAO-001` extended sponsor metadata updates committed atomically.
+    #[serde(default)]
+    pub sponsor_meta_updates: BTreeMap<[u8; 32], Option<SponsorBudgetMeta>>,
     /// Newly consumed FIP-103 sponsor nonces `(sponsor_id, nonce)` committed atomically (`[A15]`).
     #[serde(default)]
     pub sponsor_nonces: Vec<([u8; 32], u64)>,
@@ -752,6 +1391,12 @@ pub struct StateWriteBatch {
     pub spent_custody_notes: Vec<[u8; 32]>,
     /// Optional updated durable chain metadata committed in the SAME atomic transaction (`[P0-03]`).
     pub meta: Option<ChainMeta>,
+    /// Optional updated extended `ChainMeta` consensus fields (`signaling_voters`, `prev_committee`).
+    #[serde(default)]
+    pub chain_meta_ext: Option<ChainMetaExt>,
+    /// Optional updated extended `FIP-104` supply counters (`unspent_sponsor_budgets`, `testnet_genesis_liquid`).
+    #[serde(default)]
+    pub supply_ext: Option<SupplyStateExt>,
     /// Optional serialized `(height, block_json, Vec<(tx_hash, receipt_json)>)` committed in the
     /// EXACT SAME atomic SQLite transaction as ledger state & `chain_meta` (`[P0-03]`).
     #[serde(default)]
@@ -784,6 +1429,9 @@ impl StateWriteBatch {
         for (id, b) in other.sponsor_updates {
             self.sponsor_updates.insert(id, b);
         }
+        for (id, m) in other.sponsor_meta_updates {
+            self.sponsor_meta_updates.insert(id, m);
+        }
         self.sponsor_nonces.extend(other.sponsor_nonces);
         for (id, ep) in other.sponsor_epoch_updates {
             self.sponsor_epoch_updates.insert(id, ep);
@@ -800,6 +1448,12 @@ impl StateWriteBatch {
         self.spent_custody_notes.extend(other.spent_custody_notes);
         if let Some(m) = other.meta {
             self.meta = Some(m);
+        }
+        if let Some(ext) = other.chain_meta_ext {
+            self.chain_meta_ext = Some(ext);
+        }
+        if let Some(sext) = other.supply_ext {
+            self.supply_ext = Some(sext);
         }
         if let Some(br) = other.block_record {
             self.block_record = Some(br);
@@ -826,12 +1480,67 @@ pub trait StateProvider: Send + Sync {
     fn get_storage(&self, contract: &Address, key: &[u8]) -> Result<Option<Vec<u8>>>;
     fn get_code(&self, code_hash: &[u8; 32]) -> Result<Option<Vec<u8>>>;
     fn has_nullifier(&self, nullifier: &[u8; 32]) -> Result<bool>;
+    /// Returns `true` iff shielded note `commitment` already exists in the active epoch or any archived
+    /// historical epoch (`MONETARY-005` duplicate commitment rejection).
+    fn has_note_commitment(&self, _commitment: &[u8; 32]) -> Result<bool> {
+        Ok(false)
+    }
     fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool>;
+    /// Returns `(fifo_note_roots_oldest_to_newest, retained_epoch_note_roots)` for exact speculative
+    /// FIFO eviction simulation in `ChainedStateOverlay` (`STORAGE-013`).
+    fn known_note_root_window(&self) -> Result<(Vec<[u8; 32]>, Vec<[u8; 32]>)> {
+        Ok((Vec::new(), Vec::new()))
+    }
+    /// Atomically reads `(active_note_tree_epoch, active_note_count)` under a single lock (`STORAGE-003`).
+    fn active_note_epoch_and_len(&self) -> Result<(u64, u64)> {
+        Ok((self.note_tree_epoch(), 0))
+    }
+    /// Returns ONLY the 32-byte shielded note commitments of the current active epoch in leaf order
+    /// (32 B/note instead of ~1.5 KiB/note for full `EncryptedNote` payloads — `STORAGE-011`).
+    fn active_note_commitments(&self) -> Result<Vec<[u8; 32]>> {
+        let (_, len) = self.active_note_epoch_and_len()?;
+        let notes = self.list_notes(0, len as usize)?;
+        Ok(notes.into_iter().map(|n| n.commitment).collect())
+    }
+    /// Fetches exact shielded notes at arbitrary `(epoch, leaf_indices)` for deterministic `FORTBK02`
+    /// rehydration across multi-wave blocks & epoch rollovers (`STORAGE-003`).
+    fn list_notes_by_epoch_and_indices(
+        &self,
+        epoch: u64,
+        indices: &[u64],
+    ) -> Result<Vec<ShieldedNoteRecord>> {
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let mut page = self.list_epoch_notes(epoch, idx, 1)?;
+            if let Some(rec) = page.pop() {
+                if rec.leaf_index == idx {
+                    out.push(rec);
+                }
+            }
+        }
+        Ok(out)
+    }
     fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>>;
     fn list_notes(&self, from_index: u64, limit: usize) -> Result<Vec<ShieldedNoteRecord>>;
     fn state_roots(&self) -> Result<StateRoots>;
     fn get_chain_meta(&self) -> Result<ChainMeta>;
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()>;
+    /// Loads persisted extended `ChainMeta` consensus fields (`signaling_voters`, `prev_committee`, `active_committee`).
+    fn get_chain_meta_ext(&self) -> Result<ChainMetaExt> {
+        Ok(ChainMetaExt::default())
+    }
+    /// Durably persists extended `ChainMeta` consensus fields (`CONSENSUS-005`, `CONSENSUS-009`).
+    fn commit_chain_meta_ext(&self, _ext: ChainMetaExt) -> Result<()> {
+        Ok(())
+    }
+    /// Loads persisted extended `FIP-104` supply counters (`unspent_sponsor_budgets`, `testnet_genesis_liquid`).
+    fn get_supply_ext(&self) -> Result<SupplyStateExt> {
+        Ok(SupplyStateExt::default())
+    }
+    /// Durably persists extended `FIP-104` supply counters (`MONETARY-008`, `MONETARY-011`).
+    fn commit_supply_ext(&self, _ext: SupplyStateExt) -> Result<()> {
+        Ok(())
+    }
     /// Computes the exact `StateRoots` that `batch` would produce WITHOUT mutating live RAM or SQLite (`[P0-03]`).
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots>;
     /// Computes `preview_batch_roots` AND caches the validated `nullifier_trie` + `note_root`
@@ -1061,6 +1770,84 @@ pub trait StateProvider: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    /// Loads durable per-height BFT lock state keyed by `(chain_id, validator, height)` (`CONSENSUS-003`).
+    fn load_bft_lock_state_for_height(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+        _height: u64,
+    ) -> Result<Option<BftLockState>> {
+        Ok(None)
+    }
+    /// Durably persists & fsyncs per-height BFT lock state keyed by `(chain_id, validator, lock.height)`
+    /// under the cross-host signer lease, enforcing same-height monotonicity without interfering with
+    /// concurrent pipelined heights (`CONSENSUS-003`, `Grok CONSENSUS-001`).
+    fn save_bft_lock_state_for_height(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+        _lock: &BftLockState,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Lists all persisted per-height `BftLockState` records for `(chain_id, validator)` (`CONSENSUS-003`).
+    fn list_bft_lock_states(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+    ) -> Result<BTreeMap<u64, BftLockState>> {
+        Ok(BTreeMap::new())
+    }
+    /// Prunes persisted per-height `BftLockState` records strictly below `min_keep_height`.
+    fn prune_bft_lock_states_below(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+        _min_keep_height: u64,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+    /// Atomically persists per-height `BftLockState` AND records the `(lock.height, round, "commit")`
+    /// BFT vote under the cross-host signer lease + WAL fsync WITHOUT burning a height-only checkpoint
+    /// watermark, fixing both `CONSENSUS-002` (multi-round unlock liveness) and `CONSENSUS-003`
+    /// (pipelined commit lock durability)!
+    fn record_bft_commit_vote_with_lock(
+        &self,
+        _chain_id: u64,
+        _validator: &Address,
+        _lock: &BftLockState,
+        _round: u32,
+        _block_hash: [u8; 32],
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Records a height-only finalized checkpoint watermark strictly upon `CommitQC` finalization
+    /// (never during multi-round `Commit` vote casting — `CONSENSUS-002`).
+    fn record_finalized_checkpoint(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        self.record_signed_checkpoint(chain_id, validator, height, block_hash)
+    }
+    /// Durably persists a pending equivocation evidence record across validator restarts (`CONSENSUS-011`).
+    fn persist_pending_evidence(&self, _record: PendingEvidenceRecord) -> Result<()> {
+        Ok(())
+    }
+    /// Lists all persisted pending equivocation evidence records ordered by `(height, evidence_id)` (`CONSENSUS-011`).
+    fn list_pending_evidence(&self) -> Result<Vec<PendingEvidenceRecord>> {
+        Ok(Vec::new())
+    }
+    /// Removes a pending equivocation evidence record once included on-chain (`CONSENSUS-011`).
+    fn remove_pending_evidence(&self, _evidence_id: &[u8; 32]) -> Result<bool> {
+        Ok(false)
+    }
+    /// Prunes expired pending equivocation evidence strictly below `min_height` (`CONSENSUS-011`).
+    fn prune_pending_evidence_below(&self, _min_height: u64) -> Result<usize> {
+        Ok(0)
+    }
     /// Computes the canonical `FullStateSnapshot` manifest hash directly in-place without cloning full state (`v0.6.0`).
     fn compute_manifest_hash(&self) -> Result<[u8; 32]> {
         let roots = self.state_roots()?;
@@ -1132,6 +1919,41 @@ pub trait StateProvider: Send + Sync {
     fn register_sponsor_budget(&self, _budget: SponsorBudget) -> Result<()> {
         bail!("sponsor budgets unsupported by this provider")
     }
+    /// Returns extended `DAO-001` / `MONETARY-008` metadata for `sponsor_id`, if any.
+    fn get_sponsor_budget_meta(&self, _sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudgetMeta>> {
+        Ok(None)
+    }
+    /// Returns the combined `FeeSponsorBudget` (`SponsorBudget` + `SponsorBudgetMeta`) for `sponsor_id`.
+    fn get_fee_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<FeeSponsorBudget>> {
+        let Some(budget) = self.get_sponsor_budget(sponsor_id)? else {
+            return Ok(None);
+        };
+        let meta = self
+            .get_sponsor_budget_meta(sponsor_id)?
+            .unwrap_or_default();
+        Ok(Some(FeeSponsorBudget::from_parts(budget, meta)))
+    }
+    /// Registers or updates a complete `FeeSponsorBudget` durably and reconciles `unspent_sponsor_budgets`.
+    fn register_fee_sponsor_budget(&self, _budget: FeeSponsorBudget) -> Result<()> {
+        bail!("fee sponsor budgets unsupported by this provider")
+    }
+    /// Returns exact total unspent FORT across all registered `FIP-103` `SponsorBudget`s (`MONETARY-008`).
+    fn total_unspent_sponsor_budgets(&self) -> Result<u128> {
+        Ok(self.get_supply_ext()?.unspent_sponsor_budgets)
+    }
+    /// Atomically reclaims unspent FORT from an expired or funder-revoked `FeeSponsorBudget` (`DAO-001`),
+    /// crediting `funder_contract`'s `FIP-115` custody balance (if present), zeroing `remaining_budget`,
+    /// reconciling `SupplyStateExt.unspent_sponsor_budgets`, and returning the reclaimed `u128` amount.
+    fn reclaim_sponsor_budget(
+        &self,
+        _sponsor_id: &[u8; 32],
+        _caller: &Address,
+        _target_contract: &Address,
+        _block_ms: u64,
+        _force_revoke: bool,
+    ) -> Result<u128> {
+        bail!("sponsor budget reclamation unsupported by this provider")
+    }
     /// Returns the host-owned `FIP-115` custody state for `contract`, if present (`v0.7.0`).
     fn get_custody_state(&self, _contract: &Address) -> Result<Option<ContractCustodyState>> {
         Ok(None)
@@ -1167,6 +1989,31 @@ pub trait StateProvider: Send + Sync {
         _key: &[u8],
     ) -> Result<Option<Vec<(bool, [u8; 32])>>> {
         Ok(None)
+    }
+    /// Returns a live bottom-up SMT inclusion proof for `nullifier` inside `nullifier_root`,
+    /// transparently loading paged SQLite SMT subtrees on demand (`STORAGE-014`).
+    fn prove_nullifier_smt(&self, _nullifier: &[u8; 32]) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        Ok(None)
+    }
+    /// Atomically exports `(FullStateSnapshot, StateRoots)` at a single consistent height (`STORAGE-009`).
+    fn export_snapshot_with_roots(&self) -> Result<(FullStateSnapshot, StateRoots)> {
+        let roots = self.state_roots()?;
+        let snap = self.export_snapshot()?;
+        Ok((snap, roots))
+    }
+    /// Cursor-streams nullifiers in ascending lexicographic order strictly after `after` without
+    /// materializing the full nullifier set in RAM (`STORAGE-005`).
+    fn stream_nullifiers_after(
+        &self,
+        _after: Option<[u8; 32]>,
+        _limit: usize,
+    ) -> Result<Vec<[u8; 32]>> {
+        Ok(Vec::new())
+    }
+    /// Lists lightweight `(epoch, root, leaf_count, epoch_digest)` summaries for all archived
+    /// historical epochs without loading their notes into RAM (`STORAGE-005`).
+    fn list_historical_epoch_summaries(&self) -> Result<Vec<(u64, [u8; 32], u64, [u8; 32])>> {
+        Ok(Vec::new())
     }
     /// Current versioned note-tree epoch (`[A07]`).
     fn note_tree_epoch(&self) -> u64 {
@@ -1212,6 +2059,19 @@ pub trait StateProvider: Send + Sync {
         expected_roots: StateRoots,
         expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots>;
+    /// Atomically hydrates live state from `snapshot` AND persists `last_bft_qc_statement_hash`
+    /// inside the SAME durable SQLite transaction & RAM swap (`STORAGE-010`), eliminating any
+    /// crash window between snapshot hydration and `parent_qc_hash` persistence.
+    fn import_snapshot_verified_with_qc_hash(
+        &self,
+        mut snapshot: FullStateSnapshot,
+        expected_roots: StateRoots,
+        expected_manifest_hash: Option<[u8; 32]>,
+        last_bft_qc_statement_hash: Option<[u8; 32]>,
+    ) -> Result<StateRoots> {
+        snapshot.meta.last_bft_qc_statement_hash = last_bft_qc_statement_hash;
+        self.import_snapshot_verified(snapshot, expected_roots, expected_manifest_hash)
+    }
     /// Earliest block height at which this provider has indexed historical account/storage/custody state.
     /// `Some(0)` on full genesis/archive nodes; `Some(H)` on snapshot-synced nodes; `None` if unsupported.
     fn earliest_historical_state_height(&self) -> Result<Option<u64>> {
@@ -1249,6 +2109,56 @@ pub trait StateProvider: Send + Sync {
     }
 }
 
+/// Atomically credits `amount` returned by `FORT103R` sponsor budget reclamation into `batch`
+/// for `target`: updates `Account.balance` AND (whenever `target` already holds `FIP-115` custody
+/// or is a deployed non-`FIP-101` contract) atomically updates `ContractCustodyState.custody_balance`
+/// so `Account.balance == custody_balance` invariant holds cleanly (`DAO-001`, `MONETARY-008`).
+pub fn credit_custody_reclaim_in_batch(
+    provider: &dyn StateProvider,
+    batch: &mut StateWriteBatch,
+    target: &Address,
+    amount: u128,
+) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let mut acct = match batch.accounts.get(target) {
+        Some(a) => a.clone(),
+        None => provider.get_account(target)?.unwrap_or_default(),
+    };
+    acct.balance = acct
+        .balance
+        .checked_add(amount)
+        .ok_or_else(|| anyhow::anyhow!("FORT103R account balance overflow"))?;
+    let existing_custody = match batch.custody_updates.get(target) {
+        Some(cs) => Some(cs.clone()),
+        None => provider.get_custody_state(target)?,
+    };
+    let is_fip115_contract = existing_custody.is_some()
+        || (acct.code_hash.is_some() && !crate::custody::is_fip101_vesting_contract(target));
+    if is_fip115_contract {
+        let mut cs = existing_custody.unwrap_or(ContractCustodyState {
+            custody_balance: acct.balance.saturating_sub(amount),
+            reserved_total: 0,
+            active_bucket_count: 0,
+        });
+        cs.custody_balance = cs
+            .custody_balance
+            .checked_add(amount)
+            .ok_or_else(|| anyhow::anyhow!("FORT103R custody_balance overflow"))?;
+        ensure!(
+            cs.custody_balance == acct.balance,
+            "FORT103R custody_balance ({}) != Account.balance ({}) for {}",
+            cs.custody_balance,
+            acct.balance,
+            target.to_bech32m()
+        );
+        batch.custody_updates.insert(*target, cs);
+    }
+    batch.accounts.insert(*target, acct);
+    Ok(())
+}
+
 /// Read-only `StateProvider` projection pinned to a specific historical block height `H`.
 /// Wraps any archive-capable `StateProvider` so `FortVm` + `BlockOverlay` can execute arbitrary
 /// read-only contract calls (`fort_call` / `POST /call`), cross-contract calls, and `FIP-115`
@@ -1281,8 +2191,20 @@ impl StateProvider for HistoricalStateView {
     fn has_nullifier(&self, nullifier: &[u8; 32]) -> Result<bool> {
         self.inner.has_nullifier(nullifier)
     }
+    fn has_note_commitment(&self, commitment: &[u8; 32]) -> Result<bool> {
+        self.inner.has_note_commitment(commitment)
+    }
     fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
         self.inner.is_known_note_root(root)
+    }
+    fn known_note_root_window(&self) -> Result<(Vec<[u8; 32]>, Vec<[u8; 32]>)> {
+        self.inner.known_note_root_window()
+    }
+    fn active_note_epoch_and_len(&self) -> Result<(u64, u64)> {
+        self.inner.active_note_epoch_and_len()
+    }
+    fn active_note_commitments(&self) -> Result<Vec<[u8; 32]>> {
+        self.inner.active_note_commitments()
     }
     fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>> {
         self.inner.note_merkle_path(leaf_index)
@@ -1297,6 +2219,12 @@ impl StateProvider for HistoricalStateView {
         let mut m = self.inner.get_chain_meta()?;
         m.height = self.height;
         Ok(m)
+    }
+    fn get_chain_meta_ext(&self) -> Result<ChainMetaExt> {
+        self.inner.get_chain_meta_ext()
+    }
+    fn get_supply_ext(&self) -> Result<SupplyStateExt> {
+        self.inner.get_supply_ext()
     }
     fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
         self.inner.get_custody_state_at(contract, self.height)
@@ -1320,6 +2248,9 @@ impl StateProvider for HistoricalStateView {
     }
     fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudget>> {
         self.inner.get_sponsor_budget(sponsor_id)
+    }
+    fn get_sponsor_budget_meta(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudgetMeta>> {
+        self.inner.get_sponsor_budget_meta(sponsor_id)
     }
     fn has_sponsor_nonce(&self, sponsor_id: &[u8; 32], nonce: u64) -> Result<bool> {
         self.inner.has_sponsor_nonce(sponsor_id, nonce)
@@ -1358,11 +2289,19 @@ pub struct ChainedStateOverlay {
     base: Arc<dyn StateProvider>,
     ancestors: Vec<(Arc<StateWriteBatch>, StateRoots)>,
     ancestor_nullifiers: std::collections::HashSet<[u8; 32]>,
+    ancestor_note_commitments: std::collections::HashSet<[u8; 32]>,
+    /// Exact simulated `MAX_RETAINED_NOTE_ROOTS` (1,024) FIFO window + rollover roots matching
+    /// sequential commit (`STORAGE-013`).
+    effective_note_root_fifo: VecDeque<[u8; 32]>,
+    effective_known_note_roots: std::collections::HashSet<[u8; 32]>,
+    effective_retained_epoch_roots: std::collections::HashSet<[u8; 32]>,
+    has_simulated_fifo: bool,
     ancestor_note_roots: std::collections::HashSet<[u8; 32]>,
     ancestor_accounts: std::collections::HashMap<Address, Account>,
     ancestor_storage: std::collections::HashMap<(Address, Vec<u8>), Option<Vec<u8>>>,
     ancestor_code: std::collections::HashMap<[u8; 32], Vec<u8>>,
     ancestor_sponsor_budgets: std::collections::HashMap<[u8; 32], SponsorBudget>,
+    ancestor_sponsor_meta: std::collections::HashMap<[u8; 32], Option<SponsorBudgetMeta>>,
     ancestor_sponsor_nonces: std::collections::HashSet<([u8; 32], u64)>,
     ancestor_sponsor_epochs: std::collections::HashMap<[u8; 32], u64>,
     ancestor_custody_states: std::collections::HashMap<Address, ContractCustodyState>,
@@ -1371,6 +2310,10 @@ pub struct ChainedStateOverlay {
     ancestor_spent_custody_notes: std::collections::HashSet<[u8; 32]>,
     top_roots: StateRoots,
     top_meta: ChainMeta,
+    top_meta_ext: ChainMetaExt,
+    top_supply_ext: SupplyStateExt,
+    effective_note_epoch: u64,
+    effective_note_len: u64,
 }
 
 impl ChainedStateOverlay {
@@ -1379,11 +2322,13 @@ impl ChainedStateOverlay {
         ancestors: Vec<(Arc<StateWriteBatch>, StateRoots)>,
     ) -> Result<Self> {
         let mut ancestor_nullifiers = std::collections::HashSet::new();
+        let mut ancestor_note_commitments = std::collections::HashSet::new();
         let mut ancestor_note_roots = std::collections::HashSet::new();
         let mut ancestor_accounts = std::collections::HashMap::new();
         let mut ancestor_storage = std::collections::HashMap::new();
         let mut ancestor_code = std::collections::HashMap::new();
         let mut ancestor_sponsor_budgets = std::collections::HashMap::new();
+        let mut ancestor_sponsor_meta = std::collections::HashMap::new();
         let mut ancestor_sponsor_nonces = std::collections::HashSet::new();
         let mut ancestor_sponsor_epochs = std::collections::HashMap::new();
         let mut ancestor_custody_states = std::collections::HashMap::new();
@@ -1391,10 +2336,85 @@ impl ChainedStateOverlay {
         let mut ancestor_custody_notes = std::collections::HashMap::new();
         let mut ancestor_spent_custody_notes = std::collections::HashSet::new();
 
+        // Simulate exact `MAX_RETAINED_NOTE_ROOTS` (1,024) FIFO eviction and deterministic epoch
+        // rollover roots across uncommitted ancestors (`STORAGE-013`).
+        let (base_fifo, base_retained) = base.known_note_root_window()?;
+        let has_simulated_fifo = !base_fifo.is_empty();
+        let mut effective_note_root_fifo: VecDeque<[u8; 32]> = VecDeque::with_capacity(MAX_RETAINED_NOTE_ROOTS);
+        let mut effective_known_note_roots: std::collections::HashSet<[u8; 32]> =
+            std::collections::HashSet::with_capacity(MAX_RETAINED_NOTE_ROOTS);
+        for r in base_fifo {
+            if effective_known_note_roots.insert(r) {
+                effective_note_root_fifo.push_back(r);
+                while effective_note_root_fifo.len() > MAX_RETAINED_NOTE_ROOTS {
+                    if let Some(ev) = effective_note_root_fifo.pop_front() {
+                        effective_known_note_roots.remove(&ev);
+                    }
+                }
+            }
+        }
+        let mut effective_retained_epoch_roots: std::collections::HashSet<[u8; 32]> =
+            base_retained.into_iter().collect();
+        let (mut effective_note_epoch, mut effective_note_len) = base.active_note_epoch_and_len()?;
+        let cap = base
+            .note_tree_epoch_capacity()
+            .clamp(1, 1u64 << NOTE_TREE_DEPTH);
+        let total_anc_notes: u64 = ancestors
+            .iter()
+            .map(|(b, _)| b.new_notes.len() as u64)
+            .sum();
+        let any_rollover = total_anc_notes > 0
+            && (effective_note_len.saturating_add(total_anc_notes) > cap || effective_note_len >= cap);
+        let mut rollover_sim_tree: Option<NoteCommitmentTree> = if any_rollover {
+            // `STORAGE-011`: fetch ONLY 32-byte commitments (<= 32 MiB for full 2^20 epoch)
+            // instead of cloning full `ShieldedNoteRecord` encrypted payloads (~1.57 GiB)!
+            let commitments = base.active_note_commitments()?;
+            Some(NoteCommitmentTree::from_leaves_fast(commitments))
+        } else {
+            None
+        };
+
+        let mut push_fifo = |r: [u8; 32]| {
+            if effective_known_note_roots.insert(r) {
+                effective_note_root_fifo.push_back(r);
+                while effective_note_root_fifo.len() > MAX_RETAINED_NOTE_ROOTS {
+                    if let Some(ev) = effective_note_root_fifo.pop_front() {
+                        effective_known_note_roots.remove(&ev);
+                    }
+                }
+            }
+        };
+
         for (batch, roots) in &ancestors {
             ancestor_note_roots.insert(roots.note_root);
+            if let Some(ref mut sim_tree) = rollover_sim_tree {
+                for (cm, _) in &batch.new_notes {
+                    if (sim_tree.len() as u64) >= cap {
+                        let archived_root = sim_tree.root();
+                        effective_retained_epoch_roots.insert(archived_root);
+                        push_fifo(archived_root);
+                        *sim_tree = NoteCommitmentTree::default();
+                        effective_note_epoch = effective_note_epoch.saturating_add(1);
+                        push_fifo(sim_tree.root());
+                    }
+                    sim_tree.append(*cm);
+                }
+                effective_note_len = sim_tree.len() as u64;
+                push_fifo(sim_tree.root());
+            } else {
+                effective_note_len = effective_note_len.saturating_add(batch.new_notes.len() as u64);
+                push_fifo(roots.note_root);
+            }
+            if let Some(ref m) = batch.meta {
+                for r in &m.retained_epoch_note_roots {
+                    effective_retained_epoch_roots.insert(*r);
+                }
+            }
             for nf in &batch.nullifiers {
                 ancestor_nullifiers.insert(*nf);
+            }
+            for (cm, _) in &batch.new_notes {
+                ancestor_note_commitments.insert(*cm);
             }
             for (addr, acct) in &batch.accounts {
                 ancestor_accounts.insert(*addr, acct.clone());
@@ -1407,6 +2427,9 @@ impl ChainedStateOverlay {
             }
             for (id, b) in &batch.sponsor_updates {
                 ancestor_sponsor_budgets.insert(*id, b.clone());
+            }
+            for (id, m) in &batch.sponsor_meta_updates {
+                ancestor_sponsor_meta.insert(*id, m.clone());
             }
             for &(id, n) in &batch.sponsor_nonces {
                 ancestor_sponsor_nonces.insert((id, n));
@@ -1432,21 +2455,45 @@ impl ChainedStateOverlay {
             .last()
             .map(|(_, r)| *r)
             .unwrap_or(base.state_roots()?);
-        let top_meta = ancestors
+        let mut top_meta = ancestors
             .iter()
             .rev()
             .find_map(|(b, _)| b.meta.clone())
             .unwrap_or(base.get_chain_meta()?);
+        if effective_note_epoch > top_meta.note_tree_epoch {
+            top_meta.note_tree_epoch = effective_note_epoch;
+        }
+        for r in &effective_retained_epoch_roots {
+            if !top_meta.retained_epoch_note_roots.contains(r) {
+                top_meta.retained_epoch_note_roots.push(*r);
+            }
+        }
+        let top_meta_ext = ancestors
+            .iter()
+            .rev()
+            .find_map(|(b, _)| b.chain_meta_ext.clone())
+            .unwrap_or(base.get_chain_meta_ext()?);
+        let top_supply_ext = ancestors
+            .iter()
+            .rev()
+            .find_map(|(b, _)| b.supply_ext.clone())
+            .unwrap_or(base.get_supply_ext()?);
 
         Ok(Self {
             base,
             ancestors,
             ancestor_nullifiers,
+            ancestor_note_commitments,
+            effective_note_root_fifo,
+            effective_known_note_roots,
+            effective_retained_epoch_roots,
+            has_simulated_fifo,
             ancestor_note_roots,
             ancestor_accounts,
             ancestor_storage,
             ancestor_code,
             ancestor_sponsor_budgets,
+            ancestor_sponsor_meta,
             ancestor_sponsor_nonces,
             ancestor_sponsor_epochs,
             ancestor_custody_states,
@@ -1455,6 +2502,10 @@ impl ChainedStateOverlay {
             ancestor_spent_custody_notes,
             top_roots,
             top_meta,
+            top_meta_ext,
+            top_supply_ext,
+            effective_note_epoch,
+            effective_note_len,
         })
     }
 
@@ -1491,11 +2542,32 @@ impl StateProvider for ChainedStateOverlay {
         }
         self.base.has_nullifier(nullifier)
     }
+    fn has_note_commitment(&self, commitment: &[u8; 32]) -> Result<bool> {
+        if self.ancestor_note_commitments.contains(commitment) {
+            return Ok(true);
+        }
+        self.base.has_note_commitment(commitment)
+    }
     fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
+        if self.has_simulated_fifo {
+            return Ok(self.effective_known_note_roots.contains(root)
+                || self.effective_retained_epoch_roots.contains(root));
+        }
         if self.ancestor_note_roots.contains(root) {
             return Ok(true);
         }
         self.base.is_known_note_root(root)
+    }
+    fn known_note_root_window(&self) -> Result<(Vec<[u8; 32]>, Vec<[u8; 32]>)> {
+        if self.has_simulated_fifo {
+            let mut retained: Vec<[u8; 32]> = self.effective_retained_epoch_roots.iter().copied().collect();
+            retained.sort();
+            return Ok((self.effective_note_root_fifo.iter().copied().collect(), retained));
+        }
+        self.base.known_note_root_window()
+    }
+    fn active_note_epoch_and_len(&self) -> Result<(u64, u64)> {
+        Ok((self.effective_note_epoch, self.effective_note_len))
     }
     fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>> {
         self.base.note_merkle_path(leaf_index)
@@ -1508,6 +2580,12 @@ impl StateProvider for ChainedStateOverlay {
     }
     fn get_chain_meta(&self) -> Result<ChainMeta> {
         Ok(self.top_meta.clone())
+    }
+    fn get_chain_meta_ext(&self) -> Result<ChainMetaExt> {
+        Ok(self.top_meta_ext.clone())
+    }
+    fn get_supply_ext(&self) -> Result<SupplyStateExt> {
+        Ok(self.top_supply_ext.clone())
     }
     fn commit_chain_meta(&self, _meta: ChainMeta) -> Result<()> {
         bail!("ChainedStateOverlay is strictly read-only")
@@ -1534,6 +2612,12 @@ impl StateProvider for ChainedStateOverlay {
             return Ok(Some(b.clone()));
         }
         self.base.get_sponsor_budget(sponsor_id)
+    }
+    fn get_sponsor_budget_meta(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudgetMeta>> {
+        if let Some(m) = self.ancestor_sponsor_meta.get(sponsor_id) {
+            return Ok(m.clone());
+        }
+        self.base.get_sponsor_budget_meta(sponsor_id)
     }
     fn has_sponsor_nonce(&self, sponsor_id: &[u8; 32], nonce: u64) -> Result<bool> {
         if self.ancestor_sponsor_nonces.contains(&(*sponsor_id, nonce)) {
@@ -1601,73 +2685,85 @@ impl StateProvider for ChainedStateOverlay {
     }
 }
 
-struct MemoryStateInner {
-    accounts: BTreeMap<Address, Account>,
-    storage: BTreeMap<Address, BTreeMap<Vec<u8>, Vec<u8>>>,
-    storage_tries: BTreeMap<Address, SparseMerkleTrie>,
-    accounts_trie: SparseMerkleTrie,
-    code: BTreeMap<[u8; 32], Vec<u8>>,
-    nullifiers: BTreeSet<[u8; 32]>,
+pub(crate) struct MemoryStateInner {
+    pub(crate) accounts: BTreeMap<Address, Account>,
+    pub(crate) storage: BTreeMap<Address, BTreeMap<Vec<u8>, Vec<u8>>>,
+    pub(crate) storage_tries: BTreeMap<Address, SparseMerkleTrie>,
+    pub(crate) accounts_trie: SparseMerkleTrie,
+    pub(crate) code: BTreeMap<[u8; 32], Vec<u8>>,
+    pub(crate) nullifiers: BTreeSet<[u8; 32]>,
     /// True on `SqliteStateProvider` when nullifiers & SMT subtrees are paged on disk (`[CRIT-01]`),
     /// keeping `self.nullifiers` empty so RAM stays strictly O(1).
-    paged_nullifiers: bool,
-    nullifier_trie: SparseMerkleTrie,
-    note_tree: NoteCommitmentTree,
-    notes: Vec<ShieldedNoteRecord>,
+    pub(crate) paged_nullifiers: bool,
+    pub(crate) nullifier_trie: SparseMerkleTrie,
+    pub(crate) note_tree: NoteCommitmentTree,
+    pub(crate) notes: Vec<ShieldedNoteRecord>,
+    /// Index of existing shielded note commitments for O(1) duplicate rejection (`MONETARY-005`).
+    pub(crate) note_commitments: HashSet<[u8; 32]>,
     /// Historical epoch notes archived during deterministic automatic rollover (RAM provider `[A07]`).
-    historical_epoch_notes: BTreeMap<u64, Vec<ShieldedNoteRecord>>,
+    pub(crate) historical_epoch_notes: BTreeMap<u64, Vec<ShieldedNoteRecord>>,
     /// Cached Merkle trees for archived RAM epochs for `O(depth)` witness recovery (`[A07]`).
-    historical_epoch_trees: BTreeMap<u64, NoteCommitmentTree>,
+    pub(crate) historical_epoch_trees: BTreeMap<u64, NoteCommitmentTree>,
     /// Precomputed immutable `(root, epoch_digest)` per archived epoch so `compute_manifest_hash`
     /// and `preview_batch_manifest_hash` run in `O(num_epochs)` without scanning SQLite (`[C-H10]`).
-    cached_historical_epoch_digests: BTreeMap<u64, ([u8; 32], [u8; 32])>,
+    pub(crate) cached_historical_epoch_digests: BTreeMap<u64, ([u8; 32], [u8; 32])>,
     /// Registered FIP-103 fee-sponsor budgets (`[A15]`).
-    sponsor_budgets: BTreeMap<[u8; 32], SponsorBudget>,
+    pub(crate) sponsor_budgets: BTreeMap<[u8; 32], SponsorBudget>,
+    /// Extended `DAO-001` / `MONETARY-008` metadata per `sponsor_id`.
+    pub(crate) sponsor_meta: BTreeMap<[u8; 32], SponsorBudgetMeta>,
     /// Consumed FIP-103 sponsor nonces `(sponsor_id, nonce)` (`[A15]`).
-    sponsor_used_nonces: BTreeSet<([u8; 32], u64)>,
+    pub(crate) sponsor_used_nonces: BTreeSet<([u8; 32], u64)>,
     /// Last persisted FIP-103 spending epoch watermark per `sponsor_id` (`[A15]`).
-    sponsor_budget_epochs: BTreeMap<[u8; 32], u64>,
+    pub(crate) sponsor_budget_epochs: BTreeMap<[u8; 32], u64>,
     /// Host-owned `FIP-115` per-contract custody records (`v0.7.0`).
-    custody_states: BTreeMap<Address, ContractCustodyState>,
+    pub(crate) custody_states: BTreeMap<Address, ContractCustodyState>,
     /// Host-owned `FIP-115` exclusive reservation buckets (`v0.7.0`).
-    custody_buckets: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
+    pub(crate) custody_buckets: BTreeMap<(Address, [u8; 32]), ReservedBucket>,
     /// Host-owned `FIP-115` Mode B live hidden-amount `CustodyNote`s (`v0.8.0`).
-    custody_notes: BTreeMap<(Address, [u8; 32]), CustodyNoteRecord>,
+    pub(crate) custody_notes: BTreeMap<(Address, [u8; 32]), CustodyNoteRecord>,
     /// Host-owned `FIP-115` Mode B spent `CustodyNote` commitments (`v0.8.0`).
-    spent_custody_notes: BTreeSet<[u8; 32]>,
+    pub(crate) spent_custody_notes: BTreeSet<[u8; 32]>,
     /// Deterministic note-tree capacity per epoch (`DEFAULT_NOTE_TREE_EPOCH_CAPACITY = 2^20`, `[A07]`).
-    note_tree_epoch_capacity: u64,
-    known_note_roots: BTreeSet<[u8; 32]>,
-    note_root_history: VecDeque<[u8; 32]>,
-    roots: StateRoots,
-    meta: ChainMeta,
-    finality_certs: BTreeMap<u64, String>,
+    pub(crate) note_tree_epoch_capacity: u64,
+    pub(crate) known_note_roots: BTreeSet<[u8; 32]>,
+    pub(crate) note_root_history: VecDeque<[u8; 32]>,
+    pub(crate) roots: StateRoots,
+    pub(crate) meta: ChainMeta,
+    /// Extended consensus-critical `ChainMeta` fields (`signaling_voters`, `prev_committee`, `active_committee`).
+    pub(crate) chain_meta_ext: ChainMetaExt,
+    /// Extended `FIP-104` supply counters (`unspent_sponsor_budgets`, `testnet_genesis_liquid`).
+    pub(crate) supply_ext: SupplyStateExt,
+    pub(crate) finality_certs: BTreeMap<u64, String>,
     /// Local validator signing watermarks keyed by `(chain_id, validator_addr)` -> `(height -> block_hash)`.
     /// Stored strictly independently of imported ledger snapshots so `import_snapshot_verified` NEVER erases
     /// a validator's local signing history (`[P0-02]`).
-    local_signer_watermarks: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+    pub(crate) local_signer_watermarks: BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
     /// Monotonic compacted signer watermark floor per `(chain_id, validator)` (`[STATE-02]`).
     /// Signing any height `<= floor_height` is refused unless matching a retained watermark entry.
-    signer_watermark_floors: BTreeMap<(u64, Address), u64>,
+    pub(crate) signer_watermark_floors: BTreeMap<(u64, Address), u64>,
     /// Durable first-startup identity sentinels distinguishing fresh genesis from wiped WAL (`[A01]`).
-    initialized_signers: BTreeSet<(u64, Address)>,
+    pub(crate) initialized_signers: BTreeSet<(u64, Address)>,
     /// Durable BFT vote watermarks keyed by `(chain_id, validator)` -> `(height, round, vote_type) -> block_hash` (`v0.6.0`).
     #[allow(clippy::type_complexity)]
-    local_bft_votes: BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>>,
-    /// Durable BFT validator lock states keyed by `(chain_id, validator)` (`v0.6.0`).
-    local_bft_locks: BTreeMap<(u64, Address), BftLockState>,
+    pub(crate) local_bft_votes: BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>>,
+    /// Durable legacy single-slot BFT validator lock states keyed by `(chain_id, validator)` (`v0.6.0`).
+    pub(crate) local_bft_locks: BTreeMap<(u64, Address), BftLockState>,
+    /// Durable per-height BFT validator lock states keyed by `(chain_id, validator)` -> `(height -> BftLockState)` (`CONSENSUS-003`).
+    pub(crate) local_bft_locks_by_height: BTreeMap<(u64, Address), BTreeMap<u64, BftLockState>>,
+    /// Durable pending equivocation evidence pool persisted across restarts (`CONSENSUS-011`).
+    pub(crate) pending_evidence: BTreeMap<[u8; 32], PendingEvidenceRecord>,
     /// Lazy self-synchronizing cache of `(note_tree_epoch, notes_len, serialized_72B_records)` so
     /// `compute_manifest_hash_in_place` and `preview_batch_manifest_hash_in_place` never re-hash
     /// 250,000+ immutable `EncryptedNote`s on every block proposal/validation!
-    cached_notes_manifest: Arc<Mutex<(u64, usize, Vec<u8>)>>,
+    pub(crate) cached_notes_manifest: Arc<Mutex<(u64, usize, Vec<u8>)>>,
     /// Earliest block height at which historical account/storage/custody queries are available.
-    earliest_historical_state_height: u64,
+    pub(crate) earliest_historical_state_height: u64,
     /// Height-versioned history maps (populated in RAM `MemoryStateProvider`; `SqliteStateProvider`
     /// keeps these empty and queries indexed SQLite `*_history` tables directly!).
-    account_history: BTreeMap<Address, BTreeMap<u64, Option<Account>>>,
-    storage_history: BTreeMap<(Address, Vec<u8>), BTreeMap<u64, Option<Vec<u8>>>>,
-    custody_history: BTreeMap<Address, BTreeMap<u64, ContractCustodyState>>,
-    custody_bucket_history: BTreeMap<(Address, [u8; 32]), BTreeMap<u64, ReservedBucket>>,
+    pub(crate) account_history: BTreeMap<Address, BTreeMap<u64, Option<Account>>>,
+    pub(crate) storage_history: BTreeMap<(Address, Vec<u8>), BTreeMap<u64, Option<Vec<u8>>>>,
+    pub(crate) custody_history: BTreeMap<Address, BTreeMap<u64, ContractCustodyState>>,
+    pub(crate) custody_bucket_history: BTreeMap<(Address, [u8; 32]), BTreeMap<u64, ReservedBucket>>,
 }
 
 impl Default for MemoryStateInner {
@@ -1683,10 +2779,12 @@ impl Default for MemoryStateInner {
             nullifier_trie: SparseMerkleTrie::default(),
             note_tree: NoteCommitmentTree::default(),
             notes: Vec::new(),
+            note_commitments: HashSet::new(),
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
             cached_historical_epoch_digests: BTreeMap::new(),
             sponsor_budgets: BTreeMap::new(),
+            sponsor_meta: BTreeMap::new(),
             sponsor_used_nonces: BTreeSet::new(),
             sponsor_budget_epochs: BTreeMap::new(),
             custody_states: BTreeMap::new(),
@@ -1698,12 +2796,16 @@ impl Default for MemoryStateInner {
             note_root_history: VecDeque::new(),
             roots: StateRoots::default(),
             meta: ChainMeta::default(),
+            chain_meta_ext: ChainMetaExt::default(),
+            supply_ext: SupplyStateExt::default(),
             finality_certs: BTreeMap::new(),
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
             local_bft_votes: BTreeMap::new(),
             local_bft_locks: BTreeMap::new(),
+            local_bft_locks_by_height: BTreeMap::new(),
+            pending_evidence: BTreeMap::new(),
             cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
             earliest_historical_state_height: 0,
             account_history: BTreeMap::new(),
@@ -1738,7 +2840,132 @@ struct AppliedBatchOutput {
 }
 
 impl MemoryStateInner {
-    fn to_full_snapshot(&self) -> FullStateSnapshot {
+    fn reconcile_unspent_sponsor_budgets(&mut self) -> Result<()> {
+        let mut total = 0u128;
+        for b in self.sponsor_budgets.values() {
+            total = total
+                .checked_add(b.remaining_budget)
+                .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))?;
+        }
+        self.supply_ext.unspent_sponsor_budgets = total;
+        Ok(())
+    }
+
+    /// Computes canonical `state_root` folding custody, Mode B custody notes, `FIP-103` `sponsor_root`,
+    /// and (at `active_protocol_version >= STATE_ROOT_V2_PROTOCOL_VERSION` or when `chain_meta_ext`
+    /// is populated) `chain_meta_root` (`STORAGE-002`).
+    pub(crate) fn compute_current_state_root(
+        &self,
+        accounts_root: &[u8; 32],
+        note_root: &[u8; 32],
+        nullifier_root: &[u8; 32],
+    ) -> [u8; 32] {
+        let base = compute_unified_state_root(accounts_root, note_root, nullifier_root);
+        let r = fold_custody_into_state_root(
+            base,
+            compute_custody_commitment(&self.custody_states, &self.custody_buckets),
+        );
+        let r = fold_custody_notes_into_state_root(
+            r,
+            compute_custody_notes_commitment(&self.custody_notes, &self.spent_custody_notes),
+        );
+        let r = fold_sponsor_into_state_root(
+            r,
+            compute_sponsor_commitment(
+                &self.sponsor_budgets,
+                &self.sponsor_used_nonces,
+                &self.sponsor_budget_epochs,
+                &self.sponsor_meta,
+            ),
+        );
+        let chain_meta_root = if self.meta.active_protocol_version >= STATE_ROOT_V2_PROTOCOL_VERSION
+            || !self.chain_meta_ext.is_empty()
+        {
+            Some(self.meta.execution_params_commitment(
+                &self.note_root_history,
+                &self.cached_historical_epoch_digests,
+                &self.chain_meta_ext,
+            ))
+        } else {
+            None
+        };
+        fold_chain_meta_into_state_root(r, chain_meta_root)
+    }
+
+    fn recompute_state_root_in_place(&mut self) {
+        self.roots.state_root = self.compute_current_state_root(
+            &self.roots.accounts_root,
+            &self.roots.note_root,
+            &self.roots.nullifier_root,
+        );
+    }
+
+    /// Builds a lightweight `FullStateSnapshot` shell with `notes`, `nullifiers`, and
+    /// `historical_epochs` intentionally EMPTY so `FORTSS02` streaming export NEVER inlines
+    /// multi-GiB note/nullifier/epoch vectors into `meta_json` (`STORAGE-005`).
+    pub(crate) fn to_full_snapshot_shell(&self) -> FullStateSnapshot {
+        let accounts = self
+            .accounts
+            .iter()
+            .map(|(a, acct)| (*a, acct.clone()))
+            .collect();
+        let mut storage = Vec::new();
+        for (addr, kv) in &self.storage {
+            for (k, v) in kv {
+                storage.push((*addr, k.clone(), v.clone()));
+            }
+        }
+        let code = self.code.iter().map(|(h, b)| (*h, b.clone())).collect();
+        let known_note_roots = self.note_root_history.iter().copied().collect();
+        let sponsor_budgets: Vec<SponsorBudget> = self.sponsor_budgets.values().cloned().collect();
+        let sponsor_used_nonces: Vec<([u8; 32], u64)> =
+            self.sponsor_used_nonces.iter().copied().collect();
+        let sponsor_budget_epochs: Vec<([u8; 32], u64)> = self
+            .sponsor_budget_epochs
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        let custody_states: Vec<(Address, ContractCustodyState)> = self
+            .custody_states
+            .iter()
+            .map(|(a, cs)| (*a, cs.clone()))
+            .collect();
+        let custody_buckets: Vec<(Address, ReservedBucket)> = self
+            .custody_buckets
+            .iter()
+            .map(|((a, _), b)| (*a, b.clone()))
+            .collect();
+        let custody_notes: Vec<CustodyNoteRecord> = self.custody_notes.values().cloned().collect();
+        let spent_custody_notes: Vec<[u8; 32]> = self.spent_custody_notes.iter().copied().collect();
+        let sponsor_meta: Vec<([u8; 32], SponsorBudgetMeta)> = self
+            .sponsor_meta
+            .iter()
+            .filter(|(_, m)| !m.is_default())
+            .map(|(id, m)| (*id, m.clone()))
+            .collect();
+        FullStateSnapshot {
+            accounts,
+            storage,
+            code,
+            nullifiers: Vec::new(),
+            notes: Vec::new(),
+            known_note_roots,
+            meta: self.meta.clone(),
+            sponsor_budgets,
+            sponsor_used_nonces,
+            sponsor_budget_epochs,
+            historical_epochs: Vec::new(),
+            custody_states,
+            custody_buckets,
+            custody_notes,
+            spent_custody_notes,
+            sponsor_meta,
+            chain_meta_ext: self.chain_meta_ext.clone(),
+            supply_ext: self.supply_ext.clone(),
+        }
+    }
+
+    pub(crate) fn to_full_snapshot(&self) -> FullStateSnapshot {
         let accounts = self
             .accounts
             .iter()
@@ -1792,6 +3019,12 @@ impl MemoryStateInner {
             .collect();
         let custody_notes: Vec<CustodyNoteRecord> = self.custody_notes.values().cloned().collect();
         let spent_custody_notes: Vec<[u8; 32]> = self.spent_custody_notes.iter().copied().collect();
+        let sponsor_meta: Vec<([u8; 32], SponsorBudgetMeta)> = self
+            .sponsor_meta
+            .iter()
+            .filter(|(_, m)| !m.is_default())
+            .map(|(id, m)| (*id, m.clone()))
+            .collect();
         FullStateSnapshot {
             accounts,
             storage,
@@ -1808,6 +3041,9 @@ impl MemoryStateInner {
             custody_buckets,
             custody_notes,
             spent_custody_notes,
+            sponsor_meta,
+            chain_meta_ext: self.chain_meta_ext.clone(),
+            supply_ext: self.supply_ext.clone(),
         }
     }
 
@@ -1837,7 +3073,7 @@ impl MemoryStateInner {
 
     /// Computes the exact same `b"fort:snap:manifest:v2:"` digest as `FullStateSnapshot::compute_manifest_hash`
     /// directly in-place using incremental `cached_notes_manifest` + streaming SHA3-256 (`[C-H10]`).
-    fn compute_manifest_hash_in_place(&self) -> [u8; 32] {
+    pub(crate) fn compute_manifest_hash_in_place(&self) -> [u8; 32] {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
         hasher.update(b"fort:snap:manifest:v2:");
@@ -1909,6 +3145,27 @@ impl MemoryStateInner {
         {
             buf.extend_from_slice(b"fort:snap:modeb:v1:");
             buf.extend_from_slice(&mr);
+        }
+        let non_default_meta: Vec<(&[u8; 32], &SponsorBudgetMeta)> = self
+            .sponsor_meta
+            .iter()
+            .filter(|(_, m)| !m.is_default())
+            .collect();
+        if !non_default_meta.is_empty() {
+            buf.extend_from_slice(b"fort:snap:sponsor-meta:v1:");
+            buf.extend_from_slice(&(non_default_meta.len() as u32).to_le_bytes());
+            for (id, m) in non_default_meta {
+                buf.extend_from_slice(id);
+                m.encode_into(&mut buf);
+            }
+        }
+        if !self.chain_meta_ext.is_empty() {
+            buf.extend_from_slice(b"fort:snap:meta-ext:v1:");
+            buf.extend_from_slice(&self.chain_meta_ext.commitment());
+        }
+        if !self.supply_ext.is_empty() {
+            buf.extend_from_slice(b"fort:snap:supply-ext:v1:");
+            buf.extend_from_slice(&self.supply_ext.commitment());
         }
         hasher.update(&buf);
         hasher.finalize().into()
@@ -2217,11 +3474,79 @@ impl MemoryStateInner {
                 buf.extend_from_slice(&mr);
             }
         }
+        let has_sponsor_meta = !self.sponsor_meta.is_empty()
+            || ancestors.iter().any(|(b, _)| !b.sponsor_meta_updates.is_empty())
+            || !batch.sponsor_meta_updates.is_empty();
+        if has_sponsor_meta {
+            let mut sm = self.sponsor_meta.clone();
+            for b in ancestors.iter().map(|(b, _)| *b).chain(std::iter::once(batch)) {
+                for (id, m_opt) in &b.sponsor_meta_updates {
+                    match m_opt {
+                        Some(m) if !m.is_default() => {
+                            sm.insert(*id, m.clone());
+                        }
+                        _ => {
+                            sm.remove(id);
+                        }
+                    }
+                }
+            }
+            let non_default: Vec<(&[u8; 32], &SponsorBudgetMeta)> =
+                sm.iter().filter(|(_, m)| !m.is_default()).collect();
+            if !non_default.is_empty() {
+                buf.extend_from_slice(b"fort:snap:sponsor-meta:v1:");
+                buf.extend_from_slice(&(non_default.len() as u32).to_le_bytes());
+                for (id, m) in non_default {
+                    buf.extend_from_slice(id);
+                    m.encode_into(&mut buf);
+                }
+            }
+        }
+        let sim_meta_ext = batch
+            .chain_meta_ext
+            .clone()
+            .or_else(|| {
+                ancestors
+                    .iter()
+                    .rev()
+                    .find_map(|(b, _)| b.chain_meta_ext.clone())
+            })
+            .unwrap_or_else(|| self.chain_meta_ext.clone());
+        if !sim_meta_ext.is_empty() {
+            buf.extend_from_slice(b"fort:snap:meta-ext:v1:");
+            buf.extend_from_slice(&sim_meta_ext.commitment());
+        }
+        let mut sim_supply_ext = batch
+            .supply_ext
+            .clone()
+            .or_else(|| {
+                ancestors
+                    .iter()
+                    .rev()
+                    .find_map(|(b, _)| b.supply_ext.clone())
+            })
+            .unwrap_or_else(|| self.supply_ext.clone());
+        // Always reconcile `unspent_sponsor_budgets` against post-batch sponsor budgets!
+        if has_sponsors {
+            let mut sb_tot = self.sponsor_budgets.clone();
+            for b in ancestors.iter().map(|(b, _)| *b).chain(std::iter::once(batch)) {
+                for (id, bud) in &b.sponsor_updates {
+                    sb_tot.insert(*id, bud.clone());
+                }
+            }
+            sim_supply_ext.unspent_sponsor_budgets = sb_tot
+                .values()
+                .fold(0u128, |acc, b| acc.saturating_add(b.remaining_budget));
+        }
+        if !sim_supply_ext.is_empty() {
+            buf.extend_from_slice(b"fort:snap:supply-ext:v1:");
+            buf.extend_from_slice(&sim_supply_ext.commitment());
+        }
         hasher.update(&buf);
         hasher.finalize().into()
     }
 
-    fn record_note_root(&mut self, root: [u8; 32]) {
+    pub(crate) fn record_note_root(&mut self, root: [u8; 32]) {
         if self.known_note_roots.insert(root) {
             self.note_root_history.push_back(root);
             while self.note_root_history.len() > MAX_RETAINED_NOTE_ROOTS {
@@ -2239,10 +3564,30 @@ impl MemoryStateInner {
         retain_historical_in_ram: bool,
         base_note_tree: Option<&NoteCommitmentTree>,
         base_nullifiers: Option<&BTreeSet<[u8; 32]>>,
+        base_note_commitments: Option<&HashSet<[u8; 32]>>,
         build_note_records: bool,
         smt_loader: Option<&dyn SmtPageLoader>,
         sql_rollover_packed_prefix: Option<&[u8]>,
     ) -> Result<AppliedBatchOutput> {
+        // `MONETARY-005`: reject duplicate shielded note commitments within the batch or colliding
+        // with already-committed notes before mutating any state!
+        if !batch.new_notes.is_empty() {
+            let mut batch_seen_cms = HashSet::with_capacity(batch.new_notes.len());
+            for (cm, _) in &batch.new_notes {
+                ensure!(
+                    batch_seen_cms.insert(*cm),
+                    "MONETARY-005: duplicate shielded note commitment 0x{} within batch",
+                    hex::encode(cm)
+                );
+                ensure!(
+                    !self.note_commitments.contains(cm)
+                        && !base_note_commitments.is_some_and(|b| b.contains(cm)),
+                    "MONETARY-005: duplicate shielded note commitment 0x{} already exists in ledger",
+                    hex::encode(cm)
+                );
+            }
+        }
+
         let mut dirty_accounts: BTreeSet<Address> = BTreeSet::new();
 
         for (addr, acct) in &batch.accounts {
@@ -2319,12 +3664,29 @@ impl MemoryStateInner {
         for (id, b) in &batch.sponsor_updates {
             self.sponsor_budgets.insert(*id, b.clone());
         }
+        for (id, m_opt) in &batch.sponsor_meta_updates {
+            match m_opt {
+                Some(m) if !m.is_default() => {
+                    self.sponsor_meta.insert(*id, m.clone());
+                }
+                _ => {
+                    self.sponsor_meta.remove(id);
+                }
+            }
+        }
         for &(id, nonce) in &batch.sponsor_nonces {
             self.sponsor_used_nonces.insert((id, nonce));
         }
         for (id, ep) in &batch.sponsor_epoch_updates {
             self.sponsor_budget_epochs.insert(*id, *ep);
         }
+        if let Some(ref ext) = batch.chain_meta_ext {
+            self.chain_meta_ext = ext.clone();
+        }
+        if let Some(ref sext) = batch.supply_ext {
+            self.supply_ext = sext.clone();
+        }
+        self.reconcile_unspent_sponsor_budgets()?;
         for (addr, cs) in &batch.custody_updates {
             self.custody_states.insert(*addr, cs.clone());
         }
@@ -2347,6 +3709,9 @@ impl MemoryStateInner {
         let mut rollovers: Vec<ArchivedEpochRollover> = Vec::new();
         let mut appended_active_notes: Vec<ShieldedNoteRecord> = Vec::new();
         let note_root = if let Some(base_tree) = base_note_tree {
+            for (cm, _) in &batch.new_notes {
+                self.note_commitments.insert(*cm);
+            }
             if build_note_records {
                 let start_leaf = base_tree.len() as u64;
                 appended_active_notes.reserve(batch.new_notes.len());
@@ -2383,6 +3748,7 @@ impl MemoryStateInner {
                 self.notes.reserve(batch.new_notes.len());
                 appended_active_notes.reserve(batch.new_notes.len());
                 for (offset, (cm, enc)) in batch.new_notes.iter().enumerate() {
+                    self.note_commitments.insert(*cm);
                     let rec = ShieldedNoteRecord {
                         leaf_index: start_leaf + offset as u64,
                         commitment: *cm,
@@ -2451,6 +3817,7 @@ impl MemoryStateInner {
                         appended_active_notes.clear();
                     }
                     let leaf_index = self.note_tree.append(*cm);
+                    self.note_commitments.insert(*cm);
                     let rec = ShieldedNoteRecord {
                         leaf_index,
                         commitment: *cm,
@@ -2481,21 +3848,6 @@ impl MemoryStateInner {
         let accounts_root = self.accounts_trie.root();
         self.record_note_root(note_root);
         let nullifier_root = self.nullifier_trie.root();
-        let base_state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
-        let state_root = fold_custody_notes_into_state_root(
-            fold_custody_into_state_root(
-                base_state_root,
-                compute_custody_commitment(&self.custody_states, &self.custody_buckets),
-            ),
-            compute_custody_notes_commitment(&self.custody_notes, &self.spent_custody_notes),
-        );
-
-        self.roots = StateRoots {
-            state_root,
-            accounts_root,
-            note_root,
-            nullifier_root,
-        };
         if let Some(ref m) = batch.meta {
             let mut merged = m.clone();
             // Preserve automatic epoch rollover state produced during this batch (`[A07]`)!
@@ -2509,6 +3861,14 @@ impl MemoryStateInner {
             }
             self.meta = merged;
         }
+        let state_root = self.compute_current_state_root(&accounts_root, &note_root, &nullifier_root);
+
+        self.roots = StateRoots {
+            state_root,
+            accounts_root,
+            note_root,
+            nullifier_root,
+        };
         Ok(AppliedBatchOutput {
             roots: self.roots,
             updated_accounts,
@@ -2525,6 +3885,7 @@ impl MemoryStateInner {
         self.apply_batch_incremental_with_base(
             batch,
             retain_historical_in_ram,
+            None,
             None,
             None,
             true,
@@ -2617,6 +3978,12 @@ impl MemoryStateInner {
                 bail!(
                     "snapshot note order invalid at position {expected_idx}: got leaf_index {}",
                     rec.leaf_index
+                );
+            }
+            if !next.note_commitments.insert(rec.commitment) {
+                bail!(
+                    "MONETARY-005: duplicate shielded note commitment {} in snapshot",
+                    hex::encode(rec.commitment)
                 );
             }
             leaves.push(rec.commitment);
@@ -2715,67 +4082,18 @@ impl MemoryStateInner {
             }
         }
         validate_custody_notes_snapshot_invariants(&next.custody_notes, &next.spent_custody_notes)?;
-        let base_state_root = compute_unified_state_root(&accounts_root, &note_root, &nullifier_root);
-        let state_root = fold_custody_notes_into_state_root(
-            fold_custody_into_state_root(
-                base_state_root,
-                compute_custody_commitment(&next.custody_states, &next.custody_buckets),
-            ),
-            compute_custody_notes_commitment(&next.custody_notes, &next.spent_custody_notes),
-        );
-        let computed = StateRoots {
-            state_root,
-            accounts_root,
-            note_root,
-            nullifier_root,
-        };
 
-        if computed != expected_roots {
-            bail!(
-                "state snapshot verification failed: computed state_root {} != expected {}",
-                hex::encode(computed.state_root),
-                hex::encode(expected_roots.state_root)
-            );
-        }
-
-        // 8. Verify immutable snapshot manifest hash (binds code, encrypted notes, note-root history & fee/chain meta!).
-        if let Some(expected_manifest) = expected_manifest_hash {
-            let computed_manifest = snapshot.compute_manifest_hash(&computed);
-            if computed_manifest != expected_manifest {
-                bail!(
-                    "snapshot manifest hash mismatch: computed {} != checkpoint {}",
-                    hex::encode(computed_manifest),
-                    hex::encode(expected_manifest)
-                );
-            }
-        } else {
-            // [C-M6] Legacy pre-manifest snapshots (without `expected_manifest_hash`) MUST NOT carry
-            // unauthenticated V7+/V10+ extension state (sponsors, rolled-over epochs, BFT exclusions, or QC hashes).
-            if snapshot.meta.note_tree_epoch > 0
-                || !snapshot.meta.retained_epoch_note_roots.is_empty()
-                || !snapshot.historical_epochs.is_empty()
-                || !snapshot.meta.excluded_validators.is_empty()
-                || snapshot.meta.last_bft_qc_statement_hash.is_some()
-                || snapshot.meta.supply_snapshot.is_some()
-                || !snapshot.sponsor_budgets.is_empty()
-                || !snapshot.sponsor_used_nonces.is_empty()
-                || !snapshot.sponsor_budget_epochs.is_empty()
-                || !snapshot.custody_states.is_empty()
-                || !snapshot.custody_buckets.is_empty()
-                || !snapshot.custody_notes.is_empty()
-                || !snapshot.spent_custody_notes.is_empty()
-            {
-                bail!(
-                    "snapshot containing V7+/V10+ extension state requires verified expected_manifest_hash"
-                );
-            }
-        }
-
-        next.roots = computed;
-        // Restore authenticated FIP-103 sponsor state from portable snapshot (`[A15]`).
+        // Restore authenticated FIP-103 sponsor state, ChainMetaExt, SupplyStateExt, and historical
+        // epochs BEFORE computing state_root so `sponsor_root` and `chain_meta_root` are verified
+        // against `expected_roots.state_root` (`STORAGE-002`, `MONETARY-008`, `CONSENSUS-005/009`)!
         for b in &snapshot.sponsor_budgets {
             if next.sponsor_budgets.insert(b.sponsor_id, b.clone()).is_some() {
                 bail!("duplicate sponsor_budget {} in snapshot", hex::encode(b.sponsor_id));
+            }
+        }
+        for (id, m) in &snapshot.sponsor_meta {
+            if !m.is_default() && next.sponsor_meta.insert(*id, m.clone()).is_some() {
+                bail!("duplicate sponsor_meta {} in snapshot", hex::encode(id));
             }
         }
         for &(id, nonce) in &snapshot.sponsor_used_nonces {
@@ -2788,7 +4106,23 @@ impl MemoryStateInner {
                 bail!("duplicate sponsor_budget_epoch {} in snapshot", hex::encode(id));
             }
         }
-        // Verify and restore any archived historical note-tree epochs carried in `FORTSS01` snapshots (`v0.6.0`, `[C-H9]`).
+        next.chain_meta_ext = snapshot.chain_meta_ext.clone();
+        next.supply_ext = snapshot.supply_ext.clone();
+        let computed_unspent: u128 = next
+            .sponsor_budgets
+            .values()
+            .try_fold(0u128, |acc, b| acc.checked_add(b.remaining_budget))
+            .ok_or_else(|| anyhow::anyhow!("snapshot sponsor budget sum overflow"))?;
+        if snapshot.supply_ext.unspent_sponsor_budgets > 0 {
+            ensure!(
+                snapshot.supply_ext.unspent_sponsor_budgets == computed_unspent,
+                "MONETARY-008: snapshot supply_ext.unspent_sponsor_budgets ({}) != sum(sponsor_budgets) ({computed_unspent})",
+                snapshot.supply_ext.unspent_sponsor_budgets
+            );
+        }
+        next.supply_ext.unspent_sponsor_budgets = computed_unspent;
+
+        // Verify and restore any archived historical note-tree epochs carried in snapshots (`v0.6.0`, `[C-H9]`).
         if !snapshot.historical_epochs.is_empty() {
             if snapshot.historical_epochs.len() as u64 != snapshot.meta.note_tree_epoch {
                 bail!(
@@ -2823,6 +4157,13 @@ impl MemoryStateInner {
                         "snapshot historical epoch {} note order invalid at {expected_idx}: got {}",
                         ep.epoch,
                         rec.leaf_index
+                    );
+                }
+                if !next.note_commitments.insert(rec.commitment) {
+                    bail!(
+                        "MONETARY-005: duplicate shielded note commitment {} across historical epoch {}",
+                        hex::encode(rec.commitment),
+                        ep.epoch
                     );
                 }
                 ep_leaves.push(rec.commitment);
@@ -2862,6 +4203,7 @@ impl MemoryStateInner {
                 }
             }
         }
+
         // Separate verified state from finality (`[P0-04]`): NEVER import untrusted `finalized_height`
         // or `finalized_block_hash` from a remote snapshot; local finality is set strictly afterward
         // from a locally verified `FinalityCertificate` + verified block history!
@@ -2875,6 +4217,60 @@ impl MemoryStateInner {
             0
         };
         next.meta = clean_meta;
+
+        let state_root = next.compute_current_state_root(&accounts_root, &note_root, &nullifier_root);
+        let computed = StateRoots {
+            state_root,
+            accounts_root,
+            note_root,
+            nullifier_root,
+        };
+
+        if computed != expected_roots {
+            bail!(
+                "state snapshot verification failed: computed state_root {} != expected {}",
+                hex::encode(computed.state_root),
+                hex::encode(expected_roots.state_root)
+            );
+        }
+
+        // 8. Verify immutable snapshot manifest hash (binds code, encrypted notes, note-root history & fee/chain meta!).
+        if let Some(expected_manifest) = expected_manifest_hash {
+            let computed_manifest = snapshot.compute_manifest_hash(&computed);
+            if computed_manifest != expected_manifest {
+                bail!(
+                    "snapshot manifest hash mismatch: computed {} != checkpoint {}",
+                    hex::encode(computed_manifest),
+                    hex::encode(expected_manifest)
+                );
+            }
+        } else {
+            // [C-M6] Legacy pre-manifest snapshots (without `expected_manifest_hash`) MUST NOT carry
+            // unauthenticated V7+/V10+ extension state (sponsors, rolled-over epochs, BFT exclusions, or QC hashes).
+            if snapshot.meta.note_tree_epoch > 0
+                || !snapshot.meta.retained_epoch_note_roots.is_empty()
+                || !snapshot.historical_epochs.is_empty()
+                || !snapshot.meta.excluded_validators.is_empty()
+                || snapshot.meta.last_bft_qc_statement_hash.is_some()
+                || snapshot.meta.supply_snapshot.is_some()
+                || !snapshot.sponsor_budgets.is_empty()
+                || !snapshot.sponsor_meta.is_empty()
+                || !snapshot.sponsor_used_nonces.is_empty()
+                || !snapshot.sponsor_budget_epochs.is_empty()
+                || !snapshot.chain_meta_ext.is_empty()
+                || !snapshot.supply_ext.is_empty()
+                || !snapshot.custody_states.is_empty()
+                || !snapshot.custody_buckets.is_empty()
+                || !snapshot.custody_notes.is_empty()
+                || !snapshot.spent_custody_notes.is_empty()
+            {
+                bail!(
+                    "snapshot containing V7+/V10+ extension state requires verified expected_manifest_hash"
+                );
+            }
+        }
+
+        next.roots = computed;
         Ok((next, computed))
     }
 }
@@ -2922,7 +4318,7 @@ impl BlockHashIndexCache {
 #[derive(Clone)]
 pub struct MemoryStateProvider {
     reconciled: Arc<RwLock<u64>>,
-    inner: Arc<RwLock<MemoryStateInner>>,
+    pub(crate) inner: Arc<RwLock<MemoryStateInner>>,
     /// Dedicated lock for `block_hash -> height` lookups so block staging/commits never clone it (`[RPC-02]`).
     block_hash_index: Arc<RwLock<BlockHashIndexCache>>,
     /// Optional disk-backed SMT page loader attached by `SqliteStateProvider` (`[CRIT-01]`).
@@ -2983,10 +4379,58 @@ impl StateProvider for MemoryStateProvider {
         Ok(self.inner.read().unwrap().nullifiers.contains(nullifier))
     }
 
+    fn has_note_commitment(&self, commitment: &[u8; 32]) -> Result<bool> {
+        Ok(self.inner.read().unwrap().note_commitments.contains(commitment))
+    }
+
     fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
         let guard = self.inner.read().unwrap();
         Ok(guard.known_note_roots.contains(root)
             || guard.meta.retained_epoch_note_roots.contains(root))
+    }
+
+    fn known_note_root_window(&self) -> Result<(Vec<[u8; 32]>, Vec<[u8; 32]>)> {
+        let guard = self.inner.read().unwrap();
+        Ok((
+            guard.note_root_history.iter().copied().collect(),
+            guard.meta.retained_epoch_note_roots.clone(),
+        ))
+    }
+
+    fn active_note_epoch_and_len(&self) -> Result<(u64, u64)> {
+        let guard = self.inner.read().unwrap();
+        Ok((guard.meta.note_tree_epoch, guard.notes.len() as u64))
+    }
+
+    fn active_note_commitments(&self) -> Result<Vec<[u8; 32]>> {
+        let guard = self.inner.read().unwrap();
+        Ok(guard.note_tree.levels().first().cloned().unwrap_or_default())
+    }
+
+    fn list_notes_by_epoch_and_indices(
+        &self,
+        epoch: u64,
+        indices: &[u64],
+    ) -> Result<Vec<ShieldedNoteRecord>> {
+        let guard = self.inner.read().unwrap();
+        let slice: &[ShieldedNoteRecord] = if epoch == guard.meta.note_tree_epoch {
+            &guard.notes
+        } else if let Some(v) = guard.historical_epoch_notes.get(&epoch) {
+            v
+        } else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            if let Ok(i) = usize::try_from(idx) {
+                if let Some(rec) = slice.get(i) {
+                    if rec.leaf_index == idx {
+                        out.push(rec.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>> {
@@ -3014,7 +4458,31 @@ impl StateProvider for MemoryStateProvider {
     }
 
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
-        self.inner.write().unwrap().meta = meta;
+        let mut guard = self.inner.write().unwrap();
+        guard.meta = meta;
+        guard.recompute_state_root_in_place();
+        Ok(())
+    }
+
+    fn get_chain_meta_ext(&self) -> Result<ChainMetaExt> {
+        Ok(self.inner.read().unwrap().chain_meta_ext.clone())
+    }
+
+    fn commit_chain_meta_ext(&self, ext: ChainMetaExt) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        guard.chain_meta_ext = ext;
+        guard.recompute_state_root_in_place();
+        Ok(())
+    }
+
+    fn get_supply_ext(&self) -> Result<SupplyStateExt> {
+        Ok(self.inner.read().unwrap().supply_ext.clone())
+    }
+
+    fn commit_supply_ext(&self, ext: SupplyStateExt) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        guard.supply_ext = ext;
+        guard.reconcile_unspent_sponsor_budgets()?;
         Ok(())
     }
 
@@ -3377,12 +4845,238 @@ impl StateProvider for MemoryStateProvider {
         lock: &BftLockState,
     ) -> Result<()> {
         let mut guard = self.inner.write().unwrap();
-        validate_bft_lock_transition(guard.local_bft_locks.get(&(chain_id, *validator)), lock)?;
+        let prev_at_h = guard
+            .local_bft_locks_by_height
+            .get(&(chain_id, *validator))
+            .and_then(|m| m.get(&lock.height));
+        validate_bft_lock_for_height_transition(prev_at_h, lock)?;
+        // `CONSENSUS-003`: Enforce legacy single-slot height monotonicity unless the legacy slot
+        // held a pre-existing pipelined height strictly above `committed_height + 1` (while
+        // `committed_height > 0` and we are restarting at `committed_height + 1`).
+        let committed_h = guard.meta.height;
+        let max_legacy_h = committed_h.saturating_add(1);
+        let legacy_cur = guard.local_bft_locks.get(&(chain_id, *validator));
+        let legacy_is_poisoned_pipeline = committed_h > 0
+            && lock.height == max_legacy_h
+            && legacy_cur.is_some_and(|cur| cur.height > max_legacy_h);
+        if !legacy_is_poisoned_pipeline {
+            validate_bft_lock_transition(legacy_cur, lock)?;
+        }
+        if lock.height <= max_legacy_h || committed_h == 0 {
+            guard
+                .local_bft_locks
+                .insert((chain_id, *validator), lock.clone());
+        }
         guard
-            .local_bft_locks
-            .insert((chain_id, *validator), lock.clone());
+            .local_bft_locks_by_height
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(lock.height, lock.clone());
         guard.initialized_signers.insert((chain_id, *validator));
         Ok(())
+    }
+
+    fn load_bft_lock_state_for_height(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+    ) -> Result<Option<BftLockState>> {
+        let guard = self.inner.read().unwrap();
+        if let Some(l) = guard
+            .local_bft_locks_by_height
+            .get(&(chain_id, *validator))
+            .and_then(|m| m.get(&height))
+        {
+            return Ok(Some(l.clone()));
+        }
+        if let Some(l) = guard.local_bft_locks.get(&(chain_id, *validator)) {
+            if l.height == height {
+                return Ok(Some(l.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn save_bft_lock_state_for_height(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        lock: &BftLockState,
+    ) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        let prev = guard
+            .local_bft_locks_by_height
+            .get(&(chain_id, *validator))
+            .and_then(|m| m.get(&lock.height));
+        validate_bft_lock_for_height_transition(prev, lock)?;
+        if let Some(&floor) = guard.signer_watermark_floors.get(&(chain_id, *validator)) {
+            ensure!(
+                lock.height > floor,
+                "bft lock guard: height {} is at or below compacted signer floor {floor}",
+                lock.height
+            );
+        }
+        guard
+            .local_bft_locks_by_height
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(lock.height, lock.clone());
+        // `CONSENSUS-003`: NEVER advance legacy single-row `local_bft_locks` to pipelined heights
+        // strictly above `committed_height + 1`, so crashing before `B_H` commits and restarting
+        // at `H` NEVER trips height-regression on the legacy lock slot!
+        let max_legacy_h = guard.meta.height.saturating_add(1);
+        let update_legacy = lock.height <= max_legacy_h
+            && match guard.local_bft_locks.get(&(chain_id, *validator)) {
+                None => true,
+                Some(cur) => {
+                    lock.height >= cur.height
+                        && validate_bft_lock_transition(Some(cur), lock).is_ok()
+                }
+            };
+        if update_legacy {
+            guard
+                .local_bft_locks
+                .insert((chain_id, *validator), lock.clone());
+        }
+        guard.initialized_signers.insert((chain_id, *validator));
+        Ok(())
+    }
+
+    fn list_bft_lock_states(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+    ) -> Result<BTreeMap<u64, BftLockState>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .local_bft_locks_by_height
+            .get(&(chain_id, *validator))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn prune_bft_lock_states_below(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        min_keep_height: u64,
+    ) -> Result<usize> {
+        let mut guard = self.inner.write().unwrap();
+        let Some(map) = guard
+            .local_bft_locks_by_height
+            .get_mut(&(chain_id, *validator))
+        else {
+            return Ok(0);
+        };
+        let before = map.len();
+        map.retain(|&h, _| h >= min_keep_height);
+        Ok(before.saturating_sub(map.len()))
+    }
+
+    fn record_bft_commit_vote_with_lock(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        lock: &BftLockState,
+        round: u32,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        ensure!(
+            lock.locked_block_hash == Some(block_hash) && lock.locked_round.is_some_and(|lr| lr >= round),
+            "CONSENSUS-003: Commit vote for ({}, r={round}) requires matching durable lock",
+            lock.height
+        );
+        let mut guard = self.inner.write().unwrap();
+        let height = lock.height;
+        let vote_key = (height, round, "commit".to_string());
+        if let Some(existing_map) = guard.local_bft_votes.get(&(chain_id, *validator)) {
+            if let Some(&prev) = existing_map.get(&vote_key) {
+                if prev != block_hash {
+                    bail!(
+                        "bft equivocation guard: validator {} already signed commit for {} at ({height}, r={round}), refusing {}",
+                        validator.to_bech32m(),
+                        hex::encode(prev),
+                        hex::encode(block_hash)
+                    );
+                }
+            }
+        }
+        if let Some(&floor) = guard.signer_watermark_floors.get(&(chain_id, *validator)) {
+            ensure!(
+                height > floor,
+                "bft equivocation guard: height {height} is at or below compacted signer floor {floor}"
+            );
+        }
+        let prev_lock = guard
+            .local_bft_locks_by_height
+            .get(&(chain_id, *validator))
+            .and_then(|m| m.get(&height));
+        validate_bft_lock_for_height_transition(prev_lock, lock)?;
+        guard
+            .local_bft_locks_by_height
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(height, lock.clone());
+        let max_legacy_h = guard.meta.height.saturating_add(1);
+        let update_legacy = height <= max_legacy_h
+            && match guard.local_bft_locks.get(&(chain_id, *validator)) {
+                None => true,
+                Some(cur) => {
+                    height >= cur.height && validate_bft_lock_transition(Some(cur), lock).is_ok()
+                }
+            };
+        if update_legacy {
+            guard
+                .local_bft_locks
+                .insert((chain_id, *validator), lock.clone());
+        }
+        guard
+            .local_bft_votes
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(vote_key, block_hash);
+        guard.initialized_signers.insert((chain_id, *validator));
+        Ok(())
+    }
+
+    fn persist_pending_evidence(&self, record: PendingEvidenceRecord) -> Result<()> {
+        self.inner
+            .write()
+            .unwrap()
+            .pending_evidence
+            .entry(record.evidence_id)
+            .or_insert(record);
+        Ok(())
+    }
+
+    fn list_pending_evidence(&self) -> Result<Vec<PendingEvidenceRecord>> {
+        let guard = self.inner.read().unwrap();
+        let mut out: Vec<PendingEvidenceRecord> =
+            guard.pending_evidence.values().cloned().collect();
+        out.sort_by_key(|r| (r.height, r.evidence_id));
+        Ok(out)
+    }
+
+    fn remove_pending_evidence(&self, evidence_id: &[u8; 32]) -> Result<bool> {
+        Ok(self
+            .inner
+            .write()
+            .unwrap()
+            .pending_evidence
+            .remove(evidence_id)
+            .is_some())
+    }
+
+    fn prune_pending_evidence_below(&self, min_height: u64) -> Result<usize> {
+        let mut guard = self.inner.write().unwrap();
+        let before = guard.pending_evidence.len();
+        guard
+            .pending_evidence
+            .retain(|_, rec| rec.height >= min_height);
+        Ok(before.saturating_sub(guard.pending_evidence.len()))
     }
 
     fn compute_manifest_hash(&self) -> Result<[u8; 32]> {
@@ -3418,8 +5112,103 @@ impl StateProvider for MemoryStateProvider {
     }
 
     fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
-        self.inner.write().unwrap().sponsor_budgets.insert(budget.sponsor_id, budget);
+        let mut guard = self.inner.write().unwrap();
+        guard.sponsor_budgets.insert(budget.sponsor_id, budget);
+        guard.reconcile_unspent_sponsor_budgets()?;
+        guard.recompute_state_root_in_place();
         Ok(())
+    }
+
+    fn get_sponsor_budget_meta(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudgetMeta>> {
+        Ok(self.inner.read().unwrap().sponsor_meta.get(sponsor_id).cloned())
+    }
+
+    fn register_fee_sponsor_budget(&self, budget: FeeSponsorBudget) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        let meta = budget.to_meta();
+        let id = budget.sponsor_id;
+        guard.sponsor_budgets.insert(id, budget.to_legacy_budget());
+        if meta.is_default() {
+            guard.sponsor_meta.remove(&id);
+        } else {
+            guard.sponsor_meta.insert(id, meta);
+        }
+        guard.reconcile_unspent_sponsor_budgets()?;
+        guard.recompute_state_root_in_place();
+        Ok(())
+    }
+
+    fn total_unspent_sponsor_budgets(&self) -> Result<u128> {
+        let guard = self.inner.read().unwrap();
+        guard
+            .sponsor_budgets
+            .values()
+            .try_fold(0u128, |acc, b| acc.checked_add(b.remaining_budget))
+            .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))
+    }
+
+    fn reclaim_sponsor_budget(
+        &self,
+        sponsor_id: &[u8; 32],
+        caller: &Address,
+        target_contract: &Address,
+        block_ms: u64,
+        force_revoke: bool,
+    ) -> Result<u128> {
+        let mut guard = self.inner.write().unwrap();
+        let meta = guard
+            .sponsor_meta
+            .get(sponsor_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("DAO-001: sponsor budget has no funder metadata"))?;
+        let funder = meta
+            .funder_contract
+            .ok_or_else(|| anyhow::anyhow!("DAO-001: sponsor budget is not contract-funded"))?;
+        ensure!(
+            funder == *caller,
+            "DAO-001: caller {} is not funder_contract {}",
+            caller.to_bech32m(),
+            funder.to_bech32m()
+        );
+        if let Some(scoped) = meta.target_contract {
+            ensure!(
+                scoped == *target_contract,
+                "DAO-001: reclaim target_contract mismatch"
+            );
+        }
+        ensure!(
+            force_revoke || (meta.expires_at_ms > 0 && block_ms >= meta.expires_at_ms),
+            "DAO-001: sponsor budget has not expired ({block_ms} < {})",
+            meta.expires_at_ms
+        );
+        let budget = guard
+            .sponsor_budgets
+            .get_mut(sponsor_id)
+            .ok_or_else(|| anyhow::anyhow!("DAO-001: sponsor budget not found"))?;
+        let reclaimed = budget.remaining_budget;
+        budget.remaining_budget = 0;
+        if reclaimed > 0 {
+            if let Some(cs) = guard.custody_states.get_mut(&funder) {
+                cs.custody_balance = cs
+                    .custody_balance
+                    .checked_add(reclaimed)
+                    .ok_or_else(|| anyhow::anyhow!("custody_balance overflow on reclaim"))?;
+            }
+            if let Some(acct) = guard.accounts.get_mut(&funder) {
+                acct.balance = acct
+                    .balance
+                    .checked_add(reclaimed)
+                    .ok_or_else(|| anyhow::anyhow!("account balance overflow on reclaim"))?;
+                let cm = acct.commitment();
+                guard
+                    .accounts_trie
+                    .insert_hashed(smt_key_hash(funder.as_bytes()), cm);
+                guard.roots.accounts_root = guard.accounts_trie.root();
+            }
+        }
+        guard.reconcile_unspent_sponsor_budgets()?;
+        guard.recompute_state_root_in_place();
+        Ok(reclaimed)
     }
 
     fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
@@ -3463,7 +5252,9 @@ impl StateProvider for MemoryStateProvider {
         if !guard.accounts.contains_key(addr) {
             return Ok(None);
         }
-        Ok(guard.accounts_trie.prove_hashed(&smt_key_hash(addr.as_bytes())))
+        guard
+            .accounts_trie
+            .prove_hashed_paged(&smt_key_hash(addr.as_bytes()), self.smt_page_loader.as_deref())
     }
 
     fn prove_storage_smt(
@@ -3475,7 +5266,51 @@ impl StateProvider for MemoryStateProvider {
         let Some(trie) = guard.storage_tries.get(contract) else {
             return Ok(None);
         };
-        Ok(trie.prove_kv(key))
+        trie.prove_kv_paged(key, self.smt_page_loader.as_deref())
+    }
+
+    fn prove_nullifier_smt(&self, nullifier: &[u8; 32]) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        let guard = self.inner.read().unwrap();
+        guard
+            .nullifier_trie
+            .prove_hashed_paged(nullifier, self.smt_page_loader.as_deref())
+    }
+
+    fn export_snapshot_with_roots(&self) -> Result<(FullStateSnapshot, StateRoots)> {
+        let guard = self.inner.read().unwrap();
+        Ok((guard.to_full_snapshot(), guard.roots))
+    }
+
+    fn stream_nullifiers_after(
+        &self,
+        after: Option<[u8; 32]>,
+        limit: usize,
+    ) -> Result<Vec<[u8; 32]>> {
+        let guard = self.inner.read().unwrap();
+        let safe_limit = limit.min(MAX_QUERY_LIMIT);
+        let iter: Box<dyn Iterator<Item = &[u8; 32]>> = match after {
+            Some(prev) => Box::new(
+                guard
+                    .nullifiers
+                    .range((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded)),
+            ),
+            None => Box::new(guard.nullifiers.iter()),
+        };
+        Ok(iter.take(safe_limit).copied().collect())
+    }
+
+    fn list_historical_epoch_summaries(&self) -> Result<Vec<(u64, [u8; 32], u64, [u8; 32])>> {
+        let guard = self.inner.read().unwrap();
+        let mut out = Vec::with_capacity(guard.cached_historical_epoch_digests.len());
+        for (&ep, &(root, digest)) in &guard.cached_historical_epoch_digests {
+            let count = guard
+                .historical_epoch_notes
+                .get(&ep)
+                .map(|v| v.len() as u64)
+                .unwrap_or(0);
+            out.push((ep, root, count, digest));
+        }
+        Ok(out)
     }
 
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
@@ -3502,27 +5337,33 @@ impl StateProvider for MemoryStateProvider {
                 NoteCommitmentTree::default()
             },
             notes: Vec::new(),
+            note_commitments: HashSet::new(),
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
-            cached_historical_epoch_digests: BTreeMap::new(),
-            sponsor_budgets: BTreeMap::new(),
-            sponsor_used_nonces: BTreeSet::new(),
-            sponsor_budget_epochs: BTreeMap::new(),
+            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
+            sponsor_budgets: guard.sponsor_budgets.clone(),
+            sponsor_meta: guard.sponsor_meta.clone(),
+            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
             custody_states: guard.custody_states.clone(),
             custody_buckets: guard.custody_buckets.clone(),
             custody_notes: guard.custody_notes.clone(),
             spent_custody_notes: guard.spent_custody_notes.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
-            known_note_roots: BTreeSet::new(),
-            note_root_history: VecDeque::new(),
+            known_note_roots: guard.known_note_roots.clone(),
+            note_root_history: guard.note_root_history.clone(),
             roots: guard.roots,
             meta: guard.meta.clone(),
+            chain_meta_ext: guard.chain_meta_ext.clone(),
+            supply_ext: guard.supply_ext.clone(),
             finality_certs: BTreeMap::new(),
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
             local_bft_votes: BTreeMap::new(),
             local_bft_locks: BTreeMap::new(),
+            local_bft_locks_by_height: BTreeMap::new(),
+            pending_evidence: BTreeMap::new(),
             cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
             earliest_historical_state_height: guard.earliest_historical_state_height,
             account_history: BTreeMap::new(),
@@ -3535,6 +5376,7 @@ impl StateProvider for MemoryStateProvider {
             false,
             if will_rollover { None } else { Some(&guard.note_tree) },
             Some(&guard.nullifiers),
+            Some(&guard.note_commitments),
             false,
             self.smt_page_loader.as_deref(),
             None,
@@ -3568,27 +5410,33 @@ impl StateProvider for MemoryStateProvider {
                 NoteCommitmentTree::default()
             },
             notes: Vec::new(),
+            note_commitments: HashSet::new(),
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
-            cached_historical_epoch_digests: BTreeMap::new(),
-            sponsor_budgets: BTreeMap::new(),
-            sponsor_used_nonces: BTreeSet::new(),
-            sponsor_budget_epochs: BTreeMap::new(),
+            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
+            sponsor_budgets: guard.sponsor_budgets.clone(),
+            sponsor_meta: guard.sponsor_meta.clone(),
+            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
             custody_states: guard.custody_states.clone(),
             custody_buckets: guard.custody_buckets.clone(),
             custody_notes: guard.custody_notes.clone(),
             spent_custody_notes: guard.spent_custody_notes.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
-            known_note_roots: BTreeSet::new(),
-            note_root_history: VecDeque::new(),
+            known_note_roots: guard.known_note_roots.clone(),
+            note_root_history: guard.note_root_history.clone(),
             roots: guard.roots,
             meta: guard.meta.clone(),
+            chain_meta_ext: guard.chain_meta_ext.clone(),
+            supply_ext: guard.supply_ext.clone(),
             finality_certs: BTreeMap::new(),
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
             local_bft_votes: BTreeMap::new(),
             local_bft_locks: BTreeMap::new(),
+            local_bft_locks_by_height: BTreeMap::new(),
+            pending_evidence: BTreeMap::new(),
             cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
             earliest_historical_state_height: guard.earliest_historical_state_height,
             account_history: BTreeMap::new(),
@@ -3601,6 +5449,7 @@ impl StateProvider for MemoryStateProvider {
             false,
             if will_rollover { None } else { Some(&guard.note_tree) },
             Some(&guard.nullifiers),
+            Some(&guard.note_commitments),
             false,
             self.smt_page_loader.as_deref(),
             None,
@@ -3665,27 +5514,33 @@ impl StateProvider for MemoryStateProvider {
                 NoteCommitmentTree::default()
             },
             notes: Vec::new(),
+            note_commitments: HashSet::new(),
             historical_epoch_notes: BTreeMap::new(),
             historical_epoch_trees: BTreeMap::new(),
-            cached_historical_epoch_digests: BTreeMap::new(),
-            sponsor_budgets: BTreeMap::new(),
-            sponsor_used_nonces: BTreeSet::new(),
-            sponsor_budget_epochs: BTreeMap::new(),
+            cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
+            sponsor_budgets: guard.sponsor_budgets.clone(),
+            sponsor_meta: guard.sponsor_meta.clone(),
+            sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
+            sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
             custody_states: guard.custody_states.clone(),
             custody_buckets: guard.custody_buckets.clone(),
             custody_notes: guard.custody_notes.clone(),
             spent_custody_notes: guard.spent_custody_notes.clone(),
             note_tree_epoch_capacity: guard.note_tree_epoch_capacity,
-            known_note_roots: BTreeSet::new(),
-            note_root_history: VecDeque::new(),
+            known_note_roots: guard.known_note_roots.clone(),
+            note_root_history: guard.note_root_history.clone(),
             roots: guard.roots,
             meta: guard.meta.clone(),
+            chain_meta_ext: guard.chain_meta_ext.clone(),
+            supply_ext: guard.supply_ext.clone(),
             finality_certs: BTreeMap::new(),
             local_signer_watermarks: BTreeMap::new(),
             signer_watermark_floors: BTreeMap::new(),
             initialized_signers: BTreeSet::new(),
             local_bft_votes: BTreeMap::new(),
             local_bft_locks: BTreeMap::new(),
+            local_bft_locks_by_height: BTreeMap::new(),
+            pending_evidence: BTreeMap::new(),
             cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
             earliest_historical_state_height: guard.earliest_historical_state_height,
             account_history: BTreeMap::new(),
@@ -3701,6 +5556,7 @@ impl StateProvider for MemoryStateProvider {
                     false,
                     None,
                     Some(&guard.nullifiers),
+                    Some(&guard.note_commitments),
                     false,
                     self.smt_page_loader.as_deref(),
                     None,
@@ -3716,6 +5572,7 @@ impl StateProvider for MemoryStateProvider {
                 false,
                 None,
                 Some(&guard.nullifiers),
+                Some(&guard.note_commitments),
                 false,
                 self.smt_page_loader.as_deref(),
                 None,
@@ -3723,16 +5580,34 @@ impl StateProvider for MemoryStateProvider {
             return Ok(out.roots);
         }
 
-        for (anc, _) in &active {
+        // Track exact per-ancestor note roots into `cloned.note_root_history` so `chain_meta_root`
+        // matches sequential commit bit-for-bit!
+        let mut running_cms: Vec<[u8; 32]> = Vec::with_capacity(total_new_notes as usize);
+        let mut exact_history = guard.note_root_history.clone();
+        let mut exact_known = guard.known_note_roots.clone();
+        let mut push_exact_root = |r: [u8; 32]| {
+            if exact_known.insert(r) {
+                exact_history.push_back(r);
+                while exact_history.len() > MAX_RETAINED_NOTE_ROOTS {
+                    if let Some(ev) = exact_history.pop_front() {
+                        exact_known.remove(&ev);
+                    }
+                }
+            }
+        };
+        for (anc, anc_roots) in &active {
             let _ = cloned.apply_batch_incremental_with_base(
                 anc,
                 false,
                 Some(&guard.note_tree),
                 Some(&guard.nullifiers),
+                Some(&guard.note_commitments),
                 false,
                 self.smt_page_loader.as_deref(),
                 None,
             )?;
+            running_cms.extend(anc.new_notes.iter().map(|(cm, _)| *cm));
+            push_exact_root(anc_roots.note_root);
             if !cloned.paged_nullifiers {
                 for nf in &anc.nullifiers {
                     cloned.nullifiers.insert(*nf);
@@ -3745,34 +5620,27 @@ impl StateProvider for MemoryStateProvider {
             false,
             Some(&guard.note_tree),
             Some(&guard.nullifiers),
+            Some(&guard.note_commitments),
             false,
             self.smt_page_loader.as_deref(),
             None,
         )?;
 
-        let mut all_cms: Vec<[u8; 32]> = Vec::with_capacity(total_new_notes as usize);
-        for (anc, _) in &active {
-            all_cms.extend(anc.new_notes.iter().map(|(cm, _)| *cm));
-        }
-        let base_note_len = guard.note_tree.len() + all_cms.len();
+        let base_note_len = guard.note_tree.len() + running_cms.len();
         let base_note_root = active
             .last()
             .map(|(_, r)| r.note_root)
             .unwrap_or_else(|| guard.note_tree.root());
-        all_cms.extend(batch.new_notes.iter().map(|(cm, _)| *cm));
-        let updated_note_root = guard.note_tree.preview_root_with_appends(&all_cms);
+        running_cms.extend(batch.new_notes.iter().map(|(cm, _)| *cm));
+        let updated_note_root = guard.note_tree.preview_root_with_appends(&running_cms);
+        push_exact_root(updated_note_root);
+        cloned.note_root_history = exact_history;
+        cloned.known_note_roots = exact_known;
 
-        let base_state_root = compute_unified_state_root(
+        let state_root = cloned.compute_current_state_root(
             &out.roots.accounts_root,
             &updated_note_root,
             &out.roots.nullifier_root,
-        );
-        let state_root = fold_custody_notes_into_state_root(
-            fold_custody_into_state_root(
-                base_state_root,
-                compute_custody_commitment(&cloned.custody_states, &cloned.custody_buckets),
-            ),
-            compute_custody_notes_commitment(&cloned.custody_notes, &cloned.spent_custody_notes),
         );
         let final_roots = StateRoots {
             state_root,
@@ -3936,17 +5804,7 @@ impl StateProvider for MemoryStateProvider {
         guard.record_note_root(archived_root);
         guard.record_note_root(new_root);
         guard.roots.note_root = new_root;
-        guard.roots.state_root = fold_custody_notes_into_state_root(
-            fold_custody_into_state_root(
-                compute_unified_state_root(
-                    &guard.roots.accounts_root,
-                    &guard.roots.note_root,
-                    &guard.roots.nullifier_root,
-                ),
-                compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
-            ),
-            compute_custody_notes_commitment(&guard.custody_notes, &guard.spent_custody_notes),
-        );
+        guard.recompute_state_root_in_place();
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
 
@@ -3960,11 +5818,28 @@ impl StateProvider for MemoryStateProvider {
         expected_roots: StateRoots,
         expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots> {
+        let qc_override = snapshot.meta.last_bft_qc_statement_hash;
+        self.import_snapshot_verified_with_qc_hash(
+            snapshot,
+            expected_roots,
+            expected_manifest_hash,
+            qc_override,
+        )
+    }
+
+    fn import_snapshot_verified_with_qc_hash(
+        &self,
+        snapshot: FullStateSnapshot,
+        expected_roots: StateRoots,
+        expected_manifest_hash: Option<[u8; 32]>,
+        last_bft_qc_statement_hash: Option<[u8; 32]>,
+    ) -> Result<StateRoots> {
         let (mut next, computed) = MemoryStateInner::build_and_verify_snapshot(
             &snapshot,
             expected_roots,
             expected_manifest_hash,
         )?;
+        next.meta.last_bft_qc_statement_hash = last_bft_qc_statement_hash;
         // Preserve local validator signing history, init sentinels, epoch capacity & locally verified finality certs
         // independently of imported ledger snapshots (`[P0-02]`, `[A01]`, `[A07]`)!
         let mut guard = self.inner.write().unwrap();
@@ -3973,6 +5848,8 @@ impl StateProvider for MemoryStateProvider {
         next.initialized_signers = guard.initialized_signers.clone();
         next.local_bft_votes = guard.local_bft_votes.clone();
         next.local_bft_locks = guard.local_bft_locks.clone();
+        next.local_bft_locks_by_height = guard.local_bft_locks_by_height.clone();
+        next.pending_evidence = guard.pending_evidence.clone();
         next.finality_certs = guard.finality_certs.clone();
         // [C-H9] When the verified snapshot carries `historical_epochs`, `next` already holds them;
         // never overwrite them with stale local epochs! Otherwise retain only local epochs with
@@ -4182,6 +6059,7 @@ struct LoadedSignerWal {
     #[allow(clippy::type_complexity)]
     bft_votes: BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>>,
     bft_locks: BTreeMap<(u64, Address), BftLockState>,
+    bft_locks_by_height: BTreeMap<(u64, Address), BTreeMap<u64, BftLockState>>,
     inits: BTreeSet<(u64, Address)>,
     floors: BTreeMap<(u64, Address), u64>,
     line_count: usize,
@@ -4221,6 +6099,8 @@ impl SignerWatermarkSidecar {
         let mut bft_votes: BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>> =
             BTreeMap::new();
         let mut bft_locks: BTreeMap<(u64, Address), BftLockState> = BTreeMap::new();
+        let mut bft_locks_by_height: BTreeMap<(u64, Address), BTreeMap<u64, BftLockState>> =
+            BTreeMap::new();
         let mut inits: BTreeSet<(u64, Address)> = BTreeSet::new();
         let mut floors: BTreeMap<(u64, Address), u64> = BTreeMap::new();
         if !path.exists() {
@@ -4228,6 +6108,7 @@ impl SignerWatermarkSidecar {
                 checkpoints: out,
                 bft_votes,
                 bft_locks,
+                bft_locks_by_height,
                 inits,
                 floors,
                 line_count: 0,
@@ -4241,6 +6122,7 @@ impl SignerWatermarkSidecar {
                 checkpoints: out,
                 bft_votes,
                 bft_locks,
+                bft_locks_by_height,
                 inits,
                 floors,
                 line_count: 0,
@@ -4272,6 +6154,7 @@ impl SignerWatermarkSidecar {
                 checkpoints: out,
                 bft_votes,
                 bft_locks,
+                bft_locks_by_height,
                 inits,
                 floors,
                 line_count: count,
@@ -4316,7 +6199,33 @@ impl SignerWatermarkSidecar {
                                 path.display()
                             )
                         })?;
+                    bft_locks_by_height
+                        .entry((entry.c, addr))
+                        .or_default()
+                        .insert(lock_state.height, lock_state.clone());
                     bft_locks.insert((entry.c, addr), lock_state);
+                }
+                lines += 1;
+                continue;
+            }
+            if entry.t == "bft_lock_h" {
+                if let Some(lock_state) = entry.lock {
+                    let prev_h = bft_locks_by_height
+                        .get(&(entry.c, addr))
+                        .and_then(|m| m.get(&lock_state.height));
+                    validate_bft_lock_for_height_transition(prev_h, &lock_state).with_context(
+                        || {
+                            format!(
+                                "invalid per-height BFT lock regression at line {} in {}",
+                                idx + 1,
+                                path.display()
+                            )
+                        },
+                    )?;
+                    bft_locks_by_height
+                        .entry((entry.c, addr))
+                        .or_default()
+                        .insert(lock_state.height, lock_state);
                 }
                 lines += 1;
                 continue;
@@ -4361,6 +6270,7 @@ impl SignerWatermarkSidecar {
             checkpoints: out,
             bft_votes,
             bft_locks,
+            bft_locks_by_height,
             inits,
             floors,
             line_count: lines,
@@ -4478,10 +6388,34 @@ impl SignerWatermarkSidecar {
         )
     }
 
+    /// O(1) durable append of a per-height BFT lock state (`CONSENSUS-003`).
+    fn append_bft_lock_for_height(
+        path: &Path,
+        chain_id: u64,
+        validator: &Address,
+        lock: &BftLockState,
+    ) -> Result<usize> {
+        Self::append_entry(
+            path,
+            &SignerWalEntry {
+                v: 2,
+                c: chain_id,
+                a: validator.to_bech32m(),
+                e: 0,
+                h: lock.height,
+                r: lock.highest_round,
+                t: "bft_lock_h".to_string(),
+                b: hex::encode(lock.locked_block_hash.unwrap_or([0u8; 32])),
+                lock: Some(lock.clone()),
+            },
+        )
+    }
+
     /// Crash-safe atomic compaction retaining the latest `SIGNER_WAL_RETAIN_PER_VALIDATOR` checkpoint
     /// heights and `SIGNER_WAL_RETAIN_BFT_HEIGHTS` BFT vote heights per `(chain_id, validator)`, latest
-    /// BFT lock states, monotonic `floor_height` records strictly below any active lock height, and
-    /// init sentinels (`[A07]`, `[STATE-02]`, `[A-H03]`, `v0.6.0`).
+    /// BFT lock states, per-height BFT lock states above floor, monotonic `floor_height` records
+    /// strictly below any active lock height, and init sentinels (`[A07]`, `[STATE-02]`, `[A-H03]`, `CONSENSUS-003`).
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     fn compact(
         path: &Path,
@@ -4491,15 +6425,46 @@ impl SignerWatermarkSidecar {
         inits: &BTreeSet<(u64, Address)>,
         existing_floors: &BTreeMap<(u64, Address), u64>,
     ) -> Result<(usize, BTreeMap<(u64, Address), u64>)> {
+        Self::compact_with_height_locks(
+            path,
+            map,
+            bft_votes,
+            bft_locks,
+            &BTreeMap::new(),
+            inits,
+            existing_floors,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn compact_with_height_locks(
+        path: &Path,
+        map: &BTreeMap<(u64, Address), BTreeMap<u64, [u8; 32]>>,
+        bft_votes: &BTreeMap<(u64, Address), BTreeMap<(u64, u32, String), [u8; 32]>>,
+        bft_locks: &BTreeMap<(u64, Address), BftLockState>,
+        bft_locks_by_height: &BTreeMap<(u64, Address), BTreeMap<u64, BftLockState>>,
+        inits: &BTreeSet<(u64, Address)>,
+        existing_floors: &BTreeMap<(u64, Address), u64>,
+    ) -> Result<(usize, BTreeMap<(u64, Address), u64>)> {
         use std::io::Write;
         let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
         let mut count = 0usize;
         let mut next_floors = existing_floors.clone();
-        // Helper: never advance floor to >= active lock height (`[A-H03]`).
+        // Helper: never advance floor into the active consensus / pipelined lock window (`[A-H03]`, `CONSENSUS-003`).
         let clamp_for_active_lock = |cid: u64, addr: Address, candidate: u64| -> Option<u64> {
-            match bft_locks.get(&(cid, addr)) {
-                Some(lock) if lock.height == 0 => None,
-                Some(lock) => Some(candidate.min(lock.height.saturating_sub(1))),
+            let legacy_h = bft_locks.get(&(cid, addr)).map(|l| l.height);
+            let per_h_max = bft_locks_by_height
+                .get(&(cid, addr))
+                .and_then(|m| m.keys().next_back().copied());
+            let active_guard = match (per_h_max, legacy_h) {
+                (Some(max_h), Some(lh)) => Some(max_h.max(lh).saturating_sub(16)),
+                (Some(max_h), None) => Some(max_h.saturating_sub(16)),
+                (None, Some(lh)) => Some(lh),
+                (None, None) => None,
+            };
+            match active_guard {
+                Some(0) => None,
+                Some(h) => Some(candidate.min(h.saturating_sub(1))),
                 None => Some(candidate),
             }
         };
@@ -4643,6 +6608,32 @@ impl SignerWatermarkSidecar {
                 f.write_all(line.as_bytes())?;
                 count += 1;
             }
+            for ((cid, addr), by_h) in bft_locks_by_height {
+                let floor_opt = next_floors.get(&(*cid, *addr)).copied();
+                let addr_str = addr.to_bech32m();
+                for (&h, lock) in by_h {
+                    if let Some(floor) = floor_opt {
+                        if h <= floor {
+                            continue;
+                        }
+                    }
+                    let entry = SignerWalEntry {
+                        v: 2,
+                        c: *cid,
+                        a: addr_str.clone(),
+                        e: 0,
+                        h: lock.height,
+                        r: lock.highest_round,
+                        t: "bft_lock_h".to_string(),
+                        b: hex::encode(lock.locked_block_hash.unwrap_or([0u8; 32])),
+                        lock: Some(lock.clone()),
+                    };
+                    let mut line = serde_json::to_string(&entry)?;
+                    line.push('\n');
+                    f.write_all(line.as_bytes())?;
+                    count += 1;
+                }
+            }
             f.sync_all()?;
         }
         std::fs::rename(&tmp, path)
@@ -4747,7 +6738,7 @@ fn configured_lease_ttl_ms() -> u64 {
         .unwrap_or(DEFAULT_SIGNER_LEASE_TTL_MS)
 }
 
-fn write_chunked_epoch_levels(
+pub(crate) fn write_chunked_epoch_levels(
     tx: &rusqlite::Transaction<'_>,
     epoch: u64,
     all_levels: &[Vec<[u8; 32]>],
@@ -4780,21 +6771,21 @@ fn write_chunked_epoch_levels(
 
 /// Bounded in-memory hot ring of recently spent nullifiers (`[CRIT-01]`) so immediate
 /// double-spend checks resolve in O(1) RAM while older nullifiers are queried from SQLite PK.
-const MAX_HOT_NULLIFIERS: usize = 262_144;
+pub(crate) const MAX_HOT_NULLIFIERS: usize = 262_144;
 /// Bounded LRU capacity (in pages) for disk-backed nullifier SMT subtrees (~16–32 MiB RAM max).
 const MAX_CACHED_SMT_PAGES: usize = 16_384;
 /// Delay (in committed blocks) before deleting superseded immutable CoW SMT pages so concurrent
 /// Chained HotStuff previews never observe a deleted `page_id` (`[CRIT-01]`).
 const SMT_PAGE_GC_GRACE_BLOCKS: u64 = 8;
 
-struct HotNullifierRing {
+pub(crate) struct HotNullifierRing {
     set: HashSet<[u8; 32]>,
     order: VecDeque<[u8; 32]>,
     cap: usize,
 }
 
 impl HotNullifierRing {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             set: HashSet::with_capacity(cap.min(4096)),
             order: VecDeque::with_capacity(cap.min(4096)),
@@ -4802,11 +6793,11 @@ impl HotNullifierRing {
         }
     }
 
-    fn contains(&self, nf: &[u8; 32]) -> bool {
+    pub(crate) fn contains(&self, nf: &[u8; 32]) -> bool {
         self.set.contains(nf)
     }
 
-    fn insert(&mut self, nf: [u8; 32]) {
+    pub(crate) fn insert(&mut self, nf: [u8; 32]) {
         if self.set.insert(nf) {
             self.order.push_back(nf);
             while self.order.len() > self.cap {
@@ -4817,7 +6808,7 @@ impl HotNullifierRing {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.set.clear();
         self.order.clear();
     }
@@ -4825,11 +6816,11 @@ impl HotNullifierRing {
 
 /// Bounded LRU + read-only SQLite connection pool serving paged nullifier SMT subtrees and
 /// cold nullifier PK lookups without contending with `writer_lock` / `commit_batch` (`[CRIT-01]`).
-struct SqlitePageStore {
+pub(crate) struct SqlitePageStore {
     lru: Mutex<(HashMap<u64, Vec<u8>>, VecDeque<u64>)>,
-    ro_conns: Vec<Mutex<Connection>>,
+    ro_conns: RwLock<Vec<Mutex<Connection>>>,
     ro_rr: AtomicUsize,
-    fallback_conn: Option<Arc<Mutex<Connection>>>,
+    fallback_conn: Arc<Mutex<Connection>>,
 }
 
 impl SqlitePageStore {
@@ -4850,23 +6841,26 @@ impl SqlitePageStore {
                 }
             }
         }
-        let fallback_conn = if ro_conns.is_empty() {
-            Some(rw_conn)
-        } else {
-            None
-        };
         Self {
             lru: Mutex::new((
                 HashMap::with_capacity(1024),
                 VecDeque::with_capacity(1024),
             )),
-            ro_conns,
+            ro_conns: RwLock::new(ro_conns),
             ro_rr: AtomicUsize::new(0),
-            fallback_conn,
+            fallback_conn: rw_conn,
         }
     }
 
-    fn put_pages(&self, pages: &[(u64, Vec<u8>)]) {
+    /// Closes all pooled read-only WAL connections so `SqliteStateProvider::drop` can run a
+    /// complete `PRAGMA wal_checkpoint(TRUNCATE)` without active sibling handles pinning the WAL.
+    pub(crate) fn close_ro_conns(&self) {
+        if let Ok(mut ro) = self.ro_conns.write() {
+            ro.clear();
+        }
+    }
+
+    pub(crate) fn put_pages(&self, pages: &[(u64, Vec<u8>)]) {
         if pages.is_empty() {
             return;
         }
@@ -4887,24 +6881,21 @@ impl SqlitePageStore {
         }
     }
 
-    fn clear_lru(&self) {
+    pub(crate) fn clear_lru(&self) {
         let mut g = self.lru.lock().unwrap();
         g.0.clear();
         g.1.clear();
     }
 
     fn with_ro_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        if !self.ro_conns.is_empty() {
-            let idx = self.ro_rr.fetch_add(1, AtomicOrdering::Relaxed) % self.ro_conns.len();
-            let c = self.ro_conns[idx].lock().unwrap();
+        let ro = self.ro_conns.read().unwrap();
+        if !ro.is_empty() {
+            let idx = self.ro_rr.fetch_add(1, AtomicOrdering::Relaxed) % ro.len();
+            let c = ro[idx].lock().unwrap();
             f(&c)
         } else {
-            let c = self
-                .fallback_conn
-                .as_ref()
-                .expect("SqlitePageStore fallback conn present")
-                .lock()
-                .unwrap();
+            drop(ro);
+            let c = self.fallback_conn.lock().unwrap();
             f(&c)
         }
     }
@@ -4959,20 +6950,29 @@ impl SmtPageLoader for SqlitePageStore {
 
 pub struct SqliteStateProvider {
     history_tier: Option<Arc<dyn HistoryTier>>,
+    /// Whether this SQLite database was opened in `WAL` journal mode.
+    use_wal: bool,
     /// Serializes all SQLite + RAM cache mutators so `commit_batch` can stage under a shared
     /// `cache.inner.read()` lock and execute SQLite I/O + `fsync()` without holding
     /// `cache.inner.write()` — keeping `/status`, `/prover/status`, `/supply`, and `fort_call`
     /// sub-millisecond even during max-capacity block commits.
-    /// Strict lock hierarchy: `writer_lock` -> `cache.inner` -> `conn` (never reversed).
-    writer_lock: Mutex<()>,
-    conn: Arc<Mutex<Connection>>,
-    cache: MemoryStateProvider,
+    /// Strict lock hierarchy: `writer_lock` -> `snapshot_barrier` -> `cache.inner` -> `conn` (never reversed).
+    pub(crate) writer_lock: Mutex<()>,
+    /// Synchronizes `export_snapshot` / streaming export (`read`) against the SQLite commit + RAM
+    /// cache flip window (`write`) so concurrent commits NEVER produce torn snapshots (`STORAGE-009`),
+    /// while fast RAM readers (`get_chain_meta`, `state_roots`, `get_storage`) remain non-blocking!
+    pub(crate) snapshot_barrier: RwLock<()>,
+    /// Declared BEFORE `page_store` and `conn` so its cloned `Arc<SqlitePageStore>` drops before
+    /// `page_store` and `conn`, guaranteeing all read-only WAL connections close before `conn`.
+    pub(crate) cache: MemoryStateProvider,
     /// Disk-backed paged nullifier SMT store + read-only WAL connection pool (`[CRIT-01]`).
-    page_store: Arc<SqlitePageStore>,
+    /// Declared BEFORE `conn` so `ro_conns` and `fallback_conn` drop before `conn` closes.
+    pub(crate) page_store: Arc<SqlitePageStore>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
     /// Next monotonic CoW `page_id` for `nullifier_smt_pages` (`[CRIT-01]`).
-    next_smt_page_id: Mutex<u64>,
+    pub(crate) next_smt_page_id: Mutex<u64>,
     /// Bounded hot RAM ring of recently spent nullifiers (`[CRIT-01]`).
-    hot_nullifiers: RwLock<HotNullifierRing>,
+    pub(crate) hot_nullifiers: RwLock<HotNullifierRing>,
     /// Whether `account_history`/`storage_history`/`custody_*_history` are written (`[CRIT-03]`).
     /// Controlled via `FORT_HISTORICAL_STATE=0|1` (default `true` for full archive/RPC parity).
     history_enabled: bool,
@@ -5001,10 +7001,31 @@ pub struct SqliteStateProvider {
 impl Drop for SqliteStateProvider {
     fn drop(&mut self) {
         let _ = self.release_signer_lease_inner();
+        // Close all pooled read-only WAL connections BEFORE checkpointing so SQLite checkpoints
+        // 100% of committed frames into the main `.sqlite` file instead of leaving writes stranded
+        // in `.sqlite-wal` on graceful shutdown.
+        self.page_store.close_ro_conns();
+        if let Ok(conn) = self.conn.lock() {
+            self.checkpoint_wal_locked(&conn);
+        }
     }
 }
 
 impl SqliteStateProvider {
+    /// Checkpoints SQLite WAL frames into the main database file (`TRUNCATE`, falling back to
+    /// `PASSIVE` if a concurrent reader holds a WAL read-mark) so graceful shutdown and cooled
+    /// history page reclamation are reflected immediately in the main `.sqlite` file.
+    fn checkpoint_wal_locked(&self, conn: &Connection) {
+        if !self.use_wal {
+            return;
+        }
+        let busy = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(1);
+        if busy != 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
     /// Idempotently releases cross-host lease heartbeat in BOTH SQLite and atomic lease file
     /// while preserving monotonic `fencing_token` (`[A01]`, `[D-HIGH-02]`).
     fn release_signer_lease_inner(&self) -> Result<()> {
@@ -5047,35 +7068,61 @@ impl SqliteStateProvider {
         if *appends < SIGNER_WAL_COMPACT_THRESHOLD {
             return Ok(());
         }
-        let (_compacted, next_floors) = SignerWatermarkSidecar::compact(
+        let (_compacted, next_floors) = SignerWatermarkSidecar::compact_with_height_locks(
             sidecar_path,
             &guard.local_signer_watermarks,
             &guard.local_bft_votes,
             &guard.local_bft_locks,
+            &guard.local_bft_locks_by_height,
             &guard.initialized_signers,
             &guard.signer_watermark_floors,
         )?;
         {
-            let conn = self.conn.lock().unwrap();
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO validator_signer_floors (chain_id, validator, floor_height) VALUES (?1, ?2, ?3) ON CONFLICT(chain_id, validator) DO UPDATE SET floor_height = MAX(floor_height, excluded.floor_height)",
-            )?;
-            for (&(cid, addr), &floor_h) in &next_floors {
-                stmt.execute(params![
-                    i64::try_from(cid)?,
-                    addr.as_bytes().as_slice(),
-                    i64::try_from(floor_h)?
-                ])?;
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut floor_stmt = tx.prepare_cached(
+                    "INSERT INTO validator_signer_floors (chain_id, validator, floor_height) VALUES (?1, ?2, ?3) ON CONFLICT(chain_id, validator) DO UPDATE SET floor_height = MAX(floor_height, excluded.floor_height)",
+                )?;
+                let mut prune_votes = tx.prepare_cached(
+                    "DELETE FROM validator_bft_votes WHERE chain_id = ?1 AND validator = ?2 AND height <= ?3",
+                )?;
+                let mut prune_ckpts = tx.prepare_cached(
+                    "DELETE FROM validator_signer_watermarks WHERE chain_id = ?1 AND validator = ?2 AND height <= ?3",
+                )?;
+                let mut prune_locks = tx.prepare_cached(
+                    "DELETE FROM validator_bft_locks_by_height WHERE chain_id = ?1 AND validator = ?2 AND height <= ?3",
+                )?;
+                for (&(cid, addr), &floor_h) in &next_floors {
+                    let cid_i64 = i64::try_from(cid)?;
+                    let floor_i64 = i64::try_from(floor_h)?;
+                    floor_stmt.execute(params![cid_i64, addr.as_bytes().as_slice(), floor_i64])?;
+                    // `STORAGE-011`: prune historical SQLite signer rows strictly `<= floor_height`
+                    // atomically AFTER `validator_signer_floors` is updated so disk stays bounded!
+                    prune_votes.execute(params![cid_i64, addr.as_bytes().as_slice(), floor_i64])?;
+                    prune_ckpts.execute(params![cid_i64, addr.as_bytes().as_slice(), floor_i64])?;
+                    prune_locks.execute(params![cid_i64, addr.as_bytes().as_slice(), floor_i64])?;
+                }
             }
+            tx.commit()?;
         }
-        // Also prune RAM vote & watermark maps below the persisted floor so RAM stays bounded (`[A-H03]`).
+        // Also prune RAM vote, watermark, per-height lock, and meta.signed_checkpoint_hashes maps
+        // strictly `<= floor_h` so RAM stays bounded (`[A-H03]`, `STORAGE-011`).
+        let mut min_meta_floor: Option<u64> = None;
         for (&key, &floor_h) in &next_floors {
+            min_meta_floor = Some(min_meta_floor.map_or(floor_h, |cur| cur.min(floor_h)));
             if let Some(votes) = guard.local_bft_votes.get_mut(&key) {
                 votes.retain(|(h, _, _), _| *h > floor_h);
             }
             if let Some(ckpts) = guard.local_signer_watermarks.get_mut(&key) {
                 ckpts.retain(|h, _| *h > floor_h);
             }
+            if let Some(by_h) = guard.local_bft_locks_by_height.get_mut(&key) {
+                by_h.retain(|h, _| *h > floor_h);
+            }
+        }
+        if let Some(f) = min_meta_floor {
+            guard.meta.signed_checkpoint_hashes.retain(|h, _| *h > f);
         }
         guard.signer_watermark_floors = next_floors;
         *appends = 0;
@@ -5184,25 +7231,7 @@ impl SqliteStateProvider {
     }
 
     fn extract_parent_hash_from_block_json(bjson: &str) -> Option<[u8; 32]> {
-        let val = serde_json::from_str::<serde_json::Value>(bjson).ok()?;
-        let ph = val.get("header")?.get("parent_hash")?;
-        if let Some(arr) = ph.as_array() {
-            if arr.len() != 32 {
-                return None;
-            }
-            let mut parent = [0u8; 32];
-            for (i, item) in arr.iter().enumerate() {
-                parent[i] = u8::try_from(item.as_u64()?).ok()?;
-            }
-            return (parent != [0u8; 32]).then_some(parent);
-        }
-        if let Some(hex_s) = ph.as_str() {
-            let trimmed = hex_s.strip_prefix("0x").unwrap_or(hex_s);
-            let bytes = hex::decode(trimmed).ok()?;
-            let parent: [u8; 32] = bytes.try_into().ok()?;
-            return (parent != [0u8; 32]).then_some(parent);
-        }
-        None
+        extract_parent_hash_from_block_storage(bjson)
     }
 
     /// Backfills `blocks.block_hash` for existing rows migrated from pre-v0.5.2 DBs (`[STATE-03]`, `[RPC-02]`):
@@ -5300,6 +7329,7 @@ impl SqliteStateProvider {
             bail!("history moved during conversion");
         }
         tx.commit()?;
+        self.checkpoint_wal_locked(&conn);
         Ok(())
     }
 
@@ -5338,6 +7368,7 @@ impl SqliteStateProvider {
         let tree = NoteCommitmentTree::from_leaves_fast(leaves);
         let archived_root = tree.root();
         let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         let archived_epoch = guard.meta.note_tree_epoch;
         let mut next_meta = guard.meta.clone();
@@ -5372,7 +7403,8 @@ impl SqliteStateProvider {
         let meta_json = serde_json::to_string(&next_meta)?;
         {
             let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT OR REPLACE INTO historical_epoch_roots (epoch, leaf_count, root, epoch_digest) VALUES (?1, ?2, ?3, ?4)",
                 params![
@@ -5402,21 +7434,12 @@ impl SqliteStateProvider {
             .insert(archived_epoch, (archived_root, epoch_digest));
         guard.meta = next_meta;
         guard.notes.clear();
+        guard.note_commitments.clear();
         guard.note_tree = new_tree;
         guard.known_note_roots = next_known;
         guard.note_root_history = next_history;
         guard.roots.note_root = new_root;
-        guard.roots.state_root = fold_custody_notes_into_state_root(
-            fold_custody_into_state_root(
-                compute_unified_state_root(
-                    &guard.roots.accounts_root,
-                    &guard.roots.note_root,
-                    &guard.roots.nullifier_root,
-                ),
-                compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
-            ),
-            compute_custody_notes_commitment(&guard.custody_notes, &guard.spent_custody_notes),
-        );
+        guard.recompute_state_root_in_place();
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
 
@@ -5586,6 +7609,29 @@ impl SqliteStateProvider {
                 lock_json TEXT NOT NULL,
                 PRIMARY KEY (chain_id, validator)
             );
+            CREATE TABLE IF NOT EXISTS validator_bft_locks_by_height (
+                chain_id INTEGER NOT NULL,
+                validator BLOB NOT NULL,
+                height INTEGER NOT NULL,
+                lock_json TEXT NOT NULL,
+                PRIMARY KEY (chain_id, validator, height)
+            );
+            CREATE TABLE IF NOT EXISTS pending_equivocation_evidence (
+                evidence_id BLOB PRIMARY KEY,
+                height INTEGER NOT NULL,
+                offender BLOB NOT NULL,
+                evidence_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_evidence_height ON pending_equivocation_evidence(height);
+            CREATE TABLE IF NOT EXISTS chain_meta_ext (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                ext_json TEXT NOT NULL,
+                supply_ext_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sponsor_budget_meta (
+                sponsor_id BLOB PRIMARY KEY,
+                meta_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS historical_epoch_notes (
                 epoch INTEGER NOT NULL,
                 local_index INTEGER NOT NULL,
@@ -5671,6 +7717,14 @@ impl SqliteStateProvider {
             }
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_blocks_hash ON blocks(block_hash)",
+                [],
+            )?;
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_shielded_notes_commitment ON shielded_notes(commitment)",
+                [],
+            )?;
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_historical_epoch_notes_commitment ON historical_epoch_notes(commitment)",
                 [],
             )?;
             if !has_col("validator_signer_lease", "ttl_ms")? {
@@ -5838,6 +7892,7 @@ impl SqliteStateProvider {
                     .map_err(|_| anyhow::anyhow!("corrupt note commitment in SQLite"))?;
                 let encrypted_note = decode_encrypted_note_sql_value(enc_raw)?;
                 leaves.push(cm);
+                inner.note_commitments.insert(cm);
                 inner.notes.push(ShieldedNoteRecord {
                     leaf_index,
                     commitment: cm,
@@ -5874,6 +7929,19 @@ impl SqliteStateProvider {
                 .optional()?;
             if let Some(mjson) = meta_opt {
                 inner.meta = serde_json::from_str(&mjson)?;
+            }
+            let meta_ext_opt: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT ext_json, supply_ext_json FROM chain_meta_ext WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((ejson, sjson)) = meta_ext_opt {
+                inner.chain_meta_ext = serde_json::from_str(&ejson)
+                    .context("corrupt ChainMetaExt JSON in chain_meta_ext")?;
+                inner.supply_ext = serde_json::from_str(&sjson)
+                    .context("corrupt SupplyStateExt JSON in chain_meta_ext")?;
             }
 
             // Load ONLY the latest `MAX_RAM_FINALITY_CERTS` into hot RAM cache on open (`[A07]` bounded
@@ -6016,6 +8084,71 @@ impl SqliteStateProvider {
                     inner.local_bft_locks.insert((cid, Address(val_arr)), lock);
                 }
             }
+            // Load durable per-height BFT lock states (`CONSENSUS-003`).
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT chain_id, validator, height, lock_json FROM validator_bft_locks_by_height",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (cid, val_b, h, ljson) = row?;
+                    let val_arr: [u8; 32] = val_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt validator address in validator_bft_locks_by_height")
+                    })?;
+                    let lock: BftLockState = serde_json::from_str(&ljson)
+                        .context("corrupt BftLockState JSON in validator_bft_locks_by_height")?;
+                    ensure!(
+                        lock.height == h,
+                        "validator_bft_locks_by_height height column mismatch ({h} != {})",
+                        lock.height
+                    );
+                    inner.initialized_signers.insert((cid, Address(val_arr)));
+                    inner
+                        .local_bft_locks_by_height
+                        .entry((cid, Address(val_arr)))
+                        .or_default()
+                        .insert(h, lock);
+                }
+            }
+            // Load durable pending equivocation evidence pool (`CONSENSUS-011`).
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT evidence_id, height, offender, evidence_json FROM pending_equivocation_evidence",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_b, h, off_b, ejson) = row?;
+                    let id_arr: [u8; 32] = id_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt evidence_id in pending_equivocation_evidence")
+                    })?;
+                    let off_arr: [u8; 32] = off_b.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt offender in pending_equivocation_evidence")
+                    })?;
+                    inner.pending_evidence.insert(
+                        id_arr,
+                        PendingEvidenceRecord {
+                            evidence_id: id_arr,
+                            height: h,
+                            offender: Address(off_arr),
+                            evidence_json: ejson,
+                        },
+                    );
+                }
+            }
             if let Some(ref sidecar_path) = signer_sidecar_path {
                 let loaded_wal = SignerWatermarkSidecar::load(sidecar_path)?;
                 loaded_wal_lines = loaded_wal.line_count;
@@ -6136,6 +8269,44 @@ impl SqliteStateProvider {
                         inner.local_bft_locks.insert((cid, addr), wal_lock);
                     }
                 }
+                for ((cid, addr), by_h) in loaded_wal.bft_locks_by_height {
+                    let slot = inner
+                        .local_bft_locks_by_height
+                        .entry((cid, addr))
+                        .or_default();
+                    for (h, wal_lock) in by_h {
+                        let use_wal = match slot.get(&h) {
+                            None => true,
+                            Some(db_lock) => {
+                                if let (Some(wlr), Some(dlr)) =
+                                    (wal_lock.locked_round, db_lock.locked_round)
+                                {
+                                    if wlr == dlr
+                                        && wal_lock.locked_block_hash != db_lock.locked_block_hash
+                                    {
+                                        bail!(
+                                            "per-height BFT lock conflict between SQLite and sidecar at chain {cid} height {h} locked_round {wlr}"
+                                        );
+                                    }
+                                }
+                                bft_lock_progress_key(&wal_lock) > bft_lock_progress_key(db_lock)
+                            }
+                        };
+                        if use_wal {
+                            let ljson = serde_json::to_string(&wal_lock)?;
+                            conn.execute(
+                                "INSERT OR REPLACE INTO validator_bft_locks_by_height (chain_id, validator, height, lock_json) VALUES (?1, ?2, ?3, ?4)",
+                                params![
+                                    i64::try_from(cid)?,
+                                    addr.as_bytes().as_slice(),
+                                    i64::try_from(h)?,
+                                    ljson
+                                ],
+                            )?;
+                            slot.insert(h, wal_lock);
+                        }
+                    }
+                }
             }
 
             // `[CRIT-02]` O(num_epochs) startup: load persisted `epoch_digest` directly from
@@ -6203,6 +8374,28 @@ impl SqliteStateProvider {
                     inner.sponsor_budgets.insert(id, budget);
                 }
             }
+            {
+                let mut stmt = conn.prepare("SELECT sponsor_id, meta_json FROM sponsor_budget_meta")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id_b, mjson) = row?;
+                    let id: [u8; 32] = id_b
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt sponsor_id length in sponsor_budget_meta"))?;
+                    let meta: SponsorBudgetMeta = serde_json::from_str(&mjson).with_context(|| {
+                        format!(
+                            "corrupt SponsorBudgetMeta JSON in SQLite for {}",
+                            hex::encode(id)
+                        )
+                    })?;
+                    if !meta.is_default() {
+                        inner.sponsor_meta.insert(id, meta);
+                    }
+                }
+            }
+            inner.reconcile_unspent_sponsor_budgets()?;
             {
                 let mut stmt = conn.prepare("SELECT sponsor_id, nonce FROM sponsor_used_nonces")?;
                 let rows = stmt.query_map([], |r| {
@@ -6345,12 +8538,10 @@ impl SqliteStateProvider {
             let note_root = inner.note_tree.root();
             inner.record_note_root(note_root);
             let nullifier_root = inner.nullifier_trie.root();
-            let state_root = fold_custody_notes_into_state_root(
-                fold_custody_into_state_root(
-                    compute_unified_state_root(&accounts_root, &note_root, &nullifier_root),
-                    compute_custody_commitment(&inner.custody_states, &inner.custody_buckets),
-                ),
-                compute_custody_notes_commitment(&inner.custody_notes, &inner.spent_custody_notes),
+            let state_root = inner.compute_current_state_root(
+                &accounts_root,
+                &note_root,
+                &nullifier_root,
             );
             inner.roots = StateRoots {
                 state_root,
@@ -6583,10 +8774,12 @@ impl SqliteStateProvider {
 
         Ok(Self {
             history_tier: None,
+            use_wal,
             writer_lock: Mutex::new(()),
-            conn: conn_arc,
+            snapshot_barrier: RwLock::new(()),
             cache,
             page_store,
+            conn: conn_arc,
             next_smt_page_id: Mutex::new(init_next_smt_page_id),
             hot_nullifiers: RwLock::new(init_hot_nullifiers),
             history_enabled,
@@ -6604,7 +8797,7 @@ impl SqliteStateProvider {
         })
     }
 
-    fn verify_and_renew_lease_locked(&self, conn: &Connection) -> Result<u64> {
+    pub(crate) fn verify_and_renew_lease_locked(&self, conn: &Connection) -> Result<u64> {
         let (Some(ref lease_path), Some(ref holder_id)) =
             (&self.signer_lease_path, &self.lease_holder_id)
         else {
@@ -6627,14 +8820,26 @@ impl SqliteStateProvider {
                 expected_token
             );
         }
-        let db_row: Option<(String, u64)> = conn
+        if file_rec.heartbeat_ms == 0 {
+            bail!(
+                "fenced stale writer: signer lease file {} has already been released",
+                lease_path.display()
+            );
+        }
+        let db_row: Option<(String, u64, u64)> = conn
             .query_row(
-                "SELECT holder_id, fencing_token FROM validator_signer_lease WHERE id = 1",
+                "SELECT holder_id, fencing_token, heartbeat_ms FROM validator_signer_lease WHERE id = 1",
                 [],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                },
             )
             .optional()?;
-        let Some((db_holder, db_token)) = db_row else {
+        let Some((db_holder, db_token, db_hb)) = db_row else {
             bail!("fenced stale writer: SQLite validator_signer_lease row missing");
         };
         if db_holder != *holder_id || db_token != expected_token {
@@ -6645,6 +8850,9 @@ impl SqliteStateProvider {
                 holder_id,
                 expected_token
             );
+        }
+        if db_hb == 0 {
+            bail!("fenced stale writer: SQLite signer lease has already been released");
         }
         let now_ms = unix_now_ms();
         let updated = conn.execute(
@@ -6672,6 +8880,35 @@ impl SqliteStateProvider {
         write_lease_file_atomic(lease_path, &rec)?;
         Ok(expected_token)
     }
+
+    /// Checks `new_notes` against SQLite `historical_epoch_notes` (`idx_historical_epoch_notes_commitment`)
+    /// so duplicate note commitments across rolled-over epochs fail closed (`MONETARY-005`).
+    fn check_historical_note_commitments_unique(
+        &self,
+        new_notes: &[([u8; 32], EncryptedNote)],
+    ) -> Result<()> {
+        if new_notes.is_empty() || self.note_tree_epoch() == 0 {
+            return Ok(());
+        }
+        self.page_store.with_ro_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT 1 FROM historical_epoch_notes WHERE commitment = ?1 LIMIT 1",
+            )?;
+            for (cm, _) in new_notes {
+                if stmt
+                    .query_row(params![cm.as_slice()], |_| Ok(()))
+                    .optional()?
+                    .is_some()
+                {
+                    bail!(
+                        "MONETARY-005: duplicate shielded note commitment {} already exists in historical epoch",
+                        hex::encode(cm)
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 impl StateProvider for SqliteStateProvider {
@@ -6694,8 +8931,87 @@ impl StateProvider for SqliteStateProvider {
         self.page_store.has_nullifier_in_db(nullifier)
     }
 
+    fn has_note_commitment(&self, commitment: &[u8; 32]) -> Result<bool> {
+        if self.cache.has_note_commitment(commitment)? {
+            return Ok(true);
+        }
+        if self.note_tree_epoch() == 0 {
+            return Ok(false);
+        }
+        self.page_store.with_ro_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT 1 FROM historical_epoch_notes WHERE commitment = ?1 LIMIT 1",
+            )?;
+            Ok(stmt
+                .query_row(params![commitment.as_slice()], |_| Ok(()))
+                .optional()?
+                .is_some())
+        })
+    }
+
     fn is_known_note_root(&self, root: &[u8; 32]) -> Result<bool> {
         self.cache.is_known_note_root(root)
+    }
+
+    fn known_note_root_window(&self) -> Result<(Vec<[u8; 32]>, Vec<[u8; 32]>)> {
+        self.cache.known_note_root_window()
+    }
+
+    fn active_note_epoch_and_len(&self) -> Result<(u64, u64)> {
+        self.cache.active_note_epoch_and_len()
+    }
+
+    fn active_note_commitments(&self) -> Result<Vec<[u8; 32]>> {
+        self.cache.active_note_commitments()
+    }
+
+    fn list_notes_by_epoch_and_indices(
+        &self,
+        epoch: u64,
+        indices: &[u64],
+    ) -> Result<Vec<ShieldedNoteRecord>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        if epoch == self.note_tree_epoch() {
+            return self.cache.list_notes_by_epoch_and_indices(epoch, indices);
+        }
+        if epoch > i64::MAX as u64 {
+            return Ok(Vec::new());
+        }
+        let ep_i64 = epoch as i64;
+        self.page_store.with_ro_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT local_index, commitment, encrypted_json FROM historical_epoch_notes WHERE epoch = ?1 AND local_index = ?2",
+            )?;
+            let mut out = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                if idx > i64::MAX as u64 {
+                    continue;
+                }
+                if let Some((leaf_index, cm_vec, enc_raw)) = stmt
+                    .query_row(params![ep_i64, idx as i64], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)? as u64,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, SqlValue>(2)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    let cm: [u8; 32] = cm_vec
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt historical note commitment in SQLite"))?;
+                    let encrypted_note = decode_encrypted_note_sql_value(enc_raw)?;
+                    out.push(ShieldedNoteRecord {
+                        leaf_index,
+                        commitment: cm,
+                        encrypted_note,
+                    });
+                }
+            }
+            Ok(out)
+        })
     }
 
     fn note_merkle_path(&self, leaf_index: u64) -> Result<Option<NoteMerklePath>> {
@@ -6717,15 +9033,80 @@ impl StateProvider for SqliteStateProvider {
     fn commit_chain_meta(&self, meta: ChainMeta) -> Result<()> {
         let json = serde_json::to_string(&meta)?;
         let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
+            let mut conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
                 "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                 params![json],
             )?;
+            tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.meta = meta;
+        guard.recompute_state_root_in_place();
+        Ok(())
+    }
+
+    fn get_chain_meta_ext(&self) -> Result<ChainMetaExt> {
+        self.cache.get_chain_meta_ext()
+    }
+
+    fn commit_chain_meta_ext(&self, ext: ChainMetaExt) -> Result<()> {
+        let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let supply_ext = self.cache.inner.read().unwrap().supply_ext.clone();
+        let ext_json = serde_json::to_string(&ext)?;
+        let supply_json = serde_json::to_string(&supply_ext)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
+                params![ext_json, supply_json],
+            )?;
+            tx.commit()?;
+        }
+        let mut guard = self.cache.inner.write().unwrap();
+        guard.chain_meta_ext = ext;
+        guard.recompute_state_root_in_place();
+        Ok(())
+    }
+
+    fn get_supply_ext(&self) -> Result<SupplyStateExt> {
+        self.cache.get_supply_ext()
+    }
+
+    fn commit_supply_ext(&self, mut ext: SupplyStateExt) -> Result<()> {
+        let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let (chain_meta_ext, unspent) = {
+            let guard = self.cache.inner.read().unwrap();
+            let sum = guard
+                .sponsor_budgets
+                .values()
+                .try_fold(0u128, |acc, b| acc.checked_add(b.remaining_budget))
+                .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))?;
+            (guard.chain_meta_ext.clone(), sum)
+        };
+        ext.unspent_sponsor_budgets = unspent;
+        let ext_json = serde_json::to_string(&chain_meta_ext)?;
+        let supply_json = serde_json::to_string(&ext)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
+                params![ext_json, supply_json],
+            )?;
+            tx.commit()?;
+        }
+        let mut guard = self.cache.inner.write().unwrap();
+        guard.supply_ext = ext;
         Ok(())
     }
 
@@ -6736,21 +9117,28 @@ impl StateProvider for SqliteStateProvider {
         receipts: &[([u8; 32], String)],
     ) -> Result<()> {
         let height_i64 = i64::try_from(height)?;
+        let _writer = self.writer_lock.lock().unwrap();
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        self.verify_and_renew_lease_locked(&conn)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO blocks (height, block_json) VALUES (?1, ?2) ON CONFLICT(height) DO UPDATE SET block_json = excluded.block_json",
             params![height_i64, block_json],
         )?;
         {
+            // Grok `CONSENSUS-007`: NEVER overwrite an existing confirmed receipt with a later
+            // duplicate/failed entry!
             let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
             )?;
             for (h, rj) in receipts {
                 stmt.execute(params![h.as_slice(), height_i64, rj])?;
             }
         }
         tx.commit()?;
+        if self.history_tier.is_some() {
+            self.checkpoint_wal_locked(&conn);
+        }
         Ok(())
     }
 
@@ -6758,6 +9146,7 @@ impl StateProvider for SqliteStateProvider {
         let height_i64 = i64::try_from(height)?;
         {
             let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
             conn.execute(
                 "UPDATE blocks SET block_hash = ?1 WHERE height = ?2",
                 params![block_hash.as_slice(), height_i64],
@@ -6863,7 +9252,8 @@ impl StateProvider for SqliteStateProvider {
         let _writer = self.writer_lock.lock().unwrap();
         let inserted_new = {
             let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let existed: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM finality_certificates WHERE height = ?1)",
                 params![height_i64],
@@ -6911,7 +9301,8 @@ impl StateProvider for SqliteStateProvider {
         let _writer = self.writer_lock.lock().unwrap();
         {
             let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let changed = tx.execute(
                 "UPDATE finality_certificates SET cert_json=?1 WHERE height=?2 AND cert_json=?3",
                 params![new, i64::try_from(height)?, old],
@@ -6987,6 +9378,7 @@ impl StateProvider for SqliteStateProvider {
     fn mark_reconciled(&self, height: u64) -> Result<()> {
         {
             let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
             if conn.execute(
                 "INSERT INTO local_reconciliation (id, checked_height)
                  SELECT 1, height FROM finality_certificates WHERE height=?1
@@ -7069,6 +9461,7 @@ impl StateProvider for SqliteStateProvider {
 
     fn mark_signer_initialized(&self, chain_id: u64, validator: &Address) -> Result<()> {
         let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         if guard.initialized_signers.contains(&(chain_id, *validator)) {
             return Ok(());
@@ -7100,6 +9493,7 @@ impl StateProvider for SqliteStateProvider {
         let chain_id_i64 = i64::try_from(chain_id)?;
         let height_i64 = i64::try_from(height)?;
         let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         // Check existing local watermark BEFORE mutating disk or RAM (`[P0-02]`)!
         if let Some(existing_map) = guard.local_signer_watermarks.get(&(chain_id, *validator)) {
@@ -7204,16 +9598,304 @@ impl StateProvider for SqliteStateProvider {
     fn register_sponsor_budget(&self, budget: SponsorBudget) -> Result<()> {
         let json = serde_json::to_string(&budget)?;
         let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let (ext_json, next_supply_ext) = {
+            let guard = self.cache.inner.read().unwrap();
+            let mut next_total = 0u128;
+            for (id, b) in &guard.sponsor_budgets {
+                let rem = if *id == budget.sponsor_id {
+                    budget.remaining_budget
+                } else {
+                    b.remaining_budget
+                };
+                next_total = next_total
+                    .checked_add(rem)
+                    .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))?;
+            }
+            if !guard.sponsor_budgets.contains_key(&budget.sponsor_id) {
+                next_total = next_total
+                    .checked_add(budget.remaining_budget)
+                    .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))?;
+            }
+            let mut s_ext = guard.supply_ext.clone();
+            s_ext.unspent_sponsor_budgets = next_total;
+            (serde_json::to_string(&guard.chain_meta_ext)?, s_ext)
+        };
+        let supply_json = serde_json::to_string(&next_supply_ext)?;
         {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
+            let mut conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
                 "INSERT OR REPLACE INTO sponsor_budgets (sponsor_id, budget_json) VALUES (?1, ?2)",
                 params![budget.sponsor_id.as_slice(), json],
             )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
+                params![ext_json, supply_json],
+            )?;
+            tx.commit()?;
         }
         let mut guard = self.cache.inner.write().unwrap();
         guard.sponsor_budgets.insert(budget.sponsor_id, budget);
+        guard.supply_ext = next_supply_ext;
+        guard.recompute_state_root_in_place();
         Ok(())
+    }
+
+    fn get_sponsor_budget_meta(&self, sponsor_id: &[u8; 32]) -> Result<Option<SponsorBudgetMeta>> {
+        self.cache.get_sponsor_budget_meta(sponsor_id)
+    }
+
+    fn register_fee_sponsor_budget(&self, budget: FeeSponsorBudget) -> Result<()> {
+        let id = budget.sponsor_id;
+        let legacy = budget.to_legacy_budget();
+        let meta = budget.to_meta();
+        let legacy_json = serde_json::to_string(&legacy)?;
+        let meta_json = if meta.is_default() {
+            None
+        } else {
+            Some(serde_json::to_string(&meta)?)
+        };
+        let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let (ext_json, next_supply_ext) = {
+            let guard = self.cache.inner.read().unwrap();
+            let mut next_total = 0u128;
+            for (eid, b) in &guard.sponsor_budgets {
+                let rem = if *eid == id {
+                    legacy.remaining_budget
+                } else {
+                    b.remaining_budget
+                };
+                next_total = next_total
+                    .checked_add(rem)
+                    .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))?;
+            }
+            if !guard.sponsor_budgets.contains_key(&id) {
+                next_total = next_total
+                    .checked_add(legacy.remaining_budget)
+                    .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))?;
+            }
+            let mut s_ext = guard.supply_ext.clone();
+            s_ext.unspent_sponsor_budgets = next_total;
+            (serde_json::to_string(&guard.chain_meta_ext)?, s_ext)
+        };
+        let supply_json = serde_json::to_string(&next_supply_ext)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO sponsor_budgets (sponsor_id, budget_json) VALUES (?1, ?2)",
+                params![id.as_slice(), legacy_json],
+            )?;
+            match &meta_json {
+                Some(mj) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO sponsor_budget_meta (sponsor_id, meta_json) VALUES (?1, ?2)",
+                        params![id.as_slice(), mj],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM sponsor_budget_meta WHERE sponsor_id = ?1",
+                        params![id.as_slice()],
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
+                params![ext_json, supply_json],
+            )?;
+            tx.commit()?;
+        }
+        let mut guard = self.cache.inner.write().unwrap();
+        guard.sponsor_budgets.insert(id, legacy);
+        if meta.is_default() {
+            guard.sponsor_meta.remove(&id);
+        } else {
+            guard.sponsor_meta.insert(id, meta);
+        }
+        guard.supply_ext = next_supply_ext;
+        guard.recompute_state_root_in_place();
+        Ok(())
+    }
+
+    fn total_unspent_sponsor_budgets(&self) -> Result<u128> {
+        self.cache.total_unspent_sponsor_budgets()
+    }
+
+    fn reclaim_sponsor_budget(
+        &self,
+        sponsor_id: &[u8; 32],
+        caller: &Address,
+        target_contract: &Address,
+        block_ms: u64,
+        force_revoke: bool,
+    ) -> Result<u128> {
+        let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let (
+            funder,
+            reclaimed,
+            updated_budget,
+            updated_custody,
+            updated_acct,
+            next_supply_ext,
+            ext_json,
+            hist_h,
+        ) = {
+            let guard = self.cache.inner.read().unwrap();
+            let meta = guard
+                .sponsor_meta
+                .get(sponsor_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("DAO-001: sponsor budget has no funder metadata"))?;
+            let funder = meta
+                .funder_contract
+                .ok_or_else(|| anyhow::anyhow!("DAO-001: sponsor budget is not contract-funded"))?;
+            ensure!(
+                funder == *caller,
+                "DAO-001: caller {} is not funder_contract {}",
+                caller.to_bech32m(),
+                funder.to_bech32m()
+            );
+            if let Some(scoped) = meta.target_contract {
+                ensure!(
+                    scoped == *target_contract,
+                    "DAO-001: reclaim target_contract mismatch"
+                );
+            }
+            ensure!(
+                force_revoke || (meta.expires_at_ms > 0 && block_ms >= meta.expires_at_ms),
+                "DAO-001: sponsor budget has not expired ({block_ms} < {})",
+                meta.expires_at_ms
+            );
+            let mut updated_budget = guard
+                .sponsor_budgets
+                .get(sponsor_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("DAO-001: sponsor budget not found"))?;
+            let reclaimed = updated_budget.remaining_budget;
+            updated_budget.remaining_budget = 0;
+
+            let updated_custody = if reclaimed > 0 {
+                guard
+                    .custody_states
+                    .get(&funder)
+                    .map(|cs| -> Result<ContractCustodyState> {
+                        let mut c = cs.clone();
+                        c.custody_balance = c
+                            .custody_balance
+                            .checked_add(reclaimed)
+                            .ok_or_else(|| anyhow::anyhow!("custody_balance overflow on reclaim"))?;
+                        Ok(c)
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let updated_acct = if reclaimed > 0 {
+                guard
+                    .accounts
+                    .get(&funder)
+                    .map(|a| -> Result<Account> {
+                        let mut na = a.clone();
+                        na.balance = na
+                            .balance
+                            .checked_add(reclaimed)
+                            .ok_or_else(|| anyhow::anyhow!("account balance overflow on reclaim"))?;
+                        Ok(na)
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let mut next_total = 0u128;
+            for (id, b) in &guard.sponsor_budgets {
+                let rem = if id == sponsor_id {
+                    0
+                } else {
+                    b.remaining_budget
+                };
+                next_total = next_total
+                    .checked_add(rem)
+                    .ok_or_else(|| anyhow::anyhow!("unspent_sponsor_budgets sum overflow"))?;
+            }
+            let mut s_ext = guard.supply_ext.clone();
+            s_ext.unspent_sponsor_budgets = next_total;
+            (
+                funder,
+                reclaimed,
+                updated_budget,
+                updated_custody,
+                updated_acct,
+                s_ext,
+                serde_json::to_string(&guard.chain_meta_ext)?,
+                guard.meta.height,
+            )
+        };
+
+        let budget_json = serde_json::to_string(&updated_budget)?;
+        let supply_json = serde_json::to_string(&next_supply_ext)?;
+        let hist_h_i64 = i64::try_from(hist_h)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO sponsor_budgets (sponsor_id, budget_json) VALUES (?1, ?2)",
+                params![sponsor_id.as_slice(), budget_json],
+            )?;
+            if let Some(ref cs) = updated_custody {
+                let cjson = serde_json::to_string(cs)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO custody_states (contract, custody_json) VALUES (?1, ?2)",
+                    params![funder.as_bytes().as_slice(), cjson],
+                )?;
+                if self.history_enabled {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO custody_history (contract, height, state_json) VALUES (?1, ?2, ?3)",
+                        params![funder.as_bytes().as_slice(), hist_h_i64, cjson],
+                    )?;
+                }
+            }
+            if let Some(ref acct) = updated_acct {
+                let ajson = serde_json::to_string(acct)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO accounts (address, account_json) VALUES (?1, ?2)",
+                    params![funder.as_bytes().as_slice(), ajson],
+                )?;
+                if self.history_enabled {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO account_history (address, height, account_json) VALUES (?1, ?2, ?3)",
+                        params![funder.as_bytes().as_slice(), hist_h_i64, ajson],
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
+                params![ext_json, supply_json],
+            )?;
+            tx.commit()?;
+        }
+        let mut guard = self.cache.inner.write().unwrap();
+        guard.sponsor_budgets.insert(*sponsor_id, updated_budget);
+        if let Some(cs) = updated_custody {
+            guard.custody_states.insert(funder, cs);
+        }
+        if let Some(acct) = updated_acct {
+            let cm = acct.commitment();
+            guard.accounts.insert(funder, acct);
+            guard
+                .accounts_trie
+                .insert_hashed(smt_key_hash(funder.as_bytes()), cm);
+            guard.roots.accounts_root = guard.accounts_trie.root();
+        }
+        guard.supply_ext = next_supply_ext;
+        guard.recompute_state_root_in_place();
+        Ok(reclaimed)
     }
 
     fn get_custody_state(&self, contract: &Address) -> Result<Option<ContractCustodyState>> {
@@ -7455,9 +10137,11 @@ impl StateProvider for SqliteStateProvider {
             )
         };
         let meta_json = serde_json::to_string(&next_meta)?;
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         {
             let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) \
                  SELECT ?1, leaf_index, commitment, encrypted_json FROM shielded_notes",
@@ -7493,21 +10177,12 @@ impl StateProvider for SqliteStateProvider {
             .insert(archived_epoch, (archived_root, epoch_digest));
         guard.meta = next_meta;
         guard.notes.clear();
+        guard.note_commitments.clear();
         guard.note_tree = new_tree;
         guard.known_note_roots = next_known;
         guard.note_root_history = next_history;
         guard.roots.note_root = new_root;
-        guard.roots.state_root = fold_custody_notes_into_state_root(
-            fold_custody_into_state_root(
-                compute_unified_state_root(
-                    &guard.roots.accounts_root,
-                    &guard.roots.note_root,
-                    &guard.roots.nullifier_root,
-                ),
-                compute_custody_commitment(&guard.custody_states, &guard.custody_buckets),
-            ),
-            compute_custody_notes_commitment(&guard.custody_notes, &guard.spent_custody_notes),
-        );
+        guard.recompute_state_root_in_place();
         Ok((guard.meta.note_tree_epoch, archived_root))
     }
 
@@ -7532,6 +10207,7 @@ impl StateProvider for SqliteStateProvider {
         let height_i64 = i64::try_from(height)?;
         let round_i64 = i64::from(round);
         let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
         let key = (height, round, vote_type.to_string());
         if let Some(existing_map) = guard.local_bft_votes.get(&(chain_id, *validator)) {
@@ -7627,34 +10303,409 @@ impl StateProvider for SqliteStateProvider {
     ) -> Result<()> {
         let chain_id_i64 = i64::try_from(chain_id)?;
         let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
-        // [A-C02] Enforce monotonic lock transition at the storage layer BEFORE touching WAL or SQLite!
-        validate_bft_lock_transition(guard.local_bft_locks.get(&(chain_id, *validator)), lock)?;
+        // `CONSENSUS-003` & `[A-C02]`: Enforce per-height monotonic lock transition AND legacy
+        // single-slot monotonicity without letting a stale pre-fix pipelined height (`> committed+1`)
+        // brick restart at `committed_height + 1`!
+        let prev_at_h = guard
+            .local_bft_locks_by_height
+            .get(&(chain_id, *validator))
+            .and_then(|m| m.get(&lock.height));
+        validate_bft_lock_for_height_transition(prev_at_h, lock)?;
+        let committed_h = guard.meta.height;
+        let max_legacy_h = committed_h.saturating_add(1);
+        let legacy_cur = guard.local_bft_locks.get(&(chain_id, *validator));
+        let legacy_is_poisoned_pipeline = committed_h > 0
+            && lock.height == max_legacy_h
+            && legacy_cur.is_some_and(|cur| cur.height > max_legacy_h);
+        if !legacy_is_poisoned_pipeline {
+            validate_bft_lock_transition(legacy_cur, lock)?;
+        }
+        let update_legacy = lock.height <= max_legacy_h || committed_h == 0;
         {
             let conn = self.conn.lock().unwrap();
             self.verify_and_renew_lease_locked(&conn)?;
         }
         if let Some(ref sidecar_path) = self.signer_sidecar_path {
-            SignerWatermarkSidecar::append_bft_lock(sidecar_path, chain_id, validator, lock)?;
+            SignerWatermarkSidecar::append_bft_lock_for_height(
+                sidecar_path,
+                chain_id,
+                validator,
+                lock,
+            )?;
             guard.initialized_signers.insert((chain_id, *validator));
+            guard
+                .local_bft_locks_by_height
+                .entry((chain_id, *validator))
+                .or_default()
+                .insert(lock.height, lock.clone());
+            if update_legacy {
+                SignerWatermarkSidecar::append_bft_lock(sidecar_path, chain_id, validator, lock)?;
+                guard
+                    .local_bft_locks
+                    .insert((chain_id, *validator), lock.clone());
+            }
+        }
+        let ljson = serde_json::to_string(lock)?;
+        let h_i64 = i64::try_from(lock.height)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if update_legacy {
+                tx.execute(
+                    "INSERT OR REPLACE INTO validator_bft_locks (chain_id, validator, lock_json) VALUES (?1, ?2, ?3)",
+                    params![chain_id_i64, validator.as_bytes().as_slice(), ljson],
+                )?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO validator_bft_locks_by_height (chain_id, validator, height, lock_json) VALUES (?1, ?2, ?3, ?4)",
+                params![chain_id_i64, validator.as_bytes().as_slice(), h_i64, ljson],
+            )?;
+            tx.commit()?;
+        }
+        guard.initialized_signers.insert((chain_id, *validator));
+        if update_legacy {
             guard
                 .local_bft_locks
                 .insert((chain_id, *validator), lock.clone());
         }
-        let ljson = serde_json::to_string(lock)?;
+        guard
+            .local_bft_locks_by_height
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(lock.height, lock.clone());
+        self.maybe_compact_signer_wal_locked(&mut guard)?;
+        Ok(())
+    }
+
+    fn load_bft_lock_state_for_height(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        height: u64,
+    ) -> Result<Option<BftLockState>> {
+        self.cache
+            .load_bft_lock_state_for_height(chain_id, validator, height)
+    }
+
+    fn save_bft_lock_state_for_height(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        lock: &BftLockState,
+    ) -> Result<()> {
+        let chain_id_i64 = i64::try_from(chain_id)?;
+        let h_i64 = i64::try_from(lock.height)?;
+        let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let mut guard = self.cache.inner.write().unwrap();
+        let prev = guard
+            .local_bft_locks_by_height
+            .get(&(chain_id, *validator))
+            .and_then(|m| m.get(&lock.height));
+        validate_bft_lock_for_height_transition(prev, lock)?;
+        if let Some(&floor) = guard.signer_watermark_floors.get(&(chain_id, *validator)) {
+            ensure!(
+                lock.height > floor,
+                "bft lock guard: height {} is at or below compacted signer floor {floor}",
+                lock.height
+            );
+        }
         {
             let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "INSERT OR REPLACE INTO validator_bft_locks (chain_id, validator, lock_json) VALUES (?1, ?2, ?3)",
-                params![chain_id_i64, validator.as_bytes().as_slice(), ljson],
+            self.verify_and_renew_lease_locked(&conn)?;
+        }
+        // `CONSENSUS-003`: NEVER advance legacy `validator_bft_locks` to pipelined heights
+        // strictly above `committed_height + 1` before `B_H` commits!
+        let max_legacy_h = guard.meta.height.saturating_add(1);
+        let update_legacy = lock.height <= max_legacy_h
+            && match guard.local_bft_locks.get(&(chain_id, *validator)) {
+                None => true,
+                Some(cur) => {
+                    lock.height >= cur.height
+                        && validate_bft_lock_transition(Some(cur), lock).is_ok()
+                }
+            };
+        if let Some(ref sidecar_path) = self.signer_sidecar_path {
+            SignerWatermarkSidecar::append_bft_lock_for_height(
+                sidecar_path,
+                chain_id,
+                validator,
+                lock,
             )?;
+            guard.initialized_signers.insert((chain_id, *validator));
+            guard
+                .local_bft_locks_by_height
+                .entry((chain_id, *validator))
+                .or_default()
+                .insert(lock.height, lock.clone());
+            if update_legacy {
+                SignerWatermarkSidecar::append_bft_lock(sidecar_path, chain_id, validator, lock)?;
+                guard
+                    .local_bft_locks
+                    .insert((chain_id, *validator), lock.clone());
+            }
+        }
+        let ljson = serde_json::to_string(lock)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO validator_bft_locks_by_height (chain_id, validator, height, lock_json) VALUES (?1, ?2, ?3, ?4)",
+                params![chain_id_i64, validator.as_bytes().as_slice(), h_i64, ljson],
+            )?;
+            if update_legacy {
+                tx.execute(
+                    "INSERT OR REPLACE INTO validator_bft_locks (chain_id, validator, lock_json) VALUES (?1, ?2, ?3)",
+                    params![chain_id_i64, validator.as_bytes().as_slice(), ljson],
+                )?;
+            }
+            tx.commit()?;
         }
         guard.initialized_signers.insert((chain_id, *validator));
         guard
-            .local_bft_locks
-            .insert((chain_id, *validator), lock.clone());
+            .local_bft_locks_by_height
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(lock.height, lock.clone());
+        if update_legacy {
+            guard
+                .local_bft_locks
+                .insert((chain_id, *validator), lock.clone());
+        }
         self.maybe_compact_signer_wal_locked(&mut guard)?;
         Ok(())
+    }
+
+    fn list_bft_lock_states(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+    ) -> Result<BTreeMap<u64, BftLockState>> {
+        self.cache.list_bft_lock_states(chain_id, validator)
+    }
+
+    fn prune_bft_lock_states_below(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        min_keep_height: u64,
+    ) -> Result<usize> {
+        let chain_id_i64 = i64::try_from(chain_id)?;
+        let min_i64 = i64::try_from(min_keep_height)?;
+        let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let mut guard = self.cache.inner.write().unwrap();
+        {
+            let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            conn.execute(
+                "DELETE FROM validator_bft_locks_by_height WHERE chain_id = ?1 AND validator = ?2 AND height < ?3",
+                params![chain_id_i64, validator.as_bytes().as_slice(), min_i64],
+            )?;
+        }
+        let Some(map) = guard
+            .local_bft_locks_by_height
+            .get_mut(&(chain_id, *validator))
+        else {
+            return Ok(0);
+        };
+        let before = map.len();
+        map.retain(|&h, _| h >= min_keep_height);
+        Ok(before.saturating_sub(map.len()))
+    }
+
+    fn record_bft_commit_vote_with_lock(
+        &self,
+        chain_id: u64,
+        validator: &Address,
+        lock: &BftLockState,
+        round: u32,
+        block_hash: [u8; 32],
+    ) -> Result<()> {
+        ensure!(
+            lock.locked_block_hash == Some(block_hash)
+                && lock.locked_round.is_some_and(|lr| lr >= round),
+            "CONSENSUS-003: Commit vote for ({}, r={round}) requires matching durable lock",
+            lock.height
+        );
+        let chain_id_i64 = i64::try_from(chain_id)?;
+        let height = lock.height;
+        let height_i64 = i64::try_from(height)?;
+        let round_i64 = i64::from(round);
+        let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
+        let mut guard = self.cache.inner.write().unwrap();
+
+        let vote_key = (height, round, "commit".to_string());
+        if let Some(existing_map) = guard.local_bft_votes.get(&(chain_id, *validator)) {
+            if let Some(&prev) = existing_map.get(&vote_key) {
+                if prev != block_hash {
+                    bail!(
+                        "bft equivocation guard: validator {} already signed commit for {} at ({height}, r={round}), refusing {}",
+                        validator.to_bech32m(),
+                        hex::encode(prev),
+                        hex::encode(block_hash)
+                    );
+                }
+            }
+        }
+        if let Some(&floor) = guard.signer_watermark_floors.get(&(chain_id, *validator)) {
+            ensure!(
+                height > floor,
+                "bft equivocation guard: height {height} is at or below compacted signer floor {floor}"
+            );
+        }
+        let prev_lock = guard
+            .local_bft_locks_by_height
+            .get(&(chain_id, *validator))
+            .and_then(|m| m.get(&height));
+        validate_bft_lock_for_height_transition(prev_lock, lock)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+        }
+        // `CONSENSUS-003`: NEVER advance legacy `validator_bft_locks` to pipelined heights
+        // strictly above `committed_height + 1` before `B_H` commits!
+        let max_legacy_h = guard.meta.height.saturating_add(1);
+        let update_legacy = height <= max_legacy_h
+            && match guard.local_bft_locks.get(&(chain_id, *validator)) {
+                None => true,
+                Some(cur) => {
+                    height >= cur.height && validate_bft_lock_transition(Some(cur), lock).is_ok()
+                }
+            };
+        if let Some(ref sidecar_path) = self.signer_sidecar_path {
+            SignerWatermarkSidecar::append_bft_lock_for_height(
+                sidecar_path,
+                chain_id,
+                validator,
+                lock,
+            )?;
+            SignerWatermarkSidecar::append_bft_vote(
+                sidecar_path,
+                chain_id,
+                validator,
+                height,
+                round,
+                "commit",
+                block_hash,
+            )?;
+            guard.initialized_signers.insert((chain_id, *validator));
+            guard
+                .local_bft_locks_by_height
+                .entry((chain_id, *validator))
+                .or_default()
+                .insert(height, lock.clone());
+            guard
+                .local_bft_votes
+                .entry((chain_id, *validator))
+                .or_default()
+                .insert(vote_key.clone(), block_hash);
+            if update_legacy {
+                SignerWatermarkSidecar::append_bft_lock(sidecar_path, chain_id, validator, lock)?;
+                guard
+                    .local_bft_locks
+                    .insert((chain_id, *validator), lock.clone());
+            }
+        }
+        let ljson = serde_json::to_string(lock)?;
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO validator_bft_locks_by_height (chain_id, validator, height, lock_json) VALUES (?1, ?2, ?3, ?4)",
+                params![chain_id_i64, validator.as_bytes().as_slice(), height_i64, ljson],
+            )?;
+            if update_legacy {
+                tx.execute(
+                    "INSERT OR REPLACE INTO validator_bft_locks (chain_id, validator, lock_json) VALUES (?1, ?2, ?3)",
+                    params![chain_id_i64, validator.as_bytes().as_slice(), ljson],
+                )?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO validator_bft_votes (chain_id, validator, height, round, vote_type, block_hash) VALUES (?1, ?2, ?3, ?4, 'commit', ?5)",
+                params![
+                    chain_id_i64,
+                    validator.as_bytes().as_slice(),
+                    height_i64,
+                    round_i64,
+                    block_hash.as_slice()
+                ],
+            )?;
+            tx.commit()?;
+        }
+        guard.initialized_signers.insert((chain_id, *validator));
+        guard
+            .local_bft_locks_by_height
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(height, lock.clone());
+        if update_legacy {
+            guard
+                .local_bft_locks
+                .insert((chain_id, *validator), lock.clone());
+        }
+        guard
+            .local_bft_votes
+            .entry((chain_id, *validator))
+            .or_default()
+            .insert(vote_key, block_hash);
+        self.maybe_compact_signer_wal_locked(&mut guard)?;
+        Ok(())
+    }
+
+    fn persist_pending_evidence(&self, record: PendingEvidenceRecord) -> Result<()> {
+        let h_i64 = i64::try_from(record.height)?;
+        let _writer = self.writer_lock.lock().unwrap();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_equivocation_evidence (evidence_id, height, offender, evidence_json) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    record.evidence_id.as_slice(),
+                    h_i64,
+                    record.offender.as_bytes().as_slice(),
+                    record.evidence_json
+                ],
+            )?;
+            tx.commit()?;
+        }
+        self.cache.persist_pending_evidence(record)
+    }
+
+    fn list_pending_evidence(&self) -> Result<Vec<PendingEvidenceRecord>> {
+        self.cache.list_pending_evidence()
+    }
+
+    fn remove_pending_evidence(&self, evidence_id: &[u8; 32]) -> Result<bool> {
+        let _writer = self.writer_lock.lock().unwrap();
+        {
+            let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            conn.execute(
+                "DELETE FROM pending_equivocation_evidence WHERE evidence_id = ?1",
+                params![evidence_id.as_slice()],
+            )?;
+        }
+        self.cache.remove_pending_evidence(evidence_id)
+    }
+
+    fn prune_pending_evidence_below(&self, min_height: u64) -> Result<usize> {
+        let min_i64 = i64::try_from(min_height)?;
+        let _writer = self.writer_lock.lock().unwrap();
+        {
+            let conn = self.conn.lock().unwrap();
+            self.verify_and_renew_lease_locked(&conn)?;
+            conn.execute(
+                "DELETE FROM pending_equivocation_evidence WHERE height < ?1",
+                params![min_i64],
+            )?;
+        }
+        self.cache.prune_pending_evidence_below(min_height)
     }
 
     fn compute_manifest_hash(&self) -> Result<[u8; 32]> {
@@ -7695,11 +10746,114 @@ impl StateProvider for SqliteStateProvider {
         self.cache.prove_storage_smt(contract, key)
     }
 
+    fn prove_nullifier_smt(&self, nullifier: &[u8; 32]) -> Result<Option<Vec<(bool, [u8; 32])>>> {
+        self.cache.prove_nullifier_smt(nullifier)
+    }
+
+    fn export_snapshot_with_roots(&self) -> Result<(FullStateSnapshot, StateRoots)> {
+        let _snap_guard = self.snapshot_barrier.read().unwrap();
+        let guard = self.cache.inner.read().unwrap();
+        let roots = guard.roots;
+        let mut snap = guard.to_full_snapshot();
+        if guard.paged_nullifiers {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT nullifier FROM nullifiers ORDER BY nullifier ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+            let mut nfs = Vec::new();
+            for row in rows {
+                let arr: [u8; 32] = row?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("corrupt nullifier in SQLite during snapshot export"))?;
+                nfs.push(arr);
+            }
+            snap.nullifiers = nfs;
+        }
+        if snap.historical_epochs.is_empty() && !snap.meta.retained_epoch_note_roots.is_empty() {
+            let conn = self.conn.lock().unwrap();
+            snap.historical_epochs = load_sqlite_historical_epochs(&conn)?;
+        }
+        Ok((snap, roots))
+    }
+
+    fn stream_nullifiers_after(
+        &self,
+        after: Option<[u8; 32]>,
+        limit: usize,
+    ) -> Result<Vec<[u8; 32]>> {
+        let safe_limit = limit.min(MAX_QUERY_LIMIT);
+        if safe_limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.page_store.with_ro_conn(|conn| {
+            let mut out = Vec::with_capacity(safe_limit.min(4096));
+            if let Some(prev) = after {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT nullifier FROM nullifiers WHERE nullifier > ?1 ORDER BY nullifier ASC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![prev.as_slice(), safe_limit as i64], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })?;
+                for row in rows {
+                    let arr: [u8; 32] = row?.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt nullifier length in SQLite stream")
+                    })?;
+                    out.push(arr);
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT nullifier FROM nullifiers ORDER BY nullifier ASC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![safe_limit as i64], |r| r.get::<_, Vec<u8>>(0))?;
+                for row in rows {
+                    let arr: [u8; 32] = row?.try_into().map_err(|_| {
+                        anyhow::anyhow!("corrupt nullifier length in SQLite stream")
+                    })?;
+                    out.push(arr);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn list_historical_epoch_summaries(&self) -> Result<Vec<(u64, [u8; 32], u64, [u8; 32])>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT epoch, root, leaf_count, epoch_digest FROM historical_epoch_roots ORDER BY epoch ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (ep_raw, root_v, count_raw, dig_opt) = row?;
+            let ep = u64::try_from(ep_raw)?;
+            let root: [u8; 32] = root_v
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("corrupt historical_epoch_roots root"))?;
+            let count = u64::try_from(count_raw)?;
+            let digest: [u8; 32] = match dig_opt {
+                Some(v) => v
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("corrupt historical_epoch_roots epoch_digest"))?,
+                None => stream_sqlite_epoch_digest(&conn, ep, &root)?,
+            };
+            out.push((ep, root, count, digest));
+        }
+        Ok(out)
+    }
+
     fn preview_batch_roots(&self, batch: &StateWriteBatch) -> Result<StateRoots> {
+        self.check_historical_note_commitments_unique(&batch.new_notes)?;
         self.cache.preview_batch_roots(batch)
     }
 
     fn preview_batch_roots_staged(&self, batch: &mut StateWriteBatch) -> Result<StateRoots> {
+        self.check_historical_note_commitments_unique(&batch.new_notes)?;
         self.cache.preview_batch_roots_staged(batch)
     }
 
@@ -7708,6 +10862,10 @@ impl StateProvider for SqliteStateProvider {
         ancestors: &[(&StateWriteBatch, StateRoots)],
         batch: &mut StateWriteBatch,
     ) -> Result<StateRoots> {
+        for (anc, _) in ancestors {
+            self.check_historical_note_commitments_unique(&anc.new_notes)?;
+        }
+        self.check_historical_note_commitments_unique(&batch.new_notes)?;
         self.cache
             .preview_chained_batch_roots_staged(ancestors, batch)
     }
@@ -7720,6 +10878,8 @@ impl StateProvider for SqliteStateProvider {
         // concurrent RPC readers (`/status`, `/prover/status`, `/supply`, `fort_call`) NEVER stall
         // behind multi-megabyte SQLite commits.
         let _writer = self.writer_lock.lock().unwrap();
+        // `MONETARY-005`: reject duplicate shielded note commitments across rolled-over historical epochs!
+        self.check_historical_note_commitments_unique(&batch.new_notes)?;
         let (
             will_rollover,
             prev_nf_trie,
@@ -7765,10 +10925,12 @@ impl StateProvider for SqliteStateProvider {
                 },
                 // `[CRIT-02]` Zero-clone SQLite rollover: NEVER clone `guard.notes` (~1.57 GiB)!
                 notes: Vec::new(),
+                note_commitments: HashSet::new(),
                 historical_epoch_notes: BTreeMap::new(),
                 historical_epoch_trees: BTreeMap::new(),
                 cached_historical_epoch_digests: guard.cached_historical_epoch_digests.clone(),
                 sponsor_budgets: guard.sponsor_budgets.clone(),
+                sponsor_meta: guard.sponsor_meta.clone(),
                 sponsor_used_nonces: guard.sponsor_used_nonces.clone(),
                 sponsor_budget_epochs: guard.sponsor_budget_epochs.clone(),
                 custody_states: guard.custody_states.clone(),
@@ -7780,12 +10942,16 @@ impl StateProvider for SqliteStateProvider {
                 note_root_history: guard.note_root_history.clone(),
                 roots: guard.roots,
                 meta: guard.meta.clone(),
+                chain_meta_ext: guard.chain_meta_ext.clone(),
+                supply_ext: guard.supply_ext.clone(),
                 finality_certs: BTreeMap::new(),
                 local_signer_watermarks: BTreeMap::new(),
                 signer_watermark_floors: BTreeMap::new(),
                 initialized_signers: BTreeSet::new(),
                 local_bft_votes: BTreeMap::new(),
                 local_bft_locks: BTreeMap::new(),
+                local_bft_locks_by_height: BTreeMap::new(),
+                pending_evidence: BTreeMap::new(),
                 cached_notes_manifest: Arc::new(Mutex::new((0, 0, Vec::new()))),
                 earliest_historical_state_height: guard.earliest_historical_state_height,
                 account_history: BTreeMap::new(),
@@ -7802,6 +10968,7 @@ impl StateProvider for SqliteStateProvider {
                     Some(&guard.note_tree)
                 },
                 Some(&guard.nullifiers),
+                Some(&guard.note_commitments),
                 true,
                 Some(self.page_store.as_ref()),
                 sql_rollover_prefix.as_deref(),
@@ -7821,10 +10988,12 @@ impl StateProvider for SqliteStateProvider {
         let roots = applied.roots;
         let hist_h_i64 = i64::try_from(staged.meta.height)?;
 
-        // `[CRIT-01]` Flush modified nullifier SMT subtrees into immutable CoW pages BEFORE locking
-        // SQLite so RAM stays strictly O(1) (`<= 255` top-level nodes).
+        // `[CRIT-01]` & `STORAGE-008`: Rebind unchanged CoW pages BEFORE retiring replaced pages
+        // and flushing modified subtrees so Chained HotStuff `precomputed_transition` reuse NEVER
+        // leaks pages in `nullifier_smt_pages`!
         let (smt_root_blob, smt_new_pages, smt_retired_pages, smt_next_page_id) =
             if !batch.nullifiers.is_empty() {
+                staged.nullifier_trie.rebind_unchanged_pages(&prev_nf_trie);
                 let retired = prev_nf_trie
                     .collect_replaced_pages(&staged.nullifier_trie, self.page_store.as_ref())?;
                 let next_pid_guard = self.next_smt_page_id.lock().unwrap();
@@ -7853,9 +11022,14 @@ impl StateProvider for SqliteStateProvider {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        // `STORAGE-009`: Hold `snapshot_barrier.write()` across SQLite commit + RAM pointer swap
+        // so concurrent `export_snapshot` / streaming export NEVER observes torn disk vs RAM state,
+        // while fast RPC readers (`cache.inner.read()`) remain completely unblocked during SQLite I/O!
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         let (committed_block_hash, inserted_cert_height, pruned_earliest_height) = {
             let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         {
             let mut acct_stmt = tx.prepare_cached(
@@ -7982,15 +11156,17 @@ impl StateProvider for SqliteStateProvider {
                     gc_stmt.execute(params![retire_h, i64::try_from(pid)?])?;
                 }
             }
-            tx.execute(
-                "DELETE FROM nullifier_smt_pages WHERE page_id IN (SELECT page_id FROM nullifier_smt_gc WHERE retire_height <= ?1)",
-                params![hist_h_i64],
-            )?;
-            tx.execute(
-                "DELETE FROM nullifier_smt_gc WHERE retire_height <= ?1",
-                params![hist_h_i64],
-            )?;
         }
+        // `STORAGE-008`: Run SMT page GC unconditionally on every block commit (even when
+        // `batch.nullifiers` is empty) so retired CoW pages never linger indefinitely!
+        tx.execute(
+            "DELETE FROM nullifier_smt_pages WHERE page_id IN (SELECT page_id FROM nullifier_smt_gc WHERE retire_height <= ?1)",
+            params![hist_h_i64],
+        )?;
+        tx.execute(
+            "DELETE FROM nullifier_smt_gc WHERE retire_height <= ?1",
+            params![hist_h_i64],
+        )?;
         if !applied.rollovers.is_empty() {
             let mut hist_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO historical_epoch_notes (epoch, local_index, commitment, encrypted_json) VALUES (?1, ?2, ?3, ?4)",
@@ -8084,8 +11260,10 @@ impl StateProvider for SqliteStateProvider {
                         "INSERT OR IGNORE INTO note_roots (root) VALUES (?1)",
                         params![latest_root.as_slice()],
                     )?;
+                    // `STORAGE-013`: Retain EXACTLY the newest `MAX_RETAINED_NOTE_ROOTS` rows even
+                    // when `AUTOINCREMENT` `seq` has gaps after `INSERT OR IGNORE` / deletions!
                     tx.execute(
-                        "DELETE FROM note_roots WHERE seq <= (SELECT COALESCE(MAX(seq), 0) - ?1 FROM note_roots)",
+                        "DELETE FROM note_roots WHERE seq IN (SELECT seq FROM note_roots ORDER BY seq DESC LIMIT -1 OFFSET ?1)",
                         params![MAX_RETAINED_NOTE_ROOTS as i64],
                     )?;
                 }
@@ -8128,6 +11306,36 @@ impl StateProvider for SqliteStateProvider {
             for (id, ep) in &batch.sponsor_epoch_updates {
                 stmt.execute(params![id.as_slice(), i64::try_from(*ep)?])?;
             }
+        }
+        if !batch.sponsor_meta_updates.is_empty() {
+            let mut up = tx.prepare_cached(
+                "INSERT OR REPLACE INTO sponsor_budget_meta (sponsor_id, meta_json) VALUES (?1, ?2)",
+            )?;
+            let mut del = tx.prepare_cached(
+                "DELETE FROM sponsor_budget_meta WHERE sponsor_id = ?1",
+            )?;
+            for (id, meta_opt) in &batch.sponsor_meta_updates {
+                match meta_opt {
+                    Some(m) if !m.is_default() => {
+                        let mjson = serde_json::to_string(m)?;
+                        up.execute(params![id.as_slice(), mjson])?;
+                    }
+                    _ => {
+                        del.execute(params![id.as_slice()])?;
+                    }
+                }
+            }
+        }
+        if batch.chain_meta_ext.is_some()
+            || batch.supply_ext.is_some()
+            || !batch.sponsor_updates.is_empty()
+        {
+            let ext_json = serde_json::to_string(&staged.chain_meta_ext)?;
+            let supply_json = serde_json::to_string(&staged.supply_ext)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
+                params![ext_json, supply_json],
+            )?;
         }
         if !batch.custody_updates.is_empty() {
             let mut stmt = tx.prepare_cached(
@@ -8238,8 +11446,9 @@ impl StateProvider for SqliteStateProvider {
                 const RCPT_CHUNK: usize = 256;
                 let mut full_chunks = receipts.chunks_exact(RCPT_CHUNK);
                 if full_chunks.len() > 0 {
+                    // Grok `CONSENSUS-007`: NEVER overwrite an existing confirmed receipt!
                     let mut sql = String::from(
-                        "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES ",
+                        "INSERT OR IGNORE INTO receipts (tx_hash, block_height, receipt_json) VALUES ",
                     );
                     for i in 0..RCPT_CHUNK {
                         if i > 0 {
@@ -8262,7 +11471,7 @@ impl StateProvider for SqliteStateProvider {
                 let rem = full_chunks.remainder();
                 if !rem.is_empty() {
                     let mut rec_stmt = tx.prepare_cached(
-                        "INSERT OR REPLACE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
+                        "INSERT OR IGNORE INTO receipts (tx_hash, block_height, receipt_json) VALUES (?1, ?2, ?3)",
                     )?;
                     for (tx_hash, rec_json) in rem {
                         rec_stmt.execute(params![tx_hash.as_slice(), height_i64, rec_json])?;
@@ -8298,6 +11507,9 @@ impl StateProvider for SqliteStateProvider {
         }
 
         tx.commit()?;
+        if self.history_tier.is_some() && batch.block_record.is_some() {
+            self.checkpoint_wal_locked(&conn);
+        }
         (committed_block_hash, inserted_cert_height, pruned_earliest_height)
         };
         if let Some(next_pid) = smt_next_page_id {
@@ -8361,6 +11573,14 @@ impl StateProvider for SqliteStateProvider {
             debug_assert_eq!(staged.note_tree.root(), roots.note_root);
             staged.notes = std::mem::take(&mut guard.notes);
             staged.notes.extend(applied.appended_active_notes);
+            staged.note_commitments = std::mem::take(&mut guard.note_commitments);
+            for (cm, _) in &batch.new_notes {
+                staged.note_commitments.insert(*cm);
+            }
+        } else {
+            // Keep RAM `note_commitments` bounded to active epoch while rolled-over epochs are
+            // covered by SQLite `idx_historical_epoch_notes_commitment`.
+            staged.note_commitments = staged.notes.iter().map(|n| n.commitment).collect();
         }
         staged.finality_certs = std::mem::take(&mut guard.finality_certs);
         if let Some((cert_h, cert_json)) = batch.finality_cert_record {
@@ -8378,14 +11598,18 @@ impl StateProvider for SqliteStateProvider {
         staged.initialized_signers = std::mem::take(&mut guard.initialized_signers);
         staged.local_bft_votes = std::mem::take(&mut guard.local_bft_votes);
         staged.local_bft_locks = std::mem::take(&mut guard.local_bft_locks);
+        staged.local_bft_locks_by_height = std::mem::take(&mut guard.local_bft_locks_by_height);
+        staged.pending_evidence = std::mem::take(&mut guard.pending_evidence);
         staged.cached_notes_manifest = guard.cached_notes_manifest.clone();
         *guard = staged;
         Ok(roots)
     }
 
     fn export_snapshot(&self) -> Result<FullStateSnapshot> {
-        // [C-M4] Hold `self.cache.inner.read()` continuously across both RAM snapshot extraction
-        // AND SQLite nullifier / historical epoch load so no concurrent commit/rollover can tear the export.
+        // `STORAGE-009`: Hold `snapshot_barrier.read()` BEFORE `cache.inner.read()` so concurrent
+        // `commit_batch` / `rollover_note_tree_epoch` can NEVER produce a torn snapshot where
+        // SQLite reflects `H+1` while RAM reflects `H`!
+        let _snap_guard = self.snapshot_barrier.read().unwrap();
         let guard = self.cache.inner.read().unwrap();
         let mut snap = guard.to_full_snapshot();
         if guard.paged_nullifiers {
@@ -8414,6 +11638,22 @@ impl StateProvider for SqliteStateProvider {
         expected_roots: StateRoots,
         expected_manifest_hash: Option<[u8; 32]>,
     ) -> Result<StateRoots> {
+        let qc_override = snapshot.meta.last_bft_qc_statement_hash;
+        self.import_snapshot_verified_with_qc_hash(
+            snapshot,
+            expected_roots,
+            expected_manifest_hash,
+            qc_override,
+        )
+    }
+
+    fn import_snapshot_verified_with_qc_hash(
+        &self,
+        snapshot: FullStateSnapshot,
+        expected_roots: StateRoots,
+        expected_manifest_hash: Option<[u8; 32]>,
+        last_bft_qc_statement_hash: Option<[u8; 32]>,
+    ) -> Result<StateRoots> {
         // 1. Validate EVERY code hash, account ref, note order, root history, trie root, and manifest
         //    into an isolated candidate cache FIRST without touching either live cache or SQLite (`[P0-04]`).
         let (mut next_inner, roots) = MemoryStateInner::build_and_verify_snapshot(
@@ -8421,6 +11661,9 @@ impl StateProvider for SqliteStateProvider {
             expected_roots,
             expected_manifest_hash,
         )?;
+        // `STORAGE-010`: Persist `last_bft_qc_statement_hash` atomically inside the SAME SQLite
+        // transaction & RAM swap as the snapshot hydration!
+        next_inner.meta.last_bft_qc_statement_hash = last_bft_qc_statement_hash;
 
         // Pre-encode all shielded notes in parallel as compact binary `FORTNT01` BLOBs BEFORE locking SQLite!
         let encoded_snap_notes: Vec<(i64, [u8; 32], Vec<u8>)> = next_inner
@@ -8439,6 +11682,7 @@ impl StateProvider for SqliteStateProvider {
         // swap (`[VM-H02]`) so concurrent `record_signed_checkpoint` / `persist_finality_certificate`
         // writes can NEVER be erased during snapshot import!
         let _writer = self.writer_lock.lock().unwrap();
+        let _snap_guard = self.snapshot_barrier.write().unwrap();
         let mut guard = self.cache.inner.write().unwrap();
 
         // Preserve local validator signing history & locally verified finality certificates INDEPENDENTLY
@@ -8448,6 +11692,8 @@ impl StateProvider for SqliteStateProvider {
         next_inner.initialized_signers = guard.initialized_signers.clone();
         next_inner.local_bft_votes = guard.local_bft_votes.clone();
         next_inner.local_bft_locks = guard.local_bft_locks.clone();
+        next_inner.local_bft_locks_by_height = guard.local_bft_locks_by_height.clone();
+        next_inner.pending_evidence = guard.pending_evidence.clone();
         next_inner.finality_certs = guard.finality_certs.clone();
         next_inner.note_tree_epoch_capacity = guard.note_tree_epoch_capacity;
         next_inner.meta.cert_sync_cursor = guard.meta.cert_sync_cursor;
@@ -8475,9 +11721,10 @@ impl StateProvider for SqliteStateProvider {
         next_inner.paged_nullifiers = true;
         {
             let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
+            self.verify_and_renew_lease_locked(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch(
-                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM account_history; DELETE FROM storage_history; DELETE FROM custody_history; DELETE FROM custody_bucket_history; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM nullifier_smt_pages; DELETE FROM nullifier_smt_meta; DELETE FROM nullifier_smt_gc; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM sponsor_budgets; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent;",
+                "DELETE FROM accounts; DELETE FROM storage; DELETE FROM account_history; DELETE FROM storage_history; DELETE FROM custody_history; DELETE FROM custody_bucket_history; DELETE FROM code; DELETE FROM nullifiers; DELETE FROM nullifier_smt_pages; DELETE FROM nullifier_smt_meta; DELETE FROM nullifier_smt_gc; DELETE FROM shielded_notes; DELETE FROM note_roots; DELETE FROM chain_meta; DELETE FROM chain_meta_ext; DELETE FROM sponsor_budgets; DELETE FROM sponsor_budget_meta; DELETE FROM sponsor_used_nonces; DELETE FROM sponsor_budget_epochs; DELETE FROM custody_states; DELETE FROM custody_buckets; DELETE FROM custody_notes; DELETE FROM custody_note_spent;",
             )?;
             let snap_h = next_inner.meta.height;
             let snap_h_i64 = i64::try_from(snap_h)?;
@@ -8621,6 +11868,12 @@ impl StateProvider for SqliteStateProvider {
                     "INSERT OR REPLACE INTO chain_meta (id, meta_json) VALUES (1, ?1)",
                     params![meta_json],
                 )?;
+                let ext_json = serde_json::to_string(&next_inner.chain_meta_ext)?;
+                let supply_json = serde_json::to_string(&next_inner.supply_ext)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO chain_meta_ext (id, ext_json, supply_ext_json) VALUES (1, ?1, ?2)",
+                    params![ext_json, supply_json],
+                )?;
             }
             {
                 let mut stmt = tx.prepare_cached(
@@ -8629,6 +11882,17 @@ impl StateProvider for SqliteStateProvider {
                 for (id, budget) in &next_inner.sponsor_budgets {
                     let bjson = serde_json::to_string(budget)?;
                     stmt.execute(params![id.as_slice(), bjson])?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO sponsor_budget_meta (sponsor_id, meta_json) VALUES (?1, ?2)",
+                )?;
+                for (id, meta) in &next_inner.sponsor_meta {
+                    if !meta.is_default() {
+                        let mjson = serde_json::to_string(meta)?;
+                        stmt.execute(params![id.as_slice(), mjson])?;
+                    }
                 }
             }
             {
@@ -8734,6 +11998,7 @@ impl StateProvider for SqliteStateProvider {
                 // `next_inner.cached_historical_epoch_digests` for O(num_epochs) manifest hashing!
                 next_inner.historical_epoch_notes.clear();
                 next_inner.historical_epoch_trees.clear();
+                next_inner.note_commitments = next_inner.notes.iter().map(|n| n.commitment).collect();
             } else {
                 let retained_roots: BTreeSet<[u8; 32]> = next_inner
                     .meta
@@ -10331,5 +13596,216 @@ mod storage_staging_tests {
         drop(reopened);
         drop(sql2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_008_chained_hotstuff_cow_smt_pages_zero_leak() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort_storage008_{}_{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+        let db = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
+
+        let make_block = |h: u64, n_nfs: u32| -> StateWriteBatch {
+            let mut b = StateWriteBatch::default();
+            b.meta = Some(ChainMeta {
+                height: h,
+                finalized_height: h,
+                last_block_hash: sha3_256(&h.to_le_bytes()),
+                ..ChainMeta::default()
+            });
+            for i in 0..n_nfs {
+                let mut pre = [0u8; 12];
+                pre[0..8].copy_from_slice(&h.to_le_bytes());
+                pre[8..12].copy_from_slice(&i.to_le_bytes());
+                b.nullifiers.push(sha3_256(&pre));
+            }
+            b
+        };
+
+        // Simulate 40 pipelined Chained HotStuff blocks where B_{h+1} is precomputed via
+        // `ChainedStateOverlay` against uncommitted B_h BEFORE B_h commits & flushes pages!
+        let mut prev_batch = make_block(1, 64);
+        let mut prev_roots = db.preview_batch_roots_staged(&mut prev_batch).unwrap();
+        for h in 2..=40u64 {
+            let ov = ChainedStateOverlay::new(
+                db.clone(),
+                vec![(Arc::new(prev_batch.clone()), prev_roots)],
+            )
+            .unwrap();
+            let mut next_batch = make_block(h, 64);
+            let next_roots = ov.preview_batch_roots_staged(&mut next_batch).unwrap();
+            assert!(
+                next_batch.precomputed_transition.is_some(),
+                "chained block {h} must attach precomputed_transition"
+            );
+            // Commit B_{h-1} (flushes pages), then advance pipeline so B_h reuses precomputed_transition!
+            let committed = db.commit_batch(prev_batch).unwrap();
+            assert_eq!(committed, prev_roots);
+            prev_batch = next_batch;
+            prev_roots = next_roots;
+        }
+        assert_eq!(db.commit_batch(prev_batch).unwrap(), prev_roots);
+
+        // Advance `SMT_PAGE_GC_GRACE_BLOCKS + 2` blocks WITH ZERO NULLIFIERS to verify
+        // unconditional GC reclaims every single retired page!
+        for h in 41..=(41 + SMT_PAGE_GC_GRACE_BLOCKS + 2) {
+            let empty_nf_block = make_block(h, 0);
+            db.commit_batch(empty_nf_block).unwrap();
+        }
+
+        let reachable = {
+            let guard = db.cache.inner.read().unwrap();
+            guard
+                .nullifier_trie
+                .collect_reachable_pages(db.page_store.as_ref())
+                .unwrap()
+        };
+        let (db_page_count, db_gc_count): (i64, i64) = {
+            let conn = db.conn.lock().unwrap();
+            (
+                conn.query_row("SELECT COUNT(*) FROM nullifier_smt_pages", [], |r| r.get(0))
+                    .unwrap(),
+                conn.query_row("SELECT COUNT(*) FROM nullifier_smt_gc", [], |r| r.get(0))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(db_gc_count, 0, "all retired pages must be GC'd after grace window");
+        assert_eq!(
+            db_page_count as usize,
+            reachable.len(),
+            "STORAGE-008: nullifier_smt_pages count ({db_page_count}) must exactly match reachable pages ({}) with zero leaked CoW pages",
+            reachable.len()
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_011_signer_wal_compaction_prunes_sqlite_signer_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort_storage011_{}_{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("signer.sqlite");
+        let val = Address([0x66; 32]);
+        let db = SqliteStateProvider::open(&db_path).unwrap();
+
+        // Populate 300 heights of BFT votes, checkpoints, and per-height locks.
+        for h in 1..=300u64 {
+            let bh = sha3_256(&h.to_le_bytes());
+            db.record_bft_vote(4314, &val, h, 0, "prepare", bh).unwrap();
+            db.save_bft_lock_state_for_height(
+                4314,
+                &val,
+                &BftLockState {
+                    height: h,
+                    highest_round: 0,
+                    locked_round: Some(0),
+                    locked_block_hash: Some(bh),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        // Force compaction immediately.
+        *db.signer_wal_appends_since_compact.lock().unwrap() = SIGNER_WAL_COMPACT_THRESHOLD;
+        {
+            let mut guard = db.cache.inner.write().unwrap();
+            db.maybe_compact_signer_wal_locked(&mut guard).unwrap();
+            let floor = *guard
+                .signer_watermark_floors
+                .get(&(4314, val))
+                .expect("floor height set after compaction");
+            assert!(floor >= 40, "expected compacted floor >= 40, got {floor}");
+        }
+        let (vote_rows, lock_rows, min_vote_h, floor_h): (i64, i64, i64, i64) = {
+            let conn = db.conn.lock().unwrap();
+            (
+                conn.query_row("SELECT COUNT(*) FROM validator_bft_votes", [], |r| r.get(0))
+                    .unwrap(),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM validator_bft_locks_by_height",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                conn.query_row("SELECT MIN(height) FROM validator_bft_votes", [], |r| r.get(0))
+                    .unwrap(),
+                conn.query_row(
+                    "SELECT floor_height FROM validator_signer_floors WHERE chain_id = 4314",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        };
+        assert!(
+            min_vote_h > floor_h,
+            "STORAGE-011: SQLite validator_bft_votes must prune rows <= floor_height ({min_vote_h} <= {floor_h})"
+        );
+        assert!(
+            vote_rows <= (SIGNER_WAL_RETAIN_BFT_HEIGHTS as i64) + 16,
+            "expected bounded SQLite vote rows, got {vote_rows}"
+        );
+        assert!(
+            lock_rows <= (SIGNER_WAL_RETAIN_BFT_HEIGHTS as i64) + 16,
+            "expected bounded SQLite per-height lock rows, got {lock_rows}"
+        );
+        // Re-signing any pruned height <= floor MUST still fail closed!
+        assert!(db
+            .record_bft_vote(4314, &val, floor_h as u64, 0, "prepare", [0xAA; 32])
+            .is_err());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_013_sqlite_note_roots_exact_fifo_trim_with_autoincrement_gaps() {
+        let db = SqliteStateProvider::open_in_memory().unwrap();
+        // Inject an explicit large AUTOINCREMENT `seq` gap in `note_roots`!
+        {
+            let conn = db.conn.lock().unwrap();
+            let gap_root = sha3_256(b"gap-seed");
+            conn.execute(
+                "INSERT INTO note_roots (seq, root) VALUES (50000, ?1)",
+                params![gap_root.as_slice()],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM note_roots WHERE seq = 50000", [])
+                .unwrap();
+        }
+        // Commit 1,030 blocks each adding 1 unique note (triggers incremental note_roots append + trim!).
+        for i in 1..=1_030u64 {
+            let mut b = StateWriteBatch::default();
+            b.new_notes
+                .push((sha3_256(&i.to_le_bytes()), dummy_encrypted_note()));
+            let mut meta = db.get_chain_meta().unwrap();
+            meta.height = i;
+            b.meta = Some(meta);
+            db.commit_batch(b).unwrap();
+        }
+        let db_roots: Vec<[u8; 32]> = {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT root FROM note_roots ORDER BY seq ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))
+                .unwrap()
+                .map(|v| v.unwrap().try_into().unwrap())
+                .collect()
+        };
+        let (ram_fifo, _) = db.known_note_root_window().unwrap();
+        assert_eq!(
+            db_roots.len(),
+            MAX_RETAINED_NOTE_ROOTS,
+            "STORAGE-013: SQLite note_roots must retain exact 1024 rows even with AUTOINCREMENT seq gaps"
+        );
+        assert_eq!(db_roots, ram_fifo, "SQLite note_roots must match RAM FIFO bit-for-bit");
     }
 }

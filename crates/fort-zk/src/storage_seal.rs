@@ -26,12 +26,14 @@ use winterfell::crypto::{DefaultRandomCoin, MerkleTree};
 use winterfell::math::fields::f64::BaseElement;
 use winterfell::math::{FieldElement, ToElements};
 use winterfell::matrix::ColMatrix;
+#[cfg(feature = "legacy-winterfell-porep")]
+use winterfell::{AcceptableOptions, Proof};
 use winterfell::{
-    AcceptableOptions, Air, AirContext, Assertion, AuxRandElements, BatchingMethod,
-    CompositionPoly, CompositionPolyTrace, ConstraintCompositionCoefficients,
-    DefaultConstraintCommitment, DefaultConstraintEvaluator, DefaultTraceLde, EvaluationFrame,
-    FieldExtension, PartitionOptions, Proof, ProofOptions, Prover, StarkDomain, TraceInfo,
-    TracePolyTable, TraceTable, TransitionConstraintDegree,
+    Air, AirContext, Assertion, AuxRandElements, BatchingMethod, CompositionPoly,
+    CompositionPolyTrace, ConstraintCompositionCoefficients, DefaultConstraintCommitment,
+    DefaultConstraintEvaluator, DefaultTraceLde, EvaluationFrame, FieldExtension,
+    PartitionOptions, ProofOptions, Prover, StarkDomain, TraceInfo, TracePolyTable, TraceTable,
+    TransitionConstraintDegree,
 };
 
 pub const STORAGE_SEAL_SAMPLES: usize = 4;
@@ -544,6 +546,7 @@ impl Air for StorageSealAir {
     }
 }
 
+#[allow(dead_code)]
 struct StorageSealProver {
     options: ProofOptions,
     pub_inputs: StorageSealPublicInputs,
@@ -606,6 +609,7 @@ impl Prover for StorageSealProver {
     }
 }
 
+#[allow(dead_code)]
 fn fill_rp_slot(
     cols: &mut [Vec<BaseElement>],
     base: usize,
@@ -634,6 +638,7 @@ fn fill_rp_slot(
     [state[4], state[5], state[6], state[7]]
 }
 
+#[allow(dead_code)]
 fn build_storage_seal_trace(
     witnesses: &[StorageSealSampleWitness; STORAGE_SEAL_SAMPLES],
     pub_inputs: &StorageSealPublicInputs,
@@ -678,172 +683,224 @@ fn build_storage_seal_trace(
     Ok(TraceTable::init(cols))
 }
 
-/// Generates a real Winterfell `StorageSealAir` FRI STARK proof using pinned `storage_seal_proof_options()`.
+/// Generates a legacy Winterfell `StorageSealAir` FRI STARK proof.
+///
+/// **SECURITY (`STORAGE-001`):** Disabled by default (returns `Err`) because the legacy 2-layer
+/// 4-sample Winterfell PoRep is cryptographically insufficient for 32 GiB storage consensus.
+/// Migrate to the 11-layer Stacked DRG + Expander `KoalaSdrSealAir` (`FTSEAL03`).
+#[deprecated(
+    since = "0.8.7",
+    note = "STORAGE-001: legacy Winterfell PoRep is disabled; migrate to 11-layer Stacked DRG+Expander KoalaSdrSealAir (FTSEAL03)"
+)]
 pub fn prove_storage_seal_stark(
-    witnesses: &[StorageSealSampleWitness; STORAGE_SEAL_SAMPLES],
-    pub_inputs: &StorageSealPublicInputs,
+    #[allow(unused_variables)] witnesses: &[StorageSealSampleWitness; STORAGE_SEAL_SAMPLES],
+    #[allow(unused_variables)] pub_inputs: &StorageSealPublicInputs,
 ) -> Result<Vec<u8>, String> {
-    let trace = build_storage_seal_trace(witnesses, pub_inputs)?;
-    let prover = StorageSealProver {
-        options: storage_seal_proof_options(),
-        pub_inputs: pub_inputs.clone(),
-    };
-    let proof = prover
-        .prove(trace)
-        .map_err(|e| format!("StorageSealAir proof generation failed: {e}"))?;
-    Ok(proof.to_bytes())
+    #[cfg(not(feature = "legacy-winterfell-porep"))]
+    {
+        Err(
+            "STORAGE-001: legacy star-graph Winterfell StorageSealAir prover is disabled; use multi-layer SDR KoalaSdrSealAir (FTSEAL03)"
+                .into(),
+        )
+    }
+    #[cfg(feature = "legacy-winterfell-porep")]
+    {
+        verify_storage_seal_openings(pub_inputs)?;
+        let trace = build_storage_seal_trace(witnesses, pub_inputs)?;
+        let prover = StorageSealProver {
+            options: storage_seal_proof_options(),
+            pub_inputs: pub_inputs.clone(),
+        };
+        let proof = prover
+            .prove(trace)
+            .map_err(|e| format!("StorageSealAir proof generation failed: {e}"))?;
+        Ok(proof.to_bytes())
+    }
 }
 
-/// Verifies all index invariants and index-bound Rescue-Prime Merkle inclusion proofs
-/// binding every sample opening `(col_leaf, replica_leaf, data_node, parent_col_digest)` into
-/// `(comm_c, comm_r, comm_d)` (`ZK-C02`).
-pub fn verify_storage_seal_openings(pub_inputs: &StorageSealPublicInputs) -> Result<(), String> {
-    let mut expected_depth: Option<usize> = None;
-    for s in 0..STORAGE_SEAL_SAMPLES {
-        let idx = pub_inputs.indices[s];
-        if idx == 0 {
-            return Err(format!("sample {s} challenge index must be non-zero"));
-        }
-        for prev in 0..s {
-            if pub_inputs.indices[prev] == idx {
-                return Err(format!("duplicate challenge index {idx}"));
+/// Verifies legacy Winterfell `StorageSealAir` sample openings.
+///
+/// **SECURITY (`STORAGE-001`):** Disabled by default (returns `Err`). Even when compiled with
+/// `legacy-winterfell-porep`, enforces strict sequential `parent_index == index - 1` (never
+/// allowing star-graph collapse `parent_index = 0`).
+#[deprecated(
+    since = "0.8.7",
+    note = "STORAGE-001: legacy Winterfell PoRep is disabled; migrate to 11-layer Stacked DRG+Expander KoalaSdrSealAir (FTSEAL03)"
+)]
+pub fn verify_storage_seal_openings(
+    #[allow(unused_variables)] pub_inputs: &StorageSealPublicInputs,
+) -> Result<(), String> {
+    #[cfg(not(feature = "legacy-winterfell-porep"))]
+    {
+        return Err(
+            "STORAGE-001: legacy star-graph Winterfell StorageSealAir is disabled; use multi-layer SDR KoalaSdrSealAir (FTSEAL03)"
+                .into(),
+        );
+    }
+    #[cfg(feature = "legacy-winterfell-porep")]
+    {
+        let mut expected_depth: Option<usize> = None;
+        for s in 0..STORAGE_SEAL_SAMPLES {
+            let idx = pub_inputs.indices[s];
+            if idx == 0 {
+                return Err(format!("sample {s} challenge index must be non-zero"));
             }
-        }
-        let op = &pub_inputs.openings[s];
-        if op.index != idx {
-            return Err(format!(
-                "sample {s} opening index {} != challenge index {idx}",
-                op.index
-            ));
-        }
-        if op.parent_index >= op.index {
-            return Err(format!(
-                "sample {s} parent_index {} must be strictly < index {}",
-                op.parent_index, op.index
-            ));
-        }
-        let d = op.col_merkle_proof.siblings.len();
-        if op.replica_merkle_proof.siblings.len() != d
-            || op.data_merkle_proof.siblings.len() != d
-            || op.parent_merkle_proof.siblings.len() != d
-        {
-            return Err(format!(
-                "sample {s} inconsistent Merkle tree depths across comm_c/comm_r/comm_d"
-            ));
-        }
-        match expected_depth {
-            Some(prev_d) if prev_d != d => {
+            for prev in 0..s {
+                if pub_inputs.indices[prev] == idx {
+                    return Err(format!("duplicate challenge index {idx}"));
+                }
+            }
+            let op = &pub_inputs.openings[s];
+            if op.index != idx {
                 return Err(format!(
-                    "sample {s} Merkle depth {d} != sector depth {prev_d}"
+                    "sample {s} opening index {} != challenge index {idx}",
+                    op.index
                 ));
             }
-            None => expected_depth = Some(d),
-            _ => {}
-        }
-        if op.col_merkle_proof.leaf_index != op.index {
-            return Err(format!("sample {s} col_merkle_proof leaf_index mismatch"));
-        }
-        if op.replica_merkle_proof.leaf_index != op.index {
-            return Err(format!("sample {s} replica_merkle_proof leaf_index mismatch"));
-        }
-        if op.data_merkle_proof.leaf_index != op.index {
-            return Err(format!("sample {s} data_merkle_proof leaf_index mismatch"));
-        }
-        if op.parent_merkle_proof.leaf_index != op.parent_index {
-            return Err(format!("sample {s} parent_merkle_proof leaf_index mismatch"));
-        }
+            // Enforce deterministic sequential predecessor (eliminates star-graph parent_index == 0).
+            if op.parent_index != op.index.saturating_sub(1) {
+                return Err(format!(
+                    "sample {s} parent_index {} != deterministic predecessor {}",
+                    op.parent_index,
+                    op.index.saturating_sub(1)
+                ));
+            }
+            let d = op.col_merkle_proof.siblings.len();
+            if op.replica_merkle_proof.siblings.len() != d
+                || op.data_merkle_proof.siblings.len() != d
+                || op.parent_merkle_proof.siblings.len() != d
+            {
+                return Err(format!(
+                    "sample {s} inconsistent Merkle tree depths across comm_c/comm_r/comm_d"
+                ));
+            }
+            match expected_depth {
+                Some(prev_d) if prev_d != d => {
+                    return Err(format!(
+                        "sample {s} Merkle depth {d} != sector depth {prev_d}"
+                    ));
+                }
+                None => expected_depth = Some(d),
+                _ => {}
+            }
+            if op.col_merkle_proof.leaf_index != op.index {
+                return Err(format!("sample {s} col_merkle_proof leaf_index mismatch"));
+            }
+            if op.replica_merkle_proof.leaf_index != op.index {
+                return Err(format!("sample {s} replica_merkle_proof leaf_index mismatch"));
+            }
+            if op.data_merkle_proof.leaf_index != op.index {
+                return Err(format!("sample {s} data_merkle_proof leaf_index mismatch"));
+            }
+            if op.parent_merkle_proof.leaf_index != op.parent_index {
+                return Err(format!("sample {s} parent_merkle_proof leaf_index mismatch"));
+            }
 
-        verify_storage_merkle_proof(&op.col_leaf, &op.col_merkle_proof, &pub_inputs.comm_c)
-            .map_err(|e| format!("sample {s} col_leaf ∉ comm_c: {e}"))?;
-        verify_storage_merkle_proof(
-            &op.replica_leaf,
-            &op.replica_merkle_proof,
-            &pub_inputs.comm_r,
-        )
-        .map_err(|e| format!("sample {s} replica_leaf ∉ comm_r: {e}"))?;
-        let data_leaf = hash_bytes_to_felts(&op.data_node);
-        verify_storage_merkle_proof(&data_leaf, &op.data_merkle_proof, &pub_inputs.comm_d)
-            .map_err(|e| format!("sample {s} data_node ∉ comm_d: {e}"))?;
-        let parent_leaf = bytes32_to_felts_strict(&op.parent_col_digest)
-            .map_err(|e| format!("sample {s} non-canonical parent_col_digest: {e}"))?;
-        verify_storage_merkle_proof(&parent_leaf, &op.parent_merkle_proof, &pub_inputs.comm_c)
-            .map_err(|e| format!("sample {s} parent_col_digest ∉ comm_c: {e}"))?;
+            verify_storage_merkle_proof(&op.col_leaf, &op.col_merkle_proof, &pub_inputs.comm_c)
+                .map_err(|e| format!("sample {s} col_leaf ∉ comm_c: {e}"))?;
+            verify_storage_merkle_proof(
+                &op.replica_leaf,
+                &op.replica_merkle_proof,
+                &pub_inputs.comm_r,
+            )
+            .map_err(|e| format!("sample {s} replica_leaf ∉ comm_r: {e}"))?;
+            let data_leaf = hash_bytes_to_felts(&op.data_node);
+            verify_storage_merkle_proof(&data_leaf, &op.data_merkle_proof, &pub_inputs.comm_d)
+                .map_err(|e| format!("sample {s} data_node ∉ comm_d: {e}"))?;
+            let parent_leaf = bytes32_to_felts_strict(&op.parent_col_digest)
+                .map_err(|e| format!("sample {s} non-canonical parent_col_digest: {e}"))?;
+            verify_storage_merkle_proof(&parent_leaf, &op.parent_merkle_proof, &pub_inputs.comm_c)
+                .map_err(|e| format!("sample {s} parent_col_digest ∉ comm_c: {e}"))?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Verifies a `StorageSealAir` proof strictly against `AcceptableOptions::OptionSet(vec![storage_seal_proof_options()])`
-/// AND validates every index-bound Rescue-Prime Merkle inclusion proof (`comm_c`, `comm_r`, `comm_d`).
+/// Verifies a legacy Winterfell `StorageSealAir` proof.
+///
+/// **SECURITY (`STORAGE-001`):** Disabled by default (fails closed with `Err`).
+#[deprecated(
+    since = "0.8.7",
+    note = "STORAGE-001: legacy Winterfell PoRep is disabled; migrate to 11-layer Stacked DRG+Expander KoalaSdrSealAir (FTSEAL03)"
+)]
 pub fn verify_storage_seal_stark(
-    proof_bytes: &[u8],
-    pub_inputs: &StorageSealPublicInputs,
+    #[allow(unused_variables)] proof_bytes: &[u8],
+    #[allow(unused_variables)] pub_inputs: &StorageSealPublicInputs,
 ) -> Result<(), String> {
-    if proof_bytes.is_empty() || proof_bytes.len() > MAX_STORAGE_SEAL_PROOF_BYTES {
-        return Err(format!(
-            "invalid StorageSealAir proof byte length: {}",
-            proof_bytes.len()
-        ));
-    }
-    verify_storage_seal_openings(pub_inputs)?;
-    // `[ZK-02]` Strictly reject trailing bytes / non-canonical encodings before inspecting `fri_proof.num_partitions()`!
-    let proof = Proof::from_bytes(proof_bytes)
-        .map_err(|e| format!("malformed StorageSealAir proof bytes: {e}"))?;
-    if proof.to_bytes() != proof_bytes {
-        return Err("malformed StorageSealAir proof: trailing or non-canonical bytes rejected".into());
-    }
-    let ti = proof.trace_info();
-    if ti.is_multi_segment()
-        || ti.main_trace_width() != SEAL_TRACE_WIDTH
-        || ti.width() != SEAL_TRACE_WIDTH
-        || ti.length() != SEAL_TRACE_LEN
-        || !ti.meta().is_empty()
+    #[cfg(not(feature = "legacy-winterfell-porep"))]
     {
-        return Err(format!(
-            "invalid StorageSealAir trace geometry: width={} (main={}), length={}, multi_segment={}, meta_len={}",
-            ti.width(),
-            ti.main_trace_width(),
-            ti.length(),
-            ti.is_multi_segment(),
-            ti.meta().len()
-        ));
+        return Err(
+            "STORAGE-001: legacy star-graph Winterfell StorageSealAir verifier is disabled; use multi-layer SDR KoalaSdrSealAir (FTSEAL03)"
+                .into(),
+        );
     }
-    if proof.context.field_modulus_bytes()
-        != <BaseElement as winterfell::math::StarkField>::get_modulus_le_bytes()
+    #[cfg(feature = "legacy-winterfell-porep")]
     {
-        return Err("invalid StorageSealAir proof field modulus".into());
-    }
-    if proof.num_unique_queries == 0 {
-        return Err("invalid StorageSealAir proof: num_unique_queries == 0".into());
-    }
-    if proof.trace_queries.len() != 1 {
-        return Err(format!(
-            "invalid StorageSealAir proof trace_queries segment count: {}",
-            proof.trace_queries.len()
-        ));
-    }
-    // `Proof::to_bytes` ends with `[fri_proof.num_partitions (u8 log2), pow_nonce (8B)]`.
-    // Guard raw log2 byte AND verify `num_partitions()` inside `catch_unwind`.
-    if proof_bytes.len() < 9 || proof_bytes[proof_bytes.len() - 9] >= 6 {
-        return Err("invalid StorageSealAir proof FRI partition count".into());
-    }
-    let acceptable = AcceptableOptions::OptionSet(vec![storage_seal_proof_options()]);
-    let pub_cloned = pub_inputs.clone();
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        if proof.fri_proof.num_partitions() >= 64 {
+        if proof_bytes.is_empty() || proof_bytes.len() > MAX_STORAGE_SEAL_PROOF_BYTES {
             return Err(format!(
-                "invalid StorageSealAir proof FRI num_partitions: {}",
-                proof.fri_proof.num_partitions()
+                "invalid StorageSealAir proof byte length: {}",
+                proof_bytes.len()
             ));
         }
-        winterfell::verify::<
-            StorageSealAir,
-            Blake3_256<BaseElement>,
-            DefaultRandomCoin<Blake3_256<BaseElement>>,
-            MerkleTree<Blake3_256<BaseElement>>,
-        >(proof, pub_cloned, &acceptable)
-        .map_err(|e| format!("StorageSealAir verification failed: {e}"))
-    }))
-    .map_err(|_| "StorageSealAir verification rejected malformed proof".to_string())?
+        #[allow(deprecated)]
+        verify_storage_seal_openings(pub_inputs)?;
+        let proof = Proof::from_bytes(proof_bytes)
+            .map_err(|e| format!("malformed StorageSealAir proof bytes: {e}"))?;
+        if proof.to_bytes() != proof_bytes {
+            return Err("malformed StorageSealAir proof: trailing or non-canonical bytes rejected".into());
+        }
+        let ti = proof.trace_info();
+        if ti.is_multi_segment()
+            || ti.main_trace_width() != SEAL_TRACE_WIDTH
+            || ti.width() != SEAL_TRACE_WIDTH
+            || ti.length() != SEAL_TRACE_LEN
+            || !ti.meta().is_empty()
+        {
+            return Err(format!(
+                "invalid StorageSealAir trace geometry: width={} (main={}), length={}, multi_segment={}, meta_len={}",
+                ti.width(),
+                ti.main_trace_width(),
+                ti.length(),
+                ti.is_multi_segment(),
+                ti.meta().len()
+            ));
+        }
+        if proof.context.field_modulus_bytes()
+            != <BaseElement as winterfell::math::StarkField>::get_modulus_le_bytes()
+        {
+            return Err("invalid StorageSealAir proof field modulus".into());
+        }
+        if proof.num_unique_queries == 0 {
+            return Err("invalid StorageSealAir proof: num_unique_queries == 0".into());
+        }
+        if proof.trace_queries.len() != 1 {
+            return Err(format!(
+                "invalid StorageSealAir proof trace_queries segment count: {}",
+                proof.trace_queries.len()
+            ));
+        }
+        if proof_bytes.len() < 9 || proof_bytes[proof_bytes.len() - 9] >= 6 {
+            return Err("invalid StorageSealAir proof FRI partition count".into());
+        }
+        let acceptable = AcceptableOptions::OptionSet(vec![storage_seal_proof_options()]);
+        let pub_cloned = pub_inputs.clone();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            if proof.fri_proof.num_partitions() >= 64 {
+                return Err(format!(
+                    "invalid StorageSealAir proof FRI num_partitions: {}",
+                    proof.fri_proof.num_partitions()
+                ));
+            }
+            winterfell::verify::<
+                StorageSealAir,
+                Blake3_256<BaseElement>,
+                DefaultRandomCoin<Blake3_256<BaseElement>>,
+                MerkleTree<Blake3_256<BaseElement>>,
+            >(proof, pub_cloned, &acceptable)
+            .map_err(|e| format!("StorageSealAir verification failed: {e}"))
+        }))
+        .map_err(|_| "StorageSealAir verification rejected malformed proof".to_string())?
+    }
 }
 
 #[cfg(test)]
@@ -966,6 +1023,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "legacy-winterfell-porep"))]
+    fn storage001_legacy_winterfell_porep_fails_closed_by_default() {
+        let (w, pi) = mk_fixture(1);
+        #[allow(deprecated)]
+        {
+            assert!(prove_storage_seal_stark(&w, &pi)
+                .unwrap_err()
+                .contains("STORAGE-001"));
+            assert!(verify_storage_seal_openings(&pi)
+                .unwrap_err()
+                .contains("STORAGE-001"));
+            assert!(verify_storage_seal_stark(&[0xAA; 64], &pi)
+                .unwrap_err()
+                .contains("STORAGE-001"));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "legacy-winterfell-porep")]
+    #[allow(deprecated)]
     fn storage_seal_air_proves_verifies_and_pins_option_set() {
         for stage in [0u8, 1u8] {
             let (w, pi) = mk_fixture(stage);
@@ -1042,6 +1119,8 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "legacy-winterfell-porep")]
+    #[allow(deprecated)]
     fn zk01_zk03_trace_info_panic_guard_and_noncanonical_parent_digest() {
         // [ZK-03] compute_storage_seal_sample returns Err on non-canonical Goldilocks parent_col_digest
         let bad_w = StorageSealSampleWitness {

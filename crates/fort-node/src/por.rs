@@ -278,6 +278,49 @@ pub struct PorRegistryState {
     pub appeals: BTreeMap<String, PorArchiveAppeal>,
 }
 
+/// Default number of protocol-assigned PoR auditors selected per `(epoch, segment_id, shard_index)` (`MONETARY-007`).
+pub const POR_ASSIGNED_AUDITORS_PER_SHARD: usize = 3;
+/// Minimum challenge-response timeout blocks before a `Failed` PoR strike may be recorded (`MONETARY-007`).
+pub const POR_FAILURE_TIMEOUT_BLOCKS: u64 = 15;
+
+/// Deterministically selects `min(max_auditors, eligible_non_target.len())` protocol-assigned
+/// PoR auditors from sorted eligible non-equivocated providers (excluding `target_addr`) using
+/// the finalized epoch beacon (`MONETARY-007`).
+pub fn select_expected_por_auditors(
+    beacon_value: &[u8; 32],
+    segment_id: &[u8; 32],
+    shard_index: u8,
+    eligible_providers: &[Address],
+    target_addr: Address,
+    max_auditors: usize,
+) -> Vec<Address> {
+    let mut pool: Vec<Address> = eligible_providers
+        .iter()
+        .copied()
+        .filter(|a| *a != target_addr)
+        .collect();
+    pool.sort();
+    pool.dedup();
+    if pool.is_empty() || max_auditors == 0 {
+        return Vec::new();
+    }
+    let want = max_auditors.min(pool.len());
+    let mut scored: Vec<([u8; 32], Address)> = pool
+        .into_iter()
+        .map(|addr| {
+            let mut buf = Vec::with_capacity(112);
+            buf.extend_from_slice(b"fort:por:auditor-rank:v1:");
+            buf.extend_from_slice(beacon_value);
+            buf.extend_from_slice(segment_id);
+            buf.push(shard_index);
+            buf.extend_from_slice(addr.as_bytes());
+            (sha3_256(&buf), addr)
+        })
+        .collect();
+    scored.sort_by_key(|(h, _)| *h);
+    scored.into_iter().take(want).map(|(_, a)| a).collect()
+}
+
 /// Durable V13 `FIP-113` PoR Audit Engine.
 pub struct PorAuditEngine {
     provider: Arc<dyn StateProvider>,
@@ -292,6 +335,86 @@ impl PorAuditEngine {
         }
     }
 
+    fn seen_chal_key(epoch: u64, challenge_id: &[u8; 32]) -> Vec<u8> {
+        let mut k = Vec::with_capacity(5 + 8 + 32);
+        k.extend_from_slice(b"chal:");
+        k.extend_from_slice(&epoch.to_le_bytes());
+        k.extend_from_slice(challenge_id);
+        k
+    }
+
+    fn epoch_credits_key(epoch: u64) -> Vec<u8> {
+        let mut k = Vec::with_capacity(12 + 8);
+        k.extend_from_slice(b"por_credits:");
+        k.extend_from_slice(&epoch.to_le_bytes());
+        k
+    }
+
+    fn epoch_chal_list_key(epoch: u64) -> Vec<u8> {
+        let mut k = Vec::with_capacity(10 + 8);
+        k.extend_from_slice(b"chal_list:");
+        k.extend_from_slice(&epoch.to_le_bytes());
+        k
+    }
+
+    /// Stages deletion of all per-epoch PoR challenge replay & credit keys after `epoch` settles
+    /// (`STORAGE-014` — bounds per-epoch PoR storage growth!).
+    pub fn stage_prune_epoch(&self, epoch: u64) -> Result<StateWriteBatch> {
+        let mut batch = StateWriteBatch::default();
+        batch
+            .storage
+            .insert((self.reg_addr, Self::epoch_credits_key(epoch)), None);
+        let list_key = Self::epoch_chal_list_key(epoch);
+        if let Some(raw) = self.provider.get_storage(&self.reg_addr, &list_key)? {
+            if let Ok(ids) = serde_json::from_slice::<Vec<String>>(&raw) {
+                for id_hex in ids {
+                    if let Ok(bytes) = hex::decode(&id_hex) {
+                        if let Ok(cid) = <[u8; 32]>::try_from(bytes) {
+                            batch
+                                .storage
+                                .insert((self.reg_addr, Self::seen_chal_key(epoch, &cid)), None);
+                        }
+                    }
+                }
+            }
+            batch.storage.insert((self.reg_addr, list_key), None);
+        }
+        Ok(batch)
+    }
+
+    /// Returns passed PoR audit work counts per `provider_id` in `epoch` (`MONETARY-002`).
+    pub fn por_passed_credits_for_epoch(&self, epoch: u64) -> Result<BTreeMap<[u8; 32], u64>> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::epoch_credits_key(epoch))?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let map: BTreeMap<String, u64> = serde_json::from_slice(&raw)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in map {
+            if let Ok(bytes) = hex::decode(&k) {
+                if let Ok(pid) = <[u8; 32]>::try_from(bytes) {
+                    if v > 0 {
+                        out.insert(pid, v);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_challenge_seen(&self, epoch: u64, challenge_id: &[u8; 32], st: &PorRegistryState) -> Result<bool> {
+        if self
+            .provider
+            .get_storage(&self.reg_addr, &Self::seen_chal_key(epoch, challenge_id))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        Ok(st.seen_challenges.contains_key(&hex::encode(challenge_id)))
+    }
+
     pub fn load_state(&self) -> Result<PorRegistryState> {
         let Some(raw) = self.provider.get_storage(&self.reg_addr, b"state")? else {
             return Ok(PorRegistryState::default());
@@ -299,27 +422,23 @@ impl PorAuditEngine {
         Ok(serde_json::from_slice(&raw)?)
     }
 
-    fn save_state(&self, st: &PorRegistryState) -> Result<()> {
-        let mut batch = StateWriteBatch::default();
-        batch.storage.insert(
-            (self.reg_addr, b"state".to_vec()),
-            Some(serde_json::to_vec(st)?),
-        );
-        self.provider.commit_batch(batch)?;
-        Ok(())
-    }
-
-    /// Verifies a `RetrievalAuditReceipt` (requiring `PorChunkResponse` when `passed == true`),
-    /// checks beacon-derived challenge authenticity when epoch beacon is finalized, enforces
-    /// shard-provider assignment, prevents challenge replay, records audit credits, and escalates
-    /// failures into `EpochEngine` (3 failures fault the provider's AC sectors per `FIP-111`/`FIP-113`).
-    pub fn submit_receipt(
+    /// Stages a `FIP-113` `RetrievalAuditReceipt` verification + archive PoR credit + optional
+    /// fault strike atomically into a `StateWriteBatch` (`MONETARY-007`, `STORAGE-006`, `STORAGE-014`).
+    ///
+    /// Fails closed if:
+    /// 1. The epoch beacon does not exist or is not `BeaconStatus::Finalized`.
+    /// 2. The shard is not confirmed in `ArchiveService` or `confirmed_provider != target_provider_id`.
+    /// 3. The challenger is not a registered non-equivocated provider selected by `select_expected_por_auditors`.
+    /// 4. A `Failed` receipt is submitted before `challenge_issued_height + timeout_blocks` when height gating is supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_submit_receipt_at_height(
         &self,
         receipt: &RetrievalAuditReceipt,
         chunk_response: Option<&PorChunkResponse>,
         archive_svc: &ArchiveService,
         epoch_eng: &EpochEngine,
-    ) -> Result<Option<u32>> {
+        timeout_gate: Option<(u64, u64, u64)>,
+    ) -> Result<(Option<u32>, StateWriteBatch)> {
         receipt.verify_signatures()?;
         let arch_st = archive_svc.load_state()?;
         let Some(seg) = arch_st.get_segment(&receipt.challenge.segment_id) else {
@@ -329,53 +448,98 @@ impl PorAuditEngine {
             (receipt.challenge.shard_index as usize) < ARCHIVE_TOTAL_SHARDS,
             "PoR receipt invalid shard_index"
         );
-        // `[AUD-POR-02]` Verify target_provider_id is actually confirmed on this shard (if confirmed)!
+        // MONETARY-007: Fail closed unless the shard is confirmed AND held by target_provider_id!
         let shard_key = receipt.challenge.shard_index.to_string();
         let target_pid_hex = hex::encode(receipt.challenge.target_provider_id);
-        if let Some(confirmed_pid) = seg.confirmed_shards.get(&shard_key) {
-            ensure!(
-                confirmed_pid == &target_pid_hex,
-                "PoR target_provider_id does not hold shard {} of segment",
+        let Some(confirmed_pid) = seg.confirmed_shards.get(&shard_key) else {
+            bail!(
+                "MONETARY-007: PoR shard {} of segment is not confirmed in ArchiveService",
                 receipt.challenge.shard_index
             );
-        }
-        // `[AUD-POR-03]` If the epoch beacon is finalized on-chain, recompute & verify `derive_por_challenge`!
+        };
+        ensure!(
+            confirmed_pid == &target_pid_hex,
+            "PoR target_provider_id does not hold shard {} of segment",
+            receipt.challenge.shard_index
+        );
+        // MONETARY-007: Fail closed unless the epoch beacon exists and is strictly Finalized!
         let mut bkey = Vec::with_capacity(14);
         bkey.extend_from_slice(b"epoch:");
         bkey.extend_from_slice(&receipt.challenge.epoch.to_le_bytes());
-        if let Some(raw_b) = self
+        let raw_b = self
             .provider
             .get_storage(&crate::beacon::beacon_registry_address(), &bkey)?
-        {
-            if let Ok(brec) = serde_json::from_slice::<crate::beacon::BeaconEpochRecord>(&raw_b) {
-                if brec.status == crate::beacon::BeaconStatus::Finalized {
-                    let expected_chal = derive_por_challenge(
-                        receipt.challenge.epoch,
-                        &brec.beacon_value,
-                        receipt.challenge.segment_id,
-                        receipt.challenge.shard_index,
-                        seg.chunks_per_shard,
-                        receipt.challenge.challenger,
-                        receipt.challenge.target_provider_id,
-                    )?;
-                    ensure!(
-                        expected_chal == receipt.challenge,
-                        "PoR challenge does not match finalized epoch beacon derivation"
-                    );
-                }
-            }
-        }
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MONETARY-007: missing randomness beacon for PoR epoch {}",
+                    receipt.challenge.epoch
+                )
+            })?;
+        let brec: crate::beacon::BeaconEpochRecord = serde_json::from_slice(&raw_b)?;
+        ensure!(
+            brec.status == crate::beacon::BeaconStatus::Finalized,
+            "MONETARY-007: PoR epoch {} beacon is {:?}, must be Finalized",
+            receipt.challenge.epoch,
+            brec.status
+        );
+        let expected_chal = derive_por_challenge(
+            receipt.challenge.epoch,
+            &brec.beacon_value,
+            receipt.challenge.segment_id,
+            receipt.challenge.shard_index,
+            seg.chunks_per_shard,
+            receipt.challenge.challenger,
+            receipt.challenge.target_provider_id,
+        )?;
+        ensure!(
+            expected_chal == receipt.challenge,
+            "PoR challenge does not match finalized epoch beacon derivation"
+        );
+
+        // MONETARY-007: Enforce registered non-equivocated challenger, unsettled epoch (blocks
+        // cross-epoch replay after `stage_prune_epoch` clears `chal:<epoch>:*`), & protocol-selected auditor!
+        let ep_st = epoch_eng.load_state()?;
+        ensure!(
+            receipt.challenge.epoch > ep_st.last_settled_epoch,
+            "MONETARY-007: PoR receipt epoch {} already settled (<= {})",
+            receipt.challenge.epoch,
+            ep_st.last_settled_epoch
+        );
+        let eligible_addrs: Vec<Address> = ep_st
+            .providers
+            .values()
+            .filter(|p| !p.equivocated)
+            .map(|p| p.address)
+            .collect();
+        let target_addr = ep_st
+            .get_provider(&receipt.challenge.target_provider_id)
+            .map(|p| p.address)
+            .unwrap_or(Address::ZERO);
+        let selected_auditors = select_expected_por_auditors(
+            &brec.beacon_value,
+            &receipt.challenge.segment_id,
+            receipt.challenge.shard_index,
+            &eligible_addrs,
+            target_addr,
+            POR_ASSIGNED_AUDITORS_PER_SHARD,
+        );
+        ensure!(
+            selected_auditors.contains(&receipt.challenge.challenger),
+            "MONETARY-007: PoR challenger {} is not a protocol-selected auditor for this shard/epoch",
+            receipt.challenge.challenger.to_bech32m()
+        );
+
         let expected_root = &seg.shard_roots[receipt.challenge.shard_index as usize];
-
         let mut st = self.load_state()?;
-        let chal_hex = hex::encode(receipt.challenge.challenge_id);
-        if st.seen_challenges.contains_key(&chal_hex) {
-            bail!("duplicate PoR challenge_id {chal_hex} replay rejected");
+        if self.is_challenge_seen(receipt.challenge.epoch, &receipt.challenge.challenge_id, &st)? {
+            bail!(
+                "duplicate PoR challenge_id {} replay rejected",
+                hex::encode(receipt.challenge.challenge_id)
+            );
         }
 
+        let mut batch = StateWriteBatch::default();
         if receipt.passed {
-            // `[AUD-POR-04]` Passed receipts MUST carry a verified `PorChunkResponse` proving exact
-            // chunk ownership and FIP-113 Merkle inclusion against `shard_root`!
             let Some(resp) = chunk_response else {
                 bail!("PoR passed receipt requires PorChunkResponse with FIP-113 Merkle proof");
             };
@@ -398,7 +562,9 @@ impl PorAuditEngine {
             let expected_depth = if seg.chunks_per_shard <= 1 {
                 0usize
             } else {
-                (seg.chunks_per_shard as usize).next_power_of_two().trailing_zeros() as usize
+                (seg.chunks_per_shard as usize)
+                    .next_power_of_two()
+                    .trailing_zeros() as usize
             };
             ensure!(
                 resp.merkle_proof.len() == expected_depth,
@@ -414,35 +580,113 @@ impl PorAuditEngine {
                 "PoR chunk Merkle proof failed verification against registered shard_root"
             );
             st.verified_passed_audits = st.verified_passed_audits.saturating_add(1);
-            st.seen_challenges.insert(chal_hex, true);
-            self.save_state(&st)?;
-            Ok(None)
-        } else {
-            // `[AUD-POR-05]` Only registered non-equivocated validators/providers can submit Failure strikes!
-            let ep_st = epoch_eng.load_state()?;
-            let challenger_authorized = ep_st
-                .providers
-                .values()
-                .any(|p| p.address == receipt.challenge.challenger && !p.equivocated);
-            ensure!(
-                challenger_authorized,
-                "PoR failure receipt challenger must be a registered non-equivocated validator/provider"
+            // STORAGE-014: Store seen challenge in sharded per-epoch key + per-epoch index for pruning!
+            batch.storage.insert(
+                (
+                    self.reg_addr,
+                    Self::seen_chal_key(receipt.challenge.epoch, &receipt.challenge.challenge_id),
+                ),
+                Some(vec![1]),
             );
+            let mut chal_list: Vec<String> = self
+                .provider
+                .get_storage(&self.reg_addr, &Self::epoch_chal_list_key(receipt.challenge.epoch))?
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            chal_list.push(hex::encode(receipt.challenge.challenge_id));
+            batch.storage.insert(
+                (self.reg_addr, Self::epoch_chal_list_key(receipt.challenge.epoch)),
+                Some(serde_json::to_vec(&chal_list)?),
+            );
+            // MONETARY-002: Credit verified PoR work to both auditor and responding provider for this epoch.
+            let mut credits: BTreeMap<String, u64> = self
+                .provider
+                .get_storage(&self.reg_addr, &Self::epoch_credits_key(receipt.challenge.epoch))?
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            let challenger_pid_hex =
+                hex::encode(crate::porep::derive_provider_id(&receipt.challenger_pubkey));
+            *credits.entry(challenger_pid_hex).or_insert(0) += 1;
+            *credits.entry(target_pid_hex).or_insert(0) += 1;
+            batch.storage.insert(
+                (self.reg_addr, Self::epoch_credits_key(receipt.challenge.epoch)),
+                Some(serde_json::to_vec(&credits)?),
+            );
+            batch.storage.insert(
+                (self.reg_addr, b"state".to_vec()),
+                Some(serde_json::to_vec(&st)?),
+            );
+            // STORAGE-006: Mark shard PoR-verified in ArchiveService!
+            let (_, arch_batch) = archive_svc.stage_record_por_verification(
+                &receipt.challenge.segment_id,
+                receipt.challenge.shard_index,
+                &receipt.challenge.target_provider_id,
+            )?;
+            batch.storage.extend(arch_batch.storage);
+            Ok((None, batch))
+        } else {
+            if let Some((cur_h, issued_h, timeout_blocks)) = timeout_gate {
+                ensure!(
+                    cur_h >= issued_h.saturating_add(timeout_blocks),
+                    "MONETARY-007: PoR failure receipt submitted before challenge timeout window ({cur_h} < {} + {timeout_blocks})",
+                    issued_h
+                );
+            }
             st.verified_failed_audits = st.verified_failed_audits.saturating_add(1);
-            st.seen_challenges.insert(chal_hex, false);
-            self.save_state(&st)?;
-            let strikes = epoch_eng.record_retrieval_fault_strike(receipt.challenge.target_provider_id)?;
-            Ok(Some(strikes))
+            batch.storage.insert(
+                (
+                    self.reg_addr,
+                    Self::seen_chal_key(receipt.challenge.epoch, &receipt.challenge.challenge_id),
+                ),
+                Some(vec![0]),
+            );
+            let mut chal_list: Vec<String> = self
+                .provider
+                .get_storage(&self.reg_addr, &Self::epoch_chal_list_key(receipt.challenge.epoch))?
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            chal_list.push(hex::encode(receipt.challenge.challenge_id));
+            batch.storage.insert(
+                (self.reg_addr, Self::epoch_chal_list_key(receipt.challenge.epoch)),
+                Some(serde_json::to_vec(&chal_list)?),
+            );
+            batch.storage.insert(
+                (self.reg_addr, b"state".to_vec()),
+                Some(serde_json::to_vec(&st)?),
+            );
+            let (strikes, ep_batch) =
+                epoch_eng.stage_record_retrieval_fault_strike(receipt.challenge.target_provider_id)?;
+            batch.storage.extend(ep_batch.storage);
+            Ok((Some(strikes), batch))
         }
     }
 
-    pub fn submit_appeal(
+    /// Verifies and commits a `RetrievalAuditReceipt` atomically (`MONETARY-007`, `STORAGE-006`).
+    pub fn submit_receipt(
+        &self,
+        receipt: &RetrievalAuditReceipt,
+        chunk_response: Option<&PorChunkResponse>,
+        archive_svc: &ArchiveService,
+        epoch_eng: &EpochEngine,
+    ) -> Result<Option<u32>> {
+        let (strikes, batch) = self.stage_submit_receipt_at_height(
+            receipt,
+            chunk_response,
+            archive_svc,
+            epoch_eng,
+            None,
+        )?;
+        self.provider.commit_batch(batch)?;
+        Ok(strikes)
+    }
+
+    pub fn stage_submit_appeal(
         &self,
         segment_id: [u8; 32],
         shard_index: u8,
         challenger: Address,
         reason: String,
-    ) -> Result<PorArchiveAppeal> {
+    ) -> Result<(PorArchiveAppeal, StateWriteBatch)> {
         ensure!(
             (shard_index as usize) < ARCHIVE_TOTAL_SHARDS,
             "invalid appeal shard_index {shard_index}"
@@ -470,7 +714,23 @@ impl PorAuditEngine {
         };
         let mut st = self.load_state()?;
         st.appeals.insert(hex::encode(appeal_id), appeal.clone());
-        self.save_state(&st)?;
+        let mut batch = StateWriteBatch::default();
+        batch.storage.insert(
+            (self.reg_addr, b"state".to_vec()),
+            Some(serde_json::to_vec(&st)?),
+        );
+        Ok((appeal, batch))
+    }
+
+    pub fn submit_appeal(
+        &self,
+        segment_id: [u8; 32],
+        shard_index: u8,
+        challenger: Address,
+        reason: String,
+    ) -> Result<PorArchiveAppeal> {
+        let (appeal, batch) = self.stage_submit_appeal(segment_id, shard_index, challenger, reason)?;
+        self.provider.commit_batch(batch)?;
         Ok(appeal)
     }
 }

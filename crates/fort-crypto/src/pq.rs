@@ -14,7 +14,43 @@ use sha3::{
 use slh_dsa::{
     Shake128f, Signature as SlhSig, SigningKey as SlhSigningKey, VerifyingKey as SlhVerifyingKey,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Adapter wrapping OS CSPRNG (`getrandom`) as a `TryCryptoRng` for NIST FIPS 204 hedged signing (`PQ-002`).
+struct OsGetrandomRng;
+
+#[derive(Debug)]
+struct OsRngError(getrandom::Error);
+
+impl core::fmt::Display for OsRngError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "OS CSPRNG error: {}", self.0)
+    }
+}
+
+impl core::error::Error for OsRngError {}
+
+impl ml_dsa::signature::rand_core::TryRng for OsGetrandomRng {
+    type Error = OsRngError;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        getrandom::fill(&mut buf).map_err(OsRngError)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        getrandom::fill(&mut buf).map_err(OsRngError)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        getrandom::fill(dst).map_err(OsRngError)
+    }
+}
+
+impl ml_dsa::signature::rand_core::TryCryptoRng for OsGetrandomRng {}
 
 pub const FORT_SIG_CONTEXT: &[u8] = b"fort:sig:v1";
 
@@ -93,6 +129,8 @@ impl Drop for PqKeypair {
     }
 }
 
+impl ZeroizeOnDrop for PqKeypair {}
+
 impl std::fmt::Debug for PqKeypair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PqKeypair")
@@ -170,8 +208,73 @@ impl PqKeypair {
         Address::from_pubkey(&self.pubkey)
     }
 
-    /// Deterministically signs `msg` under Fortitude's domain-separated context.
+    /// Signs `msg` using NIST FIPS 204/205 **hedged (randomized)** signing by default (`PQ-002`)
+    /// under Fortitude's domain-separated `FORT_SIG_CONTEXT`, protecting against fault-injection
+    /// and differential power/timing side-channel key recovery.
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
+        self.sign_with_context(msg, FORT_SIG_CONTEXT)
+    }
+
+    /// Signs `msg` with explicit FIPS 204/205 `ctx` string (`<= 255` bytes) using hedged signing
+    /// (`PQ-002`, `Grok PQ-001`):
+    /// - `ML-DSA-65` / `ML-DSA-87`: FIPS 204 Algorithm 2 `ML-DSA.Sign` with fresh 32-byte OS `rnd`.
+    /// - `SLH-DSA-SHAKE-128f`: FIPS 205 hedged signing with fresh 16-byte OS `addrnd`.
+    pub fn sign_with_context(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
+        if ctx.len() > 255 {
+            return Err(anyhow!(
+                "FIPS 204/205 signature context length {} exceeds 255 bytes",
+                ctx.len()
+            ));
+        }
+        match self.alg {
+            SigAlg::MlDsa65 => {
+                let seed_arr = Zeroizing::new(
+                    <[u8; 32]>::try_from(self.seed.as_slice())
+                        .map_err(|_| anyhow!("invalid ML-DSA-65 seed length"))?,
+                );
+                let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&(*seed_arr).into());
+                let mut rng = OsGetrandomRng;
+                let sig = sk
+                    .expanded_key()
+                    .sign_randomized(msg, ctx, &mut rng)
+                    .map_err(|e| anyhow!("ML-DSA-65 hedged sign failed: {e}"))?;
+                Ok(sig.encode().to_vec())
+            }
+            SigAlg::MlDsa87 => {
+                let seed_arr = Zeroizing::new(
+                    <[u8; 32]>::try_from(self.seed.as_slice())
+                        .map_err(|_| anyhow!("invalid ML-DSA-87 seed length"))?,
+                );
+                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&(*seed_arr).into());
+                let mut rng = OsGetrandomRng;
+                let sig = sk
+                    .expanded_key()
+                    .sign_randomized(msg, ctx, &mut rng)
+                    .map_err(|e| anyhow!("ML-DSA-87 hedged sign failed: {e}"))?;
+                Ok(sig.encode().to_vec())
+            }
+            SigAlg::SlhDsaShake128f => {
+                if self.seed.len() != 48 {
+                    return Err(anyhow!("invalid SLH-DSA seed length"));
+                }
+                let sk = SlhSigningKey::<Shake128f>::slh_keygen_internal(
+                    &self.seed[0..16],
+                    &self.seed[16..32],
+                    &self.seed[32..48],
+                );
+                let opt_rand = Zeroizing::new(random_bytes::<16>()?);
+                let sig = sk
+                    .try_sign_with_context(msg, ctx, Some(&*opt_rand))
+                    .map_err(|e| anyhow!("SLH-DSA hedged sign failed: {e}"))?;
+                Ok(sig.to_vec())
+            }
+        }
+    }
+
+    /// Deterministic FIPS 204/205 signing strictly restricted to Known-Answer-Test (KAT) vectors (`PQ-002`).
+    /// Never exposed in production builds; production code MUST use hedged [`Self::sign`].
+    #[cfg(test)]
+    pub fn sign_deterministic_kat(&self, msg: &[u8]) -> Result<Vec<u8>> {
         match self.alg {
             SigAlg::MlDsa65 => {
                 let seed_arr = Zeroizing::new(
@@ -182,7 +285,7 @@ impl PqKeypair {
                 let sig = sk
                     .expanded_key()
                     .sign_deterministic(msg, FORT_SIG_CONTEXT)
-                    .map_err(|e| anyhow!("ML-DSA-65 sign failed: {e}"))?;
+                    .map_err(|e| anyhow!("ML-DSA-65 deterministic KAT sign failed: {e}"))?;
                 Ok(sig.encode().to_vec())
             }
             SigAlg::MlDsa87 => {
@@ -194,7 +297,7 @@ impl PqKeypair {
                 let sig = sk
                     .expanded_key()
                     .sign_deterministic(msg, FORT_SIG_CONTEXT)
-                    .map_err(|e| anyhow!("ML-DSA-87 sign failed: {e}"))?;
+                    .map_err(|e| anyhow!("ML-DSA-87 deterministic KAT sign failed: {e}"))?;
                 Ok(sig.encode().to_vec())
             }
             SigAlg::SlhDsaShake128f => {
@@ -208,15 +311,29 @@ impl PqKeypair {
                 );
                 let sig = sk
                     .try_sign_with_context(msg, FORT_SIG_CONTEXT, None)
-                    .map_err(|e| anyhow!("SLH-DSA sign failed: {e}"))?;
+                    .map_err(|e| anyhow!("SLH-DSA deterministic KAT sign failed: {e}"))?;
                 Ok(sig.to_vec())
             }
         }
     }
 }
 
-/// Verifies a post-quantum signature over `msg` using `pubkey`.
+/// Verifies a post-quantum signature over `msg` using `pubkey` under Fortitude's default context.
 pub fn verify_signature(alg: SigAlg, pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    verify_signature_with_context(alg, pubkey, msg, FORT_SIG_CONTEXT, sig)
+}
+
+/// Verifies a post-quantum signature over `msg` with explicit FIPS 204/205 `ctx` string (`Grok PQ-001`).
+pub fn verify_signature_with_context(
+    alg: SigAlg,
+    pubkey: &[u8],
+    msg: &[u8],
+    ctx: &[u8],
+    sig: &[u8],
+) -> bool {
+    if ctx.len() > 255 {
+        return false;
+    }
     match alg {
         SigAlg::MlDsa65 => {
             let Ok(enc_pk) = EncodedVerifyingKey::<MlDsa65>::try_from(pubkey) else {
@@ -229,7 +346,7 @@ pub fn verify_signature(alg: SigAlg, pubkey: &[u8], msg: &[u8], sig: &[u8]) -> b
                 return false;
             };
             let vk = MlDsaVerifyingKey::<MlDsa65>::decode(&enc_pk);
-            vk.verify_with_context(msg, FORT_SIG_CONTEXT, &parsed_sig)
+            vk.verify_with_context(msg, ctx, &parsed_sig)
         }
         SigAlg::MlDsa87 => {
             let Ok(enc_pk) = EncodedVerifyingKey::<MlDsa87>::try_from(pubkey) else {
@@ -242,7 +359,7 @@ pub fn verify_signature(alg: SigAlg, pubkey: &[u8], msg: &[u8], sig: &[u8]) -> b
                 return false;
             };
             let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&enc_pk);
-            vk.verify_with_context(msg, FORT_SIG_CONTEXT, &parsed_sig)
+            vk.verify_with_context(msg, ctx, &parsed_sig)
         }
         SigAlg::SlhDsaShake128f => {
             let Ok(vk) = SlhVerifyingKey::<Shake128f>::try_from(pubkey) else {
@@ -251,8 +368,7 @@ pub fn verify_signature(alg: SigAlg, pubkey: &[u8], msg: &[u8], sig: &[u8]) -> b
             let Ok(parsed_sig) = SlhSig::<Shake128f>::try_from(sig) else {
                 return false;
             };
-            vk.try_verify_with_context(msg, FORT_SIG_CONTEXT, &parsed_sig)
-                .is_ok()
+            vk.try_verify_with_context(msg, ctx, &parsed_sig).is_ok()
         }
     }
 }
@@ -288,6 +404,8 @@ impl Drop for KemKeypair {
         self.seed.zeroize();
     }
 }
+
+impl ZeroizeOnDrop for KemKeypair {}
 
 impl std::fmt::Debug for KemKeypair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -394,5 +512,67 @@ impl ExpandedKemDecapsulator {
             .try_into()
             .context("unexpected ML-KEM-768 shared secret size")?;
         Ok(ss_arr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pq002_hedged_signing_produces_distinct_valid_signatures_across_all_algorithms() {
+        let msg = b"fortitude v0.8.7 hedged FIPS 204/205 signing test";
+        for alg in [SigAlg::MlDsa65, SigAlg::MlDsa87, SigAlg::SlhDsaShake128f] {
+            let kp = PqKeypair::generate(alg).unwrap();
+            let s1 = kp.sign(msg).unwrap();
+            let s2 = kp.sign(msg).unwrap();
+            assert_ne!(
+                s1, s2,
+                "PQ-002: hedged signing for {:?} must use fresh randomness per signature",
+                alg
+            );
+            assert!(verify_signature(alg, &kp.pubkey, msg, &s1));
+            assert!(verify_signature(alg, &kp.pubkey, msg, &s2));
+
+            // Test-only deterministic KAT helper remains reproducible for KAT fixtures.
+            let k1 = kp.sign_deterministic_kat(msg).unwrap();
+            let k2 = kp.sign_deterministic_kat(msg).unwrap();
+            assert_eq!(k1, k2);
+            assert!(verify_signature(alg, &kp.pubkey, msg, &k1));
+        }
+    }
+
+    #[test]
+    fn grok_pq001_context_separation_rejects_cross_context_signatures() {
+        let msg = b"domain separated payload";
+        for alg in [SigAlg::MlDsa65, SigAlg::MlDsa87, SigAlg::SlhDsaShake128f] {
+            let kp = PqKeypair::generate(alg).unwrap();
+            let sig = kp.sign_with_context(msg, b"fort:ctx:alpha:v1").unwrap();
+            assert!(verify_signature_with_context(
+                alg,
+                &kp.pubkey,
+                msg,
+                b"fort:ctx:alpha:v1",
+                &sig
+            ));
+            assert!(!verify_signature_with_context(
+                alg,
+                &kp.pubkey,
+                msg,
+                b"fort:ctx:beta:v1",
+                &sig
+            ));
+            assert!(!verify_signature(alg, &kp.pubkey, msg, &sig));
+            // Overlong context (> 255 bytes) MUST fail closed.
+            let long_ctx = [b'x'; 256];
+            assert!(kp.sign_with_context(msg, &long_ctx).is_err());
+            assert!(!verify_signature_with_context(
+                alg,
+                &kp.pubkey,
+                msg,
+                &long_ctx,
+                &sig
+            ));
+        }
     }
 }

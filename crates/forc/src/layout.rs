@@ -93,16 +93,30 @@ fn field_end_pos(f: &Field) -> (u64, usize) {
         return (f.slot.saturating_add(8), 31);
     }
     let byte_len: usize = match f.ty.as_str() {
-        "bool" | "uint8" | "int8" | "bytes1" => 1,
-        "uint16" | "int16" | "bytes2" => 2,
+        "bool" | "u8" | "i8" | "uint8" | "int8" | "bytes1" => 1,
+        "u16" | "i16" | "uint16" | "int16" | "bytes2" => 2,
         "bytes3" => 3,
-        "uint32" | "int32" | "bytes4" => 4,
+        "u32" | "i32" | "uint32" | "int32" | "bytes4" => 4,
         "bytes5" => 5,
         "bytes6" => 6,
         "bytes7" => 7,
-        "uint64" | "int64" | "bytes8" => 8,
+        "u64" | "i64" | "uint64" | "int64" | "bytes8" => 8,
         "uint128" | "int128" => 16,
-        _ => 32,
+        other => {
+            if let Some(rest) = other
+                .strip_prefix("uint")
+                .or_else(|| other.strip_prefix("int"))
+            {
+                if let Ok(bits) = rest.parse::<usize>() {
+                    if (8..=256).contains(&bits) && bits % 8 == 0 {
+                        let w = bits / 8;
+                        let end_off = f.offset.saturating_add(w.saturating_sub(1)).min(31);
+                        return (f.slot, end_off);
+                    }
+                }
+            }
+            32
+        }
     };
     let end_off = f.offset.saturating_add(byte_len.saturating_sub(1)).min(31);
     (f.slot, end_off)
@@ -176,7 +190,7 @@ pub fn words(contract: &ContractDecl) -> Result<Vec<Field>> {
 
 pub(super) fn width(ty: &Type) -> Result<usize> {
     Ok(match ty {
-        Type::Uint(n) | Type::Int(n) if matches!(n, 8 | 16 | 32 | 64 | 128 | 256) => {
+        Type::Uint(n) | Type::Int(n) if (8..=256).contains(n) && *n % 8 == 0 => {
             (*n / 8) as usize
         }
         Type::Bytes4 => 4,

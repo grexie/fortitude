@@ -202,6 +202,7 @@ fn build_shielded_tx_with_path(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract,
@@ -923,8 +924,9 @@ async fn r11_a10_paired_mixed_workload_190850b_post_quorum_and_unassessed() {
     let (_, mut cur_idx, _) = leader.mint_genesis_shielded_note(&alice.payment_address(), 100_000_000_000, b"g").unwrap();
     let snap = leader.provider().export_snapshot().unwrap();
     let roots = leader.state_roots().unwrap();
-    r1.provider().import_snapshot_verified(snap.clone(), roots, None).unwrap();
-    r2.provider().import_snapshot_verified(snap, roots, None).unwrap();
+    let manifest = snap.compute_manifest_hash(&roots);
+    r1.provider().import_snapshot_verified(snap.clone(), roots, Some(manifest)).unwrap();
+    r2.provider().import_snapshot_verified(snap, roots, Some(manifest)).unwrap();
 
     let mut base_us = Vec::new();
     let base_wall = Instant::now();
@@ -1500,6 +1502,7 @@ async fn r11_a15_fip103_v1_scoped_execution_revert_oof_durable_single_payer() {
                     contract_address: target,
                     attached_value_commitment: [0u8; 32],
                     disclosed_value: None,
+                    has_mode_b_deposit: false,
                 },
                 payload,
                 fuel_limit,

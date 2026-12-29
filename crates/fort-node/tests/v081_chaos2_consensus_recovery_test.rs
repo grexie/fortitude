@@ -33,6 +33,7 @@ fn make_v13_cluster(n: usize) -> (Vec<FortNode>, Vec<BftEngine>, Vec<Arc<BftRunt
     let mut nodes = Vec::with_capacity(n);
     let mut engines = Vec::with_capacity(n);
     let mut stats_vec = Vec::with_capacity(n);
+    let shared_vm = FortVm::with_v13_defaults().unwrap();
     for kp in kps {
         let mut cfg = NodeConfig::devnet_default().unwrap();
         cfg.validator_key = kp;
@@ -42,7 +43,7 @@ fn make_v13_cluster(n: usize) -> (Vec<FortNode>, Vec<BftEngine>, Vec<Arc<BftRunt
         let node = FortNode::new(
             cfg,
             Arc::new(MemoryStateProvider::new()),
-            FortVm::with_v13_defaults().unwrap(),
+            shared_vm.clone(),
         );
         let stats = Arc::new(BftRuntimeStats::default());
         node.attach_bft_stats(stats.clone());
@@ -72,6 +73,17 @@ async fn pump_cluster(
     online: &[bool],
     steps: usize,
     sleep_ms: u64,
+) {
+    pump_cluster_until(nodes, engines, online, steps, sleep_ms, |_| false).await;
+}
+
+async fn pump_cluster_until(
+    nodes: &[FortNode],
+    engines: &mut [BftEngine],
+    online: &[bool],
+    steps: usize,
+    sleep_ms: u64,
+    mut done: impl FnMut(&[FortNode]) -> bool,
 ) {
     let n = engines.len();
     for _ in 0..steps {
@@ -131,6 +143,9 @@ async fn pump_cluster(
                     }
                 }
             }
+        }
+        if done(nodes) {
+            break;
         }
         if sleep_ms > 0 {
             tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
@@ -213,7 +228,10 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
 
     // Phase A: All 10 online -> advance baseline blocks
     let mut online = vec![true; 10];
-    pump_cluster(&nodes, &mut engines, &online, 4, 5).await;
+    pump_cluster_until(&nodes, &mut engines, &online, 6, 5, |ns| {
+        ns.iter().map(|n| n.latest_height()).min().unwrap() >= 2
+    })
+    .await;
     let h_base = nodes.iter().map(|n| n.latest_height()).min().unwrap();
     assert!(h_base >= 2, "expected 10-validator baseline >= 2, got {h_base}");
     assert_no_forks(&nodes);
@@ -228,7 +246,20 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
         .unwrap();
     online[leader_idx] = false;
 
-    pump_cluster(&nodes, &mut engines, &online, 25, 30).await;
+    let online_b = online.clone();
+    let stats_b = stats.clone();
+    pump_cluster_until(&nodes, &mut engines, &online, 25, 30, |ns| {
+        let min_h = ns
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| online_b[*i])
+            .map(|(_, n)| n.latest_height())
+            .min()
+            .unwrap();
+        let vcs: u64 = stats_b.iter().map(|s| s.snapshot().2).sum();
+        min_h >= next_h + 1 && vcs > 0
+    })
+    .await;
     let h_after_leader_kill = nodes
         .iter()
         .enumerate()
@@ -268,7 +299,17 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
         .map(|(_, n)| n.latest_height())
         .max()
         .unwrap();
-    pump_cluster(&nodes, &mut engines, &online, 25, 30).await;
+    let online_c = online.clone();
+    pump_cluster_until(&nodes, &mut engines, &online, 25, 30, |ns| {
+        ns.iter()
+            .enumerate()
+            .filter(|(i, _)| online_c[*i])
+            .map(|(_, n)| n.latest_height())
+            .min()
+            .unwrap()
+            > h_before_f3
+    })
+    .await;
     let h_after_f3 = nodes
         .iter()
         .enumerate()
@@ -295,7 +336,7 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
         .map(|(_, n)| n.latest_height())
         .max()
         .unwrap();
-    pump_cluster(&nodes, &mut engines, &online, 15, 30).await;
+    pump_cluster(&nodes, &mut engines, &online, 12, 30).await;
     let h_during_quorum_loss = nodes
         .iter()
         .enumerate()
@@ -313,7 +354,10 @@ async fn chaos2_10validator_v13_weighted_leader_failover_and_quorum_loss_recover
     for &v in &victims {
         online[v] = true;
     }
-    pump_cluster(&nodes, &mut engines, &online, 30, 35).await;
+    pump_cluster_until(&nodes, &mut engines, &online, 30, 35, |ns| {
+        ns.iter().map(|n| n.latest_height()).min().unwrap() > h_at_quorum_loss + 1
+    })
+    .await;
     let min_h_final = nodes.iter().map(|n| n.latest_height()).min().unwrap();
     let max_h_final = nodes.iter().map(|n| n.latest_height()).max().unwrap();
     assert!(

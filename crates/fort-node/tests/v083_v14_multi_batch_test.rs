@@ -52,7 +52,7 @@ fn make_shielded_transfer(
     let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
     let body = TxBody {
         chain_id,
-        gas_limit: 100_000,
+        gas_limit: 150_000,
         gas_price: 100,
         read_set: vec![],
         write_set: vec![],
@@ -336,13 +336,14 @@ async fn v14_multi_batch_bft_end_to_end_rewards_and_adversarial_checks() {
     follower.apply_verified_block(unpacked).await.unwrap();
     assert_eq!(follower.state_roots().unwrap(), nodes[0].state_roots().unwrap());
 
-    // Verify Prover rewards & Validator shielded proposer tip rewards!
+    // Verify Prover work weights (MONETARY-004: zero unbacked conjured escrow!) & Validator shielded proposer tip rewards!
     let pne = ProverNetworkEngine::new(nodes[0].provider().clone());
     let pst = pne.load_state().unwrap();
     assert_eq!(pst.total_seals_verified, 2);
     assert_eq!(pst.total_proof_weight_verified, 4);
-    assert_eq!(pne.get_escrow_credit(&payout_a).unwrap(), 20_000_000_000);
-    assert_eq!(pne.get_escrow_credit(&payout_b).unwrap(), 20_000_000_000);
+    assert_eq!(pne.get_escrow_credit(&payout_a).unwrap(), 0);
+    assert_eq!(pne.get_escrow_credit(&payout_b).unwrap(), 0);
+    assert_eq!(pst.epoch_total_weight, 4);
     assert!(committed_block.proposer_tip_note.is_some());
     assert_eq!(committed_block.header.priority_tips, 5 * 15_000_000_000);
     assert_eq!(committed_block.header.base_fee_burned, 5 * 50_000_000_000);
@@ -356,21 +357,24 @@ async fn v14_multi_batch_bft_end_to_end_rewards_and_adversarial_checks() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// Performance gate (run with `--release -- --ignored --nocapture`):
-/// Benchmarks executing, validating, packing (`FORTAR01`), and committing a **2,048-tx** (2× `Batch1024`)
-/// block on a **250,000-account** `SqliteState` to verify local execution + commit easily supports 1,000+ TPS!
-#[tokio::test]
-#[ignore]
-async fn v14_local_2048_tx_250k_accounts_bench() {
+/// Shared runner for local 250,000-account SQLite V14 multi-batch benchmarks (`BENCH-001` / `BENCH-007`).
+async fn run_v14_local_250k_accounts_bench(
+    shape: BatchTreeShape,
+    num_batches: usize,
+    expected_txs: usize,
+    label: &str,
+) {
     use rayon::prelude::*;
     let chain_id = 431498u64;
     let genesis_hash = default_genesis_hash(chain_id);
     let bulk_seed = [0x99u8; 32];
     let amount_per_account = 10_000_000_000_000_000_000u128;
     let total_accounts = 250_000u32;
+    let batch_size = expected_txs / num_batches;
+    assert_eq!(batch_size * num_batches, expected_txs);
 
     let tmp = std::env::temp_dir().join(format!(
-        "fort-v14-bench-{}",
+        "fort-v14-bench-{label}-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -402,15 +406,14 @@ async fn v14_local_2048_tx_250k_accounts_bench() {
 
     let anchor_root = n0.state_roots().unwrap().note_root;
     let t_warm = Instant::now();
-    let _ = fort_crypto::canonical_koala_descriptor(chain_id as u32, BatchTreeShape::Standard16).unwrap();
-    println!("Warmed Standard16 canonical descriptor in {:.2}s", t_warm.elapsed().as_secs_f64());
+    let _ = fort_crypto::canonical_koala_descriptor(chain_id as u32, shape).unwrap();
+    println!("Warmed {shape:?} canonical descriptor in {:.2}s", t_warm.elapsed().as_secs_f64());
 
-    // Build 4× Standard16 = 64 real shielded txs in ONE block on 250,000-account SQLite (fast local gate!)
-    let paths: Vec<_> = (0..64u32)
+    let paths: Vec<_> = (0..expected_txs as u32)
         .map(|idx| n0.note_merkle_path(idx as u64).unwrap().unwrap())
         .collect();
     let t_prove = Instant::now();
-    let all_envs: Vec<TxEnvelope> = (0..64u32)
+    let all_envs: Vec<TxEnvelope> = (0..expected_txs as u32)
         .into_par_iter()
         .map(|idx| {
             make_shielded_transfer(
@@ -426,26 +429,26 @@ async fn v14_local_2048_tx_250k_accounts_bench() {
         })
         .collect();
     println!(
-        "Proved 64 real KoalaBear leaf STARKs in {:.2}s ({:.1} leaf TPS)",
+        "Proved {expected_txs} real KoalaBear leaf STARKs in {:.2}s ({:.1} leaf TPS)",
         t_prove.elapsed().as_secs_f64(),
-        64.0 / t_prove.elapsed().as_secs_f64()
+        expected_txs as f64 / t_prove.elapsed().as_secs_f64()
     );
 
     let worker = ProverWorker::new(ProverWorkerConfig {
         chain_id,
         genesis_hash,
-        shape: BatchTreeShape::Standard16,
+        shape,
         prover_payout: [0x55u8; 32],
     });
     let t_fold = Instant::now();
     let mut batches = Vec::new();
-    for chunk in all_envs.chunks_exact(16) {
+    for chunk in all_envs.chunks_exact(batch_size) {
         batches.push(worker.seal_mempool_txs(chunk).unwrap());
     }
     println!(
-        "Folded 4× Standard16 (64 txs) KoalaBatchSeals in {:.2}s ({:.1} fold TPS)",
+        "Folded {num_batches}× {shape:?} ({expected_txs} txs) KoalaBatchSeals in {:.2}s ({:.1} fold TPS)",
         t_fold.elapsed().as_secs_f64(),
-        64.0 / t_fold.elapsed().as_secs_f64()
+        expected_txs as f64 / t_fold.elapsed().as_secs_f64()
     );
 
     let active_comm = n0.active_committee();
@@ -460,7 +463,7 @@ async fn v14_local_2048_tx_250k_accounts_bench() {
         leader.submit_sealed_batch(sb.clone()).unwrap();
     }
     println!(
-        "Cold-verified & admitted 4× Standard16 SealedBatches in {:.1} ms",
+        "Cold-verified & admitted {num_batches}× {shape:?} SealedBatches in {:.1} ms",
         t_sub.elapsed().as_secs_f64() * 1000.0
     );
 
@@ -468,8 +471,8 @@ async fn v14_local_2048_tx_250k_accounts_bench() {
     let t_prop = Instant::now();
     let staged1 = leader.build_block_proposal(0, prop_ts, None, Vec::new()).await.unwrap();
     let prop_ms = t_prop.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(staged1.block.txs.len(), 64);
-    assert_eq!(staged1.block.batch_seals.len(), 4);
+    assert_eq!(staged1.block.txs.len(), expected_txs);
+    assert_eq!(staged1.block.batch_seals.len(), num_batches);
 
     let t_pack = Instant::now();
     let packed = fort_node::packed::encode_archive(staged1.block.clone()).unwrap();
@@ -493,16 +496,34 @@ async fn v14_local_2048_tx_250k_accounts_bench() {
 
     let total_block_ms = prop_ms + val_ms + commit_ms;
     println!(
-        "=== 64-TX (4× SEAL) BLOCK ON 250,000-ACCOUNT SQLITE ===\n  propose={:.1}ms  pack+unpack={:.1}ms ({:.1} KiB FORTAR01)  validate={:.1}ms  sqlite_commit={:.1}ms\n  local_exec+commit={:.1}ms => {:.0} TPS (64-tx block)",
+        "=== {expected_txs}-TX ({num_batches}× SEAL) BLOCK ON 250,000-ACCOUNT SQLITE ===\n  propose={:.1}ms  pack+unpack={:.1}ms ({:.1} KiB FORTAR01)  validate={:.1}ms  sqlite_commit={:.1}ms\n  local_exec+commit={:.1}ms => {:.0} TPS ({expected_txs}-tx block)",
         prop_ms,
         pack_ms,
         packed.len() as f64 / 1024.0,
         val_ms,
         commit_ms,
         total_block_ms,
-        64.0 / (total_block_ms / 1000.0)
+        expected_txs as f64 / (total_block_ms / 1000.0)
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Fast local performance gate (run with `--release -- --ignored --nocapture`):
+/// Benchmarks executing, validating, packing (`FORTAR01`), and committing a **64-tx** (4× `Standard16`)
+/// block on a **250,000-account** `SqliteState`.
+#[tokio::test]
+#[ignore]
+async fn v14_local_64_tx_250k_accounts_bench() {
+    run_v14_local_250k_accounts_bench(BatchTreeShape::Standard16, 4, 64, "64tx").await;
+}
+
+/// Full local performance gate (`BENCH-001` / `BENCH-007`, run with `--release -- --ignored --nocapture`):
+/// Benchmarks executing, validating, packing (`FORTAR01`), and committing an actual **2,048-tx**
+/// (2× `Batch1024`) block on a **250,000-account** `SqliteState` and asserts `txs.len() == 2048`!
+#[tokio::test]
+#[ignore]
+async fn v14_local_2048_tx_250k_accounts_bench() {
+    run_v14_local_250k_accounts_bench(BatchTreeShape::Batch1024, 2, 2_048, "2048tx").await;
 }
 
 #[tokio::test]

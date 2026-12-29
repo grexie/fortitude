@@ -34,10 +34,15 @@ pub const DOM_CALLER_TAG: u32 = 0x4654_0107;
 pub const DOM_BYTES_HASH: u32 = 0x4654_0108;
 /// Protocol V13 (`FIP-115` Mode B): hidden-amount `CustodyNote` commitment domain separator.
 pub const DOM_CUSTODY_NOTE: u32 = 0x4654_0109;
-/// Protocol V13 (`FIP-106` KoalaBear `StorageSealAir`): PoRep label, column, and encoding domain separators.
+/// Protocol V13 (`FIP-106` KoalaBear `StorageSealAir`): legacy 2-layer PoRep domain separators.
 pub const DOM_SEAL_LABEL: u32 = 0x4654_0301;
 pub const DOM_SEAL_COLUMN: u32 = 0x4654_0302;
 pub const DOM_SEAL_ENCODE: u32 = 0x4654_0303;
+/// Protocol V15+ (`STORAGE-001` `FIP-106` 11-layer Stacked DRG + Expander `KoalaSdrSealAir` `FTSEAL03`).
+pub const DOM_SEAL_LABEL_V3: u32 = 0x4654_0311;
+pub const DOM_SEAL_PARENTS_V3: u32 = 0x4654_0312;
+pub const DOM_SEAL_COLUMN_V3: u32 = 0x4654_0313;
+pub const DOM_SEAL_ENCODE_V3: u32 = 0x4654_0314;
 
 /// Canonical domain separators for `FIP-114` Level 2 Private Contract Standards
 /// (`FRC-34`, `FRC-734`, `FRC-3455`, `FRC-2634`, `FRC-4634`), all strictly `< KOALABEAR_MODULUS`.
@@ -99,10 +104,14 @@ pub fn poseidon2_16_permute(state: &mut [KoalaBear; 16]) {
     cached_poseidon2_16().permute_mut(state);
 }
 
-/// Domain-separated Poseidon2-16 overwrite sponge over 8-felt rate blocks.
+/// Domain-separated Poseidon2-16 overwrite sponge over 8-felt rate blocks (fixed-arity legacy v1).
 ///
 /// Sets capacity lane `state[8] = dom` (`state[9..16] = 0`) and absorbs each `blk`
 /// into `state[0..8]` followed by `default_koalabear_poseidon2_16()`.
+///
+/// **Security note (`ZK-007`):** Only use `p2_sponge` for fixed-arity inputs with a dedicated
+/// domain tag. For any variable-length inputs, use [`p2_sponge_v2`] or [`p2_sponge_felts_v2`]
+/// which bind exact input length into capacity and apply `10*` framing.
 #[inline]
 pub fn p2_sponge(dom: u32, blocks: &[KoalaDigest]) -> KoalaDigest {
     assert!(
@@ -120,6 +129,80 @@ pub fn p2_sponge(dom: u32, blocks: &[KoalaDigest]) -> KoalaDigest {
             perm.permute_mut(&mut st);
         }
     }
+    st[0..8].try_into().unwrap()
+}
+
+/// Length-framed domain-separated Poseidon2-16 sponge over variable-length 8-felt `KoalaDigest`
+/// blocks (`ZK-007`).
+///
+/// Binds `dom` in `state[8]`, exact `blocks.len()` in `state[9]`, and v2 framing marker `1`
+/// in `state[10]`, and uses additive (XOR-free algebraic) absorption into rate lanes `state[0..8]`
+/// with a final `10*` terminator permutation so empty inputs, zero blocks, and trailing zero
+/// blocks can never collide (`p2_sponge_v2(dom, &[]) != p2_sponge_v2(dom, &[[0; 8]])` and
+/// `p2_sponge_v2(dom, &[x]) != p2_sponge_v2(dom, &[x, [0; 8]])`).
+#[inline]
+pub fn p2_sponge_v2(dom: u32, blocks: &[KoalaDigest]) -> KoalaDigest {
+    assert!(
+        dom < KOALABEAR_MODULUS,
+        "p2_sponge_v2 domain {dom:#x} >= KOALABEAR_MODULUS"
+    );
+    let len_u32 = u32::try_from(blocks.len())
+        .expect("p2_sponge_v2 block count exceeds u32");
+    assert!(
+        len_u32 < KOALABEAR_MODULUS,
+        "p2_sponge_v2 block count {len_u32} >= KOALABEAR_MODULUS"
+    );
+    let perm = cached_poseidon2_16();
+    let mut st = [KoalaBear::ZERO; 16];
+    st[8] = KoalaBear::from_u32(dom);
+    st[9] = KoalaBear::from_u32(len_u32);
+    st[10] = KoalaBear::ONE;
+    for blk in blocks {
+        for i in 0..8 {
+            st[i] += blk[i];
+        }
+        perm.permute_mut(&mut st);
+    }
+    // Explicit 10* padding finalization block guarantees empty input is distinct from any block.
+    st[0] += KoalaBear::ONE;
+    perm.permute_mut(&mut st);
+    st[0..8].try_into().unwrap()
+}
+
+/// Length-framed domain-separated Poseidon2-16 sponge over arbitrary-length `KoalaBear` field
+/// element slices (`ZK-007`).
+///
+/// Binds `dom` in `state[8]`, exact `felts.len()` in `state[9]`, and v2 felt-mode tag `2` in
+/// `state[10]`, absorbs 8-felt rate chunks additively, and appends a `10*` pad element.
+#[inline]
+pub fn p2_sponge_felts_v2(dom: u32, felts: &[KoalaBear]) -> KoalaDigest {
+    assert!(
+        dom < KOALABEAR_MODULUS,
+        "p2_sponge_felts_v2 domain {dom:#x} >= KOALABEAR_MODULUS"
+    );
+    let len_u32 = u32::try_from(felts.len())
+        .expect("p2_sponge_felts_v2 felt count exceeds u32");
+    assert!(
+        len_u32 < KOALABEAR_MODULUS,
+        "p2_sponge_felts_v2 felt count {len_u32} >= KOALABEAR_MODULUS"
+    );
+    let perm = cached_poseidon2_16();
+    let mut st = [KoalaBear::ZERO; 16];
+    st[8] = KoalaBear::from_u32(dom);
+    st[9] = KoalaBear::from_u32(len_u32);
+    st[10] = KoalaBear::from_u32(2);
+    let mut idx = 0usize;
+    for &x in felts {
+        st[idx] += x;
+        idx += 1;
+        if idx == 8 {
+            perm.permute_mut(&mut st);
+            idx = 0;
+        }
+    }
+    // Explicit 10* padding at the next rate lane.
+    st[idx] += KoalaBear::ONE;
+    perm.permute_mut(&mut st);
     st[0..8].try_into().unwrap()
 }
 

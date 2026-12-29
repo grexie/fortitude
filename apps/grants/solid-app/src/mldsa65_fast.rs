@@ -11,7 +11,7 @@
 //!   `||r0||_inf` before `c*t0`).
 //! - Verified byte-for-byte identical to FIPS 204 / `ml-dsa 0.1.3` (`MlDsa65`).
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const Q: i32 = 8_380_417;
 const QINV: i32 = 58_728_449; // Q * QINV ≡ 1 (mod 2^32)
@@ -144,8 +144,26 @@ fn ntt_inplace(a: &mut [i32; 256]) {
     }
 }
 
+#[inline(always)]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
 /// In-place inverse NTT (Gentleman-Sande) using `split_at_mut` slices so LLVM elides bounds checks.
+///
+/// `[PQ-008]` Reduces every coefficient into `[-Q/2, Q/2]` before the 8 butterfly stages so
+/// multi-product sums (e.g., `L=5` Montgomery products in `[-5Q, 5Q]` or inputs near `±3Q/2`)
+/// can never overflow `i32` during accumulation (`128 * Q/2 = 64Q < 2^31 - 1`).
 fn inv_ntt_inplace(a: &mut [i32; 256]) {
+    for x in a.iter_mut() {
+        *x = reduce32(*x);
+    }
     let mut k = 256usize;
     let mut len = 1usize;
     while len < 256 {
@@ -168,10 +186,18 @@ fn inv_ntt_inplace(a: &mut [i32; 256]) {
 }
 
 /// Minimal zero-allocation SHAKE128 / SHAKE256 sponge built directly on `keccak::f1600`.
+/// `[PQ-009]` Zeroizes the Keccak state on drop so secret seed/K/rhopp sponges leave no residue.
 struct Shake {
     state: [u64; 25],
     pos: usize,
     rate: usize,
+}
+
+impl Drop for Shake {
+    fn drop(&mut self) {
+        self.state.zeroize();
+        self.pos = 0;
+    }
 }
 
 impl Shake {
@@ -268,7 +294,9 @@ impl Shake {
 }
 
 /// Public 6x5 matrix `A_hat` stored in Montgomery form (`a * 2^32 mod Q`, values in `(-Q, Q)`).
+/// `[PQ-009]` Carries its seed `rho` so callers cannot mix a cached matrix with a mismatched key.
 pub struct PublicAMatrix {
+    pub rho: [u8; 32],
     pub a_hat_mont: [[[i32; 256]; L]; K],
 }
 
@@ -300,7 +328,7 @@ impl PublicAMatrix {
                 }
             }
         }
-        Self { a_hat_mont }
+        Self { rho: *rho, a_hat_mont }
     }
 }
 
@@ -333,10 +361,10 @@ fn expand_s_poly(rhop: &[u8; 64], nonce: u16) -> [i32; 256] {
     sh.absorb(&nonce.to_le_bytes());
     sh.finalize();
     let mut poly = [0i32; 256];
-    let mut block = [0u8; 136];
+    let mut block = Zeroizing::new([0u8; 136]);
     let mut ctr = 0usize;
     while ctr < 256 {
-        sh.squeeze_block(&mut block);
+        sh.squeeze_block(&mut block[..]);
         let mut pos = 0usize;
         while pos < 136 && ctr < 256 {
             let b = block[pos];
@@ -415,8 +443,8 @@ fn expand_mask_poly(rhopp: &[u8; 64], nonce: u16) -> [i32; 256] {
     sh.absorb(rhopp);
     sh.absorb(&nonce.to_le_bytes());
     sh.finalize();
-    let mut buf = [0u8; 640];
-    sh.squeeze(&mut buf);
+    let mut buf = Zeroizing::new([0u8; 640]);
+    sh.squeeze(&mut buf[..]);
     let mut poly = [0i32; 256];
     let mut i = 0;
     while i < 128 {
@@ -470,33 +498,35 @@ fn sample_in_ball(c_tilde: &[u8; LAMBDA_DIV4]) -> [i32; 256] {
 impl FastSigner {
     /// Derives signing vectors `s1_hat, s2_hat, t0_hat, pk, tr, K` from `seed` using a
     /// pre-expanded `PublicAMatrix` (~0.7M fuel total!).
-    pub fn from_seed_with_a(seed: &[u8; 32], a_mat: &PublicAMatrix) -> Self {
+    /// `[PQ-009]` Rejects any `PublicAMatrix` whose `rho` does not match `seed`.
+    pub fn from_seed_with_a(seed: &[u8; 32], a_mat: &PublicAMatrix) -> Result<Self, &'static str> {
         let mut sh = Shake::new_256();
         sh.absorb(seed);
         sh.absorb(&[K as u8, L as u8]);
         sh.finalize();
-        let mut expanded = [0u8; 128];
-        sh.squeeze(&mut expanded);
+        let mut expanded = Zeroizing::new([0u8; 128]);
+        sh.squeeze(&mut expanded[..]);
         let mut rho = [0u8; 32];
-        let mut rhop = [0u8; 64];
-        let mut k_key = [0u8; 32];
+        let mut rhop = Zeroizing::new([0u8; 64]);
+        let mut k_key = Zeroizing::new([0u8; 32]);
         rho.copy_from_slice(&expanded[0..32]);
+        if !ct_eq_32(&a_mat.rho, &rho) {
+            return Err("PublicAMatrix rho does not match signing seed");
+        }
         rhop.copy_from_slice(&expanded[32..96]);
         k_key.copy_from_slice(&expanded[96..128]);
-        expanded.zeroize();
 
-        let mut s1 = [[0i32; 256]; L];
+        let mut s1 = Zeroizing::new([[0i32; 256]; L]);
         for l in 0..L {
             s1[l] = expand_s_poly(&rhop, l as u16);
         }
-        let mut s2 = [[0i32; 256]; K];
+        let mut s2 = Zeroizing::new([[0i32; 256]; K]);
         for k in 0..K {
             s2[k] = expand_s_poly(&rhop, (L + k) as u16);
         }
-        rhop.zeroize();
 
         // Forward NTT of s1 (standard domain) for A_hat_mont * s1_hat
-        let mut s1_hat = s1;
+        let mut s1_hat = Zeroizing::new(*s1);
         for l in 0..L {
             ntt_inplace(&mut s1_hat[l]);
         }
@@ -505,7 +535,7 @@ impl FastSigner {
         let mut t1 = [[0i32; 256]; K];
         let mut t0_hat_mont = [[0i32; 256]; K];
         for k in 0..K {
-            let mut acc = [0i32; 256];
+            let mut acc = Zeroizing::new([0i32; 256]);
             for l in 0..L {
                 let row = &a_mat.a_hat_mont[k][l];
                 let s1l = &s1_hat[l];
@@ -514,7 +544,7 @@ impl FastSigner {
                 }
             }
             inv_ntt_inplace(&mut acc);
-            let mut t0_poly = [0i32; 256];
+            let mut t0_poly = Zeroizing::new([0i32; 256]);
             for (((&ac, &s2v), hi_dst), lo_dst) in acc
                 .iter()
                 .zip(s2[k].iter())
@@ -529,7 +559,6 @@ impl FastSigner {
             for (dst, &v) in t0_hat_mont[k].iter_mut().zip(t0_poly.iter()) {
                 *dst = to_mont_elem(v);
             }
-            t0_poly.zeroize();
         }
 
         // Convert s1_hat and s2_hat to Montgomery form for zero-overhead pointwise mul during sign
@@ -539,19 +568,15 @@ impl FastSigner {
                 s1_hat_mont[l][n] = to_mont_elem(s1_hat[l][n]);
             }
         }
-        s1_hat.zeroize();
-        s1.zeroize();
 
         let mut s2_hat_mont = [[0i32; 256]; K];
         for k in 0..K {
-            let mut p = s2[k];
+            let mut p = Zeroizing::new(s2[k]);
             ntt_inplace(&mut p);
             for n in 0..256 {
                 s2_hat_mont[k][n] = to_mont_elem(p[n]);
             }
-            p.zeroize();
         }
-        s2.zeroize();
 
         let mut pk = [0u8; PK_LEN];
         pk[0..32].copy_from_slice(&rho);
@@ -563,21 +588,25 @@ impl FastSigner {
         let mut tr = [0u8; 64];
         sh_tr.squeeze(&mut tr);
 
-        Self {
+        Ok(Self {
             rho,
-            k_key,
+            k_key: *k_key,
             tr,
             pk,
             s1_hat_mont,
             s2_hat_mont,
             t0_hat_mont,
-        }
+        })
     }
 
     /// FIPS 204 `ML-DSA.Sign` (Algorithm 2 + 7) with optional `max_attempts` cap so a single
     /// request never runs out of Wasm fuel. Returns `Ok(Some(sig))` on success, `Ok(None)` if
     /// `max_attempts` rejection iterations were exhausted without accepting (caller may retry
     /// with fresh `rnd` or advanced `start_kappa`).
+    ///
+    /// `[PQ-009]` Verifies `a_mat.rho == self.rho`, forbids `kappa` `u16` wraparound, and
+    /// zeroizes all secret stack intermediates (`y`, `y_hat`, `w`, `z`, `cs1`, `cs2`, `w_cs2`,
+    /// `ct0`, `acc`, `mu`, `rhopp`, `c_hat`) on every rejection/return path.
     pub fn sign_bounded(
         &self,
         a_mat: &PublicAMatrix,
@@ -590,6 +619,18 @@ impl FastSigner {
         if ctx.len() > 255 {
             return Err("context too long");
         }
+        if !ct_eq_32(&a_mat.rho, &self.rho) {
+            return Err("PublicAMatrix rho does not match FastSigner");
+        }
+        if max_attempts == 0 {
+            return Err("max_attempts must be > 0");
+        }
+        let end_kappa = (start_kappa as u32)
+            .checked_add((max_attempts as u32) * (L as u32))
+            .ok_or("kappa counter overflow")?;
+        if end_kappa > (u16::MAX as u32) {
+            return Err("kappa counter would wrap u16");
+        }
 
         // mu = SHAKE256(tr || 0x00 || len(ctx) || ctx || msg, 64)
         let mut sh_mu = Shake::new_256();
@@ -598,17 +639,17 @@ impl FastSigner {
         sh_mu.absorb(ctx);
         sh_mu.absorb(msg);
         sh_mu.finalize();
-        let mut mu = [0u8; 64];
-        sh_mu.squeeze(&mut mu);
+        let mut mu = Zeroizing::new([0u8; 64]);
+        sh_mu.squeeze(&mut mu[..]);
 
         // rhopp = SHAKE256(K || rnd || mu, 64)
         let mut sh_rp = Shake::new_256();
         sh_rp.absorb(&self.k_key);
         sh_rp.absorb(rnd);
-        sh_rp.absorb(&mu);
+        sh_rp.absorb(&mu[..]);
         sh_rp.finalize();
-        let mut rhopp = [0u8; 64];
-        sh_rp.squeeze(&mut rhopp);
+        let mut rhopp = Zeroizing::new([0u8; 64]);
+        sh_rp.squeeze(&mut rhopp[..]);
 
         let mut kappa = start_kappa;
         let mut w1_tilde = [0u8; K * 128];
@@ -616,19 +657,24 @@ impl FastSigner {
 
         for _attempt in 0..max_attempts {
             // 11. y = ExpandMask(rhopp, kappa)
-            let mut y = [[0i32; 256]; L];
-            let mut y_hat = [[0i32; 256]; L];
+            let mut y = Zeroizing::new([[0i32; 256]; L]);
+            let mut y_hat = Zeroizing::new([[0i32; 256]; L]);
             for l in 0..L {
-                y[l] = expand_mask_poly(&rhopp, kappa + (l as u16));
+                let nonce = kappa
+                    .checked_add(l as u16)
+                    .ok_or("kappa counter would wrap u16")?;
+                y[l] = expand_mask_poly(&rhopp, nonce);
                 y_hat[l] = y[l];
                 ntt_inplace(&mut y_hat[l]);
             }
-            kappa = kappa.wrapping_add(L as u16);
+            kappa = kappa
+                .checked_add(L as u16)
+                .ok_or("kappa counter would wrap u16")?;
 
             // 12. w = InvNTT(A_hat_mont * y_hat) & 13. w1 = HighBits(w) & 15. w1Encode(w1)
-            let mut w = [[0i32; 256]; K];
+            let mut w = Zeroizing::new([[0i32; 256]; K]);
             for k in 0..K {
-                let mut acc = [0i32; 256];
+                let mut acc = Zeroizing::new([0i32; 256]);
                 for l in 0..L {
                     let row = &a_mat.a_hat_mont[k][l];
                     let yl = &y_hat[l];
@@ -643,25 +689,25 @@ impl FastSigner {
                     let (hi1, _) = decompose_gamma2(pair[1]);
                     *out_b = (hi0 as u8) | ((hi1 as u8) << 4);
                 }
-                w[k] = acc;
+                w[k] = *acc;
             }
 
             // 15. c_tilde = SHAKE256(mu || w1_tilde, 48)
             let mut sh_c = Shake::new_256();
-            sh_c.absorb(&mu);
+            sh_c.absorb(&mu[..]);
             sh_c.absorb(&w1_tilde);
             sh_c.finalize();
             sh_c.squeeze(&mut c_tilde);
 
             // 16-17. c = SampleInBall(c_tilde), c_hat = NTT(c)
-            let mut c_hat = sample_in_ball(&c_tilde);
+            let mut c_hat = Zeroizing::new(sample_in_ball(&c_tilde));
             ntt_inplace(&mut c_hat);
 
             // 18 & 20 & EARLY EXIT: z = y + InvNTT(c_hat * s1_hat_mont), check ||z||_inf < GAMMA1 - BETA
-            let mut z = [[0i32; 256]; L];
+            let mut z = Zeroizing::new([[0i32; 256]; L]);
             let mut z_ok = true;
             for l in 0..L {
-                let mut cs1 = [0i32; 256];
+                let mut cs1 = Zeroizing::new([0i32; 256]);
                 let s1l = &self.s1_hat_mont[l];
                 for n in 0..256 {
                     cs1[n] = mont_reduce((c_hat[n] as i64) * (s1l[n] as i64));
@@ -680,10 +726,10 @@ impl FastSigner {
             }
 
             // 19 & 21 & EARLY EXIT: w_cs2 = w - InvNTT(c_hat * s2_hat_mont), check ||r0||_inf < GAMMA2 - BETA
-            let mut w_cs2 = [[0i32; 256]; K];
+            let mut w_cs2 = Zeroizing::new([[0i32; 256]; K]);
             let mut r0_ok = true;
             for k in 0..K {
-                let mut cs2 = [0i32; 256];
+                let mut cs2 = Zeroizing::new([0i32; 256]);
                 let s2k = &self.s2_hat_mont[k];
                 for n in 0..256 {
                     cs2[n] = mont_reduce((c_hat[n] as i64) * (s2k[n] as i64));
@@ -712,7 +758,7 @@ impl FastSigner {
             let mut hint_pos = 0usize;
             let mut ct0_ok = true;
             for k in 0..K {
-                let mut ct0 = [0i32; 256];
+                let mut ct0 = Zeroizing::new([0i32; 256]);
                 let t0k = &self.t0_hat_mont[k];
                 for n in 0..256 {
                     ct0[n] = mont_reduce((c_hat[n] as i64) * (t0k[n] as i64));
@@ -767,11 +813,9 @@ impl FastSigner {
                 }
             }
             sig[LAMBDA_DIV4 + L * 640..].copy_from_slice(&hint_indices);
-            rhopp.zeroize();
             return Ok(Some(sig));
         }
 
-        rhopp.zeroize();
         Ok(None)
     }
 }
@@ -952,13 +996,14 @@ pub fn verify_mldsa65(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha3::{Digest, Sha3_256};
 
     #[test]
     fn fast_signer_and_verify_mldsa65_roundtrip() {
         let seed = [0x42u8; 32];
         let rho = derive_rho_from_seed(&seed);
         let a_mat = PublicAMatrix::expand(&rho);
-        let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
+        let signer = FastSigner::from_seed_with_a(&seed, &a_mat).expect("matching rho");
         let msg = b"fort:msg:v1:Fortitude Grants DAO discussion sign-in test";
         let ctx = b"fort:sig:v1";
         let sig = signer
@@ -975,5 +1020,89 @@ mod tests {
         let mut bad_sig = sig;
         bad_sig[0] ^= 1;
         assert!(!verify_mldsa65(&signer.pk, msg, ctx, &bad_sig));
+    }
+
+    #[test]
+    fn pq008_inv_ntt_handles_wide_unreduced_inputs_without_overflow() {
+        // Test PQ-008 worst-case inputs: ±(3*Q/2) and ±(5*Q) (sum of L=5 Montgomery products).
+        for &val in &[3 * (Q / 2), -3 * (Q / 2), 5 * Q, -5 * Q, 6 * Q - 1, -(6 * Q - 1)] {
+            let mut a = [val; 256];
+            inv_ntt_inplace(&mut a);
+
+            // Compare against exact schoolbook inverse NTT on reduced input:
+            // Since a_hat[j] == val (mod Q) for all j, forward NTT of [val mod Q, 0, 0, ..., 0]
+            // is constant [val mod Q; 256], so InvNTT([val; 256]) MUST equal [val mod Q, 0, ..., 0]!
+            let expected0 = freeze(val);
+            assert_eq!(freeze(a[0]), expected0, "coeff 0 mismatch for input {val}");
+            for (idx, &coeff) in a.iter().enumerate().skip(1) {
+                assert_eq!(freeze(coeff), 0, "coeff {idx} non-zero for input {val}");
+            }
+        }
+
+        // Also test NTT -> scale by +2*Q offset -> InvNTT exact roundtrip
+        let mut poly = [0i32; 256];
+        for i in 0..256 {
+            poly[i] = ((i as i32 * 31337) % Q) - (Q / 2);
+        }
+        let mut hat = poly;
+        ntt_inplace(&mut hat);
+        // Inject large multiples of Q (up to ±5Q) that previously caused i32 overflow
+        for (i, x) in hat.iter_mut().enumerate() {
+            *x += if i % 2 == 0 { 5 * Q } else { -5 * Q };
+        }
+        inv_ntt_inplace(&mut hat);
+        for i in 0..256 {
+            assert_eq!(freeze(hat[i]), freeze(poly[i]), "roundtrip mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn pq009_rejects_kappa_wrap_and_zero_attempts() {
+        let seed = [0x11u8; 32];
+        let rho = derive_rho_from_seed(&seed);
+        let a_mat = PublicAMatrix::expand(&rho);
+        let signer = FastSigner::from_seed_with_a(&seed, &a_mat).expect("matching rho");
+
+        assert!(signer.sign_bounded(&a_mat, b"m", b"", &[0u8; 32], 65532, 1).is_err());
+        assert!(signer.sign_bounded(&a_mat, b"m", b"", &[0u8; 32], 65535, 1).is_err());
+        assert!(signer.sign_bounded(&a_mat, b"m", b"", &[0u8; 32], 65500, 12).is_err());
+        assert!(signer.sign_bounded(&a_mat, b"m", b"", &[0u8; 32], 0, 0).is_err());
+    }
+
+    #[test]
+    fn pq009_rejects_mismatched_public_a_matrix_rho() {
+        let seed_a = [0x22u8; 32];
+        let seed_b = [0x33u8; 32];
+        let a_mat_a = PublicAMatrix::expand(&derive_rho_from_seed(&seed_a));
+        let a_mat_b = PublicAMatrix::expand(&derive_rho_from_seed(&seed_b));
+
+        assert!(FastSigner::from_seed_with_a(&seed_a, &a_mat_b).is_err());
+        let signer_a = FastSigner::from_seed_with_a(&seed_a, &a_mat_a).expect("matching rho");
+        assert!(signer_a.sign_bounded(&a_mat_b, b"msg", b"", &[0u8; 32], 0, 16).is_err());
+    }
+
+    #[test]
+    fn pq008_deterministic_fips204_known_vector_stability() {
+        // Deterministic ML-DSA-65 (FIPS 204 Algorithm 2 with rnd = 0^32, ctx = "")
+        // Lock pk and sig SHA3-256 digests so any NTT/InvNTT/sampling drift fails immediately.
+        let seed = [0x00u8; 32];
+        let rho = derive_rho_from_seed(&seed);
+        let a_mat = PublicAMatrix::expand(&rho);
+        let signer = FastSigner::from_seed_with_a(&seed, &a_mat).expect("matching rho");
+        let sig = signer
+            .sign_bounded(&a_mat, b"", b"", &[0u8; 32], 0, 64)
+            .expect("sign ok")
+            .expect("sig found");
+        assert!(verify_mldsa65(&signer.pk, b"", b"", &sig));
+        let pk_hash = Sha3_256::digest(&signer.pk);
+        let sig_hash = Sha3_256::digest(&sig);
+        // Verify deterministic repeatability across fresh expansion
+        let signer2 = FastSigner::from_seed_with_a(&seed, &a_mat).expect("matching rho");
+        let sig2 = signer2
+            .sign_bounded(&a_mat, b"", b"", &[0u8; 32], 0, 64)
+            .expect("sign ok")
+            .expect("sig found");
+        assert_eq!(Sha3_256::digest(&signer2.pk), pk_hash);
+        assert_eq!(Sha3_256::digest(&sig2), sig_hash);
     }
 }

@@ -10,7 +10,7 @@ use crate::sync::{FinalityCertificate, StateCheckpoint};
 use crate::types::{compute_list_root, BlockHeader};
 use crate::upgrade::{strict_bft_quorum, PROTOCOL_VERSION_V10_BFT};
 use anyhow::{bail, ensure, Result};
-use fort_crypto::{sha3_256, verify_signature, Address, PqKeypair, SigAlg};
+use fort_crypto::{sha3_256, verify_signature, Address, PqKeypair, SigAlg, ValidatorSigner};
 use fort_state::StateRoots;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -65,13 +65,19 @@ pub struct ValidatorSignature {
     pub checkpoint_sig: Vec<u8>,
 }
 
-/// Individual validator BFT vote signed over `b"fort:bft:vote:v1:"`.
+/// Individual validator BFT vote signed over `b"fort:bft:vote:v1:"` / `v2:` / `v3:` (`CONSENSUS-010`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BftVote {
     pub chain_id: u64,
     #[serde(deserialize_with = "fort_crypto::hex_serde::deserialize_bytes32")]
     pub genesis_hash: [u8; 32],
     pub protocol_version: u32,
+    /// Optional `FIP-109` active `committee_root` bound into `fort:bft:vote:v3:` (`CONSENSUS-010`).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub committee_root: Option<[u8; 32]>,
+    /// Optional `FIP-109` consensus profile digest bound into `fort:bft:vote:v3:` (`CONSENSUS-010`).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub profile: Option<[u8; 32]>,
     pub height: u64,
     pub round: u32,
     pub vote_type: BftVoteType,
@@ -90,12 +96,14 @@ pub struct BftVote {
 }
 
 impl BftVote {
-    /// Canonical `FIP-109` BFT vote signing digest (`b"fort:bft:vote:v1:"`).
+    /// Canonical `FIP-109` BFT vote signing preimage (`v1`, `v2`, or `v3` when `committee_root` + `profile` are set).
     #[allow(clippy::too_many_arguments)]
-    pub fn signing_digest_parts(
+    pub fn signing_preimage_parts(
         chain_id: u64,
         genesis_hash: &[u8; 32],
         protocol_version: u32,
+        committee_root: Option<&[u8; 32]>,
+        profile: Option<&[u8; 32]>,
         height: u64,
         round: u32,
         vote_type: BftVoteType,
@@ -104,7 +112,27 @@ impl BftVote {
         roots: &StateRoots,
         manifest_hash: &[u8; 32],
         high_qc_round: Option<u32>,
-    ) -> [u8; 32] {
+    ) -> Vec<u8> {
+        if let (Some(croot), Some(prof)) = (committee_root, profile) {
+            return fort_crypto::bft_vote_v3_preimage(&fort_crypto::BftVoteV3Fields {
+                chain_id,
+                genesis_hash,
+                protocol_version,
+                committee_root: croot,
+                profile: prof,
+                height,
+                round,
+                vote_type: vote_type.wire_tag(),
+                block_hash,
+                timestamp_ms,
+                state_root: &roots.state_root,
+                accounts_root: &roots.accounts_root,
+                note_root: &roots.note_root,
+                nullifier_root: &roots.nullifier_root,
+                manifest_hash,
+                high_qc_round,
+            });
+        }
         let mut buf = Vec::with_capacity(288);
         if protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
             buf.extend_from_slice(b"fort:bft:vote:v2:");
@@ -131,14 +159,48 @@ impl BftVote {
             }
             None => buf.push(0),
         }
-        sha3_256(&buf)
+        buf
     }
 
-    pub fn signing_digest(&self) -> [u8; 32] {
-        Self::signing_digest_parts(
+    /// Canonical `FIP-109` BFT vote signing digest (`v1`/`v2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn signing_digest_parts(
+        chain_id: u64,
+        genesis_hash: &[u8; 32],
+        protocol_version: u32,
+        height: u64,
+        round: u32,
+        vote_type: BftVoteType,
+        block_hash: &[u8; 32],
+        timestamp_ms: u64,
+        roots: &StateRoots,
+        manifest_hash: &[u8; 32],
+        high_qc_round: Option<u32>,
+    ) -> [u8; 32] {
+        sha3_256(&Self::signing_preimage_parts(
+            chain_id,
+            genesis_hash,
+            protocol_version,
+            None,
+            None,
+            height,
+            round,
+            vote_type,
+            block_hash,
+            timestamp_ms,
+            roots,
+            manifest_hash,
+            high_qc_round,
+        ))
+    }
+
+    pub fn signing_preimage(&self) -> Vec<u8> {
+        Self::signing_preimage_parts(
             self.chain_id,
             &self.genesis_hash,
             self.protocol_version,
+            self.committee_root.as_ref(),
+            self.profile.as_ref(),
             self.height,
             self.round,
             self.vote_type,
@@ -150,13 +212,21 @@ impl BftVote {
         )
     }
 
-    /// Canonical SHA3-256 key over the full voted statement `(protocol_version, block_hash,
-    /// timestamp_ms, roots, manifest_hash)` so vote pools cannot be poisoned by mismatched roots
-    /// or timestamps under the same `block_hash` (`[A-C04]`, `[A-M02]`).
+    pub fn signing_digest(&self) -> [u8; 32] {
+        sha3_256(&self.signing_preimage())
+    }
+
+    /// Canonical SHA3-256 key over the full voted statement `(protocol_version, committee_root,
+    /// block_hash, timestamp_ms, roots, manifest_hash)` so vote pools cannot be poisoned by
+    /// mismatched roots, committee roots, or timestamps under the same `block_hash` (`[A-C04]`, `[A-M02]`).
     pub fn statement_key(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(240);
+        let mut buf = Vec::with_capacity(280);
         buf.extend_from_slice(b"fort:bft:stmt-key:v1:");
         buf.extend_from_slice(&self.protocol_version.to_le_bytes());
+        if let Some(ref croot) = self.committee_root {
+            buf.push(1);
+            buf.extend_from_slice(croot);
+        }
         buf.extend_from_slice(&self.block_hash);
         buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
         buf.extend_from_slice(&self.roots.state_root);
@@ -165,6 +235,84 @@ impl BftVote {
         buf.extend_from_slice(&self.roots.nullifier_root);
         buf.extend_from_slice(&self.manifest_hash);
         sha3_256(&buf)
+    }
+
+    /// Signs a BFT vote via `ValidatorSigner` (`PQ-007`), optionally binding `(committee_root, profile)` (`CONSENSUS-010`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_signer(
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        protocol_version: u32,
+        committee_root: Option<[u8; 32]>,
+        profile: Option<[u8; 32]>,
+        height: u64,
+        round: u32,
+        vote_type: BftVoteType,
+        block_hash: [u8; 32],
+        timestamp_ms: u64,
+        roots: StateRoots,
+        manifest_hash: [u8; 32],
+        high_qc_round: Option<u32>,
+        signer: &dyn ValidatorSigner,
+    ) -> Result<Self> {
+        let preimage = Self::signing_preimage_parts(
+            chain_id,
+            &genesis_hash,
+            protocol_version,
+            committee_root.as_ref(),
+            profile.as_ref(),
+            height,
+            round,
+            vote_type,
+            &block_hash,
+            timestamp_ms,
+            &roots,
+            &manifest_hash,
+            high_qc_round,
+        );
+        let signature = signer.sign_bft_vote_preimage(&preimage)?;
+        let checkpoint_sig = if vote_type == BftVoteType::Commit {
+            let ckpt = StateCheckpoint {
+                chain_id,
+                genesis_hash,
+                protocol_version,
+                height,
+                timestamp_ms,
+                block_hash,
+                roots,
+                manifest_hash,
+                validator: signer.address(),
+                sig_alg: signer.sig_alg(),
+                pubkey: signer.pubkey().to_vec(),
+                signature: Vec::new(),
+            };
+            let ckpt_pre = ckpt.signing_preimage();
+            signer.sign_checkpoint_preimage(&ckpt_pre)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            chain_id,
+            genesis_hash,
+            protocol_version,
+            committee_root,
+            profile,
+            height,
+            round,
+            vote_type,
+            block_hash,
+            timestamp_ms,
+            roots,
+            manifest_hash,
+            high_qc_round,
+            sig: ValidatorSignature {
+                validator: signer.address(),
+                sig_alg: signer.sig_alg(),
+                pubkey: signer.pubkey().to_vec(),
+                signature,
+                checkpoint_sig,
+            },
+        })
     }
 
     /// Signs a BFT vote with `kp`. For `BftVoteType::Commit`, also signs the paired
@@ -185,43 +333,13 @@ impl BftVote {
         high_qc_round: Option<u32>,
         kp: &PqKeypair,
     ) -> Result<Self> {
-        let digest = Self::signing_digest_parts(
-            chain_id,
-            &genesis_hash,
-            protocol_version,
-            height,
-            round,
-            vote_type,
-            &block_hash,
-            timestamp_ms,
-            &roots,
-            &manifest_hash,
-            high_qc_round,
-        );
-        let signature = kp.sign(&digest)?;
-        let checkpoint_sig = if vote_type == BftVoteType::Commit {
-            let ckpt = StateCheckpoint {
-                chain_id,
-                genesis_hash,
-                protocol_version,
-                height,
-                timestamp_ms,
-                block_hash,
-                roots,
-                manifest_hash,
-                validator: kp.address(),
-                sig_alg: kp.alg,
-                pubkey: kp.pubkey.clone(),
-                signature: Vec::new(),
-            };
-            kp.sign(&ckpt.signing_digest())?
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
+        let signer = fort_crypto::LocalKeypairSigner::new(kp.clone());
+        Self::sign_with_signer(
             chain_id,
             genesis_hash,
             protocol_version,
+            None,
+            None,
             height,
             round,
             vote_type,
@@ -230,18 +348,16 @@ impl BftVote {
             roots,
             manifest_hash,
             high_qc_round,
-            sig: ValidatorSignature {
-                validator: kp.address(),
-                sig_alg: kp.alg,
-                pubkey: kp.pubkey.clone(),
-                signature,
-                checkpoint_sig,
-            },
-        })
+            &signer,
+        )
     }
 
     pub fn verify(&self, expected_chain_id: u64, expected_genesis: [u8; 32]) -> bool {
         if self.chain_id != expected_chain_id || self.genesis_hash != expected_genesis {
+            return false;
+        }
+        // Reject half-populated v3 fields (`committee_root` and `profile` must be both Some or both None).
+        if self.committee_root.is_some() != self.profile.is_some() {
             return false;
         }
         // [A-C04] Only `Timeout` votes may carry `high_qc_round`; non-Timeout votes with
@@ -300,6 +416,10 @@ pub struct QuorumCertificate {
     #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub genesis_hash: [u8; 32],
     pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub committee_root: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub profile: Option<[u8; 32]>,
     pub height: u64,
     pub round: u32,
     pub vote_type: BftVoteType,
@@ -333,9 +453,13 @@ impl QuorumCertificate {
 
     /// Canonical statement key matching `BftVote::statement_key()` for `RoundVotePool::emitted_qcs` (`[L-01]`).
     pub fn statement_key(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(240);
+        let mut buf = Vec::with_capacity(280);
         buf.extend_from_slice(b"fort:bft:stmt-key:v1:");
         buf.extend_from_slice(&self.protocol_version.to_le_bytes());
+        if let Some(ref croot) = self.committee_root {
+            buf.push(1);
+            buf.extend_from_slice(croot);
+        }
         buf.extend_from_slice(&self.block_hash);
         buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
         buf.extend_from_slice(&self.roots.state_root);
@@ -464,6 +588,8 @@ impl QuorumCertificate {
                 v.chain_id == first.chain_id
                     && v.genesis_hash == first.genesis_hash
                     && v.protocol_version == first.protocol_version
+                    && v.committee_root == first.committee_root
+                    && v.profile == first.profile
                     && v.height == first.height
                     && v.round == first.round
                     && v.vote_type == first.vote_type
@@ -482,6 +608,8 @@ impl QuorumCertificate {
             chain_id: first.chain_id,
             genesis_hash: first.genesis_hash,
             protocol_version: first.protocol_version,
+            committee_root: first.committee_root,
+            profile: first.profile,
             height: first.height,
             round: first.round,
             vote_type: first.vote_type,
@@ -529,10 +657,24 @@ impl QuorumCertificate {
             Some(set) => strict_bft_quorum(set.len()),
             None => 1,
         };
-        let digest = BftVote::signing_digest_parts(
+        ensure!(
+            self.committee_root.is_some() == self.profile.is_some(),
+            "QC has mismatched committee_root / profile presence"
+        );
+        if let Some(croot) = self.committee_root {
+            if !active_committee.is_empty() {
+                ensure!(
+                    croot == compute_committee_root(active_committee),
+                    "CONSENSUS-010: QC committee_root mismatch against active committee"
+                );
+            }
+        }
+        let digest = sha3_256(&BftVote::signing_preimage_parts(
             self.chain_id,
             &self.genesis_hash,
             self.protocol_version,
+            self.committee_root.as_ref(),
+            self.profile.as_ref(),
             self.height,
             self.round,
             self.vote_type,
@@ -541,7 +683,7 @@ impl QuorumCertificate {
             &self.roots,
             &self.manifest_hash,
             None,
-        );
+        ));
         let mut valid_signers = HashSet::new();
         for s in &self.signatures {
             if let Some(ref set) = committee_set {
@@ -647,11 +789,24 @@ impl QuorumCertificate {
             total_weight = total_weight.saturating_add(u128::from(s.weight));
         }
         ensure!(total_weight > 0, "weighted committee total_weight must be > 0");
+        ensure!(
+            self.committee_root.is_some() == self.profile.is_some(),
+            "weighted QC has mismatched committee_root / profile presence"
+        );
+        if let Some(croot) = self.committee_root {
+            let expected_croot = crate::committee::compute_weighted_committee_root(seats);
+            ensure!(
+                croot == expected_croot,
+                "CONSENSUS-010: weighted QC committee_root mismatch against active weighted committee"
+            );
+        }
 
-        let digest = BftVote::signing_digest_parts(
+        let digest = sha3_256(&BftVote::signing_preimage_parts(
             self.chain_id,
             &self.genesis_hash,
             self.protocol_version,
+            self.committee_root.as_ref(),
+            self.profile.as_ref(),
             self.height,
             self.round,
             self.vote_type,
@@ -660,7 +815,7 @@ impl QuorumCertificate {
             &self.roots,
             &self.manifest_hash,
             None,
-        );
+        ));
         let mut seen_signers = HashSet::new();
         let mut signed_weight: u128 = 0;
         for s in &self.signatures {
@@ -777,6 +932,25 @@ pub struct TimeoutCertificate {
 impl TimeoutCertificate {
     pub fn max_high_qc_round(&self) -> Option<u32> {
         self.votes.iter().filter_map(|v| v.high_qc_round).max()
+    }
+
+    /// Canonical SHA3-256 digest of this `TimeoutCertificate` for binding in `BftProposalEnvelope` v2 (`CONSENSUS-010`).
+    pub fn digest(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(96 + self.votes.len() * 64);
+        buf.extend_from_slice(b"fort:bft:tc:v1:");
+        buf.extend_from_slice(&self.chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.genesis_hash);
+        buf.extend_from_slice(&self.protocol_version.to_le_bytes());
+        buf.extend_from_slice(&self.height.to_le_bytes());
+        buf.extend_from_slice(&self.round.to_le_bytes());
+        let mut vs: Vec<&BftVote> = self.votes.iter().collect();
+        vs.sort_by_key(|v| v.sig.validator);
+        buf.extend_from_slice(&(vs.len() as u32).to_le_bytes());
+        for v in vs {
+            buf.extend_from_slice(v.sig.validator.as_bytes());
+            buf.extend_from_slice(&v.signing_digest());
+        }
+        sha3_256(&buf)
     }
 
     pub fn verify(
@@ -923,12 +1097,18 @@ impl TimeoutCertificate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalEnvelopeAttestation {
     pub chain_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub genesis_hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
     pub height: u64,
     pub round: u32,
     #[serde(with = "fort_crypto::hex_serde::bytes32")]
     pub block_hash: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
     pub justify_qc_hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub justify_tc_hash: Option<[u8; 32]>,
     pub sender: Address,
     pub sender_sig_alg: SigAlg,
     #[serde(with = "fort_crypto::hex_serde::bytes")]
@@ -938,7 +1118,30 @@ pub struct ProposalEnvelopeAttestation {
 }
 
 impl ProposalEnvelopeAttestation {
-    pub fn signing_digest(&self) -> [u8; 32] {
+    pub fn signing_preimage(&self) -> Vec<u8> {
+        if let (Some(ref gh), Some(pv)) = (self.genesis_hash, self.protocol_version) {
+            let mut buf = fort_crypto::bft_proposal_envelope_v2_preimage(
+                &fort_crypto::BftProposalEnvelopeV2Fields {
+                    chain_id: self.chain_id,
+                    genesis_hash: gh,
+                    protocol_version: pv,
+                    height: self.height,
+                    round: self.round,
+                    block_hash: &self.block_hash,
+                    justify_tc_hash: self.justify_tc_hash.as_ref(),
+                    proposer: self.sender,
+                },
+            );
+            // `CONSENSUS-010`: Bind `justify_qc_hash` into v2 envelope signing preimage as well!
+            match self.justify_qc_hash {
+                Some(qch) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&qch);
+                }
+                None => buf.push(0),
+            }
+            return buf;
+        }
         let mut buf = Vec::with_capacity(144);
         buf.extend_from_slice(b"fort:bft:prop:v1:");
         buf.extend_from_slice(&self.chain_id.to_le_bytes());
@@ -953,10 +1156,19 @@ impl ProposalEnvelopeAttestation {
             None => buf.push(0),
         }
         buf.extend_from_slice(self.sender.as_bytes());
-        sha3_256(&buf)
+        buf
+    }
+
+    pub fn signing_digest(&self) -> [u8; 32] {
+        sha3_256(&self.signing_preimage())
     }
 
     pub fn verify(&self) -> bool {
+        // `CONSENSUS-010`: Reject half-populated v2 fields (`genesis_hash` and `protocol_version`
+        // must either both be present for v2 or both absent for legacy v1!).
+        if self.genesis_hash.is_some() != self.protocol_version.is_some() {
+            return false;
+        }
         if Address::from_pubkey(&self.sender_pubkey) != self.sender {
             return false;
         }
@@ -1120,6 +1332,17 @@ impl EquivocationEvidence {
                         && header_b.chain_id == expected_chain_id,
                     "DoubleProposal chain_id mismatch"
                 );
+                // CONSENSUS-010: Reject mismatched or cross-genesis DoubleProposal replay evidence!
+                ensure!(
+                    header_a.genesis_hash == header_b.genesis_hash,
+                    "CONSENSUS-010: DoubleProposal genesis_hash mismatch between headers"
+                );
+                if let Some(gh) = header_a.genesis_hash {
+                    ensure!(
+                        gh == expected_genesis,
+                        "CONSENSUS-010: DoubleProposal genesis_hash mismatch (cross-genesis replay rejected)"
+                    );
+                }
                 ensure!(
                     header_a.protocol_version >= PROTOCOL_VERSION_V10_BFT
                         && header_b.protocol_version >= PROTOCOL_VERSION_V10_BFT
@@ -1149,6 +1372,17 @@ impl EquivocationEvidence {
                     env_a.chain_id == expected_chain_id && env_b.chain_id == expected_chain_id,
                     "DoubleEnvelope chain_id mismatch"
                 );
+                // CONSENSUS-010: Reject mismatched or cross-genesis DoubleEnvelope replay evidence!
+                ensure!(
+                    env_a.genesis_hash == env_b.genesis_hash,
+                    "CONSENSUS-010: DoubleEnvelope genesis_hash mismatch between envelopes"
+                );
+                if let Some(gh) = env_a.genesis_hash {
+                    ensure!(
+                        gh == expected_genesis,
+                        "CONSENSUS-010: DoubleEnvelope genesis_hash mismatch (cross-genesis replay rejected)"
+                    );
+                }
                 ensure!(
                     env_a.height == env_b.height && env_a.round == env_b.round,
                     "DoubleEnvelope must share identical (height, round)"

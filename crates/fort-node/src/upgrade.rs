@@ -89,6 +89,11 @@ pub fn effective_quorum_threshold(chain_id: u64, protocol_version: u32, roster_l
     }
 }
 
+/// Canonical grace delay (`CONSENSUS-005`) added after signaling supermajority quorum is reached
+/// before a protocol upgrade takes effect (`>= MAX_CHAINED_PIPELINE_DEPTH + 1`), preventing
+/// in-flight pipelined blocks from racing an activation boundary.
+pub const UPGRADE_ACTIVATION_GRACE_BLOCKS: u64 = 4;
+
 pub const DEFAULT_MAX_TXS_PER_BLOCK: usize = 1024;
 
 fn default_max_txs_per_block() -> usize {
@@ -562,13 +567,21 @@ impl ProtocolParams {
         Self::v14_with_seals_tier(crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK)
     }
 
-    /// Protocol V14 parameters for an explicit consensus-governed capacity tier
-    /// (`4`, `8`, `16`, `32`, or `64` `Batch1024` seals/block).
+    /// Protocol V14 parameters locked to the canonical V14 capacity tier (`4` `Batch1024` seals/block).
+    ///
+    /// `CONSENSUS-008`: Local environment overrides (`FORT_PROTOCOL_V14_SEALS_TIER`) MUST NEVER alter
+    /// consensus-critical `max_txs_per_block` or `max_block_gas` under an identical `protocol_version = 14`.
+    /// Higher capacity tiers require a dedicated governance-activated protocol version (`V15+`).
     pub fn v14_with_seals_tier(seals_tier: usize) -> Self {
-        let tier = match seals_tier {
-            4 | 8 | 16 | 32 | 64 => seals_tier,
-            _ => crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK,
-        };
+        let canonical_tier = crate::prover_network::MAX_BATCH_SEALS_PER_BLOCK;
+        if seals_tier != canonical_tier {
+            tracing::warn!(
+                requested_tier = seals_tier,
+                canonical_tier,
+                "CONSENSUS-008: ignoring non-canonical V14 seals tier override to prevent consensus fork under protocol_version=14"
+            );
+        }
+        let tier = canonical_tier;
         Self {
             protocol_version: PROTOCOL_VERSION_V14_083,
             max_tx_gas: MAX_TX_GAS,
@@ -591,11 +604,14 @@ impl ProtocolParams {
     }
 }
 
-/// Cryptographically signed validator upgrade readiness vote (`[P1-10]`), allowing attesting
-/// replicas on a pinned roster (not just the single active leader!) to cast independent 2/3 votes.
+/// Cryptographically signed validator upgrade readiness vote (`[P1-10]`, `CONSENSUS-010`), allowing
+/// attesting replicas on a pinned roster (not just the single active leader!) to cast independent
+/// strict `> 2/3` votes bound to `(chain_id, optional genesis_hash)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedReadinessVote {
     pub chain_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fort_crypto::hex_serde::opt_bytes32")]
+    pub genesis_hash: Option<[u8; 32]>,
     pub target_version: u32,
     pub height: u64,
     pub validator: Address,
@@ -607,9 +623,29 @@ pub struct SignedReadinessVote {
 }
 
 impl SignedReadinessVote {
-    pub fn signing_hash(chain_id: u64, target_version: u32, height: u64, validator: &Address) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(80);
-        buf.extend_from_slice(b"fort:upgrade:vote:v1:");
+    pub fn signing_hash(
+        chain_id: u64,
+        target_version: u32,
+        height: u64,
+        validator: &Address,
+    ) -> [u8; 32] {
+        Self::signing_hash_with_genesis(chain_id, None, target_version, height, validator)
+    }
+
+    pub fn signing_hash_with_genesis(
+        chain_id: u64,
+        genesis_hash: Option<[u8; 32]>,
+        target_version: u32,
+        height: u64,
+        validator: &Address,
+    ) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(112);
+        if let Some(gh) = genesis_hash {
+            buf.extend_from_slice(b"fort:upgrade:vote:v2:");
+            buf.extend_from_slice(&gh);
+        } else {
+            buf.extend_from_slice(b"fort:upgrade:vote:v1:");
+        }
         buf.extend_from_slice(&chain_id.to_le_bytes());
         buf.extend_from_slice(&target_version.to_le_bytes());
         buf.extend_from_slice(&height.to_le_bytes());
@@ -618,11 +654,28 @@ impl SignedReadinessVote {
     }
 
     pub fn sign(chain_id: u64, target_version: u32, height: u64, kp: &PqKeypair) -> anyhow::Result<Self> {
+        Self::sign_with_genesis(chain_id, None, target_version, height, kp)
+    }
+
+    pub fn sign_with_genesis(
+        chain_id: u64,
+        genesis_hash: Option<[u8; 32]>,
+        target_version: u32,
+        height: u64,
+        kp: &PqKeypair,
+    ) -> anyhow::Result<Self> {
         let validator = kp.address();
-        let digest = Self::signing_hash(chain_id, target_version, height, &validator);
+        let digest = Self::signing_hash_with_genesis(
+            chain_id,
+            genesis_hash,
+            target_version,
+            height,
+            &validator,
+        );
         let signature = kp.sign(&digest)?;
         Ok(Self {
             chain_id,
+            genesis_hash,
             target_version,
             height,
             validator,
@@ -632,15 +685,100 @@ impl SignedReadinessVote {
         })
     }
 
+    /// Canonical HSM/KMS `ValidatorSigner`-compatible preimage (`DOMAIN_BFT_VOTE_V3` sub-domain)
+    /// binding `(genesis_hash, chain_id, target_version, height, validator)` (`CONSENSUS-005`, `PQ-007`).
+    pub fn signing_preimage_v3(
+        chain_id: u64,
+        genesis_hash: Option<[u8; 32]>,
+        target_version: u32,
+        height: u64,
+        validator: &Address,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"fort:bft:vote:v3:upgrade-readiness:");
+        match genesis_hash {
+            Some(gh) => {
+                buf.push(1);
+                buf.extend_from_slice(&gh);
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&target_version.to_le_bytes());
+        buf.extend_from_slice(&height.to_le_bytes());
+        buf.extend_from_slice(validator.as_bytes());
+        buf
+    }
+
+    pub fn sign_with_genesis_and_signer(
+        chain_id: u64,
+        genesis_hash: Option<[u8; 32]>,
+        target_version: u32,
+        height: u64,
+        signer: &dyn fort_crypto::ValidatorSigner,
+    ) -> anyhow::Result<Self> {
+        let validator = signer.address();
+        let preimage = Self::signing_preimage_v3(
+            chain_id,
+            genesis_hash,
+            target_version,
+            height,
+            &validator,
+        );
+        let signature = signer.sign_bft_vote_preimage(&preimage)?;
+        Ok(Self {
+            chain_id,
+            genesis_hash,
+            target_version,
+            height,
+            validator,
+            sig_alg: signer.sig_alg(),
+            pubkey: signer.pubkey().to_vec(),
+            signature,
+        })
+    }
+
     pub fn verify(&self, expected_chain_id: u64) -> bool {
+        self.verify_with_genesis(expected_chain_id, None)
+    }
+
+    pub fn verify_with_genesis(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis_hash: Option<[u8; 32]>,
+    ) -> bool {
         if self.chain_id != expected_chain_id {
             return false;
+        }
+        // `CONSENSUS-005`: Fail closed when caller requires a specific `genesis_hash` and
+        // the vote omits `genesis_hash` (prevents cross-genesis downgrade via `genesis_hash: None`).
+        if let Some(expected_gh) = expected_genesis_hash {
+            match self.genesis_hash {
+                Some(actual_gh) if actual_gh == expected_gh => {}
+                _ => return false,
+            }
         }
         if Address::from_pubkey(&self.pubkey) != self.validator {
             return false;
         }
-        let digest = Self::signing_hash(self.chain_id, self.target_version, self.height, &self.validator);
-        verify_signature(self.sig_alg, &self.pubkey, &digest, &self.signature)
+        let digest = Self::signing_hash_with_genesis(
+            self.chain_id,
+            self.genesis_hash,
+            self.target_version,
+            self.height,
+            &self.validator,
+        );
+        if verify_signature(self.sig_alg, &self.pubkey, &digest, &self.signature) {
+            return true;
+        }
+        let v3_digest = sha3_256(&Self::signing_preimage_v3(
+            self.chain_id,
+            self.genesis_hash,
+            self.target_version,
+            self.height,
+            &self.validator,
+        ));
+        verify_signature(self.sig_alg, &self.pubkey, &v3_digest, &self.signature)
     }
 }
 
@@ -1065,12 +1203,13 @@ impl ProtocolSchedule {
         self.params_for_height_with_activations(block_height, &empty)
     }
 
-    /// Exact deduplicated distinct-validator signaling quorum check (`[P1-10]`):
+    /// Strict deduplicated distinct-validator supermajority signaling quorum check (`CONSENSUS-005`, `[P1-10]`):
     /// - Counts **distinct `proposer` addresses** (a single proposer repeating headers counts ONCE!).
     /// - If `trusted_validators` is non-empty, only counts signers in `trusted_validators` and uses
     ///   `trusted_validators.len()` as denominator; otherwise uses distinct proposers seen in `recent_headers`.
-    /// - Uses exact integer cross-multiplication `votes * quorum_den >= total * quorum_num`
-    ///   (for 2/3 supermajority: 2 of 3 -> `2 * 3 >= 3 * 2` = `6 >= 6` TRUE; 1 of 3 -> `3 >= 6` FALSE!).
+    /// - Uses strict integer supermajority `votes * quorum_den > total * quorum_num` (`> 2/3` BFT safety:
+    ///   4 of 6 -> `12 > 12` FALSE, 5 of 6 -> `15 > 12` TRUE; 2 of 3 -> `6 > 6` FALSE, 3 of 3 -> `9 > 6` TRUE;
+    ///   3 of 4 -> `9 > 8` TRUE).
     pub fn signaling_quorum_reached(
         recent_headers: &[BlockHeader],
         target_version: u32,
@@ -1107,15 +1246,60 @@ impl ProtocolSchedule {
             return false;
         }
         let votes = distinct_voters.len() as u128;
-        votes.saturating_mul(quorum_den as u128) >= total.saturating_mul(quorum_num as u128)
+        votes.saturating_mul(quorum_den as u128) > total.saturating_mul(quorum_num as u128)
+    }
+
+    /// Strict weighted supermajority check (`signed_weight * quorum_den > total_weight * quorum_num`)
+    /// over persisted `signaling_voters` and the active committee seats (`CONSENSUS-005`).
+    pub fn signaling_quorum_reached_weighted(
+        signaling_voters: &std::collections::BTreeSet<Address>,
+        seats: &[crate::committee::WeightedSeat],
+        quorum_num: u64,
+        quorum_den: u64,
+    ) -> bool {
+        if seats.is_empty() || quorum_den == 0 || quorum_num == 0 {
+            return false;
+        }
+        let total_weight: u128 = seats.iter().map(|s| u128::from(s.weight)).sum();
+        if total_weight == 0 {
+            return false;
+        }
+        let signed_weight: u128 = seats
+            .iter()
+            .filter(|s| signaling_voters.contains(&s.validator))
+            .map(|s| u128::from(s.weight))
+            .sum();
+        signed_weight.saturating_mul(quorum_den as u128)
+            > total_weight.saturating_mul(quorum_num as u128)
     }
 
     /// Evaluates cryptographically signed readiness votes from a pinned `trusted_validators` roster
-    /// (`[P1-10]`), allowing attesting replicas (not just a single leader proposer) to reach exact 2/3
-    /// supermajority quorum (`votes * quorum_den >= roster.len() * quorum_num`).
+    /// (`CONSENSUS-005`, `[P1-10]`), enforcing strict `> 2/3` supermajority
+    /// (`votes * quorum_den > roster.len() * quorum_num`).
     pub fn signed_roster_quorum_reached(
         votes: &[SignedReadinessVote],
         expected_chain_id: u64,
+        target_version: u32,
+        trusted_validators: &[Address],
+        quorum_num: u64,
+        quorum_den: u64,
+    ) -> bool {
+        Self::signed_roster_quorum_reached_with_genesis(
+            votes,
+            expected_chain_id,
+            None,
+            target_version,
+            trusted_validators,
+            quorum_num,
+            quorum_den,
+        )
+    }
+
+    /// Genesis-bound variant of `signed_roster_quorum_reached` (`CONSENSUS-005`, `CONSENSUS-010`).
+    pub fn signed_roster_quorum_reached_with_genesis(
+        votes: &[SignedReadinessVote],
+        expected_chain_id: u64,
+        expected_genesis_hash: Option<[u8; 32]>,
         target_version: u32,
         trusted_validators: &[Address],
         quorum_num: u64,
@@ -1129,18 +1313,18 @@ impl ProtocolSchedule {
         for v in votes {
             if v.target_version == target_version
                 && trusted_set.contains(&v.validator)
-                && v.verify(expected_chain_id)
+                && v.verify_with_genesis(expected_chain_id, expected_genesis_hash)
             {
                 verified_voters.insert(v.validator);
             }
         }
         let count = verified_voters.len() as u128;
         let total = trusted_set.len() as u128;
-        count.saturating_mul(quorum_den as u128) >= total.saturating_mul(quorum_num as u128)
+        count.saturating_mul(quorum_den as u128) > total.saturating_mul(quorum_num as u128)
     }
 
-    /// Evaluates whether any `require_signaling` upgrades reached quorum on `recent_headers`
-    /// and records their activation height (`next_height`) into `activated_upgrades`.
+    /// Evaluates whether any `require_signaling` upgrades reached strict `> 2/3` quorum on
+    /// `recent_headers` and records their activation height into `activated_upgrades`.
     pub fn evaluate_signaling_activations(
         &self,
         recent_headers: &[BlockHeader],
@@ -1163,6 +1347,37 @@ impl ProtocolSchedule {
                 u.quorum_den,
             ) {
                 activated_upgrades.insert(u.params.protocol_version, next_height);
+            }
+        }
+    }
+
+    /// Evaluates persisted `signaling_voters` (from `ChainMetaExt`) against the active weighted
+    /// committee (`CONSENSUS-005`) and schedules activation after `grace_blocks`
+    /// (`>= UPGRADE_ACTIVATION_GRACE_BLOCKS` in pipelined BFT) so in-flight pipelined blocks
+    /// never race a protocol boundary.
+    pub fn evaluate_signaling_activations_weighted(
+        &self,
+        signaling_voters: &BTreeMap<u32, std::collections::BTreeSet<Address>>,
+        seats: &[crate::committee::WeightedSeat],
+        next_height: u64,
+        grace_blocks: u64,
+        activated_upgrades: &mut BTreeMap<u32, u64>,
+    ) {
+        for u in &self.upgrades {
+            if !u.require_signaling
+                || next_height < u.activation_height
+                || activated_upgrades.contains_key(&u.params.protocol_version)
+            {
+                continue;
+            }
+            let Some(voters) = signaling_voters.get(&u.params.protocol_version) else {
+                continue;
+            };
+            if Self::signaling_quorum_reached_weighted(voters, seats, u.quorum_num, u.quorum_den) {
+                let effective_h = next_height
+                    .saturating_add(grace_blocks)
+                    .max(u.activation_height);
+                activated_upgrades.insert(u.params.protocol_version, effective_h);
             }
         }
     }
@@ -1278,14 +1493,56 @@ mod deployment_limits {
             beacon_root: None,
             storage_root: None,
             archive_manifest_root: None,
+            genesis_hash: None,
         };
-        // Duplicate `a` in trusted_validators slice must still treat unique roster size as 3 (so 2/3 = 2 votes!).
+        // CONSENSUS-005: Strict `> 2/3` supermajority with deduplicated trusted roster.
+        // Duplicate `a` in trusted_validators slice still deduplicates to 3 unique validators:
+        // 2/3 is NOT strictly greater than 2/3, whereas 3/3 IS strictly greater than 2/3.
         let dup_roster = [a, a, b, c];
-        let headers = [mk_hdr(a), mk_hdr(b)];
-        assert!(ProtocolSchedule::signaling_quorum_reached(
-            &headers,
+        let two_headers = [mk_hdr(a), mk_hdr(b)];
+        assert!(!ProtocolSchedule::signaling_quorum_reached(
+            &two_headers,
             9,
             Some(&dup_roster),
+            2,
+            3
+        ));
+        let three_headers = [mk_hdr(a), mk_hdr(b), mk_hdr(c)];
+        assert!(ProtocolSchedule::signaling_quorum_reached(
+            &three_headers,
+            9,
+            Some(&dup_roster),
+            2,
+            3
+        ));
+        // For N=6: 4/6 is NOT strictly > 2/3; 5/6 IS strictly > 2/3.
+        let roster6 = [
+            a,
+            b,
+            c,
+            Address([4u8; 32]),
+            Address([5u8; 32]),
+            Address([6u8; 32]),
+        ];
+        let four_headers = [mk_hdr(roster6[0]), mk_hdr(roster6[1]), mk_hdr(roster6[2]), mk_hdr(roster6[3])];
+        assert!(!ProtocolSchedule::signaling_quorum_reached(
+            &four_headers,
+            9,
+            Some(&roster6),
+            2,
+            3
+        ));
+        let five_headers = [
+            mk_hdr(roster6[0]),
+            mk_hdr(roster6[1]),
+            mk_hdr(roster6[2]),
+            mk_hdr(roster6[3]),
+            mk_hdr(roster6[4]),
+        ];
+        assert!(ProtocolSchedule::signaling_quorum_reached(
+            &five_headers,
+            9,
+            Some(&roster6),
             2,
             3
         ));
@@ -1391,6 +1648,7 @@ mod deployment_limits {
             beacon_root: None,
             storage_root: None,
             archive_manifest_root: None,
+            genesis_hash: None,
         };
         let err = sched.validate_header_version(&hdr, &activated).unwrap_err();
         assert!(err.to_string().contains("protocol downgrade rejected"));

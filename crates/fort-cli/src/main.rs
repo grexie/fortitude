@@ -1,12 +1,19 @@
+mod cli_http;
 mod fortscan;
 mod legacy_mint;
+mod privacy_sync;
+mod prover_daemon;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
+use cli_http::{
+    http_get_json, http_post_binary, http_post_json, http_request_raw, is_insecure_http_allowed,
+    set_allow_insecure_http,
+};
 use fort_crypto::{
-    compute_value_commitment, random_bytes, sha3_256, Address, EncryptedNote, NoteMerklePath,
-    PqKeypair, ShieldedPaymentAddress, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
-    NATIVE_FORT_ASSET_ID,
+    compute_value_commitment, random_bytes, randomize_shielded_outputs, sha3_256, Address,
+    EncryptedNote, PqKeypair, ShieldedPaymentAddress, ShieldedWallet, SigAlg, SpendWitness,
+    StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
     bootstrap_from_archive, bootstrap_from_quorum_with_archive, default_genesis_hash,
@@ -15,12 +22,15 @@ use fort_node::{
     S3RequesterPaysArchiver, ShieldedTxBody, TestnetFaucet, TxBody, TxEnvelope, TxKind, TxWitness,
     DEFAULT_CHAIN_ID,
 };
-use fort_state::{MemoryStateProvider, ShieldedNoteRecord, SqliteStateProvider, StateProvider};
+use fort_state::{MemoryStateProvider, SqliteStateProvider, StateProvider};
 use fort_vm::FortVm;
-use http::{Method, Request};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use http::Method;
+use privacy_sync::{
+    build_randomized_shielded_tx, collect_spent_nullifiers_bulk, load_seed_bytes_secure,
+    open_note_compat, seal_note_for_recipient, seal_recipient_input, sync_and_find_commitment,
+    sync_and_prepare_spend_leaf, sync_note_tree_bulk, ShieldedTxBuildParams,
+    STANDARD_SHIELDED_GAS_PRICE,
+};
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -34,6 +44,9 @@ use std::time::Duration;
     about = "Fortitude (FORT) — Quantum-Resistant, Privacy-Preserving Solid Chain CLI"
 )]
 struct Cli {
+    /// Explicitly allow plaintext `http://` to non-loopback endpoints (insecure; dev/test only, `PQ-006`).
+    #[arg(long, global = true, env = "FORT_ALLOW_INSECURE_HTTP", default_value_t = false)]
+    allow_insecure_http: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -61,29 +74,64 @@ enum Commands {
         alg: String,
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Optional hex seed for deterministic keypair derivation matching `FORT_VALIDATOR_SEED_HEX`.
+        /// Read 32-byte hex seed from a mode-0600 file (`NETWORK-016` safe secret input).
         #[arg(long)]
+        seed_file: Option<PathBuf>,
+        /// Read 32-byte hex seed from stdin (`NETWORK-016` safe secret input).
+        #[arg(long, default_value_t = false)]
+        seed_stdin: bool,
+        /// DEPRECATED in CLI argv (`NETWORK-016`): hex seed for deterministic keypair derivation;
+        /// prefer `--seed-file` (mode 0600), `--seed-stdin`, or `FORT_KEYGEN_SEED_HEX` env var.
+        #[arg(long, env = "FORT_KEYGEN_SEED_HEX", hide = true)]
         seed_hex: Option<String>,
     },
     /// Generate a full privacy-preserving ShieldedWallet (spend key + ML-KEM-768 viewing key).
     WalletInit {
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Optional mode-0600 file containing a 32-byte hex master seed (uses KDF-v2 by default, `PQ-010`).
+        #[arg(long)]
+        seed_file: Option<PathBuf>,
+        /// Read 32-byte hex master seed from stdin (`NETWORK-016`).
+        #[arg(long, default_value_t = false)]
+        seed_stdin: bool,
+        /// DEPRECATED in CLI argv (`NETWORK-016`): prefer `--seed-file`, `--seed-stdin`, or `FORT_WALLET_SEED_HEX`.
+        #[arg(long, env = "FORT_WALLET_SEED_HEX", hide = true)]
+        seed_hex: Option<String>,
+        /// Use legacy v1 master-seed derivation (`ShieldedWallet::from_master_seed`) for historical recovery (`PQ-010`).
+        #[arg(long, default_value_t = false)]
+        legacy_v1: bool,
     },
-    /// Scan encrypted notes from RPC privately on-device and compute your shielded balance.
+    /// Derive an unlinkable per-alias ML-DSA-65 `ownerPk` keypair for `FRC-135` alias registration (`PRIVACY-008`).
+    AliasKey {
+        #[arg(long)]
+        wallet: PathBuf,
+        /// Alias identifier / context string (e.g. `alice.fort`).
+        #[arg(long)]
+        alias: String,
+        /// Optional output path to save the derived ML-DSA-65 keypair (atomic mode 0600).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Scan encrypted notes from RPC privately on-device via bulk `/notes` (zero per-note RPC probes, `PRIVACY-001`).
     Scan {
         #[arg(long)]
         wallet: PathBuf,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
+        #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
+        chain_id: u64,
+        /// Optionally scan bulk blocks locally to exclude spent nullifiers (zero `/nullifier/{nf}` probes).
+        #[arg(long, default_value_t = false)]
+        check_spent: bool,
     },
-    /// Submit an unlinkable shielded FORT transfer (hides sender, recipient, and amount).
+    /// Submit an unlinkable shielded FORT transfer (hides sender, recipient, and amount; bulk local Merkle sync).
     ShieldedSend {
         #[arg(long)]
         wallet: PathBuf,
-        /// Path to recipient's ShieldedPaymentAddress JSON file.
+        /// Recipient `forts2:...` / `forts1:...` address OR path to ShieldedPaymentAddress JSON file.
         #[arg(long)]
-        to_address: PathBuf,
+        to_address: String,
         #[arg(long)]
         leaf_index: u64,
         #[arg(long)]
@@ -96,6 +144,9 @@ enum Commands {
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Opt in to chain- & commitment-bound v2 note encryption (`PQ-009`; defaults to v1 for libfortitude/Honeypot wallet compatibility).
+        #[arg(long, default_value_t = false)]
+        note_v2: bool,
     },
     /// Validate (integer-only gate) and deploy a `.solid` / `.wasm` contract anonymously via ZK-STARK (`[P0-14]`).
     Deploy {
@@ -166,6 +217,9 @@ enum Commands {
         /// Fortscan `verify`-scoped API key (`fs_live_...`).
         #[arg(long, env = "FORTSCAN_API_KEY")]
         fortscan_api_key: Option<String>,
+        /// Opt in to v2 note encryption for change notes (`PQ-009`; defaults to v1 for universal wallet compatibility).
+        #[arg(long, default_value_t = false)]
+        note_v2: bool,
     },
     /// Invoke a deployed contract anonymously via a shielded transaction (never exposes user address).
     Call {
@@ -193,6 +247,9 @@ enum Commands {
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Opt in to v2 note encryption for change notes (`PQ-009`; defaults to v1 for universal wallet compatibility).
+        #[arg(long, default_value_t = false)]
+        note_v2: bool,
     },
     /// Query public account balance & nonce.
     Balance {
@@ -283,13 +340,19 @@ enum Commands {
         /// omitted -> 100% deterministic tip burn. Pass via `FORT_PROPOSER_SHIELDED_SEED_HEX` env/secret (`[NODE-M09]`).
         #[arg(long, env = "FORT_PROPOSER_SHIELDED_SEED_HEX", hide = true)]
         proposer_shielded_seed_hex: Option<String>,
+        /// Optional mode-0600 file containing the 64-hex proposer shielded seed (`NETWORK-016`).
+        #[arg(long)]
+        proposer_shielded_seed_file: Option<PathBuf>,
         /// Optional FIP-1 target protocol version to sign and broadcast a readiness vote for on startup (`[A16]`).
         #[arg(long, env = "FORT_SIGNAL_UPGRADE")]
         signal_upgrade: Option<u32>,
         /// Optional validator seed hex (32 bytes = 64 hex chars) for deterministic root validator identity.
-        /// Pass via `FORT_VALIDATOR_SEED_HEX` env/secret rather than CLI argv (`[NODE-M09]`).
+        /// Pass via `FORT_VALIDATOR_SEED_HEX` env/secret or `--validator-seed-file` rather than CLI argv (`[NODE-M09]`, `NETWORK-016`).
         #[arg(long, env = "FORT_VALIDATOR_SEED_HEX", hide = true)]
         validator_seed_hex: Option<String>,
+        /// Optional mode-0600 file containing the 64-hex validator seed (`NETWORK-016`).
+        #[arg(long)]
+        validator_seed_file: Option<PathBuf>,
         /// Gate public RPC on a recent pinned quorum poll and full history.
         #[arg(long, env = "FORT_REQUIRE_QUORUM_READINESS", default_value_t = false)]
         require_quorum_readiness: bool,
@@ -307,10 +370,13 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         disable_legacy_mint_4080: bool,
         /// Optional genesis faucet ML-DSA-65 seed hex (64 hex chars) funded at testnet genesis.
-        /// Pass via `FORT_FAUCET_SEED_HEX` env/secret rather than CLI argv (`[NODE-M09]`).
+        /// Pass via `FORT_FAUCET_SEED_HEX` env/secret or `--faucet-seed-file` rather than CLI argv (`[NODE-M09]`).
         /// Under `--consensus bft --role validator`, prefer `--genesis-treasury-address` so validators never hold faucet private keys (`[D-CRIT-02]`).
         #[arg(long, env = "FORT_FAUCET_SEED_HEX", hide = true)]
         faucet_seed_hex: Option<String>,
+        /// Optional mode-0600 file containing the 64-hex faucet seed (`NETWORK-016`).
+        #[arg(long)]
+        faucet_seed_file: Option<PathBuf>,
         /// Optional public shielded payment address (`forts2:...` or `forts1:...`) funded deterministically at
         /// height-0 BFT testnet genesis so validators never require the private faucet seed (`[D-CRIT-02]`).
         #[arg(long, env = "FORT_GENESIS_TREASURY_ADDRESS")]
@@ -356,6 +422,12 @@ enum Commands {
         #[arg(long, env = "FORT_P2P_PEERS", default_value = "")]
         p2p_peers: String,
         /// Comma-separated DNS seed `hostname:port` endpoints resolved periodically for P2P discovery.
+        /// Comma-separated static P2P peer addresses (`host:port`) appended to `FORT_P2P_PEERS` (e.g. co-located `fort-rpc:9666`).
+        #[arg(long, default_value = "")]
+        p2p_extra_peers: String,
+        /// Comma-separated trusted RPC/follower `fort1...` peer identities allowed onto `PublicFollower` even when `--p2p-allow-public-followers false` (`NETWORK-001`).
+        #[arg(long, env = "FORT_TRUSTED_RPC_PEERS", default_value = "")]
+        p2p_trusted_rpc_peers: String,
         #[arg(long, env = "FORT_P2P_SEEDS", default_value = "")]
         p2p_seeds: String,
         /// Maximum simultaneous P2P connections allowed from one source IP/prefix (default 8; set 4 on public seeds).
@@ -370,6 +442,16 @@ enum Commands {
         /// Sustained per-peer inbound byte rate limit in bytes/sec (default 16 MiB/s).
         #[arg(long, env = "FORT_P2P_PEER_BYTES_PER_SEC", default_value_t = 16 * 1024 * 1024)]
         p2p_peer_bytes_per_sec: u64,
+        /// Accept untrusted `PublicFollower` P2P peers. Defaults to `false` on `--role validator` (`NETWORK-001`)
+        /// and `true` on `observer`, `rpc`, and `full` nodes.
+        #[arg(
+            long,
+            env = "FORT_P2P_ALLOW_PUBLIC_FOLLOWERS",
+            num_args = 0..=1,
+            default_missing_value = "true",
+            action = clap::ArgAction::Set
+        )]
+        p2p_allow_public_followers: Option<bool>,
         /// Optional internal-only Prometheus `/metrics` HTTP bind address (e.g. `127.0.0.1:9100`; NEVER public `:8545`).
         #[arg(long, env = "FORT_METRICS_BIND")]
         metrics_bind: Option<SocketAddr>,
@@ -406,6 +488,13 @@ enum Commands {
         /// Network chain ID (default `4314` for Fortitude v0.5.0 Testnet; set via `--chain-id` or `FORT_CHAIN_ID`).
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Optional path to a canonical `GenesisDocument` JSON file (`Grok CONSENSUS-006`).
+        /// When set, derives `genesis_hash = doc.canonical_hash()` and verifies `doc.chain_id == chain_id`.
+        #[arg(long, env = "FORT_GENESIS_FILE")]
+        genesis_file: Option<PathBuf>,
+        /// Legacy v1 opt-in for proposer shielded wallet KDF (`PQ-010`; default uses domain-separated `fort:proposer:shielded:v1:`).
+        #[arg(long, default_value_t = false)]
+        legacy_v1_proposer_seed: bool,
     },
     /// Isolated multi-host A10 benchmark driver (NEVER run against Chain 4080!).
     /// Measures checkpoint reads alongside completed observation submissions.
@@ -550,11 +639,26 @@ enum Commands {
         /// Batch tree size for live daemon folding (`2`, `16`, `256`, or `1024`).
         #[arg(long, default_value_t = 256)]
         batch_size: u32,
-        /// Hex-encoded 32-byte shielded `prover_payout` commitment (anti-front-running).
+        /// Shielded `forts2:...` payout address (preferred, `PRIVACY-002`) or 64-char hex commitment (anti-front-running).
         #[arg(long, default_value = "0101010101010101010101010101010101010101010101010101010101010101")]
         payout_hex: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
+        /// Maximum concurrent HTTP connections to the prover daemon (`NETWORK-010`).
+        #[arg(long, default_value_t = prover_daemon::DEFAULT_PROVER_MAX_CONNECTIONS)]
+        max_connections: usize,
+        /// Maximum concurrent recursive batch folding jobs (`NETWORK-010`).
+        #[arg(long, default_value_t = prover_daemon::DEFAULT_PROVER_MAX_CONCURRENT_FOLDS)]
+        max_concurrent_folds: usize,
+        /// Minimum shielded transaction fee in base units required for batch admission (`NETWORK-010`).
+        #[arg(long, default_value_t = fort_node::economics::TRANSFER)]
+        min_fee: u128,
+        /// Per-IP ingress request rate limit per second (`NETWORK-010`).
+        #[arg(long, default_value_t = prover_daemon::DEFAULT_PROVER_RATE_LIMIT_RPS)]
+        rate_limit_rps: u32,
+        /// Optional bearer / `X-API-Key` authentication token for `POST /submit-tx` (`NETWORK-010`).
+        #[arg(long, env = "FORT_PROVER_AUTH_TOKEN", hide = true)]
+        auth_token: Option<String>,
     },
     /// Protocol V14 (`v0.8.3`) high-throughput Proof Network `SealedBatch` generator & pacer for Chaos III (1,000+ TPS).
     ChaosBatch {
@@ -684,14 +788,30 @@ enum Commands {
         #[arg(long, default_value_t = 30)]
         finality_timeout_secs: u64,
     },
-    /// Independently verifies a node's FinalityCertificate (ML-DSA-65 signatures + V13 weighted supermajority).
+    /// Independently verifies a node's FinalityCertificate (ML-DSA-65 signatures + V13 weighted supermajority)
+    /// against a PINNED validator roster and genesis hash (fails closed if unpinned, `NETWORK-011`).
     VerifyCert {
-        /// Target RPC base URL (e.g. `http://1.2.3.4:8545`).
+        /// Target RPC base URL (e.g. `https://rpc.testnet-maranaia.fortitude.grexie.com`).
         #[arg(long)]
         rpc: String,
         /// Height to verify (`0` = latest finalized certificate).
         #[arg(long, default_value_t = 0)]
         height: u64,
+        /// Pinned expected chain ID (required unless using built-in chain pin such as `4314`).
+        #[arg(long, env = "FORT_CHAIN_ID")]
+        chain_id: Option<u64>,
+        /// Pinned 64-char hex genesis hash (defaults to built-in pin for known chain `4314`).
+        #[arg(long, env = "FORT_GENESIS_HASH")]
+        genesis_hash: Option<String>,
+        /// Comma-separated pinned trusted validator `fort1...` addresses (defaults to built-in pin for known chain `4314`).
+        #[arg(long, env = "FORT_TRUSTED_VALIDATORS")]
+        trusted_validators: Option<String>,
+        /// Minimum agreeing pinned validators required (defaults to `strict_bft_quorum(roster.len())`).
+        #[arg(long, env = "FORT_MIN_QUORUM")]
+        min_quorum: Option<usize>,
+        /// UNSAFE dev-only escape hatch allowing unpinned RPC-reported committee verification (prints loud warning).
+        #[arg(long, default_value_t = false)]
+        allow_unpinned: bool,
     },
     /// Verify & publish a deployed contract's Forlica source, ABI, and layout on Fortscan.
     Verify {
@@ -810,7 +930,7 @@ enum ArchiveAction {
 
 #[derive(Subcommand)]
 enum SponsorCommands {
-    /// Derive canonical `FIP-103` `sponsor_id` (`SHA3-256("fort:sponsor:id:v1:" || pk)`) from an ML-DSA-65 keypair.
+    /// Derive canonical `FIP-103` `sponsor_id` (`SHA3-256("fort:fip103:sponsor-id:v1:" || pk)`) from an ML-DSA-65 keypair.
     Id {
         /// Path to the sponsor `ML-DSA-65` keypair JSON file generated via `fort keygen`.
         #[arg(long)]
@@ -863,9 +983,6 @@ enum SponsorCommands {
     },
 }
 
-const CLI_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-const CLI_HTTP_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-
 /// Atomically creates a new private key / wallet file with `0600` permissions from creation
 /// (and `O_NOFOLLOW` on Unix) so secret material is never world-readable or written through a symlink (`[NODE-M09]`).
 async fn write_secret_file(path: &PathBuf, contents: &str) -> Result<()> {
@@ -900,88 +1017,384 @@ async fn write_secret_file(path: &PathBuf, contents: &str) -> Result<()> {
     Ok(())
 }
 
-async fn http_get_json(url: &str) -> Result<Value> {
-    let fut = async {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(url)
-            .body(Full::new(Bytes::new()))?;
-        let resp = client.request(req).await.context("HTTP GET failed")?;
-        let status = resp.status();
-        let body = Limited::new(resp.into_body(), CLI_HTTP_MAX_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|e| anyhow!("HTTP GET response body exceeded limit or failed: {e}"))?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(anyhow!(
-                "HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            ));
-        }
-        Ok::<Value, anyhow::Error>(serde_json::from_slice(&body)?)
-    };
-    tokio::time::timeout(CLI_HTTP_TIMEOUT, fut)
-        .await
-        .map_err(|_| anyhow!("HTTP GET {url} timed out after {}s", CLI_HTTP_TIMEOUT.as_secs()))?
+/// Built-in pinned validator roster & genesis hash for known Fortitude networks (`NETWORK-011`).
+/// Unknown chains MUST supply explicit `--trusted-validators` and `--genesis-hash` pins (fail closed!).
+const PINNED_MARANAIA_4314_VALIDATORS: &[&str] = &[
+    "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+    "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
+    "fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk",
+    "fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd",
+];
+
+#[derive(Debug, Clone)]
+struct VerifyCertPins {
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    trusted_validators: Vec<Address>,
+    min_quorum: usize,
+    source: &'static str,
 }
 
-async fn http_post_json(url: &str, payload: &impl serde::Serialize) -> Result<Value> {
-    let fut = async {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-        let bytes = serde_json::to_vec(payload)?;
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(url)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(bytes)))?;
-        let resp = client.request(req).await.context("HTTP POST failed")?;
-        let status = resp.status();
-        let body = Limited::new(resp.into_body(), CLI_HTTP_MAX_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|e| anyhow!("HTTP POST response body exceeded limit or failed: {e}"))?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(anyhow!(
-                "HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            ));
+fn resolve_verify_cert_pins(
+    chain_id_opt: Option<u64>,
+    genesis_hex_opt: Option<&str>,
+    trusted_csv_opt: Option<&str>,
+    min_quorum_opt: Option<usize>,
+    rpc_chain_id: u64,
+    rpc_genesis_hash: [u8; 32],
+    allow_unpinned: bool,
+) -> Result<VerifyCertPins> {
+    let target_chain_id = chain_id_opt.unwrap_or(rpc_chain_id);
+    anyhow::ensure!(
+        target_chain_id == rpc_chain_id,
+        "NETWORK-011: RPC reported chain_id {rpc_chain_id} != pinned chain_id {target_chain_id}"
+    );
+
+    let explicit_roster: Vec<Address> = match trusted_csv_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(csv) => {
+            let mut out = Vec::new();
+            for item in csv.split(',') {
+                let t = item.trim();
+                if !t.is_empty() {
+                    out.push(Address::parse(t).with_context(|| format!("invalid pinned validator '{t}'"))?);
+                }
+            }
+            out
         }
-        Ok::<Value, anyhow::Error>(serde_json::from_slice(&body)?)
+        None => Vec::new(),
     };
-    tokio::time::timeout(CLI_HTTP_TIMEOUT, fut)
-        .await
-        .map_err(|_| anyhow!("HTTP POST {url} timed out after {}s", CLI_HTTP_TIMEOUT.as_secs()))?
+
+    let explicit_genesis: Option<[u8; 32]> = match genesis_hex_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => {
+            let raw = hex::decode(h.trim_start_matches("0x").trim_start_matches("0X"))
+                .context("invalid --genesis-hash hex")?;
+            let arr: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| anyhow!("--genesis-hash must be 32 bytes (64 hex chars)"))?;
+            Some(arr)
+        }
+        None => None,
+    };
+
+    if !explicit_roster.is_empty() {
+        let genesis_hash = explicit_genesis.ok_or_else(|| {
+            anyhow!(
+                "NETWORK-011: --trusted-validators requires an explicit --genesis-hash pin (or built-in known chain)"
+            )
+        })?;
+        anyhow::ensure!(
+            genesis_hash == rpc_genesis_hash,
+            "NETWORK-011: RPC reported genesis_hash {} != pinned genesis_hash {}",
+            hex::encode(rpc_genesis_hash),
+            hex::encode(genesis_hash)
+        );
+        let min_q = min_quorum_opt.unwrap_or_else(|| fort_node::strict_bft_quorum(explicit_roster.len()));
+        anyhow::ensure!(min_q >= 1, "min_quorum must be >= 1");
+        return Ok(VerifyCertPins {
+            chain_id: target_chain_id,
+            genesis_hash,
+            trusted_validators: explicit_roster,
+            min_quorum: min_q,
+            source: "explicit-cli-pin",
+        });
+    }
+
+    if target_chain_id == DEFAULT_CHAIN_ID {
+        let genesis_hash = explicit_genesis.unwrap_or_else(|| default_genesis_hash(DEFAULT_CHAIN_ID));
+        anyhow::ensure!(
+            genesis_hash == rpc_genesis_hash,
+            "NETWORK-011: RPC reported genesis_hash {} != pinned Chain {DEFAULT_CHAIN_ID} genesis_hash {}",
+            hex::encode(rpc_genesis_hash),
+            hex::encode(genesis_hash)
+        );
+        let trusted_validators: Vec<Address> = PINNED_MARANAIA_4314_VALIDATORS
+            .iter()
+            .map(|s| Address::from_bech32m(s))
+            .collect::<Result<Vec<_>>>()?;
+        let min_q = min_quorum_opt
+            .unwrap_or_else(|| fort_node::strict_bft_quorum(trusted_validators.len()));
+        return Ok(VerifyCertPins {
+            chain_id: target_chain_id,
+            genesis_hash,
+            trusted_validators,
+            min_quorum: min_q,
+            source: "builtin-maranaia-4314-pin",
+        });
+    }
+
+    if allow_unpinned {
+        eprintln!(
+            "SECURITY WARNING (NETWORK-011): --allow-unpinned enabled for chain {target_chain_id}; \
+             verifying against RPC-reported committee does NOT protect against a malicious RPC!"
+        );
+        return Ok(VerifyCertPins {
+            chain_id: target_chain_id,
+            genesis_hash: explicit_genesis.unwrap_or(rpc_genesis_hash),
+            trusted_validators: Vec::new(),
+            min_quorum: min_quorum_opt.unwrap_or(1),
+            source: "UNSAFE-unpinned-rpc",
+        });
+    }
+
+    anyhow::bail!(
+        "NETWORK-011: refusing unpinned certificate verification for chain {target_chain_id}; \
+         supply pinned --trusted-validators and --genesis-hash (built-in pin exists for Chain {DEFAULT_CHAIN_ID})"
+    )
 }
 
-async fn http_post_binary(url: &str, bytes: Vec<u8>) -> Result<Value> {
-    let fut = async {
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(url)
-            .header("content-type", "application/octet-stream")
-            .body(Full::new(Bytes::from(bytes)))?;
-        let resp = client.request(req).await.context("HTTP binary POST failed")?;
-        let status = resp.status();
-        let body = Limited::new(resp.into_body(), CLI_HTTP_MAX_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|e| anyhow!("HTTP binary POST response failed: {e}"))?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(anyhow!(
-                "HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            ));
-        }
-        Ok::<Value, anyhow::Error>(serde_json::from_slice(&body)?)
+fn verify_certificate_against_pins(
+    cert: &FinalityCertificate,
+    pins: &VerifyCertPins,
+    rpc_weights: &std::collections::HashMap<Address, u64>,
+) -> (bool, bool, u128, u128, usize) {
+    let trusted_set: std::collections::HashSet<Address> =
+        pins.trusted_validators.iter().copied().collect();
+    let trusted_slice: Option<&[Address]> = if pins.trusted_validators.is_empty() {
+        None
+    } else {
+        Some(pins.trusted_validators.as_slice())
     };
-    tokio::time::timeout(CLI_HTTP_TIMEOUT, fut)
-        .await
-        .map_err(|_| anyhow!("HTTP binary POST {url} timed out"))?
+    let crypto_ok = cert.verify(
+        pins.chain_id,
+        pins.genesis_hash,
+        trusted_slice,
+        pins.min_quorum,
+    );
+
+    // NETWORK-011: For pinned equal-weight rosters (`!pins.trusted_validators.is_empty()`),
+    // ignore RPC-claimed weight inflation completely and assign equal weight 1 per pinned seat.
+    // Only consult `rpc_weights` in explicit `--allow-unpinned` mode.
+    let mut total_weight: u128 = 0;
+    let mut effective_weights = std::collections::HashMap::<Address, u64>::new();
+    if !pins.trusted_validators.is_empty() {
+        for &v in &pins.trusted_validators {
+            effective_weights.insert(v, 1);
+            total_weight = total_weight.saturating_add(1);
+        }
+    } else {
+        for (&v, &w) in rpc_weights {
+            if w > 0 {
+                effective_weights.insert(v, w);
+                total_weight = total_weight.saturating_add(u128::from(w));
+            }
+        }
+    }
+
+    // NETWORK-011: Accumulate `signed_weight` ONLY from cryptographically verified attestations
+    // committing to the exact certificate `(height, block_hash, roots, manifest_hash)`.
+    let mut signed_weight: u128 = 0;
+    let mut seen = std::collections::HashSet::new();
+    for att in &cert.attestations {
+        if !trusted_set.is_empty() && !trusted_set.contains(&att.validator) {
+            continue;
+        }
+        if att.height != cert.height
+            || att.block_hash != cert.block_hash
+            || att.roots != cert.roots
+            || att.manifest_hash != cert.manifest_hash
+        {
+            continue;
+        }
+        if !att.verify(pins.chain_id, pins.genesis_hash) {
+            continue;
+        }
+        if seen.insert(att.validator) {
+            if let Some(&w) = effective_weights.get(&att.validator) {
+                signed_weight = signed_weight.saturating_add(u128::from(w));
+            }
+        }
+    }
+    let quorum_needed = if total_weight == 0 {
+        pins.min_quorum.max(1)
+    } else {
+        ((total_weight * 2) / 3 + 1) as usize
+    };
+    let weighted_ok = crypto_ok
+        && total_weight > 0
+        && fort_node::committee::has_weighted_supermajority(signed_weight, total_weight);
+    (crypto_ok, weighted_ok, signed_weight, total_weight, quorum_needed)
+}
+
+/// Resolves the canonical protocol schedule, refusing `FORT_PROTOCOL_V14_SEALS_TIER` env overrides
+/// on canonical Mainnet (`4134`) and Maranaia (`4314`) chains (`Grok CONSENSUS-008`).
+fn resolve_protocol_schedule(
+    chain_id: u64,
+    protocol_v14: bool,
+    is_bft: bool,
+    dev: bool,
+    env_seals_tier: Option<&str>,
+) -> Result<fort_node::ProtocolSchedule> {
+    let is_canonical = chain_id == fort_node::MAINNET_CHAIN_ID
+        || chain_id == fort_state::treasury::MARANAIA_CHAIN_ID;
+    let non_empty_tier = env_seals_tier.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = non_empty_tier {
+        if is_canonical {
+            anyhow::bail!(
+                "CONSENSUS-008: FORT_PROTOCOL_V14_SEALS_TIER={raw} is forbidden on canonical chain {chain_id} \
+                 (Mainnet 4134 / Maranaia 4314) so operator env drift can never fork consensus"
+            );
+        }
+    }
+    if protocol_v14 {
+        let default_tier = if dev && !is_canonical {
+            1
+        } else {
+            fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK
+        };
+        let tier = match non_empty_tier {
+            Some(raw) => raw
+                .parse::<usize>()
+                .with_context(|| format!("invalid FORT_PROTOCOL_V14_SEALS_TIER='{raw}'"))?,
+            None => default_tier,
+        };
+        Ok(fort_node::ProtocolSchedule::v14_with_seals_tier(tier))
+    } else if is_bft {
+        Ok(fort_node::ProtocolSchedule::v10_bft_genesis())
+    } else {
+        Ok(fort_node::ProtocolSchedule::for_chain(chain_id))
+    }
+}
+
+/// Resolves the genesis vesting timestamp (`MONETARY-006`): uses
+/// `fort_state::treasury::default_vesting_genesis_ms_for_chain(chain_id)` and FAILS CLOSED
+/// requiring explicit `--vesting-genesis-ms` / `FORT_VESTING_GENESIS_MS` whenever `None`
+/// (e.g., Mainnet `4134`).
+fn resolve_effective_vesting_genesis_ms(
+    chain_id: u64,
+    explicit_vesting_genesis_ms: Option<u64>,
+) -> Result<u64> {
+    if let Some(ms) = explicit_vesting_genesis_ms {
+        anyhow::ensure!(
+            ms > 0,
+            "MONETARY-006: --vesting-genesis-ms / FORT_VESTING_GENESIS_MS must be > 0"
+        );
+        return Ok(ms);
+    }
+    fort_state::treasury::default_vesting_genesis_ms_for_chain(chain_id).ok_or_else(|| {
+        anyhow!(
+            "MONETARY-006: chain {chain_id} has no default vesting genesis timestamp; \
+             supply explicit --vesting-genesis-ms / FORT_VESTING_GENESIS_MS (failing closed)"
+        )
+    })
+}
+
+/// Domain label for `PQ-010` domain-separated proposer shielded reward wallet derivation.
+const PROPOSER_SHIELDED_KDF_DOMAIN: &[u8] = b"fort:proposer:shielded:v1:";
+
+/// Derives the proposer shielded reward wallet using domain-separated KDF (`PQ-010`), with an
+/// explicit `--legacy-v1-proposer-seed` opt-in for pre-v0.8.7 wallet recovery.
+fn derive_proposer_shielded_wallet(seed32: &[u8; 32], legacy_v1: bool) -> Result<ShieldedWallet> {
+    if legacy_v1 {
+        ShieldedWallet::from_master_seed(seed32)
+    } else {
+        ShieldedWallet::from_master_seed_domain_separated(seed32, PROPOSER_SHIELDED_KDF_DOMAIN)
+    }
+}
+
+/// Resolves the node `genesis_hash` from an optional `--genesis-file` `GenesisDocument` JSON
+/// (`Grok CONSENSUS-006`), preserving backwards-compatible `default_genesis_hash(chain_id)` when omitted.
+fn resolve_node_genesis_hash(
+    chain_id: u64,
+    genesis_file: Option<&std::path::Path>,
+) -> Result<([u8; 32], Option<fort_node::types::GenesisDocument>)> {
+    if let Some(path) = genesis_file {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read --genesis-file {}", path.display()))?;
+        let doc: fort_node::types::GenesisDocument = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid GenesisDocument JSON in {}", path.display()))?;
+        anyhow::ensure!(
+            doc.chain_id == chain_id,
+            "CONSENSUS-006: --genesis-file chain_id {} does not match --chain-id {chain_id}",
+            doc.chain_id
+        );
+        let gh = doc.canonical_hash();
+        return Ok((gh, Some(doc)));
+    }
+    Ok((default_genesis_hash(chain_id), None))
+}
+
+/// Late-bound `HistoryTier` adapter (`STORAGE-003` / `STORAGE-012`) that lets
+/// `SqliteStateProvider::open_with_history` validate `id()` and `decode()` at open time, then
+/// binds `Arc<dyn StateProvider>` immediately after open so `cool_history()` uses
+/// `ShardedHistory::with_provider` or `InlineHistoryWithProvider` to rehydrate `FORTBK02:` /
+/// `FORTBK03:` compact blocks.
+struct LateBoundHistoryTier {
+    base: Arc<dyn fort_state::provider::HistoryTier>,
+    chain_id: u64,
+    sharded_roots: Option<Vec<PathBuf>>,
+    bound: std::sync::OnceLock<Arc<dyn fort_state::provider::HistoryTier>>,
+}
+
+impl LateBoundHistoryTier {
+    fn new(chain_id: u64, sharded_roots: Option<Vec<PathBuf>>) -> Result<Arc<Self>> {
+        let base: Arc<dyn fort_state::provider::HistoryTier> = match &sharded_roots {
+            Some(roots) => Arc::new(fort_node::history::ShardedHistory::new(
+                chain_id,
+                roots.clone(),
+            )?),
+            None => Arc::new(fort_node::history::InlineHistory(chain_id)),
+        };
+        Ok(Arc::new(Self {
+            base,
+            chain_id,
+            sharded_roots,
+            bound: std::sync::OnceLock::new(),
+        }))
+    }
+
+    fn bind_provider(&self, provider: Arc<dyn StateProvider>) -> Result<()> {
+        let bound_tier: Arc<dyn fort_state::provider::HistoryTier> = match &self.sharded_roots {
+            Some(roots) => Arc::new(
+                fort_node::history::ShardedHistory::new(self.chain_id, roots.clone())?
+                    .with_provider(provider),
+            ),
+            None => Arc::new(fort_node::history::InlineHistoryWithProvider {
+                chain: self.chain_id,
+                provider,
+            }),
+        };
+        let _ = self.bound.set(bound_tier);
+        Ok(())
+    }
+}
+
+impl fort_state::provider::HistoryTier for LateBoundHistoryTier {
+    fn id(&self) -> String {
+        self.base.id()
+    }
+
+    fn encode(&self, height: u64, json: &str) -> Result<Vec<u8>> {
+        match self.bound.get() {
+            Some(tier) => tier.encode(height, json),
+            None => self.base.encode(height, json),
+        }
+    }
+
+    fn decode(&self, height: u64, bytes: &[u8]) -> Result<String> {
+        self.base.decode(height, bytes)
+    }
+}
+
+fn parse_prover_payout(payout: &str) -> Result<[u8; 32]> {
+    let trimmed = payout.trim();
+    if trimmed.starts_with("forts2:") || trimmed.starts_with("forts1:") {
+        let addr = ShieldedPaymentAddress::from_shielded_str(trimmed)?;
+        addr.validate_koala_spend_pk()?;
+        return Ok(addr.spend_pk);
+    }
+    let raw = hex::decode(trimmed.trim_start_matches("0x").trim_start_matches("0X"))
+        .context("invalid --payout-hex (expected forts2:... address or 64-char hex)")?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| anyhow!("--payout-hex must be 32 bytes (64 hex chars) or a forts2:... address"))?;
+    anyhow::ensure!(arr != [0u8; 32], "prover payout commitment must be non-zero");
+    Ok(arr)
 }
 
 fn main() -> Result<()> {
@@ -1004,6 +1417,7 @@ async fn async_main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    set_allow_insecure_http(cli.allow_insecure_http);
 
     match cli.command {
         Commands::FeePreview {
@@ -1027,10 +1441,21 @@ async fn async_main() -> Result<()> {
                 "total_units": q.total.to_string(), "maximum_units": max_total.to_string()
             }));
         }
-        Commands::Keygen { alg, out, seed_hex } => {
+        Commands::Keygen {
+            alg,
+            out,
+            seed_file,
+            seed_stdin,
+            seed_hex,
+        } => {
             let sig_alg = SigAlg::parse(&alg)?;
-            let kp = if let Some(sh) = seed_hex {
-                let seed = hex::decode(sh.trim()).context("invalid --seed-hex")?;
+            let seed_opt = load_seed_bytes_secure(
+                seed_file.as_deref(),
+                seed_stdin,
+                seed_hex.as_deref(),
+                "--seed-hex",
+            )?;
+            let kp = if let Some(seed) = seed_opt {
                 PqKeypair::from_seed(sig_alg, &seed)?
             } else {
                 PqKeypair::generate(sig_alg)?
@@ -1049,8 +1474,32 @@ async fn async_main() -> Result<()> {
             println!("Address: {}", addr.to_bech32m());
         }
 
-        Commands::WalletInit { out } => {
-            let wallet = ShieldedWallet::generate()?;
+        Commands::WalletInit {
+            out,
+            seed_file,
+            seed_stdin,
+            seed_hex,
+            legacy_v1,
+        } => {
+            let seed_opt = load_seed_bytes_secure(
+                seed_file.as_deref(),
+                seed_stdin,
+                seed_hex.as_deref(),
+                "--seed-hex",
+            )?;
+            let wallet = if let Some(seed) = seed_opt {
+                let seed32: [u8; 32] = seed
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("master seed must be exactly 32 bytes (64 hex chars)"))?;
+                if legacy_v1 {
+                    ShieldedWallet::from_master_seed(&seed32)?
+                } else {
+                    ShieldedWallet::from_master_seed_v2(&seed32)?
+                }
+            } else {
+                ShieldedWallet::generate()?
+            };
             let pay_addr = wallet.payment_address();
             if let Some(path) = out {
                 write_secret_file(&path, &serde_json::to_string_pretty(&wallet)?).await?;
@@ -1065,50 +1514,75 @@ async fn async_main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&wallet)?);
             }
             println!("Payment Display ID: {}", pay_addr.display_id.to_bech32m());
+            if let Ok(forts2) = pay_addr.to_forts2() {
+                println!("Shielded Address (forts2): {forts2}");
+            }
         }
 
-        Commands::Scan { wallet, rpc } => {
+        Commands::AliasKey { wallet, alias, out } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
-            let scanner = w.scanner()?;
-            let mut cursor = 0u64;
-            let mut owned_count = 0usize;
-            let mut total: u128 = 0;
-            const PAGE_LIMIT: usize = 1000;
-            loop {
-                let notes_val =
-                    http_get_json(&format!("{rpc}/notes?from={cursor}&limit={PAGE_LIMIT}")).await?;
-                let records: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
-                if records.is_empty() {
-                    break;
-                }
-                let page_len = records.len();
-                let next_cursor = records
-                    .last()
-                    .map(|r| r.leaf_index.saturating_add(1))
-                    .unwrap_or(cursor.saturating_add(page_len as u64));
-                let pairs: Vec<([u8; 32], EncryptedNote)> = records
-                    .iter()
-                    .map(|r| (r.commitment, r.encrypted_note.clone()))
-                    .collect();
-                let found = scanner.scan_notes_parallel(&pairs);
-                for (idx, note) in &found {
-                    let rec = &records[*idx];
-                    owned_count += 1;
-                    total = total.saturating_add(note.value);
-                    println!(
-                        "leaf={} value={} cm={}",
-                        rec.leaf_index,
-                        note.value,
-                        hex::encode(rec.commitment)
-                    );
-                }
-                if page_len < PAGE_LIMIT || next_cursor <= cursor {
-                    break;
-                }
-                cursor = next_cursor;
+            let alias_kp = w.derive_alias_identity_key(alias.as_bytes())?;
+            if let Some(path) = out {
+                write_secret_file(&path, &serde_json::to_string_pretty(&alias_kp)?).await?;
+                println!(
+                    "Saved unlinkable FRC-135 alias keypair (mode 0600) to {}",
+                    path.display()
+                );
             }
             println!(
-                "Owned notes: {owned_count} | Total private balance: {total} base units"
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "alias": alias,
+                    "sig_alg": alias_kp.alg.as_str(),
+                    "address": alias_kp.address().to_bech32m(),
+                    "owner_pk_hex": hex::encode(&alias_kp.pubkey),
+                }))?
+            );
+        }
+
+        Commands::Scan {
+            wallet,
+            rpc,
+            chain_id,
+            check_spent,
+        } => {
+            let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let (_tree, records) = sync_note_tree_bulk(&rpc).await?;
+            let spent_nfs = if check_spent {
+                let st = http_get_json(&format!("{}/status", rpc.trim_end_matches('/'))).await?;
+                let tip = st["height"].as_u64().unwrap_or(0);
+                if tip > 0 {
+                    collect_spent_nullifiers_bulk(&rpc, 1, tip).await?
+                } else {
+                    std::collections::HashSet::new()
+                }
+            } else {
+                std::collections::HashSet::new()
+            };
+            let mut owned_count = 0usize;
+            let mut spent_count = 0usize;
+            let mut total: u128 = 0;
+            for rec in &records {
+                if let Some(note) = open_note_compat(&w, chain_id, &rec.commitment, &rec.encrypted_note) {
+                    let nf = w.nullifier_for(&note);
+                    let is_spent = check_spent && spent_nfs.contains(&nf);
+                    if is_spent {
+                        spent_count += 1;
+                    } else {
+                        owned_count += 1;
+                        total = total.saturating_add(note.value);
+                    }
+                    println!(
+                        "leaf={} value={} cm={} spent={}",
+                        rec.leaf_index,
+                        note.value,
+                        hex::encode(rec.commitment),
+                        is_spent
+                    );
+                }
+            }
+            println!(
+                "Owned unspent notes: {owned_count} (spent: {spent_count}) | Total private balance: {total} base units"
             );
         }
 
@@ -1121,90 +1595,60 @@ async fn async_main() -> Result<()> {
             memo,
             rpc,
             chain_id,
+            note_v2,
         } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
-            let recipient: ShieldedPaymentAddress =
-                serde_json::from_slice(&std::fs::read(&to_address)?)?;
-
-            let notes_val = http_get_json(&format!("{rpc}/notes?from={leaf_index}&limit=1")).await?;
-            let recs: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
-            let rec = recs
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("note leaf {leaf_index} not found"))?;
-            let spend_note = w
-                .try_open_note(&rec.commitment, &rec.encrypted_note)
-                .ok_or_else(|| anyhow!("wallet does not own note leaf {leaf_index}"))?;
-
-            let path_val = http_get_json(&format!("{rpc}/note-path/{leaf_index}")).await?;
-            let anchor_hex = path_val["note_root"]
-                .as_str()
-                .ok_or_else(|| anyhow!("missing note_root"))?;
-            let anchor_root: [u8; 32] = hex::decode(anchor_hex)?
-                .try_into()
-                .map_err(|_| anyhow!("invalid note_root length"))?;
-            let merkle_path: NoteMerklePath = serde_json::from_value(path_val["path"].clone())?;
+            let use_v2 = note_v2;
+            // PRIVACY-001: Sync all notes in bulk pages and compute Merkle path strictly locally!
+            let (spend_note, merkle_path, anchor_root) =
+                sync_and_prepare_spend_leaf(&rpc, &w, chain_id, leaf_index).await?;
 
             let change = spend_note
                 .value
                 .checked_sub(amount.saturating_add(fee))
                 .ok_or_else(|| anyhow!("insufficient shielded note value"))?;
 
-            let (out_recip, enc_recip) =
-                EncryptedNote::seal(&recipient, amount, NATIVE_FORT_ASSET_ID, memo.as_bytes())?;
+            let (out_recip, enc_recip) = seal_recipient_input(
+                &to_address,
+                chain_id,
+                amount,
+                NATIVE_FORT_ASSET_ID,
+                memo.as_bytes(),
+                use_v2,
+            )?;
             let (out_change, enc_change) = if change > 0 {
-                EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"change")?
+                seal_note_for_recipient(
+                    &w.payment_address(),
+                    chain_id,
+                    change,
+                    NATIVE_FORT_ASSET_ID,
+                    b"change",
+                    use_v2,
+                )?
             } else {
                 EncryptedNote::seal_decoy()?
             };
 
-            let (dummy_sw, nf1) = w.dummy_spend()?;
-            let nf = w.nullifier_for(&spend_note);
-            let val_blinding = random_bytes::<32>()?;
-            let val_cm = compute_value_commitment(0, &val_blinding);
+            let (dummy_sw, _) = w.dummy_spend()?;
             let tag_salt = random_bytes::<32>()?;
-            let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
-
-            let body = TxBody {
+            let env = build_randomized_shielded_tx(ShieldedTxBuildParams {
+                wallet: &w,
                 chain_id,
+                genesis_hash: default_genesis_hash(chain_id),
+                anchor_root,
+                spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                outputs: [(out_recip, enc_recip), (out_change, enc_change)],
+                attached_value: 0,
+                disclosed_value: None,
+                fee,
                 gas_limit: 200_000,
-                gas_price: 100,
-                read_set: vec![],
-                write_set: vec![],
-                kind: TxKind::Shielded(ShieldedTxBody {
-                    anchor_root,
-                    nullifiers: vec![nf, nf1],
-                    output_commitments: vec![out_recip.commitment(), out_change.commitment()],
-                    encrypted_notes: vec![enc_recip, enc_change],
-                    attached_value_commitment: val_cm,
-                    disclosed_value: None,
-                    has_mode_b_deposit: false,
-                    fee,
-                    caller_tag,
-                    target_contract: None,
-                    deploy_salt: None,
-                    payload: vec![],
-                    fee_sponsor: None,
-                }),
-            };
-            let pub_inputs = body
-                .shielded_public_inputs(default_genesis_hash(chain_id))
-                .unwrap();
-            let proof = StarkShieldedEngine::prove(
-                &w,
-                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                &[out_recip, out_change],
-                0,
-                &val_blinding,
-                Some(tag_salt),
-                &pub_inputs,
-            )?;
-
-            let env = TxEnvelope {
-                body,
-                witness: TxWitness::Shielded(proof),
-            };
-            let resp = http_post_json(&format!("{rpc}/tx"), &env).await?;
+                gas_price: STANDARD_SHIELDED_GAS_PRICE,
+                target_contract: None,
+                deploy_salt: None,
+                tag_salt: Some(tag_salt),
+                payload: vec![],
+            })?;
+            let resp = http_post_json(&format!("{}/tx", rpc.trim_end_matches('/')), &env).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
 
@@ -1233,11 +1677,14 @@ async fn async_main() -> Result<()> {
             init_args_hex,
             fortscan_url,
             fortscan_api_key,
+            note_v2,
         } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let use_v2 = note_v2;
             let raw = std::fs::read(&contract)?;
             // Pre-validate locally via FortVm integer-only gate (Protocol V13 feature set) before paying gas!
-            let vm = FortVm::with_v13_defaults()?;
+            let vm = FortVm::with_v13_defaults()?
+                .with_chain_context(chain_id, default_genesis_hash(chain_id));
             let prepared = vm.prepare_contract(&raw)?;
             println!(
                 "Validated integer-only contract (code_hash={})",
@@ -1269,35 +1716,28 @@ async fn async_main() -> Result<()> {
                 None => random_bytes::<32>()?,
             };
 
-            let notes_val = http_get_json(&format!("{rpc}/notes?from={leaf_index}&limit=1")).await?;
-            let recs: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
-            let rec = recs
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("note leaf {leaf_index} not found"))?;
-            let spend_note = w
-                .try_open_note(&rec.commitment, &rec.encrypted_note)
-                .ok_or_else(|| anyhow!("wallet does not own note leaf {leaf_index}"))?;
-            let path_val = http_get_json(&format!("{rpc}/note-path/{leaf_index}")).await?;
-            let anchor_root: [u8; 32] = hex::decode(path_val["note_root"].as_str().unwrap_or(""))?
-                .try_into()
-                .map_err(|_| anyhow!("invalid note_root"))?;
-            let merkle_path: NoteMerklePath = serde_json::from_value(path_val["path"].clone())?;
+            // PRIVACY-001: Bulk note sync + local Merkle path (ZERO /note-path/ or limit=1 probes!)
+            let (spend_note, merkle_path, anchor_root) =
+                sync_and_prepare_spend_leaf(&rpc, &w, chain_id, leaf_index).await?;
             let change = spend_note
                 .value
                 .checked_sub(fee)
                 .ok_or_else(|| anyhow!("insufficient shielded note value for deploy fee"))?;
             let (out_change, enc_change) = if change > 0 {
-                EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"deploy-change")?
+                seal_note_for_recipient(
+                    &w.payment_address(),
+                    chain_id,
+                    change,
+                    NATIVE_FORT_ASSET_ID,
+                    b"deploy-change",
+                    use_v2,
+                )?
             } else {
                 EncryptedNote::seal_decoy()?
             };
             let change_cm = out_change.commitment();
             let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
-            let (dummy_sw, nf1) = w.dummy_spend()?;
-            let nf = w.nullifier_for(&spend_note);
-            let val_blinding = random_bytes::<32>()?;
-            let val_cm = compute_value_commitment(0, &val_blinding);
+            let (dummy_sw, _) = w.dummy_spend()?;
             let tag_salt = random_bytes::<32>()?;
             let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
             let derived_addr = Address::derive_contract(&caller_tag, &deploy_salt, &prepared.code_hash);
@@ -1315,45 +1755,24 @@ async fn async_main() -> Result<()> {
                 prepared.component_bytes
             };
 
-            let body = TxBody {
+            let env = build_randomized_shielded_tx(ShieldedTxBuildParams {
+                wallet: &w,
                 chain_id,
+                genesis_hash: default_genesis_hash(chain_id),
+                anchor_root,
+                spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                outputs: [(out_change, enc_change), (out_decoy, enc_decoy)],
+                attached_value: 0,
+                disclosed_value: None,
+                fee,
                 gas_limit,
-                gas_price: 100,
-                read_set: vec![],
-                write_set: vec![],
-                kind: TxKind::Shielded(ShieldedTxBody {
-                    anchor_root,
-                    nullifiers: vec![nf, nf1],
-                    output_commitments: vec![change_cm, out_decoy.commitment()],
-                    encrypted_notes: vec![enc_change, enc_decoy],
-                    attached_value_commitment: val_cm,
-                    disclosed_value: None,
-                    has_mode_b_deposit: false,
-                    fee,
-                    caller_tag,
-                    target_contract: None,
-                    deploy_salt: Some(deploy_salt),
-                    payload: deploy_payload,
-                    fee_sponsor: None,
-                }),
-            };
-            let pub_inputs = body
-                .shielded_public_inputs(default_genesis_hash(chain_id))
-                .unwrap();
-            let proof = StarkShieldedEngine::prove(
-                &w,
-                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                &[out_change, out_decoy],
-                0,
-                &val_blinding,
-                Some(tag_salt),
-                &pub_inputs,
-            )?;
-            let env = TxEnvelope {
-                body,
-                witness: TxWitness::Shielded(proof),
-            };
-            let resp = http_post_json(&format!("{rpc}/tx"), &env).await?;
+                gas_price: STANDARD_SHIELDED_GAS_PRICE,
+                target_contract: None,
+                deploy_salt: Some(deploy_salt),
+                tag_salt: Some(tag_salt),
+                payload: deploy_payload,
+            })?;
+            let resp = http_post_json(&format!("{}/tx", rpc.trim_end_matches('/')), &env).await?;
             let deployed_addr_str = resp["deployed_contract"]
                 .as_str()
                 .map(|s| s.to_string())
@@ -1378,7 +1797,7 @@ async fn async_main() -> Result<()> {
                 println!("Waiting for deploy tx {dtx} receipt before sending creator init...");
                 let mut confirmed = false;
                 for _ in 0..120 {
-                    if let Ok(rcpt) = http_get_json(&format!("{rpc}/receipt/{dtx}")).await {
+                    if let Ok(rcpt) = http_get_json(&format!("{}/receipt/{dtx}", rpc.trim_end_matches('/'))).await {
                         if let Some(st) = rcpt["status"].as_str() {
                             if st.eq_ignore_ascii_case("success") || rcpt["success"].as_bool() == Some(true) {
                                 confirmed = true;
@@ -1395,96 +1814,54 @@ async fn async_main() -> Result<()> {
                 }
                 anyhow::ensure!(confirmed, "timed out waiting for deploy tx {dtx} receipt");
 
-                // Locate the deploy change note on-chain to pay for the creator init call
-                let mut change_leaf_opt: Option<(u64, fort_crypto::ShieldedNote)> = None;
-                let mut scan_from = leaf_index.saturating_add(1);
-                for _ in 0..64 {
-                    let page = http_get_json(&format!("{rpc}/notes?from={scan_from}&limit=256")).await?;
-                    let list: Vec<ShieldedNoteRecord> = serde_json::from_value(page)?;
-                    if list.is_empty() {
-                        break;
-                    }
-                    for nr in &list {
-                        if nr.commitment == change_cm {
-                            if let Some(opened) = w.try_open_note(&nr.commitment, &nr.encrypted_note) {
-                                change_leaf_opt = Some((nr.leaf_index, opened));
-                                break;
-                            }
-                        }
-                    }
-                    if change_leaf_opt.is_some() {
-                        break;
-                    }
-                    scan_from = list.last().map(|r| r.leaf_index + 1).unwrap_or(scan_from + 256);
-                }
-                let (init_leaf, init_spend_note) = change_leaf_opt.ok_or_else(|| {
-                    anyhow!(
-                        "could not locate deploy change note to pay --init-fee; run `fort call --scoped --contract {deployed_addr_str} --payload-hex 0x{}` manually",
-                        hex::encode(icd)
-                    )
-                })?;
-
-                let init_path_val = http_get_json(&format!("{rpc}/note-path/{init_leaf}")).await?;
-                let init_anchor: [u8; 32] = hex::decode(init_path_val["note_root"].as_str().unwrap_or(""))?
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid note_root for init tx"))?;
-                let init_merkle: NoteMerklePath = serde_json::from_value(init_path_val["path"].clone())?;
+                // PRIVACY-001: Locate deploy change note via full bulk sync from leaf 0 + local Merkle path!
+                let (_init_leaf, init_spend_note, init_merkle, init_anchor) =
+                    sync_and_find_commitment(&rpc, &w, chain_id, &change_cm)
+                        .await
+                        .map_err(|e| {
+                            anyhow!(
+                                "could not locate deploy change note ({e}) to pay --init-fee; run `fort call --scoped --contract {deployed_addr_str} --payload-hex 0x{}` manually",
+                                hex::encode(icd)
+                            )
+                        })?;
                 let init_change = init_spend_note
                     .value
                     .checked_sub(init_fee)
                     .ok_or_else(|| anyhow!("deploy change note insufficient for --init-fee {init_fee}"))?;
                 let (io0, ie0) = if init_change > 0 {
-                    EncryptedNote::seal(&w.payment_address(), init_change, NATIVE_FORT_ASSET_ID, b"init-change")?
+                    seal_note_for_recipient(
+                        &w.payment_address(),
+                        chain_id,
+                        init_change,
+                        NATIVE_FORT_ASSET_ID,
+                        b"init-change",
+                        use_v2,
+                    )?
                 } else {
                     EncryptedNote::seal_decoy()?
                 };
                 let (io1, ie1) = EncryptedNote::seal_decoy()?;
-                let (idummy, inf1) = w.dummy_spend()?;
-                let inf0 = w.nullifier_for(&init_spend_note);
-                let ivb = random_bytes::<32>()?;
-                let ivcm = compute_value_commitment(0, &ivb);
+                let (idummy, _) = w.dummy_spend()?;
                 let target_addr = Address::from_bech32m(&deployed_addr_str).unwrap_or(derived_addr);
-                let scoped_caller_tag = w.derive_caller_tag(&target_addr, None);
 
-                let init_body = TxBody {
+                let init_env = build_randomized_shielded_tx(ShieldedTxBuildParams {
+                    wallet: &w,
                     chain_id,
+                    genesis_hash: default_genesis_hash(chain_id),
+                    anchor_root: init_anchor,
+                    spend_inputs: [SpendWitness::real(init_spend_note, init_merkle), idummy],
+                    outputs: [(io0, ie0), (io1, ie1)],
+                    attached_value: 0,
+                    disclosed_value: None,
+                    fee: init_fee,
                     gas_limit: init_gas_limit,
-                    gas_price: 100,
-                    read_set: vec![],
-                    write_set: vec![],
-                    kind: TxKind::Shielded(ShieldedTxBody {
-                        anchor_root: init_anchor,
-                        nullifiers: vec![inf0, inf1],
-                        output_commitments: vec![io0.commitment(), io1.commitment()],
-                        encrypted_notes: vec![ie0, ie1],
-                        attached_value_commitment: ivcm,
-                        disclosed_value: None,
-                        has_mode_b_deposit: false,
-                        fee: init_fee,
-                        caller_tag: scoped_caller_tag,
-                        target_contract: Some(target_addr),
-                        deploy_salt: None,
-                        payload: icd.clone(),
-                        fee_sponsor: None,
-                    }),
-                };
-                let init_pub = init_body
-                    .shielded_public_inputs(default_genesis_hash(chain_id))
-                    .unwrap();
-                let init_proof = StarkShieldedEngine::prove(
-                    &w,
-                    &[SpendWitness::real(init_spend_note, init_merkle), idummy],
-                    &[io0, io1],
-                    0,
-                    &ivb,
-                    None, // Scoped tag!
-                    &init_pub,
-                )?;
-                let init_env = TxEnvelope {
-                    body: init_body,
-                    witness: TxWitness::Shielded(init_proof),
-                };
-                let init_resp = http_post_json(&format!("{rpc}/tx"), &init_env).await?;
+                    gas_price: STANDARD_SHIELDED_GAS_PRICE,
+                    target_contract: Some(target_addr),
+                    deploy_salt: None,
+                    tag_salt: None, // Scoped tag!
+                    payload: icd.clone(),
+                })?;
+                let init_resp = http_post_json(&format!("{}/tx", rpc.trim_end_matches('/')), &init_env).await?;
                 println!("Creator init submitted:");
                 println!("{}", serde_json::to_string_pretty(&init_resp)?);
             }
@@ -1518,7 +1895,8 @@ async fn async_main() -> Result<()> {
                     init_args_hex: effective_init_args.as_deref(),
                     deploy_height: resp["block_height"].as_u64(),
                     deploy_tx: deploy_tx_hash.as_deref(),
-                })?;
+                })
+                .await?;
                 println!("Fortscan verification succeeded:");
                 println!("{}", serde_json::to_string_pretty(&vres)?);
             }
@@ -1536,8 +1914,10 @@ async fn async_main() -> Result<()> {
             gas_limit,
             rpc,
             chain_id,
+            note_v2,
         } => {
             let w: ShieldedWallet = serde_json::from_slice(&std::fs::read(&wallet)?)?;
+            let use_v2 = note_v2;
             let contract_addr = Address::parse(&contract)?;
             let payload = if let Some(pf) = payload_file {
                 std::fs::read(&pf).with_context(|| format!("failed to read --payload-file {}", pf.display()))?
@@ -1547,21 +1927,9 @@ async fn async_main() -> Result<()> {
                 hex::decode(payload_hex.trim_start_matches("0x"))?
             };
 
-            let notes_val = http_get_json(&format!("{rpc}/notes?from={leaf_index}&limit=1")).await?;
-            let recs: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
-            let rec = recs
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("note leaf {leaf_index} not found"))?;
-            let spend_note = w
-                .try_open_note(&rec.commitment, &rec.encrypted_note)
-                .ok_or_else(|| anyhow!("wallet does not own note leaf {leaf_index}"))?;
-
-            let path_val = http_get_json(&format!("{rpc}/note-path/{leaf_index}")).await?;
-            let anchor_root: [u8; 32] = hex::decode(path_val["note_root"].as_str().unwrap_or(""))?
-                .try_into()
-                .map_err(|_| anyhow!("invalid note_root"))?;
-            let merkle_path: NoteMerklePath = serde_json::from_value(path_val["path"].clone())?;
+            // PRIVACY-001: Bulk note sync + local Merkle path (ZERO /note-path/ or limit=1 probes!)
+            let (spend_note, merkle_path, anchor_root) =
+                sync_and_prepare_spend_leaf(&rpc, &w, chain_id, leaf_index).await?;
 
             let change = spend_note
                 .value
@@ -1569,63 +1937,44 @@ async fn async_main() -> Result<()> {
                 .ok_or_else(|| anyhow!("insufficient shielded note value for value + fee"))?;
 
             let (out_change, enc_change) = if change > 0 {
-                EncryptedNote::seal(&w.payment_address(), change, NATIVE_FORT_ASSET_ID, b"change")?
+                seal_note_for_recipient(
+                    &w.payment_address(),
+                    chain_id,
+                    change,
+                    NATIVE_FORT_ASSET_ID,
+                    b"change",
+                    use_v2,
+                )?
             } else {
                 EncryptedNote::seal_decoy()?
             };
             let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
 
-            let (dummy_sw, nf1) = w.dummy_spend()?;
-            let nf = w.nullifier_for(&spend_note);
-            let val_blinding = random_bytes::<32>()?;
-            let val_cm = compute_value_commitment(value, &val_blinding);
+            let (dummy_sw, _) = w.dummy_spend()?;
             let tag_salt = if scoped {
                 None
             } else {
                 Some(random_bytes::<32>()?)
             };
-            let caller_tag = w.derive_caller_tag(&contract_addr, tag_salt);
 
-            let body = TxBody {
+            let env = build_randomized_shielded_tx(ShieldedTxBuildParams {
+                wallet: &w,
                 chain_id,
+                genesis_hash: default_genesis_hash(chain_id),
+                anchor_root,
+                spend_inputs: [SpendWitness::real(spend_note, merkle_path), dummy_sw],
+                outputs: [(out_change, enc_change), (out_decoy, enc_decoy)],
+                attached_value: value,
+                disclosed_value: None,
+                fee,
                 gas_limit,
-                gas_price: 100,
-                read_set: vec![],
-                write_set: vec![],
-                kind: TxKind::Shielded(ShieldedTxBody {
-                    anchor_root,
-                    nullifiers: vec![nf, nf1],
-                    output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
-                    encrypted_notes: vec![enc_change, enc_decoy],
-                    attached_value_commitment: val_cm,
-                    disclosed_value: None,
-                    has_mode_b_deposit: false,
-                    fee,
-                    caller_tag,
-                    target_contract: Some(contract_addr),
-                    deploy_salt: None,
-                    payload,
-                    fee_sponsor: None,
-                }),
-            };
-            let pub_inputs = body
-                .shielded_public_inputs(default_genesis_hash(chain_id))
-                .unwrap();
-            let proof = StarkShieldedEngine::prove(
-                &w,
-                &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                &[out_change, out_decoy],
-                value,
-                &val_blinding,
+                gas_price: STANDARD_SHIELDED_GAS_PRICE,
+                target_contract: Some(contract_addr),
+                deploy_salt: None,
                 tag_salt,
-                &pub_inputs,
-            )?;
-
-            let env = TxEnvelope {
-                body,
-                witness: TxWitness::Shielded(proof),
-            };
-            let resp = http_post_json(&format!("{rpc}/tx"), &env).await?;
+                payload,
+            })?;
+            let resp = http_post_json(&format!("{}/tx", rpc.trim_end_matches('/')), &env).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
 
@@ -1665,14 +2014,17 @@ async fn async_main() -> Result<()> {
             import_certificates,
             repair_4080_history,
             proposer_shielded_seed_hex,
+            proposer_shielded_seed_file,
             signal_upgrade,
             validator_seed_hex,
+            validator_seed_file,
             require_quorum_readiness,
             allow_fresh_faucet_journal,
             trusted_proxy_cidrs,
             enable_faucet,
             disable_legacy_mint_4080,
             faucet_seed_hex,
+            faucet_seed_file,
             genesis_treasury_address,
             genesis_bulk_accounts,
             genesis_bulk_amount,
@@ -1686,11 +2038,14 @@ async fn async_main() -> Result<()> {
             p2p_bind,
             p2p_advertise,
             p2p_peers,
+            p2p_extra_peers,
+            p2p_trusted_rpc_peers,
             p2p_seeds,
             p2p_max_per_ip,
             p2p_max_follower_peers,
             p2p_max_validator_peers,
             p2p_peer_bytes_per_sec,
+            p2p_allow_public_followers,
             metrics_bind,
             serve_history,
             bft_base_timeout_ms,
@@ -1698,6 +2053,8 @@ async fn async_main() -> Result<()> {
             mut bft_produce_empty,
             bft_empty_block_interval_ms,
             chain_id,
+            genesis_file,
+            legacy_v1_proposer_seed,
         } => {
             if dev {
                 role = "full".to_string();
@@ -1714,10 +2071,31 @@ async fn async_main() -> Result<()> {
                     || a.starts_with("--faucet-seed-hex")
                     || a.starts_with("--proposer-shielded-seed-hex")
             }) {
+                eprintln!(
+                    "DEPRECATION / SECURITY WARNING (NETWORK-016): seed material passed on CLI argv is visible in process listings (`ps aux`); use `--*-seed-file` (mode 0600) or environment variables / AWS Secrets Manager instead"
+                );
                 tracing::warn!(
-                    "SECURITY [NODE-M09]: seed material passed on CLI argv is visible in process listings; use environment variables / AWS Secrets Manager instead"
+                    "SECURITY [NODE-M09 / NETWORK-016]: seed material passed on CLI argv is visible in process listings; use `--*-seed-file` (0600) or environment variables / AWS Secrets Manager instead"
                 );
             }
+            let validator_seed_bytes = load_seed_bytes_secure(
+                validator_seed_file.as_deref(),
+                false,
+                validator_seed_hex.as_deref(),
+                "--validator-seed-hex",
+            )?;
+            let faucet_seed_bytes = load_seed_bytes_secure(
+                faucet_seed_file.as_deref(),
+                false,
+                faucet_seed_hex.as_deref(),
+                "--faucet-seed-hex",
+            )?;
+            let proposer_shielded_seed_bytes = load_seed_bytes_secure(
+                proposer_shielded_seed_file.as_deref(),
+                false,
+                proposer_shielded_seed_hex.as_deref(),
+                "--proposer-shielded-seed-hex",
+            )?;
             let role_norm = if observer {
                 "observer".to_string()
             } else {
@@ -1726,6 +2104,13 @@ async fn async_main() -> Result<()> {
             anyhow::ensure!(
                 matches!(role_norm.as_str(), "validator" | "observer" | "rpc" | "full"),
                 "--role must be 'validator', 'observer', 'rpc', or 'full' (got '{role}')"
+            );
+            // NETWORK-008: ALWAYS refuse starting a public-facing `--role rpc` node if a validator
+            // consensus seed is present in the environment or CLI args (key isolation guard!).
+            anyhow::ensure!(
+                !(role_norm == "rpc" && validator_seed_bytes.is_some()),
+                "NETWORK-008: refusing to start `--role rpc` with FORT_VALIDATOR_SEED_HEX / --validator-seed-file set! \
+                 Never mount validator.env or validator consensus keys into a public RPC container; use rpc.env instead."
             );
             anyhow::ensure!(
                 (50..=60_000).contains(&slot_ms),
@@ -1740,7 +2125,7 @@ async fn async_main() -> Result<()> {
             let serve_history = serve_history.unwrap_or(role_norm != "rpc");
             if chain_id == fort_node::MAINNET_CHAIN_ID
                 && (enable_faucet
-                    || faucet_seed_hex.is_some()
+                    || faucet_seed_bytes.is_some()
                     || genesis_treasury_address.is_some()
                     || genesis_bulk_accounts > 0)
             {
@@ -1750,12 +2135,11 @@ async fn async_main() -> Result<()> {
             // Extend public RPC role-isolation & fail-closed faucet guards to ANY chain when
             // `require_quorum_readiness` is enabled (including Chain 4314 and Chain 4080, `[NODE-M06]`)!
             if require_quorum_readiness {
-                anyhow::ensure!(role_norm == "rpc" && validator_seed_hex.is_none()
-                    && proposer_shielded_seed_hex.is_none() && signal_upgrade.is_none()
+                anyhow::ensure!(role_norm == "rpc" && validator_seed_bytes.is_none()
+                    && proposer_shielded_seed_bytes.is_none() && signal_upgrade.is_none()
                     && hydrate_from_peers.trim().is_empty() && !require_durable_signer,
                     "public RPC cannot carry validator identity, votes or producer configuration");
-                anyhow::ensure!(enable_faucet == faucet_seed_hex.is_some()
-                    && faucet_seed_hex.as_ref().is_none_or(|s| !s.trim().is_empty()),
+                anyhow::ensure!(enable_faucet == faucet_seed_bytes.is_some(),
                     "only the fenced writer can carry the funded faucet identity");
                 anyhow::ensure!(
                     !(public_4080 && allow_fresh_faucet_journal),
@@ -1769,7 +2153,7 @@ async fn async_main() -> Result<()> {
             if disable_legacy_mint_4080 {
                 anyhow::ensure!(chain_id == 4080 && role_norm == "rpc" && require_quorum_readiness
                     && enable_faucet && db.is_some() && fir1_wasm.is_some()
-                    && faucet_seed_hex.as_ref().is_some_and(|s| !s.trim().is_empty()),
+                    && faucet_seed_bytes.is_some(),
                     "mint retirement requires the existing durable quorum-checked Chain 4080 writer");
             }
             let db_label = db
@@ -1789,7 +2173,7 @@ async fn async_main() -> Result<()> {
             let rollback = std::env::var_os("FORT_REHYDRATE_HISTORY").is_some();
             anyhow::ensure!(!rollback || enabled, "rehydration needs a history codec");
             anyhow::ensure!(!enabled || (db.is_some() && role_norm == "rpc" && !enable_faucet
-                && validator_seed_hex.is_none()), "history tier requires a dedicated SQLite RPC reader");
+                && validator_seed_bytes.is_none()), "history tier requires a dedicated SQLite RPC reader");
             let mut history_worker = None;
             let provider: Arc<dyn StateProvider> = match db {
                 Some(path) => {
@@ -1799,12 +2183,16 @@ async fn async_main() -> Result<()> {
                         }
                     }
                     if enabled {
-                        let tier: Arc<dyn fort_state::provider::HistoryTier> = match mounts {
-                            Some(roots) => Arc::new(fort_node::history::ShardedHistory::new(
-                                chain_id, std::env::split_paths(&roots).collect())?),
-                            None => Arc::new(fort_node::history::InlineHistory(chain_id)),
-                        };
-                        let reader = Arc::new(SqliteStateProvider::open_with_history(path, Some(tier))?);
+                        // STORAGE-003 / STORAGE-012: Late-bind `StateProvider` into
+                        // `ShardedHistory::with_provider` / `InlineHistoryWithProvider` so
+                        // `cool_history()` cleanly rehydrates `FORTBK02:` / `FORTBK03:` compact blocks!
+                        let sharded_roots = mounts.map(|roots| std::env::split_paths(&roots).collect());
+                        let late_tier = LateBoundHistoryTier::new(chain_id, sharded_roots)?;
+                        let reader = Arc::new(SqliteStateProvider::open_with_history(
+                            path,
+                            Some(late_tier.clone()),
+                        )?);
+                        late_tier.bind_provider(reader.clone())?;
                         if rollback {
                             anyhow::ensure!(std::env::var("FORT_REHYDRATE_HISTORY").as_deref() == Ok("1"),
                                 "set FORT_REHYDRATE_HISTORY=1 only for offline rollback");
@@ -1838,14 +2226,12 @@ async fn async_main() -> Result<()> {
             let is_bft = consensus_norm == "bft";
             if role_norm == "validator" && require_durable_signer {
                 anyhow::ensure!(
-                    validator_seed_hex
-                        .as_ref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                    "--role validator with --require-durable-signer requires explicit FORT_VALIDATOR_SEED_HEX (refusing ephemeral keypair)"
+                    validator_seed_bytes.is_some(),
+                    "--role validator with --require-durable-signer requires explicit FORT_VALIDATOR_SEED_HEX or --validator-seed-file (refusing ephemeral keypair)"
                 );
                 if is_bft {
                     anyhow::ensure!(
-                        faucet_seed_hex.as_ref().is_none_or(|s| s.trim().is_empty()),
+                        faucet_seed_bytes.is_none(),
                         "durable BFT validators must NOT carry private FORT_FAUCET_SEED_HEX; pass public --genesis-treasury-address / FORT_GENESIS_TREASURY_ADDRESS instead"
                     );
                 }
@@ -1855,24 +2241,18 @@ async fn async_main() -> Result<()> {
             } else {
                 NodeConfig::shared_network_default()?
             };
+            let (resolved_genesis_hash, genesis_doc_opt) =
+                resolve_node_genesis_hash(chain_id, genesis_file.as_deref())?;
             cfg.chain_id = chain_id;
-            cfg.genesis_hash = default_genesis_hash(chain_id);
-            cfg.protocol_schedule = if protocol_v14 {
-                let default_tier = if dev {
-                    1
-                } else {
-                    fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK
-                };
-                let tier = std::env::var("FORT_PROTOCOL_V14_SEALS_TIER")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(default_tier);
-                fort_node::ProtocolSchedule::v14_with_seals_tier(tier)
-            } else if is_bft {
-                fort_node::ProtocolSchedule::v10_bft_genesis()
-            } else {
-                fort_node::ProtocolSchedule::for_chain(chain_id)
-            };
+            cfg.genesis_hash = resolved_genesis_hash;
+            let env_seals_tier = std::env::var("FORT_PROTOCOL_V14_SEALS_TIER").ok();
+            cfg.protocol_schedule = resolve_protocol_schedule(
+                chain_id,
+                protocol_v14,
+                is_bft,
+                dev,
+                env_seals_tier.as_deref(),
+            )?;
             // Ensure local node config limits never silently clamp consensus-governed V14 capacity tiers
             // (e.g., Tier 8/16/32/64 = up to 65,536 txs/block & 8B block gas).
             cfg.max_txs_per_block = cfg
@@ -1895,10 +2275,11 @@ async fn async_main() -> Result<()> {
                         cfg.trusted_validators.push(Address::parse(t)?);
                     }
                 }
+            } else if let Some(ref doc) = genesis_doc_opt {
+                cfg.trusted_validators.extend(doc.initial_validators.iter().copied());
             }
-            if let Some(seed_hex) = validator_seed_hex {
-                let seed = hex::decode(seed_hex.trim())?;
-                cfg.validator_key = PqKeypair::from_seed(SigAlg::MlDsa65, &seed)?;
+            if let Some(ref seed) = validator_seed_bytes {
+                cfg.validator_key = PqKeypair::from_seed(SigAlg::MlDsa65, seed)?;
             }
             if is_bft && role_norm == "validator" && require_durable_signer {
                 anyhow::ensure!(
@@ -1911,15 +2292,14 @@ async fn async_main() -> Result<()> {
                     cfg.validator_key.address().to_bech32m()
                 );
             }
-            if let Some(shielded_seed_hex) = proposer_shielded_seed_hex {
-                if !shielded_seed_hex.trim().is_empty() {
-                    let raw = hex::decode(shielded_seed_hex.trim())?;
-                    let seed32: [u8; 32] = raw
-                        .try_into()
-                        .map_err(|_| anyhow!("FORT_PROPOSER_SHIELDED_SEED_HEX must be 32 bytes (64 hex chars)"))?;
-                    let proposer_wallet = ShieldedWallet::from_master_seed(&seed32)?;
-                    cfg.proposer_shielded_address = Some(proposer_wallet.payment_address());
-                }
+            if let Some(ref raw) = proposer_shielded_seed_bytes {
+                let seed32: [u8; 32] = raw
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("FORT_PROPOSER_SHIELDED_SEED_HEX must be 32 bytes (64 hex chars)"))?;
+                let proposer_wallet =
+                    derive_proposer_shielded_wallet(&seed32, legacy_v1_proposer_seed)?;
+                cfg.proposer_shielded_address = Some(proposer_wallet.payment_address());
             }
             if let Some(target_ver) = signal_upgrade {
                 cfg.protocol_schedule.local_upgrade_signal = Some(target_ver);
@@ -1938,7 +2318,7 @@ async fn async_main() -> Result<()> {
                 None => Arc::new(NoopArchiver),
             };
 
-            let vm = FortVm::with_defaults()?;
+            let vm = FortVm::with_defaults()?.with_chain_context(cfg.chain_id, cfg.genesis_hash);
             let node = FortNode::with_archiver(cfg, provider, vm, archiver);
             let quorum_freshness_ms = if bft_produce_empty && bft_empty_block_interval_ms > 0 {
                 bft_empty_block_interval_ms
@@ -2229,11 +2609,13 @@ async fn async_main() -> Result<()> {
             let mut local_signal_vote: Option<fort_node::SignedReadinessVote> = None;
             if let Some(target_ver) = signal_upgrade {
                 if role_norm == "validator" || role_norm == "full" {
-                    let vote = fort_node::SignedReadinessVote::sign(
+                    let validator_signer = node.validator_signer();
+                    let vote = fort_node::SignedReadinessVote::sign_with_genesis_and_signer(
                         node.chain_id(),
+                        Some(node.genesis_hash()),
                         target_ver,
                         node.latest_height(),
-                        node.validator_key(),
+                        validator_signer.as_ref(),
                     )?;
                     let _ = node.record_readiness_vote(vote.clone());
                     for peer in &peers {
@@ -2261,10 +2643,35 @@ async fn async_main() -> Result<()> {
             let p2p_handle = if let Some(p_bind) = effective_p2p_bind {
                 let mut p_cfg = fort_node::P2pConfig::default_for_bind(p_bind);
                 p_cfg.advertise_addr = p2p_advertise.clone();
-                p_cfg.static_peers = p2p_static_list.clone();
+                let mut combined_static = p2p_static_list.clone();
+                for extra in p2p_extra_peers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !combined_static.iter().any(|existing| existing == extra) {
+                        combined_static.push(extra.to_string());
+                    }
+                }
+                p_cfg.static_peers = combined_static;
                 p_cfg.dns_seeds = p2p_seed_list.clone();
                 p_cfg.validator_allowlist = trusted_opt.clone();
-                p_cfg.allow_public_followers = true;
+                for raw_rpc_peer in p2p_trusted_rpc_peers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let addr = Address::parse(raw_rpc_peer).with_context(|| {
+                        format!("invalid --p2p-trusted-rpc-peers / FORT_TRUSTED_RPC_PEERS address '{raw_rpc_peer}'")
+                    })?;
+                    if !p_cfg.trusted_rpc_peers.contains(&addr) {
+                        p_cfg.trusted_rpc_peers.push(addr);
+                    }
+                }
+                // NETWORK-001: Default `allow_public_followers = false` on `--role validator` so
+                // untrusted internet peers cannot reach validator P2P decoders unless explicitly opted in.
+                p_cfg.allow_public_followers =
+                    p2p_allow_public_followers.unwrap_or(role_norm != "validator");
                 p_cfg.serve_history = serve_history;
                 p_cfg.max_per_ip = p2p_max_per_ip.clamp(1, 64);
                 p_cfg.max_follower_peers = p2p_max_follower_peers.clamp(1, 512);
@@ -2321,17 +2728,15 @@ async fn async_main() -> Result<()> {
             let faucet_kp_opt: Option<PqKeypair> = if role_norm == "observer" {
                 None
             } else {
-                match faucet_seed_hex {
-                    Some(h) if !h.trim().is_empty() => {
-                        Some(PqKeypair::from_seed(SigAlg::MlDsa65, &hex::decode(h.trim())?)?)
-                    }
-                    _ if enable_faucet
+                match faucet_seed_bytes {
+                    Some(ref seed) => Some(PqKeypair::from_seed(SigAlg::MlDsa65, seed)?),
+                    None if enable_faucet
                         && role_norm != "validator"
                         && !require_quorum_readiness =>
                     {
                         Some(PqKeypair::generate(SigAlg::MlDsa65)?)
                     }
-                    _ => None,
+                    None => None,
                 }
             };
 
@@ -2351,8 +2756,14 @@ async fn async_main() -> Result<()> {
                     include_bytes!("../../../contracts/TreasuryVesting.wasm");
                 const EMBEDDED_GRANTS_DAO_WASM: &[u8] =
                     include_bytes!("../../../contracts/FortitudeGrantsDAO.wasm");
-                let effective_vesting_ms = vesting_genesis_ms
-                    .unwrap_or(fort_state::treasury::DEFAULT_MARANAIA_VESTING_GENESIS_MS);
+                let effective_vesting_input = vesting_genesis_ms.or_else(|| {
+                    genesis_doc_opt
+                        .as_ref()
+                        .map(|d| d.vesting_genesis_ms)
+                        .filter(|&ms| ms > 0)
+                });
+                let effective_vesting_ms =
+                    resolve_effective_vesting_genesis_ms(chain_id, effective_vesting_input)?;
                 let authority_tag: [u8; 32] = match grants_dao_authority_tag
                     .as_deref()
                     .map(str::trim)
@@ -2434,7 +2845,8 @@ async fn async_main() -> Result<()> {
                             .as_slice()
                             .try_into()
                             .map_err(|_| anyhow!("faucet key must have a 32-byte seed"))?;
-                        Some(ShieldedWallet::from_master_seed(&seed32)?.payment_address())
+                        // PQ-010: Domain-separated faucet wallet derivation matching `fort-node/src/faucet.rs`.
+                        Some(fort_node::faucet::faucet_wallet_from_seed(&seed32)?.payment_address())
                     } else {
                         None
                     };
@@ -2481,7 +2893,8 @@ async fn async_main() -> Result<()> {
                     .as_slice()
                     .try_into()
                     .map_err(|_| anyhow!("faucet key must have a 32-byte seed"))?;
-                let faucet_shielded = ShieldedWallet::from_master_seed(&faucet_seed32)?;
+                // PQ-010: Domain-separated faucet wallet derivation matching `fort-node/src/faucet.rs`.
+                let faucet_shielded = fort_node::faucet::faucet_wallet_from_seed(&faucet_seed32)?;
                 let genesis_deploy_salt = sha3_256(b"fort:genesis:frc20:deploy:v040:");
                 let genesis_caller_salt = sha3_256(b"fort:genesis:frc20:caller:v040:");
                 let deploy_caller_tag =
@@ -2520,7 +2933,7 @@ async fn async_main() -> Result<()> {
                         let mut chosen = None;
                         for rec in notes.iter().rev() {
                             if let Some(n) =
-                                faucet_shielded.try_open_note(&rec.commitment, &rec.encrypted_note)
+                                open_note_compat(&faucet_shielded, chain_id, &rec.commitment, &rec.encrypted_note)
                             {
                                 let nf = faucet_shielded.nullifier_for(&n);
                                 if n.asset_id == NATIVE_FORT_ASSET_ID && n.value >= fee && !node.provider().has_nullifier(&nf)? {
@@ -2543,6 +2956,10 @@ async fn async_main() -> Result<()> {
                             b"genesis-bootstrap-change",
                         )?;
                         let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
+                        let ([out0, out1], [enc0, enc1], _) = randomize_shielded_outputs(
+                            (out_change, enc_change),
+                            (out_decoy, enc_decoy),
+                        )?;
                         let (dummy_sw, nf1) = faucet_shielded.dummy_spend()?;
                         let val_blinding = random_bytes::<32>()?;
                         let val_cm = compute_value_commitment(0, &val_blinding);
@@ -2551,17 +2968,17 @@ async fn async_main() -> Result<()> {
                         let body = TxBody {
                             chain_id: node.chain_id(),
                             gas_limit,
-                            gas_price: 100,
+                            gas_price: STANDARD_SHIELDED_GAS_PRICE,
                             read_set: vec![],
                             write_set: vec![],
                             kind: TxKind::Shielded(ShieldedTxBody {
                                 anchor_root,
                                 nullifiers: vec![nf0, nf1],
                                 output_commitments: vec![
-                                    out_change.commitment(),
-                                    out_decoy.commitment(),
+                                    out0.commitment(),
+                                    out1.commitment(),
                                 ],
-                                encrypted_notes: vec![enc_change, enc_decoy],
+                                encrypted_notes: vec![enc0, enc1],
                                 attached_value_commitment: val_cm,
                                 disclosed_value: None,
                                 has_mode_b_deposit: false,
@@ -2579,7 +2996,7 @@ async fn async_main() -> Result<()> {
                         let proof = StarkShieldedEngine::prove(
                             &faucet_shielded,
                             &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                            &[out_change, out_decoy],
+                            &[out0, out1],
                             0,
                             &val_blinding,
                             tag_salt,
@@ -3533,21 +3950,21 @@ async fn async_main() -> Result<()> {
                 Ok(payloads)
             };
 
-            let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-            let http_get_lat = |url: String| {
-                let c = client.clone();
-                async move {
-                    let t0 = std::time::Instant::now();
-                    let req = Request::builder()
-                        .method(Method::GET)
-                        .uri(url)
-                        .body(Full::new(Bytes::new()))?;
-                    let resp = c.request(req).await?;
-                    let status = resp.status();
-                    let _ = resp.into_body().collect().await?;
-                    anyhow::ensure!(status.is_success(), "HTTP {status}");
-                    Ok::<u64, anyhow::Error>(t0.elapsed().as_micros() as u64)
-                }
+            let allow_http = is_insecure_http_allowed();
+            let http_get_lat = move |url: String| async move {
+                let t0 = std::time::Instant::now();
+                let (status, _) = http_request_raw(
+                    Method::GET,
+                    &url,
+                    &[],
+                    Bytes::new(),
+                    Duration::from_secs(30),
+                    cli_http::CLI_HTTP_MAX_BODY_BYTES,
+                    allow_http,
+                )
+                .await?;
+                anyhow::ensure!((200..300).contains(&status), "HTTP {status}");
+                Ok::<u64, anyhow::Error>(t0.elapsed().as_micros() as u64)
             };
             let pct99 = |v: &mut Vec<u64>| -> u64 {
                 v.sort_unstable();
@@ -3562,7 +3979,6 @@ async fn async_main() -> Result<()> {
                 let audit_first = p_idx % 2 == 1;
                 let run_probe_arm = |with_post: bool| {
                     let peers = peers.clone();
-                    let c = client.clone();
                     let payloads = &payloads;
                     async move {
                         let t_all = std::time::Instant::now();
@@ -3575,17 +3991,19 @@ async fn async_main() -> Result<()> {
                                     let frames: Vec<_> = payloads.iter().skip(lane)
                                         .step_by(peers.len()).cloned().collect();
                                     let peer = peer.clone();
-                                    let c = c.clone();
                                     lanes.spawn(async move {
                                         for frame in frames {
-                                            let req = Request::builder()
-                                                .method(Method::POST)
-                                                .uri(format!("{peer}/sync/post-observe"))
-                                                .header("content-type", "application/octet-stream")
-                                                .body(Full::new(frame))?;
-                                            let resp = c.request(req).await?;
-                                            anyhow::ensure!(resp.status() == http::StatusCode::ACCEPTED, "observation rejected");
-                                            let body = resp.into_body().collect().await?.to_bytes();
+                                            let (status, body) = http_request_raw(
+                                                Method::POST,
+                                                &format!("{peer}/sync/post-observe"),
+                                                &[("content-type", "application/octet-stream")],
+                                                frame,
+                                                Duration::from_secs(30),
+                                                cli_http::CLI_HTTP_MAX_BODY_BYTES,
+                                                allow_http,
+                                            )
+                                            .await?;
+                                            anyhow::ensure!(status == http::StatusCode::ACCEPTED.as_u16(), "observation rejected");
                                             let value: Value = serde_json::from_slice(&body)?;
                                             anyhow::ensure!(value["outcome"] == "Accepted", "observation not verified");
                                         }
@@ -4213,146 +4631,46 @@ async fn async_main() -> Result<()> {
             batch_size,
             payout_hex,
             chain_id,
+            max_connections,
+            max_concurrent_folds,
+            min_fee,
+            rate_limit_rps,
+            auth_token,
         } => {
             if let Some(listen_addr) = listen {
-                let payout_vec = hex::decode(payout_hex.trim_start_matches("0x"))?;
-                let prover_payout: [u8; 32] = payout_vec
-                    .try_into()
-                    .map_err(|_| anyhow!("--payout-hex must be exactly 32 bytes (64 hex chars)"))?;
+                let prover_payout = parse_prover_payout(&payout_hex)?;
                 let shape = fort_node::prover_network::shape_for_batch_size(batch_size)?;
                 let target_urls: Vec<String> = targets
                     .split(',')
                     .map(|s| s.trim().trim_end_matches('/').to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                anyhow::ensure!(!target_urls.is_empty(), "--targets must specify at least one URL");
                 let genesis_hash = default_genesis_hash(chain_id);
-                // Warm up canonical circuit stages once on startup!
-                let _ = fort_crypto::canonical_koala_descriptor(chain_id as u32, shape)?;
-                let worker = Arc::new(fort_node::ProverWorker::new(fort_node::ProverWorkerConfig {
-                    chain_id,
-                    genesis_hash,
-                    shape,
-                    prover_payout,
-                }));
-                let buf: Arc<std::sync::Mutex<Vec<TxEnvelope>>> =
-                    Arc::new(std::sync::Mutex::new(Vec::with_capacity(batch_size as usize)));
-                let target_urls_arc = Arc::new(target_urls);
-                let submitted_batches = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-                tracing::info!(
-                    "Fortitude live ProverWorker daemon listening on {} (chain_id={}, batch_size={}, targets={})",
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4);
+                prover_daemon::run_prover_daemon(prover_daemon::ProverDaemonConfig {
                     listen_addr,
-                    chain_id,
-                    batch_size,
-                    target_urls_arc.len()
-                );
-                loop {
-                    let (stream, _) = listener.accept().await?;
-                    let io = hyper_util::rt::TokioIo::new(stream);
-                    let worker_c = worker.clone();
-                    let buf_c = buf.clone();
-                    let targets_c = target_urls_arc.clone();
-                    let sub_c = submitted_batches.clone();
-                    tokio::spawn(async move {
-                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                            let worker_c = worker_c.clone();
-                            let buf_c = buf_c.clone();
-                            let targets_c = targets_c.clone();
-                            let sub_c = sub_c.clone();
-                            async move {
-                                let path = req.uri().path().to_string();
-                                if req.method() == Method::GET && path == "/healthz" {
-                                    let q = buf_c.lock().unwrap().len();
-                                    let done = sub_c.load(std::sync::atomic::Ordering::Relaxed);
-                                    let body = serde_json::json!({
-                                        "status": "ok",
-                                        "queued_txs": q,
-                                        "batch_size": batch_size,
-                                        "batches_sealed": done,
-                                    });
-                                    return Ok::<_, std::convert::Infallible>(
-                                        hyper::Response::builder()
-                                            .status(hyper::StatusCode::OK)
-                                            .header("content-type", "application/json")
-                                            .body(Full::new(Bytes::from(body.to_string())))
-                                            .unwrap(),
-                                    );
-                                }
-                                if req.method() == Method::POST && path == "/submit-tx" {
-                                    let body_res = Limited::new(req.into_body(), 4 * 1024 * 1024).collect().await;
-                                    let Ok(collected) = body_res else {
-                                        return Ok(hyper::Response::builder()
-                                            .status(hyper::StatusCode::BAD_REQUEST)
-                                            .body(Full::new(Bytes::from_static(b"{\"error\":\"body too large\"}")))
-                                            .unwrap());
-                                    };
-                                    let raw = collected.to_bytes();
-                                    let env: TxEnvelope = match serde_json::from_slice(&raw) {
-                                        Ok(v) => v,
-                                        Err(_) => match postcard::from_bytes(&raw) {
-                                            Ok(v) => v,
-                                            Err(e) => {
-                                                return Ok(hyper::Response::builder()
-                                                    .status(hyper::StatusCode::BAD_REQUEST)
-                                                    .body(Full::new(Bytes::from(format!("{{\"error\":\"invalid tx: {e}\"}}"))))
-                                                    .unwrap());
-                                            }
-                                        },
-                                    };
-                                    let ready_batch = {
-                                        let mut g = buf_c.lock().unwrap();
-                                        g.push(env);
-                                        if g.len() >= batch_size as usize {
-                                            Some(g.drain(..batch_size as usize).collect::<Vec<_>>())
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    if let Some(envs) = ready_batch {
-                                        let w_fold = worker_c.clone();
-                                        let t_fold = targets_c.clone();
-                                        let s_fold = sub_c.clone();
-                                        tokio::spawn(async move {
-                                            let res = tokio::task::spawn_blocking(move || w_fold.seal_mempool_txs(&envs)).await;
-                                            if let Ok(Ok(sb)) = res {
-                                                if let Ok(wire) = postcard::to_allocvec(&sb) {
-                                                    let idx = s_fold.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
-                                                    for off in 0..t_fold.len() {
-                                                        let url = format!("{}/prover/submit-batch", t_fold[(idx + off) % t_fold.len()]);
-                                                        if http_post_binary(&url, wire.clone()).await.is_ok() {
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    }
-                                    return Ok(hyper::Response::builder()
-                                        .status(hyper::StatusCode::ACCEPTED)
-                                        .header("content-type", "application/json")
-                                        .body(Full::new(Bytes::from_static(b"{\"ok\":true,\"queued\":true}")))
-                                        .unwrap());
-                                }
-                                Ok(hyper::Response::builder()
-                                    .status(hyper::StatusCode::NOT_FOUND)
-                                    .body(Full::new(Bytes::from_static(b"{\"error\":\"not found\"}")))
-                                    .unwrap())
-                            }
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
+                    target_urls,
+                    worker_config: fort_node::ProverWorkerConfig {
+                        chain_id,
+                        genesis_hash,
+                        shape,
+                        prover_payout,
+                    },
+                    min_fee,
+                    max_connections,
+                    max_concurrent_folds,
+                    max_concurrent_verifies: workers.clamp(2, 16),
+                    rate_limit_rps,
+                    auth_token,
+                })
+                .await?;
             } else if let Some(block_path) = block_json {
                 let raw = std::fs::read(&block_path)
                     .with_context(|| format!("read block json {}", block_path.display()))?;
                 let block: fort_node::Block = serde_json::from_slice(&raw)?;
-                let payout_vec = hex::decode(payout_hex.trim_start_matches("0x"))?;
-                let prover_payout: [u8; 32] = payout_vec
-                    .try_into()
-                    .map_err(|_| anyhow!("--payout-hex must be exactly 32 bytes (64 hex chars)"))?;
+                let prover_payout = parse_prover_payout(&payout_hex)?;
                 let shielded_cnt = block
                     .txs
                     .iter()
@@ -4504,6 +4822,10 @@ async fn async_main() -> Result<()> {
                                 NATIVE_FORT_ASSET_ID,
                                 b"chg",
                             )?;
+                            let ([out0, out1], [enc0, enc1], _) = randomize_shielded_outputs(
+                                (out_recip, enc_recip),
+                                (out_change, enc_change),
+                            )?;
                             let (dummy_sw, nf1) = w.dummy_spend()?;
                             let nf = w.nullifier_for(&spend_note);
                             let val_blinding = random_bytes::<32>()?;
@@ -4513,17 +4835,17 @@ async fn async_main() -> Result<()> {
                             let body = TxBody {
                                 chain_id,
                                 gas_limit: 100_000,
-                                gas_price: 100,
+                                gas_price: STANDARD_SHIELDED_GAS_PRICE,
                                 read_set: vec![],
                                 write_set: vec![],
                                 kind: TxKind::Shielded(ShieldedTxBody {
                                     anchor_root,
                                     nullifiers: vec![nf, nf1],
                                     output_commitments: vec![
-                                        out_recip.commitment(),
-                                        out_change.commitment(),
+                                        out0.commitment(),
+                                        out1.commitment(),
                                     ],
-                                    encrypted_notes: vec![enc_recip, enc_change],
+                                    encrypted_notes: vec![enc0, enc1],
                                     attached_value_commitment: val_cm,
                                     disclosed_value: None,
                                     has_mode_b_deposit: false,
@@ -4539,7 +4861,7 @@ async fn async_main() -> Result<()> {
                             let proof = StarkShieldedEngine::prove(
                                 &w,
                                 &[SpendWitness::real(spend_note, mp), dummy_sw],
-                                &[out_recip, out_change],
+                                &[out0, out1],
                                 0,
                                 &val_blinding,
                                 Some(tag_salt),
@@ -4809,6 +5131,10 @@ async fn async_main() -> Result<()> {
             let genesis_hash = default_genesis_hash(chain_id);
             let mode_l = mode.to_ascii_lowercase();
 
+            // PRIVACY-001: Sync bulk notes once and compute Merkle paths strictly client-side (zero /note-path/ probes!).
+            let (local_tree, _) = sync_note_tree_bulk(&rpc).await?;
+            let anchor_root = local_tree.root();
+
             let mut results = Vec::with_capacity(count as usize);
             for offset in 0..count {
                 let idx = account_index.saturating_add(offset);
@@ -4820,18 +5146,12 @@ async fn async_main() -> Result<()> {
                 );
                 let w = ShieldedWallet::from_master_seed(&master_seed)?;
 
-                // Fetch Merkle path + anchor_root from target RPC
-                let path_val = http_get_json(&format!("{rpc}/note-path/{idx}")).await?;
-                let anchor_hex = path_val["note_root"]
-                    .as_str()
-                    .context("missing note_root in /note-path")?;
-                let anchor_root: [u8; 32] = hex::decode(anchor_hex)?
-                    .try_into()
-                    .map_err(|_| anyhow!("bad anchor_root len"))?;
-                let merkle_path: NoteMerklePath = serde_json::from_value(path_val["path"].clone())?;
+                let merkle_path = local_tree
+                    .merkle_path(idx as u64)
+                    .ok_or_else(|| anyhow!("missing local Merkle path for leaf {idx}"))?;
 
                 let mut gas_limit: u64 = 200_000;
-                let mut gas_price: u128 = 100;
+                let mut gas_price: u128 = STANDARD_SHIELDED_GAS_PRICE;
                 let mut fee: u128 = 50_000_000_000;
                 let mut send_amt: u128 = 1_000_000_000_000_000; // 0.001 FORT
                 let mut target_contract: Option<Address> = None;
@@ -4989,6 +5309,10 @@ async fn async_main() -> Result<()> {
                 } else {
                     EncryptedNote::seal_decoy()?
                 };
+                let ([out0, out1], [enc0, enc1], _) = randomize_shielded_outputs(
+                    (out_recip, enc_recip),
+                    (out_change, enc_change),
+                )?;
 
                 let (dummy_sw, nf1) = w.dummy_spend()?;
                 let nf = w.nullifier_for(&spend_note);
@@ -5018,8 +5342,8 @@ async fn async_main() -> Result<()> {
                     kind: TxKind::Shielded(ShieldedTxBody {
                         anchor_root,
                         nullifiers: vec![nf, nf1],
-                        output_commitments: vec![out_recip.commitment(), out_change.commitment()],
-                        encrypted_notes: vec![enc_recip, enc_change],
+                        output_commitments: vec![out0.commitment(), out1.commitment()],
+                        encrypted_notes: vec![enc0, enc1],
                         attached_value_commitment: val_cm,
                         disclosed_value: if force_attached_value { Some(attached_val) } else { None },
                         has_mode_b_deposit: false,
@@ -5035,7 +5359,7 @@ async fn async_main() -> Result<()> {
                 let mut proof = StarkShieldedEngine::prove(
                     &w,
                     &[SpendWitness::real(spend_note, merkle_path), dummy_sw],
-                    &[out_recip, out_change],
+                    &[out0, out1],
                     attached_val,
                     &val_blinding,
                     if target_contract.is_some() { None } else { Some(tag_salt) },
@@ -5114,39 +5438,18 @@ async fn async_main() -> Result<()> {
             };
             let q_cap = queue_capacity.max(16).max(pregen_count as usize + 16);
 
-            // Step 1: Fetch Merkle paths concurrently across healthy RPCs before proving
-            let mut path_items: Vec<(u32, [u8; 32], NoteMerklePath)> = Vec::with_capacity(count as usize);
+            // Step 1: Sync bulk notes once and compute all Merkle paths locally (ZERO /note-path/ probes, PRIVACY-001!)
+            let (local_tree, _) = sync_note_tree_bulk(&rpc_list[0]).await?;
+            let anchor_root = local_tree.root();
+            let mut path_items: Vec<(u32, [u8; 32], fort_crypto::NoteMerklePath)> =
+                Vec::with_capacity(count as usize);
             let mut proof_gen_failed: u64 = 0;
-            let mut fetch_futs = Vec::new();
-            let sem = Arc::new(tokio::sync::Semaphore::new(32));
             for offset in 0..count {
                 let idx = start_index.saturating_add(offset);
-                let rpcs_c = rpc_list.clone();
-                let sem_c = sem.clone();
-                fetch_futs.push(tokio::spawn(async move {
-                    let _permit = sem_c.acquire().await.ok()?;
-                    for attempt in 0..rpcs_c.len().min(3) {
-                        let rpc = &rpcs_c[(idx as usize + attempt) % rpcs_c.len()];
-                        if let Ok(val) = http_get_json(&format!("{rpc}/note-path/{idx}")).await {
-                            if let (Some(a_hex), Ok(mp)) = (
-                                val["note_root"].as_str(),
-                                serde_json::from_value::<NoteMerklePath>(val["path"].clone()),
-                            ) {
-                                if let Ok(raw) = hex::decode(a_hex) {
-                                    if let Ok(anchor) = <[u8; 32]>::try_from(raw) {
-                                        return Some((idx, anchor, mp));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    None
-                }));
-            }
-            for f in fetch_futs {
-                match f.await {
-                    Ok(Some(item)) => path_items.push(item),
-                    _ => proof_gen_failed += 1,
+                if let Some(mp) = local_tree.merkle_path(idx as u64) {
+                    path_items.push((idx, anchor_root, mp));
+                } else {
+                    proof_gen_failed += 1;
                 }
             }
 
@@ -5208,6 +5511,10 @@ async fn async_main() -> Result<()> {
                                 NATIVE_FORT_ASSET_ID,
                                 b"chg",
                             )?;
+                            let ([out0, out1], [enc0, enc1], _) = randomize_shielded_outputs(
+                                (out_recip, enc_recip),
+                                (out_change, enc_change),
+                            )?;
                             let (dummy_sw, nf1) = w.dummy_spend()?;
                             let nf = w.nullifier_for(&spend_note);
                             let val_blinding = random_bytes::<32>()?;
@@ -5217,17 +5524,17 @@ async fn async_main() -> Result<()> {
                             let body = TxBody {
                                 chain_id,
                                 gas_limit: 200_000,
-                                gas_price: 100,
+                                gas_price: STANDARD_SHIELDED_GAS_PRICE,
                                 read_set: vec![],
                                 write_set: vec![],
                                 kind: TxKind::Shielded(ShieldedTxBody {
                                     anchor_root,
                                     nullifiers: vec![nf, nf1],
                                     output_commitments: vec![
-                                        out_recip.commitment(),
-                                        out_change.commitment(),
+                                        out0.commitment(),
+                                        out1.commitment(),
                                     ],
-                                    encrypted_notes: vec![enc_recip, enc_change],
+                                    encrypted_notes: vec![enc0, enc1],
                                     attached_value_commitment: val_cm,
                                     disclosed_value: None,
                                     has_mode_b_deposit: false,
@@ -5243,7 +5550,7 @@ async fn async_main() -> Result<()> {
                             let proof = StarkShieldedEngine::prove(
                                 &w,
                                 &[SpendWitness::real(spend_note, merkle_path.clone()), dummy_sw],
-                                &[out_recip, out_change],
+                                &[out0, out1],
                                 0,
                                 &val_blinding,
                                 Some(tag_salt),
@@ -5475,27 +5782,48 @@ async fn async_main() -> Result<()> {
                 }))?
             );
         }
-        Commands::VerifyCert { rpc, height } => {
+        Commands::VerifyCert {
+            rpc,
+            height,
+            chain_id,
+            genesis_hash,
+            trusted_validators,
+            min_quorum,
+            allow_unpinned,
+        } => {
             let rpc = rpc.trim_end_matches('/');
             let status = http_get_json(&format!("{rpc}/status")).await?;
-            let chain_id = status["chain_id"]
+            let rpc_chain_id = status["chain_id"]
                 .as_u64()
                 .ok_or_else(|| anyhow!("missing chain_id in /status"))?;
             let genesis_hex = status["genesis_hash"]
                 .as_str()
                 .ok_or_else(|| anyhow!("missing genesis_hash in /status"))?;
-            let genesis_hash: [u8; 32] = hex::decode(genesis_hex)?
+            let rpc_genesis_hash: [u8; 32] = hex::decode(genesis_hex.trim_start_matches("0x"))?
                 .try_into()
                 .map_err(|_| anyhow!("bad genesis_hash len"))?;
-            let comm_val = http_get_json(&format!("{rpc}/committee")).await?;
-            let mut weights_by_val = std::collections::HashMap::<Address, u64>::new();
-            let mut total_weight: u128 = 0;
+
+            // NETWORK-011: Resolve pinned validator roster & genesis hash (FAILS CLOSED if unpinned!).
+            let pins = resolve_verify_cert_pins(
+                chain_id,
+                genesis_hash.as_deref(),
+                trusted_validators.as_deref(),
+                min_quorum,
+                rpc_chain_id,
+                rpc_genesis_hash,
+                allow_unpinned,
+            )?;
+
+            let comm_val = http_get_json(&format!("{rpc}/committee"))
+                .await
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let mut rpc_weights = std::collections::HashMap::<Address, u64>::new();
             if let Some(seats) = comm_val["seats"].as_array() {
                 for s in seats {
                     if let (Some(addr_s), Some(w)) = (s["validator"].as_str(), s["weight"].as_u64()) {
-                        let a = Address::from_bech32m(addr_s)?;
-                        weights_by_val.insert(a, w);
-                        total_weight = total_weight.saturating_add(u128::from(w));
+                        if let Ok(a) = Address::from_bech32m(addr_s) {
+                            rpc_weights.insert(a, w);
+                        }
                     }
                 }
             }
@@ -5508,29 +5836,16 @@ async fn async_main() -> Result<()> {
             let cert: FinalityCertificate = serde_json::from_value(
                 cert_val.get("certificate").cloned().unwrap_or(cert_val),
             )?;
-            let trusted: Vec<Address> = weights_by_val.keys().copied().collect();
-            let quorum_needed = if total_weight == 0 {
-                1usize
-            } else {
-                ((total_weight * 2) / 3 + 1) as usize
-            };
-            let crypto_ok = cert.verify(chain_id, genesis_hash, Some(&trusted), 1);
-            let mut signed_weight: u128 = 0;
-            let mut seen = std::collections::HashSet::new();
-            for att in &cert.attestations {
-                if seen.insert(att.validator) {
-                    if let Some(&w) = weights_by_val.get(&att.validator) {
-                        signed_weight = signed_weight.saturating_add(u128::from(w));
-                    }
-                }
-            }
-            let weighted_ok =
-                fort_node::committee::has_weighted_supermajority(signed_weight, total_weight);
+            let (crypto_ok, weighted_ok, signed_weight, total_weight, quorum_needed) =
+                verify_certificate_against_pins(&cert, &pins, &rpc_weights);
             let ok = crypto_ok && weighted_ok;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": ok,
+                    "pin_source": pins.source,
+                    "pinned_validators_count": pins.trusted_validators.len(),
+                    "pinned_min_quorum": pins.min_quorum,
                     "crypto_verified": crypto_ok,
                     "weighted_supermajority": weighted_ok,
                     "height": cert.height,
@@ -5571,7 +5886,8 @@ async fn async_main() -> Result<()> {
                     )
                 })?;
             let raw = std::fs::read(&contract)?;
-            let vm = FortVm::with_v13_defaults()?;
+            let vm = FortVm::with_v13_defaults()?
+                .with_chain_context(chain_id, default_genesis_hash(chain_id));
             let prepared = vm.prepare_contract(&raw)?;
             let res = fortscan::publish_verified_contract(fortscan::PublishParams {
                 fortscan_url: &fortscan_url,
@@ -5591,7 +5907,8 @@ async fn async_main() -> Result<()> {
                 init_args_hex: init_args_hex.as_deref(),
                 deploy_height: None,
                 deploy_tx: None,
-            })?;
+            })
+            .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Fortscan {
@@ -5606,7 +5923,8 @@ async fn async_main() -> Result<()> {
                     api_key.as_deref(),
                     "fortscan_status",
                     serde_json::json!({ "chain_id": chain_id }),
-                )?,
+                )
+                .await?,
                 FortscanCliAction::Contracts { category, limit } => fortscan::call_mcp_tool(
                     &url,
                     api_key.as_deref(),
@@ -5616,13 +5934,15 @@ async fn async_main() -> Result<()> {
                         "category": category,
                         "limit": limit
                     }),
-                )?,
+                )
+                .await?,
                 FortscanCliAction::Contract { address } => fortscan::call_mcp_tool(
                     &url,
                     api_key.as_deref(),
                     "fortscan_get_contract",
                     serde_json::json!({ "chain_id": chain_id, "address": address }),
-                )?,
+                )
+                .await?,
                 FortscanCliAction::Source { address, abi_only } => fortscan::call_mcp_tool(
                     &url,
                     api_key.as_deref(),
@@ -5632,19 +5952,21 @@ async fn async_main() -> Result<()> {
                         "address": address,
                         "include_files": !abi_only
                     }),
-                )?,
+                )
+                .await?,
                 FortscanCliAction::Search { query } => fortscan::call_mcp_tool(
                     &url,
                     api_key.as_deref(),
                     "fortscan_search",
                     serde_json::json!({ "chain_id": chain_id, "query": query }),
-                )?,
+                )
+                .await?,
                 FortscanCliAction::Mcp { tool, args } => {
                     let parsed: serde_json::Value = serde_json::from_str(&args)?;
                     if !parsed.is_object() {
                         return Err(anyhow!("--args must be a JSON object"));
                     }
-                    fortscan::call_mcp_tool(&url, api_key.as_deref(), &tool, parsed)?
+                    fortscan::call_mcp_tool(&url, api_key.as_deref(), &tool, parsed).await?
                 }
             };
             println!("{}", serde_json::to_string_pretty(&res)?);
@@ -5938,5 +6260,319 @@ mod tests {
         assert_eq!(sim["eras"].as_array().unwrap().len(), 5);
         let ending: u128 = sim["ending_emitted_units"].as_str().unwrap().parse().unwrap();
         assert!(ending > 0 && ending <= fort_node::economics::REWARDS_POOL_CAP);
+    }
+
+    #[test]
+    fn network011_verify_cert_fails_closed_unpinned_and_rejects_self_signed_rogue_committee() {
+        let gh_unknown = default_genesis_hash(99999);
+        // 1. Unknown chain without explicit --trusted-validators + --genesis-hash MUST fail closed!
+        assert!(resolve_verify_cert_pins(None, None, None, None, 99999, gh_unknown, false).is_err());
+
+        // 2. Built-in Chain 4314 pin rejects a forged genesis hash from a malicious RPC!
+        assert!(
+            resolve_verify_cert_pins(None, None, None, None, 4314, [0xEE; 32], false).is_err()
+        );
+        let built_in = resolve_verify_cert_pins(
+            None,
+            None,
+            None,
+            None,
+            4314,
+            default_genesis_hash(4314),
+            false,
+        )
+        .unwrap();
+        assert_eq!(built_in.trusted_validators.len(), 4);
+        assert_eq!(built_in.min_quorum, 3);
+
+        // 3. Explicit pin rejects a rogue self-signed certificate even when the malicious RPC's
+        //    /committee response lists the attacker as weight 100!
+        let v1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let v2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let v3 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let v4 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let rogue = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let roster_csv = [v1.address(), v2.address(), v3.address(), v4.address()]
+            .iter()
+            .map(|a| a.to_bech32m())
+            .collect::<Vec<_>>()
+            .join(",");
+        let gh_hex = hex::encode(gh_unknown);
+        let pins = resolve_verify_cert_pins(
+            Some(99999),
+            Some(&gh_hex),
+            Some(&roster_csv),
+            None,
+            99999,
+            gh_unknown,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pins.min_quorum, 3);
+
+        let roots = fort_state::StateRoots::default();
+        let mk_ckpt = |kp: &PqKeypair| {
+            fort_node::StateCheckpoint {
+                chain_id: 99999,
+                genesis_hash: gh_unknown,
+                protocol_version: 14,
+                height: 42,
+                timestamp_ms: 1_700_000_000_000,
+                block_hash: [0xAB; 32],
+                roots,
+                manifest_hash: [0xCD; 32],
+                validator: kp.address(),
+                sig_alg: SigAlg::MlDsa65,
+                pubkey: kp.pubkey.clone(),
+                signature: Vec::new(),
+            }
+            .sign(kp)
+            .unwrap()
+        };
+
+        let rogue_cert = FinalityCertificate {
+            chain_id: 99999,
+            genesis_hash: gh_unknown,
+            height: 42,
+            block_hash: [0xAB; 32],
+            roots,
+            manifest_hash: [0xCD; 32],
+            attestations: vec![mk_ckpt(&rogue)],
+        };
+        let mut rogue_rpc_weights = std::collections::HashMap::new();
+        rogue_rpc_weights.insert(rogue.address(), 100);
+        let (crypto_ok, weighted_ok, _, _, _) =
+            verify_certificate_against_pins(&rogue_cert, &pins, &rogue_rpc_weights);
+        assert!(
+            !(crypto_ok && weighted_ok),
+            "NETWORK-011: rogue self-signed cert MUST fail against pinned roster"
+        );
+
+        // 4. Genuine 3-of-4 certificate from pinned roster passes!
+        let honest_cert = FinalityCertificate {
+            chain_id: 99999,
+            genesis_hash: gh_unknown,
+            height: 42,
+            block_hash: [0xAB; 32],
+            roots,
+            manifest_hash: [0xCD; 32],
+            attestations: vec![mk_ckpt(&v1), mk_ckpt(&v2), mk_ckpt(&v3)],
+        };
+        let (crypto_ok2, weighted_ok2, signed_w, total_w, _) =
+            verify_certificate_against_pins(&honest_cert, &pins, &std::collections::HashMap::new());
+        assert!(crypto_ok2 && weighted_ok2);
+        assert_eq!(signed_w, 3);
+        assert_eq!(total_w, 4);
+
+        // 5. NETWORK-011: Forged signature on a pinned validator attestation MUST NOT accrue signed_weight!
+        let mut forged_att = mk_ckpt(&v1);
+        forged_att.signature[0] ^= 0xFF;
+        let forged_cert = FinalityCertificate {
+            chain_id: 99999,
+            genesis_hash: gh_unknown,
+            height: 42,
+            block_hash: [0xAB; 32],
+            roots,
+            manifest_hash: [0xCD; 32],
+            attestations: vec![forged_att],
+        };
+        let (f_crypto, f_weighted, f_signed_w, _, _) =
+            verify_certificate_against_pins(&forged_cert, &pins, &std::collections::HashMap::new());
+        assert!(!f_crypto && !f_weighted);
+        assert_eq!(
+            f_signed_w, 0,
+            "NETWORK-011: unverified attestation MUST contribute 0 signed_weight"
+        );
+
+        // 6. NETWORK-011: Untrusted RPC weight inflation (v1: 1000) MUST be ignored for pinned rosters!
+        let single_honest = FinalityCertificate {
+            chain_id: 99999,
+            genesis_hash: gh_unknown,
+            height: 42,
+            block_hash: [0xAB; 32],
+            roots,
+            manifest_hash: [0xCD; 32],
+            attestations: vec![mk_ckpt(&v1)],
+        };
+        let mut inflated_rpc_weights = std::collections::HashMap::new();
+        inflated_rpc_weights.insert(v1.address(), 1000);
+        let (i_crypto, i_weighted, i_signed_w, i_total_w, _) =
+            verify_certificate_against_pins(&single_honest, &pins, &inflated_rpc_weights);
+        assert!(!i_crypto && !i_weighted);
+        assert_eq!(i_signed_w, 1);
+        assert_eq!(i_total_w, 4);
+    }
+
+    #[test]
+    fn monetary006_mainnet_4134_requires_explicit_vesting_genesis_ms() {
+        // Mainnet 4134 MUST fail closed if no explicit --vesting-genesis-ms / FORT_VESTING_GENESIS_MS is provided!
+        let err = resolve_effective_vesting_genesis_ms(fort_node::MAINNET_CHAIN_ID, None)
+            .expect_err("MONETARY-006: Mainnet 4134 without explicit vesting_genesis_ms must fail closed");
+        assert!(err.to_string().contains("MONETARY-006"));
+        // Zero timestamp also rejected.
+        assert!(resolve_effective_vesting_genesis_ms(fort_node::MAINNET_CHAIN_ID, Some(0)).is_err());
+        // Explicit Mainnet timestamp succeeds.
+        assert_eq!(
+            resolve_effective_vesting_genesis_ms(fort_node::MAINNET_CHAIN_ID, Some(1_800_000_000_000))
+                .unwrap(),
+            1_800_000_000_000
+        );
+        // Maranaia 4314 uses its canonical default when omitted.
+        assert_eq!(
+            resolve_effective_vesting_genesis_ms(fort_state::treasury::MARANAIA_CHAIN_ID, None)
+                .unwrap(),
+            fort_state::treasury::DEFAULT_MARANAIA_VESTING_GENESIS_MS
+        );
+    }
+
+    #[test]
+    fn consensus008_rejects_seals_tier_override_on_canonical_4134_and_4314() {
+        // Canonical Mainnet (4134) & Maranaia (4314) MUST reject FORT_PROTOCOL_V14_SEALS_TIER env override!
+        assert!(
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, true, false, Some("64"))
+                .unwrap_err()
+                .to_string()
+                .contains("CONSENSUS-008")
+        );
+        assert!(
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, true, false, Some("16"))
+                .unwrap_err()
+                .to_string()
+                .contains("CONSENSUS-008")
+        );
+        // Without override, canonical chains resolve cleanly.
+        assert!(
+            resolve_protocol_schedule(fort_node::MAINNET_CHAIN_ID, true, true, false, None).is_ok()
+        );
+        assert!(
+            resolve_protocol_schedule(fort_state::treasury::MARANAIA_CHAIN_ID, true, true, false, None)
+                .is_ok()
+        );
+        // Non-canonical dev/chaos chain 431404 MAY pass the flag cleanly (clamped by protocol params).
+        let dev_sched =
+            resolve_protocol_schedule(431404, true, true, false, Some("64")).unwrap();
+        assert_eq!(dev_sched.base.protocol_version, 14);
+        assert!(dev_sched.base.effective_max_batch_seals() >= 1);
+    }
+
+    #[test]
+    fn pq009_cli_defaults_to_v1_outbound_and_accepts_both_v2_and_v1_inbound() {
+        // Clap's full `Cli` parser frame can exceed Rust's 2 MiB default test-thread stack in debug builds.
+        let note_v2 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let parsed = Cli::try_parse_from([
+                    "fort",
+                    "shielded-send",
+                    "--wallet",
+                    "/tmp/w.json",
+                    "--to-address",
+                    "forts2:dummy",
+                    "--leaf-index",
+                    "0",
+                    "--amount",
+                    "1000",
+                ])
+                .unwrap();
+                let Commands::ShieldedSend { note_v2, .. } = parsed.command else {
+                    panic!("expected ShieldedSend");
+                };
+                note_v2
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            !note_v2,
+            "PQ-009: outbound CLI sends MUST default to v1 (note_v2=false) for libfortitude/Honeypot wallet compatibility"
+        );
+
+        let recip = ShieldedWallet::generate().unwrap();
+        let forts2 = recip.payment_address().to_forts2().unwrap();
+        // Default outbound (use_v2=false) MUST be openable by legacy v1-only ShieldedWallet::try_open_note!
+        let (n_default, e_default) =
+            seal_recipient_input(&forts2, 4314, 55_000, NATIVE_FORT_ASSET_ID, b"compat", false)
+                .unwrap();
+        assert_eq!(
+            recip.try_open_note(&n_default.commitment(), &e_default),
+            Some(n_default.clone())
+        );
+        assert_eq!(
+            open_note_compat(&recip, 4314, &n_default.commitment(), &e_default),
+            Some(n_default)
+        );
+        // Explicit --note-v2 (use_v2=true) opens via open_note_compat on matching chain_id!
+        let (n_v2, e_v2) =
+            seal_recipient_input(&forts2, 4314, 77_000, NATIVE_FORT_ASSET_ID, b"v2", true)
+                .unwrap();
+        assert_eq!(
+            open_note_compat(&recip, 4314, &n_v2.commitment(), &e_v2),
+            Some(n_v2)
+        );
+    }
+
+    #[test]
+    fn consensus006_genesis_file_derives_canonical_hash_and_rejects_chain_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "fort-genesis-doc-test-{}",
+            hex::encode(random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let doc1 = fort_node::types::GenesisDocument {
+            chain_id: 4314,
+            genesis_nonce: [0x11; 32],
+            initial_validators: vec![kp.address()],
+            initial_protocol_version: 14,
+            vesting_genesis_ms: 1_776_729_600_000,
+            allocations_root: [0x22; 32],
+        };
+        let mut doc2 = doc1.clone();
+        doc2.genesis_nonce = [0x99; 32];
+        let p1 = dir.join("genesis1.json");
+        let p2 = dir.join("genesis2.json");
+        std::fs::write(&p1, serde_json::to_string_pretty(&doc1).unwrap()).unwrap();
+        std::fs::write(&p2, serde_json::to_string_pretty(&doc2).unwrap()).unwrap();
+
+        let (h_default, none_doc) = resolve_node_genesis_hash(4314, None).unwrap();
+        assert_eq!(h_default, default_genesis_hash(4314));
+        assert!(none_doc.is_none());
+
+        let (h1, loaded1) = resolve_node_genesis_hash(4314, Some(&p1)).unwrap();
+        let (h2, _) = resolve_node_genesis_hash(4314, Some(&p2)).unwrap();
+        assert_eq!(h1, doc1.canonical_hash());
+        assert_eq!(h2, doc2.canonical_hash());
+        assert_ne!(h1, h2, "CONSENSUS-006: custom genesis_nonce MUST change genesis_hash");
+        assert_ne!(h1, h_default);
+        assert_eq!(loaded1.unwrap().initial_validators, vec![kp.address()]);
+
+        // Chain ID mismatch MUST fail closed.
+        assert!(resolve_node_genesis_hash(4134, Some(&p1)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pq010_proposer_shielded_wallet_uses_domain_separated_kdf() {
+        let seed = [0x44u8; 32];
+        let proposer_v2 = derive_proposer_shielded_wallet(&seed, false).unwrap();
+        let proposer_legacy = derive_proposer_shielded_wallet(&seed, true).unwrap();
+        let faucet_v2 = fort_node::faucet::faucet_wallet_from_seed(&seed).unwrap();
+        assert_ne!(proposer_v2.spend_key, proposer_legacy.spend_key);
+        assert_ne!(proposer_v2.spend_key, faucet_v2.spend_key);
+        assert_eq!(
+            proposer_legacy.spend_key,
+            ShieldedWallet::from_master_seed(&seed).unwrap().spend_key
+        );
+    }
+
+    #[test]
+    fn storage012_late_bound_history_tier_binds_provider_for_compact_blocks() {
+        use fort_state::provider::HistoryTier;
+        let tier = LateBoundHistoryTier::new(4314, None).unwrap();
+        assert_eq!(tier.id(), "packed-v1/4314");
+        let mem: Arc<dyn StateProvider> = Arc::new(MemoryStateProvider::new());
+        tier.bind_provider(mem).unwrap();
+        assert!(tier.bound.get().is_some());
     }
 }

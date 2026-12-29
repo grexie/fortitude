@@ -61,7 +61,8 @@ async fn frc20_adds_a_holder_beyond_the_code_and_value_size_limits() {
         .storage
         .insert((contract, b"m:supply".to_vec()), Some(word(2 * n).to_vec()));
     db.commit_batch(batch).unwrap();
-    let transfer = |from: u64, to: u64, db: Arc<SqliteStateProvider>| {
+    let event_key = |idx: u64| [b"e:".as_slice(), &idx.to_le_bytes()].concat();
+    let transfer = |step: u64, from: u64, to: u64, db: Arc<SqliteStateProvider>| {
         let ctx = ChainCallContext {
             block_height: 1,
             block_timestamp: 1,
@@ -70,6 +71,7 @@ async fn frc20_adds_a_holder_beyond_the_code_and_value_size_limits() {
             contract_address: contract,
             attached_value_commitment: [0; 32],
             disclosed_value: None,
+            has_mode_b_deposit: false,
         };
         let mut data = fip4_selector("transfer(tag32,uint256)").to_vec();
         data.extend_from_slice(&word(to));
@@ -82,18 +84,25 @@ async fn frc20_adds_a_holder_beyond_the_code_and_value_size_limits() {
             100_000,
             StateSnapshot::from_provider(db),
             AccessScope::Restricted {
-                reads: Default::default(),
-                writes: [balance_key(from), balance_key(to)].into_iter().collect(),
+                reads: [b"m:init".to_vec()].into_iter().collect(),
+                writes: [
+                    balance_key(from),
+                    balance_key(to),
+                    b"e:len".to_vec(),
+                    event_key(step),
+                ]
+                .into_iter()
+                .collect(),
                 delegate_targets: Default::default(),
             },
             0,
         )
     };
-    for (from, to) in [(n, n + 1), (1, n + 1), (n + 1, n)] {
-        let result = transfer(from, to, db.clone()).await.unwrap();
+    for (step, (from, to)) in [(n, n + 1), (1, n + 1), (n + 1, n)].into_iter().enumerate() {
+        let result = transfer(step as u64, from, to, db.clone()).await.unwrap();
         assert_eq!(result.status, VmStatus::Success(vec![1]));
         let updates = result.write_batch.unwrap();
-        assert_eq!(updates.storage.len(), 2);
+        assert_eq!(updates.storage.len(), 4);
         let now = std::time::Instant::now();
         db.commit_batch(updates).unwrap();
         println!(

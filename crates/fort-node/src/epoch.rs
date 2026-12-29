@@ -25,13 +25,43 @@ use crate::porep::derive_provider_id;
 use crate::post_pipeline::{verify_fip107_response_bytes, PostAuditOutcome};
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{
-    compute_note_commitment, sha3_256, Address, EncryptedNote, ShieldedPaymentAddress,
-    NATIVE_FORT_ASSET_ID,
+    seal_spendable_forts2_reward_note, sha3_256, Address, EncryptedNote, ShieldedPaymentAddress,
 };
 use fort_state::{NoteCommitmentTree, StateProvider, StateWriteBatch};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// Derives the canonical `FIP-107` PoSt challenge seed from the finalized epoch beacon, epoch,
+/// cohort, and sector `pc_id` (`MONETARY-003`).
+pub fn derive_post_challenge_seed(
+    beacon_value: &[u8; 32],
+    epoch: u64,
+    cohort: u32,
+    pc_id: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(112);
+    buf.extend_from_slice(b"fort:post:seed:v2:");
+    buf.extend_from_slice(beacon_value);
+    buf.extend_from_slice(&epoch.to_le_bytes());
+    buf.extend_from_slice(&cohort.to_le_bytes());
+    buf.extend_from_slice(pc_id);
+    sha3_256(&buf)
+}
+
+/// Verified per-pillar work weights supplied to `EpochEngine::stage_settle_epoch` (`MONETARY-002`, `PRIVACY-002`).
+/// Zero-work identities receive strictly `0` rewards across all 5 pillars.
+#[derive(Debug, Clone, Default)]
+pub struct EpochWorkWeights {
+    /// Confirmed + PoR-verified Archive Capacity shards per `provider_id`.
+    pub archive_shards_by_provider: BTreeMap<[u8; 32], u64>,
+    /// Verified BFT CommitQC seat-weight attestations per `provider_id`.
+    pub bft_weight_by_provider: BTreeMap<[u8; 32], u128>,
+    /// Verified passed `FIP-113` PoR audits per `provider_id`.
+    pub por_audits_by_provider: BTreeMap<[u8; 32], u64>,
+    /// Registered `forts2:` payout addresses for `ProofNetwork` `prover_payout` commitments (`PRIVACY-002`).
+    pub prover_payout_addresses: BTreeMap<[u8; 32], String>,
+}
 
 /// Durable state namespace for V13 epoch consensus, PoSt tracking, and reward maturity ledger.
 pub fn epoch_registry_address() -> Address {
@@ -295,7 +325,7 @@ impl EpochEngine {
         Ok(serde_json::from_slice(&raw)?)
     }
 
-    fn save_state(&self, st: &EpochConsensusState) -> Result<()> {
+    fn build_state_batch(&self, st: &EpochConsensusState) -> Result<StateWriteBatch> {
         let mut batch = StateWriteBatch::default();
         let mut bin = Vec::with_capacity(EPOCH_REG_BIN_MAGIC.len() + 256);
         bin.extend_from_slice(EPOCH_REG_BIN_MAGIC);
@@ -305,8 +335,80 @@ impl EpochEngine {
             (self.reg_addr, b"root".to_vec()),
             Some(st.storage_root().to_vec()),
         );
+        Ok(batch)
+    }
+
+    fn save_state(&self, st: &EpochConsensusState) -> Result<()> {
+        let batch = self.build_state_batch(st)?;
         self.provider.commit_batch(batch)?;
         Ok(())
+    }
+
+    fn bft_att_key(epoch: u64) -> Vec<u8> {
+        let mut k = Vec::with_capacity(12 + 8);
+        k.extend_from_slice(b"bft_weights:");
+        k.extend_from_slice(&epoch.to_le_bytes());
+        k
+    }
+
+    /// Stages per-block verified BFT CommitQC seat weights for `epoch` (`MONETARY-002`).
+    pub fn stage_record_bft_attestation_weights(
+        &self,
+        epoch: u64,
+        signer_weights: &[(Address, u128)],
+    ) -> Result<StateWriteBatch> {
+        let st = self.load_state()?;
+        let mut weights: BTreeMap<String, u128> = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::bft_att_key(epoch))?
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        for (addr, w) in signer_weights {
+            if *w == 0 {
+                continue;
+            }
+            if let Some(prov) = st
+                .providers
+                .values()
+                .find(|p| p.address == *addr && !p.equivocated)
+            {
+                let pid_hex = hex::encode(prov.provider_id);
+                let cur = weights.get(&pid_hex).copied().unwrap_or(0);
+                weights.insert(pid_hex, cur.saturating_add(*w));
+                changed = true;
+            }
+        }
+        let mut batch = StateWriteBatch::default();
+        if changed {
+            batch.storage.insert(
+                (self.reg_addr, Self::bft_att_key(epoch)),
+                Some(serde_json::to_vec(&weights)?),
+            );
+        }
+        Ok(batch)
+    }
+
+    /// Loads accumulated BFT CommitQC attestation weights per `provider_id` for `epoch` (`MONETARY-002`).
+    pub fn bft_attestation_weights_for_epoch(&self, epoch: u64) -> Result<BTreeMap<[u8; 32], u128>> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::bft_att_key(epoch))?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let map: BTreeMap<String, u128> = serde_json::from_slice(&raw)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in map {
+            if let Ok(bytes) = hex::decode(&k) {
+                if let Ok(pid) = <[u8; 32]>::try_from(bytes) {
+                    if v > 0 {
+                        out.insert(pid, v);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn storage_root(&self) -> Result<[u8; 32]> {
@@ -319,14 +421,14 @@ impl EpochEngine {
         Ok(self.load_state()?.storage_root())
     }
 
-    /// Registers a validator / storage provider with its ML-DSA-65 pubkey, operator ID, and shielded reward address.
-    pub fn register_provider(
+    /// Stages provider registration into a `StateWriteBatch` (`MONETARY-001`).
+    pub fn stage_register_provider(
         &self,
         address: Address,
         operator_id: [u8; 32],
         pubkey: Vec<u8>,
         reward_payment_address: Vec<u8>,
-    ) -> Result<[u8; 32]> {
+    ) -> Result<([u8; 32], StateWriteBatch)> {
         ensure!(
             pubkey.len() == 1952,
             "FIP-106/109 requires canonical 1,952-byte ML-DSA-65 pubkey"
@@ -356,19 +458,33 @@ impl EpochEngine {
                 retrieval_fault_strikes: prev_strikes,
             },
         );
-        self.save_state(&st)?;
-        Ok(provider_id)
+        let batch = self.build_state_batch(&st)?;
+        Ok((provider_id, batch))
     }
 
-    /// Activates an admitted `FIP-106` sector in the deterministic PoSt consensus schedule.
-    pub fn activate_sector(
+    /// Registers a validator / storage provider with its ML-DSA-65 pubkey, operator ID, and shielded reward address.
+    pub fn register_provider(
+        &self,
+        address: Address,
+        operator_id: [u8; 32],
+        pubkey: Vec<u8>,
+        reward_payment_address: Vec<u8>,
+    ) -> Result<[u8; 32]> {
+        let (pid, batch) =
+            self.stage_register_provider(address, operator_id, pubkey, reward_payment_address)?;
+        self.provider.commit_batch(batch)?;
+        Ok(pid)
+    }
+
+    /// Stages sector activation into a `StateWriteBatch` (`MONETARY-001`).
+    pub fn stage_activate_sector(
         &self,
         pc_id: [u8; 32],
         provider_id: [u8; 32],
         comm_r: [u8; 32],
         kind: u8,
         epoch: u64,
-    ) -> Result<SectorPostRecord> {
+    ) -> Result<(SectorPostRecord, StateWriteBatch)> {
         let mut st = self.load_state()?;
         ensure!(
             st.providers.contains_key(&hex::encode(provider_id)),
@@ -387,19 +503,42 @@ impl EpochEngine {
             last_verified_post_epoch: Some(epoch),
         };
         st.sectors.insert(hex::encode(pc_id), rec.clone());
-        self.save_state(&st)?;
+        let batch = self.build_state_batch(&st)?;
+        Ok((rec, batch))
+    }
+
+    /// Activates an admitted `FIP-106` sector in the deterministic PoSt consensus schedule.
+    pub fn activate_sector(
+        &self,
+        pc_id: [u8; 32],
+        provider_id: [u8; 32],
+        comm_r: [u8; 32],
+        kind: u8,
+        epoch: u64,
+    ) -> Result<SectorPostRecord> {
+        let (rec, batch) = self.stage_activate_sector(pc_id, provider_id, comm_r, kind, epoch)?;
+        self.provider.commit_batch(batch)?;
         Ok(rec)
     }
 
-    /// Verifies and records a `FIP-107` `SubmitPoSt` response for `pc_id` in `epoch`.
-    pub fn submit_post(
+    /// Stages a verified `FIP-107` `SubmitPoSt` response into a `StateWriteBatch` (`MONETARY-003`).
+    ///
+    /// Parses the canonical 149-byte `FIP-107` header at exact byte offsets:
+    /// `version[0]==1`, `chain_id[1..9]`, `genesis_hash[9..41]`, `profile[41..73]`,
+    /// `pc_id[73..105]`, `epoch[105..113]`, `cohort[113..117]`, `seed[117..149]`,
+    /// and verifies `seed == derive_post_challenge_seed(&beacon, epoch, cohort, &pc_id)` when
+    /// `finalized_beacon` is supplied!
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_submit_post_verified(
         &self,
         pc_id: [u8; 32],
         epoch: u64,
         cohort: u32,
         response_bytes: &[u8],
         expected_region_indices: &[u32; 32],
-    ) -> Result<()> {
+        expected_genesis_hash: Option<[u8; 32]>,
+        finalized_beacon: Option<[u8; 32]>,
+    ) -> Result<StateWriteBatch> {
         let mut st = self.load_state()?;
         let pc_hex = hex::encode(pc_id);
         let Some(sec) = st.sectors.get(&pc_hex) else {
@@ -416,22 +555,59 @@ impl EpochEngine {
         let Some(prov) = st.providers.get(&hex::encode(sec.provider_id)) else {
             bail!("missing provider record for sector");
         };
-        // `[AUD-EPOCH-02]` Verify canonical FIP-107 response header fields (`chain_id`, `pc_id`, `epoch`, `cohort`)!
+        // MONETARY-003: Exact canonical 149-byte FIP-107 header parsing!
         ensure!(
-            response_bytes.len() >= 96,
-            "FIP-107 PoSt response too short to contain canonical header"
+            response_bytes.len() == crate::post_pipeline::FIP107_RESPONSE_BYTES,
+            "MONETARY-003: FIP-107 PoSt response length {} != {}",
+            response_bytes.len(),
+            crate::post_pipeline::FIP107_RESPONSE_BYTES
         );
-        let resp_chain_id = u64::from_le_bytes(response_bytes[16..24].try_into().unwrap());
+        ensure!(
+            response_bytes[0] == 0x01,
+            "MONETARY-003: unsupported FIP-107 PoSt header version {}",
+            response_bytes[0]
+        );
+        let resp_chain_id = u64::from_le_bytes(response_bytes[1..9].try_into().unwrap());
         ensure!(
             resp_chain_id == self.config.chain_id,
-            "FIP-107 PoSt response chain_id {resp_chain_id} != {}",
+            "MONETARY-003: FIP-107 PoSt response chain_id {resp_chain_id} != {}",
             self.config.chain_id
         );
-        let resp_pc_id = &response_bytes[56..88];
+        if let Some(exp_gen) = expected_genesis_hash {
+            ensure!(
+                response_bytes[9..41] == exp_gen,
+                "MONETARY-003: FIP-107 PoSt response genesis_hash mismatch"
+            );
+        }
+        // `MONETARY-003`: Verify canonical `profile [41..73]` matches registered `FTSEAL03` PoRep profile!
+        let resp_profile: [u8; 32] = response_bytes[41..73].try_into().unwrap();
+        let expected_profile = crate::porep::fip106_koala_sdr_seal_profile_v3();
         ensure!(
-            resp_pc_id == pc_id.as_slice(),
-            "FIP-107 PoSt response pc_id mismatch"
+            resp_profile == expected_profile,
+            "MONETARY-003: FIP-107 PoSt response profile mismatch (expected canonical FTSEAL03 profile)"
         );
+        ensure!(
+            response_bytes[73..105] == pc_id,
+            "MONETARY-003: FIP-107 PoSt response pc_id mismatch"
+        );
+        let resp_epoch = u64::from_le_bytes(response_bytes[105..113].try_into().unwrap());
+        ensure!(
+            resp_epoch == epoch,
+            "MONETARY-003: FIP-107 PoSt response epoch {resp_epoch} != {epoch}"
+        );
+        let resp_cohort = u32::from_le_bytes(response_bytes[113..117].try_into().unwrap());
+        ensure!(
+            resp_cohort == cohort,
+            "MONETARY-003: FIP-107 PoSt response cohort {resp_cohort} != {cohort}"
+        );
+        let resp_seed: [u8; 32] = response_bytes[117..149].try_into().unwrap();
+        if let Some(beacon_val) = finalized_beacon {
+            let expected_seed = derive_post_challenge_seed(&beacon_val, epoch, cohort, &pc_id);
+            ensure!(
+                resp_seed == expected_seed,
+                "MONETARY-003: FIP-107 PoSt response seed does not match finalized beacon derivation"
+            );
+        }
         if !verify_fip107_response_bytes(
             response_bytes,
             &prov.pubkey,
@@ -444,7 +620,28 @@ impl EpochEngine {
             .entry(epoch.to_string())
             .or_default()
             .insert(pc_hex);
-        self.save_state(&st)?;
+        self.build_state_batch(&st)
+    }
+
+    /// Verifies and records a `FIP-107` `SubmitPoSt` response for `pc_id` in `epoch`.
+    pub fn submit_post(
+        &self,
+        pc_id: [u8; 32],
+        epoch: u64,
+        cohort: u32,
+        response_bytes: &[u8],
+        expected_region_indices: &[u32; 32],
+    ) -> Result<()> {
+        let batch = self.stage_submit_post_verified(
+            pc_id,
+            epoch,
+            cohort,
+            response_bytes,
+            expected_region_indices,
+            None,
+            None,
+        )?;
+        self.provider.commit_batch(batch)?;
         Ok(())
     }
 
@@ -466,8 +663,12 @@ impl EpochEngine {
         Ok(())
     }
 
-    /// Submits `DeclareRecovery` for a `Faulty` sector (`FIP-111`), transitioning it to `Recovering`.
-    pub fn declare_recovery(&self, pc_id: [u8; 32], sender: Address) -> Result<()> {
+    /// Stages `DeclareRecovery` into a `StateWriteBatch` (`MONETARY-001`).
+    pub fn stage_declare_recovery(
+        &self,
+        pc_id: [u8; 32],
+        sender: Address,
+    ) -> Result<StateWriteBatch> {
         let mut st = self.load_state()?;
         let pc_hex = hex::encode(pc_id);
         let Some(sec) = st.sectors.get_mut(&pc_hex) else {
@@ -483,13 +684,18 @@ impl EpochEngine {
             sec.status
         );
         sec.status = SectorPostStatus::Recovering;
-        self.save_state(&st)?;
+        self.build_state_batch(&st)
+    }
+
+    /// Submits `DeclareRecovery` for a `Faulty` sector (`FIP-111`), transitioning it to `Recovering`.
+    pub fn declare_recovery(&self, pc_id: [u8; 32], sender: Address) -> Result<()> {
+        let batch = self.stage_declare_recovery(pc_id, sender)?;
+        self.provider.commit_batch(batch)?;
         Ok(())
     }
 
-    /// Marks a provider as equivocated (`FIP-111`), cancelling all unmatured pending liabilities
-    /// on the next epoch settlement (or immediately via `cancel_equivocator_liabilities`).
-    pub fn mark_equivocated(&self, offender: Address) -> Result<u128> {
+    /// Stages equivocation marking & pending liability cancellation into a `StateWriteBatch`.
+    pub fn stage_mark_equivocated(&self, offender: Address) -> Result<(u128, StateWriteBatch)> {
         let mut st = self.load_state()?;
         let mut cancelled = 0u128;
         let mut offender_pids = BTreeSet::new();
@@ -508,12 +714,22 @@ impl EpochEngine {
         st.total_liabilities_cancelled = st.total_liabilities_cancelled.saturating_add(cancelled);
         st.unsettled_cancelled_for_supply =
             st.unsettled_cancelled_for_supply.saturating_add(cancelled);
-        self.save_state(&st)?;
+        let batch = self.build_state_batch(&st)?;
+        Ok((cancelled, batch))
+    }
+
+    /// Marks a provider as equivocated (`FIP-111`), cancelling all unmatured pending liabilities.
+    pub fn mark_equivocated(&self, offender: Address) -> Result<u128> {
+        let (cancelled, batch) = self.stage_mark_equivocated(offender)?;
+        self.provider.commit_batch(batch)?;
         Ok(cancelled)
     }
 
-    /// Escalates a `FIP-113` retrieval audit failure (`por.rs`); 3 strikes fault the provider's AC sectors.
-    pub fn record_retrieval_fault_strike(&self, provider_id: [u8; 32]) -> Result<u32> {
+    /// Stages a `FIP-113` retrieval audit failure strike into a `StateWriteBatch` (`MONETARY-001`).
+    pub fn stage_record_retrieval_fault_strike(
+        &self,
+        provider_id: [u8; 32],
+    ) -> Result<(u32, StateWriteBatch)> {
         let mut st = self.load_state()?;
         let strikes = {
             let Some(prov) = st.providers.get_mut(&hex::encode(provider_id)) else {
@@ -533,28 +749,34 @@ impl EpochEngine {
                 }
             }
         }
-        self.save_state(&st)?;
+        let batch = self.build_state_batch(&st)?;
+        Ok((strikes, batch))
+    }
+
+    /// Escalates a `FIP-113` retrieval audit failure (`por.rs`); 3 strikes fault the provider's AC sectors.
+    pub fn record_retrieval_fault_strike(&self, provider_id: [u8; 32]) -> Result<u32> {
+        let (strikes, batch) = self.stage_record_retrieval_fault_strike(provider_id)?;
+        self.provider.commit_batch(batch)?;
         Ok(strikes)
     }
 
-    /// Executes the deterministic epoch boundary transition:
-    /// - 60-cohort `PoSt` settlement (with `BeaconStatus::Stalled` -> `Unassessed` safe fallback),
-    /// - `FIP-111` fault/recovery/termination & equivocation pending-liability cancellation,
-    /// - `FIP-110` / `FIP-112` five-pillar accrual,
-    /// - `MATURITY_EPOCHS` (168-epoch) shielded reward maturity minting into `note_tree` & `supply_snapshot`.
+    /// Pure staged deterministic epoch boundary transition (`MONETARY-001`, `MONETARY-002`,
+    /// `MONETARY-005`, `PRIVACY-002`):
+    /// - Returns `(EpochSettlementReceipt, StateWriteBatch)` so block execution commits epoch
+    ///   state + matured reward `new_notes` atomically in one transaction (NEVER wiping `note_tree`!).
+    /// - Distributes ALL 5 pillars strictly pro-rata by verified work (zero-work Sybil identities earn `0`!).
+    /// - Pays `0` `StorageCapacity` on `BeaconStatus::Stalled` (`Unassessed`) epochs (`MONETARY-005`).
+    /// - Seals spendable `forts2:` notes via `seal_spendable_forts2_reward_note` (`PRIVACY-002`).
     #[allow(clippy::too_many_arguments)]
-    pub fn settle_epoch(
+    pub fn stage_settle_epoch(
         &self,
         epoch: u64,
         beacon: &BeaconEpochRecord,
         accepted_batch_seals: Vec<VerifiedSealWork>,
-        has_useful_archive_bytes: bool,
-        has_bft_attestations: bool,
-        has_retrieval_audits: bool,
+        work_weights: &EpochWorkWeights,
         excluded_equivocators: &[Address],
         supply_snapshot: &SupplySnapshot,
-        note_tree: &mut NoteCommitmentTree,
-    ) -> Result<EpochSettlementReceipt> {
+    ) -> Result<(EpochSettlementReceipt, StateWriteBatch)> {
         let mut st = self.load_state()?;
         ensure!(
             epoch == st.last_settled_epoch.saturating_add(1),
@@ -572,7 +794,7 @@ impl EpochEngine {
             .remove(&epoch.to_string())
             .unwrap_or_default();
 
-        // 1. Equivocation liability cancellation (include any mid-epoch `mark_equivocated` cancellations!)
+        // 1. Equivocation + beacon non-revealer liability cancellation
         let mid_epoch_cancelled = std::mem::take(&mut st.unsettled_cancelled_for_supply);
         let mut newly_cancelled: u128 = 0;
         let mut offender_pids = BTreeSet::new();
@@ -584,6 +806,13 @@ impl EpochEngine {
                 }
             }
         }
+        // CONSENSUS-006: Penalize beacon committers who withheld their reveal by excluding them from this epoch's rewards.
+        let non_revealer_pids: BTreeSet<[u8; 32]> = st
+            .providers
+            .values()
+            .filter(|p| beacon.non_revealers.contains(&p.address))
+            .map(|p| p.provider_id)
+            .collect();
 
         // 2. 60-cohort PoSt settlement
         let mut post_outcomes_by_sector = BTreeMap::new();
@@ -612,7 +841,6 @@ impl EpochEngine {
                     newly_recovered_sectors.push(sec.pc_id);
                 }
             } else if sec.activated_epoch > epoch {
-                // Sector activated for a future epoch is not yet due for PoSt assessment.
                 post_outcomes_by_sector
                     .insert(pc_hex.clone(), PostAuditOutcome::Unassessed.as_str().to_string());
             } else {
@@ -644,14 +872,53 @@ impl EpochEngine {
             }
         }
 
-        // 3. FIP-110 / FIP-112 five-pillar emission accrual
-        let active_counts = st.active_sector_counts_by_provider();
-        let total_active_sectors: u64 = active_counts.values().copied().sum();
+        // 3. FIP-110 / FIP-112 work-weighted five-pillar emission accrual (`MONETARY-002`, `MONETARY-005`)
+        let is_eligible_pid = |pid: &[u8; 32]| -> bool {
+            st.providers
+                .get(&hex::encode(pid))
+                .map(|p| !p.equivocated && !non_revealer_pids.contains(pid))
+                .unwrap_or(false)
+        };
+
+        // MONETARY-005: Unassessed/stalled beacon epochs pay ZERO StorageCapacity emissions!
+        let storage_weights: BTreeMap<[u8; 32], u128> = if beacon_stalled {
+            BTreeMap::new()
+        } else {
+            st.active_sector_counts_by_provider()
+                .into_iter()
+                .filter(|(pid, c)| *c > 0 && is_eligible_pid(pid))
+                .map(|(pid, c)| (pid, u128::from(c)))
+                .collect()
+        };
+        let archive_weights: BTreeMap<[u8; 32], u128> = work_weights
+            .archive_shards_by_provider
+            .iter()
+            .filter(|(pid, c)| **c > 0 && is_eligible_pid(pid))
+            .map(|(pid, c)| (*pid, u128::from(*c)))
+            .collect();
+        let bft_weights: BTreeMap<[u8; 32], u128> = work_weights
+            .bft_weight_by_provider
+            .iter()
+            .filter(|(pid, w)| **w > 0 && is_eligible_pid(pid))
+            .map(|(pid, w)| (*pid, *w))
+            .collect();
+        let por_weights: BTreeMap<[u8; 32], u128> = work_weights
+            .por_audits_by_provider
+            .iter()
+            .filter(|(pid, c)| **c > 0 && is_eligible_pid(pid))
+            .map(|(pid, c)| (*pid, u128::from(*c)))
+            .collect();
+
+        let total_storage_w: u128 = storage_weights.values().copied().sum();
+        let total_archive_w: u128 = archive_weights.values().copied().sum();
+        let total_bft_w: u128 = bft_weights.values().copied().sum();
+        let total_por_w: u128 = por_weights.values().copied().sum();
+
         let participation = EpochParticipation {
-            has_verified_storage_capacity: total_active_sectors > 0,
-            has_useful_archive_bytes,
-            has_bft_consensus_attestations: has_bft_attestations,
-            has_verified_retrieval_audits: has_retrieval_audits,
+            has_verified_storage_capacity: !beacon_stalled && total_storage_w > 0,
+            has_useful_archive_bytes: total_archive_w > 0,
+            has_bft_consensus_attestations: total_bft_w > 0,
+            has_verified_retrieval_audits: total_por_w > 0,
             accepted_batch_seals,
             max_prover_emission_per_weight: DEFAULT_MAX_PROVER_EMISSION_PER_WEIGHT,
         };
@@ -679,11 +946,44 @@ impl EpochEngine {
             sha3_256(&b)
         };
 
-        // Allocate Storage Capacity pro-rata across active non-equivocated providers
-        if emission.storage_capacity_share > 0 && total_active_sectors > 0 {
-            for (i, (pid, count)) in active_counts.iter().enumerate() {
-                let share = emission.storage_capacity_share * u128::from(*count)
-                    / u128::from(total_active_sectors);
+        // MONETARY-002: Strictly work-weighted pro-rata allocation across Storage, Archive, BFT, and Retrieval!
+        for (pillar, tag, total_share, weights_map, total_w) in [
+            (
+                RewardPillar::StorageCapacity,
+                1u8,
+                emission.storage_capacity_share,
+                &storage_weights,
+                total_storage_w,
+            ),
+            (
+                RewardPillar::ArchivePreservation,
+                2u8,
+                emission.archive_preservation_share,
+                &archive_weights,
+                total_archive_w,
+            ),
+            (
+                RewardPillar::BftConsensus,
+                4u8,
+                emission.bft_consensus_share,
+                &bft_weights,
+                total_bft_w,
+            ),
+            (
+                RewardPillar::RetrievalAudits,
+                5u8,
+                emission.retrieval_audits_share,
+                &por_weights,
+                total_por_w,
+            ),
+        ] {
+            if total_share == 0 || total_w == 0 {
+                continue;
+            }
+            for (i, (pid, w)) in weights_map.iter().enumerate() {
+                // Exact u128 proportional share (prevents overflow via saturating/high-precision division).
+                let share = ((total_share / total_w).saturating_mul(*w))
+                    .saturating_add(((total_share % total_w).saturating_mul(*w)) / total_w);
                 if share > 0 {
                     let raddr = st
                         .providers
@@ -691,10 +991,10 @@ impl EpochEngine {
                         .map(|p| p.reward_payment_address.clone())
                         .unwrap_or_default();
                     st.pending_liabilities.push(PendingRewardLiability {
-                        id: make_liab_id(1, pid, i as u32),
+                        id: make_liab_id(tag, pid, i as u32),
                         epoch_earned: epoch,
                         maturity_epoch,
-                        pillar: RewardPillar::StorageCapacity,
+                        pillar,
                         provider_id: *pid,
                         payout_commitment: *pid,
                         reward_payment_address: raddr,
@@ -707,8 +1007,8 @@ impl EpochEngine {
             }
         }
 
-        // `[CRIT-03]` Aggregate Proof Network payouts per `(epoch, prover_payout)` so `pending_liabilities`
-        // grows O(active_provers) instead of O(total_seals_per_week = 30M+ at 50k TPS)!
+        // `[CRIT-03]` + `PRIVACY-002`: Aggregate Proof Network payouts per `(epoch, prover_payout)`
+        // and carry the registered `forts2:` payout address so matured rewards are spendable!
         let mut prover_totals: BTreeMap<[u8; 32], u128> = BTreeMap::new();
         for (_batch_id, prover_payout, share) in &emission.proof_network_payouts {
             if *share > 0 {
@@ -721,6 +1021,16 @@ impl EpochEngine {
         }
         for (i, (prover_payout, share)) in prover_totals.into_iter().enumerate() {
             if share > 0 {
+                let raddr = work_weights
+                    .prover_payout_addresses
+                    .get(&prover_payout)
+                    .map(|s| s.as_bytes().to_vec())
+                    .or_else(|| {
+                        st.providers
+                            .get(&hex::encode(prover_payout))
+                            .map(|p| p.reward_payment_address.clone())
+                    })
+                    .unwrap_or_default();
                 st.pending_liabilities.push(PendingRewardLiability {
                     id: make_liab_id(3, &prover_payout, i as u32),
                     epoch_earned: epoch,
@@ -728,7 +1038,7 @@ impl EpochEngine {
                     pillar: RewardPillar::ProofNetwork,
                     provider_id: [0u8; 32],
                     payout_commitment: prover_payout,
-                    reward_payment_address: Vec::new(),
+                    reward_payment_address: raddr,
                     amount: share,
                     cancelled: false,
                     matured: false,
@@ -737,117 +1047,78 @@ impl EpochEngine {
             }
         }
 
-        // Allocate Archive / BFT / Retrieval shares equally across eligible active providers
-        let eligible_providers: Vec<([u8; 32], Vec<u8>)> = st
-            .providers
-            .values()
-            .filter(|p| !p.equivocated)
-            .map(|p| (p.provider_id, p.reward_payment_address.clone()))
-            .collect();
-        if !eligible_providers.is_empty() {
-            let n = u128::from(eligible_providers.len() as u64);
-            for (pillar, tag, total_share) in [
-                (RewardPillar::ArchivePreservation, 2u8, emission.archive_preservation_share),
-                (RewardPillar::BftConsensus, 4u8, emission.bft_consensus_share),
-                (RewardPillar::RetrievalAudits, 5u8, emission.retrieval_audits_share),
-            ] {
-                if total_share == 0 {
-                    continue;
-                }
-                let each = total_share / n;
-                if each == 0 {
-                    continue;
-                }
-                for (i, (pid, raddr)) in eligible_providers.iter().enumerate() {
-                    st.pending_liabilities.push(PendingRewardLiability {
-                        id: make_liab_id(tag, pid, i as u32),
-                        epoch_earned: epoch,
-                        maturity_epoch,
-                        pillar,
-                        provider_id: *pid,
-                        payout_commitment: *pid,
-                        reward_payment_address: raddr.clone(),
-                        amount: each,
-                        cancelled: false,
-                        matured: false,
-                    });
-                    newly_accrued_pending = newly_accrued_pending.saturating_add(each);
-                }
-            }
-        }
-
-        // 4. 168-epoch shielded reward maturity minting into NoteCommitmentTree
+        // 4. 168-epoch shielded reward maturity minting via `StateWriteBatch.new_notes`
+        //    (`MONETARY-004`, `MONETARY-005`, `PRIVACY-002`):
+        //    NEVER increment `validator_rewards_emitted` / `total_emitted` unless a spendable
+        //    encrypted `forts2:` note is actually pushed to `batch.new_notes`! Unaddressed
+        //    liabilities remain pending (`matured = false`) until a valid `forts2:` payout
+        //    address is registered (via `RegisterValidator` or `RegisterProverPayoutAddress`).
         let mut newly_matured_total: u128 = 0;
         let mut minted_notes = Vec::new();
+        let mut batch_new_notes: Vec<([u8; 32], EncryptedNote)> = Vec::new();
         for liab in &mut st.pending_liabilities {
             if !liab.cancelled && !liab.matured && liab.maturity_epoch <= epoch {
-                liab.matured = true;
-                newly_matured_total = newly_matured_total.saturating_add(liab.amount);
+                let mut ctx_bytes = Vec::with_capacity(64);
+                ctx_bytes.extend_from_slice(b"fort:v13:epoch-reward:v2:");
+                ctx_bytes.extend_from_slice(&epoch.to_le_bytes());
+                ctx_bytes.extend_from_slice(&liab.id);
 
-                let (commitment, encrypted_note) = if !liab.reward_payment_address.is_empty() {
-                    if let Ok(addr) =
-                        serde_json::from_slice::<ShieldedPaymentAddress>(&liab.reward_payment_address)
-                    {
-                        // `[AUD-EPOCH-03]` 100% consensus-deterministic ML-KEM-768 encapsulation
-                        // (zero OS RNG!) so every validator computes the exact same `note_root`!
-                        let mut kem_in = Vec::with_capacity(64);
-                        kem_in.extend_from_slice(b"fort:v13:reward:kem:v1:");
-                        kem_in.extend_from_slice(&epoch.to_le_bytes());
-                        kem_in.extend_from_slice(&liab.id);
-                        let kem_seed = sha3_256(&kem_in);
-                        let mut blind_in = Vec::with_capacity(64);
-                        blind_in.extend_from_slice(b"fort:v13:reward:blind:v1:");
-                        blind_in.extend_from_slice(&epoch.to_le_bytes());
-                        blind_in.extend_from_slice(&liab.id);
-                        let blinding = sha3_256(&blind_in);
-                        let (note, enc) = EncryptedNote::seal_deterministic(
-                            &addr,
-                            liab.amount,
-                            NATIVE_FORT_ASSET_ID,
-                            b"fort:v13:epoch-reward",
-                            &kem_seed,
-                            blinding,
-                        )?;
-                        (note.commitment(), Some(enc))
-                    } else {
-                        let blinding = sha3_256(&[b"fort:v13:reward:blind:".as_slice(), &liab.id].concat());
-                        let cm = compute_note_commitment(
-                            liab.amount,
-                            &liab.payout_commitment,
-                            &NATIVE_FORT_ASSET_ID,
-                            &blinding,
-                        );
-                        (cm, None)
+                // Resolve live spendable `forts2:` address (preferring stored address, then
+                // newly registered prover payout address or updated provider reward address).
+                let parse_reward_addr = |raw: &[u8]| -> Option<String> {
+                    if raw.is_empty() {
+                        return None;
                     }
-                } else {
-                    let blinding = sha3_256(&[b"fort:v13:reward:blind:".as_slice(), &liab.id].concat());
-                    let cm = compute_note_commitment(
-                        liab.amount,
-                        &liab.payout_commitment,
-                        &NATIVE_FORT_ASSET_ID,
-                        &blinding,
-                    );
-                    (cm, None)
+                    if let Ok(s) = std::str::from_utf8(raw) {
+                        if s.starts_with("forts2:") || s.starts_with("forts1:") {
+                            return Some(s.to_string());
+                        }
+                    }
+                    serde_json::from_slice::<ShieldedPaymentAddress>(raw)
+                        .ok()
+                        .and_then(|a| a.to_forts2().ok())
                 };
-
-                // `[CRIT-02]` Guard against `MAX_NOTE_TREE_LEAVES` panic if matured reward notes
-                // cross the depth-20 note-tree epoch boundary!
-                if note_tree.len() >= fort_state::trie::MAX_NOTE_TREE_LEAVES {
-                    *note_tree = fort_state::NoteCommitmentTree::default();
+                let mut resolved_forts2 = parse_reward_addr(&liab.reward_payment_address);
+                if resolved_forts2.is_none() && liab.pillar == RewardPillar::ProofNetwork {
+                    if let Some(live_addr) = work_weights
+                        .prover_payout_addresses
+                        .get(&liab.payout_commitment)
+                    {
+                        resolved_forts2 = parse_reward_addr(live_addr.as_bytes());
+                    }
                 }
-                note_tree.append(commitment);
+                if resolved_forts2.is_none() && liab.provider_id != [0u8; 32] {
+                    if let Some(prov) = st.providers.get(&hex::encode(liab.provider_id)) {
+                        resolved_forts2 = parse_reward_addr(&prov.reward_payment_address);
+                    }
+                }
+
+                let Some(forts2_str) = resolved_forts2 else {
+                    // Hold unaddressed liability pending — zero phantom emission!
+                    continue;
+                };
+                let Ok((note, enc)) =
+                    seal_spendable_forts2_reward_note(&forts2_str, liab.amount, &ctx_bytes)
+                else {
+                    // Invalid address bytes — hold pending without inflating `total_emitted`!
+                    continue;
+                };
+                let commitment = note.commitment();
+                liab.matured = true;
+                liab.reward_payment_address = forts2_str.into_bytes();
+                newly_matured_total = newly_matured_total.saturating_add(liab.amount);
+                batch_new_notes.push((commitment, enc.clone()));
                 minted_notes.push(MintedRewardNote {
                     liability_id: liab.id,
                     pillar: liab.pillar,
                     amount: liab.amount,
                     commitment,
-                    encrypted_note,
+                    encrypted_note: Some(enc),
                 });
             }
         }
 
-        // Prune settled liabilities, old PoSt epoch maps, and terminated sectors with no remaining
-        // active liabilities so `EpochConsensusState` stays bounded over years of operation (`[CRIT-03]`).
+        // Prune settled liabilities, old PoSt epoch maps, and terminated sectors with no remaining liabilities.
         st.pending_liabilities.retain(|l| !l.matured && !l.cancelled);
         st.verified_posts_in_epoch
             .retain(|ep_s, _| ep_s.parse::<u64>().map_or(false, |e| e > epoch));
@@ -874,22 +1145,88 @@ impl EpochEngine {
         )?;
 
         let storage_root = st.storage_root();
-        self.save_state(&st)?;
+        let mut batch = self.build_state_batch(&st)?;
+        batch.new_notes.extend(batch_new_notes);
+        // `STORAGE-006`: Clear `ac_active:` index in `Fip106AdmissionEngine` for every terminated AC sector!
+        if !newly_terminated_sectors.is_empty() {
+            let porep = crate::porep::Fip106AdmissionEngine::new(self.provider.clone());
+            for term_pc_id in &newly_terminated_sectors {
+                if let Ok(clear_batch) = porep.stage_clear_ac_active_for_pc_id(term_pc_id) {
+                    batch.storage.extend(clear_batch.storage);
+                }
+            }
+        }
+        // Clean up settled epoch's BFT attestation weight bucket (`STORAGE-014`).
+        batch
+            .storage
+            .insert((self.reg_addr, Self::bft_att_key(epoch)), None);
 
-        Ok(EpochSettlementReceipt {
+        Ok((
+            EpochSettlementReceipt {
+                epoch,
+                beacon_stalled,
+                post_outcomes_by_sector,
+                newly_faulted_sectors,
+                newly_recovered_sectors,
+                newly_terminated_sectors,
+                emission_breakdown: emission,
+                newly_accrued_pending,
+                newly_matured_total,
+                newly_cancelled_total: newly_cancelled,
+                minted_notes,
+                next_supply_snapshot,
+                storage_root,
+            },
+            batch,
+        ))
+    }
+
+    /// Executes the deterministic epoch boundary transition (standalone helper committing directly;
+    /// block execution uses `stage_settle_epoch` for atomic single-transaction commits!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_epoch(
+        &self,
+        epoch: u64,
+        beacon: &BeaconEpochRecord,
+        accepted_batch_seals: Vec<VerifiedSealWork>,
+        has_useful_archive_bytes: bool,
+        has_bft_attestations: bool,
+        has_retrieval_audits: bool,
+        excluded_equivocators: &[Address],
+        supply_snapshot: &SupplySnapshot,
+        note_tree: &mut NoteCommitmentTree,
+    ) -> Result<EpochSettlementReceipt> {
+        let st = self.load_state()?;
+        let active_counts = st.active_sector_counts_by_provider();
+        let mut work = EpochWorkWeights::default();
+        // Work-weighted fallback: only providers with verified active work earn Archive/BFT/PoR shares!
+        if has_useful_archive_bytes {
+            work.archive_shards_by_provider = active_counts.clone();
+        }
+        if has_bft_attestations {
+            work.bft_weight_by_provider = active_counts
+                .iter()
+                .map(|(pid, c)| (*pid, u128::from(*c)))
+                .collect();
+        }
+        if has_retrieval_audits {
+            work.por_audits_by_provider = active_counts;
+        }
+        let (receipt, batch) = self.stage_settle_epoch(
             epoch,
-            beacon_stalled,
-            post_outcomes_by_sector,
-            newly_faulted_sectors,
-            newly_recovered_sectors,
-            newly_terminated_sectors,
-            emission_breakdown: emission,
-            newly_accrued_pending,
-            newly_matured_total,
-            newly_cancelled_total: newly_cancelled,
-            minted_notes,
-            next_supply_snapshot,
-            storage_root,
-        })
+            beacon,
+            accepted_batch_seals,
+            &work,
+            excluded_equivocators,
+            supply_snapshot,
+        )?;
+        // Append matured notes to caller's in-memory `note_tree` safely without wiping history.
+        for mn in &receipt.minted_notes {
+            if note_tree.len() < fort_state::trie::MAX_NOTE_TREE_LEAVES {
+                note_tree.append(mn.commitment);
+            }
+        }
+        self.provider.commit_batch(batch)?;
+        Ok(receipt)
     }
 }

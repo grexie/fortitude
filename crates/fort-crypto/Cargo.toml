@@ -17,6 +17,7 @@ ml-dsa.workspace = true
 ml-kem.workspace = true
 rayon.workspace = true
 serde.workspace = true
+sha2.workspace = true
 sha3.workspace = true
 slh-dsa.workspace = true
 subtle.workspace = true

@@ -13,6 +13,9 @@ use std::path::PathBuf;
     about = "Forlica (.for) & Solidity (.sol) smart contract compiler — deterministic integer-only compiler targeting Fortitude WASI Preview 2 contracts"
 )]
 struct Cli {
+    /// Allow cleartext `http://` to non-loopback Fortscan endpoints (dev/testing only; default requires `https://` TLS 1.3 + X25519MLKEM768 or loopback).
+    #[arg(long, env = "FORT_ALLOW_INSECURE_HTTP", global = true, default_value_t = false)]
+    allow_insecure_http: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -202,6 +205,7 @@ enum FortscanAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    fortscan::set_allow_insecure_http(cli.allow_insecure_http);
     match cli.command {
         Commands::Build {
             input,

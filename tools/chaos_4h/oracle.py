@@ -85,15 +85,20 @@ class CorrectnessOracle:
         expected_chain_id: int,
         expected_genesis_supply_atomic: int,
         validator_regions_by_addr: Optional[Dict[str, str]] = None,
+        trusted_validators: Optional[List[str]] = None,
+        genesis_hash: Optional[str] = None,
     ):
         self.fort_bin = fort_bin
         self.evidence_dir = evidence_dir
         self.expected_chain_id = expected_chain_id
         self.expected_genesis_supply_atomic = expected_genesis_supply_atomic
         self.validator_regions_by_addr = validator_regions_by_addr or {}
+        self.trusted_validators = list(trusted_validators) if trusted_validators else sorted(self.validator_regions_by_addr.keys())
+        self.genesis_hash = genesis_hash
         # Persistent cross-check maps across the entire 4h run!
         self.seen_block_hashes_by_height: Dict[int, str] = {}
         self.seen_state_roots_by_height: Dict[int, str] = {}
+        self.last_checked_height: int = 0
         self.total_bytes_read = 0
 
     def _preserve_evidence(self, failure_kind: str, payload: dict) -> str:
@@ -142,8 +147,16 @@ class CorrectnessOracle:
         if not os.path.exists(self.fort_bin):
             return {"ok": False, "skipped": True, "reason": "fort binary missing"}
         try:
+            cmd = [self.fort_bin]
+            if rpc_url.startswith("http://"):
+                cmd.append("--allow-insecure-http")
+            cmd.extend(["verify-cert", "--rpc", rpc_url, "--height", str(height)])
+            if self.trusted_validators:
+                cmd.extend(["--trusted-validators", ",".join(self.trusted_validators)])
+            if self.genesis_hash:
+                cmd.extend(["--genesis-hash", self.genesis_hash])
             res = subprocess.run(
-                [self.fort_bin, "verify-cert", "--rpc", rpc_url, "--height", str(height)],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -260,30 +273,90 @@ class CorrectnessOracle:
                 else:
                     roots_now[h] = (sr, p["name"])
 
-        # 2. Cross-check exact finalized block hashes at common height across up to 8 diverse nodes!
+        # 2. Cross-check exact finalized block hashes across newly finalized contiguous heights
+        #    using the real `/finality/{h}` endpoint (Grokbot BENCH-002) and cross-checking
+        #    `/block/{h}?header_only=true`. Fail closed if >=2 healthy nodes are up but <2 hashes
+        #    could be compared!
         common_h = min_h if min_h > 0 else 0
-        block_hashes_checked = {}
+        block_hashes_checked: Dict[str, str] = {}
+        heights_checked: List[int] = []
         if common_h > 0 and healthy:
             sample_nodes = healthy[: min(8, len(healthy))]
-            for p in sample_nodes:
-                code, cert_obj, _, b = _http_get_json(f"{p['rpc_url']}/finality-certificate/{common_h}", timeout=4.0)
-                self.total_bytes_read += b
-                if code == 200 and isinstance(cert_obj, dict):
-                    bh = cert_obj.get("block_hash") or (cert_obj.get("certificate") or {}).get("block_hash")
-                    if bh:
-                        block_hashes_checked[p["name"]] = bh
-                        prev_bh = self.seen_block_hashes_by_height.get(common_h)
-                        if prev_bh and prev_bh != bh:
+            # Check every newly finalized height since last_checked_height (capped to 64 per pass
+            # to bound RPC cost while always including common_h).
+            start_h = max(1, self.last_checked_height + 1) if self.last_checked_height > 0 else common_h
+            if common_h - start_h + 1 > 64:
+                target_heights = list(range(common_h - 63, common_h + 1))
+            else:
+                target_heights = list(range(start_h, common_h + 1))
+            for ch in target_heights:
+                per_h_hashes: Dict[str, str] = {}
+                for p in sample_nodes:
+                    code, cert_obj, _, b = _http_get_json(f"{p['rpc_url']}/finality/{ch}", timeout=4.0)
+                    self.total_bytes_read += b
+                    if code == 200 and isinstance(cert_obj, dict):
+                        cert_h = cert_obj.get("height")
+                        bh = cert_obj.get("block_hash") or (cert_obj.get("certificate") or {}).get("block_hash")
+                        if cert_h is not None and int(cert_h) != ch:
                             forks.append({
-                                "height": common_h,
+                                "height": ch,
                                 "node": p["name"],
-                                "expected_block_hash": prev_bh,
-                                "got_block_hash": bh,
+                                "error": f"finality cert height mismatch: got {cert_h}",
                             })
-                        else:
-                            self.seen_block_hashes_by_height[common_h] = bh
-            if len(set(block_hashes_checked.values())) > 1:
-                forks.append({"height": common_h, "conflicting_block_hashes": block_hashes_checked})
+                            continue
+                        if bh:
+                            # Cross-check against /block/{ch}?header_only=true when available
+                            b_code, blk_obj, _, b2 = _http_get_json(
+                                f"{p['rpc_url']}/block/{ch}?header_only=true", timeout=4.0
+                            )
+                            self.total_bytes_read += b2
+                            if b_code == 200 and isinstance(blk_obj, dict):
+                                blk_bh = blk_obj.get("block_hash") or (blk_obj.get("header") or {}).get("block_hash")
+                                if blk_bh and blk_bh != bh:
+                                    forks.append({
+                                        "height": ch,
+                                        "node": p["name"],
+                                        "cert_block_hash": bh,
+                                        "header_block_hash": blk_bh,
+                                    })
+                            per_h_hashes[p["name"]] = bh
+                            prev_bh = self.seen_block_hashes_by_height.get(ch)
+                            if prev_bh and prev_bh != bh:
+                                forks.append({
+                                    "height": ch,
+                                    "node": p["name"],
+                                    "expected_block_hash": prev_bh,
+                                    "got_block_hash": bh,
+                                })
+                            else:
+                                self.seen_block_hashes_by_height[ch] = bh
+                if len(set(per_h_hashes.values())) > 1:
+                    forks.append({"height": ch, "conflicting_block_hashes": per_h_hashes})
+                if ch == common_h:
+                    block_hashes_checked = per_h_hashes
+                if len(per_h_hashes) >= 2:
+                    heights_checked.append(ch)
+            # Fail closed: if >=2 healthy nodes exist at common_h > 0, we MUST compare >=2 hashes!
+            if len(sample_nodes) >= 2 and len(block_hashes_checked) < 2:
+                ev_path = self._preserve_evidence(
+                    "FORK_CHECK_INCOMPLETE",
+                    {
+                        "common_height": common_h,
+                        "sample_nodes": [p["name"] for p in sample_nodes],
+                        "block_hashes_checked": block_hashes_checked,
+                    },
+                )
+                critical_failures.append({
+                    "kind": "FORK_CHECK_INCOMPLETE",
+                    "evidence_path": ev_path,
+                    "details": {
+                        "common_height": common_h,
+                        "checked_count": len(block_hashes_checked),
+                        "expected_min": 2,
+                    },
+                })
+            elif heights_checked:
+                self.last_checked_height = max(self.last_checked_height, max(heights_checked))
 
         if forks:
             ev_path = self._preserve_evidence("FORK_OR_STATE_DIVERGENCE", {"forks": forks, "probes": probes})
@@ -376,6 +449,7 @@ class CorrectnessOracle:
             "min_reachable_height": min_h,
             "height_spread": max_h - min_h,
             "common_height_checked": common_h,
+            "heights_verified_contiguous": heights_checked,
             "block_hashes_checked_count": len(block_hashes_checked),
             "forks_detected": forks,
             "all_certificates_complete": all(p["status"].get("certificates_complete") is True for p in healthy) if healthy else False,

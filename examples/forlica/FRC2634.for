@@ -6,16 +6,25 @@ interface IFRC165 {
     function supportsInterface(bytes4 interfaceId) external view returns (bool);
 }
 
-/// @title FRC-2634 Private Gasless Permit Interface (FIP-114 Level 2)
-/// @notice Fully shielded gasless delegation & spend permit standard mirroring FRC-2612.
+/// @title FRC-2634 Private Gasless Permit Interface (`0xccd20671`, FIP-114 Level 2)
+/// @notice Standalone shielded permit registry & receipt layer mirroring FRC-2612:
 ///         - Cross-chain & cross-contract replay protected via `domainSeparator` bound in every circuit.
 ///         - Owner identity (`ownerCommit`) is cryptographically bound inside `permitCm` AND `spendCommit`.
 ///         - Distinct nullifier domains (`DOM_FRC2634_NF` vs `DOM_FRC2634_CONSUME_NF`) prevent domain collision.
 ///         - Exact `deadlineHeight` remains PRIVATE on consumption via `deadlineHeight == minBlock + deadlineSlack`
-///           with on-chain `minBlock >= block.number`, preventing registration-to-consumption correlation leaks!
+///           with on-chain `minBlock >= block.number`, preventing registration-to-consumption correlation leaks.
+///         - Supports zero-knowledge owner revocation (`shieldedRevokePermit`, `Adv FRC-010`) sharing the
+///           private `permitSalt`-derived lifecycle nullifier `DOM_FRC2634_CONSUME_NF(domainSep, permitCm, permitSalt)`
+///           so revoked permits unconditionally revert on `shieldedConsumePermit` without linking to `permitCm`.
+/// @dev ARCHITECTURAL BOUNDARY (`Grok FRC-004` / `Adv FRC-010`):
+///      Standalone `FRC2634` is a permit-registry and receipt primitive — it holds NO assets on its own.
+///      Downstream settlement contracts verify `spendCommit` / `consumeNf`, or tokens implement the atomic
+///      `IFRC2634ScopedPermit` (`0x797eaa0c`, `consumeScopedPermitAndCall`) extension to transfer and invoke
+///      `IFRC20Receiver.onFRC20Received` in one transaction.
 interface IFRC2634 {
     event ShieldedPermitRegistered(bytes32 indexed permitNf, bytes32 indexed permitCm, uint64 deadlineHeight, bytes32 auxHash, bytes encryptedPermit);
     event ShieldedPermitConsumed(bytes32 indexed consumeNf, bytes32 indexed spendCommit, uint64 minBlock, bytes32 auxHash, bytes encryptedReceipt);
+    event ShieldedPermitRevoked(bytes32 indexed revokeNf, bytes32 auxHash);
 
     function domainSeparator() external view returns (bytes32);
     function merkleRoot() external view returns (bytes32);
@@ -48,10 +57,24 @@ interface IFRC2634 {
     ) external returns (bool);
 }
 
+/// @title IFRC2634Revocable — Owner Zero-Knowledge Revocation Extension (`Adv FRC-010`)
+interface IFRC2634Revocable {
+    function totalPermitsRevoked() external view returns (uint64);
+
+    function shieldedRevokePermit(
+        bytes32 domainSep,
+        bytes32 anchorRoot,
+        bytes32 revokeNf,
+        bytes32 auxHash,
+        bytes memory zkProof
+    ) external returns (bool);
+}
+
 /// @title Reference FRC-2634 Private Gasless Permit Contract in Forlica (.for)
-contract FRC2634 is IFRC2634, IFRC165 {
+contract FRC2634 is IFRC2634, IFRC2634Revocable, IFRC165 {
     bytes32 public domainSeparator;
     uint64 public totalPermitsConsumed;
+    uint64 public totalPermitsRevoked;
 
     shielded mapping(bytes32 => bytes32) private permits;
     mapping(bytes32 => uint64) public permitDeadline;
@@ -63,6 +86,7 @@ contract FRC2634 is IFRC2634, IFRC165 {
             crypto.poseidon2(_chainId)
         );
         totalPermitsConsumed = 0;
+        totalPermitsRevoked = 0;
     }
 
     function merkleRoot() external view returns (bytes32) {
@@ -122,11 +146,14 @@ contract FRC2634 is IFRC2634, IFRC165 {
         return true;
     }
 
-    /// @notice Consumes an active shielded permit privately without revealing `ownerCommit`,
+    /// @notice Consumes an active, unrevoked shielded permit privately without revealing `ownerCommit`,
     ///         `spenderSk`, `spendAmount`, or exact `deadlineHeight`.
+    ///         - Proves spender authority via `spenderSk -> spenderCommit` inside `permitCm`.
     ///         - Proves `spendAmount <= valueCap` over Z and binds `(ownerCommit, spendAmount, spendBlind)` into `spendCommit`.
     ///         - Proves `minBlock <= deadlineHeight` over Z while checking `minBlock >= block.number` on-chain.
-    ///         - Uses dedicated `DOM_FRC2634_CONSUME_NF` disjoint from registration `DOM_FRC2634_NF`.
+    ///         - Nullifies shared private lifecycle nullifier `DOM_FRC2634_CONSUME_NF(domainSep, permitCm, permitSalt)`:
+    ///           reverts unconditionally if the permit was already consumed OR revoked via `shieldedRevokePermit`,
+    ///           while staying unlinkable to `permitCm` for third-party observers who do not know `permitSalt`.
     shielded external function shieldedConsumePermit(
         private bytes32 spenderSk,
         private bytes32 ownerCommit,
@@ -159,7 +186,7 @@ contract FRC2634 is IFRC2634, IFRC165 {
                 deadlineHeight,
                 permitSalt
             );
-            require(poseidon2(DOM_FRC2634_CONSUME_NF, domainSep, spenderSk, permitCm) == consumeNf);
+            require(poseidon2(DOM_FRC2634_CONSUME_NF, domainSep, permitCm, permitSalt) == consumeNf);
             require(merkleRoot(permitCm, permitPath) == anchorRoot);
             require(poseidon2(DOM_FRC2634_SPEND, domainSep, ownerCommit, spendAmount, spendBlind) == spendCommit);
             require(valueCap == spendAmount + remainingCap);
@@ -175,6 +202,50 @@ contract FRC2634 is IFRC2634, IFRC165 {
         permits.nullify(consumeNf);
         totalPermitsConsumed += 1;
         emit ShieldedPermitConsumed(consumeNf, spendCommit, minBlock, auxHash, encryptedReceipt);
+        return true;
+    }
+
+    /// @notice `[Adv FRC-010]` Allows the permit owner (`ownerSk`) to revoke an unconsumed permit
+    ///         in zero knowledge prior to its `deadlineHeight`.
+    ///         Proves knowledge of `ownerSk` matching `ownerCommit` inside a registered `permitCm`
+    ///         and nullifies the shared lifecycle nullifier `DOM_FRC2634_CONSUME_NF(domainSep, permitCm, permitSalt)`,
+    ///         guaranteeing any subsequent `shieldedConsumePermit` reverts immediately.
+    shielded external function shieldedRevokePermit(
+        private bytes32 ownerSk,
+        private bytes32 permitSalt,
+        private bytes32 spenderCommit,
+        private uint128 valueCap,
+        private uint128 deadlineHeight,
+        private merkle20 permitPath,
+        bytes32 domainSep,
+        bytes32 anchorRoot,
+        bytes32 revokeNf,
+        bytes32 auxHash,
+        bytes memory zkProof
+    ) returns (bool) {
+        circuit {
+            bytes32 ownerPk = poseidon2(DOM_SPEND_PK, ownerSk);
+            bytes32 ownerCommit = poseidon2(DOM_FRC34_OWNER, ownerPk, permitSalt);
+            bytes32 permitCm = poseidon2(
+                DOM_FRC2634_PERMIT,
+                domainSep,
+                ownerCommit,
+                spenderCommit,
+                valueCap,
+                deadlineHeight,
+                permitSalt
+            );
+            require(poseidon2(DOM_FRC2634_CONSUME_NF, domainSep, permitCm, permitSalt) == revokeNf);
+            require(merkleRoot(permitCm, permitPath) == anchorRoot);
+            bind(auxHash);
+        }
+
+        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC2634: domain mismatch");
+        require(permits.isValidRoot(anchorRoot), "FRC2634: unknown anchor root");
+
+        permits.nullify(revokeNf);
+        totalPermitsRevoked += 1;
+        emit ShieldedPermitRevoked(revokeNf, auxHash);
         return true;
     }
 }

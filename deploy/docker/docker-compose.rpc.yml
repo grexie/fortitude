@@ -1,7 +1,7 @@
-# Standalone Independent Fortitude RPC Node (Chain 4314 Testnet, Protocol V12, Multi-Arch linux/amd64 + linux/arm64)
+# Standalone Independent Fortitude RPC Node (Chain 4314 Testnet, Protocol V14/V15, Multi-Arch linux/amd64 + linux/arm64)
 #
-# Supports BOTH RPC modes from one official image (`ghcr.io/grexie/fortitude:v0.8.0`):
-#   1. Standard (pruned, 128-block ring, fast FORTSS01 snapshot bootstrap):
+# Supports BOTH RPC modes from one official image (`v0.8.7`; pin `@sha256:<digest>` via FORT_IMAGE in production!):
+#   1. Standard (pruned, 128-block ring, fast FORTSS02 snapshot bootstrap):
 #        cp rpc.env.example rpc.env
 #        docker compose -f docker-compose.rpc.yml --profile standard up -d
 #   2. Archive (full historical blocks, receipts, finality certificates & note commitments from Block 1 + read-only FORTAR01 serving):
@@ -13,7 +13,15 @@
 services:
   fort-rpc:
     profiles: ["standard"]
-    image: ghcr.io/grexie/fortitude:v0.8.0
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.7}
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     stop_grace_period: 30s
     env_file:
@@ -39,6 +47,7 @@ services:
       - "false"
       - --min-quorum
       - "3"
+      - --require-quorum-readiness
       - --max-inflight
       - "128"
       - --max-per-client
@@ -58,7 +67,15 @@ services:
 
   fort-rpc-archive:
     profiles: ["archive"]
-    image: ghcr.io/grexie/fortitude:v0.8.0
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.7}
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     stop_grace_period: 30s
     env_file:
@@ -85,6 +102,7 @@ services:
       - "true"
       - --min-quorum
       - "3"
+      - --require-quorum-readiness
       - --max-inflight
       - "128"
       - --max-per-client

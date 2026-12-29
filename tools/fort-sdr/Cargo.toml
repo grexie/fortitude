@@ -19,3 +19,93 @@ sha3 = "0.10"
 hex = "0.4"
 winterfell = "=0.13.1"
 fort-crypto = { path = "../../crates/fort-crypto" }
+fort-zk = { path = "../../crates/fort-zk" }
+
+# Mirror root workspace ZK profile settings so `cargo test` runs STARK & SDR proofs at native speed.
+[profile.dev.package.fort-zk]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-koala-bear]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-poseidon2]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-field]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-dft]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-fri]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-merkle-tree]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-matrix]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-uni-stark]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-batch-stark]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-symmetric]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-blake3]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-recursion]
+opt-level = 0
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-prover]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-crypto]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-math]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-fri]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.release.package.p3-recursion]
+opt-level = 0

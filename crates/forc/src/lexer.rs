@@ -243,15 +243,76 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                         bail!("unterminated string escape at line {line}");
                     };
                     match esc {
-                        'n' => s.push('\n'),
-                        'r' => s.push('\r'),
-                        't' => s.push('\t'),
-                        '"' => s.push('"'),
-                        '\'' => s.push('\''),
-                        '\\' => s.push('\\'),
-                        other => s.push(other),
+                        'n' => {
+                            s.push('\n');
+                            col += 2;
+                        }
+                        'r' => {
+                            s.push('\r');
+                            col += 2;
+                        }
+                        't' => {
+                            s.push('\t');
+                            col += 2;
+                        }
+                        '0' => {
+                            s.push('\0');
+                            col += 2;
+                        }
+                        '"' => {
+                            s.push('"');
+                            col += 2;
+                        }
+                        '\'' => {
+                            s.push('\'');
+                            col += 2;
+                        }
+                        '\\' => {
+                            s.push('\\');
+                            col += 2;
+                        }
+                        'x' => {
+                            let Some((_, h1)) = chars.next() else {
+                                bail!("line {line}: incomplete \\xHH escape in string literal");
+                            };
+                            let Some((_, h2)) = chars.next() else {
+                                bail!("line {line}: incomplete \\xHH escape in string literal");
+                            };
+                            let (Some(d1), Some(d2)) = (h1.to_digit(16), h2.to_digit(16)) else {
+                                bail!("line {line}: invalid hex digits `\\x{h1}{h2}` in string literal");
+                            };
+                            let byte = ((d1 << 4) | d2) as u8;
+                            if byte > 0x7f {
+                                bail!(
+                                    "line {line}: non-ASCII byte escape `\\x{byte:02x}` in UTF-8 string literal (use `hex\"...\"` for raw non-ASCII bytes)"
+                                );
+                            }
+                            s.push(byte as char);
+                            col += 4;
+                        }
+                        'u' => {
+                            let mut val = 0u32;
+                            for _ in 0..4 {
+                                let Some((_, hc)) = chars.next() else {
+                                    bail!("line {line}: incomplete \\uHHHH escape in string literal");
+                                };
+                                let Some(d) = hc.to_digit(16) else {
+                                    bail!("line {line}: invalid hex digit `{hc}` in \\uHHHH escape");
+                                };
+                                val = (val << 4) | d;
+                            }
+                            let Some(uc) = char::from_u32(val) else {
+                                bail!("line {line}: invalid Unicode scalar `\\u{val:04x}`");
+                            };
+                            s.push(uc);
+                            col += 6;
+                        }
+                        other => {
+                            bail!(
+                                "line {line}: unsupported string escape sequence `\\{other}`"
+                            );
+                        }
                     }
-                    col += 2;
                 } else if ch == '\n' {
                     bail!("unterminated string literal at line {line}");
                 } else {

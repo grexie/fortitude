@@ -1018,8 +1018,61 @@ pub fn emit_yul_runtime_wat(
         (global.set $out_len (i32.const 0))))
     (global.set $evm_early_return (i32.const 1)))
 
+  ;; Exact RFC 3629 UTF-8 validator (`FORLICA-006`) so `$yul_revert` never traps Component Model
+  ;; string lifting when reverting with raw Solidity ABI error bytes (e.g. `0x08c379a0...`).
+  (func $yul_is_valid_utf8 (param $ptr i32) (param $len i32) (result i32)
+    (local $i i32) (local $b0 i32) (local $b1 i32) (local $b2 i32) (local $b3 i32)
+    (local.set $i (i32.const 0))
+    (block $done
+      (loop $lp
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $b0 (i32.load8_u (i32.add (local.get $ptr) (local.get $i))))
+        ;; 1-byte ASCII: 0x00..=0x7F
+        (if (i32.lt_u (local.get $b0) (i32.const 128))
+          (then
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $lp)))
+        ;; 2-byte: 0xC2..=0xDF, 0x80..=0xBF
+        (if (i32.and (i32.ge_u (local.get $b0) (i32.const 194)) (i32.le_u (local.get $b0) (i32.const 223)))
+          (then
+            (if (i32.ge_u (i32.add (local.get $i) (i32.const 1)) (local.get $len)) (then (return (i32.const 0))))
+            (local.set $b1 (i32.load8_u (i32.add (local.get $ptr) (i32.add (local.get $i) (i32.const 1)))))
+            (if (i32.ne (i32.and (local.get $b1) (i32.const 192)) (i32.const 128)) (then (return (i32.const 0))))
+            (local.set $i (i32.add (local.get $i) (i32.const 2)))
+            (br $lp)))
+        ;; 3-byte: 0xE0..=0xEF
+        (if (i32.and (i32.ge_u (local.get $b0) (i32.const 224)) (i32.le_u (local.get $b0) (i32.const 239)))
+          (then
+            (if (i32.ge_u (i32.add (local.get $i) (i32.const 2)) (local.get $len)) (then (return (i32.const 0))))
+            (local.set $b1 (i32.load8_u (i32.add (local.get $ptr) (i32.add (local.get $i) (i32.const 1)))))
+            (local.set $b2 (i32.load8_u (i32.add (local.get $ptr) (i32.add (local.get $i) (i32.const 2)))))
+            (if (i32.ne (i32.and (local.get $b1) (i32.const 192)) (i32.const 128)) (then (return (i32.const 0))))
+            (if (i32.ne (i32.and (local.get $b2) (i32.const 192)) (i32.const 128)) (then (return (i32.const 0))))
+            ;; Overlong E0 (< 0xA0) and UTF-16 surrogates ED (>= 0xA0)
+            (if (i32.and (i32.eq (local.get $b0) (i32.const 224)) (i32.lt_u (local.get $b1) (i32.const 160))) (then (return (i32.const 0))))
+            (if (i32.and (i32.eq (local.get $b0) (i32.const 237)) (i32.ge_u (local.get $b1) (i32.const 160))) (then (return (i32.const 0))))
+            (local.set $i (i32.add (local.get $i) (i32.const 3)))
+            (br $lp)))
+        ;; 4-byte: 0xF0..=0xF4
+        (if (i32.and (i32.ge_u (local.get $b0) (i32.const 240)) (i32.le_u (local.get $b0) (i32.const 244)))
+          (then
+            (if (i32.ge_u (i32.add (local.get $i) (i32.const 3)) (local.get $len)) (then (return (i32.const 0))))
+            (local.set $b1 (i32.load8_u (i32.add (local.get $ptr) (i32.add (local.get $i) (i32.const 1)))))
+            (local.set $b2 (i32.load8_u (i32.add (local.get $ptr) (i32.add (local.get $i) (i32.const 2)))))
+            (local.set $b3 (i32.load8_u (i32.add (local.get $ptr) (i32.add (local.get $i) (i32.const 3)))))
+            (if (i32.ne (i32.and (local.get $b1) (i32.const 192)) (i32.const 128)) (then (return (i32.const 0))))
+            (if (i32.ne (i32.and (local.get $b2) (i32.const 192)) (i32.const 128)) (then (return (i32.const 0))))
+            (if (i32.ne (i32.and (local.get $b3) (i32.const 192)) (i32.const 128)) (then (return (i32.const 0))))
+            ;; Overlong F0 (< 0x90) and > U+10FFFF F4 (>= 0x90)
+            (if (i32.and (i32.eq (local.get $b0) (i32.const 240)) (i32.lt_u (local.get $b1) (i32.const 144))) (then (return (i32.const 0))))
+            (if (i32.and (i32.eq (local.get $b0) (i32.const 244)) (i32.ge_u (local.get $b1) (i32.const 144))) (then (return (i32.const 0))))
+            (local.set $i (i32.add (local.get $i) (i32.const 4)))
+            (br $lp)))
+        (return (i32.const 0))))
+    (i32.const 1))
+
   (func $yul_revert (param $off_w i32) (param $len_w i32)
-    (local $off i32) (local $len i32) (local $buf i32)
+    (local $off i32) (local $len i32) (local $buf i32) (local $hex i32)
     (call $evm_ensure_mem)
     (local.set $off (call $evm_u256_to_off (local.get $off_w)))
     (local.set $len (call $evm_u256_to_off (local.get $len_w)))
@@ -1030,7 +1083,11 @@ pub fn emit_yul_runtime_wat(
           (then
             (local.set $buf (call $alloc (local.get $len)))
             (call $memcpy (local.get $buf) (i32.add (global.get $evm_mem_base) (local.get $off)) (local.get $len))
-            (call $set_revert (local.get $buf) (local.get $len))
+            (if (call $yul_is_valid_utf8 (local.get $buf) (local.get $len))
+              (then (call $set_revert (local.get $buf) (local.get $len)))
+              (else
+                (local.set $hex (call $fmt_hex (local.get $buf) (local.get $len)))
+                (call $set_revert (i32.add (local.get $hex) (i32.const 4)) (i32.load (local.get $hex)))))
             (return)))))
     (call $set_revert (i32.const {inv_p}) (i32.const {inv_l})))
 
@@ -1064,51 +1121,33 @@ pub fn emit_yul_runtime_wat(
         },
     );
 
-    if uses_yul_tstorage {
+    if uses_yul_tstorage && slots {
+        // `FORLICA-002`: Real host-backed, TxOverlay-checkpointed EIP-1153 transient storage
+        // (`solid:chain-state/slots@0.1.0::{tload, tstore}`), scoped per `(tx, contract_address)`,
+        // rolled back on subcall revert, and rejected inside `static-call`!
         out.push_str(
-            r#"  ;; EIP-1153 transaction-local transient storage (64 slots, cleared on every `execute`)
-  (func $yul_tload (param $slot i32) (result i32)
-    (local $i i32) (local $cnt i32) (local $ent i32) (local $out i32)
-    (if (i32.eqz (global.get $evm_tstore_base)) (then (return (call $b32_zero))))
-    (local.set $cnt (global.get $evm_tstore_len))
-    (local.set $i (i32.const 0))
-    (block $done
-      (loop $lp
-        (br_if $done (i32.ge_u (local.get $i) (local.get $cnt)))
-        (local.set $ent (i32.add (global.get $evm_tstore_base) (i32.shl (local.get $i) (i32.const 6))))
-        (if (i64.ne (call $b32_eq (local.get $ent) (local.get $slot)) (i64.const 0))
-          (then
-            (local.set $out (call $alloc (i32.const 32)))
-            (call $memcpy (local.get $out) (i32.add (local.get $ent) (i32.const 32)) (i32.const 32))
-            (return (local.get $out))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $lp)))
-    (call $b32_zero))
+            r#"  ;; EIP-1153 host-backed transaction-scoped transient storage (`solid:chain-state/slots::{tload, tstore}`)
+  (func $yul_tload (param $slot_le i32) (result i32)
+    (local $k_be i32) (local $ret i32) (local $v_be i32) (local $p i32) (local $l i32)
+    (local.set $k_be (call $b32_rev (local.get $slot_le)))
+    (local.set $ret (call $alloc (i32.const 8)))
+    (call $host_tload (local.get $k_be) (i32.const 32) (local.get $ret))
+    (local.set $p (i32.load (local.get $ret)))
+    (local.set $l (i32.load offset=4 (local.get $ret)))
+    (local.set $v_be (call $b32_zero))
+    (if (i32.ge_u (local.get $l) (i32.const 32))
+      (then (call $memcpy (local.get $v_be) (local.get $p) (i32.const 32)))
+      (else
+        (if (i32.gt_u (local.get $l) (i32.const 0))
+          (then (call $memcpy (local.get $v_be) (local.get $p) (local.get $l))))))
+    (call $b32_rev (local.get $v_be)))
 
-  (func $yul_tstore (param $slot i32) (param $val i32)
-    (local $i i32) (local $cnt i32) (local $ent i32)
+  (func $yul_tstore (param $slot_le i32) (param $val_le i32)
+    (local $k_be i32) (local $v_be i32)
     (if (global.get $reverted) (then (return)))
-    (if (i32.eqz (global.get $evm_tstore_base))
-      (then
-        (global.set $evm_tstore_base (call $alloc (i32.const 4096)))
-        (global.set $evm_tstore_len (i32.const 0))))
-    (local.set $cnt (global.get $evm_tstore_len))
-    (local.set $i (i32.const 0))
-    (block $done
-      (loop $lp
-        (br_if $done (i32.ge_u (local.get $i) (local.get $cnt)))
-        (local.set $ent (i32.add (global.get $evm_tstore_base) (i32.shl (local.get $i) (i32.const 6))))
-        (if (i64.ne (call $b32_eq (local.get $ent) (local.get $slot)) (i64.const 0))
-          (then
-            (call $memcpy (i32.add (local.get $ent) (i32.const 32)) (local.get $val) (i32.const 32))
-            (return)))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $lp)))
-    (if (i32.ge_u (local.get $cnt) (i32.const 64)) (then (unreachable)))
-    (local.set $ent (i32.add (global.get $evm_tstore_base) (i32.shl (local.get $cnt) (i32.const 6))))
-    (call $memcpy (local.get $ent) (local.get $slot) (i32.const 32))
-    (call $memcpy (i32.add (local.get $ent) (i32.const 32)) (local.get $val) (i32.const 32))
-    (global.set $evm_tstore_len (i32.add (local.get $cnt) (i32.const 1))))
+    (local.set $k_be (call $b32_rev (local.get $slot_le)))
+    (local.set $v_be (call $b32_rev (local.get $val_le)))
+    (call $host_tstore (local.get $k_be) (i32.const 32) (local.get $v_be) (i32.const 32)))
 "#,
         );
     }
@@ -1116,10 +1155,13 @@ pub fn emit_yul_runtime_wat(
     if uses_yul_call {
         out.push_str(
             r#"  ;; Yul call(gas, addr, val, inOff, inLen, outOff, outLen) -> 1 (ok) | 0 (reverted)
+  ;; `FORLICA-003`: rejects value >= 2^128 without silently truncating to low 128 bits.
+  ;; `FORLICA-014`: forwards explicit `gas` cap (saturated to u64::MAX) to `call-contract-gas`.
   (func $yul_call (param $gas_w i32) (param $addr_w i32) (param $val_w i32)
                   (param $in_off_w i32) (param $in_len_w i32) (param $out_off_w i32) (param $out_len_w i32) (result i32)
     (local $in_off i32) (local $in_len i32) (local $out_off i32) (local $out_len i32)
-    (local $payload i32) (local $target i32) (local $has_val i32) (local $ret i32) (local $rlen i32) (local $copy i32)
+    (local $payload i32) (local $target i32) (local $has_val i32) (local $gas_cap i64)
+    (local $ret i32) (local $rlen i32) (local $copy i32)
     (call $evm_ensure_mem)
     (local.set $in_off (call $evm_u256_to_off (local.get $in_off_w)))
     (local.set $in_len (call $evm_u256_to_off (local.get $in_len_w)))
@@ -1129,12 +1171,22 @@ pub fn emit_yul_runtime_wat(
     (if (i32.gt_u (local.get $in_len) (i32.const 0)) (then (call $evm_touch (i32.add (local.get $in_off) (local.get $in_len)))))
     (if (i32.gt_u (local.get $out_len) (i32.const 0)) (then (call $evm_touch (i32.add (local.get $out_off) (local.get $out_len)))))
     (if (global.get $reverted) (then (return (call $b32_zero))))
+    ;; `FORLICA-003`: Fortitude native custody values are u128; any val >= 2^128 fails cleanly returning 0!
+    (if (i64.ne (i64.or (i64.load offset=16 (local.get $val_w)) (i64.load offset=24 (local.get $val_w))) (i64.const 0))
+      (then
+        (global.set $evm_ret_ptr (i32.const 0))
+        (global.set $evm_ret_len (i32.const 0))
+        (return (call $b32_zero))))
+    (local.set $gas_cap
+      (select (i64.const -1) (i64.load (local.get $gas_w))
+        (i64.ne (i64.or (i64.load offset=8 (local.get $gas_w))
+          (i64.or (i64.load offset=16 (local.get $gas_w)) (i64.load offset=24 (local.get $gas_w)))) (i64.const 0))))
     (local.set $payload (call $str_from_raw (i32.add (global.get $evm_mem_base) (local.get $in_off)) (local.get $in_len)))
     ;; addr_w is LE u256 word -> reverse to raw 32-byte Fortitude contract address
     (local.set $target (call $b32_rev (local.get $addr_w)))
     (local.set $has_val (i32.eqz (call $yul_iszero_i32 (local.get $val_w))))
-    (local.set $ret (call $host_call_contract (local.get $target) (local.get $payload)
-      (select (local.get $val_w) (i32.const 0) (local.get $has_val)) (i32.const 1)))
+    (local.set $ret (call $host_call_contract_gas (local.get $target) (local.get $payload)
+      (select (local.get $val_w) (i32.const 0) (local.get $has_val)) (local.get $gas_cap) (i32.const 1)))
     (if (global.get $try_ok)
       (then
         (local.set $rlen (i32.load (local.get $ret)))
@@ -1163,7 +1215,7 @@ pub fn emit_yul_runtime_wat(
   (func $yul_staticcall (param $gas_w i32) (param $addr_w i32)
                         (param $in_off_w i32) (param $in_len_w i32) (param $out_off_w i32) (param $out_len_w i32) (result i32)
     (local $in_off i32) (local $in_len i32) (local $out_off i32) (local $out_len i32)
-    (local $payload i32) (local $target i32) (local $ret i32) (local $rlen i32) (local $copy i32)
+    (local $payload i32) (local $target i32) (local $gas_cap i64) (local $ret i32) (local $rlen i32) (local $copy i32)
     (call $evm_ensure_mem)
     (local.set $in_off (call $evm_u256_to_off (local.get $in_off_w)))
     (local.set $in_len (call $evm_u256_to_off (local.get $in_len_w)))
@@ -1173,9 +1225,13 @@ pub fn emit_yul_runtime_wat(
     (if (i32.gt_u (local.get $in_len) (i32.const 0)) (then (call $evm_touch (i32.add (local.get $in_off) (local.get $in_len)))))
     (if (i32.gt_u (local.get $out_len) (i32.const 0)) (then (call $evm_touch (i32.add (local.get $out_off) (local.get $out_len)))))
     (if (global.get $reverted) (then (return (call $b32_zero))))
+    (local.set $gas_cap
+      (select (i64.const -1) (i64.load (local.get $gas_w))
+        (i64.ne (i64.or (i64.load offset=8 (local.get $gas_w))
+          (i64.or (i64.load offset=16 (local.get $gas_w)) (i64.load offset=24 (local.get $gas_w)))) (i64.const 0))))
     (local.set $payload (call $str_from_raw (i32.add (global.get $evm_mem_base) (local.get $in_off)) (local.get $in_len)))
     (local.set $target (call $b32_rev (local.get $addr_w)))
-    (local.set $ret (call $host_static_call (local.get $target) (local.get $payload) (i32.const 1)))
+    (local.set $ret (call $host_static_call_gas (local.get $target) (local.get $payload) (local.get $gas_cap) (i32.const 1)))
     (if (global.get $try_ok)
       (then
         (local.set $rlen (i32.load (local.get $ret)))
@@ -1227,7 +1283,7 @@ pub fn emit_yul_runtime_wat(
   (func $yul_delegatecall (param $gas_w i32) (param $addr_w i32)
                           (param $in_off_w i32) (param $in_len_w i32) (param $out_off_w i32) (param $out_len_w i32) (result i32)
     (local $in_off i32) (local $in_len i32) (local $out_off i32) (local $out_len i32)
-    (local $payload i32) (local $target i32) (local $ret i32) (local $rlen i32) (local $copy i32)
+    (local $payload i32) (local $target i32) (local $gas_cap i64) (local $ret i32) (local $rlen i32) (local $copy i32)
     (call $evm_ensure_mem)
     (local.set $in_off (call $evm_u256_to_off (local.get $in_off_w)))
     (local.set $in_len (call $evm_u256_to_off (local.get $in_len_w)))
@@ -1237,9 +1293,13 @@ pub fn emit_yul_runtime_wat(
     (if (i32.gt_u (local.get $in_len) (i32.const 0)) (then (call $evm_touch (i32.add (local.get $in_off) (local.get $in_len)))))
     (if (i32.gt_u (local.get $out_len) (i32.const 0)) (then (call $evm_touch (i32.add (local.get $out_off) (local.get $out_len)))))
     (if (global.get $reverted) (then (return (call $b32_zero))))
+    (local.set $gas_cap
+      (select (i64.const -1) (i64.load (local.get $gas_w))
+        (i64.ne (i64.or (i64.load offset=8 (local.get $gas_w))
+          (i64.or (i64.load offset=16 (local.get $gas_w)) (i64.load offset=24 (local.get $gas_w)))) (i64.const 0))))
     (local.set $payload (call $str_from_raw (i32.add (global.get $evm_mem_base) (local.get $in_off)) (local.get $in_len)))
     (local.set $target (call $b32_rev (local.get $addr_w)))
-    (local.set $ret (call $host_delegate_call_try (local.get $target) (local.get $payload)))
+    (local.set $ret (call $host_delegate_call_gas_try (local.get $target) (local.get $payload) (local.get $gas_cap)))
     (if (global.get $try_ok)
       (then
         (local.set $rlen (i32.load (local.get $ret)))
@@ -1265,7 +1325,8 @@ pub fn emit_yul_runtime_wat(
     if uses_yul_log && slots {
         out.push_str(
             r#"  ;; Yul log0..log4 -> Fortitude receipt event (`solid:chain-state/slots::emit-event`)
-  ;; Wire format: [u8 topic_count][topic_0 (32B BE)]...[payload bytes]
+  ;; `FORLICA-013`: Wire format `[0xfe][u8 topic_count][topic_0 (32B BE)]...[payload bytes]`
+  ;; so `log0` can NEVER emit `[0x00, 0x00]` (`CHILD_EVENT_MAGIC`)!
   (func $yul_log (param $off_w i32) (param $len_w i32) (param $tc i32)
                  (param $t0 i32) (param $t1 i32) (param $t2 i32) (param $t3 i32)
     (local $off i32) (local $len i32) (local $tot i32) (local $buf i32) (local $cur i32)
@@ -1276,10 +1337,11 @@ pub fn emit_yul_runtime_wat(
     (if (global.get $reverted) (then (return)))
     (if (i32.gt_u (local.get $len) (i32.const 0)) (then (call $evm_touch (i32.add (local.get $off) (local.get $len)))))
     (if (global.get $reverted) (then (return)))
-    (local.set $tot (i32.add (i32.const 1) (i32.add (i32.mul (local.get $tc) (i32.const 32)) (local.get $len))))
+    (local.set $tot (i32.add (i32.const 2) (i32.add (i32.mul (local.get $tc) (i32.const 32)) (local.get $len))))
     (local.set $buf (call $alloc (local.get $tot)))
-    (i32.store8 (local.get $buf) (local.get $tc))
-    (local.set $cur (i32.add (local.get $buf) (i32.const 1)))
+    (i32.store8 (local.get $buf) (i32.const 254))
+    (i32.store8 offset=1 (local.get $buf) (local.get $tc))
+    (local.set $cur (i32.add (local.get $buf) (i32.const 2)))
     (if (i32.ge_u (local.get $tc) (i32.const 1))
       (then (call $memcpy (local.get $cur) (call $b32_rev (local.get $t0)) (i32.const 32)) (local.set $cur (i32.add (local.get $cur) (i32.const 32)))))
     (if (i32.ge_u (local.get $tc) (i32.const 2))

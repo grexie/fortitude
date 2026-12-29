@@ -4,6 +4,7 @@
 pub mod custody;
 pub mod overlay;
 pub mod provider;
+pub mod snapshot_stream;
 pub mod treasury;
 pub mod vesting;
 pub mod trie;
@@ -25,20 +26,42 @@ pub use overlay::{
     AccessScope, BlockOverlay, FrameCustodySavepoint, StateSnapshot, TxOverlay, TxOverlayCommit,
 };
 pub use provider::{
-    ArchivedEpochSnapshot, BftLockState, ChainMeta, ChainedStateOverlay, FullStateSnapshot,
-    HistoricalStateView, MemoryStateProvider, SponsorBudget, SqliteStateProvider,
-    StateFuelSchedule, StateProvider, StateRoots, StateWriteBatch, SupplyState,
-    DEFAULT_NOTE_TREE_EPOCH_CAPACITY, MAX_RETAINED_NOTE_ROOTS,
+    compute_sponsor_commitment, credit_custody_reclaim_in_batch,
+    extract_header_json_from_block_storage, extract_parent_hash_from_block_storage,
+    fold_chain_meta_into_state_root, fold_sponsor_into_state_root,
+    validate_bft_lock_for_height_transition, ArchivedEpochSnapshot, BftLockState, ChainMeta,
+    ChainMetaExt, ChainedStateOverlay, FeeSponsorBudget, FullStateSnapshot, HistoricalStateView,
+    MemoryStateProvider, PendingEvidenceRecord, PersistedCommitteeSeat, PersistedCommitteeSnapshot,
+    SponsorBudget, SponsorBudgetMeta, SqliteStateProvider, StateFuelSchedule, StateProvider,
+    StateRoots, StateWriteBatch, SupplyState, SupplyStateExt, DEFAULT_NOTE_TREE_EPOCH_CAPACITY,
+    MAX_RETAINED_NOTE_ROOTS, STATE_ROOT_V2_PROTOCOL_VERSION,
+};
+pub use snapshot_stream::{
+    decode_base_shell_chunk, encode_base_shell_chunk, verify_manifest_quorum_weighted,
+    HistoricalEpochDescriptor, ManifestAttestation, SnapshotChunkDescriptor, SnapshotChunkKind,
+    StreamingSnapshotManifest, VerifiedSnapshotChunkCache, WeightedCommitteeMember,
+    DEFAULT_STREAM_NOTES_PER_CHUNK, DEFAULT_STREAM_NULLIFIERS_PER_CHUNK, FORTSS02_STREAM_MAGIC,
+    FORTSS02_STREAM_VERSION, MAX_STREAM_CHUNK_BYTES, MAX_STREAM_MANIFEST_BYTES,
+    STREAM_MANIFEST_ATTEST_DOMAIN,
 };
 pub use treasury::{
-    encode_fip103_sponsor_fund_payload, fip103_sponsor_registry_address,
-    is_fip103_sponsor_registry, parse_fip103_sponsor_fund_payload, ParsedSponsorFundPayload,
+    dao_treasury_address_for_chain, default_vesting_genesis_ms_for_chain,
+    encode_fip103_reclaim_return, encode_fip103_sponsor_fund_payload,
+    encode_fip103_sponsor_fund_payload_v2, encode_fip103_sponsor_fund_payload_with_pop,
+    encode_fip103_sponsor_reclaim_payload, ensure_genesis_liquid_mint_allowed,
+    fip103_sponsor_registry_address, is_fip103_sponsor_registry, is_fip116_grants_dao_address,
+    parse_fip103_sponsor_fund_payload, parse_fip103_sponsor_fund_payload_v2,
+    parse_fip103_sponsor_reclaim_payload, vesting_genesis_dao_v2_with_bootstrap_sponsor,
+    ParsedSponsorFundPayload, ParsedSponsorFundPayloadV2, ParsedSponsorReclaimPayload,
     FIP103_SPONSOR_FUND_MAGIC, FIP103_SPONSOR_FUND_PAYLOAD_LEN,
+    FIP103_SPONSOR_FUND_V2_PAYLOAD_LEN, FIP103_SPONSOR_RECLAIM_MAGIC,
+    FIP103_SPONSOR_RECLAIM_PAYLOAD_LEN,
 };
 pub use trie::{
     compute_accounts_root, compute_hash_set_root, compute_kv_merkle_root,
-    compute_unified_state_root, smt_key_hash, smt_value_hash, Account, NoteCommitmentTree,
-    ShieldedNoteRecord, SparseMerkleTrie, NOTE_TREE_DEPTH,
+    compute_unified_state_root, compute_unified_state_root_v2, smt_key_hash, smt_value_hash,
+    verify_smt_proof_hashed, verify_smt_proof_kv, Account, NoteCommitmentTree, ShieldedNoteRecord,
+    SparseMerkleTrie, NOTE_TREE_DEPTH,
 };
 
 #[cfg(test)]

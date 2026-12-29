@@ -173,6 +173,7 @@ contract FRC3455 is IFRC3455, IFRC165 {
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC3455: domain mismatch");
+        require(tokenClassHash != bytes32(0), "FRC3455: zero tokenClass");
         require(amount > 0, "FRC3455: zero mint");
         require(minterComm == minterCommitment, "FRC3455: invalid minter");
         require(outCm0 != outCm1, "FRC3455: duplicate output");

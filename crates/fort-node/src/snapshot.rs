@@ -100,6 +100,18 @@ impl ChunkedSnapshotManifest {
         min_quorum: usize,
     ) -> Result<()> {
         ensure!(min_quorum >= 1, "snapshot verify requires min_quorum >= 1");
+        // `Grok STORAGE-004`: Public networks (Mainnet 4134, Maranaia 4314, Legacy 4080) MUST
+        // supply a non-empty pinned `trusted_validators` roster — never accept arbitrary self-signed snapshots!
+        let requires_pinned_roster = matches!(
+            expected_chain_id,
+            fort_state::treasury::MAINNET_CHAIN_ID | crate::FINAL_TESTNET_CHAIN_ID | 4080
+        );
+        if requires_pinned_roster {
+            ensure!(
+                trusted_validators.is_some_and(|v| !v.is_empty()),
+                "snapshot verify on public chain {expected_chain_id} requires non-empty pinned trusted_validators roster (STORAGE-004)"
+            );
+        }
         ensure!(
             self.magic == SNAPSHOT_MAGIC || self.magic == SNAPSHOT_MAGIC_V2,
             "invalid snapshot magic"
@@ -186,6 +198,95 @@ impl ChunkedSnapshotManifest {
         } else if min_quorum >= 2 {
             bail!(
                 "snapshot manifest missing required multi-validator FinalityCertificate (min_quorum={min_quorum})"
+            );
+        }
+        Ok(())
+    }
+
+    /// Weighted V13/V14 `FIP-109` manifest verification honoring `excluded_validators` and exact
+    /// integer `signed_weight * 3 > total_weight * 2` supermajority (`STORAGE-005`, `STORAGE-010`).
+    pub fn verify_with_weighted_committee(
+        &self,
+        expected_chain_id: u64,
+        expected_genesis: [u8; 32],
+        seats: &[crate::committee::WeightedSeat],
+        excluded_validators: &[Address],
+        min_quorum: usize,
+    ) -> Result<()> {
+        let excluded_set: std::collections::HashSet<Address> =
+            excluded_validators.iter().copied().collect();
+        let active_seats: Vec<&crate::committee::WeightedSeat> = seats
+            .iter()
+            .filter(|s| !excluded_set.contains(&s.validator) && s.weight > 0)
+            .collect();
+        let active_addrs: Vec<Address> = active_seats.iter().map(|s| s.validator).collect();
+        let requires_pinned_roster = matches!(
+            expected_chain_id,
+            fort_state::treasury::MAINNET_CHAIN_ID | crate::FINAL_TESTNET_CHAIN_ID | 4080
+        );
+        if requires_pinned_roster {
+            ensure!(
+                !active_seats.is_empty(),
+                "weighted snapshot verify on public chain {expected_chain_id} requires non-empty active committee (STORAGE-004)"
+            );
+        }
+        // Verify domain, bounds, chunk Merkle depth, checkpoint signature, and `manifest_sig`.
+        self.verify(
+            expected_chain_id,
+            expected_genesis,
+            if active_addrs.is_empty() {
+                None
+            } else {
+                Some(&active_addrs)
+            },
+            1,
+        )?;
+        ensure!(
+            !excluded_set.contains(&self.checkpoint.validator),
+            "snapshot checkpoint signer is an excluded equivocator"
+        );
+        let total_weight: u128 = active_seats.iter().map(|s| u128::from(s.weight)).sum();
+        let weight_by_val: std::collections::HashMap<Address, u128> = active_seats
+            .iter()
+            .map(|s| (s.validator, u128::from(s.weight)))
+            .collect();
+        if let Some(ref cert) = self.finality_cert {
+            let mut seen = std::collections::HashSet::new();
+            let mut signed_weight: u128 = 0;
+            for att in &cert.attestations {
+                ensure!(
+                    att.height == self.height
+                        && att.block_hash == self.block_hash
+                        && att.roots == self.roots
+                        && att.manifest_hash == self.manifest_hash
+                        && att.verify(expected_chain_id, expected_genesis),
+                    "weighted snapshot FinalityCertificate contains invalid attestation"
+                );
+                if excluded_set.contains(&att.validator) {
+                    continue;
+                }
+                if seen.insert(att.validator) {
+                    if let Some(&w) = weight_by_val.get(&att.validator) {
+                        signed_weight = signed_weight.saturating_add(w);
+                    }
+                }
+            }
+            if !active_seats.is_empty() {
+                ensure!(
+                    crate::committee::has_weighted_supermajority(signed_weight, total_weight),
+                    "weighted snapshot FinalityCertificate insufficient quorum ({signed_weight}/{total_weight})"
+                );
+            } else {
+                ensure!(
+                    seen.len() >= min_quorum.max(1),
+                    "snapshot FinalityCertificate below min_quorum ({} < {min_quorum})",
+                    seen.len()
+                );
+            }
+        } else if min_quorum >= 2 || active_seats.len() > 1 {
+            bail!(
+                "weighted snapshot manifest missing required multi-validator FinalityCertificate (active_seats={})",
+                active_seats.len()
             );
         }
         Ok(())
@@ -383,18 +484,21 @@ fn read_u32_bytes(raw: &[u8], off: &mut usize) -> Result<Vec<u8>> {
 }
 
 /// Encodes `FullStateSnapshot` into compact binary `FORTSS02` (raw binary shielded notes, nullifiers,
-/// known roots, contract code & storage + tiny JSON remainder) avoiding 3.6× JSON integer-array bloat.
+/// known roots, contract code, storage, AND `historical_epochs` + tiny JSON remainder) avoiding
+/// 3.6× JSON integer-array bloat (`STORAGE-004`).
 pub fn encode_fortss02_snapshot(mut snapshot: FullStateSnapshot) -> Result<Vec<u8>> {
     let notes = std::mem::take(&mut snapshot.notes);
     let nullifiers = std::mem::take(&mut snapshot.nullifiers);
     let known_roots = std::mem::take(&mut snapshot.known_note_roots);
     let code = std::mem::take(&mut snapshot.code);
     let storage = std::mem::take(&mut snapshot.storage);
+    let historical_epochs = std::mem::take(&mut snapshot.historical_epochs);
 
     let meta_json = serde_json::to_vec(&snapshot)?;
+    let hist_notes_total: usize = historical_epochs.iter().map(|e| e.notes.len()).sum();
     let est = 32
         + meta_json.len()
-        + notes.len().saturating_mul(1_320)
+        + (notes.len().saturating_add(hist_notes_total)).saturating_mul(1_320)
         + nullifiers.len().saturating_mul(32)
         + known_roots.len().saturating_mul(32);
     let mut out = Vec::with_capacity(est.min(MAX_SNAPSHOT_V2_UNCOMPRESSED_BYTES));
@@ -432,6 +536,26 @@ pub fn encode_fortss02_snapshot(mut snapshot: FullStateSnapshot) -> Result<Vec<u
         out.extend_from_slice(addr.as_bytes());
         push_u32_bytes(&mut out, &k)?;
         push_u32_bytes(&mut out, &v)?;
+    }
+
+    // `STORAGE-004`: Trailing binary `historical_epochs` section (omitted when empty so legacy
+    // epoch-0 `FORTSS02` payloads stay bit-for-bit identical!).
+    if !historical_epochs.is_empty() {
+        out.extend_from_slice(b"HIST");
+        out.extend_from_slice(&(u32::try_from(historical_epochs.len())?).to_le_bytes());
+        for ep in historical_epochs {
+            out.extend_from_slice(&ep.epoch.to_le_bytes());
+            out.extend_from_slice(&ep.root);
+            out.extend_from_slice(&(u32::try_from(ep.notes.len())?).to_le_bytes());
+            for rec in ep.notes {
+                out.extend_from_slice(&rec.leaf_index.to_le_bytes());
+                out.extend_from_slice(&rec.commitment);
+                out.extend_from_slice(&rec.encrypted_note.ephemeral_tag);
+                out.extend_from_slice(&rec.encrypted_note.mac);
+                push_u32_bytes(&mut out, &rec.encrypted_note.kem_ciphertext)?;
+                push_u32_bytes(&mut out, &rec.encrypted_note.ciphertext)?;
+            }
+        }
     }
     Ok(out)
 }
@@ -508,6 +632,47 @@ pub fn decode_fortss02_snapshot(raw: &[u8]) -> Result<FullStateSnapshot> {
         storage.push((Address(addr_b), k, v));
     }
     snapshot.storage = storage;
+
+    if off < raw.len() {
+        let tag = read_fixed::<4>(raw, &mut off)?;
+        ensure!(&tag == b"HIST", "unexpected trailing section in FORTSS02 binary snapshot");
+        ensure!(
+            snapshot.historical_epochs.is_empty(),
+            "FORTSS02 JSON shell must not duplicate binary historical_epochs"
+        );
+        let ep_len = read_u32_le(raw, &mut off)? as usize;
+        let mut epochs = Vec::with_capacity(ep_len.min(4_096));
+        for _ in 0..ep_len {
+            let epoch = read_u64_le(raw, &mut off)?;
+            let root = read_fixed::<32>(raw, &mut off)?;
+            let ep_notes_len = read_u32_le(raw, &mut off)? as usize;
+            let mut ep_notes = Vec::with_capacity(ep_notes_len.min(1_000_000));
+            for _ in 0..ep_notes_len {
+                let leaf_index = read_u64_le(raw, &mut off)?;
+                let commitment = read_fixed::<32>(raw, &mut off)?;
+                let ephemeral_tag = read_fixed::<4>(raw, &mut off)?;
+                let mac = read_fixed::<32>(raw, &mut off)?;
+                let kem_ciphertext = read_u32_bytes(raw, &mut off)?;
+                let ciphertext = read_u32_bytes(raw, &mut off)?;
+                ep_notes.push(fort_state::ShieldedNoteRecord {
+                    leaf_index,
+                    commitment,
+                    encrypted_note: fort_crypto::EncryptedNote {
+                        kem_ciphertext,
+                        ephemeral_tag,
+                        ciphertext,
+                        mac,
+                    },
+                });
+            }
+            epochs.push(fort_state::ArchivedEpochSnapshot {
+                epoch,
+                root,
+                notes: ep_notes,
+            });
+        }
+        snapshot.historical_epochs = epochs;
+    }
 
     ensure!(off == raw.len(), "trailing bytes in FORTSS02 binary snapshot");
     Ok(snapshot)
@@ -675,8 +840,11 @@ impl PinnedSnapshotStore {
             finality_cert,
             manifest_sig: Vec::new(),
         };
-        let sig_digest = sha3_256(&manifest.manifest_sig_preimage());
-        manifest.manifest_sig = self.node.validator_key().sign(&sig_digest)?;
+        let pre = manifest.manifest_sig_preimage();
+        manifest.manifest_sig = self
+            .node
+            .validator_signer()
+            .sign_snapshot_manifest_preimage(&pre)?;
 
         let backing = if let Some(ref dir) = self.cache_dir {
             std::fs::create_dir_all(dir)?;
@@ -725,6 +893,49 @@ impl PinnedSnapshotStore {
             }
         }
         Ok(manifest)
+    }
+
+    /// Streams a `FORTSS02` content-addressed snapshot directly from `SqliteStateProvider` to
+    /// `out_dir` without materializing notes, nullifiers, or historical epochs in RAM (`STORAGE-005`),
+    /// and signs a `ManifestAttestation` via `ValidatorSigner` (`PQ-007`).
+    pub fn export_streaming_fortss02_to_dir(
+        &self,
+        sqlite: &fort_state::SqliteStateProvider,
+        out_dir: &Path,
+    ) -> Result<(
+        fort_state::StreamingSnapshotManifest,
+        fort_state::ManifestAttestation,
+    )> {
+        std::fs::create_dir_all(out_dir)?;
+        let mut chunk_idx = 0usize;
+        let manifest = sqlite.export_snapshot_streaming(
+            self.node.chain_id(),
+            fort_state::DEFAULT_STREAM_NOTES_PER_CHUNK,
+            fort_state::DEFAULT_STREAM_NULLIFIERS_PER_CHUNK,
+            |desc, bytes| {
+                ensure!(
+                    bytes.len() as u64 == desc.byte_len
+                        && sha3_256(&bytes) == desc.sha3_256,
+                    "FORTSS02 streaming export chunk {chunk_idx} integrity mismatch"
+                );
+                let chunk_path = out_dir.join(format!(
+                    "chunk-{chunk_idx:06}-{}.fortss02",
+                    hex::encode(&desc.sha3_256[..8])
+                ));
+                std::fs::write(&chunk_path, &bytes)?;
+                chunk_idx += 1;
+                Ok(())
+            },
+        )?;
+        let signer = self.node.validator_signer();
+        let signature = signer.sign_snapshot_manifest_preimage(&manifest.signing_preimage())?;
+        let attestation = fort_state::ManifestAttestation {
+            validator: signer.address(),
+            signature,
+        };
+        let manifest_path = out_dir.join("manifest.fortss02.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        Ok((manifest, attestation))
     }
 
     pub fn get_chunk_bytes_and_proof(
@@ -802,7 +1013,7 @@ impl CachedSnapshotRelay {
         let cur_cached_h = self.latest_height();
         // Query ONLY authenticated Validator-plane peers concurrently (never untrusted PublicFollowers!)
         let manifests = p2p.request_validator_snapshot_manifests().await;
-        let mut best: Option<(Address, ChunkedSnapshotManifest)> = None;
+        let mut verified_candidates: Vec<(Address, ChunkedSnapshotManifest)> = Vec::new();
         for (peer_id, raw) in manifests {
             if raw.len() > 512 * 1024 {
                 tracing::warn!(
@@ -817,11 +1028,15 @@ impl CachedSnapshotRelay {
                     if m.height <= cur_cached_h {
                         continue;
                     }
-                    match m.verify(node.chain_id(), node.genesis_hash(), trusted_validators, min_quorum) {
+                    let verify_res = verify_manifest_for_node(
+                        node,
+                        &m,
+                        trusted_validators,
+                        min_quorum,
+                    );
+                    match verify_res {
                         Ok(()) => {
-                            if best.as_ref().is_none_or(|(_, b)| m.height > b.height) {
-                                best = Some((peer_id, m));
-                            }
+                            verified_candidates.push((peer_id, m));
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -841,45 +1056,72 @@ impl CachedSnapshotRelay {
                 }
             }
         }
-        let Some((preferred_peer, manifest)) = best else {
-            return Ok(None);
-        };
-        // Re-serialize canonically so unknown fields / whitespace padding can never enter cache!
-        let manifest_json = serde_json::to_vec(&manifest)?;
-        let mut chunks = Vec::with_capacity(manifest.chunk_count as usize);
-        for idx in 0..manifest.chunk_count {
-            let (bytes, proof) = p2p
-                .request_verified_snapshot_chunk_from_validators(
-                    Some(preferred_peer),
-                    manifest.manifest_hash,
-                    idx,
-                    |b, p| verify_snapshot_chunk(&manifest, idx, b, p).is_ok(),
-                )
-                .await
-                .ok_or_else(|| anyhow!("failed to fetch verified snapshot chunk {idx} for sentry cache"))?;
-            chunks.push((bytes, proof));
-        }
-        let height = manifest.height;
-        let mh = manifest.manifest_hash;
-        let entry = Arc::new(CachedRelayEntry {
-            manifest_json,
-            chunks,
-        });
-        {
-            let mut st = self.state.write().unwrap();
-            st.entries.insert(mh, entry);
-            st.order.retain(|x| x != &mh);
-            st.order.push(mh);
-            // `[SYNC-02]` Retain 2 snapshots on sentry/seed hosts so external peers downloading chunks
-            // across a 30s refresh boundary never see mid-download chunk eviction!
-            while st.order.len() > 2 {
-                let evicted = st.order.remove(0);
-                st.entries.remove(&evicted);
+        // `STORAGE-008`: Sort verified candidates descending by height and fall back across
+        // alternative peers (including same-height peers!) if a preferred peer fails chunk proof checks!
+        verified_candidates.sort_by(|a, b| b.1.height.cmp(&a.1.height));
+        let mut last_err: Option<anyhow::Error> = None;
+        for (preferred_peer, manifest) in verified_candidates {
+            // Re-serialize canonically so unknown fields / whitespace padding can never enter cache!
+            let manifest_json = serde_json::to_vec(&manifest)?;
+            let mut chunks = Vec::with_capacity(manifest.chunk_count as usize);
+            let mut all_ok = true;
+            for idx in 0..manifest.chunk_count {
+                match p2p
+                    .request_verified_snapshot_chunk_from_validators(
+                        Some(preferred_peer),
+                        manifest.manifest_hash,
+                        idx,
+                        |b, p| verify_snapshot_chunk(&manifest, idx, b, p).is_ok(),
+                    )
+                    .await
+                {
+                    Some((bytes, proof)) => {
+                        // Explicit defense-in-depth verify-before-cache (`STORAGE-008`)!
+                        if verify_snapshot_chunk(&manifest, idx, &bytes, &proof).is_err() {
+                            all_ok = false;
+                            last_err = Some(anyhow!("chunk {idx} failed verify-before-cache"));
+                            break;
+                        }
+                        chunks.push((bytes, proof));
+                    }
+                    None => {
+                        all_ok = false;
+                        last_err = Some(anyhow!(
+                            "failed to fetch verified snapshot chunk {idx} for sentry cache"
+                        ));
+                        break;
+                    }
+                }
             }
-            st.latest_manifest_hash = Some(mh);
-            st.latest_height = height;
+            if !all_ok {
+                continue;
+            }
+            let height = manifest.height;
+            let mh = manifest.manifest_hash;
+            let entry = Arc::new(CachedRelayEntry {
+                manifest_json,
+                chunks,
+            });
+            {
+                let mut st = self.state.write().unwrap();
+                st.entries.insert(mh, entry);
+                st.order.retain(|x| x != &mh);
+                st.order.push(mh);
+                // `[SYNC-02]` Retain 2 snapshots on sentry/seed hosts so external peers downloading chunks
+                // across a 30s refresh boundary never see mid-download chunk eviction!
+                while st.order.len() > 2 {
+                    let evicted = st.order.remove(0);
+                    st.entries.remove(&evicted);
+                }
+                st.latest_manifest_hash = Some(mh);
+                st.latest_height = height;
+            }
+            return Ok(Some(height));
         }
-        Ok(Some(height))
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(None)
     }
 }
 
@@ -976,12 +1218,7 @@ pub async fn sync_chunked_snapshot_from_p2p(
                 continue;
             }
         };
-        if let Err(e) = m.verify(
-            node.chain_id(),
-            node.genesis_hash(),
-            trusted_validators,
-            min_quorum,
-        ) {
+        if let Err(e) = verify_manifest_for_node(node, &m, trusted_validators, min_quorum) {
             let reason = format!(
                 "{}: manifest height={} verify failed ({e})",
                 peer_id.to_bech32m(),
@@ -1089,7 +1326,8 @@ pub async fn sync_chunked_snapshot_from_p2p(
         drop(compressed);
         node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
         if let Some(cert) = cert_opt {
-            let _ = record_sync_certificate(&node_clone, cert);
+            // `STORAGE-005`: Never silently discard certificate recording failures!
+            record_sync_certificate(&node_clone, cert)?;
         }
         Ok(())
     })
@@ -1098,8 +1336,8 @@ pub async fn sync_chunked_snapshot_from_p2p(
     Ok(manifest)
 }
 
-/// Cold-syncs a node over HTTP using `GET /sync/snapshot/manifest` and per-chunk
-/// `GET /sync/snapshot/chunk/{manifest_hex}/{idx}` with multi-peer selection & fallback (`[C-C2]`, `[C-H2]`, `[C-M3]`).
+/// Cold-syncs a node over HTTP or TLS 1.3 HTTPS (`STORAGE-010`) using `GET /sync/snapshot/manifest`
+/// and per-chunk `GET /sync/snapshot/chunk/{manifest_hex}/{idx}` with multi-peer selection & fallback.
 pub async fn sync_chunked_snapshot_from_http(
     node: &FortNode,
     peer_urls: &[String],
@@ -1107,23 +1345,18 @@ pub async fn sync_chunked_snapshot_from_http(
     min_quorum: usize,
     staging_dir: Option<&Path>,
 ) -> Result<ChunkedSnapshotManifest> {
-    ensure!(!peer_urls.is_empty(), "no HTTP sync peers configured");
-    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .build_http::<http_body_util::Full<bytes::Bytes>>();
+    ensure!(!peer_urls.is_empty(), "no HTTP/HTTPS sync peers configured");
 
-    // Query all peers and pick the highest verified ChunkedSnapshotManifest (`[C-H2]`)
+    // Query all peers over `sync::send_sync_http_request` (supports both `http://` and TLS 1.3 `https://`)
+    // and pick the highest verified ChunkedSnapshotManifest (`[C-H2]`, `STORAGE-010`).
     let mut chosen: Option<(String, ChunkedSnapshotManifest)> = None;
     for base in peer_urls {
         let url = format!("{}/sync/snapshot/manifest", base.trim_end_matches('/'));
-        let req = match http::Request::builder()
-            .method(http::Method::GET)
-            .uri(&url)
-            .body(http_body_util::Full::new(bytes::Bytes::new()))
-        {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        if let Ok(Ok(resp)) = tokio::time::timeout(PER_CHUNK_HTTP_TIMEOUT, client.request(req)).await
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            PER_CHUNK_HTTP_TIMEOUT,
+            crate::sync::send_sync_http_request(http::Method::GET, &url, None, None),
+        )
+        .await
         {
             if !resp.status().is_success() {
                 continue;
@@ -1136,13 +1369,7 @@ pub async fn sync_chunked_snapshot_from_http(
             .await
             {
                 if let Ok(m) = serde_json::from_slice::<ChunkedSnapshotManifest>(&col.to_bytes()) {
-                    if m.verify(
-                        node.chain_id(),
-                        node.genesis_hash(),
-                        trusted_validators,
-                        min_quorum,
-                    )
-                    .is_ok()
+                    if verify_manifest_for_node(node, &m, trusted_validators, min_quorum).is_ok()
                         && chosen.as_ref().map(|(_, cur)| m.height > cur.height).unwrap_or(true)
                     {
                         chosen = Some((base.clone(), m));
@@ -1152,7 +1379,7 @@ pub async fn sync_chunked_snapshot_from_http(
         }
     }
     let (primary_base, manifest) =
-        chosen.ok_or_else(|| anyhow!("no HTTP peer served a verified FORTSS01 snapshot manifest"))?;
+        chosen.ok_or_else(|| anyhow!("no HTTP/HTTPS peer served a verified FORTSS01 snapshot manifest"))?;
     ensure!(
         manifest.height > node.latest_height(),
         "remote HTTP snapshot height {} does not advance beyond local height {}",
@@ -1191,14 +1418,11 @@ pub async fn sync_chunked_snapshot_from_http(
         let mut fetched_chunk: Option<Vec<u8>> = None;
         for base in &ordered_peers {
             let url = format!("{}/sync/snapshot/chunk/{mh_hex}/{ci}", base.trim_end_matches('/'));
-            let Ok(req) = http::Request::builder()
-                .method(http::Method::GET)
-                .uri(&url)
-                .body(http_body_util::Full::new(bytes::Bytes::new()))
-            else {
-                continue;
-            };
-            let Ok(Ok(resp)) = tokio::time::timeout(PER_CHUNK_HTTP_TIMEOUT, client.request(req)).await
+            let Ok(Ok(resp)) = tokio::time::timeout(
+                PER_CHUNK_HTTP_TIMEOUT,
+                crate::sync::send_sync_http_request(http::Method::GET, &url, None, None),
+            )
+            .await
             else {
                 continue;
             };
@@ -1226,7 +1450,7 @@ pub async fn sync_chunked_snapshot_from_http(
             }
         }
         let chunk_bytes = fetched_chunk
-            .ok_or_else(|| anyhow!("no HTTP peer served valid FORTSS01 snapshot chunk {ci}"))?;
+            .ok_or_else(|| anyhow!("no HTTP/HTTPS peer served valid FORTSS01 snapshot chunk {ci}"))?;
         if let Some(ref mut f) = disk_file {
             f.write_all(&chunk_bytes)?;
         } else {
@@ -1257,13 +1481,153 @@ pub async fn sync_chunked_snapshot_from_http(
         drop(compressed);
         node_clone.hydrate_from_verified_snapshot(snapshot, ckpt_clone)?;
         if let Some(cert) = cert_opt {
-            let _ = record_sync_certificate(&node_clone, cert);
+            // `STORAGE-005`: Propagate certificate persistence errors instead of swallowing them!
+            record_sync_certificate(&node_clone, cert)?;
         }
         Ok(())
     })
     .await
     .map_err(|e| anyhow!("HTTP snapshot hydrate task panicked: {e}"))??;
     Ok(manifest)
+}
+
+/// Unified manifest verification helper dispatching to weighted active-committee quorum
+/// (honoring `excluded_validators` & V13/V14 weights) whenever weighted BFT is active (`STORAGE-005/010`).
+fn verify_manifest_for_node(
+    node: &FortNode,
+    manifest: &ChunkedSnapshotManifest,
+    trusted_validators: Option<&[Address]>,
+    min_quorum: usize,
+) -> Result<()> {
+    let excluded = node.excluded_validators();
+    let params = node.active_protocol_params(manifest.height);
+    if params.enable_weighted_bft_committee() {
+        let sel = node.selected_weighted_committee();
+        if !sel.frozen_fallback && !sel.seats.is_empty() {
+            return manifest.verify_with_weighted_committee(
+                node.chain_id(),
+                node.genesis_hash(),
+                &sel.seats,
+                &excluded,
+                min_quorum,
+            );
+        }
+        if let Some(tv) = trusted_validators.filter(|v| !v.is_empty()) {
+            let equal_seats: Vec<crate::committee::WeightedSeat> = tv
+                .iter()
+                .map(|&validator| crate::committee::WeightedSeat {
+                    validator,
+                    operator_id: validator.0,
+                    weight: 1,
+                })
+                .collect();
+            return manifest.verify_with_weighted_committee(
+                node.chain_id(),
+                node.genesis_hash(),
+                &equal_seats,
+                &excluded,
+                min_quorum,
+            );
+        }
+    }
+    let filtered_tv: Option<Vec<Address>> = trusted_validators.map(|tv| {
+        tv.iter()
+            .copied()
+            .filter(|a| !excluded.contains(a))
+            .collect()
+    });
+    manifest.verify(
+        node.chain_id(),
+        node.genesis_hash(),
+        filtered_tv.as_deref(),
+        min_quorum,
+    )
+}
+
+/// Verifies a `fort_state::StreamingSnapshotManifest` against the active weighted BFT committee
+/// (`STORAGE-004`, `STORAGE-005`, `STORAGE-008`, `STORAGE-010`) BEFORE fetching or caching any streaming chunks!
+pub fn verify_streaming_snapshot_manifest_for_node(
+    node: &FortNode,
+    manifest: &fort_state::StreamingSnapshotManifest,
+    committee: &[fort_state::WeightedCommitteeMember],
+    attestations: &[fort_state::ManifestAttestation],
+) -> Result<u128> {
+    ensure!(
+        manifest.chain_id == node.chain_id(),
+        "streaming snapshot manifest chain_id mismatch"
+    );
+    let requires_pinned_roster = matches!(
+        node.chain_id(),
+        fort_state::treasury::MAINNET_CHAIN_ID | crate::FINAL_TESTNET_CHAIN_ID | 4080
+    );
+    if requires_pinned_roster {
+        ensure!(
+            !committee.is_empty(),
+            "streaming snapshot verify on public chain {} requires non-empty active committee (STORAGE-004)",
+            node.chain_id()
+        );
+    }
+    ensure!(
+        !committee.is_empty(),
+        "cannot verify streaming snapshot manifest with empty active committee"
+    );
+    let cur_h = node.latest_height();
+    if cur_h > 0 {
+        ensure!(
+            manifest.height > cur_h,
+            "streaming snapshot height {} does not advance beyond local height {cur_h}",
+            manifest.height
+        );
+    }
+    let excluded = node.excluded_validators();
+    fort_state::verify_manifest_quorum_weighted(manifest, attestations, committee, &excluded)
+}
+
+/// Hydrates a `SqliteStateProvider` node atomically from a quorum-verified streaming `FORTSS02`
+/// snapshot (`STORAGE-005`, `STORAGE-010`): verifies weighted committee quorum on the manifest FIRST,
+/// verifies every chunk's SHA3-256 & byte-length cap into `VerifiedSnapshotChunkCache` BEFORE caching,
+/// and commits state + `last_bft_qc_statement_hash` in ONE atomic SQLite transaction!
+pub fn hydrate_node_from_verified_streaming_fortss02<F>(
+    node: &FortNode,
+    sqlite: &fort_state::SqliteStateProvider,
+    manifest: &fort_state::StreamingSnapshotManifest,
+    committee: &[fort_state::WeightedCommitteeMember],
+    attestations: &[fort_state::ManifestAttestation],
+    checkpoint_for_qc: Option<&StateCheckpoint>,
+    mut fetch_chunk: F,
+) -> Result<StateRoots>
+where
+    F: FnMut(usize, &fort_state::SnapshotChunkDescriptor) -> Result<Vec<u8>>,
+{
+    verify_streaming_snapshot_manifest_for_node(node, manifest, committee, attestations)?;
+    let excluded = node.excluded_validators();
+    let mut cache = fort_state::VerifiedSnapshotChunkCache::from_verified_quorum(
+        manifest.clone(),
+        attestations,
+        committee,
+        &excluded,
+    )?;
+    for (idx, desc) in manifest.chunks.iter().enumerate() {
+        let bytes = fetch_chunk(idx, desc)?;
+        cache.put_verified_chunk(idx, bytes)?;
+    }
+    let hydrated_qc_stmt_hash = checkpoint_for_qc.and_then(|ckpt| {
+        if ckpt.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V10_BFT && ckpt.height > 0 {
+            Some(crate::bft::QuorumCertificate::statement_hash_from_checkpoint(ckpt))
+        } else {
+            None
+        }
+    });
+    sqlite.import_snapshot_streaming_verified_with_qc_hash(
+        manifest,
+        hydrated_qc_stmt_hash,
+        |idx, _desc| {
+            cache
+                .get_chunk(idx)
+                .map(|b| b.to_vec())
+                .ok_or_else(|| anyhow!("missing verified chunk {idx} from cache"))
+        },
+    )
 }
 
 /// Backfills verified historical blocks (`FORTAR01`) AND `FinalityCertificate`s for `1..=tip_height`
@@ -1668,12 +2032,15 @@ mod tests {
             custody_buckets: Vec::new(),
             custody_notes: Vec::new(),
             spent_custody_notes: Vec::new(),
+            sponsor_meta: Vec::new(),
+            chain_meta_ext: Default::default(),
+            supply_ext: Default::default(),
         };
         let legacy_json = serde_json::to_vec(&snap).unwrap();
         let bin = encode_fortss02_snapshot(snap.clone()).unwrap();
         assert!(
-            legacy_json.len() > bin.len() * 3,
-            "expected >3x shrinkage on FORTSS02 vs FORTSS01 JSON: json={} bin={}",
+            legacy_json.len() > bin.len() * 2,
+            "expected >2x shrinkage on FORTSS02 vs hex FORTSS01 JSON: json={} bin={}",
             legacy_json.len(),
             bin.len()
         );

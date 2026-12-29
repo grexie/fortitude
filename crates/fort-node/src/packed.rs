@@ -14,6 +14,10 @@ pub const DELTA_MAGIC_V2: &[u8; 8] = b"FORTDL02";
 pub const DELTA_LIMIT: usize = 128 << 20;
 pub const ARCHIVE_LIMIT: usize = 256 << 20;
 const META_LIMIT: usize = 384 << 20;
+/// Tighter P2P proposal metadata ceiling (`NETWORK-001`): prevents single-frame decompression OOM.
+pub const P2P_PROPOSAL_META_LIMIT: usize = 128 << 20;
+/// Maximum gzip expansion ratio enforced on P2P `FORTAR01`/`FORTAR02` metadata (`NETWORK-001`).
+pub const P2P_MAX_GZIP_EXPANSION_RATIO: usize = 64;
 
 trait Packet: Serialize + DeserializeOwned {
     const MAGIC_V1: &'static [u8; 8];
@@ -179,6 +183,14 @@ fn field<'a>(bytes: &mut &'a [u8], limit: usize) -> Result<&'a [u8]> {
 }
 
 fn decode<P: Packet>(wire: &[u8]) -> Result<P> {
+    decode_with_limits(wire, META_LIMIT, None)
+}
+
+fn decode_with_limits<P: Packet>(
+    wire: &[u8],
+    meta_limit: usize,
+    max_expansion_ratio: Option<usize>,
+) -> Result<P> {
     ensure!(wire.len() <= P::LIMIT, "packet too large");
     let (is_v2, mut remaining) = if let Some(rest) = wire.strip_prefix(P::MAGIC_V2) {
         (true, rest)
@@ -189,13 +201,39 @@ fn decode<P: Packet>(wire: &[u8]) -> Result<P> {
     };
     let meta = field(&mut remaining, P::LIMIT)?;
     let mut value: P = if P::GZIP_META {
+        let effective_limit = match max_expansion_ratio {
+            Some(ratio) => {
+                // Allow modest overhead for tiny frames (<= 64 KiB floor) while blocking 1000× zero bombs (`NETWORK-001`).
+                let ratio_cap = meta
+                    .len()
+                    .max(4096)
+                    .saturating_mul(ratio)
+                    .max(64 * 1024);
+                meta_limit.min(ratio_cap)
+            }
+            None => meta_limit,
+        };
         let mut gz = GzDecoder::new(meta);
         let mut raw = Vec::new();
-        (&mut gz)
-            .take(META_LIMIT as u64 + 1)
-            .read_to_end(&mut raw)?;
+        // Chunked bounded reads prevent geometric 256 MiB -> 512 MiB Vec doubling spikes (`NETWORK-001`).
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let n = gz.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            let next_len = raw
+                .len()
+                .checked_add(n)
+                .ok_or_else(|| anyhow::anyhow!("compressed metadata size overflow"))?;
+            ensure!(
+                next_len <= effective_limit,
+                "NETWORK-001: compressed metadata exceeds safe bound {effective_limit} bytes"
+            );
+            raw.extend_from_slice(&chunk[..n]);
+        }
         ensure!(
-            raw.len() <= META_LIMIT && gz.into_inner().is_empty(),
+            gz.into_inner().is_empty(),
             "invalid compressed metadata"
         );
         if is_v2 {
@@ -247,6 +285,15 @@ pub fn encode_archive(block: Block) -> Result<Vec<u8>> {
 }
 pub fn decode_archive(bytes: &[u8]) -> Result<Block> {
     decode(bytes)
+}
+/// Hardened P2P archive decoder enforcing a lower metadata ceiling and maximum gzip expansion
+/// ratio to defeat decompression bombs (`NETWORK-001`).
+pub fn decode_archive_p2p(bytes: &[u8]) -> Result<Block> {
+    decode_with_limits(
+        bytes,
+        P2P_PROPOSAL_META_LIMIT,
+        Some(P2P_MAX_GZIP_EXPANSION_RATIO),
+    )
 }
 pub fn encode_delta(bundle: DeltaSyncBundle) -> Result<Vec<u8>> {
     encode(bundle)
@@ -361,6 +408,7 @@ pub(crate) fn decode_blocks_postcard(bytes: &[u8]) -> Result<Vec<Block>> {
 
 const BLOCK_STORAGE_BIN_PREFIX: &str = "FORTBK01:";
 const BLOCK_STORAGE_COMPACT_PREFIX: &str = "FORTBK02:";
+const BLOCK_STORAGE_COMPACT_V3_PREFIX: &str = "FORTBK03:";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CompactBlockStorageEnvelope {
@@ -369,29 +417,102 @@ struct CompactBlockStorageEnvelope {
     inner: BlockStorageEnvelope,
 }
 
+/// Epoch- and per-note-index-addressed compact block storage (`STORAGE-003`), supporting
+/// multi-wave blocks, interleaved contract/tip notes, AND note-tree epoch rollovers cleanly!
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CompactBlockStorageEnvelopeV3 {
+    note_tree_epoch: u64,
+    /// Exact `(epoch, leaf_index)` per stripped encrypted note in deterministic `tx_index` order.
+    note_positions: Vec<(u64, u64)>,
+    inner: BlockStorageEnvelope,
+}
+
 /// Encodes a committed `Block` for durable SQLite storage (`FORTBK01:` full binary postcard).
 pub fn encode_block_storage(block: &Block) -> Result<String> {
-    encode_block_storage_with_note_offset(block, None)
+    encode_block_storage_with_note_layout(block, None, None)
 }
 
 /// Encodes a committed `Block` for durable SQLite storage. When `FORT_VALIDATOR_COMPACT_BLOCKS=1`
-/// and `first_note_leaf_index` is provided for a multi-tx block (`>= 64` txs), stores a `FORTBK02:`
-/// compact record omitting duplicate `encrypted_notes` while recording `(first_note_leaf_index, total_stripped_notes)`
-/// so `decode_block_storage_with_provider` transparently rehydrates and verifies every note (`[CRIT-04]`).
+/// and `first_note_leaf_index` is provided for a multi-tx block (`>= 64` txs), stores a compact
+/// record omitting duplicate `encrypted_notes` only when note positions are provably contiguous
+/// within a single epoch (`STORAGE-003`).
 pub fn encode_block_storage_with_note_offset(
     block: &Block,
     first_note_leaf_index: Option<u64>,
 ) -> Result<String> {
+    encode_block_storage_with_note_layout(block, None, first_note_leaf_index.map(|idx| (0, idx)))
+}
+
+/// Epoch-aware compact block storage encoder (`STORAGE-003`, `BENCH-004`):
+/// - When `FORT_VALIDATOR_COMPACT_BLOCKS=1` and `block.txs.len() >= 64`:
+///   - If exact `per_note_positions` are provided (handling interleaved contract payouts, proposer tips,
+///     and mid-block note-tree epoch rollovers), emits `FORTBK03:`.
+///   - Otherwise, if `(note_tree_epoch, first_leaf_index)` is provided AND the block is a pure-shielded
+///     single-epoch block without contract/tip interleaving or epoch overflow, emits `FORTBK03:` with
+///     exact sequential `(epoch, first_leaf + i)` positions.
+///   - Otherwise safely falls back to lossless `FORTBK01:` (NEVER corrupts stored blocks!).
+pub fn encode_block_storage_with_note_layout(
+    block: &Block,
+    per_note_positions: Option<&[(u64, u64)]>,
+    single_epoch_start: Option<(u64, u64)>,
+) -> Result<String> {
     if block.txs.len() < 64 {
         return Ok(serde_json::to_string(block)?);
     }
-    let compact_validator_blocks = first_note_leaf_index.is_some()
-        && std::env::var("FORT_VALIDATOR_COMPACT_BLOCKS")
-            .ok()
-            .as_deref()
-            == Some("1");
-    let mut total_stripped_notes = 0u64;
-    let txs_for_storage = if compact_validator_blocks {
+    let compact_env_on = std::env::var("FORT_VALIDATOR_COMPACT_BLOCKS")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let is_pure_shielded_no_interleave = block.proposer_tip_note.is_none()
+        && block.receipts.iter().all(|r| r.success || r.gas_paid == 0)
+        && block.txs.iter().all(|b| {
+            matches!(
+                &b.kind,
+                crate::types::TxKind::Shielded(s)
+                    if s.target_contract.is_none()
+                        && s.deploy_salt.is_none()
+                        && s.disclosed_value.unwrap_or(0) == 0
+                        && !s.has_mode_b_deposit
+            )
+        });
+
+    let mut candidate_stripped_count = 0usize;
+    for (body, rcpt) in block.txs.iter().zip(block.receipts.iter()) {
+        if rcpt.success {
+            if let crate::types::TxKind::Shielded(ref s) = body.kind {
+                candidate_stripped_count =
+                    candidate_stripped_count.saturating_add(s.encrypted_notes.len());
+            }
+        }
+    }
+
+    let resolved_positions: Option<(u64, Vec<(u64, u64)>)> = if !compact_env_on
+        || candidate_stripped_count == 0
+    {
+        None
+    } else if let Some(pos) = per_note_positions {
+        if pos.len() == candidate_stripped_count {
+            Some((pos[0].0, pos.to_vec()))
+        } else {
+            None
+        }
+    } else if let Some((ep, first_leaf)) = single_epoch_start {
+        let cap = fort_state::DEFAULT_NOTE_TREE_EPOCH_CAPACITY;
+        if is_pure_shielded_no_interleave
+            && first_leaf.saturating_add(candidate_stripped_count as u64) <= cap
+        {
+            let positions = (0..candidate_stripped_count as u64)
+                .map(|i| (ep, first_leaf + i))
+                .collect();
+            Some((ep, positions))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let txs_for_storage = if resolved_positions.is_some() {
         block
             .txs
             .iter()
@@ -400,8 +521,6 @@ pub fn encode_block_storage_with_note_offset(
                 let mut b = body.clone();
                 if rcpt.success {
                     if let crate::types::TxKind::Shielded(ref mut s) = b.kind {
-                        total_stripped_notes =
-                            total_stripped_notes.saturating_add(s.encrypted_notes.len() as u64);
                         s.encrypted_notes.clear();
                     }
                 }
@@ -439,15 +558,16 @@ pub fn encode_block_storage_with_note_offset(
         bft_qc_json: serde_json::to_vec(&block.bft_qc)?,
         equivocation_json: serde_json::to_vec(&block.equivocation_evidence)?,
     };
-    if let (true, Some(first_leaf)) = (compact_validator_blocks, first_note_leaf_index) {
-        let cenv = CompactBlockStorageEnvelope {
-            first_note_leaf_index: first_leaf,
-            total_stripped_notes,
+    if let Some((note_tree_epoch, note_positions)) = resolved_positions {
+        let cenv = CompactBlockStorageEnvelopeV3 {
+            note_tree_epoch,
+            note_positions,
             inner: env,
         };
         let bin = postcard::to_allocvec(&cenv)?;
-        let mut out = String::with_capacity(BLOCK_STORAGE_COMPACT_PREFIX.len() + bin.len() * 2);
-        out.push_str(BLOCK_STORAGE_COMPACT_PREFIX);
+        let mut out =
+            String::with_capacity(BLOCK_STORAGE_COMPACT_V3_PREFIX.len() + bin.len() * 2);
+        out.push_str(BLOCK_STORAGE_COMPACT_V3_PREFIX);
         out.push_str(&hex::encode(bin));
         return Ok(out);
     }
@@ -456,6 +576,39 @@ pub fn encode_block_storage_with_note_offset(
     out.push_str(BLOCK_STORAGE_BIN_PREFIX);
     out.push_str(&hex::encode(bin));
     Ok(out)
+}
+
+/// Lightweight header + `bft_qc` extractor working identically on JSON, `FORTBK01:`, `FORTBK02:`,
+/// AND `FORTBK03:` WITHOUT requiring note rehydration (`BENCH-004`, `STORAGE-003`).
+pub fn decode_block_header_and_qc_storage(
+    raw: &str,
+) -> Result<(crate::types::BlockHeader, Option<crate::bft::QuorumCertificate>)> {
+    if let Some(hex_body) = raw.strip_prefix(BLOCK_STORAGE_COMPACT_V3_PREFIX) {
+        let bin = hex::decode(hex_body)?;
+        let cenv: CompactBlockStorageEnvelopeV3 = postcard::from_bytes(&bin)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK03 compact block storage postcard: {e}"))?;
+        let header: crate::types::BlockHeader = serde_json::from_slice(&cenv.inner.header_json)?;
+        let bft_qc = serde_json::from_slice(&cenv.inner.bft_qc_json)?;
+        return Ok((header, bft_qc));
+    }
+    if let Some(hex_body) = raw.strip_prefix(BLOCK_STORAGE_COMPACT_PREFIX) {
+        let bin = hex::decode(hex_body)?;
+        let cenv: CompactBlockStorageEnvelope = postcard::from_bytes(&bin)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK02 compact block storage postcard: {e}"))?;
+        let header: crate::types::BlockHeader = serde_json::from_slice(&cenv.inner.header_json)?;
+        let bft_qc = serde_json::from_slice(&cenv.inner.bft_qc_json)?;
+        return Ok((header, bft_qc));
+    }
+    if let Some(hex_body) = raw.strip_prefix(BLOCK_STORAGE_BIN_PREFIX) {
+        let bin = hex::decode(hex_body)?;
+        let env: BlockStorageEnvelope = postcard::from_bytes(&bin)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK01 block storage postcard: {e}"))?;
+        let header: crate::types::BlockHeader = serde_json::from_slice(&env.header_json)?;
+        let bft_qc = serde_json::from_slice(&env.bft_qc_json)?;
+        return Ok((header, bft_qc));
+    }
+    let blk: Block = serde_json::from_str(raw)?;
+    Ok((blk.header, blk.bft_qc))
 }
 
 const RECEIPT_STORAGE_BIN_PREFIX: &str = "FORTRC01:";
@@ -516,11 +669,73 @@ pub fn decode_block_storage(raw: &str) -> Result<Block> {
 }
 
 /// Decodes a persisted SQLite block record, transparently rehydrating and commitment-verifying
-/// stripped `encrypted_notes` on `FORTBK02:` compact blocks from `provider` (`[CRIT-04]`).
+/// stripped `encrypted_notes` on `FORTBK02:` / `FORTBK03:` compact blocks from `provider` (`STORAGE-003`).
 pub fn decode_block_storage_with_provider(
     raw: &str,
     provider: Option<&dyn fort_state::StateProvider>,
 ) -> Result<Block> {
+    if let Some(hex_body) = raw.strip_prefix(BLOCK_STORAGE_COMPACT_V3_PREFIX) {
+        let bin = hex::decode(hex_body)?;
+        let mut cenv: CompactBlockStorageEnvelopeV3 = postcard::from_bytes(&bin)
+            .map_err(|e| anyhow::anyhow!("invalid FORTBK03 compact block storage postcard: {e}"))?;
+        if !cenv.note_positions.is_empty() {
+            let prov = provider.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "FORTBK03 compact block requires StateProvider to rehydrate {} stripped encrypted_notes",
+                    cenv.note_positions.len()
+                )
+            })?;
+            // Group lookups by epoch while preserving exact original position order (`STORAGE-003`).
+            let mut by_epoch: std::collections::BTreeMap<u64, Vec<u64>> =
+                std::collections::BTreeMap::new();
+            for &(ep, idx) in &cenv.note_positions {
+                by_epoch.entry(ep).or_default().push(idx);
+            }
+            let mut fetched: std::collections::HashMap<(u64, u64), fort_state::ShieldedNoteRecord> =
+                std::collections::HashMap::with_capacity(cenv.note_positions.len());
+            for (ep, idxs) in by_epoch {
+                let recs = prov.list_notes_by_epoch_and_indices(ep, &idxs)?;
+                for rec in recs {
+                    fetched.insert((ep, rec.leaf_index), rec);
+                }
+            }
+            let mut cursor = 0usize;
+            for (body, rcpt) in cenv.inner.txs.iter_mut().zip(cenv.inner.receipts.iter()) {
+                if rcpt.success {
+                    if let crate::types::TxKind::Shielded(ref mut s) = body.kind {
+                        if s.encrypted_notes.is_empty() && !s.output_commitments.is_empty() {
+                            let need = s.output_commitments.len();
+                            anyhow::ensure!(
+                                cursor + need <= cenv.note_positions.len(),
+                                "FORTBK03 note rehydration cursor overflow"
+                            );
+                            let mut rehydrated = Vec::with_capacity(need);
+                            for (j, expected_cm) in s.output_commitments.iter().enumerate() {
+                                let pos = cenv.note_positions[cursor + j];
+                                let rec = fetched.get(&pos).ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "FORTBK03 missing note at epoch {} leaf {}",
+                                        pos.0,
+                                        pos.1
+                                    )
+                                })?;
+                                anyhow::ensure!(
+                                    &rec.commitment == expected_cm,
+                                    "FORTBK03 rehydrated note commitment mismatch at epoch {} leaf {}",
+                                    pos.0,
+                                    pos.1
+                                );
+                                rehydrated.push(rec.encrypted_note.clone());
+                            }
+                            s.encrypted_notes = rehydrated;
+                            cursor += need;
+                        }
+                    }
+                }
+            }
+        }
+        return postcard_envelope_to_block(cenv.inner);
+    }
     if let Some(hex_body) = raw.strip_prefix(BLOCK_STORAGE_COMPACT_PREFIX) {
         let bin = hex::decode(hex_body)?;
         let mut cenv: CompactBlockStorageEnvelope = postcard::from_bytes(&bin)

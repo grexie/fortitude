@@ -58,6 +58,29 @@ impl LocalFeeMarket {
         }
     }
 
+    /// Bounded per-contract hotspot congestion multiplier in basis points (`10_000` = 1.0× up to
+    /// `100_000` = 10.0×), enabling local hotspot surge pricing even under V11+ `fixed_resource_fees`
+    /// without penalizing unrelated cold contracts or pure shielded transfers (`MONETARY-013`).
+    pub fn hotspot_multiplier_bps(&self, target: Option<Address>) -> u128 {
+        const BPS_BASE: u128 = 10_000;
+        const MAX_HOTSPOT_BPS: u128 = 100_000; // capped at 10×
+        let Some(addr) = target else {
+            return BPS_BASE;
+        };
+        let Some(&hot_fee) = self.hotspot_base_fees.get(&addr) else {
+            return BPS_BASE;
+        };
+        let min_f = self.min_base_fee.max(1);
+        if hot_fee <= min_f {
+            return BPS_BASE;
+        }
+        hot_fee
+            .saturating_mul(BPS_BASE)
+            .checked_div(min_f)
+            .unwrap_or(MAX_HOTSPOT_BPS)
+            .clamp(BPS_BASE, MAX_HOTSPOT_BPS)
+    }
+
     /// Computes `(gas_paid, base_fee_burned, priority_tip)` strictly in `u128` integer math.
     pub fn split_fee(&self, target: Option<Address>, fuel_consumed: u64, gas_price: u128) -> (u128, u128, u128) {
         let base_fee = self.base_fee_for(target);
@@ -116,7 +139,8 @@ impl LocalFeeMarket {
                 .saturating_mul(target - used)
                 / target
                 / denom;
-            cur.saturating_sub(delta).max(min_fee)
+            // Ensure integer truncation never stalls `cur` permanently above `min_fee` (`MONETARY-013`).
+            cur.saturating_sub(delta.max(1)).max(min_fee)
         } else {
             cur
         }

@@ -24,9 +24,20 @@ fn main() -> Result<()> {
             digest,
         );
     }
+    if !args.is_empty() && args[0] == "--koala-sdr-trial" {
+        let depth = if args.len() >= 2 {
+            args[1]
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-utf8 depth"))?
+                .parse::<usize>()?
+        } else {
+            6
+        };
+        return fort_sdr::koala_sdr::run_koala_sdr_trial(depth);
+    }
     ensure!(
         args.len() == 2 && args[0] == "--synthetic-32gib",
-        "usage: fort-sdr --synthetic-32gib NEW_DIRECTORY (requires > 490 GiB free) or (--repair-fixture | --repair-8mib | --repair-32gib) NEW_DIRECTORY PACKED_PREFIX COMM_D"
+        "usage: fort-sdr --koala-sdr-trial [DEPTH] | --synthetic-32gib NEW_DIRECTORY (requires > 490 GiB free) | (--repair-fixture | --repair-8mib | --repair-32gib) NEW_DIRECTORY PACKED_PREFIX COMM_D"
     );
     fort_sdr::full_trial(std::path::Path::new(&args[1]))
 }

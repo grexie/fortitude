@@ -51,6 +51,7 @@ pub(super) fn build_shielded_tx(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract: None,

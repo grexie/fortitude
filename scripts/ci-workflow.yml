@@ -1,0 +1,88 @@
+name: Fortitude Security & Protocol CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  python-deploy-and-bench-gates:
+    name: Deploy & Benchmark Integrity Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run deploy security & ECS placement/reader gates
+        run: |
+          python3 -m unittest deploy/test_deploy_security.py
+          python3 -m unittest discover -s deploy/ecs-fargate -p "test_*.py"
+      - name: Run chaos benchmark integrity & oracle gates
+        run: |
+          python3 -m unittest tools/chaos_4h/test_bench_integrity.py
+          python3 tools/chaos_4h/test_restart_and_oracle.py
+
+  grants-portal-web-and-server:
+    name: Grants Portal Web & Solid App
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Test & build Grants web UI
+        working-directory: apps/grants/web
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Test & check Grants Solid server (host + wasm32-wasip2)
+        working-directory: apps/grants/solid-app
+        run: |
+          cargo test --lib
+          cargo check --target wasm32-wasip2 --release
+
+  rust-protocol-and-zk-gates:
+    name: Protocol Workspace, ZK Soundness & Overflow Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fort
+      - name: Checkout companion solid-wasm runtime
+        uses: actions/checkout@v4
+        with:
+          repository: grexie/solid
+          token: ${{ secrets.SOLID_WASM_READ_TOKEN || github.token }}
+          path: solid-wasm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fort
+      - name: ZK-002 Plonky3 FRI Soundness Gate
+        working-directory: fort
+        run: |
+          cargo test -p fort-zk --lib zk002_p3_security_soundness_gate -- --nocapture
+      - name: ZK-008 Overflow- & Debug-Assertion-Checked ZK Gate
+        working-directory: fort
+        env:
+          RUSTFLAGS: "-C overflow-checks=on -C debug-assertions=on"
+        run: |
+          cargo test -p fort-zk --lib koala::custody_air::tests -- --nocapture
+          cargo test -p fort-zk --lib koala::l2::tests -- --nocapture
+          cargo check -p fort-zk --target wasm32-unknown-unknown
+      - name: Full Workspace Protocol & Compiler Test Suite
+        working-directory: fort
+        run: |
+          cargo test --workspace --all-targets

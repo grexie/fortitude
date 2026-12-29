@@ -1,4 +1,4 @@
-# Fortitude v0.6.0 Prometheus Scrape Configuration
+# Fortitude v0.8.7 Prometheus Scrape Configuration
 # Scrape internal-only validator/RPC /metrics endpoints (default 127.0.0.1:9100 / :9101).
 # Never expose port 9100/9101 on public interfaces; use localhost, WireGuard, or SSH tunnels.
 

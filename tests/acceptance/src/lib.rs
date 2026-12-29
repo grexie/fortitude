@@ -162,6 +162,7 @@ mod tests {
                 encrypted_notes: vec![enc_recip, enc_change],
                 attached_value_commitment: val_cm,
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee,
                 caller_tag,
                 target_contract: None,
@@ -241,6 +242,7 @@ mod tests {
                 encrypted_notes: vec![enc_change, enc_decoy],
                 attached_value_commitment: val_cm,
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee,
                 caller_tag,
                 target_contract: Some(contract),
@@ -1573,6 +1575,7 @@ mod tests {
                         encrypted_notes: vec![],
                         attached_value_commitment: [0u8; 32],
                         disclosed_value: None,
+                        has_mode_b_deposit: false,
                         fee: 5_000_000,
                         caller_tag: [0u8; 32],
                         target_contract: Some(contract),
@@ -1728,8 +1731,18 @@ mod tests {
             FortVm::with_defaults().unwrap(),
         );
         let deployer = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let faucet_seed32: [u8; 32] = deployer.seed.as_slice().try_into().unwrap();
+        let faucet_wallet = ShieldedWallet::from_master_seed(&faucet_seed32).unwrap();
         root1
             .credit_genesis_account(deployer.address(), 1_000_000_000_000)
+            .unwrap();
+        // Seed faucet shielded treasury at height 0 (`MONETARY-006`/`MONETARY-011` forbid genesis mint after height 0).
+        root1
+            .mint_genesis_shielded_note(
+                &faucet_wallet.payment_address(),
+                2 * 10u128.pow(18),
+                b"faucet-treasury",
+            )
             .unwrap();
 
         // Deploy & initialize FIR1 token ("Fortitude Test Token", "tFIR1", 18 dec, drip=1000, cd=1)
@@ -1821,8 +1834,6 @@ mod tests {
         let icon_url = b"https://fortitude.grexie.com/tokens/tfrc20.svg";
         init_pl.extend_from_slice(&(icon_url.len() as u16).to_le_bytes());
         init_pl.extend_from_slice(icon_url);
-        let faucet_seed32: [u8; 32] = deployer.seed.as_slice().try_into().unwrap();
-        let faucet_wallet = ShieldedWallet::from_master_seed(&faucet_seed32).unwrap();
         let holder = faucet_wallet.derive_caller_tag(&fir1_addr, None);
         let supply = 1_000_000 * 10u128.pow(18);
         init_pl.extend_from_slice(&supply.to_le_bytes());
@@ -1920,10 +1931,7 @@ mod tests {
         assert_eq!(&b_meta.receipts[1].output[2..], icon_url, "iconUrl() must return SVG URL");
         assert!(b_meta.receipts[2].success, "configureFaucet failed");
 
-        // 3. Testnet Faucet drip for FRC-20 (now executed via canonical Winterfell PQ FRI STARK tx)!
-        root1
-            .mint_genesis_shielded_note(&faucet_wallet.payment_address(), 2 * 10u128.pow(18), b"faucet-treasury")
-            .unwrap();
+        // 3. Testnet Faucet drip for FRC-20 (executed via canonical PQ FRI STARK tx)!
         let faucet = TestnetFaucet::new(
             root1.clone(),
             FaucetConfig {
@@ -1962,17 +1970,21 @@ mod tests {
         check(&[&b"b:"[..], &alice_tag].concat(), 10 * 10u128.pow(18));
         check(&[&b"b:"[..], &holder].concat(), supply - 10 * 10u128.pow(18));
 
-        // 4. Verify Consensus Upgradeability exact 2/3 distinct-validator signaling quorum (`[P1-10]`)!
+        // 4. Verify Consensus Upgradeability strict > 2/3 distinct-validator signaling quorum (`CONSENSUS-005`, `[P1-10]`)!
         let mut hdrs = vec![b1.header.clone(), b2.header.clone(), b3.header.clone()];
         let val_set = [hdrs[0].proposer, Address([2u8; 32]), Address([3u8; 32])];
         hdrs[0].upgrade_signal = Some(5);
         hdrs[1].upgrade_signal = Some(5);
-        // Same proposer signaling twice counts as 1/3 -> MUST NOT reach 2/3 quorum!
+        // Same proposer signaling twice counts as 1/3 -> MUST NOT reach > 2/3 quorum!
         assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
-        // Distinct 2nd validator signaling -> exact 2/3 (2*3 >= 3*2) REACHES quorum!
+        // Distinct 2nd validator signaling -> exact 2/3 (2*3 == 3*2) STILL MUST NOT reach strict > 2/3 quorum!
         hdrs[1].proposer = Address([2u8; 32]);
+        assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
+        // Distinct 3rd validator signaling -> 3/3 (3*3 > 3*2) REACHES strict > 2/3 quorum!
+        hdrs[2].proposer = Address([3u8; 32]);
+        hdrs[2].upgrade_signal = Some(5);
         assert!(ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
-        hdrs[1].upgrade_signal = None;
+        hdrs[2].upgrade_signal = None;
         assert!(!ProtocolSchedule::signaling_quorum_reached(&hdrs, 5, Some(&val_set), 2, 3));
 
         // 5. Boot a 2nd root validator hydrated identically and verify 2/3+ Quorum State-Sync
@@ -2416,6 +2428,7 @@ mod tests {
                     allow_fee_sponsorship: false,
                     fixed_resource_fees: false,
                     allow_fip115_custody: false,
+                    ..ProtocolParams::v6_testnet_042_shielded_tips()
                 },
                 quorum_num: 2,
                 quorum_den: 3,
@@ -2432,13 +2445,15 @@ mod tests {
             assert_eq!(sched.params_for_height_with_activations(4, &act).protocol_version, 5);
             assert_eq!(sched.params_for_height_with_activations(5, &act).protocol_version, 6);
 
-            // Signed readiness votes from a 3-validator pinned roster: 1/3 fails, 2/3 succeeds!
+            // Signed readiness votes from a 3-validator pinned roster (`CONSENSUS-005` strict > 2/3):
+            // 1/3 fails, exact 2/3 (2*3 == 3*2) fails, 3/3 (3*3 > 3*2) succeeds!
             let v1 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
             let v2 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
             let v3 = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
             let roster = vec![v1.address(), v2.address(), v3.address()];
             let vote1 = fort_node::SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &v1).unwrap();
             let vote2 = fort_node::SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &v2).unwrap();
+            let vote3 = fort_node::SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 5, 1, &v3).unwrap();
             assert!(!ProtocolSchedule::signed_roster_quorum_reached(
                 &[vote1.clone(), vote1.clone()],
                 DEFAULT_CHAIN_ID,
@@ -2447,8 +2462,16 @@ mod tests {
                 2,
                 3
             ));
+            assert!(!ProtocolSchedule::signed_roster_quorum_reached(
+                &[vote1.clone(), vote2.clone()],
+                DEFAULT_CHAIN_ID,
+                5,
+                &roster,
+                2,
+                3
+            ));
             assert!(ProtocolSchedule::signed_roster_quorum_reached(
-                &[vote1, vote2],
+                &[vote1, vote2, vote3],
                 DEFAULT_CHAIN_ID,
                 5,
                 &roster,
@@ -2748,6 +2771,7 @@ mod tests {
                 allow_fee_sponsorship: false,
                 fixed_resource_fees: false,
                 allow_fip115_custody: false,
+                ..ProtocolParams::v6_testnet_042_shielded_tips()
             },
             quorum_num: 2,
             quorum_den: 3,
@@ -2767,8 +2791,16 @@ mod tests {
             fort_crypto::random_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
         ));
 
-        // Phase A: Leader produces block 1 (v5), records Vote #1 from k1, then restarts!
-        let vote1 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 6, 1, &k1).unwrap();
+        // Phase A: Leader produces block 1 (v5), records Vote #1 from k1 bound to genesis_hash (`CONSENSUS-005`/`CONSENSUS-010`), then restarts!
+        let genesis_hash = fort_node::default_genesis_hash(DEFAULT_CHAIN_ID);
+        let vote1 = SignedReadinessVote::sign_with_genesis(
+            DEFAULT_CHAIN_ID,
+            Some(genesis_hash),
+            6,
+            1,
+            &k1,
+        )
+        .unwrap();
         {
             let prov = Arc::new(SqliteStateProvider::open(&db_path).unwrap());
             let leader = FortNode::new(mk_cfg(k1.clone()), prov, FortVm::with_defaults().unwrap());
@@ -2790,14 +2822,34 @@ mod tests {
         bootstrap_from_quorum(&replica, &[peer_url.clone()], Some(&roster), 1).await.unwrap();
         assert_eq!(replica.pending_readiness_votes().len(), 1, "replica pulled Vote #1 over /sync/upgrade-votes");
 
-        // k2 sends Vote #2 to leader over HTTP `/sync/upgrade-vote`
-        let vote2 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, 6, 1, &k2).unwrap();
+        // k2 sends Vote #2 to leader over HTTP `/sync/upgrade-vote` (exact 2/3: NOT yet strict > 2/3 per CONSENSUS-005!)
+        let vote2 = SignedReadinessVote::sign_with_genesis(
+            DEFAULT_CHAIN_ID,
+            Some(genesis_hash),
+            6,
+            1,
+            &k2,
+        )
+        .unwrap();
         relay_upgrade_vote_to_peer(&peer_url, &vote2).await.unwrap();
         assert_eq!(leader.pending_readiness_votes().len(), 2);
+        assert_eq!(leader.active_protocol_params(2).protocol_version, 5);
+
+        // k3 sends Vote #3 to leader over HTTP `/sync/upgrade-vote` (strict > 2/3 = 3/3!)
+        let vote3 = SignedReadinessVote::sign_with_genesis(
+            DEFAULT_CHAIN_ID,
+            Some(genesis_hash),
+            6,
+            1,
+            &k3,
+        )
+        .unwrap();
+        relay_upgrade_vote_to_peer(&peer_url, &vote3).await.unwrap();
+        assert_eq!(leader.pending_readiness_votes().len(), 3);
 
         // Leader produces block 2 -> MUST activate protocol version 6!
         let b2 = leader.produce_block_now().await.unwrap();
-        assert_eq!(b2.header.protocol_version, 6, "2/3 signed votes across restart MUST activate version 6!");
+        assert_eq!(b2.header.protocol_version, 6, "strict > 2/3 signed votes across restart MUST activate version 6!");
 
         // Replica syncs via bootstrap_from_quorum (pulls Vote #2 + block 2) and agrees on version 6!
         bootstrap_from_quorum(&replica, &[peer_url], Some(&roster), 1).await.unwrap();
@@ -2821,12 +2873,56 @@ mod tests {
 
         let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let mut cfg = legacy_v4_shared_config();
-        cfg.validator_key = kp;
+        // `examples/forlica/FRC20.for` implements `IFRC20Push.transferAndCall` (`call-contract`, Protocol V13).
+        let mut v13_pub_params = fort_node::ProtocolParams::v13_080_feature_freeze();
+        v13_pub_params.shielded_only = false;
+        v13_pub_params.fixed_resource_fees = false;
+        cfg.protocol_schedule = fort_node::ProtocolSchedule {
+            base: v13_pub_params,
+            upgrades: Vec::new(),
+            local_upgrade_signal: None,
+        };
+        cfg.validator_key = kp.clone();
+        cfg.trusted_validators = vec![kp.address()];
         let node = FortNode::new(
             cfg,
             Arc::new(MemoryStateProvider::new()),
             FortVm::with_defaults().unwrap(),
         );
+        let commit_bft = |height: u64| {
+            let node = node.clone();
+            let kp = kp.clone();
+            async move {
+                let staged = node
+                    .build_block_proposal(0, 1_700_000_000_000 + height * 1_000, None, vec![])
+                    .await
+                    .unwrap();
+                let vote = fort_node::bft::BftVote::sign(
+                    node.chain_id(),
+                    node.genesis_hash(),
+                    staged.block.header.protocol_version,
+                    height,
+                    0,
+                    fort_node::bft::BftVoteType::Commit,
+                    staged.block.header.block_hash(),
+                    staged.block.header.timestamp_ms,
+                    staged.roots,
+                    staged.manifest_hash,
+                    None,
+                    &kp,
+                )
+                .unwrap();
+                let blk = staged.block.clone();
+                node.commit_finalized_block(
+                    staged,
+                    fort_node::bft::QuorumCertificate::from_votes(&[vote]).unwrap(),
+                )
+                .await
+                .unwrap();
+                blk
+            }
+        };
+        let mut next_h = 1u64;
         let owner = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let alice = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let bob = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
@@ -2836,7 +2932,7 @@ mod tests {
 
         let encode_init = |name: &str, sym: &str, supply: u128, holder_tag: [u8; 32]| {
             let mut pl = Vec::new();
-            pl.extend_from_slice(&fort_crypto::fip4_selector("init(string,string,u8,string,uint256,tag32)"));
+            pl.extend_from_slice(&fort_crypto::INIT_SELECTOR);
             pl.extend_from_slice(&(name.len() as u16).to_le_bytes());
             pl.extend_from_slice(name.as_bytes());
             pl.extend_from_slice(&(sym.len() as u16).to_le_bytes());
@@ -2887,7 +2983,8 @@ mod tests {
             &owner,
         ).unwrap();
         node.submit_tx(d1).unwrap();
-        let v1 = node.produce_block_now().await.unwrap().receipts[0].deployed_contract.unwrap();
+        let v1 = commit_bft(next_h).await.receipts[0].deployed_contract.unwrap();
+        next_h += 1;
 
         let d2 = TxEnvelope::sign_public(
             TxBody {
@@ -2901,7 +2998,8 @@ mod tests {
             &owner,
         ).unwrap();
         node.submit_tx(d2).unwrap();
-        let v2 = node.produce_block_now().await.unwrap().receipts[0].deployed_contract.unwrap();
+        let v2 = commit_bft(next_h).await.receipts[0].deployed_contract.unwrap();
+        next_h += 1;
         assert_ne!(v1, v2);
 
         // 2. Initialize V1 with 1,000 units to Alice (V1 tag), Alice sends 300 to Bob (V1 tag)
@@ -2919,7 +3017,8 @@ mod tests {
             &owner,
         ).unwrap();
         node.submit_tx(init_v1).unwrap();
-        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+        assert!(commit_bft(next_h).await.receipts[0].success);
+        next_h += 1;
 
         let xfer_v1 = TxEnvelope::sign_public(
             TxBody {
@@ -2933,7 +3032,8 @@ mod tests {
             &alice,
         ).unwrap();
         node.submit_tx(xfer_v1).unwrap();
-        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+        assert!(commit_bft(next_h).await.receipts[0].success);
+        next_h += 1;
 
         // Snapshot V1 balances before cutover
         let b_a1 = u128::from_le_bytes(node.call_contract_readonly(v1, [0; 32], encode_bal(alice_v1)).await.unwrap()[..16].try_into().unwrap());
@@ -2958,7 +3058,8 @@ mod tests {
             &owner,
         ).unwrap();
         node.submit_tx(init_v2).unwrap();
-        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+        assert!(commit_bft(next_h).await.receipts[0].success);
+        next_h += 1;
 
         for (i, (dst_tag, amt)) in [(alice_v2, b_a1), (bob_v2, b_b1)].into_iter().enumerate() {
             let mig_tx = TxEnvelope::sign_public(
@@ -2973,7 +3074,8 @@ mod tests {
                 &owner,
             ).unwrap();
             node.submit_tx(mig_tx).unwrap();
-            assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+            assert!(commit_bft(next_h).await.receipts[0].success);
+            next_h += 1;
         }
 
         // 4. Verify both Alice AND Bob can spend on successor V2 under their remapped V2 tags with exact supply conservation!
@@ -2989,7 +3091,8 @@ mod tests {
             &alice,
         ).unwrap();
         node.submit_tx(spend_a).unwrap();
-        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+        assert!(commit_bft(next_h).await.receipts[0].success);
+        next_h += 1;
 
         let spend_b = TxEnvelope::sign_public(
             TxBody {
@@ -3003,7 +3106,7 @@ mod tests {
             &bob,
         ).unwrap();
         node.submit_tx(spend_b).unwrap();
-        assert!(node.produce_block_now().await.unwrap().receipts[0].success);
+        assert!(commit_bft(next_h).await.receipts[0].success);
 
         let b_a2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], encode_bal(alice_v2)).await.unwrap()[..16].try_into().unwrap());
         let b_b2 = u128::from_le_bytes(node.call_contract_readonly(v2, [0; 32], encode_bal(bob_v2)).await.unwrap()[..16].try_into().unwrap());
@@ -3062,10 +3165,56 @@ mod tests {
     ///   exact spendable supply conservation across V1 (`0`) + V2 (`1,000`) == `1,000`!
     #[tokio::test]
     async fn v032_p1_10_one_way_freeze_allowance_reset_signed_manifest_cutover() {
-        let v1_src = std::fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/forlica/FRC20.for"),
-        )
-        .unwrap();
+        // Opt-in freezable V1 FRC-20 migration source (base `examples/forlica/FRC20.for` is unfreezable per `FRC-009`).
+        let v1_src = r#"
+            pragma forlica ^0.8.0;
+            contract FreezableFRC20V1 {
+                string public name;
+                string public symbol;
+                uint8 public decimals;
+                string public iconUrl;
+                uint256 public totalSupply;
+                tag32 public owner;
+                bool public frozen;
+                mapping(tag32 => uint256) public balanceOf;
+                mapping(tag32 => mapping(tag32 => uint256)) public allowance;
+
+                constructor(
+                    string memory _name,
+                    string memory _symbol,
+                    uint8 _decimals,
+                    string memory _iconUrl,
+                    uint256 _initialSupply,
+                    tag32 _initialHolder
+                ) {
+                    name = _name;
+                    symbol = _symbol;
+                    decimals = _decimals;
+                    iconUrl = _iconUrl;
+                    totalSupply = _initialSupply;
+                    owner = msg.sender;
+                    frozen = false;
+                    balanceOf[_initialHolder] = _initialSupply;
+                }
+                function freeze() external returns (bool) {
+                    require(msg.sender == owner, "FRC20: only owner");
+                    frozen = true;
+                    return true;
+                }
+                function transfer(tag32 to, uint256 amount) external returns (bool) {
+                    require(!frozen, "FRC20: frozen");
+                    require(balanceOf[msg.sender] >= amount, "FRC20: insufficient");
+                    balanceOf[msg.sender] -= amount;
+                    balanceOf[to] += amount;
+                    return true;
+                }
+                function approve(tag32 spender, uint256 amount) external returns (bool) {
+                    require(!frozen, "FRC20: frozen");
+                    allowance[msg.sender][spender] = amount;
+                    return true;
+                }
+            }
+        "#;
         let v2_src = r#"
             pragma forlica ^0.1.0;
             contract TokenV2 {
@@ -3166,8 +3315,8 @@ mod tests {
         let alice_v2 = tag_for(alice.address(), v2);
         let bob_v2 = tag_for(bob.address(), v2);
 
-        // 2. Init ACTUAL FRC20.for V1 (supply 1,000 -> Alice; owner = msg.sender = owner_v1)
-        let mut init1 = fort_crypto::fip4_selector("init(string,string,u8,string,uint256,tag32)").to_vec();
+        // 2. Init opt-in freezable FRC20 V1 (supply 1,000 -> Alice; owner = msg.sender = owner_v1)
+        let mut init1 = fort_crypto::INIT_SELECTOR.to_vec();
         for s in ["RefToken", "RFT"] {
             init1.extend_from_slice(&(s.len() as u16).to_le_bytes());
             init1.extend_from_slice(s.as_bytes());
@@ -3239,7 +3388,7 @@ mod tests {
         assert!(!old_rcpt.success, "V1 FRC20.for spend MUST revert after source freeze!");
 
         // 5. Init V2 pinned to exact `(schema_id, allocations_root)` & verify mismatched root REVERTS!
-        let mut init2 = fort_crypto::fip4_selector("init(tag32,bytes32,bytes32)").to_vec();
+        let mut init2 = fort_crypto::INIT_SELECTOR.to_vec();
         init2.extend_from_slice(&owner_v2);
         init2.extend_from_slice(&schema_id);
         init2.extend_from_slice(&allocations_root);

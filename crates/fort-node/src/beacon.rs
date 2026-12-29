@@ -12,8 +12,59 @@ use anyhow::{bail, ensure, Result};
 use fort_crypto::{sha3_256, Address};
 use fort_state::{StateProvider, StateWriteBatch};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// Block-height window schedule for non-overlapping commit and reveal phases (`CONSENSUS-006`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeaconWindowConfig {
+    /// Total blocks per beacon epoch (aligned with `EpochConfig.blocks_per_epoch`, default `1_800`).
+    pub blocks_per_epoch: u64,
+    /// Commit phase spans `[0, commit_window_blocks)` within each epoch.
+    pub commit_window_blocks: u64,
+    /// Reveal phase spans `[commit_window_blocks, commit_window_blocks + reveal_window_blocks)`.
+    pub reveal_window_blocks: u64,
+}
+
+impl Default for BeaconWindowConfig {
+    fn default() -> Self {
+        Self {
+            blocks_per_epoch: 1_800,
+            commit_window_blocks: 900,
+            reveal_window_blocks: 900,
+        }
+    }
+}
+
+impl BeaconWindowConfig {
+    /// Offset within the epoch for `height` (`0..blocks_per_epoch`).
+    pub fn offset_in_epoch(&self, height: u64) -> u64 {
+        let bpe = self.blocks_per_epoch.max(2);
+        height % bpe
+    }
+
+    /// Epoch number corresponding to `height` (`1`-indexed so height `1..=bpe` maps to epoch `1`).
+    pub fn epoch_for_height(&self, height: u64) -> u64 {
+        let bpe = self.blocks_per_epoch.max(2);
+        if height == 0 {
+            0
+        } else {
+            ((height - 1) / bpe) + 1
+        }
+    }
+
+    pub fn is_commit_window(&self, height: u64) -> bool {
+        let off = self.offset_in_epoch(height.saturating_sub(1));
+        off < self.commit_window_blocks.max(1)
+    }
+
+    pub fn is_reveal_window(&self, height: u64) -> bool {
+        let cw = self.commit_window_blocks.max(1);
+        let rw = self.reveal_window_blocks.max(1);
+        let off = self.offset_in_epoch(height.saturating_sub(1));
+        off >= cw && off < cw.saturating_add(rw)
+    }
+}
 
 /// Durable state namespace for the V13 PQ commit-reveal randomness beacon.
 pub fn beacon_registry_address() -> Address {
@@ -64,6 +115,10 @@ pub struct BeaconEpochRecord {
     pub beacon_value: [u8; 32],
     pub commits: BTreeMap<Address, [u8; 32]>,
     pub reveals: BTreeMap<Address, [u8; 32]>,
+    /// Committee members who submitted a commit for `epoch` but failed to reveal before
+    /// finalization (`CONSENSUS-006`: penalized / excluded from epoch rewards).
+    #[serde(default)]
+    pub non_revealers: BTreeSet<Address>,
 }
 
 impl BeaconEpochRecord {
@@ -75,6 +130,7 @@ impl BeaconEpochRecord {
             beacon_value: prev_beacon,
             commits: BTreeMap::new(),
             reveals: BTreeMap::new(),
+            non_revealers: BTreeSet::new(),
         }
     }
 
@@ -166,15 +222,31 @@ impl BeaconEngine {
         Ok(self.load_summary()?.beacon_root())
     }
 
-    /// Submits a validator's commit for `epoch`. Rejects duplicate commits, closed/reveal-phase
-    /// epochs (preventing offline grinding!), or non-sequential epochs.
-    pub fn submit_commit(
+    /// Stages a committee- & window-enforced beacon commit into a `StateWriteBatch` without
+    /// committing directly (`CONSENSUS-006`, `MONETARY-001`), enabling atomic block execution!
+    pub fn stage_submit_commit_with_policy(
         &self,
         epoch: u64,
         sender: Address,
         commitment: [u8; 32],
-    ) -> Result<BeaconEpochRecord> {
+        current_height: Option<u64>,
+        window_cfg: Option<BeaconWindowConfig>,
+        committee: Option<&[Address]>,
+    ) -> Result<(BeaconEpochRecord, StateWriteBatch)> {
         ensure!(commitment != [0u8; 32], "beacon commitment must be non-zero");
+        if let Some(roster) = committee {
+            ensure!(
+                roster.contains(&sender),
+                "CONSENSUS-006: beacon commit sender {} is not in active committee",
+                sender.to_bech32m()
+            );
+        }
+        if let (Some(h), Some(wcfg)) = (current_height, window_cfg) {
+            ensure!(
+                wcfg.is_commit_window(h),
+                "CONSENSUS-006: beacon commit at height {h} is outside commit window"
+            );
+        }
         let mut summary = self.load_summary()?;
         ensure!(
             epoch == summary.latest_epoch.saturating_add(1),
@@ -212,6 +284,19 @@ impl BeaconEngine {
             (self.reg_addr, b"root".to_vec()),
             Some(summary.beacon_root().to_vec()),
         );
+        Ok((rec, batch))
+    }
+
+    /// Submits a validator's commit for `epoch`. Rejects duplicate commits, closed/reveal-phase
+    /// epochs (preventing offline grinding!), or non-sequential epochs.
+    pub fn submit_commit(
+        &self,
+        epoch: u64,
+        sender: Address,
+        commitment: [u8; 32],
+    ) -> Result<BeaconEpochRecord> {
+        let (rec, batch) =
+            self.stage_submit_commit_with_policy(epoch, sender, commitment, None, None, None)?;
         self.provider.commit_batch(batch)?;
         Ok(rec)
     }
@@ -231,20 +316,38 @@ impl BeaconEngine {
         Ok(rec)
     }
 
-    /// Submits a validator's reveal for `epoch`, verifying `Address::from_pubkey(pubkey) == sender`
-    /// and exact preimage commitment binding. Automatically closes the commit window (`RevealOpen`)
-    /// so no late commits can grind against published reveals!
-    pub fn submit_reveal(
+    /// Stages a committee- & window-enforced beacon reveal into a `StateWriteBatch` without
+    /// committing directly (`CONSENSUS-006`, `MONETARY-001`). Enforces hard separation between
+    /// commit and reveal windows when `current_height` + `window_cfg` are supplied so no early
+    /// reveal can prematurely close the commit phase for honest validators!
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_submit_reveal_with_policy(
         &self,
         epoch: u64,
         sender: Address,
         pubkey: &[u8],
         secret: [u8; 32],
-    ) -> Result<BeaconEpochRecord> {
+        current_height: Option<u64>,
+        window_cfg: Option<BeaconWindowConfig>,
+        committee: Option<&[Address]>,
+    ) -> Result<(BeaconEpochRecord, StateWriteBatch)> {
         ensure!(
             Address::from_pubkey(pubkey) == sender,
             "beacon reveal pubkey does not derive sender address"
         );
+        if let Some(roster) = committee {
+            ensure!(
+                roster.contains(&sender),
+                "CONSENSUS-006: beacon reveal sender {} is not in active committee",
+                sender.to_bech32m()
+            );
+        }
+        if let (Some(h), Some(wcfg)) = (current_height, window_cfg) {
+            ensure!(
+                wcfg.is_reveal_window(h),
+                "CONSENSUS-006: beacon reveal at height {h} is outside reveal window (cannot reveal during commit window)"
+            );
+        }
         let mut summary = self.load_summary()?;
         ensure!(
             epoch == summary.latest_epoch.saturating_add(1),
@@ -271,7 +374,7 @@ impl BeaconEngine {
         if computed != expected_commit {
             bail!("beacon reveal preimage does not match prior commitment");
         }
-        // Close commit phase permanently once any reveal is published (prevents offline grinding!).
+        // Close commit phase permanently once reveal phase begins.
         rec.status = BeaconStatus::RevealOpen;
         rec.reveals.insert(sender, secret);
 
@@ -291,16 +394,35 @@ impl BeaconEngine {
             (self.reg_addr, b"root".to_vec()),
             Some(summary.beacon_root().to_vec()),
         );
+        Ok((rec, batch))
+    }
+
+    /// Submits a validator's reveal for `epoch`, verifying `Address::from_pubkey(pubkey) == sender`
+    /// and exact preimage commitment binding.
+    pub fn submit_reveal(
+        &self,
+        epoch: u64,
+        sender: Address,
+        pubkey: &[u8],
+        secret: [u8; 32],
+    ) -> Result<BeaconEpochRecord> {
+        let (rec, batch) =
+            self.stage_submit_reveal_with_policy(epoch, sender, pubkey, secret, None, None, None)?;
         self.provider.commit_batch(batch)?;
         Ok(rec)
     }
 
-    /// Finalizes `epoch`: derives fresh beacon if `reveals.len() >= min_reveals`, or marks
-    /// `BeaconStatus::Stalled` (preserving `prev_beacon` and triggering safe `Unassessed` PoSt!).
-    pub fn finalize_epoch(&self, epoch: u64, min_reveals: usize) -> Result<BeaconEpochRecord> {
+    /// Stages deterministic epoch beacon finalization into a `StateWriteBatch` without committing
+    /// directly (`CONSENSUS-006`), recording any committers who withheld their reveal in
+    /// `rec.non_revealers` for slashing / reward cancellation.
+    pub fn stage_finalize_epoch(
+        &self,
+        epoch: u64,
+        min_reveals: usize,
+    ) -> Result<(BeaconEpochRecord, StateWriteBatch)> {
         let mut rec = self.load_epoch(epoch)?;
         if matches!(rec.status, BeaconStatus::Finalized | BeaconStatus::Stalled) {
-            return Ok(rec);
+            return Ok((rec, StateWriteBatch::default()));
         }
         let mut summary = self.load_summary()?;
         ensure!(
@@ -309,6 +431,12 @@ impl BeaconEngine {
             summary.latest_epoch.saturating_add(1)
         );
         rec.prev_beacon = summary.latest_beacon;
+        rec.non_revealers = rec
+            .commits
+            .keys()
+            .filter(|addr| !rec.reveals.contains_key(*addr))
+            .copied()
+            .collect();
         if rec.reveals.len() >= min_reveals {
             rec.beacon_value = derive_epoch_beacon(epoch, &rec.prev_beacon, &rec.reveals);
             rec.status = BeaconStatus::Finalized;
@@ -336,7 +464,16 @@ impl BeaconEngine {
             (self.reg_addr, b"root".to_vec()),
             Some(summary.beacon_root().to_vec()),
         );
-        self.provider.commit_batch(batch)?;
+        Ok((rec, batch))
+    }
+
+    /// Finalizes `epoch`: derives fresh beacon if `reveals.len() >= min_reveals`, or marks
+    /// `BeaconStatus::Stalled` (preserving `prev_beacon` and triggering safe `Unassessed` PoSt!).
+    pub fn finalize_epoch(&self, epoch: u64, min_reveals: usize) -> Result<BeaconEpochRecord> {
+        let (rec, batch) = self.stage_finalize_epoch(epoch, min_reveals)?;
+        if !batch.storage.is_empty() {
+            self.provider.commit_batch(batch)?;
+        }
         Ok(rec)
     }
 }

@@ -142,7 +142,7 @@ def get_arm64_al2023_ami(region: str) -> str:
     )
 
 
-def ensure_region_sg(region: str, run_id: str) -> str:
+def ensure_region_sg(region: str, run_id: str, ingress_cidr: str) -> str:
     sg_name = f"fort-chaos2-{run_id}"
     vpc_id = aws(
         ["ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true", "--query", "Vpcs[0].VpcId", "--output", "text"],
@@ -165,7 +165,7 @@ def ensure_region_sg(region: str, run_id: str) -> str:
             [
                 "ec2", "authorize-security-group-ingress",
                 "--group-id", sg_id, "--protocol", "tcp",
-                "--port", str(port), "--cidr", "0.0.0.0/0",
+                "--port", str(port), "--cidr", ingress_cidr,
             ],
             region=region,
         )
@@ -633,17 +633,30 @@ def provision_global_network(
     iam_profile: Optional[str] = None,
     phase_mode: str = "full",
     report_interval_secs: int = 600,
+    allow_world_cidr: bool = False,
+    ingress_cidr: Optional[str] = None,
 ) -> dict:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bench_metrics as bm
+
+    resolved_cidr = bm.resolve_ingress_cidr(
+        allow_world_cidr=allow_world_cidr,
+        explicit_cidr=ingress_cidr,
+    )
     expires_utc = utc_iso(time.time() + duration_secs + 35 * 60)
     chain_id = DEFAULT_CHAIN_ID
     bulk_seed_hex = secrets.token_hex(32)
-    print(f"[provision] Starting Maranaia Global Chaos Test II run_id={run_id} chain_id={chain_id} image={image}", flush=True)
+    print(f"[provision] Starting Maranaia Global Chaos Test II run_id={run_id} chain_id={chain_id} image={image} ingress={resolved_cidr}", flush=True)
 
     # 1. Generate 10 independent ML-DSA-65 validator seeds & addresses
     val_specs = []
     for idx, reg in enumerate(GLOBAL_REGIONS):
         seed_hex = secrets.token_hex(32)
-        out = subprocess.check_output([fort_bin, "keygen", "--alg", "ml-dsa-65", "--seed-hex", seed_hex], text=True)
+        out = subprocess.check_output(
+            [fort_bin, "keygen", "--alg", "ml-dsa-65"],
+            text=True,
+            env={**os.environ, "FORT_KEYGEN_SEED_HEX": seed_hex},
+        )
         addr = next(line.split(":", 1)[1].strip() for line in out.splitlines() if line.startswith("Address:"))
         val_specs.append({"idx": idx, "region": reg, "name": f"chaos2-val-{idx}-{reg}", "seed_hex": seed_hex, "address": addr})
     trusted_csv = ",".join(v["address"] for v in val_specs)
@@ -652,7 +665,7 @@ def provision_global_network(
     # 2. Fetch ARM64 AMIs and create per-region ephemeral Security Groups in parallel
     def prep_region(reg: str):
         ami = get_arm64_al2023_ami(reg)
-        sg = ensure_region_sg(reg, run_id)
+        sg = ensure_region_sg(reg, run_id, resolved_cidr)
         return reg, ami, sg
 
     amis, sgs = {}, {}
@@ -867,6 +880,13 @@ def main():
     ap.add_argument("--iam-profile", default=None)
     ap.add_argument("--hours", type=float, default=4.5)
     ap.add_argument("--transfer-gb", type=float, default=120.0)
+    ap.add_argument("--ingress-cidr", default=None, help="Explicit SG ingress CIDR (default: orchestrator public /32)")
+    ap.add_argument(
+        "--allow-world-cidr",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in to widen ephemeral EC2 SG ingress to 0.0.0.0/0 (BENCH-003).",
+    )
     args = ap.parse_args()
 
     if args.action == "estimate":
@@ -879,6 +899,7 @@ def main():
             aws_env_file=args.aws_env_file, duration_secs=args.duration_secs,
             budget_limit_usd=args.budget_limit_usd, iam_profile=args.iam_profile,
             phase_mode=args.phase_mode, report_interval_secs=args.report_interval_secs,
+            allow_world_cidr=args.allow_world_cidr, ingress_cidr=args.ingress_cidr,
         )
     elif args.action == "teardown":
         assert args.run_id, "--run-id required"

@@ -60,8 +60,8 @@ pub use committee::{
 };
 pub use epoch::{
     epoch_registry_address, sector_cohort, EpochConfig, EpochConsensusState, EpochEngine,
-    EpochSettlementReceipt, MintedRewardNote, PendingRewardLiability, ProviderConsensusRecord,
-    RewardPillar, SectorPostRecord, SectorPostStatus,
+    EpochSettlementReceipt, EpochWorkWeights, MintedRewardNote, PendingRewardLiability,
+    ProviderConsensusRecord, RewardPillar, SectorPostRecord, SectorPostStatus,
 };
 pub use por::{
     derive_por_challenge, por_registry_address, PorArchiveAppeal, PorAuditEngine, PorChallenge,
@@ -70,8 +70,10 @@ pub use por::{
 pub use porep::{
     derive_fip106_challenge_indices, derive_fip106_challenge_indices_masked, derive_provider_id,
     encode_precommit_unsigned_body, encode_provecommit_unsigned_body,
+    fip106_koala_reserved_comm_d, fip106_koala_sdr_seal_profile_v3,
     fip106_koala_storage_seal_profile_v2, fip106_registry_address, fip106_storage_seal_profile_v2,
-    porep_hash, Fip106AdmissionEngine, Fip106SectorEntry, Fip106SectorRecord, Fip106SectorStatus,
+    porep_hash, AcAssignmentRecord, Fip106AdmissionEngine, Fip106SectorEntry, Fip106SectorRecord,
+    Fip106SectorStatus,
 };
 pub use prover_network::{
     compute_batch_seal_root, compute_batch_seals_root, compute_block_batch_id,

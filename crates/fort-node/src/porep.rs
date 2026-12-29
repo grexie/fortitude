@@ -13,15 +13,18 @@
 //! NOTE: Observation/draft module only; binding storage weight, rewards, and penalties remain
 //! inactive on live Chain `4080`.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use fort_crypto::{
-    sha3_256, shake256_xof, verify_koala_storage_seal, verify_signature, verify_storage_seal_stark,
-    Address, KoalaStorageSealPublicInputs, KoalaStorageSealSampleOpening, SigAlg,
-    StorageSealPublicInputs, StorageSealSampleOpening, KOALA_SEAL_SAMPLES, MAX_SEAL_INDEX_DRAWS,
+    fip106_replica_id, sha3_256, shake256_xof, validate_fip106_sector_comm_d,
+    verify_koala_sdr_seal, verify_koala_sdr_seal_batch, verify_signature, Address,
+    KoalaSdrBatchProof,
+    KoalaStorageSealSampleOpening, SigAlg, StorageSealSampleOpening, KOALA_SDR_MIN_ADMISSION_SAMPLES,
+    KOALA_SDR_SAMPLES_PER_PROOF, KOALA_SEAL_SAMPLES, MAX_SEAL_INDEX_DRAWS,
     MAX_STORAGE_SEAL_PROOF_BYTES, STORAGE_SEAL_SAMPLES,
 };
 use fort_state::{StateProvider, StateWriteBatch};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Canonical state namespace for durable FIP-106 v2 admission records.
@@ -29,14 +32,32 @@ pub fn fip106_registry_address() -> Address {
     Address(sha3_256(b"fort:fip106:registry:v2"))
 }
 
-/// Canonical registered proof profile ID for legacy Winterfell `StorageSealAir` v2.
+/// Canonical registered proof profile ID for legacy Winterfell `StorageSealAir` v2 (retired — fails closed under `STORAGE-001`).
 pub fn fip106_storage_seal_profile_v2() -> [u8; 32] {
     sha3_256(b"fort:porep:profile:winterfell-rp64-v2")
 }
 
-/// Canonical registered proof profile ID for Protocol V13 unified Plonky3 KoalaBear `StorageSealAir` (`FTSEAL02`).
+/// Canonical registered proof profile ID for legacy 2-layer KoalaBear `FTSEAL02` (retired — fails closed under `STORAGE-001`).
 pub fn fip106_koala_storage_seal_profile_v2() -> [u8; 32] {
     sha3_256(b"fort:porep:profile:koala-p2-v2")
+}
+
+/// Canonical `FIP-106` Reserve Capacity (`kind == 0`) zero-data Poseidon2 `comm_d` at `depth`
+/// (`ZK-004` + `STORAGE-001`): folds `depth` levels of `koala_merkle_hash_bytes32_strict(node, node)`
+/// starting from the all-zero canonical KoalaBear leaf `[0u8; 32]`.
+pub fn fip106_koala_reserved_comm_d(depth: usize) -> [u8; 32] {
+    let mut node = [0u8; 32];
+    for _ in 0..depth {
+        node = fort_crypto::koala_merkle_hash_bytes32_strict(&node, &node)
+            .expect("zero KoalaBear leaf is strictly canonical");
+    }
+    node
+}
+
+/// Canonical registered proof profile ID for `STORAGE-001` 11-layer Stacked DRG + Expander
+/// `KoalaSdrSealAir` (`FTSEAL03`, `>= 176` distinct samples).
+pub fn fip106_koala_sdr_seal_profile_v3() -> [u8; 32] {
+    sha3_256(b"fort:porep:profile:koala-sdr-v3")
 }
 
 /// FIP-106 §3.1 domain-separated SHA3-256 helper: `SHA3-256("fort:porep:" || tag || ":v2:" || x)`.
@@ -142,16 +163,15 @@ impl Fip106SectorRecord {
         Ok((provider, ctx, ticket, pc_id))
     }
 
-    /// Legacy, reduced Winterfell fixture only. The reference graph uses
-    /// reference_data::replica_id. Never reinterpret old commitments.
+    /// Canonical `FIP-106` §3.1 `replica_id` (`SHA-256` + `FIP106_GRAPH_SEED` + `Fr32`, `ZK-004`).
     pub fn replica_id(&self) -> Result<[u8; 32]> {
         let (provider, _, ticket, _) = self.derive_ids()?;
-        let mut b = Vec::with_capacity(104);
-        b.extend_from_slice(&provider);
-        b.extend_from_slice(&self.sector_number.to_be_bytes());
-        b.extend_from_slice(&ticket);
-        b.extend_from_slice(&self.comm_d);
-        Ok(porep_hash("replica-id", &b))
+        Ok(fip106_replica_id(
+            &provider,
+            self.sector_number,
+            &ticket,
+            &self.comm_d,
+        ))
     }
 
     pub fn screen_seed(&self) -> Result<[u8; 32]> {
@@ -243,7 +263,16 @@ pub struct Fip106SectorEntry {
     pub activated_height: Option<u64>,
 }
 
-/// Durable FIP-106 v2 admission engine backed directly by `Arc<dyn StateProvider>`.
+/// Single-use Archive Capacity (`AC`) assignment record bound to `(provider_id, expected_comm_d)` (`STORAGE-007`, `ZK-004`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcAssignmentRecord {
+    pub assignment_id: [u8; 32],
+    pub provider_id: [u8; 32],
+    pub expected_comm_d: [u8; 32],
+    pub used: bool,
+}
+
+/// Durable FIP-106 v2/v3 admission engine backed directly by `Arc<dyn StateProvider>`.
 pub struct Fip106AdmissionEngine {
     provider: Arc<dyn StateProvider>,
     reg_addr: Address,
@@ -251,6 +280,9 @@ pub struct Fip106AdmissionEngine {
     expected_network: Option<(u64, [u8; 32])>,
     /// Sector Merkle tree depth (production 32 GiB = `30`; reduced fixtures may configure `6..=30`).
     sector_depth: usize,
+    /// Minimum distinct challenge samples required per `FTSEAL03` admission proof
+    /// (defaults strictly to `KOALA_SDR_MIN_ADMISSION_SAMPLES = 176`, `STORAGE-001`).
+    min_sdr_samples: usize,
 }
 
 impl Fip106AdmissionEngine {
@@ -260,6 +292,7 @@ impl Fip106AdmissionEngine {
             reg_addr: fip106_registry_address(),
             expected_network: None,
             sector_depth: 30,
+            min_sdr_samples: KOALA_SDR_MIN_ADMISSION_SAMPLES,
         }
     }
 
@@ -275,12 +308,20 @@ impl Fip106AdmissionEngine {
             reg_addr: fip106_registry_address(),
             expected_network: Some((chain_id, genesis_hash)),
             sector_depth: 30,
+            min_sdr_samples: KOALA_SDR_MIN_ADMISSION_SAMPLES,
         }
     }
 
     /// Configures a reduced sector tree depth (`6..=30`) for bounded acceptance/unit fixtures.
     pub fn with_sector_depth(mut self, depth: usize) -> Self {
         self.sector_depth = depth.clamp(6, 30);
+        self
+    }
+
+    /// Configures minimum `FTSEAL03` samples for bounded depth fixtures (production always keeps
+    /// default `KOALA_SDR_MIN_ADMISSION_SAMPLES = 176`).
+    pub fn with_min_sdr_samples(mut self, min_samples: usize) -> Self {
+        self.min_sdr_samples = min_samples.max(KOALA_SDR_SAMPLES_PER_PROOF);
         self
     }
 
@@ -291,14 +332,77 @@ impl Fip106AdmissionEngine {
         k
     }
 
+    pub(crate) fn ac_active_key(provider_id: &[u8; 32], comm_d: &[u8; 32]) -> Vec<u8> {
+        let mut k = Vec::with_capacity(10 + 64);
+        k.extend_from_slice(b"ac_active:");
+        k.extend_from_slice(provider_id);
+        k.extend_from_slice(comm_d);
+        k
+    }
+
+    /// Stages removal of an `ac_active:` index entry when an `AC` sector terminates (`STORAGE-006`).
+    pub fn stage_clear_ac_active_for_pc_id(&self, pc_id: &[u8; 32]) -> Result<StateWriteBatch> {
+        let mut batch = StateWriteBatch::default();
+        if let Some(mut entry) = self.get_entry(pc_id)? {
+            if entry.record.kind == 1 {
+                batch.storage.insert(
+                    (
+                        self.reg_addr,
+                        Self::ac_active_key(&entry.provider_id, &entry.record.comm_d),
+                    ),
+                    None,
+                );
+            }
+            if entry.status != Fip106SectorStatus::Retired {
+                entry.status = Fip106SectorStatus::Retired;
+                batch.storage.insert(
+                    (self.reg_addr, Self::key(b"pc:", pc_id)),
+                    Some(serde_json::to_vec(&entry)?),
+                );
+            }
+        }
+        Ok(batch)
+    }
+
     pub fn register_profile(&self, profile: [u8; 32]) -> Result<()> {
-        if profile != fip106_storage_seal_profile_v2()
-            && profile != fip106_koala_storage_seal_profile_v2()
-        {
-            bail!("unsupported FIP-106 proof profile");
+        if profile != fip106_koala_sdr_seal_profile_v3() {
+            bail!(
+                "STORAGE-001: only canonical 11-layer KoalaSdrSealAir (FTSEAL03) profile is accepted for FIP-106 admission"
+            );
         }
         let mut batch = StateWriteBatch::default();
-        batch.storage.insert((self.reg_addr, Self::key(b"prof:", &profile)), Some(vec![1]));
+        batch
+            .storage
+            .insert((self.reg_addr, Self::key(b"prof:", &profile)), Some(vec![1]));
+        self.provider.commit_batch(batch)?;
+        Ok(())
+    }
+
+    /// Authorizes a single-use Archive Capacity (`AC`) assignment bound to `(provider_id, expected_comm_d)` (`STORAGE-007`, `ZK-004`).
+    pub fn authorize_assignment_for(
+        &self,
+        assignment_id: [u8; 32],
+        provider_id: [u8; 32],
+        expected_comm_d: [u8; 32],
+    ) -> Result<()> {
+        ensure!(assignment_id != [0u8; 32], "AC assignment_id must be non-zero");
+        ensure!(provider_id != [0u8; 32], "AC provider_id must be non-zero");
+        validate_fip106_sector_comm_d(1, &assignment_id, &expected_comm_d, Some(&expected_comm_d))?;
+        let rec = AcAssignmentRecord {
+            assignment_id,
+            provider_id,
+            expected_comm_d,
+            used: false,
+        };
+        let mut batch = StateWriteBatch::default();
+        batch.storage.insert(
+            (self.reg_addr, Self::key(b"asgn_meta:", &assignment_id)),
+            Some(serde_json::to_vec(&rec)?),
+        );
+        batch.storage.insert(
+            (self.reg_addr, Self::key(b"asgn:", &assignment_id)),
+            Some(vec![1]),
+        );
         self.provider.commit_batch(batch)?;
         Ok(())
     }
@@ -310,7 +414,36 @@ impl Fip106AdmissionEngine {
         Ok(())
     }
 
+    pub fn get_assignment_record(&self, id: &[u8; 32]) -> Result<Option<AcAssignmentRecord>> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::key(b"asgn_meta:", id))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&raw)?))
+    }
+
+    /// Returns `true` iff `provider_id` holds an active `FIP-106` `AC` (`kind == 1`) sector
+    /// committing to `comm_d` (`STORAGE-006`).
+    pub fn has_active_ac_sector_for_comm_d(
+        &self,
+        provider_id: &[u8; 32],
+        comm_d: &[u8; 32],
+    ) -> Result<bool> {
+        Ok(self
+            .provider
+            .get_storage(&self.reg_addr, &Self::ac_active_key(provider_id, comm_d))?
+            .is_some())
+    }
+
     pub fn is_profile_registered(&self, profile: &[u8; 32]) -> Result<bool> {
+        // `MONETARY-001` / `STORAGE-001`: Canonical 11-layer `KoalaSdrSealAir` (`FTSEAL03`)
+        // profile is built into V13+ genesis consensus so live admission works without a manual
+        // bootstrap registration tx, while all legacy/unknown profiles still fail closed!
+        if *profile == fip106_koala_sdr_seal_profile_v3() {
+            return Ok(true);
+        }
         Ok(self.provider.get_storage(&self.reg_addr, &Self::key(b"prof:", profile))?.is_some())
     }
 
@@ -344,187 +477,18 @@ impl Fip106AdmissionEngine {
             .unwrap_or(0))
     }
 
-    fn build_public_inputs(
-        &self,
-        rec: &Fip106SectorRecord,
-        stage: u8,
-        beacon: [u8; 32],
-        stage_seed: [u8; 32],
-        challenge_height: u64,
-        openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES],
-    ) -> Result<StorageSealPublicInputs> {
-        let (_, _, ticket, pc_id) = rec.derive_ids()?;
-        let replica_id = rec.replica_id()?;
-        let mask = ((1u64 << self.sector_depth) - 1) as u32;
-        let derived = derive_fip106_challenge_indices_masked(&stage_seed, STORAGE_SEAL_SAMPLES, mask)
-            .ok_or_else(|| anyhow::anyhow!("FIP-106 index derivation exhausted"))?;
-        let indices: [u32; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|i| derived[i]);
-        for i in 0..STORAGE_SEAL_SAMPLES {
-            if openings[i].index != indices[i] {
-                bail!("opening {i} index {} != derived index {}", openings[i].index, indices[i]);
-            }
-            if openings[i].col_merkle_proof.siblings.len() != self.sector_depth {
-                bail!(
-                    "opening {i} Merkle depth {} != expected sector depth {}",
-                    openings[i].col_merkle_proof.siblings.len(),
-                    self.sector_depth
-                );
-            }
-        }
-        Ok(StorageSealPublicInputs {
-            stage,
-            profile: rec.profile,
-            pc_id,
-            ticket,
-            replica_id,
-            comm_d: rec.comm_d,
-            comm_c: rec.comm_c,
-            comm_r: rec.comm_r,
-            stage_seed,
-            beacon,
-            precommit_height: rec.precommit_height,
-            challenge_height,
-            indices,
-            openings,
-        })
-    }
-
-    /// Admits a signed `PreCommitSector` envelope with real Winterfell `StorageSealAir` stage-0 verification.
+    /// Legacy Winterfell `StorageSealAir` admission is permanently disabled (`STORAGE-001`).
     pub fn precommit(
         &self,
-        rec: &Fip106SectorRecord,
-        claimed_pc_id: [u8; 32],
-        openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES],
-        proof_bytes: &[u8],
-        signature: &[u8],
+        _rec: &Fip106SectorRecord,
+        _claimed_pc_id: [u8; 32],
+        _openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES],
+        _proof_bytes: &[u8],
+        _signature: &[u8],
     ) -> Result<Fip106SectorEntry> {
-        if rec.chain_id == 0 || rec.genesis_hash == [0u8; 32] {
-            bail!("FIP-106 requires non-zero (chain_id, genesis_hash)");
-        }
-        if let Some((exp_chain, exp_gen)) = self.expected_network {
-            if rec.chain_id != exp_chain || rec.genesis_hash != exp_gen {
-                bail!(
-                    "FIP-106 network identity mismatch: got chain {}, expected {}",
-                    rec.chain_id,
-                    exp_chain
-                );
-            }
-        }
-        // Durable registry-wide network binding (`[NODE-M10]`): once bound, a registry cannot mix networks.
-        let mut net_bytes = [0u8; 40];
-        net_bytes[..8].copy_from_slice(&rec.chain_id.to_le_bytes());
-        net_bytes[8..40].copy_from_slice(&rec.genesis_hash);
-        if let Some(bound_net) = self.provider.get_storage(&self.reg_addr, b"net_id")? {
-            if bound_net.as_slice() != net_bytes.as_slice() {
-                bail!("FIP-106 sector (chain_id, genesis_hash) does not match registry network");
-            }
-        }
-        if rec.comm_d == [0u8; 32] || rec.comm_c == [0u8; 32] || rec.comm_r == [0u8; 32] {
-            bail!("FIP-106 sector commitments (comm_d, comm_c, comm_r) must be non-zero");
-        }
-        if rec.min_delay == 0 || rec.prove_window == 0 {
-            bail!("FIP-106 requires strictly positive min_delay and prove_window");
-        }
-        if rec.profile != fip106_storage_seal_profile_v2() || !self.is_profile_registered(&rec.profile)? {
-            bail!("unregistered FIP-106 proof profile");
-        }
-        if rec.kind == 1 {
-            if rec.assignment_id == [0u8; 32] || !self.is_assignment_authorized(&rec.assignment_id)? {
-                bail!("unauthorized AC assignment_id");
-            }
-            if rec.comm_d == crate::reference_data::reserved_comm_d() {
-                bail!("AC sector cannot claim reserved zero-data comm_d");
-            }
-        } else if rec.kind == 0 {
-            if rec.assignment_id != [0u8; 32] {
-                bail!("RC sector must carry zero assignment_id");
-            }
-        } else {
-            bail!("invalid sector kind {}", rec.kind);
-        }
-
-        let (provider_id, ctx, ticket, pc_id) = rec.derive_ids()?;
-        if claimed_pc_id != pc_id {
-            bail!("pc_id mismatch for submitted sector record");
-        }
-
-        // Strict signature check BEFORE STARK verification (FIP-106 §3.3).
-        let unsigned = encode_precommit_unsigned_body(&ctx, &rec.provider_pubkey, &rec.comm_c, &rec.comm_r, proof_bytes)?;
-        let msg_digest = porep_hash("message", &unsigned);
-        if !verify_signature(SigAlg::MlDsa65, &rec.provider_pubkey, &msg_digest, signature) {
-            bail!("invalid ML-DSA-65 PreCommitSector signature");
-        }
-
-        // Durable uniqueness checks.
-        if let Some(hw) = self.high_water_sector(&provider_id)? {
-            if rec.sector_number <= hw {
-                bail!("sector_number {} not strictly greater than high-water mark {hw}", rec.sector_number);
-            }
-        }
-        if self.is_comm_r_reserved(&rec.comm_r)? {
-            bail!("comm_r is permanently reserved (including expired or retired sectors)");
-        }
-
-        let h_chal = rec
-            .precommit_height
-            .checked_add(rec.min_delay)
-            .ok_or_else(|| anyhow::anyhow!("challenge height overflow"))?;
-        let h_exp = h_chal
-            .checked_add(rec.prove_window)
-            .ok_or_else(|| anyhow::anyhow!("expiry height overflow"))?;
-
-        let lineage_id = if rec.replaces_pc_id != [0u8; 32] {
-            let Some(pred) = self.get_entry(&rec.replaces_pc_id)? else {
-                bail!("replacement target unknown");
-            };
-            if pred.status != Fip106SectorStatus::Active || pred.provider_id != provider_id || pred.record.kind != 0 {
-                bail!("replacement target must be an active RC sector owned by same provider");
-            }
-            if self.provider.get_storage(&self.reg_addr, &Self::key(b"pend_rep:", &rec.replaces_pc_id))?.is_some() {
-                bail!("replacement target already has a pending successor");
-            }
-            pred.lineage_id
-        } else {
-            pc_id
-        };
-
-        // Verify Winterfell StorageSealAir stage-0 screening proof with pinned OptionSet.
-        let screen_seed = rec.screen_seed()?;
-        let pi = self.build_public_inputs(rec, 0, rec.beacon_0, screen_seed, h_chal, openings)?;
-        verify_storage_seal_stark(proof_bytes, &pi)
-            .map_err(|e| anyhow::anyhow!("PreCommitSector StorageSealAir rejected: {e}"))?;
-
-        let entry = Fip106SectorEntry {
-            record: rec.clone(),
-            provider_id,
-            ticket,
-            pc_id,
-            lineage_id,
-            status: Fip106SectorStatus::Pending,
-            challenge_height: h_chal,
-            expiry_height: h_exp,
-            activated_height: None,
-        };
-
-        let mut batch = StateWriteBatch::default();
-        batch.storage.insert((self.reg_addr, b"net_id".to_vec()), Some(net_bytes.to_vec()));
-        batch.storage.insert(
-            (self.reg_addr, Self::key(b"hw:", &provider_id)),
-            Some(rec.sector_number.to_le_bytes().to_vec()),
-        );
-        batch.storage.insert((self.reg_addr, Self::key(b"res_r:", &rec.comm_r)), Some(vec![1]));
-        batch.storage.insert(
-            (self.reg_addr, Self::key(b"pc:", &pc_id)),
-            Some(serde_json::to_vec(&entry)?),
-        );
-        if rec.replaces_pc_id != [0u8; 32] {
-            batch.storage.insert(
-                (self.reg_addr, Self::key(b"pend_rep:", &rec.replaces_pc_id)),
-                Some(pc_id.to_vec()),
-            );
-        }
-        self.provider.commit_batch(batch)?;
-        Ok(entry)
+        bail!(
+            "STORAGE-001: legacy Winterfell PoRep admission is disabled; submit a 11-layer KoalaSdrSealAir (FTSEAL03) proof via precommit_koala_sdr"
+        )
     }
 
     /// Expires a pending precommit past its deadline while PERMANENTLY retaining `hw` and `res_r`.
@@ -554,160 +518,151 @@ impl Fip106AdmissionEngine {
         Ok(entry)
     }
 
-    /// Admits a signed `ProveCommitSector` envelope within strict `(h_chal, h_exp]`, verifying
-    /// the fresh stage-1 Winterfell `StorageSealAir` proof and atomically retiring any predecessor.
+    /// Legacy Winterfell `ProveCommitSector` is permanently disabled (`STORAGE-001`).
     pub fn prove_commit(
         &self,
-        pc_id: [u8; 32],
-        inclusion_height: u64,
-        beacon_1: [u8; 32],
-        openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES],
-        proof_bytes: &[u8],
-        signature: &[u8],
+        _pc_id: [u8; 32],
+        _inclusion_height: u64,
+        _beacon_1: [u8; 32],
+        _openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES],
+        _proof_bytes: &[u8],
+        _signature: &[u8],
     ) -> Result<Fip106SectorEntry> {
-        let Some(mut entry) = self.get_entry(&pc_id)? else {
-            bail!("unknown precommit_id");
-        };
-        if entry.status != Fip106SectorStatus::Pending {
-            bail!("precommit is not pending (status={:?})", entry.status);
-        }
-        if entry.record.profile != fip106_storage_seal_profile_v2()
-            || !self.is_profile_registered(&entry.record.profile)? {
-            bail!("unavailable observation profile");
-        }
-        if inclusion_height <= entry.challenge_height || inclusion_height > entry.expiry_height {
-            bail!(
-                "inclusion_height {inclusion_height} outside strict window ({}, {}]",
-                entry.challenge_height,
-                entry.expiry_height
-            );
-        }
-
-        // Strict signature check BEFORE STARK verification (FIP-106 §3.3).
-        let unsigned = encode_provecommit_unsigned_body(
-            entry.record.chain_id,
-            &entry.record.genesis_hash,
-            &entry.record.profile,
-            &pc_id,
-            proof_bytes,
-        )?;
-        let msg_digest = porep_hash("message", &unsigned);
-        if !verify_signature(SigAlg::MlDsa65, &entry.record.provider_pubkey, &msg_digest, signature) {
-            bail!("invalid ML-DSA-65 ProveCommitSector signature");
-        }
-
-        let chal_seed = entry.record.challenge_seed(&beacon_1)?;
-        let pi = self.build_public_inputs(
-            &entry.record,
-            1,
-            beacon_1,
-            chal_seed,
-            entry.challenge_height,
-            openings,
-        )?;
-        verify_storage_seal_stark(proof_bytes, &pi)
-            .map_err(|e| anyhow::anyhow!("ProveCommitSector StorageSealAir rejected: {e}"))?;
-
-        let mut batch = StateWriteBatch::default();
-        let cur_lin_count = self.credited_lineage_count()?;
-        let next_lin_count = if entry.record.replaces_pc_id != [0u8; 32] {
-            let Some(mut pred) = self.get_entry(&entry.record.replaces_pc_id)? else {
-                bail!("predecessor vanished before replacement activation");
-            };
-            if pred.status != Fip106SectorStatus::Active || pred.provider_id != entry.provider_id {
-                bail!("predecessor is no longer active for replacement");
-            }
-            pred.status = Fip106SectorStatus::Retired;
-            batch.storage.insert(
-                (self.reg_addr, Self::key(b"pc:", &pred.pc_id)),
-                Some(serde_json::to_vec(&pred)?),
-            );
-            batch.storage.insert(
-                (self.reg_addr, Self::key(b"pend_rep:", &pred.pc_id)),
-                None,
-            );
-            cur_lin_count
-        } else {
-            cur_lin_count.saturating_add(1)
-        };
-
-        entry.status = Fip106SectorStatus::Active;
-        entry.activated_height = Some(inclusion_height);
-        batch.storage.insert(
-            (self.reg_addr, Self::key(b"pc:", &pc_id)),
-            Some(serde_json::to_vec(&entry)?),
-        );
-        batch.storage.insert(
-            (self.reg_addr, Self::key(b"lin:", &entry.lineage_id)),
-            Some(pc_id.to_vec()),
-        );
-        batch.storage.insert(
-            (self.reg_addr, b"lin_count".to_vec()),
-            Some(next_lin_count.to_le_bytes().to_vec()),
-        );
-        self.provider.commit_batch(batch)?;
-        Ok(entry)
+        bail!(
+            "STORAGE-001: legacy Winterfell ProveCommitSector is disabled; use prove_commit_koala_sdr (FTSEAL03)"
+        )
     }
 
-    fn build_koala_public_inputs(
+    /// Legacy 2-layer 1D `KoalaStorageSealAir` (`FTSEAL02`) is permanently disabled (`STORAGE-001`).
+    pub fn precommit_koala(
+        &self,
+        _rec: &Fip106SectorRecord,
+        _claimed_pc_id: [u8; 32],
+        _openings: [KoalaStorageSealSampleOpening; KOALA_SEAL_SAMPLES],
+        _proof_bytes: &[u8],
+        _signature: &[u8],
+    ) -> Result<Fip106SectorEntry> {
+        bail!(
+            "STORAGE-001: legacy 2-layer 1D FTSEAL02 PoRep is disabled; use precommit_koala_sdr (FTSEAL03)"
+        )
+    }
+
+    /// Legacy 2-layer 1D `KoalaStorageSealAir` (`FTSEAL02`) is permanently disabled (`STORAGE-001`).
+    pub fn prove_commit_koala(
+        &self,
+        _pc_id: [u8; 32],
+        _inclusion_height: u64,
+        _beacon_1: [u8; 32],
+        _openings: [KoalaStorageSealSampleOpening; KOALA_SEAL_SAMPLES],
+        _proof_bytes: &[u8],
+        _signature: &[u8],
+    ) -> Result<Fip106SectorEntry> {
+        bail!(
+            "STORAGE-001: legacy 2-layer 1D FTSEAL02 ProveCommitSector is disabled; use prove_commit_koala_sdr (FTSEAL03)"
+        )
+    }
+
+    fn verify_sdr_batch_against_record(
         &self,
         rec: &Fip106SectorRecord,
         stage: u8,
-        beacon: [u8; 32],
-        stage_seed: [u8; 32],
-        challenge_height: u64,
-        openings: [KoalaStorageSealSampleOpening; KOALA_SEAL_SAMPLES],
-    ) -> Result<KoalaStorageSealPublicInputs> {
+        expected_beacon: [u8; 32],
+        expected_stage_seed: [u8; 32],
+        expected_challenge_height: u64,
+        batch_proof: &KoalaSdrBatchProof,
+    ) -> Result<()> {
         let (_, _, ticket, pc_id) = rec.derive_ids()?;
         let replica_id = rec.replica_id()?;
+        let needed_samples = self.min_sdr_samples.max(KOALA_SDR_SAMPLES_PER_PROOF);
         let mask = ((1u64 << self.sector_depth) - 1) as u32;
-        let derived = derive_fip106_challenge_indices_masked(&stage_seed, KOALA_SEAL_SAMPLES, mask)
-            .ok_or_else(|| anyhow::anyhow!("FIP-106 index derivation exhausted"))?;
-        let indices: [u32; KOALA_SEAL_SAMPLES] = std::array::from_fn(|i| derived[i]);
-        for i in 0..KOALA_SEAL_SAMPLES {
-            if openings[i].index != indices[i] {
-                bail!(
-                    "Koala opening {i} index {} != derived index {}",
-                    openings[i].index,
-                    indices[i]
-                );
-            }
-            if openings[i].col_merkle_proof.siblings.len() != self.sector_depth {
-                bail!(
-                    "Koala opening {i} Merkle depth {} != expected sector depth {}",
-                    openings[i].col_merkle_proof.siblings.len(),
+        let expected_indices =
+            derive_fip106_challenge_indices_masked(&expected_stage_seed, needed_samples, mask)
+                .ok_or_else(|| anyhow::anyhow!("FIP-106 SDR challenge index derivation exhausted"))?;
+
+        ensure!(
+            !batch_proof.chunks.is_empty(),
+            "STORAGE-001: FTSEAL03 KoalaSdrBatchProof cannot be empty"
+        );
+        let mut cursor = 0usize;
+        let mut seen = HashSet::new();
+        for (ci, (pi, _proof_bytes)) in batch_proof.chunks.iter().enumerate() {
+            ensure!(
+                pi.stage == stage
+                    && pi.profile == rec.profile
+                    && pi.pc_id == pc_id
+                    && pi.ticket == ticket
+                    && pi.replica_id == replica_id
+                    && pi.comm_d == rec.comm_d
+                    && pi.comm_c == rec.comm_c
+                    && pi.comm_r == rec.comm_r
+                    && pi.stage_seed == expected_stage_seed
+                    && pi.beacon == expected_beacon
+                    && pi.precommit_height == rec.precommit_height
+                    && pi.challenge_height == expected_challenge_height,
+                "STORAGE-001: FTSEAL03 chunk {ci} public inputs do not match sector record / chain beacon"
+            );
+            for s in 0..KOALA_SDR_SAMPLES_PER_PROOF {
+                let idx = pi.indices[s];
+                ensure!(
+                    pi.openings[s].col_merkle_proof.siblings.len() == self.sector_depth,
+                    "STORAGE-001: FTSEAL03 chunk {ci} sample {s} Merkle depth != {}",
                     self.sector_depth
                 );
+                if cursor < expected_indices.len() {
+                    ensure!(
+                        idx == expected_indices[cursor],
+                        "STORAGE-001: FTSEAL03 chunk {ci} sample {s} index {idx} != derived index {}",
+                        expected_indices[cursor]
+                    );
+                }
+                ensure!(
+                    seen.insert(idx),
+                    "STORAGE-001: duplicate SDR challenged index {idx} across batch chunks"
+                );
+                cursor += 1;
             }
         }
-        Ok(KoalaStorageSealPublicInputs {
-            stage,
-            profile: rec.profile,
-            pc_id,
-            ticket,
-            replica_id,
-            comm_d: rec.comm_d,
-            comm_c: rec.comm_c,
-            comm_r: rec.comm_r,
-            stage_seed,
-            beacon,
-            precommit_height: rec.precommit_height,
-            challenge_height,
-            indices,
-            openings,
-        })
+        if needed_samples >= KOALA_SDR_MIN_ADMISSION_SAMPLES {
+            verify_koala_sdr_seal_batch(batch_proof, needed_samples)
+                .map_err(|e| anyhow::anyhow!("STORAGE-001: KoalaSdrSealAir (FTSEAL03) rejected: {e}"))?;
+        } else {
+            // Bounded-depth fixture override (explicit `with_min_sdr_samples`): still enforces
+            // full chunk count + real Plonky3 `KoalaSdrSealAir` verification on every chunk.
+            let total_samples = batch_proof
+                .chunks
+                .len()
+                .saturating_mul(KOALA_SDR_SAMPLES_PER_PROOF);
+            ensure!(
+                total_samples >= needed_samples,
+                "STORAGE-001: SDR batch has only {total_samples} samples, minimum required is {needed_samples}"
+            );
+            for (ci, (pi, proof_bytes)) in batch_proof.chunks.iter().enumerate() {
+                verify_koala_sdr_seal(proof_bytes, pi).map_err(|e| {
+                    anyhow::anyhow!(
+                        "STORAGE-001: KoalaSdrSealAir (FTSEAL03) chunk {ci} rejected: {e}"
+                    )
+                })?;
+            }
+        }
+        Ok(())
     }
 
-    /// Protocol V13: Admits a signed `PreCommitSector` envelope with unified Plonky3 KoalaBear
-    /// `KoalaStorageSealAir` (`FTSEAL02`) stage-0 screening proof verification.
-    pub fn precommit_koala(
+    /// Stages a canonical `STORAGE-001` / `STORAGE-007` / `ZK-004` `PreCommitSector` admission
+    /// using 11-layer `KoalaSdrSealAir` (`FTSEAL03`) into a `StateWriteBatch`.
+    ///
+    /// When `chain_context` is `Some((current_height, current_epoch, expected_beacon_0))`,
+    /// strictly binds `rec.precommit_height`, `rec.reg_epoch`, and `rec.beacon_0` to chain state
+    /// (`STORAGE-007`) and enforces single-use `AcAssignmentRecord` consumption.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_precommit_koala_sdr(
         &self,
         rec: &Fip106SectorRecord,
         claimed_pc_id: [u8; 32],
-        openings: [KoalaStorageSealSampleOpening; KOALA_SEAL_SAMPLES],
-        proof_bytes: &[u8],
+        batch_proof: &KoalaSdrBatchProof,
+        proof_commitment_bytes: &[u8],
         signature: &[u8],
-    ) -> Result<Fip106SectorEntry> {
+        chain_context: Option<(u64, u64, [u8; 32])>,
+    ) -> Result<(Fip106SectorEntry, StateWriteBatch)> {
         if rec.chain_id == 0 || rec.genesis_hash == [0u8; 32] {
             bail!("FIP-106 requires non-zero (chain_id, genesis_hash)");
         }
@@ -719,6 +674,26 @@ impl Fip106AdmissionEngine {
                     exp_chain
                 );
             }
+        }
+        if let Some((cur_height, cur_epoch, exp_beacon_0)) = chain_context {
+            ensure!(
+                rec.precommit_height == cur_height,
+                "STORAGE-007: precommit_height {} must equal chain inclusion height {cur_height}",
+                rec.precommit_height
+            );
+            ensure!(
+                rec.reg_epoch == cur_epoch,
+                "STORAGE-007: reg_epoch {} must equal current chain epoch {cur_epoch}",
+                rec.reg_epoch
+            );
+            ensure!(
+                rec.reg_anchor != [0u8; 32],
+                "STORAGE-007: reg_anchor must commit to a non-zero chain anchor"
+            );
+            ensure!(
+                rec.beacon_0 == exp_beacon_0 && exp_beacon_0 != [0u8; 32],
+                "STORAGE-007: beacon_0 does not match finalized chain randomness beacon"
+            );
         }
         let mut net_bytes = [0u8; 40];
         net_bytes[..8].copy_from_slice(&rec.chain_id.to_le_bytes());
@@ -734,29 +709,56 @@ impl Fip106AdmissionEngine {
         if rec.min_delay == 0 || rec.prove_window == 0 {
             bail!("FIP-106 requires strictly positive min_delay and prove_window");
         }
-        if rec.profile != fip106_koala_storage_seal_profile_v2()
+        if rec.profile != fip106_koala_sdr_seal_profile_v3()
             || !self.is_profile_registered(&rec.profile)?
         {
-            bail!("unregistered FIP-106 KoalaBear proof profile");
-        }
-        if rec.kind == 1 {
-            if rec.assignment_id == [0u8; 32] || !self.is_assignment_authorized(&rec.assignment_id)? {
-                bail!("unauthorized AC assignment_id");
-            }
-            if rec.comm_d == crate::reference_data::reserved_comm_d() {
-                bail!("AC sector cannot claim reserved zero-data comm_d");
-            }
-        } else if rec.kind == 0 {
-            if rec.assignment_id != [0u8; 32] {
-                bail!("RC sector must carry zero assignment_id");
-            }
-        } else {
-            bail!("invalid sector kind {}", rec.kind);
+            bail!("STORAGE-001: unregistered or non-FTSEAL03 FIP-106 proof profile");
         }
 
         let (provider_id, ctx, ticket, pc_id) = rec.derive_ids()?;
         if claimed_pc_id != pc_id {
             bail!("pc_id mismatch for submitted sector record");
+        }
+
+        // ZK-004 + STORAGE-007: Validate RC vs AC comm_d and single-use AC assignment ownership!
+        let mut consumed_assignment: Option<AcAssignmentRecord> = None;
+        let koala_rc_comm_d = fip106_koala_reserved_comm_d(self.sector_depth);
+        if rec.kind == 1 {
+            let Some(mut asgn) = self.get_assignment_record(&rec.assignment_id)? else {
+                bail!("STORAGE-007: unauthorized or missing AC assignment metadata");
+            };
+            ensure!(
+                !asgn.used,
+                "STORAGE-007: AC assignment_id has already been consumed (single-use)"
+            );
+            ensure!(
+                asgn.provider_id == provider_id,
+                "STORAGE-007: AC assignment_id is bound to a different provider_id"
+            );
+            ensure!(
+                rec.comm_d != koala_rc_comm_d,
+                "ZK-004: AC sector cannot use reserved RC zero-data comm_d"
+            );
+            validate_fip106_sector_comm_d(
+                rec.kind,
+                &rec.assignment_id,
+                &rec.comm_d,
+                Some(&asgn.expected_comm_d),
+            )?;
+            asgn.used = true;
+            consumed_assignment = Some(asgn);
+        } else if rec.kind == 0 {
+            ensure!(
+                rec.assignment_id == [0u8; 32],
+                "ZK-004: RC sector must have all-zero assignment_id"
+            );
+            ensure!(
+                rec.comm_d == koala_rc_comm_d,
+                "ZK-004: RC sector comm_d must equal canonical fip106_koala_reserved_comm_d(depth={})",
+                self.sector_depth
+            );
+        } else {
+            bail!("invalid sector kind {}", rec.kind);
         }
 
         // Strict signature check BEFORE STARK verification (FIP-106 §3.3).
@@ -765,7 +767,7 @@ impl Fip106AdmissionEngine {
             &rec.provider_pubkey,
             &rec.comm_c,
             &rec.comm_r,
-            proof_bytes,
+            proof_commitment_bytes,
         )?;
         let msg_digest = porep_hash("message", &unsigned);
         if !verify_signature(SigAlg::MlDsa65, &rec.provider_pubkey, &msg_digest, signature) {
@@ -815,16 +817,7 @@ impl Fip106AdmissionEngine {
         };
 
         let screen_seed = rec.screen_seed()?;
-        let pi = self.build_koala_public_inputs(
-            rec,
-            0,
-            rec.beacon_0,
-            screen_seed,
-            h_chal,
-            openings,
-        )?;
-        verify_koala_storage_seal(proof_bytes, &pi)
-            .map_err(|e| anyhow::anyhow!("PreCommitSector KoalaStorageSealAir rejected: {e}"))?;
+        self.verify_sdr_batch_against_record(rec, 0, rec.beacon_0, screen_seed, h_chal, batch_proof)?;
 
         let entry = Fip106SectorEntry {
             record: rec.clone(),
@@ -853,37 +846,66 @@ impl Fip106AdmissionEngine {
             (self.reg_addr, Self::key(b"pc:", &pc_id)),
             Some(serde_json::to_vec(&entry)?),
         );
+        if let Some(asgn) = consumed_assignment {
+            batch.storage.insert(
+                (self.reg_addr, Self::key(b"asgn_meta:", &asgn.assignment_id)),
+                Some(serde_json::to_vec(&asgn)?),
+            );
+        }
         if rec.replaces_pc_id != [0u8; 32] {
             batch.storage.insert(
                 (self.reg_addr, Self::key(b"pend_rep:", &rec.replaces_pc_id)),
                 Some(pc_id.to_vec()),
             );
         }
+        Ok((entry, batch))
+    }
+
+    /// Commits a `STORAGE-001` 11-layer `KoalaSdrSealAir` (`FTSEAL03`) `PreCommitSector`.
+    pub fn precommit_koala_sdr(
+        &self,
+        rec: &Fip106SectorRecord,
+        claimed_pc_id: [u8; 32],
+        batch_proof: &KoalaSdrBatchProof,
+        proof_commitment_bytes: &[u8],
+        signature: &[u8],
+        chain_context: Option<(u64, u64, [u8; 32])>,
+    ) -> Result<Fip106SectorEntry> {
+        let (entry, batch) = self.stage_precommit_koala_sdr(
+            rec,
+            claimed_pc_id,
+            batch_proof,
+            proof_commitment_bytes,
+            signature,
+            chain_context,
+        )?;
         self.provider.commit_batch(batch)?;
         Ok(entry)
     }
 
-    /// Protocol V13: Admits a signed `ProveCommitSector` envelope within strict `(h_chal, h_exp]`,
-    /// verifying the fresh stage-1 unified KoalaBear `KoalaStorageSealAir` (`FTSEAL02`) proof.
-    pub fn prove_commit_koala(
+    /// Stages a canonical `STORAGE-001` `ProveCommitSector` admission using 11-layer
+    /// `KoalaSdrSealAir` (`FTSEAL03`), atomically activating the sector (and indexing `ac_active:`
+    /// for `STORAGE-006` archive shard confirmation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_prove_commit_koala_sdr(
         &self,
         pc_id: [u8; 32],
         inclusion_height: u64,
         beacon_1: [u8; 32],
-        openings: [KoalaStorageSealSampleOpening; KOALA_SEAL_SAMPLES],
-        proof_bytes: &[u8],
+        batch_proof: &KoalaSdrBatchProof,
+        proof_commitment_bytes: &[u8],
         signature: &[u8],
-    ) -> Result<Fip106SectorEntry> {
+    ) -> Result<(Fip106SectorEntry, StateWriteBatch)> {
         let Some(mut entry) = self.get_entry(&pc_id)? else {
             bail!("unknown precommit_id");
         };
         if entry.status != Fip106SectorStatus::Pending {
             bail!("precommit is not pending (status={:?})", entry.status);
         }
-        if entry.record.profile != fip106_koala_storage_seal_profile_v2()
+        if entry.record.profile != fip106_koala_sdr_seal_profile_v3()
             || !self.is_profile_registered(&entry.record.profile)?
         {
-            bail!("unavailable KoalaBear storage seal profile");
+            bail!("STORAGE-001: unavailable FTSEAL03 KoalaSdrSealAir profile");
         }
         if inclusion_height <= entry.challenge_height || inclusion_height > entry.expiry_height {
             bail!(
@@ -898,7 +920,7 @@ impl Fip106AdmissionEngine {
             &entry.record.genesis_hash,
             &entry.record.profile,
             &pc_id,
-            proof_bytes,
+            proof_commitment_bytes,
         )?;
         let msg_digest = porep_hash("message", &unsigned);
         if !verify_signature(
@@ -911,16 +933,14 @@ impl Fip106AdmissionEngine {
         }
 
         let chal_seed = entry.record.challenge_seed(&beacon_1)?;
-        let pi = self.build_koala_public_inputs(
+        self.verify_sdr_batch_against_record(
             &entry.record,
             1,
             beacon_1,
             chal_seed,
             entry.challenge_height,
-            openings,
+            batch_proof,
         )?;
-        verify_koala_storage_seal(proof_bytes, &pi)
-            .map_err(|e| anyhow::anyhow!("ProveCommitSector KoalaStorageSealAir rejected: {e}"))?;
 
         let mut batch = StateWriteBatch::default();
         let cur_lin_count = self.credited_lineage_count()?;
@@ -951,6 +971,15 @@ impl Fip106AdmissionEngine {
             (self.reg_addr, Self::key(b"pc:", &pc_id)),
             Some(serde_json::to_vec(&entry)?),
         );
+        if entry.record.kind == 1 {
+            batch.storage.insert(
+                (
+                    self.reg_addr,
+                    Self::ac_active_key(&entry.provider_id, &entry.record.comm_d),
+                ),
+                Some(pc_id.to_vec()),
+            );
+        }
         batch.storage.insert(
             (self.reg_addr, Self::key(b"lin:", &entry.lineage_id)),
             Some(pc_id.to_vec()),
@@ -959,6 +988,27 @@ impl Fip106AdmissionEngine {
             (self.reg_addr, b"lin_count".to_vec()),
             Some(next_lin_count.to_le_bytes().to_vec()),
         );
+        Ok((entry, batch))
+    }
+
+    /// Commits a `STORAGE-001` 11-layer `KoalaSdrSealAir` (`FTSEAL03`) `ProveCommitSector`.
+    pub fn prove_commit_koala_sdr(
+        &self,
+        pc_id: [u8; 32],
+        inclusion_height: u64,
+        beacon_1: [u8; 32],
+        batch_proof: &KoalaSdrBatchProof,
+        proof_commitment_bytes: &[u8],
+        signature: &[u8],
+    ) -> Result<Fip106SectorEntry> {
+        let (entry, batch) = self.stage_prove_commit_koala_sdr(
+            pc_id,
+            inclusion_height,
+            beacon_1,
+            batch_proof,
+            proof_commitment_bytes,
+            signature,
+        )?;
         self.provider.commit_batch(batch)?;
         Ok(entry)
     }
@@ -974,38 +1024,17 @@ mod tests {
     fn node_m10_porep_rejects_wrong_network_and_ac_reserved_comm_d() {
         let provider = Arc::new(MemoryStateProvider::new());
         let eng = Fip106AdmissionEngine::new_for_network(provider, 4314, [0x42; 32])
-            .with_sector_depth(6);
-        let profile = fip106_storage_seal_profile_v2();
+            .with_sector_depth(6)
+            .with_min_sdr_samples(4);
+        let profile = fip106_koala_sdr_seal_profile_v3();
         eng.register_profile(profile).unwrap();
-        let assignment = [0xAA; 32];
-        eng.authorize_assignment(assignment).unwrap();
         let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let provider_id = derive_provider_id(&kp.pubkey);
+        let assignment = [0xAA; 32];
+        eng.authorize_assignment_for(assignment, provider_id, [3u8; 32])
+            .unwrap();
 
-        let dummy_openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES] =
-            std::array::from_fn(|i| StorageSealSampleOpening {
-                index: (i + 1) as u32,
-                parent_index: 0,
-                parent_col_digest: [0; 32],
-                data_node: [0; 32],
-                col_leaf: Default::default(),
-                replica_leaf: Default::default(),
-                col_merkle_proof: fort_crypto::StorageSealMerkleProof {
-                    leaf_index: (i + 1) as u32,
-                    siblings: vec![],
-                },
-                replica_merkle_proof: fort_crypto::StorageSealMerkleProof {
-                    leaf_index: (i + 1) as u32,
-                    siblings: vec![],
-                },
-                data_merkle_proof: fort_crypto::StorageSealMerkleProof {
-                    leaf_index: (i + 1) as u32,
-                    siblings: vec![],
-                },
-                parent_merkle_proof: fort_crypto::StorageSealMerkleProof {
-                    leaf_index: 0,
-                    siblings: vec![],
-                },
-            });
+        let empty_batch = KoalaSdrBatchProof { chunks: vec![] };
 
         // Wrong chain_id MUST be rejected.
         let wrong_net = Fip106SectorRecord {
@@ -1029,20 +1058,24 @@ mod tests {
         };
         let (_, _, _, pc_wrong) = wrong_net.derive_ids().unwrap();
         let err = eng
-            .precommit(&wrong_net, pc_wrong, dummy_openings.clone(), &[1], &[1])
+            .precommit_koala_sdr(&wrong_net, pc_wrong, &empty_batch, &[1], &[1], None)
             .unwrap_err();
         assert!(err.to_string().contains("network identity mismatch"));
 
-        // AC sector using reserved_comm_d() MUST be rejected.
+        // AC sector using reserved_comm_d() MUST be rejected (ZK-004).
         let ac_reserved = Fip106SectorRecord {
             chain_id: 4314,
-            comm_d: crate::reference_data::reserved_comm_d(),
+            comm_d: fort_crypto::fip106_reserved_comm_d(),
             ..wrong_net
         };
         let (_, _, _, pc_res) = ac_reserved.derive_ids().unwrap();
         let err2 = eng
-            .precommit(&ac_reserved, pc_res, dummy_openings, &[1], &[1])
+            .precommit_koala_sdr(&ac_reserved, pc_res, &empty_batch, &[1], &[1], None)
             .unwrap_err();
-        assert!(err2.to_string().contains("reserved zero-data comm_d"));
+        assert!(err2.to_string().contains("reserved_comm_d"));
+
+        // Legacy profiles MUST fail closed (STORAGE-001).
+        assert!(eng.register_profile(fip106_storage_seal_profile_v2()).is_err());
+        assert!(eng.register_profile(fip106_koala_storage_seal_profile_v2()).is_err());
     }
 }

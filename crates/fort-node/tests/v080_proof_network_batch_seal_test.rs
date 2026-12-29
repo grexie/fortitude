@@ -205,8 +205,10 @@ async fn v13_proof_network_batch_seal_verify_replay_and_system_tx_gates() {
         .verify_block_seal(chain_id, genesis_hash, height, parent_hash, &txs, &seal)
         .is_err());
 
-    // 4. TxKind::System: strictly rejected on V12, accepted fee-free on V13 with monotonic seq
+    // 4. TxKind::System: strictly rejected on V12, accepted fee-free on V13 with real staged handler & monotonic seq
     let validator_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+    let val_reward_wallet = ShieldedWallet::generate().unwrap();
+    let val_reward_addr = serde_json::to_vec(&val_reward_wallet.payment_address()).unwrap();
     let mk_sys = |seq: u64, epoch: u64| {
         let body = TxBody {
             chain_id,
@@ -218,9 +220,9 @@ async fn v13_proof_network_batch_seal_verify_replay_and_system_tx_gates() {
                 sender: validator_kp.address(),
                 epoch,
                 seq,
-                action: SystemTxAction::BeaconCommit {
-                    epoch,
-                    commitment: [0x55; 32],
+                action: SystemTxAction::RegisterValidator {
+                    operator_id: [0x55; 32],
+                    reward_payment_address: val_reward_addr.clone(),
                 },
             }),
         };

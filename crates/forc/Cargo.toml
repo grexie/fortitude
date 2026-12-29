@@ -11,17 +11,24 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
 fort-crypto.workspace = true
 fort-state.workspace = true
 fort-vm.workspace = true
 hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 solid-pkg.workspace = true
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 wat.workspace = true
 wasm-encoder = "0.261"
+webpki-roots = "1"
 wit-component = "0.261"
 wit-parser = "0.261"
 

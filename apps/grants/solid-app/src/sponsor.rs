@@ -28,35 +28,36 @@ pub const DEFAULT_DAO_CONTRACT_4134: &str =
 const FORT_SIG_CONTEXT: &[u8] = b"fort:sig:v1";
 const SPONSOR_PROFILE_DOMAIN: &[u8] = b"fort:grants:sponsor:v1:";
 const TABLE_SPONSOR: &str = "grants_sponsor";
-const DEFAULT_MAX_GAS_LIMIT: u64 = 2_500_000;
+const DEFAULT_MAX_GAS_LIMIT: u64 = 2_000_000;
 const MIN_GAS_LIMIT: u64 = 150_000;
 const DEFAULT_MAX_FEE_PER_TX: u128 = 50_000_000_000_000_000; // 0.05 FORT ceiling
-const DEFAULT_IP_LIMIT_PER_HOUR: u64 = 60;
+const DEFAULT_IP_LIMIT_PER_HOUR: u64 = 30;
+const DEFAULT_TAG_LIMIT_PER_HOUR: u64 = 20;
 const EXPIRY_LEAD_BLOCKS: u64 = 40;
 const SIMPLE_CALL_FUEL: u64 = 100_000;
 const FIXED_CALL_BASE: u128 = 100_000_000_000;
 
-/// Strict allowlist of `FortitudeGrantsDAO` write method signatures (NEVER `init` / `0x00000000`).
+/// `[DAO-006]` Strict user-only allowlist of `FortitudeGrantsDAO` write method signatures.
+/// Privileged/bootstrap admin methods (`authorityAwardGrant`, `setReputation`,
+/// `slashValidatorStanding`, `setPoolQuarterlyCap`, `setGovernanceParams`,
+/// `transferGrantAuthority`, `enablePermissionlessDaoMode`, `revokeGrant`,
+/// `recordSponsoredUsage`, `fundPool`) and `init` (`0x00000000`) are NEVER gas-sponsored.
 const ALLOWED_DAO_SIGNATURES: &[&str] = &[
     "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
+    "linkDisplayAddress(bytes32,bytes,bytes)",
     "updateReceivingAddress(bytes32,bytes,bytes4)",
+    "syncDecayedReputation(tag32)",
     "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
     "castVote(u64,u8)",
     "queueProposal(u64)",
     "vetoProposal(u64)",
     "finalizeAndAward(u64)",
-    "authorityAwardGrant(u64)",
+    "executeGovernanceParams()",
     "approveMilestone(u64)",
+    "challengeMilestone(u64)",
     "claimGrantVested(u64)",
-    "setReputation(tag32,u16,u64,u16)",
-    "slashValidatorStanding(tag32)",
-    "fundPool(u8)",
-    "setPoolQuarterlyCap(u8,uint128)",
-    "setGovernanceParams(u64,u64,u16,u16)",
-    "transferGrantAuthority(tag32)",
-    "enablePermissionlessDaoMode()",
-    "revokeGrant(u64,bool)",
-    "recordSponsoredUsage(bytes32,uint128)",
+    "voteRevokeGrant(u64,bool)",
+    "bridgePool4ToL1(bytes32,bytes32)",
     "reclaimExpiredSponsorship(bytes32)",
 ];
 
@@ -86,7 +87,7 @@ fn fixed_call_fee(fuel_limit: u64) -> u128 {
         .div_ceil(u128::from(SIMPLE_CALL_FUEL))
 }
 
-fn decode_fort_address(addr: &str) -> Result<[u8; 32], String> {
+pub(crate) fn decode_fort_address(addr: &str) -> Result<[u8; 32], String> {
     let trimmed = addr.trim();
     if trimmed.to_ascii_lowercase().starts_with("fort1") {
         let (hrp, bytes) = bech32::decode(trimmed).map_err(|e| format!("invalid fort1 address: {e}"))?;
@@ -244,8 +245,16 @@ fn resolve_sponsor_id_fast() -> Result<[u8; 32], String> {
     }
     let rho = derive_rho_from_seed(&seed);
     let a_mat = PublicAMatrix::expand(&rho);
-    let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
+    let signer = FastSigner::from_seed_with_a(&seed, &a_mat).map_err(|e| e.to_string())?;
     Ok(derive_sponsor_id_from_pk(&signer.pk))
+}
+
+fn tag_limit_per_hour_cfg() -> u64 {
+    std::env::var("FORT_GRANTS_SPONSOR_TAG_LIMIT_PER_HOUR")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_TAG_LIMIT_PER_HOUR)
 }
 
 fn max_gas_limit_cfg() -> u64 {
@@ -509,49 +518,194 @@ fn rpc_get_json(chain_id: u64, subpath: &str) -> Result<Value, String> {
     Err(last_err)
 }
 
-fn check_rate_limit(client_ip: &str) -> Result<u64, String> {
-    let limit = ip_limit_per_hour_cfg();
-    let hour_bucket = wall_clock::now().seconds / 3600;
+/// `[DAO-006]` Evaluates dry-run `/call` simulation output before spending ML-DSA-65 fuel or
+/// signing an L1 paymaster authorization. Rejects any reverted/failed/errored simulation.
+fn validate_simulation_response(resp: &Value) -> Result<(), String> {
+    if let Some(err) = resp.get("error").and_then(Value::as_str) {
+        if !err.trim().is_empty() {
+            return Err(format!("simulation error: {err}"));
+        }
+    }
+    if resp.get("success").and_then(Value::as_bool) == Some(false) {
+        let reason = resp
+            .get("revert_reason")
+            .or_else(|| resp.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("contract call reverted");
+        return Err(format!("simulation reverted: {reason}"));
+    }
+    if resp.get("reverted").and_then(Value::as_bool) == Some(true) {
+        return Err("simulation reverted".to_string());
+    }
+    if let Some(st) = resp.get("status") {
+        if let Some(s) = st.as_str() {
+            let low = s.trim().to_ascii_lowercase();
+            if low != "success" && low != "ok" {
+                return Err(format!("simulation status `{s}` is not Success"));
+            }
+        } else if let Some(obj) = st.as_object() {
+            if !obj.contains_key("Success") && !obj.contains_key("success") {
+                return Err(format!("simulation status `{st}` is not Success"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn simulate_dao_call(
+    chain_id: u64,
+    dao_contract: &str,
+    caller_tag: &[u8; 32],
+    payload: &[u8],
+    gas_limit: u64,
+    disclosed_value: Option<u128>,
+) -> Result<(), (u16, Value)> {
+    let mut req = json!({
+        "to": dao_contract,
+        "caller_tag": format!("0x{}", hex::encode(caller_tag)),
+        "data": format!("0x{}", hex::encode(payload)),
+        "gas_limit": gas_limit,
+    });
+    if let Some(v) = disclosed_value {
+        req["value"] = json!(v.to_string());
+    }
+    let resp = rpc_post_json(chain_id, "/call", &req).map_err(|e| {
+        (
+            502,
+            json!({
+                "ok": false,
+                "error": format!("sponsor pre-sign simulation RPC unavailable: {e}")
+            }),
+        )
+    })?;
+    validate_simulation_response(&resp).map_err(|reason| {
+        (
+            400,
+            json!({
+                "ok": false,
+                "error": format!("refusing to sponsor call that fails dry-run simulation: {reason}")
+            }),
+        )
+    })
+}
+
+/// `[DAO-006]` Atomic, fail-closed per-IP AND per-`caller_tag` hourly rate limiter.
+/// Writes unique-SK attempt records via `db::transact_write` BEFORE ML-DSA-65 signing so:
+/// 1. Concurrent requests cannot race/clobber a shared counter,
+/// 2. DB errors fail closed (`503`) rather than allowing unlimited sponsorship, and
+/// 3. ML-DSA-65 rejection-loop `retry: true` attempts count against the caller's quota.
+fn reserve_rate_limit_slot(
+    client_ip: &str,
+    caller_tag: &[u8; 32],
+) -> Result<(), (u16, Value)> {
+    let ip_limit = ip_limit_per_hour_cfg();
+    let tag_limit = tag_limit_per_hour_cfg();
+    let now = wall_clock::now();
+    let hour_bucket = now.seconds / 3600;
+    let now_ms = now
+        .seconds
+        .saturating_mul(1000)
+        .saturating_add(u64::from(now.nanoseconds) / 1_000_000);
+
     let ip_hash = hex::encode(&sha3_256(client_ip.as_bytes())[0..8]);
-    let pk = format!("rl:{ip_hash}:{hour_bucket}");
-    let key = db::KeyValue { pk, sk: None };
-    let prev_count: u64 = match db::get_item(TABLE_SPONSOR, &key, true) {
-        Ok(Some(item)) => serde_json::from_str::<Value>(&item.attributes_json)
-            .ok()
-            .and_then(|v| v.get("count").and_then(Value::as_u64))
-            .unwrap_or(0),
-        Ok(None) => 0,
-        Err(_) => return Ok(0),
-    };
-    if prev_count >= limit {
-        return Err(format!(
-            "Rate limit exceeded ({limit} sponsored transactions per hour). Try again shortly."
+    let tag_hash = hex::encode(&sha3_256(caller_tag)[0..8]);
+    let ip_pk = format!("rl:ip:{ip_hash}:{hour_bucket}");
+    let tag_pk = format!("rl:tag:{tag_hash}:{hour_bucket}");
+
+    let ip_count = db::query(&db::QueryRequest {
+        table: TABLE_SPONSOR.to_string(),
+        pk: ip_pk.clone(),
+        sk_prefix: Some("A#".to_string()),
+        limit: Some((ip_limit.saturating_add(1)).min(1000) as u32),
+        consistent_read: true,
+    })
+    .map_err(|_| {
+        (
+            503,
+            json!({
+                "ok": false,
+                "error": "sponsor rate-limit storage temporarily unavailable"
+            }),
+        )
+    })?
+    .items
+    .len() as u64;
+
+    if ip_count >= ip_limit {
+        return Err((
+            429,
+            json!({
+                "ok": false,
+                "error": format!("Rate limit exceeded ({ip_limit} sponsored attempts per hour per IP). Try again shortly.")
+            }),
         ));
     }
-    Ok(prev_count)
-}
 
-fn increment_rate_limit(client_ip: &str, prev_count: u64) {
-    let hour_bucket = wall_clock::now().seconds / 3600;
-    let ip_hash = hex::encode(&sha3_256(client_ip.as_bytes())[0..8]);
-    let pk = format!("rl:{ip_hash}:{hour_bucket}");
-    let next = prev_count.saturating_add(1);
-    let _ = db::put_item(
-        TABLE_SPONSOR,
-        &db::Item {
-            pk,
-            sk: None,
-            attributes_json: json!({ "count": next, "hour": hour_bucket }).to_string(),
+    let tag_count = db::query(&db::QueryRequest {
+        table: TABLE_SPONSOR.to_string(),
+        pk: tag_pk.clone(),
+        sk_prefix: Some("A#".to_string()),
+        limit: Some((tag_limit.saturating_add(1)).min(1000) as u32),
+        consistent_read: true,
+    })
+    .map_err(|_| {
+        (
+            503,
+            json!({
+                "ok": false,
+                "error": "sponsor rate-limit storage temporarily unavailable"
+            }),
+        )
+    })?
+    .items
+    .len() as u64;
+
+    if tag_count >= tag_limit {
+        return Err((
+            429,
+            json!({
+                "ok": false,
+                "error": format!("Rate limit exceeded ({tag_limit} sponsored attempts per hour per account). Try again shortly.")
+            }),
+        ));
+    }
+
+    let rnd = wasi_random::get_random_u64();
+    let sk = format!("A#{now_ms:013}#{rnd:016x}");
+    let attrs = json!({ "hour": hour_bucket, "ts_ms": now_ms }).to_string();
+    let ops = vec![
+        db::TransactItem {
+            table: TABLE_SPONSOR.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: ip_pk,
+                sk: Some(sk.clone()),
+                attributes_json: attrs.clone(),
+            }),
         },
-    );
+        db::TransactItem {
+            table: TABLE_SPONSOR.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: tag_pk,
+                sk: Some(sk),
+                attributes_json: attrs,
+            }),
+        },
+    ];
+    db::transact_write(&ops).map_err(|_| {
+        (
+            503,
+            json!({
+                "ok": false,
+                "error": "failed to reserve sponsor rate-limit slot"
+            }),
+        )
+    })
 }
 
-/// Generates a collision-free 52-bit JS-safe unique sponsor ticket nonce:
-/// 34-bit UTC seconds (valid until year 2514) || 18-bit CSPRNG (262,144 unique tickets/sec).
+/// `[PRIVACY-005]` Generates a pure CSPRNG 53-bit JS-safe unique sponsor ticket nonce
+/// (zero UTC timestamp or monotonic sequence bits leaked on-chain).
 fn generate_sponsor_nonce() -> u64 {
-    let secs = wall_clock::now().seconds & ((1u64 << 34) - 1);
-    let rnd = wasi_random::get_random_u64() & ((1u64 << 18) - 1);
-    let nonce = (secs << 18) | rnd;
+    let nonce = wasi_random::get_random_u64() & ((1u64 << 53) - 1);
     if nonce == 0 { 1 } else { nonce }
 }
 
@@ -662,9 +816,9 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
             json!({
                 "enabled": true,
                 "active": false,
+                "funded": false,
                 "chain_id": chain_id,
                 "dao_contract": dao_contract,
-                "sponsor_id": sponsor_id_hex,
                 "remaining_budget": "0",
                 "max_gas_limit": max_gas,
                 "dao_grant": dao_grant_json,
@@ -678,7 +832,6 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
                 "active": false,
                 "chain_id": chain_id,
                 "dao_contract": dao_contract,
-                "sponsor_id": sponsor_id_hex,
                 "max_gas_limit": max_gas,
                 "dao_grant": dao_grant_json,
                 "reason": e
@@ -695,7 +848,6 @@ struct PreparedSign {
     canonical_target_scope: String,
     unsigned_digest: [u8; 32],
     desired_cap: u128,
-    prev_rl_count: u64,
 }
 
 pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec<u8>) {
@@ -724,7 +876,16 @@ pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec
     // (well inside Solid Hosted Starter's 10M limit with ZERO DynamoDB WCU overhead!).
     let rho = derive_rho_from_seed(&seed);
     let a_mat = PublicAMatrix::expand(&rho);
-    let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
+    let signer = match FastSigner::from_seed_with_a(&seed, &a_mat) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                500,
+                serde_json::to_vec(&json!({ "ok": false, "error": format!("sponsor key init failed: {e}") }))
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+            );
+        }
+    };
     let sponsor_id = derive_sponsor_id_from_pk(&signer.pk);
     let profile = sha3_256(SPONSOR_PROFILE_DOMAIN);
     let sponsor_nonce = generate_sponsor_nonce();
@@ -751,24 +912,21 @@ pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec
     }
     let max_attempts: u16 = 1;
     match signer.sign_bounded(&a_mat, &sign_digest, FORT_SIG_CONTEXT, &rnd, 0, max_attempts) {
-        Ok(Some(sig)) => {
-            increment_rate_limit(client_ip, prep.prev_rl_count);
-            (
-                200,
-                render_signed_ticket_json(
-                    &sponsor_id,
-                    &profile,
-                    prep.chain_id,
-                    prep.height,
-                    expiry_height,
-                    sponsor_nonce,
-                    prep.desired_cap,
-                    &prep.canonical_target_scope,
-                    &signer.pk,
-                    &sig,
-                ),
-            )
-        }
+        Ok(Some(sig)) => (
+            200,
+            render_signed_ticket_json(
+                &sponsor_id,
+                &profile,
+                prep.chain_id,
+                prep.height,
+                expiry_height,
+                sponsor_nonce,
+                prep.desired_cap,
+                &prep.canonical_target_scope,
+                &signer.pk,
+                &sig,
+            ),
+        ),
         Ok(None) => (
             200,
             br#"{"ok":false,"retry":true,"reason":"ml_dsa_rejection_continue"}"#.to_vec(),
@@ -964,11 +1122,19 @@ fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSig
         ));
     }
 
-    // Check rate limit AFTER cheap input validation so malformed requests don't burn WCU
-    let prev_rl_count = match check_rate_limit(client_ip) {
-        Ok(c) => c,
-        Err(e) => return Err((429, json!({ "ok": false, "error": e }))),
-    };
+    // `[DAO-006]` Atomically reserve a fail-closed per-IP + per-caller_tag rate-limit slot
+    // BEFORE running dry-run simulation or ML-DSA-65 signing (so rejection retries count too).
+    reserve_rate_limit_slot(client_ip, &caller_tag)?;
+
+    // `[DAO-006]` Dry-run simulate the exact DAO call before co-signing any paymaster ticket.
+    simulate_dao_call(
+        chain_id,
+        &dao_contract,
+        &caller_tag,
+        &payload,
+        gas_limit,
+        disclosed_value,
+    )?;
 
     // Compute exact non-circular unsigned sponsored body digest matching fort-node::TxBody
     let enc_notes_hash = match hash_encrypted_notes(enc_notes_arr) {
@@ -1144,6 +1310,72 @@ fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSig
         canonical_target_scope,
         unsigned_digest,
         desired_cap,
-        prev_rl_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel(sig: &str) -> [u8; 4] {
+        let d = sha3_256(sig.as_bytes());
+        [d[0], d[1], d[2], d[3]]
+    }
+
+    #[test]
+    fn dao006_allowlist_blocks_privileged_admin_methods_and_init() {
+        assert!(!is_allowed_dao_selector([0, 0, 0, 0]));
+        let forbidden = [
+            "authorityAwardGrant(u64)",
+            "setReputation(tag32,u16,u64,u16)",
+            "slashValidatorStanding(tag32)",
+            "fundPool(u8)",
+            "setPoolQuarterlyCap(u8,uint128)",
+            "setGovernanceParams(u64,u64,u16,u16)",
+            "transferGrantAuthority(tag32)",
+            "enablePermissionlessDaoMode()",
+            "revokeGrant(u64,bool)",
+            "recordSponsoredUsage(bytes32,uint128)",
+        ];
+        for sig in forbidden {
+            assert!(
+                !is_allowed_dao_selector(sel(sig)),
+                "privileged method must NOT be gas-sponsored: {sig}"
+            );
+        }
+        let allowed = [
+            "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
+            "linkDisplayAddress(bytes32,bytes,bytes)",
+            "syncDecayedReputation(tag32)",
+            "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
+            "castVote(u64,u8)",
+            "queueProposal(u64)",
+            "vetoProposal(u64)",
+            "finalizeAndAward(u64)",
+            "approveMilestone(u64)",
+            "challengeMilestone(u64)",
+            "claimGrantVested(u64)",
+            "voteRevokeGrant(u64,bool)",
+            "bridgePool4ToL1(bytes32,bytes32)",
+            "reclaimExpiredSponsorship(bytes32)",
+        ];
+        for sig in allowed {
+            assert!(
+                is_allowed_dao_selector(sel(sig)),
+                "public governance method must be allowlisted: {sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn dao006_simulation_validator_rejects_reverts_and_errors() {
+        assert!(validate_simulation_response(&json!({ "status": "Success", "output_hex": "0x" })).is_ok());
+        assert!(validate_simulation_response(&json!({ "success": true, "output": "0x01" })).is_ok());
+        assert!(validate_simulation_response(&json!({ "error": "execution reverted" })).is_err());
+        assert!(validate_simulation_response(&json!({ "success": false, "revert_reason": "G" })).is_err());
+        assert!(validate_simulation_response(&json!({ "reverted": true })).is_err());
+        assert!(validate_simulation_response(&json!({ "status": "Reverted" })).is_err());
+        assert!(validate_simulation_response(&json!({ "status": { "Reverted": "G" } })).is_err());
+        assert!(validate_simulation_response(&json!({ "status": "OutOfGas" })).is_err());
+    }
 }

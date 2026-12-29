@@ -54,6 +54,27 @@ interface context {
     /// Enforces `read_only = true` monotonically across the entire callee subtree (any storage,
     /// event, custody, clone, or value mutation fails immediately).
     static-call: func(target-addr: list<u8>, payload: list<u8>) -> result<list<u8>, string>;
+    /// Deterministic consensus chain ID (e.g., `4314` for Maranaia, `4134` for Mainnet — `ZK-010`).
+    chain-id: func() -> u64;
+    /// Gas-capped variant of `delegate-call` respecting the EIP-150 63/64 fuel rule (`FORLICA-014`).
+    delegate-call-gas: func(
+        impl-addr: list<u8>,
+        payload: list<u8>,
+        gas-cap: u64,
+    ) -> result<list<u8>, string>;
+    /// Gas-capped variant of `call-contract` respecting the EIP-150 63/64 fuel rule (`FORLICA-014`).
+    call-contract-gas: func(
+        target-addr: list<u8>,
+        payload: list<u8>,
+        value-le: list<u8>,
+        gas-cap: u64,
+    ) -> result<list<u8>, string>;
+    /// Gas-capped variant of `static-call` respecting the EIP-150 63/64 fuel rule (`FORLICA-014`).
+    static-call-gas: func(
+        target-addr: list<u8>,
+        payload: list<u8>,
+        gas-cap: u64,
+    ) -> result<list<u8>, string>;
 }
 
 /// FIP-115: General shielded contract custody & exclusive reservation buckets (`v0.7.0`, Protocol V11).

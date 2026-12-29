@@ -120,13 +120,38 @@ impl CompiledForlicaCircuit {
     }
 }
 
+/// Compiles all `shielded external` functions declared in `contract` into pinned `FIP-114` Level 2 circuits
+/// using canonical interface-scoped (contract-name-independent) circuit names (`FRC-002`).
+pub fn compile_contract_circuits_with_unit(
+    unit: &SourceUnit,
+    contract: &ContractDecl,
+) -> Result<Vec<CompiledForlicaCircuit>> {
+    compile_contract_circuits_inner(Some(unit), contract)
+}
+
 /// Compiles all `shielded external` functions declared in `contract` into pinned `FIP-114` Level 2 circuits.
 pub fn compile_contract_circuits(contract: &ContractDecl) -> Result<Vec<CompiledForlicaCircuit>> {
-    // `[AUDIT-H03]`: forbid `circuit { ... }` inside constructor or fallback (would be silently dropped!).
+    compile_contract_circuits_inner(None, contract)
+}
+
+fn compile_contract_circuits_inner(
+    unit: Option<&SourceUnit>,
+    contract: &ContractDecl,
+) -> Result<Vec<CompiledForlicaCircuit>> {
+    // `[AUDIT-H03]` + `FORLICA-009`: forbid `circuit { ... }` inside constructor, receive, or fallback
+    // across ALL statement variants (never silently dropped!).
     if let Some(ref ctor) = contract.constructor {
         if contains_circuit_block(&ctor.body) {
             bail!(
                 "constructor in `{}` cannot contain a `circuit {{ ... }}` block",
+                contract.name
+            );
+        }
+    }
+    if let Some(ref rc) = contract.receive {
+        if rc.body.as_deref().is_some_and(contains_circuit_block) {
+            bail!(
+                "receive() in `{}` cannot contain a `circuit {{ ... }}` block",
                 contract.name
             );
         }
@@ -156,12 +181,13 @@ pub fn compile_contract_circuits(contract: &ContractDecl) -> Result<Vec<Compiled
             }
             continue;
         }
-        let compiled = compile_shielded_function(contract, f, &state_names)?;
+        let compiled = compile_shielded_function(unit, contract, f, &state_names)?;
         out.push(compiled);
     }
     Ok(out)
 }
 
+/// Exhaustive recursive check for any `Stmt::CircuitBlock` inside ANY nested statement (`FORLICA-009`).
 fn contains_circuit_block(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match s {
@@ -175,8 +201,41 @@ fn contains_circuit_block(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::While { body, .. } | Stmt::For { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::Block(body)
+            | Stmt::Unchecked(body) => {
                 if contains_circuit_block(body) {
+                    return true;
+                }
+            }
+            Stmt::GeneralFor {
+                init, post, body, ..
+            } => {
+                if init
+                    .as_deref()
+                    .is_some_and(|i| contains_circuit_block(std::slice::from_ref(i)))
+                    || post
+                        .as_deref()
+                        .is_some_and(|p| contains_circuit_block(std::slice::from_ref(p)))
+                    || contains_circuit_block(body)
+                {
+                    return true;
+                }
+            }
+            Stmt::TryCatch {
+                then_body,
+                catch_clauses,
+                ..
+            } => {
+                if contains_circuit_block(then_body)
+                    || catch_clauses.iter().any(|cl| match cl {
+                        CatchClause::Error { body, .. }
+                        | CatchClause::Bytes { body, .. }
+                        | CatchClause::Any { body } => contains_circuit_block(body),
+                    })
+                {
                     return true;
                 }
             }
@@ -184,6 +243,57 @@ fn contains_circuit_block(stmts: &[Stmt]) -> bool {
         }
     }
     false
+}
+
+/// Collects unconditional top-level `Stmt::CircuitBlock`s (unwrapping `Stmt::Block` wrappers from
+/// modifier expansion) while rejecting any `Stmt::CircuitBlock` nested inside conditional/loop/try
+/// control flow (`FORLICA-009`).
+fn collect_top_level_circuit_blocks<'a>(
+    stmts: &'a [Stmt],
+    out: &mut Vec<&'a [Stmt]>,
+    fn_name: &str,
+) -> Result<()> {
+    for s in stmts {
+        match s {
+            Stmt::CircuitBlock(inner) => out.push(inner),
+            Stmt::Block(inner) => collect_top_level_circuit_blocks(inner, out, fn_name)?,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } if contains_circuit_block(then_body) || contains_circuit_block(else_body) => {
+                bail!(
+                    "shielded function `{fn_name}` cannot nest `circuit {{ ... }}` inside `if`/`else`"
+                );
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::GeneralFor { body, .. }
+                if contains_circuit_block(body) =>
+            {
+                bail!("shielded function `{fn_name}` cannot nest `circuit {{ ... }}` inside a loop");
+            }
+            Stmt::Unchecked(body) if contains_circuit_block(body) => {
+                bail!("shielded function `{fn_name}` cannot nest `circuit {{ ... }}` inside `unchecked`");
+            }
+            Stmt::TryCatch {
+                then_body,
+                catch_clauses,
+                ..
+            } if contains_circuit_block(then_body)
+                || catch_clauses.iter().any(|cl| match cl {
+                    CatchClause::Error { body, .. }
+                    | CatchClause::Bytes { body, .. }
+                    | CatchClause::Any { body } => contains_circuit_block(body),
+                }) =>
+            {
+                bail!("shielded function `{fn_name}` cannot nest `circuit {{ ... }}` inside `try`/`catch`");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn resolve_domain_const(expr: &Expr) -> Result<u32> {
@@ -244,6 +354,59 @@ fn unroll_circuit_stmts(stmts: &[Stmt]) -> Result<Vec<Stmt>> {
 
 const MAX_UNROLLED_CIRCUIT_STEPS: usize = 2048;
 
+/// Extracts a statically bounded `(var, start, end)` loop from `Stmt::GeneralFor` inside `circuit {}`
+/// (`FORLICA-011`: parser uniformly emits `GeneralFor`, and `circuit.rs` recognizes bounded loops).
+fn extract_bounded_circuit_for<'a>(
+    init: &'a Option<Box<Stmt>>,
+    cond: &'a Option<Expr>,
+    post: &'a Option<Box<Stmt>>,
+) -> Option<(&'a str, u32, u32)> {
+    let (
+        Some(init_s),
+        Some(Expr::Binary {
+            op: BinaryOp::Lt,
+            lhs,
+            rhs,
+        }),
+        Some(post_s),
+    ) = (init, cond, post)
+    else {
+        return None;
+    };
+    let (
+        Stmt::VarDecl {
+            ty: Type::Uint(8..=64),
+            name,
+            init: Some(Expr::IntLit(start_s)),
+            ..
+        },
+        Expr::Ident(cvar),
+        Expr::IntLit(end_s),
+    ) = (init_s.as_ref(), lhs.as_ref(), rhs.as_ref())
+    else {
+        return None;
+    };
+    let step_ok = match post_s.as_ref() {
+        Stmt::Assign {
+            target: LValue::Var(sv),
+            op: AssignOp::AddAssign,
+            value: Expr::IntLit(step),
+        } => sv == name && step == "1",
+        Stmt::ExprStmt(Expr::Update {
+            target,
+            inc: true,
+            ..
+        }) => matches!(target.as_ref(), LValue::Var(sv) if sv == name),
+        _ => false,
+    };
+    if cvar != name || !step_ok {
+        return None;
+    }
+    let start = start_s.parse::<u32>().ok()?;
+    let end = end_s.parse::<u32>().ok()?;
+    Some((name.as_str(), start, end))
+}
+
 fn unroll_circuit_stmts_inner(
     stmts: &[Stmt],
     out: &mut Vec<Stmt>,
@@ -261,6 +424,9 @@ fn unroll_circuit_stmts_inner(
             "circuit unrolled statement count exceeds {MAX_UNROLLED_CIRCUIT_STMTS} (possible nested loop blowup)"
         );
         match s {
+            Stmt::Block(inner) => {
+                unroll_circuit_stmts_inner(inner, out, loop_seq, steps)?;
+            }
             Stmt::For {
                 var,
                 start,
@@ -279,12 +445,16 @@ fn unroll_circuit_stmts_inner(
                         *steps <= MAX_UNROLLED_CIRCUIT_STEPS,
                         "circuit unroller step budget exceeded ({MAX_UNROLLED_CIRCUIT_STEPS}; possible nested empty loop blowup)"
                     );
-                    // Alpha-rename loop-local `VarDecl`s per iteration so temporaries reclaim registers cleanly (`[AUDIT-H01]`).
                     let mut renames: HashMap<String, String> = HashMap::new();
                     let mut sub_body: Vec<Stmt> = Vec::with_capacity(body.len());
                     for st in body {
                         let mut st1 = subst_stmt(st, var, i);
-                        if let Stmt::VarDecl { ref mut name, ref mut init, .. } = st1 {
+                        if let Stmt::VarDecl {
+                            ref mut name,
+                            ref mut init,
+                            ..
+                        } = st1
+                        {
                             if let Some(ref mut e) = init {
                                 *e = rename_expr(e, &renames);
                             }
@@ -299,8 +469,55 @@ fn unroll_circuit_stmts_inner(
                     unroll_circuit_stmts_inner(&sub_body, out, loop_seq, steps)?;
                 }
             }
-            Stmt::While { .. } => {
-                bail!("unbounded `while` loops are forbidden inside `circuit {{ ... }}` (FIP-114 Level 2)")
+            Stmt::GeneralFor {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                let Some((var, start, end)) = extract_bounded_circuit_for(init, cond, post) else {
+                    bail!(
+                        "circuit `for` loop must have static bounded form `for (uint32 i = START; i < END; i += 1)` with END - START <= 32"
+                    );
+                };
+                ensure!(
+                    end >= start && (end - start) <= 32,
+                    "circuit for-loop exceeds 32 bounded iterations"
+                );
+                let seq_id = *loop_seq;
+                *loop_seq += 1;
+                for i in start..end {
+                    *steps = steps.saturating_add(1);
+                    ensure!(
+                        *steps <= MAX_UNROLLED_CIRCUIT_STEPS,
+                        "circuit unroller step budget exceeded ({MAX_UNROLLED_CIRCUIT_STEPS}; possible nested empty loop blowup)"
+                    );
+                    let mut renames: HashMap<String, String> = HashMap::new();
+                    let mut sub_body: Vec<Stmt> = Vec::with_capacity(body.len());
+                    for st in body {
+                        let mut st1 = subst_stmt(st, var, i);
+                        if let Stmt::VarDecl {
+                            ref mut name,
+                            ref mut init,
+                            ..
+                        } = st1
+                        {
+                            if let Some(ref mut e) = init {
+                                *e = rename_expr(e, &renames);
+                            }
+                            let fresh = format!("__loop{seq_id}_{i}_{name}");
+                            renames.insert(name.clone(), fresh.clone());
+                            *name = fresh;
+                        } else {
+                            st1 = rename_stmt(&st1, &renames);
+                        }
+                        sub_body.push(st1);
+                    }
+                    unroll_circuit_stmts_inner(&sub_body, out, loop_seq, steps)?;
+                }
+            }
+            Stmt::While { .. } | Stmt::DoWhile { .. } => {
+                bail!("unbounded `while`/`do..while` loops are forbidden inside `circuit {{ ... }}` (FIP-114 Level 2)")
             }
             Stmt::If { .. } => {
                 bail!("runtime `if` branches are forbidden inside `circuit {{ ... }}`; use `require_if(flag, ...)`")
@@ -308,7 +525,7 @@ fn unroll_circuit_stmts_inner(
             Stmt::Emit { .. } => {
                 bail!("`emit` is forbidden inside `circuit {{ ... }}` (emit events in public settlement)")
             }
-            Stmt::Return(_) | Stmt::Revert { .. } => {
+            Stmt::Return(_) | Stmt::Revert { .. } | Stmt::RevertCustom { .. } => {
                 bail!("`return`/`revert` are forbidden inside `circuit {{ ... }}`; use `require(...)`")
             }
             Stmt::CircuitBlock(_) => {
@@ -325,10 +542,16 @@ fn rename_stmt(stmt: &Stmt, renames: &HashMap<String, String>) -> Stmt {
         return stmt.clone();
     }
     match stmt {
-        Stmt::VarDecl { ty, name, init } => Stmt::VarDecl {
+        Stmt::VarDecl {
+            ty,
+            name,
+            init,
+            is_storage_ref,
+        } => Stmt::VarDecl {
             ty: ty.clone(),
             name: name.clone(),
             init: init.as_ref().map(|e| rename_expr(e, renames)),
+            is_storage_ref: *is_storage_ref,
         },
         Stmt::Assign { target, op, value } => Stmt::Assign {
             target: match target {
@@ -349,17 +572,22 @@ fn rename_stmt(stmt: &Stmt, renames: &HashMap<String, String>) -> Stmt {
             end,
             body,
         } => {
-            // `[MEDIUM-R2]`: shadow inner `VarDecl` names sequentially so nested loops declaring the
-            // same temporary name do not silently bind to an outer loop's alpha-renamed variable!
             let mut inner = renames.clone();
             inner.remove(var);
             let mut new_body = Vec::with_capacity(body.len());
             for s in body {
-                if let Stmt::VarDecl { ty, name, init } = s {
+                if let Stmt::VarDecl {
+                    ty,
+                    name,
+                    init,
+                    is_storage_ref,
+                } = s
+                {
                     new_body.push(Stmt::VarDecl {
                         ty: ty.clone(),
                         name: name.clone(),
                         init: init.as_ref().map(|e| rename_expr(e, &inner)),
+                        is_storage_ref: *is_storage_ref,
                     });
                     inner.remove(name);
                 } else {
@@ -370,6 +598,49 @@ fn rename_stmt(stmt: &Stmt, renames: &HashMap<String, String>) -> Stmt {
                 var: var.clone(),
                 start: *start,
                 end: *end,
+                body: new_body,
+            }
+        }
+        Stmt::GeneralFor {
+            init,
+            cond,
+            post,
+            body,
+        } => {
+            let mut inner = renames.clone();
+            let new_init = init.as_ref().map(|i| {
+                let s = rename_stmt(i, &inner);
+                if let Stmt::VarDecl { name, .. } = i.as_ref() {
+                    inner.remove(name);
+                }
+                Box::new(s)
+            });
+            let new_cond = cond.as_ref().map(|c| rename_expr(c, &inner));
+            let new_post = post.as_ref().map(|p| Box::new(rename_stmt(p, &inner)));
+            let mut new_body = Vec::with_capacity(body.len());
+            for s in body {
+                if let Stmt::VarDecl {
+                    ty,
+                    name,
+                    init,
+                    is_storage_ref,
+                } = s
+                {
+                    new_body.push(Stmt::VarDecl {
+                        ty: ty.clone(),
+                        name: name.clone(),
+                        init: init.as_ref().map(|e| rename_expr(e, &inner)),
+                        is_storage_ref: *is_storage_ref,
+                    });
+                    inner.remove(name);
+                } else {
+                    new_body.push(rename_stmt(s, &inner));
+                }
+            }
+            Stmt::GeneralFor {
+                init: new_init,
+                cond: new_cond,
+                post: new_post,
                 body: new_body,
             }
         }
@@ -407,10 +678,16 @@ fn rename_expr(expr: &Expr, renames: &HashMap<String, String>) -> Expr {
 
 fn subst_stmt(stmt: &Stmt, var: &str, val: u32) -> Stmt {
     match stmt {
-        Stmt::VarDecl { ty, name, init } => Stmt::VarDecl {
+        Stmt::VarDecl {
+            ty,
+            name,
+            init,
+            is_storage_ref,
+        } => Stmt::VarDecl {
             ty: ty.clone(),
             name: name.clone(),
             init: init.as_ref().map(|e| subst_expr(e, var, val)),
+            is_storage_ref: *is_storage_ref,
         },
         Stmt::Assign { target, op, value } => Stmt::Assign {
             target: target.clone(),
@@ -435,6 +712,27 @@ fn subst_stmt(stmt: &Stmt, var: &str, val: u32) -> Stmt {
                     var: inner.clone(),
                     start: *start,
                     end: *end,
+                    body: body.iter().map(|s| subst_stmt(s, var, val)).collect(),
+                }
+            }
+        }
+        Stmt::GeneralFor {
+            init,
+            cond,
+            post,
+            body,
+        } => {
+            let shadows = matches!(
+                init.as_deref(),
+                Some(Stmt::VarDecl { name, .. }) if name == var
+            );
+            if shadows {
+                stmt.clone()
+            } else {
+                Stmt::GeneralFor {
+                    init: init.as_ref().map(|i| Box::new(subst_stmt(i, var, val))),
+                    cond: cond.as_ref().map(|c| subst_expr(c, var, val)),
+                    post: post.as_ref().map(|p| Box::new(subst_stmt(p, var, val))),
                     body: body.iter().map(|s| subst_stmt(s, var, val)).collect(),
                 }
             }
@@ -808,7 +1106,7 @@ impl<'a> CircuitLowering<'a> {
 
     fn emit_circuit_stmt(&mut self, stmt: &Stmt, stmt_idx: usize) -> Result<()> {
         match stmt {
-            Stmt::VarDecl { ty, name, init } => {
+            Stmt::VarDecl { ty, name, init, .. } => {
                 ensure!(
                     matches!(ty, Type::Bytes32),
                     "circuit local `{name}` must have type `bytes32` (found {:?})",
@@ -890,6 +1188,40 @@ impl<'a> CircuitLowering<'a> {
                 }
                 "bind" => {
                     ensure!(args.len() == 1, "bind(param) expects 1 public parameter");
+                    // `ZK-011`: allow `bind(pub_u128)` even after an earlier `require(...)`
+                    // promoted `param` into `val_env`!
+                    if let Expr::Ident(name) = &args[0] {
+                        if let Some(ty) = self.pub_param_types.get(name).cloned() {
+                            let pb = match ty {
+                                Type::Bytes32 => PublicBinding::CanonicalDigest {
+                                    param_name: name.clone(),
+                                },
+                                Type::Tag32 | Type::Uint(256) | Type::ContractRef(_) => {
+                                    PublicBinding::HashedBytes32 {
+                                        param_name: name.clone(),
+                                    }
+                                }
+                                Type::Uint(128) => PublicBinding::Uint128Limbs {
+                                    param_name: name.clone(),
+                                },
+                                Type::Uint(8..=64) | Type::Bool => PublicBinding::ScalarU64Limbs {
+                                    param_name: name.clone(),
+                                },
+                                other => bail!(
+                                    "bind(`{name}`) unsupported for public parameter type {:?}",
+                                    other
+                                ),
+                            };
+                            let idx = self.intern_public(pb)?;
+                            self.ops.push(Fip114Op::Move {
+                                src: DigestSrc::Pub(idx),
+                                out_reg: None,
+                                bind_pub: None,
+                                bind_pub_if_active: None,
+                            });
+                            return Ok(());
+                        }
+                    }
                     let src = self.resolve_digest_expr(&args[0])?;
                     ensure!(
                         matches!(src, DigestSrc::Pub(_)),
@@ -926,7 +1258,16 @@ impl<'a> CircuitLowering<'a> {
                     let dom = resolve_domain_const(&args[0])?;
                     let mut inputs = Vec::with_capacity(args.len() - 1);
                     for a in &args[1..] {
-                        inputs.push(self.resolve_digest_expr(a)?);
+                        // `ZK-011`: reject integer literals >= 2^26 in poseidon2 data lanes,
+                        // which would hash raw lane 0 instead of canonical 26-bit `limbs5_pad8`.
+                        let src = self.resolve_digest_expr(a)?;
+                        if let DigestSrc::Const(c) = src {
+                            ensure!(
+                                c < (1u32 << 26),
+                                "ZK-011: integer literal {c} >= 2^26 in poseidon2() data input diverges from canonical limbs5_pad8 encoding; pass it as a public uint128 parameter or canonical bytes32"
+                            );
+                        }
+                        inputs.push(src);
                     }
                     self.ops.push(Fip114Op::Poseidon2Sponge {
                         dom,
@@ -1092,6 +1433,27 @@ impl<'a> CircuitLowering<'a> {
                 );
                 let l = self.resolve_digest_expr(lhs)?;
                 let r = self.resolve_digest_expr(rhs)?;
+                // `ZK-009`: `DigestSrc::Const(c)` encodes `[c, 0, ...]` in lane 0 whereas `Val` /
+                // `Uint128Limbs` / `ScalarU64Limbs` encode 5 × 26-bit limbs (`lane[0] < 2^26`).
+                // Comparing `Val != Const(c)` for `c >= 2^26` would be a silent tautology!
+                let l_num = self.is_numeric_digest_src(l);
+                let r_num = self.is_numeric_digest_src(r);
+                if l_num {
+                    if let DigestSrc::Const(c) = r {
+                        ensure!(
+                            c < (1u32 << 26),
+                            "ZK-009: circuit `require(int != {c})` with literal >= 2^26 cannot use single-lane Const (would be a tautology against 26-bit limbs5); pass the constant as a public uint128 parameter"
+                        );
+                    }
+                }
+                if r_num {
+                    if let DigestSrc::Const(c) = l {
+                        ensure!(
+                            c < (1u32 << 26),
+                            "ZK-009: circuit `require({c} != int)` with literal >= 2^26 cannot use single-lane Const (would be a tautology against 26-bit limbs5); pass the constant as a public uint128 parameter"
+                        );
+                    }
+                }
                 self.ops.push(Fip114Op::AssertNeq { lhs: l, rhs: r });
                 Ok(())
             }
@@ -1102,38 +1464,47 @@ impl<'a> CircuitLowering<'a> {
     }
 }
 
+/// Computes the canonical, cosmetic-contract-name-independent circuit identifier (`FRC-002`):
+/// - If `contract` implements an interface declaring `f`'s exact public ABI signature (e.g.
+///   `IFRC34::shieldedTransfer`), returns `<InterfaceName>::<fnName>` so every conforming token
+///   contract produces the identical `verifier_id` regardless of concrete contract name.
+/// - Otherwise returns `fip114::<canonical_signature>` (independent of concrete contract name).
+fn canonical_circuit_program_name(
+    unit: Option<&SourceUnit>,
+    contract: &ContractDecl,
+    f: &FunctionDecl,
+    sig: &str,
+) -> String {
+    if let Some(u) = unit {
+        let mut ifaces = crate::abi::collect_supported_interfaces(u, contract);
+        ifaces.sort_by(|a, b| a.name.cmp(&b.name));
+        for iface in ifaces {
+            for ifn in &iface.functions {
+                let ipubs = public_abi_params(ifn);
+                let itys: Vec<Type> = ipubs.iter().map(|p| p.ty.clone()).collect();
+                if canonical_signature(&ifn.name, &itys) == sig {
+                    return format!("{}::{}", iface.name, f.sig.name);
+                }
+            }
+        }
+    }
+    let fallback = format!("fip114::{sig}");
+    if fallback.len() <= 128 {
+        fallback
+    } else {
+        format!("fip114::{}::{}", f.sig.name, hex::encode(fip4_selector(sig)))
+    }
+}
+
 fn compile_shielded_function(
+    unit: Option<&SourceUnit>,
     contract: &ContractDecl,
     f: &FunctionDecl,
     state_names: &HashSet<&str>,
 ) -> Result<CompiledForlicaCircuit> {
     let mut circuit_blocks: Vec<&[Stmt]> = Vec::new();
     let body = f.body.as_deref().unwrap_or(&[]);
-    for s in body {
-        match s {
-            Stmt::CircuitBlock(stmts) => circuit_blocks.push(stmts),
-            // `[AUDIT-H03]`: forbid `circuit { ... }` nested inside control-flow statements!
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } if contains_circuit_block(then_body) || contains_circuit_block(else_body) => {
-                bail!(
-                    "shielded function `{}` cannot nest `circuit {{ ... }}` inside `if`/`else`",
-                    f.sig.name
-                );
-            }
-            Stmt::While { body, .. } | Stmt::For { body, .. }
-                if contains_circuit_block(body) =>
-            {
-                bail!(
-                    "shielded function `{}` cannot nest `circuit {{ ... }}` inside a loop",
-                    f.sig.name
-                );
-            }
-            _ => {}
-        }
-    }
+    collect_top_level_circuit_blocks(body, &mut circuit_blocks, &f.sig.name)?;
     ensure!(
         circuit_blocks.len() == 1,
         "shielded function `{}` in `{}` must contain exactly one top-level `circuit {{ ... }}` block (found {})",
@@ -1299,12 +1670,49 @@ fn compile_shielded_function(
         f.sig.name
     );
 
+    // `Grok FORLICA-005`: reject unbound non-dynamic public parameters so callers/relayers cannot
+    // malleate public inputs that drive on-chain settlement without circuit authorization!
+    let bound_names: HashSet<&str> = lowering
+        .pub_bindings
+        .iter()
+        .filter_map(|b| match b {
+            PublicBinding::CanonicalDigest { param_name }
+            | PublicBinding::HashedBytes32 { param_name }
+            | PublicBinding::Uint128Limbs { param_name }
+            | PublicBinding::ScalarU64Limbs { param_name } => Some(param_name.as_str()),
+            PublicBinding::ContractAddress => None,
+        })
+        .collect();
+    for p in &f.sig.params {
+        if p.is_private {
+            continue;
+        }
+        if p.name == "zkProof" || p.ty.is_dynamic() {
+            continue;
+        }
+        if !bound_names.contains(p.name.as_str()) {
+            bail!(
+                "Grok FORLICA-005: public parameter `{}` of shielded function `{}` is not bound inside `circuit {{ ... }}`; reference `{}` in a constraint or call `bind({});`",
+                p.name,
+                f.sig.name,
+                p.name,
+                p.name
+            );
+        }
+    }
+
+    let pub_params = public_abi_params(&f.sig);
+    let pub_tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
+    let sig = canonical_signature(&f.sig.name, &pub_tys);
+    let sel = fip4_selector(&sig);
+    let prog_name = canonical_circuit_program_name(unit, contract, f, &sig);
+
     // Choose the smallest valid `log_rows` in MIN_L2_LOG_ROWS..=MAX_L2_LOG_ROWS.
     let mut chosen_program: Option<Fip114Program> = None;
     let mut last_err = String::new();
     for lr in MIN_L2_LOG_ROWS..=MAX_L2_LOG_ROWS {
         let candidate = Fip114Program {
-            name: format!("{}::{}", contract.name, f.sig.name),
+            name: prog_name.clone(),
             log_rows: lr as u8,
             num_public_blocks: lowering.pub_bindings.len() as u8,
             num_witness_digests: lowering.next_witness_digest,
@@ -1330,11 +1738,6 @@ fn compile_shielded_function(
 
     let compiled = compile_l2_program(&program)
         .map_err(|e| anyhow!("FIP-114 L2 setup_preprocessed failed for `{}`: {e}", f.sig.name))?;
-
-    let pub_params = public_abi_params(&f.sig);
-    let pub_tys: Vec<Type> = pub_params.iter().map(|p| p.ty.clone()).collect();
-    let sig = canonical_signature(&f.sig.name, &pub_tys);
-    let sel = fip4_selector(&sig);
 
     Ok(CompiledForlicaCircuit {
         function_name: f.sig.name.clone(),

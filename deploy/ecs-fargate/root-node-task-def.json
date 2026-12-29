@@ -21,9 +21,6 @@
           "iam": "ENABLED"
         }
       }
-    },
-    {
-      "name": "fort-tmp"
     }
   ],
   "containerDefinitions": [
@@ -31,7 +28,8 @@
       "name": "fort-root-validator",
       "image": "${FORT_ECR_IMAGE}",
       "essential": true,
-      "readonlyRootFilesystem": true,
+      "user": "65532:65532",
+      "readonlyRootFilesystem": false,
       "linuxParameters": {
         "capabilities": {
           "drop": ["ALL"]
@@ -40,28 +38,31 @@
       "command": [
         "node",
         "--role", "validator",
+        "--consensus", "bft",
         "--db", "/data/fort-4314.sqlite",
         "--require-durable-signer",
         "--stateless",
         "--sync-bind", "0.0.0.0:9090",
-        "--slot-ms", "400",
-        "--chain-id", "4314"
+        "--p2p-bind", "0.0.0.0:9665",
+        "--p2p-allow-public-followers", "false",
+        "--slot-ms", "300",
+        "--chain-id", "4314",
+        "--min-quorum", "3"
       ],
       "mountPoints": [
         {
           "sourceVolume": "fort-data",
           "containerPath": "/data",
           "readOnly": false
-        },
-        {
-          "sourceVolume": "fort-tmp",
-          "containerPath": "/tmp",
-          "readOnly": false
         }
       ],
       "portMappings": [
         {
           "containerPort": 9090,
+          "protocol": "tcp"
+        },
+        {
+          "containerPort": 9665,
           "protocol": "tcp"
         }
       ],
@@ -72,12 +73,15 @@
         { "name": "FORT_IMAGE_DIGEST", "value": "${FORT_IMAGE_DIGEST}" },
         { "name": "RUST_LOG", "value": "info" },
         { "name": "FORT_CHAIN_ID", "value": "4314" },
+        { "name": "FORT_CONSENSUS", "value": "bft" },
         { "name": "FORT_REQUIRE_DURABLE_SIGNER", "value": "true" },
         { "name": "FORT_TRUSTED_VALIDATORS", "value": "${FORT_TRUSTED_VALIDATORS}" },
-        { "name": "FORT_MIN_QUORUM", "value": "2" },
+        { "name": "FORT_TRUSTED_RPC_PEERS", "value": "${FORT_TRUSTED_RPC_PEERS}" },
+        { "name": "FORT_MIN_QUORUM", "value": "3" },
         { "name": "FORT_ARCHIVE_S3_BUCKET", "value": "${FORT_ARCHIVE_S3_BUCKET}" },
         { "name": "FORT_ARCHIVE_S3_PREFIX", "value": "testnet-maranaia" },
         { "name": "FORT_ARCHIVE_BACKLOG_DIR", "value": "/data/archive-backlog-4314" },
+        { "name": "SQLITE_TMPDIR", "value": "/data" },
         { "name": "AWS_REGION", "value": "eu-west-2" }
       ],
       "healthCheck": {
@@ -92,7 +96,7 @@
         "options": {
           "awslogs-group": "/ecs/fortitude-testnet-maranaia",
           "awslogs-region": "eu-west-2",
-          "awslogs-stream-prefix": "root-v051"
+          "awslogs-stream-prefix": "root-v087"
         }
       }
     }

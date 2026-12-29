@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.1.0;
+pragma forlica ^0.8.0;
 
 /// @title FRC-165 Standard Interface Detection
 interface IFRC165 {
     function supportsInterface(bytes4 interfaceId) external view returns (bool);
 }
 
-/// @title FRC-20 Fortitude Fungible Token Standard (uint256, SVG iconUrl, no core faucet)
+/// @title FRC-20 Fortitude Fungible Token Standard (`0xb03c3088`, uint256, SVG iconUrl, no core faucet)
 interface IFRC20 {
     event Transfer(tag32 indexed from, tag32 indexed to, uint256 value);
     event Approval(tag32 indexed owner, tag32 indexed spender, uint256 value);
@@ -23,16 +23,31 @@ interface IFRC20 {
     function transferFrom(tag32 from, tag32 to, uint256 amount) external returns (bool);
 }
 
+/// @title IFRC20Receiver — Atomic Push-Deposit Callback for Per-Contract Scoped Caller Tags
+interface IFRC20Receiver {
+    function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external returns (bytes4);
+}
+
+/// @title IFRC20Push — Single-Transaction Push Transfer Extension (`transferAndCall`)
+interface IFRC20Push {
+    function transferAndCall(tag32 to, uint256 amount, bytes memory data) external returns (bool);
+}
+
 /// @title Reference FRC-20 Implementation in Forlica (.for)
-/// @notice Compiles via `forc build examples/forlica/FRC20.for --solid frc20.solid --abi frc20.abi.json`
-contract FRC20 is IFRC20, IFRC165 {
+/// @notice Standard, non-custodial, unfreezable base FRC-20 token (admin freeze switches belong in
+///         explicit opt-in extensions, never in the base reference token; see `FRC-009`).
+///         Implements `IFRC20Push.transferAndCall` -> `IFRC20Receiver.onFRC20Received` (`0x150b7a02`)
+///         for single-tx EOA deposits into `FRC4626Vault` and DeFi routers under Fortitude's
+///         per-contract scoped `caller_tag` model (`FRC-004`).
+/// @dev Compiles via `forc build examples/forlica/FRC20.for --solid frc20.solid --abi frc20.abi.json`
+contract FRC20 is IFRC20, IFRC20Push, IFRC165 {
+    bytes4 private constant FRC20_RECEIVER_OK = bytes4(0x150b7a02);
+
     string public name;
     string public symbol;
     uint8 public decimals;
     string public iconUrl;
     uint256 public totalSupply;
-    tag32 public owner;
-    bool public frozen;
 
     mapping(tag32 => uint256) public balanceOf;
     mapping(tag32 => mapping(tag32 => uint256)) public allowance;
@@ -51,28 +66,14 @@ contract FRC20 is IFRC20, IFRC165 {
         decimals = _decimals;
         iconUrl = _iconUrl;
         totalSupply = _initialSupply;
-        owner = msg.sender;
-        frozen = false;
         balanceOf[_initialHolder] = _initialSupply;
         emit Transfer(tag32(0), _initialHolder, _initialSupply);
     }
 
-    function freeze() external returns (bool) {
-        require(msg.sender == owner, "FRC20: only owner");
-        frozen = true;
-        return true;
-    }
-
-    function unfreeze() external returns (bool) {
-        require(msg.sender == owner, "FRC20: only owner");
-        frozen = false;
-        return true;
-    }
-
     function transfer(tag32 to, uint256 amount) external returns (bool) {
-        require(!frozen, "FRC20: frozen");
-        require(to != tag32(0), "FRC20: zero recipient");
         tag32 sender = msg.sender;
+        require(sender != tag32(0), "FRC20: zero caller");
+        require(to != tag32(0), "FRC20: zero recipient");
         require(balanceOf[sender] >= amount, "FRC20: insufficient balance");
         balanceOf[sender] -= amount;
         balanceOf[to] += amount;
@@ -81,23 +82,40 @@ contract FRC20 is IFRC20, IFRC165 {
     }
 
     function approve(tag32 spender, uint256 amount) external returns (bool) {
-        require(!frozen, "FRC20: frozen");
         tag32 sender = msg.sender;
+        require(sender != tag32(0), "FRC20: zero caller");
+        require(spender != tag32(0), "FRC20: zero spender");
         allowance[sender][spender] = amount;
         emit Approval(sender, spender, amount);
         return true;
     }
 
     function transferFrom(tag32 from, tag32 to, uint256 amount) external returns (bool) {
-        require(!frozen, "FRC20: frozen");
-        require(to != tag32(0), "FRC20: zero recipient");
         tag32 spender = msg.sender;
+        require(spender != tag32(0), "FRC20: zero caller");
+        require(from != tag32(0), "FRC20: zero sender");
+        require(to != tag32(0), "FRC20: zero recipient");
         require(allowance[from][spender] >= amount, "FRC20: insufficient allowance");
         require(balanceOf[from] >= amount, "FRC20: insufficient balance");
         allowance[from][spender] -= amount;
         balanceOf[from] -= amount;
         balanceOf[to] += amount;
         emit Transfer(from, to, amount);
+        return true;
+    }
+
+    /// @notice Transfers `amount` to contract `to` and atomically invokes
+    ///         `IFRC20Receiver(to).onFRC20Received(msg.sender, amount, data)` in CEI order.
+    function transferAndCall(tag32 to, uint256 amount, bytes memory data) external returns (bool) {
+        tag32 sender = msg.sender;
+        require(sender != tag32(0), "FRC20: zero caller");
+        require(to != tag32(0), "FRC20: zero recipient");
+        require(balanceOf[sender] >= amount, "FRC20: insufficient balance");
+        balanceOf[sender] -= amount;
+        balanceOf[to] += amount;
+        emit Transfer(sender, to, amount);
+        bytes4 magic = IFRC20Receiver(to).onFRC20Received(sender, amount, data);
+        require(magic == FRC20_RECEIVER_OK, "FRC20: receiver rejected");
         return true;
     }
 }

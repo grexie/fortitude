@@ -12,9 +12,17 @@ interface IFRC165 {
 ///           so rounding favors the vault without trapping user yield in virtual shares.
 ///         - Steward-attested custody deposits & yield accruals protected by unique nullifiers (`depositNf`, `yieldNf`)
 ///           and cross-chain `domainSeparator` binding.
-///         - Slippage-tolerant `minSharesOut <= sharesOut <= expected` deposits preventing front-run griefing.
+///         - Circuit-bound slippage protection on BOTH deposits (`minSharesOut`) AND redemptions
+///           (`minAssetsOut`, `Adv FRC-007`) preventing front-run exchange-rate dilution.
 ///         - Complete private redemption lifecycle (`shieldedRedeem` -> `shieldedClaimRedemption`) with
 ///           strict 1-to-1 unique `claimCommitment` and zero wallet address leakage.
+/// @dev CUSTODIAL TRUST BOUNDARY WARNING (`Adv FRC-007` / `Grok FRC-004`):
+///      This pure Protocol V9 (`FIP-114` Level 2) reference contract holds NO underlying token
+///      balances on-chain: `shieldedDeposit` and `shieldedAccrueYield` rely on `stewardCommitment`
+///      attestations, and `shieldedClaimRedemption` emits a settlement receipt without transferring
+///      underlying assets directly. Production self-custodial shielded vaults MUST back `totalAssets`
+///      with on-chain `FIP-115` custody (`custody.accept()` / `custody.emitSealedOutput()`) or an
+///      `IFRC34Escrow` asset vault rather than relying on a single steward key.
 interface IFRC4634 {
     event ShieldedDeposit(bytes32 indexed depositNf, uint128 assets, uint128 shares, bytes32 shareCm0, bytes32 shareCm1, bytes32 auxHash, bytes encryptedNotes);
     event ShieldedShareTransfer(bytes32 indexed nf0, bytes32 indexed nf1, bytes32 outCm0, bytes32 outCm1, bytes32 auxHash, bytes encryptedNotes);
@@ -74,6 +82,7 @@ interface IFRC4634 {
         bytes32 nf1,
         bytes32 changeCm,
         uint128 sharesToRedeem,
+        uint128 minAssetsOut,
         bytes32 claimCommitment,
         bytes32 auxHash,
         bytes memory encryptedNotes,
@@ -319,7 +328,8 @@ contract FRC4634 is IFRC4634, IFRC165 {
     }
 
     /// @notice Redeems `sharesToRedeem` owned shielded vault shares for underlying assets without
-    ///         revealing the shareholder's wallet address, binding a strict 1-to-1 unique `claimCommitment`.
+    ///         revealing the shareholder's wallet address, enforcing circuit-bound `minAssetsOut`
+    ///         slippage protection (`Adv FRC-007`) and binding a strict 1-to-1 unique `claimCommitment`.
     shielded external function shieldedRedeem(
         private bytes32 spendSk,
         private bool active1,
@@ -343,6 +353,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         bytes32 nf1,
         bytes32 changeCm,
         uint128 sharesToRedeem,
+        uint128 minAssetsOut,
         bytes32 claimCommitment,
         bytes32 auxHash,
         bytes memory encryptedNotes,
@@ -369,6 +380,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
             );
             require(compNf0 != compNf1);
             require(valIn0 + valIn1 == valChange + sharesToRedeem);
+            bind(minAssetsOut);
             bind(claimCommitment);
             bind(auxHash);
         }
@@ -387,6 +399,7 @@ contract FRC4634 is IFRC4634, IFRC165 {
         uint256 out256 = (uint256(sharesToRedeem) * (uint256(totalAssets) + uint256(virtualAssetsOffset))) / (uint256(totalShares) + uint256(virtualSharesOffset));
         require(out256 > 0, "FRC4634: zero assets out");
         uint128 assetsOut = uint128(out256);
+        require(assetsOut >= minAssetsOut, "FRC4634: slippage exceeded");
         require(totalAssets >= assetsOut, "FRC4634: insufficient assets");
 
         shareBalances.nullify(nf0);

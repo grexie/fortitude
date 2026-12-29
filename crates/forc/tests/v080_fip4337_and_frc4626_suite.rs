@@ -168,6 +168,232 @@ async fn v13_nested_frc20_and_frc4626_vault_composition() {
     assert_eq!(r_bob.status, VmStatus::Success(u256_le(749).to_vec()));
 }
 
+/// `Codex FRC-001`: End-to-end verification under Fortitude's real per-contract scoped EOA identity
+/// model where `alice_on_token != alice_on_vault` and `bob_on_token != bob_on_vault`:
+/// 1. Slippage protection on `FRC20.transferAndCall` -> `FRC4626Vault.onFRC20Received` reverts atomically.
+/// 2. Valid `FRC20.transferAndCall` mints shares to `alice_on_vault` (NOT `alice_on_token`).
+/// 3. Direct yield donation accrues to existing shareholders; subsequent `bob_on_token` push deposit
+///    cannot steal prior yield (`received = min(balAfter - trackedAssets, amount)`).
+/// 4. `alice_on_vault` calls `FRC4626Vault.redeem(shares, bob_on_token, alice_on_vault)` delivering
+///    spendable underlying tokens directly to `bob_on_token` on `FRC20`.
+#[tokio::test]
+async fn v13_scoped_eoa_transfer_and_call_frc4626_deposit_yield_slippage_and_redeem() {
+    let c20 = compile_for(FRC20_SRC, Some("FRC20"), StorageTarget::Slots).expect("compile FRC20");
+    let c4626 = compile_for(FRC4626_VAULT_SRC, Some("FRC4626Vault"), StorageTarget::Slots)
+        .expect("compile FRC4626Vault");
+
+    let vm = FortVm::with_v13_defaults().unwrap();
+    let p20 = vm.prepare_contract_onchain(&c20.component_wasm).unwrap();
+    let p4626 = vm.prepare_contract_onchain(&c4626.component_wasm).unwrap();
+
+    let provider = Arc::new(MemoryStateProvider::new());
+    let token_addr = Address([0x21u8; 32]);
+    let vault_addr = Address([0x47u8; 32]);
+
+    // Distinct per-contract scoped caller tags for Alice and Bob (FRC-004 / Codex FRC-001)
+    let alice_on_token = [0xA1u8; 32];
+    let alice_on_vault = [0xA2u8; 32];
+    let bob_on_token = [0xB1u8; 32];
+    let bob_on_vault = [0xB2u8; 32];
+    assert_ne!(alice_on_token, alice_on_vault);
+    assert_ne!(bob_on_token, bob_on_vault);
+
+    let mut seed = StateWriteBatch::default();
+    seed.code.insert(p20.code_hash, p20.component_bytes.clone());
+    seed.code.insert(p4626.code_hash, p4626.component_bytes.clone());
+    seed.accounts.insert(token_addr, Account { code_hash: Some(p20.code_hash), ..Default::default() });
+    seed.accounts.insert(vault_addr, Account { code_hash: Some(p4626.code_hash), ..Default::default() });
+    provider.commit_batch(seed).unwrap();
+
+    // 1. Initialize FRC20 (10_000 UND to alice_on_token) and FRC4626Vault(token_addr)
+    let mut init20 = Vec::from(fort_crypto::INIT_SELECTOR);
+    push_str(&mut init20, "Underlying");
+    push_str(&mut init20, "UND");
+    init20.push(18);
+    push_str(&mut init20, "https://fortitude.grexie.com/und.svg");
+    init20.extend_from_slice(&u256_le(10_000));
+    init20.extend_from_slice(&alice_on_token);
+    assert!(
+        vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice_on_token, 1, init20)
+            .await
+            .status
+            .is_success()
+    );
+
+    let mut init_v = Vec::from(fort_crypto::INIT_SELECTOR);
+    push_str(&mut init_v, "Vault UND");
+    push_str(&mut init_v, "vUND");
+    init_v.push(18);
+    push_str(&mut init_v, "https://fortitude.grexie.com/vund.svg");
+    init_v.extend_from_slice(token_addr.as_bytes());
+    assert!(
+        vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice_on_vault, 2, init_v)
+            .await
+            .status
+            .is_success()
+    );
+
+    // Give Bob 200 UND on token so he can also test push deposit after yield donation
+    let mut fund_bob = Vec::from(fip4_selector("transfer(tag32,uint256)"));
+    fund_bob.extend_from_slice(&bob_on_token);
+    fund_bob.extend_from_slice(&u256_le(200));
+    assert!(
+        vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice_on_token, 3, fund_bob)
+            .await
+            .status
+            .is_success()
+    );
+
+    // 2. Slippage protection: minSharesOut = 2_000_000 (> expected 1_000_000) MUST revert atomically!
+    let mut bad_cb_data = Vec::with_capacity(64);
+    bad_cb_data.extend_from_slice(&alice_on_vault);
+    bad_cb_data.extend_from_slice(&u256_le(2_000_000));
+    let mut bad_push = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+    bad_push.extend_from_slice(vault_addr.as_bytes());
+    bad_push.extend_from_slice(&u256_le(1_000));
+    push_bytes(&mut bad_push, &bad_cb_data);
+    let r_slip = vm_call(
+        &vm,
+        &provider,
+        token_addr,
+        p20.code_hash,
+        &p20.component_bytes,
+        alice_on_token,
+        4,
+        bad_push,
+    )
+    .await;
+    assert!(
+        matches!(r_slip.status, VmStatus::Reverted(_)),
+        "transferAndCall exceeding minSharesOut slippage MUST revert atomically, got {:?}",
+        r_slip.status
+    );
+    // Verify zero state change on slippage revert (alice_on_token still has 9_800 UND, vault has 0)
+    let mut bal_q = Vec::from(fip4_selector("balanceOf(tag32)"));
+    bal_q.extend_from_slice(&alice_on_token);
+    assert_eq!(
+        vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice_on_token, 5, bal_q)
+            .await
+            .status,
+        VmStatus::Success(u256_le(9_800).to_vec())
+    );
+    assert_eq!(
+        vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice_on_vault, 5, Vec::from(fip4_selector("totalAssets()")))
+            .await
+            .status,
+        VmStatus::Success(u256_le(0).to_vec())
+    );
+
+    // 3. Valid single-tx push deposit: alice_on_token pushes 1_000 UND -> shares credited to alice_on_vault!
+    let mut ok_cb_data = Vec::with_capacity(64);
+    ok_cb_data.extend_from_slice(&alice_on_vault);
+    ok_cb_data.extend_from_slice(&u256_le(1_000_000));
+    let mut ok_push = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+    ok_push.extend_from_slice(vault_addr.as_bytes());
+    ok_push.extend_from_slice(&u256_le(1_000));
+    push_bytes(&mut ok_push, &ok_cb_data);
+    assert_eq!(
+        vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice_on_token, 6, ok_push)
+            .await
+            .status,
+        VmStatus::Success(vec![1])
+    );
+
+    // Verify shares live strictly under `alice_on_vault` (1_000_000), NOT `alice_on_token` (0)!
+    let mut vbal_a_vault = Vec::from(fip4_selector("balanceOf(tag32)"));
+    vbal_a_vault.extend_from_slice(&alice_on_vault);
+    assert_eq!(
+        vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice_on_vault, 7, vbal_a_vault)
+            .await
+            .status,
+        VmStatus::Success(u256_le(1_000_000).to_vec())
+    );
+    let mut vbal_a_tok = Vec::from(fip4_selector("balanceOf(tag32)"));
+    vbal_a_tok.extend_from_slice(&alice_on_token);
+    assert_eq!(
+        vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice_on_vault, 7, vbal_a_tok)
+            .await
+            .status,
+        VmStatus::Success(u256_le(0).to_vec())
+    );
+
+    // 4. Yield donation: alice_on_token transfers 500 UND directly into vault -> totalAssets == 1_500
+    let mut donate = Vec::from(fip4_selector("transfer(tag32,uint256)"));
+    donate.extend_from_slice(vault_addr.as_bytes());
+    donate.extend_from_slice(&u256_le(500));
+    assert!(
+        vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, alice_on_token, 8, donate)
+            .await
+            .status
+            .is_success()
+    );
+    assert_eq!(
+        vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, alice_on_vault, 9, Vec::from(fip4_selector("totalAssets()")))
+            .await
+            .status,
+        VmStatus::Success(u256_le(1_500).to_vec())
+    );
+
+    // 5. Bob pushes 100 UND via transferAndCall (32-byte receiver-only callback data) AFTER yield donation:
+    //    Vault MUST price Bob against balBefore = 1_500 (NOT steal the 500 yield donation)!
+    //    Expected shares = floor(100 * (1_000_000 + 1000) / (1_500 + 1)) = 66_688.
+    let mut bob_push = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+    bob_push.extend_from_slice(vault_addr.as_bytes());
+    bob_push.extend_from_slice(&u256_le(100));
+    push_bytes(&mut bob_push, &bob_on_vault);
+    assert_eq!(
+        vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, bob_on_token, 10, bob_push)
+            .await
+            .status,
+        VmStatus::Success(vec![1])
+    );
+    let mut vbal_b = Vec::from(fip4_selector("balanceOf(tag32)"));
+    vbal_b.extend_from_slice(&bob_on_vault);
+    assert_eq!(
+        vm_call(&vm, &provider, vault_addr, p4626.code_hash, &p4626.component_bytes, bob_on_vault, 11, vbal_b)
+            .await
+            .status,
+        VmStatus::Success(u256_le(66_688).to_vec()),
+        "subsequent push deposit must NOT steal prior yield donation"
+    );
+
+    // 6. Cross-scope redeem: alice_on_vault redeems 500_000 shares, explicitly specifying
+    //    `receiver = bob_on_token` (token-scoped!) and `owner = alice_on_vault` (vault-scoped!).
+    //    Expected redeemed = floor(500_000 * (1_600 + 1) / (1_066_688 + 1000)) = 749 UND.
+    let mut red = Vec::from(fip4_selector("redeem(uint256,tag32,tag32)"));
+    red.extend_from_slice(&u256_le(500_000));
+    red.extend_from_slice(&bob_on_token);
+    red.extend_from_slice(&alice_on_vault);
+    let r_red = vm_call(
+        &vm,
+        &provider,
+        vault_addr,
+        p4626.code_hash,
+        &p4626.component_bytes,
+        alice_on_vault,
+        12,
+        red,
+    )
+    .await;
+    let redeemed = match r_red.status {
+        VmStatus::Success(b) => decode_u256(&b),
+        other => panic!("scoped vault redeem failed: {other:?}"),
+    };
+    assert_eq!(redeemed, 749, "Alice's half-share redemption must include pro-rata yield");
+
+    // Verify Bob received 749 UND on `bob_on_token` (100 remaining + 749 = 849) and can immediately spend it!
+    let mut spend_bob = Vec::from(fip4_selector("transfer(tag32,uint256)"));
+    spend_bob.extend_from_slice(&alice_on_token);
+    spend_bob.extend_from_slice(&u256_le(849));
+    assert_eq!(
+        vm_call(&vm, &provider, token_addr, p20.code_hash, &p20.component_bytes, bob_on_token, 13, spend_bob)
+            .await
+            .status,
+        VmStatus::Success(vec![1]),
+        "bob_on_token MUST be able to spend redeemed underlying tokens on FRC20"
+    );
+}
+
 #[tokio::test]
 async fn v13_fip4337_entrypoint_aa_account_session_keys_and_try_catch() {
     let target_src = r#"
@@ -214,10 +440,12 @@ contract TargetApp {
     seed.accounts.insert(tgt_addr, Account { code_hash: Some(p_tgt.code_hash), ..Default::default() });
     provider.commit_batch(seed).unwrap();
 
-    // 1. Init AAAccount(owner, guardian), setEntryPoint(ep_addr), grantSessionKey(session_key, tgt_addr, 50)
+    // 1. Init AAAccount(owner, guardian, chainId, genesisHash), setEntryPoint(ep_addr), grantSessionKey(session_key, tgt_addr, 50)
     let mut init_aa = Vec::from(fort_crypto::INIT_SELECTOR);
     init_aa.extend_from_slice(&owner);
     init_aa.extend_from_slice(&guardian);
+    init_aa.extend_from_slice(&4314u64.to_le_bytes());
+    init_aa.extend_from_slice(&[0x42u8; 32]);
     assert!(vm_call(&vm, &provider, aa_addr, p_aa.code_hash, &p_aa.component_bytes, owner, 1, init_aa).await.status.is_success());
 
     let mut set_ep = Vec::from(fip4_selector("setEntryPoint(tag32)"));

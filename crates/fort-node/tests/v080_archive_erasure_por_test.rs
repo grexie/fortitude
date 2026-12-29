@@ -16,12 +16,13 @@ use fort_node::{
     por::{derive_por_challenge, PorAuditEngine, PorChunkResponse, RetrievalAuditReceipt},
     Block, BlockHeader, PROTOCOL_VERSION_V13_080,
 };
-use fort_state::MemoryStateProvider;
+use fort_state::{MemoryStateProvider, StateProvider};
 use std::sync::Arc;
 
 fn make_dummy_finalized_block(chain_id: u64, height: u64, parent_hash: [u8; 32], kp: &PqKeypair) -> Block {
     let mut header = BlockHeader {
         chain_id,
+        genesis_hash: None,
         protocol_version: PROTOCOL_VERSION_V13_080,
         upgrade_signal: None,
         height,
@@ -116,10 +117,21 @@ fn v13_archive_6_of_10_pruning_floor_cold_reconstruct_and_por_3strike_fault() {
         .confirm_shard_placement(&seg_id, 5, &[6; 32], &[0xFF; 32])
         .is_err());
 
-    // 6th confirmed shard unlocks pruning floor AND Archive Preservation pillar!
+    // 6th confirmed shard without PoR MUST STILL halt pruning (`STORAGE-006`),
+    // and PoR verification across 6 shards unlocks both pruning floor AND Archive Preservation pillar!
     arch_svc
         .confirm_shard_placement(&seg_id, 5, &[6; 32], &packaged.record.shard_roots[5])
         .unwrap();
+    assert!(
+        arch_svc.authorize_local_prune(&seg_id).is_err(),
+        "STORAGE-006: 6 confirmed shards without PoR must still halt pruning"
+    );
+    for s in 0..6u8 {
+        let (_rec, b) = arch_svc
+            .stage_record_por_verification(&seg_id, s, &[s + 1; 32])
+            .unwrap();
+        provider.commit_batch(b).unwrap();
+    }
     assert!(arch_svc.has_useful_archive_bytes().unwrap());
     arch_svc.authorize_local_prune(&seg_id).unwrap();
 

@@ -1197,6 +1197,10 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
         },
     );
     seed.accounts.insert(target, Account::default());
+    seed.supply_ext = Some(fort_state::SupplyStateExt {
+        unspent_sponsor_budgets: 1_000_000_000_000,
+        testnet_genesis_liquid: 1_000_000_000_000,
+    });
     provider.commit_batch(seed).unwrap();
 
     let node = FortNode::new(cfg, provider.clone(), FortVm::with_defaults().unwrap());
@@ -1279,7 +1283,9 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
         "V11 must reject sponsored call below FIP-100 ContractCall floor"
     );
 
-    // Valid sponsored call executes in block 1 (reverts ContractNotFound, still charges exact FIP-100 base!)
+    // Valid sponsored call executes in block 1 (reverts ContractNotFound -> actual fuel floor = CALL;
+    // `MONETARY-013` debits sponsor by actual fuel consumed rather than unused `gas_limit` headroom!)
+    let expected_actual_fee = CALL;
     let valid_tx = make_sponsored(0, 250_000_000_000, 10);
     node.submit_tx(valid_tx).unwrap();
     let now_ms = std::time::SystemTime::now()
@@ -1291,7 +1297,7 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
         .await
         .unwrap();
     assert_eq!(staged1.block.receipts.len(), 1);
-    assert_eq!(staged1.block.receipts[0].base_fee_burned, expected_call_fee);
+    assert_eq!(staged1.block.receipts[0].base_fee_burned, expected_actual_fee);
     let vote1 = BftVote::sign(
         node.chain_id(),
         node.genesis_hash(),
@@ -1319,7 +1325,7 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         sp_rest["remaining_budget"],
-        (1_000_000_000_000u128 - expected_call_fee).to_string()
+        (1_000_000_000_000u128 - expected_actual_fee).to_string()
     );
     assert_eq!(sp_rest["last_epoch"], 0);
     assert_eq!(sp_rest["current_epoch"], 1);
@@ -1346,7 +1352,7 @@ async fn v070_epic2_3_fixed_fees_sponsor_rpc_and_vesting_supply() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         sup["snapshot"]["total_base_fee_burned"],
-        expected_call_fee.to_string()
+        expected_actual_fee.to_string()
     );
     assert_eq!(sup["invariants_ok"], true);
 

@@ -39,15 +39,27 @@ use tokio_rustls::TlsConnector;
 
 static SYNC_TLS_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
 
+fn pq_tls_crypto_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    let mut provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let mut ordered = Vec::with_capacity(provider.kx_groups.len() + 1);
+    ordered.push(tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+    for grp in provider.kx_groups {
+        if grp.name() != tokio_rustls::rustls::NamedGroup::X25519MLKEM768 {
+            ordered.push(grp);
+        }
+    }
+    provider.kx_groups = ordered;
+    Arc::new(provider)
+}
+
 fn sync_tls_connector() -> Result<TlsConnector> {
     if let Some(c) = SYNC_TLS_CONNECTOR.get() {
         return Ok(c.clone());
     }
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-    let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()?
+    // `PQ-006`: Enforce TLS 1.3-only with hybrid post-quantum `X25519MLKEM768` prioritized #1!
+    let cfg = ClientConfig::builder_with_provider(pq_tls_crypto_provider())
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let conn = TlsConnector::from(Arc::new(cfg));
@@ -90,8 +102,8 @@ fn parse_sync_peer_uri(url: &str) -> Result<(bool, String, u16, String, String)>
     Ok((use_tls, host, port, host_header, path_and_query))
 }
 
-/// Sends an HTTP/1.1 request over plain TCP (`http://`) or pure-Rust TLS (`https://` via `rustls` + `webpki-roots`).
-async fn send_sync_http_request(
+/// Sends an HTTP/1.1 request over plain TCP (`http://`) or pure-Rust TLS 1.3 (`https://` via `rustls` + `webpki-roots`).
+pub(crate) async fn send_sync_http_request(
     method: Method,
     url: &str,
     body: Option<Bytes>,
@@ -105,6 +117,12 @@ async fn send_sync_http_request(
         .header(http::header::CONNECTION, "close");
     if let Some(ct) = content_type {
         builder = builder.header(http::header::CONTENT_TYPE, ct);
+    }
+    if let Ok(tok) = std::env::var("FORT_SYNC_AUTH_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {trimmed}"));
+        }
     }
     let req = builder.body(Full::new(body.unwrap_or_default()))?;
     let stream = TcpStream::connect((host.as_str(), port)).await?;
@@ -158,7 +176,8 @@ pub struct StateCheckpoint {
 }
 
 impl StateCheckpoint {
-    pub fn signing_digest(&self) -> [u8; 32] {
+    /// Canonical domain-separated preimage signed over this checkpoint (`PQ-007`).
+    pub fn signing_preimage(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(320);
         buf.extend_from_slice(b"fort:ckpt:v2:");
         buf.extend_from_slice(&self.chain_id.to_le_bytes());
@@ -173,7 +192,11 @@ impl StateCheckpoint {
         buf.extend_from_slice(&self.roots.nullifier_root);
         buf.extend_from_slice(&self.manifest_hash);
         buf.extend_from_slice(self.validator.as_bytes());
-        sha3_256(&buf)
+        buf
+    }
+
+    pub fn signing_digest(&self) -> [u8; 32] {
+        sha3_256(&self.signing_preimage())
     }
 
     pub fn sign(mut self, keypair: &PqKeypair) -> Result<Self> {
@@ -182,6 +205,19 @@ impl StateCheckpoint {
         self.pubkey = keypair.pubkey.clone();
         let d = self.signing_digest();
         self.signature = keypair.sign(&d)?;
+        Ok(self)
+    }
+
+    /// Signs this checkpoint via a `ValidatorSigner` (`PQ-007`).
+    pub fn sign_with_signer(
+        mut self,
+        signer: &dyn fort_crypto::ValidatorSigner,
+    ) -> Result<Self> {
+        self.validator = signer.address();
+        self.sig_alg = signer.sig_alg();
+        self.pubkey = signer.pubkey().to_vec();
+        let pre = self.signing_preimage();
+        self.signature = signer.sign_checkpoint_preimage(&pre)?;
         Ok(self)
     }
 
@@ -365,6 +401,13 @@ async fn start_sync_server_internal(
     let local_addr = listener.local_addr()?;
     let conn_sem = Arc::new(Semaphore::new(max_connections.max(16)));
     let snapshot_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SNAPSHOT_EXPORTS));
+    let delta_sem = Arc::new(Semaphore::new(4));
+    let cert_import_sem = Arc::new(Semaphore::new(2));
+    let sync_auth_token: Option<Arc<String>> = std::env::var("FORT_SYNC_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(Arc::new);
     let pinned_snapshots = if readonly_history_only {
         None
     } else {
@@ -411,6 +454,9 @@ async fn start_sync_server_internal(
                     let up_c = upstream.clone();
                     let pipe_c = post_pipe.clone();
                     let snap_c = snapshot_sem.clone();
+                    let delta_c = delta_sem.clone();
+                    let cert_c = cert_import_sem.clone();
+                    let auth_c = sync_auth_token.clone();
                     let pin_c = pinned_snapshots.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
@@ -419,8 +465,11 @@ async fn start_sync_server_internal(
                             let up = up_c.clone();
                             let pipe = pipe_c.clone();
                             let snap = snap_c.clone();
+                            let delta = delta_c.clone();
+                            let cert = cert_c.clone();
+                            let auth = auth_c.clone();
                             let pin = pin_c.clone();
-                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, peer, node, up, pipe, snap, pin, readonly_history_only).await) }
+                            async move { Ok::<_, hyper::Error>(handle_sync_req(req, peer, node, up, pipe, snap, delta, cert, auth, pin, readonly_history_only).await) }
                         });
                         let mut builder = http1::Builder::new();
                         builder.timer(hyper_util::rt::TokioTimer::new());
@@ -466,6 +515,7 @@ async fn read_sync_body(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_sync_req(
     req: Request<Incoming>,
     peer: SocketAddr,
@@ -473,12 +523,36 @@ async fn handle_sync_req(
     upstream_leader_peers: Arc<Vec<String>>,
     post_pipe: Option<Arc<crate::post_pipeline::PostAuditPipeline>>,
     snapshot_sem: Arc<Semaphore>,
+    delta_sem: Arc<Semaphore>,
+    cert_import_sem: Arc<Semaphore>,
+    sync_auth_token: Option<Arc<String>>,
     pinned_snapshots: Option<Arc<crate::snapshot::PinnedSnapshotStore>>,
     readonly_history_only: bool,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+
+    // `NETWORK-012`: Optional constant-time Bearer token auth on `:9090` sync endpoints (exempting `/sync/healthz`).
+    if path != "/sync/healthz" {
+        if let Some(ref expected) = sync_auth_token {
+            use subtle::ConstantTimeEq;
+            let provided = req
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .unwrap_or("");
+            let ok = provided.len() == expected.len()
+                && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()));
+            if !ok {
+                return json_resp(
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "error": "missing or invalid sync bearer token" }),
+                );
+            }
+        }
+    }
 
     if readonly_history_only {
         let allowed = method == Method::GET
@@ -642,6 +716,13 @@ async fn handle_sync_req(
     }
 
     if method == Method::GET && path == "/sync/delta" {
+        // `NETWORK-012`: Bound concurrent `/sync/delta` exports so blocking disk/encode cannot saturate worker pool.
+        let Ok(_delta_permit) = delta_sem.try_acquire() else {
+            return json_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": "delta export concurrency limit reached; retry shortly" }),
+            );
+        };
         let mut from_height = 1u64;
         let mut to_height: Option<u64> = None;
         let mut limit = MAX_DELTA_BLOCKS;
@@ -756,6 +837,14 @@ async fn handle_sync_req(
     }
 
     if method == Method::POST && path == "/sync/certificates/import" {
+        // `NETWORK-012`: Bound concurrent `/sync/certificates/import` calls and offload ML-DSA-65
+        // signature verification onto `spawn_blocking`!
+        let Ok(_cert_permit) = cert_import_sem.try_acquire() else {
+            return json_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": "certificate import concurrency limit reached; retry shortly" }),
+            );
+        };
         let body = match read_sync_body(
             req.into_body(),
             4 * 1024 * 1024,
@@ -766,35 +855,42 @@ async fn handle_sync_req(
             Ok(b) => b,
             Err(resp) => return resp,
         };
-        let certs: Vec<FinalityCertificate> =
-            if let Ok(list) = serde_json::from_slice::<Vec<FinalityCertificate>>(&body) {
-                list
-            } else if let Ok(single) = serde_json::from_slice::<FinalityCertificate>(&body) {
-                vec![single]
-            } else {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": "invalid FinalityCertificate JSON payload" }),
-                );
-            };
-        let mut imported_heights = Vec::new();
-        for cert in certs {
-            let h = cert.height;
-            match node.import_verified_finality_certificate(cert) {
-                Ok(true) => imported_heights.push(h),
-                Ok(false) => {}
-                Err(e) => {
-                    return json_resp(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": format!("certificate height {h} rejected: {e}") }),
-                    );
+        let node_c = node.clone();
+        let res = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u64>, String> {
+            let certs: Vec<FinalityCertificate> =
+                if let Ok(list) = serde_json::from_slice::<Vec<FinalityCertificate>>(&body) {
+                    list
+                } else if let Ok(single) = serde_json::from_slice::<FinalityCertificate>(&body) {
+                    vec![single]
+                } else {
+                    return Err("invalid FinalityCertificate JSON payload".to_string());
+                };
+            if certs.len() > 256 {
+                return Err("certificate import batch exceeds 256 certificates".to_string());
+            }
+            let mut imported_heights = Vec::new();
+            for cert in certs {
+                let h = cert.height;
+                match node_c.import_verified_finality_certificate(cert) {
+                    Ok(true) => imported_heights.push(h),
+                    Ok(false) => {}
+                    Err(e) => return Err(format!("certificate height {h} rejected: {e}")),
                 }
             }
-        }
-        return json_resp(
-            StatusCode::OK,
-            json!({ "ok": true, "imported": imported_heights.len(), "heights": imported_heights }),
-        );
+            Ok(imported_heights)
+        })
+        .await;
+        return match res {
+            Ok(Ok(imported_heights)) => json_resp(
+                StatusCode::OK,
+                json!({ "ok": true, "imported": imported_heights.len(), "heights": imported_heights }),
+            ),
+            Ok(Err(msg)) => json_resp(StatusCode::BAD_REQUEST, json!({ "error": msg })),
+            Err(e) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": format!("certificate import task failed: {e}") }),
+            ),
+        };
     }
 
     if method == Method::POST && path == "/sync/upgrade-vote" {

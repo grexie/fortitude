@@ -16,6 +16,7 @@ pub mod storage_seal;
 pub mod wasm_api;
 
 pub use air::{ShieldedStarkPublicInputs, ShieldedTxAir, TRACE_LEN, TRACE_WIDTH};
+#[allow(deprecated)]
 pub use storage_seal::{
     compute_storage_merkle_root, compute_storage_seal_sample, digest32_to_u32_limbs,
     prove_storage_seal_stark, storage_seal_proof_options, verify_storage_merkle_proof,

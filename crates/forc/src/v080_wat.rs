@@ -577,3 +577,178 @@ pub fn emit_v13_host_wrappers(
         );
     }
 }
+
+/// On-demand big-endian unsigned 32-byte lexical comparison (`FORLICA-001`) for `bytes32`/`tag32`/`bytes9..31`.
+pub fn emit_b32_lt_helper(out: &mut String) {
+    out.push_str(
+        r#"  (func $b32_lt (param $a i32) (param $b i32) (result i64)
+    (local $i i32) (local $ba i32) (local $bb i32)
+    (block $done
+      (loop $lp
+        (br_if $done (i32.ge_u (local.get $i) (i32.const 32)))
+        (local.set $ba (i32.load8_u (i32.add (local.get $a) (local.get $i))))
+        (local.set $bb (i32.load8_u (i32.add (local.get $b) (local.get $i))))
+        (if (i32.ne (local.get $ba) (local.get $bb))
+          (then (return (i64.extend_i32_u (i32.lt_u (local.get $ba) (local.get $bb))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $lp)))
+    (i64.const 0))
+"#,
+    );
+}
+
+/// On-demand checked/unchecked range helpers for non-power-of-two wide integers (`uint72..uint248`, `int72..int248`, `FORLICA-007`).
+pub fn emit_nonpow2_wide_helpers(out: &mut String, err_ovf: (u32, u32)) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        r#"  (func $u_wide_check (param $p i32) (param $n i32) (result i32)
+    (local $i i32)
+    (local.set $i (local.get $n))
+    (block $done
+      (loop $lp
+        (br_if $done (i32.ge_u (local.get $i) (i32.const 32)))
+        (if (i32.ne (i32.load8_u (i32.add (local.get $p) (local.get $i))) (i32.const 0))
+          (then
+            (call $set_revert (i32.const {ovf_p}) (i32.const {ovf_l}))
+            (return (local.get $p))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $lp)))
+    (local.get $p))
+  (func $i_wide_check (param $p i32) (param $n i32) (result i32)
+    (local $i i32) (local $fill i32)
+    (local.set $fill (select (i32.const 255) (i32.const 0)
+      (i32.ge_u (i32.load8_u (i32.add (local.get $p) (i32.sub (local.get $n) (i32.const 1)))) (i32.const 128))))
+    (local.set $i (local.get $n))
+    (block $done
+      (loop $lp
+        (br_if $done (i32.ge_u (local.get $i) (i32.const 32)))
+        (if (i32.ne (i32.load8_u (i32.add (local.get $p) (local.get $i))) (local.get $fill))
+          (then
+            (call $set_revert (i32.const {ovf_p}) (i32.const {ovf_l}))
+            (return (local.get $p))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $lp)))
+    (local.get $p))
+  (func $u256_to_i_wide_check (param $p i32) (param $n i32) (result i32)
+    (if (i32.ge_u (i32.load8_u (i32.add (local.get $p) (i32.sub (local.get $n) (i32.const 1)))) (i32.const 128))
+      (then
+        (call $set_revert (i32.const {ovf_p}) (i32.const {ovf_l}))
+        (return (local.get $p))))
+    (call $u_wide_check (local.get $p) (local.get $n)))
+  (func $u_wide_mask (param $p i32) (param $n i32) (result i32)
+    (local $r i32)
+    (local.set $r (call $b32_zero))
+    (call $memcpy (local.get $r) (local.get $p) (local.get $n))
+    (local.get $r))
+  (func $i_wide_sext (param $p i32) (param $n i32) (result i32)
+    (local $r i32) (local $i i32) (local $fill i32)
+    (local.set $r (call $alloc (i32.const 32)))
+    (call $memcpy (local.get $r) (local.get $p) (local.get $n))
+    (local.set $fill (select (i32.const 255) (i32.const 0)
+      (i32.ge_u (i32.load8_u (i32.add (local.get $r) (i32.sub (local.get $n) (i32.const 1)))) (i32.const 128))))
+    (local.set $i (local.get $n))
+    (block $done
+      (loop $lp
+        (br_if $done (i32.ge_u (local.get $i) (i32.const 32)))
+        (i32.store8 (i32.add (local.get $r) (local.get $i)) (local.get $fill))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $lp)))
+    (local.get $r))
+"#,
+        ovf_p = err_ovf.0,
+        ovf_l = err_ovf.1
+    );
+}
+
+/// On-demand gas-capped cross-contract host wrappers (`FORLICA-014`).
+pub fn emit_v13_gas_host_wrappers(
+    out: &mut String,
+    uses_call_contract_gas: bool,
+    uses_static_call_gas: bool,
+    uses_delegate_call_gas: bool,
+) {
+    if uses_call_contract_gas {
+        out.push_str(
+            r#"  (func $host_call_contract_gas (param $target i32) (param $payload i32) (param $val128 i32) (param $gas_cap i64) (param $catch_err i32) (result i32)
+    (local $ret i32) (local $p i32) (local $l i32)
+    (if (global.get $reverted)
+      (then
+        (global.set $try_ok (i32.const 0))
+        (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
+    (local.set $ret (call $alloc (i32.const 16)))
+    (call $ctx_call_contract_gas (local.get $target) (i32.const 32)
+      (i32.add (local.get $payload) (i32.const 4)) (i32.load (local.get $payload))
+      (local.get $val128) (select (i32.const 16) (i32.const 0) (i32.ne (local.get $val128) (i32.const 0)))
+      (local.get $gas_cap) (local.get $ret))
+    (local.set $p (i32.load offset=4 (local.get $ret)))
+    (local.set $l (i32.load offset=8 (local.get $ret)))
+    (if (i32.eqz (i32.load8_u (local.get $ret)))
+      (then
+        (global.set $try_ok (i32.const 1))
+        (return (call $str_from_raw (local.get $p) (local.get $l))))
+      (else
+        (global.set $try_ok (i32.const 0))
+        (global.set $try_err_buf (call $str_from_raw (local.get $p) (local.get $l)))
+        (if (i32.eqz (local.get $catch_err))
+          (then (call $set_revert (local.get $p) (local.get $l))))
+        (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
+    (call $str_from_raw (i32.const 0) (i32.const 0)))
+"#,
+        );
+    }
+    if uses_static_call_gas {
+        out.push_str(
+            r#"  (func $host_static_call_gas (param $target i32) (param $payload i32) (param $gas_cap i64) (param $catch_err i32) (result i32)
+    (local $ret i32) (local $p i32) (local $l i32)
+    (if (global.get $reverted)
+      (then
+        (global.set $try_ok (i32.const 0))
+        (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
+    (local.set $ret (call $alloc (i32.const 16)))
+    (call $ctx_static_call_gas (local.get $target) (i32.const 32)
+      (i32.add (local.get $payload) (i32.const 4)) (i32.load (local.get $payload))
+      (local.get $gas_cap) (local.get $ret))
+    (local.set $p (i32.load offset=4 (local.get $ret)))
+    (local.set $l (i32.load offset=8 (local.get $ret)))
+    (if (i32.eqz (i32.load8_u (local.get $ret)))
+      (then
+        (global.set $try_ok (i32.const 1))
+        (return (call $str_from_raw (local.get $p) (local.get $l))))
+      (else
+        (global.set $try_ok (i32.const 0))
+        (global.set $try_err_buf (call $str_from_raw (local.get $p) (local.get $l)))
+        (if (i32.eqz (local.get $catch_err))
+          (then (call $set_revert (local.get $p) (local.get $l))))
+        (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
+    (call $str_from_raw (i32.const 0) (i32.const 0)))
+"#,
+        );
+    }
+    if uses_delegate_call_gas {
+        out.push_str(
+            r#"  (func $host_delegate_call_gas_try (param $target i32) (param $payload i32) (param $gas_cap i64) (result i32)
+    (local $ret i32) (local $p i32) (local $l i32)
+    (if (global.get $reverted)
+      (then
+        (global.set $try_ok (i32.const 0))
+        (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
+    (local.set $ret (call $alloc (i32.const 16)))
+    (call $ctx_delegate_call_gas (local.get $target) (i32.const 32)
+      (i32.add (local.get $payload) (i32.const 4)) (i32.load (local.get $payload))
+      (local.get $gas_cap) (local.get $ret))
+    (local.set $p (i32.load offset=4 (local.get $ret)))
+    (local.set $l (i32.load offset=8 (local.get $ret)))
+    (if (i32.eqz (i32.load8_u (local.get $ret)))
+      (then
+        (global.set $try_ok (i32.const 1))
+        (return (call $str_from_raw (local.get $p) (local.get $l))))
+      (else
+        (global.set $try_ok (i32.const 0))
+        (global.set $try_err_buf (call $str_from_raw (local.get $p) (local.get $l)))
+        (return (call $str_from_raw (i32.const 0) (i32.const 0)))))
+    (call $str_from_raw (i32.const 0) (i32.const 0)))
+"#,
+        );
+    }
+}

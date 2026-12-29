@@ -315,7 +315,12 @@ export class HoneypotGrantsWallet {
           if (dec.type === "wc_session_reject" && dec.proposalId === proposalId) {
             throw new Error(String(dec.reason || "Connection rejected in Honeypot Wallet"));
           }
-          if (dec.type === "wc_session_settle" && typeof dec.responderPublicKey === "string") {
+          // `[DAO-015]` Bind settlement strictly to our `proposalId` before accepting.
+          if (
+            dec.type === "wc_session_settle" &&
+            dec.proposalId === proposalId &&
+            typeof dec.responderPublicKey === "string"
+          ) {
             if (m.sk) void this.ack(pairingTopic, symKey, [m.sk]);
             const { sessionKeyHex, sessionTopic, safetyCode } = await deriveSessionKey(
               privHex,

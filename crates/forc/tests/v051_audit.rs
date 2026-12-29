@@ -377,10 +377,11 @@ async fn forc_c03_c04_c05_m02_m03_runtime_semantics() {
     pl.extend_from_slice(&[0x7A; 32]);
     assert_eq!(run(pl).await.status, VmStatus::Success(vec![0x7A; 32]));
 
+    // `FORLICA-001`: `bytes32(uint64)` emits canonical big-endian 32-byte representation!
     let mut pl = fip4_selector("castU64ToB32(u64)").to_vec();
     pl.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
     let mut exp = [0u8; 32];
-    exp[..8].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    exp[24..32].copy_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
     assert_eq!(run(pl).await.status, VmStatus::Success(exp.to_vec()));
 
     // [FORC-C04] Checked uint8 overflow, underflow, mul overflow, div-by-zero

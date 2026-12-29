@@ -74,7 +74,7 @@ pub fn compile_for_with_imports(
     let contract = preprocess::resolve_and_lower(&mut unit, contract_name)?;
 
     abi::verify_interface_conformance(&unit, &contract)?;
-    let circuits = circuit::compile_contract_circuits(&contract)?;
+    let circuits = circuit::compile_contract_circuits_with_unit(&unit, &contract)?;
     let mut abi = build_contract_abi(&unit, &contract);
     for c in &circuits {
         if let Some(f) = contract.functions.iter().find(|f| f.sig.name == c.function_name) {

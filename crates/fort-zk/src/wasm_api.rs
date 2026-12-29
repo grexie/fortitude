@@ -8,18 +8,18 @@ use crate::koala::{
     koala_compute_value_commitment_for_asset_bytes, koala_derive_caller_tag_bytes,
     koala_derive_spend_pk_bytes, koala_derive_stealth_tweak, koala_digest_to_bytes32,
     koala_empty_subtree_hashes, koala_merkle_hash_bytes32_strict, koala_tag_salt_to_digest,
-    koala_target_contract_to_digest, limbs5_pad8, p2_sponge, prove_koala_shielded_leaf,
-    try_koala_compute_note_commitment_bytes, try_koala_compute_nullifier_bytes,
-    try_koala_derive_stealth_pk_hash_bytes, u128_to_limbs5, verify_fip114_l2_cold,
-    verify_koala_shielded_leaf, Fip114L2Witness, Fip114Program, KoalaDigest, KoalaOutputNote,
-    KoalaPublic, KoalaSpendInput, KoalaWitness, KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
-    L2_DESCRIPTOR_BYTES, MAX_L2_PROOF_BYTES, MAX_L2_PUBLIC_BLOCKS, MAX_L2_REGS,
-    MAX_L2_SPONGE_INPUTS, MAX_L2_VALS,
+    koala_target_contract_to_digest, limbs5_pad8, p2_sponge, p2_sponge_v2,
+    prove_koala_shielded_leaf, try_koala_compute_note_commitment_bytes,
+    try_koala_compute_nullifier_bytes, try_koala_derive_stealth_pk_hash_bytes, u128_to_limbs5,
+    verify_fip114_l2_cold, verify_fip114_l2_cold_v2, verify_koala_shielded_leaf, Fip114L2Witness,
+    Fip114Program, KoalaDigest, KoalaOutputNote, KoalaPublic, KoalaSpendInput, KoalaWitness,
+    KOALABEAR_MODULUS, KOALA_TREE_DEPTH, L2_DESCRIPTOR_BYTES, MAX_L2_PROOF_BYTES,
+    MAX_L2_PUBLIC_BLOCKS, MAX_L2_REGS, MAX_L2_SPONGE_INPUTS, MAX_L2_VALS,
 };
 use p3_field::PrimeCharacteristicRing;
 use p3_koala_bear::KoalaBear;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WasmSpendInput {
@@ -32,12 +32,36 @@ pub struct WasmSpendInput {
     pub siblings: Vec<(bool, String)>,
 }
 
+impl Drop for WasmSpendInput {
+    fn drop(&mut self) {
+        self.active.zeroize();
+        self.spend_key_hex.zeroize();
+        self.shared_secret_hex.zeroize();
+        self.value.zeroize();
+        self.blinding_hex.zeroize();
+        for (dir, sib) in &mut self.siblings {
+            dir.zeroize();
+            sib.zeroize();
+        }
+    }
+}
+impl ZeroizeOnDrop for WasmSpendInput {}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WasmOutputNote {
     pub value: String,
     pub stealth_pk_hash_hex: String,
     pub blinding_hex: String,
 }
+
+impl Drop for WasmOutputNote {
+    fn drop(&mut self) {
+        self.value.zeroize();
+        self.stealth_pk_hash_hex.zeroize();
+        self.blinding_hex.zeroize();
+    }
+}
+impl ZeroizeOnDrop for WasmOutputNote {}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WasmProveRequest {
@@ -60,6 +84,35 @@ pub struct WasmProveRequest {
     pub pub_inputs_digest_hex: String,
     pub zk_blinding_seed_hex: String,
 }
+
+impl Drop for WasmProveRequest {
+    fn drop(&mut self) {
+        self.anchor_root_hex.zeroize();
+        for nf in &mut self.nullifiers_hex {
+            nf.zeroize();
+        }
+        for cm in &mut self.output_commitments_hex {
+            cm.zeroize();
+        }
+        self.attached_value.zeroize();
+        self.attached_value_blinding_hex.zeroize();
+        self.attached_value_commitment_hex.zeroize();
+        self.fee.zeroize();
+        self.asset_id_hex.zeroize();
+        self.target_contract_hex.zeroize();
+        if let Some(s) = &mut self.tag_salt_hex {
+            s.zeroize();
+        }
+        self.caller_tag_hex.zeroize();
+        if let Some(s) = &mut self.disclosed_value {
+            s.zeroize();
+        }
+        self.has_mode_b_deposit.zeroize();
+        self.pub_inputs_digest_hex.zeroize();
+        self.zk_blinding_seed_hex.zeroize();
+    }
+}
+impl ZeroizeOnDrop for WasmProveRequest {}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op")]
@@ -102,8 +155,13 @@ pub enum WasmHashOp {
         left_hex: String,
         right_hex: String,
     },
-    /// FIP-114 Level 2: Domain-separated Poseidon2-16 algebraic sponge over 0..=16 canonical KoalaBear digests.
+    /// FIP-114 Level 2: Domain-separated Poseidon2-16 algebraic sponge over 1..=8 canonical KoalaBear digests.
     Poseidon2Sponge {
+        domain: u32,
+        inputs_hex: Vec<String>,
+    },
+    /// `ZK-007`: Length-framed v2 domain-separated Poseidon2-16 sponge over 0..=8 canonical KoalaBear digests.
+    Poseidon2SpongeV2 {
         domain: u32,
         inputs_hex: Vec<String>,
     },
@@ -114,6 +172,80 @@ pub enum WasmHashOp {
     /// FIP-114 Level 2: Canonical depth-0..=20 KoalaBear empty Merkle subtree hashes (21 x 32B concatenated).
     EmptySubtreeHashes,
 }
+
+impl Drop for WasmHashOp {
+    fn drop(&mut self) {
+        match self {
+            WasmHashOp::DeriveSpendPk { spend_key_hex } => spend_key_hex.zeroize(),
+            WasmHashOp::DeriveStealthPkHash {
+                spend_pk_hex,
+                shared_secret_hex,
+                blinding_hex,
+            } => {
+                spend_pk_hex.zeroize();
+                shared_secret_hex.zeroize();
+                blinding_hex.zeroize();
+            }
+            WasmHashOp::NoteCommitment {
+                value,
+                stealth_pk_hash_hex,
+                asset_id_hex,
+                blinding_hex,
+            } => {
+                value.zeroize();
+                stealth_pk_hash_hex.zeroize();
+                asset_id_hex.zeroize();
+                blinding_hex.zeroize();
+            }
+            WasmHashOp::Nullifier {
+                spend_key_hex,
+                commitment_hex,
+            } => {
+                spend_key_hex.zeroize();
+                commitment_hex.zeroize();
+            }
+            WasmHashOp::ValueCommitment {
+                value,
+                blinding_hex,
+                asset_id_hex,
+            } => {
+                value.zeroize();
+                blinding_hex.zeroize();
+                if let Some(a) = asset_id_hex {
+                    a.zeroize();
+                }
+            }
+            WasmHashOp::CallerTag {
+                spend_key_hex,
+                target_contract_hex,
+                ephemeral_salt_hex,
+            } => {
+                spend_key_hex.zeroize();
+                target_contract_hex.zeroize();
+                if let Some(s) = ephemeral_salt_hex {
+                    s.zeroize();
+                }
+            }
+            WasmHashOp::Poseidon2HashBytes { data_hex } => data_hex.zeroize(),
+            WasmHashOp::Poseidon2Compress {
+                left_hex,
+                right_hex,
+            } => {
+                left_hex.zeroize();
+                right_hex.zeroize();
+            }
+            WasmHashOp::Poseidon2Sponge { inputs_hex, .. }
+            | WasmHashOp::Poseidon2SpongeV2 { inputs_hex, .. } => {
+                for s in inputs_hex {
+                    s.zeroize();
+                }
+            }
+            WasmHashOp::U128ToLimbs5Pad8 { value } => value.zeroize(),
+            WasmHashOp::EmptySubtreeHashes => {}
+        }
+    }
+}
+impl ZeroizeOnDrop for WasmHashOp {}
 
 fn decode_hex32(h: &str) -> Result<[u8; 32], String> {
     let s = h.trim();
@@ -142,89 +274,95 @@ pub fn exec_hash_op_json(req_json: &str) -> String {
     let res: Result<String, String> = (|| {
         let op: WasmHashOp = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
         let out: Vec<u8> = match op {
-            WasmHashOp::DeriveSpendPk { spend_key_hex } => {
-                let sk = Zeroizing::new(decode_hex32(&spend_key_hex)?);
+            WasmHashOp::DeriveSpendPk { ref spend_key_hex } => {
+                let sk = Zeroizing::new(decode_hex32(spend_key_hex)?);
                 koala_derive_spend_pk_bytes(&sk).to_vec()
             }
             WasmHashOp::DeriveStealthPkHash {
-                spend_pk_hex,
-                shared_secret_hex,
-                blinding_hex,
+                ref spend_pk_hex,
+                ref shared_secret_hex,
+                ref blinding_hex,
             } => {
-                let ss = Zeroizing::new(decode_hex32(&shared_secret_hex)?);
-                let bl = Zeroizing::new(decode_hex32(&blinding_hex)?);
-                try_koala_derive_stealth_pk_hash_bytes(&decode_hex32(&spend_pk_hex)?, &ss, &bl)?
+                let ss = Zeroizing::new(decode_hex32(shared_secret_hex)?);
+                let bl = Zeroizing::new(decode_hex32(blinding_hex)?);
+                try_koala_derive_stealth_pk_hash_bytes(&decode_hex32(spend_pk_hex)?, &ss, &bl)?
                     .to_vec()
             }
             WasmHashOp::NoteCommitment {
-                value,
-                stealth_pk_hash_hex,
-                asset_id_hex,
-                blinding_hex,
+                ref value,
+                ref stealth_pk_hash_hex,
+                ref asset_id_hex,
+                ref blinding_hex,
             } => {
-                let bl = Zeroizing::new(decode_hex32(&blinding_hex)?);
+                let bl = Zeroizing::new(decode_hex32(blinding_hex)?);
                 try_koala_compute_note_commitment_bytes(
-                    parse_u128(&value)?,
-                    &decode_hex32(&stealth_pk_hash_hex)?,
-                    &decode_hex32(&asset_id_hex)?,
+                    parse_u128(value)?,
+                    &decode_hex32(stealth_pk_hash_hex)?,
+                    &decode_hex32(asset_id_hex)?,
                     &bl,
                 )?
                 .to_vec()
             }
             WasmHashOp::Nullifier {
-                spend_key_hex,
-                commitment_hex,
+                ref spend_key_hex,
+                ref commitment_hex,
             } => {
-                let sk = Zeroizing::new(decode_hex32(&spend_key_hex)?);
-                try_koala_compute_nullifier_bytes(&sk, &decode_hex32(&commitment_hex)?)?.to_vec()
+                let sk = Zeroizing::new(decode_hex32(spend_key_hex)?);
+                try_koala_compute_nullifier_bytes(&sk, &decode_hex32(commitment_hex)?)?.to_vec()
             }
             WasmHashOp::ValueCommitment {
-                value,
-                blinding_hex,
-                asset_id_hex,
+                ref value,
+                ref blinding_hex,
+                ref asset_id_hex,
             } => {
                 let asset_id = match asset_id_hex {
-                    Some(h) if !h.trim().is_empty() => decode_hex32(&h)?,
+                    Some(h) if !h.trim().is_empty() => decode_hex32(h)?,
                     _ => [0u8; 32],
                 };
-                let bl = Zeroizing::new(decode_hex32(&blinding_hex)?);
-                koala_compute_value_commitment_for_asset_bytes(&asset_id, parse_u128(&value)?, &bl)
+                let bl = Zeroizing::new(decode_hex32(blinding_hex)?);
+                koala_compute_value_commitment_for_asset_bytes(&asset_id, parse_u128(value)?, &bl)
                     .to_vec()
             }
             WasmHashOp::CallerTag {
-                spend_key_hex,
-                target_contract_hex,
-                ephemeral_salt_hex,
+                ref spend_key_hex,
+                ref target_contract_hex,
+                ref ephemeral_salt_hex,
             } => {
-                let sk = Zeroizing::new(decode_hex32(&spend_key_hex)?);
+                let sk = Zeroizing::new(decode_hex32(spend_key_hex)?);
                 let salt_b = match ephemeral_salt_hex {
-                    Some(h) if !h.trim().is_empty() => Some(Zeroizing::new(decode_hex32(&h)?)),
+                    Some(h) if !h.trim().is_empty() => Some(Zeroizing::new(decode_hex32(h)?)),
                     _ => None,
                 };
                 koala_derive_caller_tag_bytes(
                     &sk,
-                    &decode_hex32(&target_contract_hex)?,
+                    &decode_hex32(target_contract_hex)?,
                     salt_b.as_deref(),
                 )
                 .to_vec()
             }
-            WasmHashOp::Poseidon2HashBytes { data_hex } => {
+            WasmHashOp::Poseidon2HashBytes { ref data_hex } => {
                 let s = data_hex.trim();
                 let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
                 if s.len() > 65_536 * 2 {
                     return Err("Poseidon2HashBytes input exceeds 65536 bytes".into());
                 }
-                let raw = hex::decode(s).map_err(|e| format!("data_hex: {e}"))?;
+                let raw = Zeroizing::new(hex::decode(s).map_err(|e| format!("data_hex: {e}"))?);
                 hash_bytes_to_koala_bytes32(&raw).to_vec()
             }
-            WasmHashOp::Poseidon2Compress { left_hex, right_hex } => {
+            WasmHashOp::Poseidon2Compress {
+                ref left_hex,
+                ref right_hex,
+            } => {
                 koala_merkle_hash_bytes32_strict(
-                    &decode_hex32(&left_hex)?,
-                    &decode_hex32(&right_hex)?,
+                    &decode_hex32(left_hex)?,
+                    &decode_hex32(right_hex)?,
                 )?
                 .to_vec()
             }
-            WasmHashOp::Poseidon2Sponge { domain, inputs_hex } => {
+            WasmHashOp::Poseidon2Sponge {
+                domain,
+                ref inputs_hex,
+            } => {
                 if domain >= KOALABEAR_MODULUS {
                     return Err(format!(
                         "Poseidon2Sponge domain {domain} >= KOALABEAR_MODULUS"
@@ -238,13 +376,34 @@ pub fn exec_hash_op_json(req_json: &str) -> String {
                     ));
                 }
                 let mut blocks = Vec::with_capacity(inputs_hex.len());
-                for h in &inputs_hex {
+                for h in inputs_hex {
                     blocks.push(strict_koala(h)?);
                 }
                 koala_digest_to_bytes32(&p2_sponge(domain, &blocks)).to_vec()
             }
-            WasmHashOp::U128ToLimbs5Pad8 { value } => {
-                let v = parse_u128(&value)?;
+            WasmHashOp::Poseidon2SpongeV2 {
+                domain,
+                ref inputs_hex,
+            } => {
+                if domain >= KOALABEAR_MODULUS {
+                    return Err(format!(
+                        "Poseidon2SpongeV2 domain {domain} >= KOALABEAR_MODULUS"
+                    ));
+                }
+                if inputs_hex.len() > MAX_L2_SPONGE_INPUTS {
+                    return Err(format!(
+                        "Poseidon2SpongeV2 input count {} exceeds {MAX_L2_SPONGE_INPUTS}",
+                        inputs_hex.len()
+                    ));
+                }
+                let mut blocks = Vec::with_capacity(inputs_hex.len());
+                for h in inputs_hex {
+                    blocks.push(strict_koala(h)?);
+                }
+                koala_digest_to_bytes32(&p2_sponge_v2(domain, &blocks)).to_vec()
+            }
+            WasmHashOp::U128ToLimbs5Pad8 { ref value } => {
+                let v = parse_u128(value)?;
                 koala_digest_to_bytes32(&limbs5_pad8(u128_to_limbs5(v))).to_vec()
             }
             WasmHashOp::EmptySubtreeHashes => {
@@ -386,14 +545,67 @@ pub struct WasmL2ProveRequest {
     /// Public blocks (32B canonical KoalaBear hex).
     pub public_blocks_hex: Vec<String>,
     pub zk_blinding_seed_hex: String,
+    /// Optional `ZK-010` domain-bound `FTL2ST02`/`FTL2PF02` chain ID (must be paired with `contract_address_hex`).
+    #[serde(default)]
+    pub chain_id: Option<u64>,
+    /// Optional `ZK-010` domain-bound `FTL2ST02`/`FTL2PF02` 32B contract address hex.
+    #[serde(default)]
+    pub contract_address_hex: Option<String>,
 }
+
+impl Drop for WasmL2ProveRequest {
+    fn drop(&mut self) {
+        for r in &mut self.init_regs_hex {
+            r.zeroize();
+        }
+        for d in &mut self.digests_hex {
+            d.zeroize();
+        }
+        for v in &mut self.values {
+            v.zeroize();
+        }
+        self.active_flag.zeroize();
+        for p in &mut self.merkle_paths {
+            for (dir, sib) in p {
+                dir.zeroize();
+                sib.zeroize();
+            }
+        }
+        for b in &mut self.public_blocks_hex {
+            b.zeroize();
+        }
+        self.zk_blinding_seed_hex.zeroize();
+        if let Some(c) = &mut self.contract_address_hex {
+            c.zeroize();
+        }
+    }
+}
+impl ZeroizeOnDrop for WasmL2ProveRequest {}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WasmL2VerifyRequest {
     pub verifier_id_hex: String,
     pub proof_hex: String,
     pub statement_envelope_hex: String,
+    /// Optional `ZK-010` expected `chain_id` for `FTL2ST02`/`FTL2PF02` domain-bound verification.
+    #[serde(default)]
+    pub chain_id: Option<u64>,
+    /// Optional `ZK-010` expected 32B contract address hex for `FTL2ST02`/`FTL2PF02` verification.
+    #[serde(default)]
+    pub contract_address_hex: Option<String>,
 }
+
+impl Drop for WasmL2VerifyRequest {
+    fn drop(&mut self) {
+        self.verifier_id_hex.zeroize();
+        self.proof_hex.zeroize();
+        self.statement_envelope_hex.zeroize();
+        if let Some(c) = &mut self.contract_address_hex {
+            c.zeroize();
+        }
+    }
+}
+impl ZeroizeOnDrop for WasmL2VerifyRequest {}
 
 /// Executes a `FIP-114` Level 2 programmable circuit STARK prove request (native & Browser Wasm).
 pub fn exec_l2_prove_json(req_json: &str) -> String {
@@ -461,8 +673,25 @@ pub fn exec_l2_prove_json(req_json: &str) -> String {
             return Err("zk_blinding_seed_hex must be non-zero random entropy".into());
         }
         let compiled = compile_l2_program(&req.program)?;
-        let proof = compiled.prove(&witness, &pub_blocks, *zk_seed)?;
-        let stmt = compiled.statement_envelope(&pub_blocks)?;
+        let (proof, stmt) = match (req.chain_id, req.contract_address_hex.as_deref()) {
+            (Some(cid), Some(addr_hex)) => {
+                let addr = decode_hex32(addr_hex)?;
+                let pf = compiled.prove_v2(&witness, &pub_blocks, cid, &addr, *zk_seed)?;
+                let st = compiled.statement_envelope_v2(cid, &addr, &pub_blocks)?;
+                (pf, st)
+            }
+            (None, None) => {
+                let pf = compiled.prove(&witness, &pub_blocks, *zk_seed)?;
+                let st = compiled.statement_envelope(&pub_blocks)?;
+                (pf, st)
+            }
+            _ => {
+                return Err(
+                    "WasmL2ProveRequest must specify both chain_id and contract_address_hex, or neither"
+                        .into(),
+                );
+            }
+        };
         Ok(serde_json::json!({
             "ok": true,
             "verifier_id_hex": hex::encode(compiled.verifier_id),
@@ -489,7 +718,8 @@ pub fn exec_l2_verify_json(req_json: &str) -> String {
         if pf_s.len() > MAX_L2_PROOF_BYTES * 2 {
             return Err(format!("proof_hex exceeds {MAX_L2_PROOF_BYTES} bytes"));
         }
-        let max_stmt_bytes = 8 + L2_DESCRIPTOR_BYTES + MAX_L2_PUBLIC_BLOCKS * 32;
+        // Account for FTL2ST02's 40-byte (chain_id + contract_address) header as well.
+        let max_stmt_bytes = 8 + 8 + 32 + L2_DESCRIPTOR_BYTES + MAX_L2_PUBLIC_BLOCKS * 32;
         let st_s = req.statement_envelope_hex.trim();
         let st_s = st_s.strip_prefix("0x").or_else(|| st_s.strip_prefix("0X")).unwrap_or(st_s);
         if st_s.len() > max_stmt_bytes * 2 {
@@ -499,7 +729,17 @@ pub fn exec_l2_verify_json(req_json: &str) -> String {
         }
         let proof = hex::decode(pf_s).map_err(|e| format!("proof_hex: {e}"))?;
         let stmt = hex::decode(st_s).map_err(|e| format!("statement_envelope_hex: {e}"))?;
-        verify_fip114_l2_cold(&vid, &proof, &stmt)
+        match (req.chain_id, req.contract_address_hex.as_deref()) {
+            (Some(cid), Some(addr_hex)) => {
+                let addr = decode_hex32(addr_hex)?;
+                verify_fip114_l2_cold_v2(&vid, &proof, &stmt, cid, &addr)
+            }
+            (None, None) => verify_fip114_l2_cold(&vid, &proof, &stmt),
+            _ => Err(
+                "WasmL2VerifyRequest must specify both chain_id and contract_address_hex, or neither"
+                    .into(),
+            ),
+        }
     })();
     match res {
         Ok(weight) => serde_json::json!({ "ok": true, "proof_weight": weight }).to_string(),
@@ -581,18 +821,21 @@ mod wasm_exports {
                 }
             }
         }
-        let bytes = s.into_bytes();
+        let mut bytes = s.into_bytes();
         let len = bytes.len();
         if len == 0 || len > MAX_WASM_IO_BYTES {
+            bytes.zeroize();
             return 0;
         }
         let ptr = fort_zk_alloc(len);
         if ptr.is_null() {
+            bytes.zeroize();
             return 0;
         }
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, len);
         }
+        bytes.zeroize();
         LAST_OUT_PTR.store(ptr as usize, Ordering::SeqCst);
         LAST_OUT_LEN.store(len, Ordering::SeqCst);
         len

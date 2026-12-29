@@ -103,6 +103,9 @@ pub struct InterfaceDecl {
     pub errors: Vec<ErrorDecl>,
     pub udvts: Vec<UserDefinedTypeDecl>,
     pub functions: Vec<FunctionSig>,
+    /// Functions directly declared inside this interface (excluding inherited base interfaces),
+    /// used to compute the canonical EIP-165 / FRC-165 `interfaceId`.
+    pub own_functions: Vec<FunctionSig>,
     pub events: Vec<EventDecl>,
 }
 
@@ -111,6 +114,8 @@ pub struct ContractDecl {
     pub name: String,
     pub is_abstract: bool,
     pub bases: Vec<String>,
+    /// Inline base constructor arguments in the inheritance header (`contract C is B(7)`).
+    pub inline_base_calls: Vec<BaseCtorCall>,
     pub usings: Vec<UsingDecl>,
     pub enums: Vec<EnumDecl>,
     pub structs: Vec<StructDecl>,
@@ -193,7 +198,7 @@ impl Type {
     }
 
     pub fn is_wide_int(&self) -> bool {
-        matches!(self, Type::Uint(128 | 256) | Type::Int(128 | 256))
+        matches!(self, Type::Uint(72..=256) | Type::Int(72..=256))
     }
 
     pub fn is_scalar_int(&self) -> bool {
@@ -202,8 +207,8 @@ impl Type {
             Type::Bool
                 | Type::Bytes4
                 | Type::FixedBytes(1..=8)
-                | Type::Uint(8 | 16 | 32 | 64)
-                | Type::Int(8 | 16 | 32 | 64)
+                | Type::Uint(8..=64)
+                | Type::Int(8..=64)
         )
     }
 
@@ -257,6 +262,8 @@ pub struct Param {
     /// `FIP-114` Level 2: `private` parameter exists ONLY in the client-side ZK-STARK witness
     /// and never appears in on-chain calldata or FIP-4 method selectors.
     pub is_private: bool,
+    /// Set when the parameter explicitly specified the `storage` data location (`Grok FORLICA-001`).
+    pub is_storage_ref: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -325,12 +332,32 @@ pub enum TupleTarget {
     Existing(LValue),
 }
 
+/// Structured `catch` clause on `Stmt::TryCatch` (`FORLICA-004`).
+#[derive(Debug, Clone)]
+pub enum CatchClause {
+    /// `catch Error(string memory reason) { ... }`
+    Error {
+        var: Option<String>,
+        body: Vec<Stmt>,
+    },
+    /// `catch (bytes memory lowLevelData) { ... }`
+    Bytes {
+        var: Option<String>,
+        body: Vec<Stmt>,
+    },
+    /// `catch { ... }`
+    Any {
+        body: Vec<Stmt>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum Stmt {
     VarDecl {
         ty: Type,
         name: String,
         init: Option<Expr>,
+        is_storage_ref: bool,
     },
     Assign {
         target: LValue,
@@ -391,14 +418,12 @@ pub enum Stmt {
     Delete(LValue),
     Unchecked(Vec<Stmt>),
     Block(Vec<Stmt>),
-    /// Solidity `try IFRC20(addr).transfer(to, amt) returns (bool ok) { ... } catch Error(string memory r) { ... } catch { ... }`
+    /// Solidity `try IFRC20(addr).transfer(to, amt) returns (bool ok) { ... } catch Error(string memory r) { ... } catch (bytes memory data) { ... } catch { ... }`
     TryCatch {
         call: Expr,
         returns: Vec<Param>,
         then_body: Vec<Stmt>,
-        catch_err_var: Option<String>,
-        catch_err_body: Vec<Stmt>,
-        catch_any_body: Vec<Stmt>,
+        catch_clauses: Vec<CatchClause>,
     },
     /// Modifier body placeholder `_;` (expanded in `preprocess`).
     ModifierPlaceholder,
@@ -452,11 +477,12 @@ pub enum Expr {
         callee: String,
         args: Vec<Expr>,
     },
-    /// General receiver method call: `expr.method{value: v}(args...)` (typed contract calls, `using` libs, `arr.push`, etc.)
+    /// General receiver method call: `expr.method{value: v, gas: g}(args...)` (typed contract calls, `using` libs, `arr.push`, etc.)
     MethodCall {
         receiver: Box<Expr>,
         method: String,
         value_opt: Option<Box<Expr>>,
+        gas_opt: Option<Box<Expr>>,
         args: Vec<Expr>,
     },
     /// `type(T).min`, `type(T).max`, `type(IFRC20).interfaceId`

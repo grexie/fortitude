@@ -67,7 +67,6 @@ fn dummy_shielded_call(
     payload: Vec<u8>,
     nullifier_seed: u8,
     disclosed_value: Option<u128>,
-    has_mode_b_deposit: false,
     sponsor: Option<FeeSponsorAuth>,
 ) -> TxEnvelope {
     TxEnvelope {
@@ -88,6 +87,7 @@ fn dummy_shielded_call(
                 encrypted_notes: vec![],
                 attached_value_commitment: [0u8; 32],
                 disclosed_value,
+                has_mode_b_deposit: false,
                 fee: 500_000_000_000,
                 caller_tag: [nullifier_seed; 32],
                 target_contract: Some(target),

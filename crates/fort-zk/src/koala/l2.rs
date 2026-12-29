@@ -5,20 +5,20 @@
 //! - A preprocessed `Fip114L2Air` commitment (`FTL2DS01`, exact fixed 556-byte descriptor `<= 4,096 B`)
 //! - A deterministic 32-byte `verifier_id = SHA3-256("fort:fip114:l2:verifier:v1:" || desc)`
 //! - Deterministic `proof_weight = 1 << (log_rows - 8)` (`8 -> 1, 9 -> 2, 10 -> 4, 11 -> 8`)
-//! - Real zero-knowledge blinded Plonky3 FRI STARK proofs (`FTL2PF01`) using `HidingFriPcs`
+//! - Real zero-knowledge blinded Plonky3 FRI STARK proofs (`FTL2PF01` / `FTL2PF02`) using `HidingFriPcs`
 //!   (4 random blinding codewords) + `MerkleTreeHidingMmcs` (`LEAF_SALT = 4`, 124-bit per-leaf salts)
-//!   + portable RFC 8439 `ChaCha12Rng` with `122`-bit classical / `113`-bit Grover-adjusted
-//!   conjectured soundness (zero trusted setup, compiles cleanly to both native and `wasm32`!).
-//! - Cold sub-few-millisecond on-chain verification (`verify_fip114_l2_cold`) from a statement-bound
-//!   `FTL2ST01` envelope without rebuilding the circuit or storing source code on-chain.
+//!   + portable RFC 8439 `ChaCha12Rng` with `v0.8.7` hardened standalone FRI (`96.6`-bit proven
+//!   Johnson LDR / `113.1`-bit conjectured soundness under `p3-security`, zero trusted setup, compiles
+//!   cleanly to both native and `wasm32`!).
+//! - Cold sub-few-millisecond on-chain verification (`verify_fip114_l2_cold` / `verify_fip114_l2_cold_v2`)
+//!   from a statement-bound `FTL2ST01` or `(chain_id, contract_address)`-bound `FTL2ST02` envelope
+//!   without rebuilding the circuit or storing source code on-chain.
 
 use super::hash::{
-    bytes32_to_koala_strict, koala_digest_to_bytes32, limbs5_pad8, u128_to_limbs5, KoalaDigest,
-    KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
+    bytes32_to_koala_strict, hash_bytes_to_koala, koala_digest_to_bytes32, limbs5_pad8,
+    u128_to_limbs5, KoalaDigest, KOALABEAR_MODULUS, KOALA_TREE_DEPTH,
 };
-use super::prover::{
-    make_leaf_config, LeafCfg, LeafProof, LEAF_CAP_HEIGHT,
-};
+use super::prover::{make_standalone_stark_config, LeafCfg, LeafProof, LEAF_CAP_HEIGHT};
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField32};
 use p3_koala_bear::{
@@ -48,13 +48,30 @@ pub const MAX_L2_REGS: usize = 8;
 pub const MAX_L2_VALS: usize = 8;
 pub const MAX_L2_OPS: usize = 256;
 pub const MAX_L2_SPONGE_INPUTS: usize = 8;
-pub const MAX_L2_PROOF_BYTES: usize = 196_608; // 192 KiB ceiling (<= MAX_STARK_PROOF_BYTES 262,400 B; actual ~55–110 KiB)
+pub const MAX_L2_PROOF_BYTES: usize = 256 * 1024; // 256 KiB ceiling (<= MAX_STARK_PROOF_BYTES 262,400 B; hardened q = 20 proofs)
 pub const L2_CAP_ROOTS: usize = 1 << LEAF_CAP_HEIGHT; // 16 roots × 32B = 512B
 
 /// Wire magic prefixes for `FIP-114` Level 2 artifacts.
 pub const L2_DESC_MAGIC: &[u8; 8] = b"FTL2DS01";
 pub const L2_STMT_MAGIC: &[u8; 8] = b"FTL2ST01";
+/// Protocol V15+ (`ZK-010`) statement envelope automatically binding `(chain_id, contract_address)`
+/// directly into the `Fip114L2Air` Fiat-Shamir public values transcript.
+pub const L2_STMT_MAGIC_V2: &[u8; 8] = b"FTL2ST02";
 pub const L2_PROOF_MAGIC: &[u8; 8] = b"FTL2PF01";
+/// Protocol V15+ (`ZK-010`) proof magic paired with `FTL2ST02` domain-bound proofs.
+pub const L2_PROOF_MAGIC_V2: &[u8; 8] = b"FTL2PF02";
+
+/// Computes the canonical `ZK-010` domain-binding context digest appended automatically to
+/// `Fip114L2Air` public values for `FTL2ST02` / `FTL2PF02` proofs so every L2 proof is
+/// cryptographically bound to `(chain_id, contract_address)` even when the circuit omits
+/// explicit `this.address`.
+pub fn compute_l2_domain_context(chain_id: u64, contract_address: &[u8; 32]) -> KoalaDigest {
+    let mut pre = [0u8; 22 + 8 + 32];
+    pre[..22].copy_from_slice(b"fort:fip114:l2:ctx:v2:");
+    pre[22..30].copy_from_slice(&chain_id.to_le_bytes());
+    pre[30..62].copy_from_slice(contract_address);
+    hash_bytes_to_koala(&pre)
+}
 
 /// Exact fixed byte length of a canonical `FTL2DS01` descriptor (`556 B <= 4,096 B`).
 pub const L2_DESCRIPTOR_BYTES: usize = 8 + 1 + 1 + 2 + 32 + L2_CAP_ROOTS * 32; // 556 bytes
@@ -455,6 +472,19 @@ impl Fip114Program {
                     cursor += 1;
                 }
                 Fip114Op::AssertNeq { lhs, rhs } => {
+                    // `[ZK-009]` Defense-in-depth: `DigestSrc::Val(_)` uses 5 base-2^26 limbs
+                    // (`limb0 < 2^26`), whereas `DigestSrc::Const(lit)` places `lit` raw into lane 0.
+                    // Comparing `Val` != `Const(lit >= 2^26)` would always evaluate non-zero
+                    // (a tautology bypassing inequality checks!). Reject at circuit validation!
+                    if let (DigestSrc::Val(_), DigestSrc::Const(lit))
+                    | (DigestSrc::Const(lit), DigestSrc::Val(_)) = (*lhs, *rhs)
+                    {
+                        if lit >= (1u32 << 26) {
+                            return Err(format!(
+                                "ZK-009: AssertNeq cannot compare 26-bit-limbed Val against raw Const({lit}) >= 2^26 (tautology); encode literal in limbs5 or use U128LinearEq"
+                            ));
+                        }
+                    }
                     let row = cursor.max(128);
                     let prev_at_row = last_out_row.is_some_and(|p| p + 1 == row);
                     check_src(*lhs, true, prev_at_row)?;
@@ -588,17 +618,36 @@ pub struct CompiledL2Circuit {
     verifier_key: PreprocessedVerifierKey<LeafCfg>,
 }
 
-/// Universal `FIP-114` Level 2 Plonky3 AIR parameterized solely by `(log_rows, num_public_blocks)`.
+/// Universal `FIP-114` Level 2 Plonky3 AIR parameterized solely by `(log_rows, num_public_blocks)`
+/// and optional automatic `(chain_id, contract_address)` domain-context binding (`FTL2ST02`, `ZK-010`).
 #[derive(Clone)]
 pub struct Fip114L2Air {
     pub log_rows: usize,
     pub num_public_blocks: usize,
+    /// When `true` (`FTL2ST02` / `FTL2PF02`), appends 8 canonical domain-context felts
+    /// `compute_l2_domain_context(chain_id, contract_address)` to `public_values` so the Plonky3
+    /// Fiat-Shamir transcript cryptographically binds `(chain_id, contract_address)`.
+    pub bind_domain_context: bool,
     prep: Option<RowMajorMatrix<F>>,
 }
 
 impl Fip114L2Air {
-    /// Creates a verifier-only `Fip114L2Air` (no preprocessed trace rebuild needed — uses `vk` cap!).
+    /// Creates a verifier-only v1 `Fip114L2Air` (no preprocessed trace rebuild needed — uses `vk` cap!).
     pub fn verifier(log_rows: usize, num_public_blocks: usize) -> Self {
+        Self::verifier_with_domain_binding(log_rows, num_public_blocks, false)
+    }
+
+    /// Creates a verifier-only v2 `Fip114L2Air` (`FTL2ST02` / `FTL2PF02`) with automatic
+    /// `(chain_id, contract_address)` domain context binding (`ZK-010`).
+    pub fn verifier_v2(log_rows: usize, num_public_blocks: usize) -> Self {
+        Self::verifier_with_domain_binding(log_rows, num_public_blocks, true)
+    }
+
+    fn verifier_with_domain_binding(
+        log_rows: usize,
+        num_public_blocks: usize,
+        bind_domain_context: bool,
+    ) -> Self {
         assert!(
             (MIN_L2_LOG_ROWS..=MAX_L2_LOG_ROWS).contains(&log_rows),
             "Fip114L2Air log_rows {log_rows} out of bounds"
@@ -610,6 +659,7 @@ impl Fip114L2Air {
         Self {
             log_rows,
             num_public_blocks,
+            bind_domain_context,
             prep: None,
         }
     }
@@ -641,6 +691,7 @@ impl Fip114L2Air {
         Self {
             log_rows,
             num_public_blocks,
+            bind_domain_context: false,
             prep: Some(prep),
         }
     }
@@ -1407,7 +1458,7 @@ impl BaseAir<F> for Fip114L2Air {
         vec![]
     }
     fn num_public_values(&self) -> usize {
-        self.num_public_blocks * 8
+        self.num_public_blocks * 8 + if self.bind_domain_context { 8 } else { 0 }
     }
 }
 
@@ -1492,7 +1543,9 @@ impl<AB: AirBuilder<F = F>> Air<AB> for Fip114L2Air {
             .copied()
             .map(Into::into)
             .collect();
-        assert_eq!(pv.len(), self.num_public_blocks * 8);
+        let expected_pv_len =
+            self.num_public_blocks * 8 + if self.bind_domain_context { 8 } else { 0 };
+        assert_eq!(pv.len(), expected_pv_len);
 
         let one = AB::Expr::ONE;
         let two = AB::Expr::from_u32(2);
@@ -1805,35 +1858,128 @@ pub fn decode_l2_statement_envelope(
     Ok((desc_slice, desc, felts))
 }
 
+/// Encodes a statement-bound `FTL2ST02` public inputs envelope (`ZK-010`) carrying
+/// `(chain_id, contract_address, FTL2DS01 descriptor, pub_blocks)`.
+pub fn encode_l2_statement_envelope_v2(
+    descriptor_bytes: &[u8],
+    chain_id: u64,
+    contract_address: &[u8; 32],
+    pub_blocks: &[KoalaDigest],
+) -> Result<Vec<u8>, String> {
+    let desc = decode_l2_descriptor(descriptor_bytes)?;
+    if pub_blocks.len() != desc.num_public_blocks as usize {
+        return Err(format!(
+            "expected {} public blocks for FTL2ST02, got {}",
+            desc.num_public_blocks,
+            pub_blocks.len()
+        ));
+    }
+    let total = 8usize
+        .checked_add(8)
+        .and_then(|v| v.checked_add(32))
+        .and_then(|v| v.checked_add(L2_DESCRIPTOR_BYTES))
+        .and_then(|v| v.checked_add(pub_blocks.len().checked_mul(32)?))
+        .ok_or_else(|| "FTL2ST02 envelope length overflow".to_string())?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(L2_STMT_MAGIC_V2);
+    out.extend_from_slice(&chain_id.to_le_bytes());
+    out.extend_from_slice(contract_address);
+    out.extend_from_slice(descriptor_bytes);
+    for blk in pub_blocks {
+        out.extend_from_slice(&koala_digest_to_bytes32(blk));
+    }
+    Ok(out)
+}
+
+/// Strictly decodes an `FTL2ST02` statement envelope into
+/// `(desc_slice, parsed_desc, chain_id, contract_address, pub_felts_with_domain_context)`.
+pub fn decode_l2_statement_envelope_v2(
+    bytes: &[u8],
+) -> Result<(&[u8], Fip114L2Descriptor, u64, [u8; 32], Vec<F>), String> {
+    let header_len = 8 + 8 + 32; // magic(8) + chain_id(8) + contract_address(32) = 48
+    if bytes.len() < header_len + L2_DESCRIPTOR_BYTES {
+        return Err("FTL2ST02 envelope too short".into());
+    }
+    if !bytes.starts_with(L2_STMT_MAGIC_V2) {
+        return Err("wrong FTL2ST02 magic".into());
+    }
+    let chain_id = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let contract_address: [u8; 32] = bytes[16..48].try_into().unwrap();
+    let desc_slice = &bytes[header_len..header_len + L2_DESCRIPTOR_BYTES];
+    let desc = decode_l2_descriptor(desc_slice)?;
+    let expected_len = header_len
+        .checked_add(L2_DESCRIPTOR_BYTES)
+        .and_then(|v| v.checked_add((desc.num_public_blocks as usize).checked_mul(32)?))
+        .ok_or_else(|| "FTL2ST02 expected length overflow".to_string())?;
+    if bytes.len() != expected_len {
+        return Err(format!(
+            "FTL2ST02 length {} != expected {expected_len}",
+            bytes.len()
+        ));
+    }
+    let mut felts = Vec::with_capacity((desc.num_public_blocks as usize + 1) * 8);
+    let mut off = header_len + L2_DESCRIPTOR_BYTES;
+    for _ in 0..desc.num_public_blocks {
+        let arr: [u8; 32] = bytes[off..off + 32].try_into().unwrap();
+        let dig = bytes32_to_koala_strict(&arr)?;
+        felts.extend_from_slice(&dig);
+        off += 32;
+    }
+    let ctx = compute_l2_domain_context(chain_id, &contract_address);
+    felts.extend_from_slice(&ctx);
+    Ok((desc_slice, desc, chain_id, contract_address, felts))
+}
+
 /// Encodes a `LeafProof` into a canonical non-malleable `FTL2PF01` wire envelope.
 pub fn encode_l2_proof(proof: &LeafProof) -> Result<Vec<u8>, String> {
-    let body = postcard::to_allocvec(proof).map_err(|e| format!("encode FTL2PF01: {e}"))?;
-    let total = L2_PROOF_MAGIC.len() + body.len();
+    encode_l2_proof_with_magic(proof, L2_PROOF_MAGIC)
+}
+
+/// Encodes a domain-bound `LeafProof` into a canonical non-malleable `FTL2PF02` wire envelope (`ZK-010`).
+pub fn encode_l2_proof_v2(proof: &LeafProof) -> Result<Vec<u8>, String> {
+    encode_l2_proof_with_magic(proof, L2_PROOF_MAGIC_V2)
+}
+
+fn encode_l2_proof_with_magic(proof: &LeafProof, magic: &[u8; 8]) -> Result<Vec<u8>, String> {
+    let body = postcard::to_allocvec(proof).map_err(|e| format!("encode L2 proof: {e}"))?;
+    let total = magic
+        .len()
+        .checked_add(body.len())
+        .ok_or_else(|| "L2 proof length overflow".to_string())?;
     if total > MAX_L2_PROOF_BYTES {
         return Err(format!(
-            "FTL2PF01 proof size {total} exceeds MAX_L2_PROOF_BYTES {MAX_L2_PROOF_BYTES}"
+            "L2 proof size {total} exceeds MAX_L2_PROOF_BYTES {MAX_L2_PROOF_BYTES}"
         ));
     }
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(L2_PROOF_MAGIC);
+    out.extend_from_slice(magic);
     out.extend_from_slice(&body);
     Ok(out)
 }
 
-/// Strictly decodes a canonical `FTL2PF01` wire envelope (rejecting trailing or non-malleable bytes).
+/// Strictly decodes a canonical `FTL2PF01` wire envelope (rejecting trailing or non-canonical bytes).
 pub fn decode_l2_proof(bytes: &[u8]) -> Result<LeafProof, String> {
-    if bytes.len() <= L2_PROOF_MAGIC.len() || bytes.len() > MAX_L2_PROOF_BYTES {
-        return Err(format!("invalid FTL2PF01 length {}", bytes.len()));
+    decode_l2_proof_with_magic(bytes, L2_PROOF_MAGIC)
+}
+
+/// Strictly decodes a canonical `FTL2PF02` domain-bound wire envelope (`ZK-010`).
+pub fn decode_l2_proof_v2(bytes: &[u8]) -> Result<LeafProof, String> {
+    decode_l2_proof_with_magic(bytes, L2_PROOF_MAGIC_V2)
+}
+
+fn decode_l2_proof_with_magic(bytes: &[u8], magic: &[u8; 8]) -> Result<LeafProof, String> {
+    if bytes.len() <= magic.len() || bytes.len() > MAX_L2_PROOF_BYTES {
+        return Err(format!("invalid L2 proof length {}", bytes.len()));
     }
     let body = bytes
-        .strip_prefix(L2_PROOF_MAGIC)
-        .ok_or_else(|| "wrong FTL2PF01 magic".to_string())?;
+        .strip_prefix(magic)
+        .ok_or_else(|| "wrong L2 proof magic".to_string())?;
     let proof: LeafProof =
-        postcard::from_bytes(body).map_err(|e| format!("decode FTL2PF01: {e}"))?;
+        postcard::from_bytes(body).map_err(|e| format!("decode L2 proof: {e}"))?;
     let canonical =
-        postcard::to_allocvec(&proof).map_err(|e| format!("re-encode FTL2PF01: {e}"))?;
+        postcard::to_allocvec(&proof).map_err(|e| format!("re-encode L2 proof: {e}"))?;
     if canonical != body {
-        return Err("non-canonical FTL2PF01 encoding".into());
+        return Err("non-canonical L2 proof encoding".into());
     }
     Ok(proof)
 }
@@ -1845,7 +1991,7 @@ pub fn compile_l2_program(program: &Fip114Program) -> Result<CompiledL2Circuit, 
     let log_rows = program.log_rows as usize;
     let num_pub = program.num_public_blocks as usize;
     let air = Fip114L2Air::with_preprocessed(log_rows, num_pub, prep_trace);
-    let (cfg, _, _, _) = make_leaf_config([0u8; 32]);
+    let (cfg, _, _, _) = make_standalone_stark_config([0u8; 32]);
     let (prover_data, verifier_key) = setup_preprocessed(&cfg, &air, log_rows)
         .map_err(|e| format!("FIP-114 L2 setup_preprocessed failed: {e:?}"))?
         .ok_or_else(|| "FIP-114 L2 AIR must produce preprocessed columns".to_string())?;
@@ -1899,7 +2045,7 @@ impl CompiledL2Circuit {
         for b in pub_blocks {
             pvs.extend_from_slice(b);
         }
-        let (cfg, _, _, _) = make_leaf_config(*seed);
+        let (cfg, _, _, _) = make_standalone_stark_config(*seed);
         drop(seed);
         let air = Fip114L2Air::verifier(
             self.program.log_rows as usize,
@@ -1912,6 +2058,52 @@ impl CompiledL2Circuit {
         verify_with_preprocessed(l2_verifier_cfg(), &air, &proof, &pvs, Some(&self.verifier_key))
             .map_err(|e| format!("FIP-114 L2 self-verify failed: {e:?}"))?;
         Ok(wire)
+    }
+
+    /// Generates a real ZK-blinded `FTL2PF02` proof cryptographically bound to
+    /// `(chain_id, contract_address)` via `compute_l2_domain_context` (`ZK-010`).
+    pub fn prove_v2(
+        &self,
+        witness: &Fip114L2Witness,
+        pub_blocks: &[KoalaDigest],
+        chain_id: u64,
+        contract_address: &[u8; 32],
+        mut zk_seed: [u8; 32],
+    ) -> Result<Vec<u8>, String> {
+        if zk_seed == [0u8; 32] {
+            return Err("zk_seed must be non-zero random entropy".into());
+        }
+        let seed = zeroize::Zeroizing::new(zk_seed);
+        zk_seed.zeroize();
+        let trace = build_l2_main_trace(&self.program, witness, pub_blocks, true)?;
+        let mut pvs = Vec::with_capacity((pub_blocks.len() + 1) * 8);
+        for b in pub_blocks {
+            pvs.extend_from_slice(b);
+        }
+        let ctx = compute_l2_domain_context(chain_id, contract_address);
+        pvs.extend_from_slice(&ctx);
+        let (cfg, _, _, _) = make_standalone_stark_config(*seed);
+        drop(seed);
+        let air = Fip114L2Air::verifier_v2(
+            self.program.log_rows as usize,
+            self.program.num_public_blocks as usize,
+        );
+        let proof = prove_with_preprocessed(&cfg, &air, trace, &pvs, Some(&self.prover_data))
+            .map_err(|e| format!("FIP-114 L2 v2 prove failed: {e:?}"))?;
+        let wire = encode_l2_proof_v2(&proof)?;
+        verify_with_preprocessed(l2_verifier_cfg(), &air, &proof, &pvs, Some(&self.verifier_key))
+            .map_err(|e| format!("FIP-114 L2 v2 self-verify failed: {e:?}"))?;
+        Ok(wire)
+    }
+
+    /// Builds the `(chain_id, contract_address)`-bound `FTL2ST02` envelope for `pub_blocks` (`ZK-010`).
+    pub fn statement_envelope_v2(
+        &self,
+        chain_id: u64,
+        contract_address: &[u8; 32],
+        pub_blocks: &[KoalaDigest],
+    ) -> Result<Vec<u8>, String> {
+        encode_l2_statement_envelope_v2(&self.descriptor_bytes, chain_id, contract_address, pub_blocks)
     }
 
     /// Unchecked prover helper for negative/adversarial soundness tests only.
@@ -1927,7 +2119,7 @@ impl CompiledL2Circuit {
         for b in pub_blocks {
             pvs.extend_from_slice(b);
         }
-        let (cfg, _, _, _) = make_leaf_config(zk_seed);
+        let (cfg, _, _, _) = make_standalone_stark_config(zk_seed);
         let air = Fip114L2Air::verifier(
             self.program.log_rows as usize,
             self.program.num_public_blocks as usize,
@@ -1962,7 +2154,7 @@ static L2_VK_CACHE: OnceLock<Mutex<L2VkCache>> = OnceLock::new();
 static L2_VERIFIER_CFG: OnceLock<LeafCfg> = OnceLock::new();
 
 fn l2_verifier_cfg() -> &'static LeafCfg {
-    L2_VERIFIER_CFG.get_or_init(|| make_leaf_config([0u8; 32]).0)
+    L2_VERIFIER_CFG.get_or_init(|| make_standalone_stark_config([0u8; 32]).0)
 }
 
 fn lookup_l2_vk(verifier_id: &[u8; 32]) -> Option<Arc<CachedL2Verifier>> {
@@ -2060,6 +2252,55 @@ pub fn verify_fip114_l2_cold(
     Ok(desc.proof_weight)
 }
 
+/// Cold on-chain `FIP-114` Level 2 `v2` STARK verification (`FTL2ST02` + `FTL2PF02`, `ZK-010`).
+///
+/// Strictly enforces:
+/// 1. `public_inputs` is a canonical `FTL2ST02` envelope whose `(chain_id, contract_address)`
+///    matches `(expected_chain_id, expected_contract_address)`.
+/// 2. `l2_descriptor_verifier_id(desc) == *verifier_id`.
+/// 3. `proof_bytes` is a canonical non-malleable `FTL2PF02` proof matching `desc.log_rows + 1`.
+/// 4. Plonky3 `verify_with_preprocessed` passes against the pinned `PreprocessedVerifierKey`
+///    AND the domain-context-bound public values `[pub_blocks..., compute_l2_domain_context(chain_id, contract_address)]`.
+pub fn verify_fip114_l2_cold_v2(
+    verifier_id: &[u8; 32],
+    proof_bytes: &[u8],
+    public_inputs: &[u8],
+    expected_chain_id: u64,
+    expected_contract_address: &[u8; 32],
+) -> Result<u16, String> {
+    let (desc_slice, desc, chain_id, contract_address, pvs) =
+        decode_l2_statement_envelope_v2(public_inputs)?;
+    if chain_id != expected_chain_id {
+        return Err(format!(
+            "FTL2ST02 chain_id {chain_id} != expected {expected_chain_id}"
+        ));
+    }
+    if &contract_address != expected_contract_address {
+        return Err("FTL2ST02 contract_address does not match calling contract".into());
+    }
+    if l2_descriptor_verifier_id(desc_slice) != *verifier_id {
+        return Err("FTL2ST02 descriptor hash does not match verifier_id".into());
+    }
+    let proof = decode_l2_proof_v2(proof_bytes)?;
+    let (cached, was_hit) = match lookup_l2_vk(verifier_id) {
+        Some(hit) => (hit, true),
+        None => (build_l2_vk(&desc), false),
+    };
+    if proof.degree_bits != cached.vk.degree_bits {
+        return Err(format!(
+            "FTL2PF02 degree_bits {} != descriptor expected {}",
+            proof.degree_bits, cached.vk.degree_bits
+        ));
+    }
+    let air = Fip114L2Air::verifier_v2(cached.log_rows, cached.num_public_blocks);
+    verify_with_preprocessed(l2_verifier_cfg(), &air, &proof, &pvs, Some(&cached.vk))
+        .map_err(|e| format!("FIP-114 L2 v2 STARK verify failed: {e:?}"))?;
+    if !was_hit {
+        insert_l2_vk(*verifier_id, cached);
+    }
+    Ok(desc.proof_weight)
+}
+
 /// Canonical `FIP-103` Mode B0 zero-note authenticated `caller_tag` circuit name.
 pub const CALLER_TAG_AUTH_PROGRAM_NAME: &str = "fort:fip103:mode-b0:caller-tag:v1";
 
@@ -2145,14 +2386,43 @@ pub fn verify_koala_caller_tag_auth(
     Ok(())
 }
 
-/// Extracts `proof_weight` from an `FTL2ST01` statement envelope BEFORE verification
+/// Extracts `proof_weight` from an `FTL2ST01` or `FTL2ST02` statement envelope BEFORE verification
 /// so `fort-vm` can meter deterministic proof-weight fuel upfront (`FIP-114` L2 / `FIP-100`).
 pub fn peek_l2_proof_weight(public_inputs: &[u8]) -> Option<u16> {
-    if public_inputs.len() < 8 + L2_DESCRIPTOR_BYTES || !public_inputs.starts_with(L2_STMT_MAGIC) {
-        return None;
+    if public_inputs.starts_with(L2_STMT_MAGIC) {
+        if public_inputs.len() < 8 + L2_DESCRIPTOR_BYTES {
+            return None;
+        }
+        let desc_slice = &public_inputs[8..8 + L2_DESCRIPTOR_BYTES];
+        return decode_l2_descriptor(desc_slice).ok().map(|d| d.proof_weight);
     }
-    let desc_slice = &public_inputs[8..8 + L2_DESCRIPTOR_BYTES];
-    decode_l2_descriptor(desc_slice).ok().map(|d| d.proof_weight)
+    if public_inputs.starts_with(L2_STMT_MAGIC_V2) {
+        let off = 8 + 8 + 32;
+        if public_inputs.len() < off + L2_DESCRIPTOR_BYTES {
+            return None;
+        }
+        let desc_slice = &public_inputs[off..off + L2_DESCRIPTOR_BYTES];
+        return decode_l2_descriptor(desc_slice).ok().map(|d| d.proof_weight);
+    }
+    None
+}
+
+/// Convenience helper: compiles `program`, proves `(witness, pub_blocks)` under `FTL2ST02`/`FTL2PF02`
+/// bound to `(chain_id, contract_address)` (`ZK-010`).
+pub fn prove_fip114_l2_v2(
+    program: &Fip114Program,
+    witness: &Fip114L2Witness,
+    pub_blocks: &[KoalaDigest],
+    chain_id: u64,
+    contract_address: &[u8; 32],
+    mut zk_seed: [u8; 32],
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]), String> {
+    let seed = zeroize::Zeroizing::new(zk_seed);
+    zk_seed.zeroize();
+    let compiled = compile_l2_program(program)?;
+    let proof = compiled.prove_v2(witness, pub_blocks, chain_id, contract_address, *seed)?;
+    let stmt = compiled.statement_envelope_v2(chain_id, contract_address, pub_blocks)?;
+    Ok((proof, stmt, compiled.descriptor_bytes, compiled.verifier_id))
 }
 
 /// Convenience helper: compiles `program`, proves `(witness, pub_blocks)`, and returns
@@ -2631,6 +2901,93 @@ mod tests {
         assert!(
             dup_mp.validate().is_err(),
             "duplicate MerklePath path_idx 0 MUST be rejected"
+        );
+
+        // `[ZK-009]`: AssertNeq comparing Val against Const(>= 2^26) MUST be rejected!
+        let zk009_tautology = Fip114Program {
+            name: "zk009_val_neq_const".into(),
+            log_rows: 8,
+            num_public_blocks: 1,
+            num_witness_digests: 0,
+            num_merkle_paths: 0,
+            ops: vec![Fip114Op::AssertNeq {
+                lhs: DigestSrc::Val(0),
+                rhs: DigestSrc::Const(100_000_000),
+            }],
+        };
+        assert!(
+            zk009_tautology
+                .validate()
+                .unwrap_err()
+                .contains("ZK-009"),
+            "ZK-009: Val != Const(100_000_000) tautology must be rejected by Fip114Program::validate"
+        );
+        // Literals < 2^26 remain valid!
+        let zk009_small = Fip114Program {
+            name: "zk009_val_neq_small".into(),
+            log_rows: 8,
+            num_public_blocks: 1,
+            num_witness_digests: 0,
+            num_merkle_paths: 0,
+            ops: vec![Fip114Op::AssertNeq {
+                lhs: DigestSrc::Val(0),
+                rhs: DigestSrc::Const((1u32 << 26) - 1),
+            }],
+        };
+        assert!(zk009_small.validate().is_ok());
+    }
+
+    #[test]
+    fn zk010_ftl2st02_binds_chain_id_and_contract_address_without_manual_this_address() {
+        // Minimal circuit with ZERO explicit `this.address` or `chain_id` constraints:
+        // FTL2ST02 + FTL2PF02 MUST still reject cross-instance and cross-chain replay!
+        let prog = Fip114Program {
+            name: "minimal_no_addr".into(),
+            log_rows: 8,
+            num_public_blocks: 1,
+            num_witness_digests: 0,
+            num_merkle_paths: 0,
+            ops: vec![Fip114Op::Poseidon2Sponge {
+                dom: DOM_SPEND_PK,
+                inputs: vec![DigestSrc::Reg(0)],
+                out_reg: None,
+                bind_pub: Some(0),
+                bind_pub_if_active: None,
+            }],
+        };
+        let sk = sample_digest(77);
+        let pk = p2_sponge(DOM_SPEND_PK, &[sk]);
+        let mut w = Fip114L2Witness::default();
+        w.init_regs[0] = sk;
+
+        let contract_a = [0xAAu8; 32];
+        let contract_b = [0xBBu8; 32];
+        let (proof, stmt_a, _desc, vid) =
+            prove_fip114_l2_v2(&prog, &w, &[pk], 4314, &contract_a, [0x42u8; 32]).unwrap();
+        assert_eq!(peek_l2_proof_weight(&stmt_a), Some(1));
+        assert_eq!(
+            verify_fip114_l2_cold_v2(&vid, &proof, &stmt_a, 4314, &contract_a).unwrap(),
+            1
+        );
+
+        // 1. Replaying proof on Instance B with original stmt_a fails contract_address check.
+        assert!(verify_fip114_l2_cold_v2(&vid, &proof, &stmt_a, 4314, &contract_b).is_err());
+
+        // 2. Re-wrapping proof in a forged FTL2ST02 envelope claiming contract_b STILL fails
+        //    cryptographically because domain_context is in the Fiat-Shamir public values!
+        let compiled = compile_l2_program(&prog).unwrap();
+        let forged_stmt_b = compiled
+            .statement_envelope_v2(4314, &contract_b, &[pk])
+            .unwrap();
+        assert!(verify_fip114_l2_cold_v2(&vid, &proof, &forged_stmt_b, 4314, &contract_b).is_err());
+
+        // 3. Cross-chain replay (4314 -> 4134) with forged envelope ALSO fails cryptographically!
+        let forged_stmt_mainnet = compiled
+            .statement_envelope_v2(4134, &contract_a, &[pk])
+            .unwrap();
+        assert!(
+            verify_fip114_l2_cold_v2(&vid, &proof, &forged_stmt_mainnet, 4134, &contract_a)
+                .is_err()
         );
     }
 }

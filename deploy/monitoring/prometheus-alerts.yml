@@ -1,4 +1,4 @@
-# Fortitude v0.6.0 BFT Validator & Multi-Day Soak Alerting Rules
+# Fortitude v0.8.7 BFT Validator & Multi-Day Soak Alerting Rules
 # Matches metrics exported by crates/fort-node/src/metrics.rs on --metrics-bind.
 
 groups:

@@ -165,6 +165,11 @@ export async function lookupCallerTagByDisplayAddr(
 // Exact FIP-4 Write Calldata Builders (Matches FortitudeGrantsDAO.for)
 // ============================================================================
 
+/**
+ * `[DAO-009]` Always encodes `bytes32(0)` for `fortDisplayAddr` during registration.
+ * Linking a `fort1...` display address requires a separate ML-DSA-65 Proof-of-Possession
+ * call to `linkDisplayAddress(bytes32,bytes,bytes)`.
+ */
 export function encodeRegisterParticipantCalldata(args: {
   handle: string;
   profileUri: string;
@@ -172,19 +177,79 @@ export function encodeRegisterParticipantCalldata(args: {
   forts2Address: string;
 }): string {
   const parsed = parseAndValidateForts2(args.forts2Address);
-  const displayBytes = args.fort1DisplayAddress
-    ? decodeFortAddress(args.fort1DisplayAddress)
-    : new Uint8Array(32);
+  const zeroDisplay = new Uint8Array(32);
   const payload = concatBytes(
     fip4Selector("registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)"),
     encodeString(args.handle.trim()),
     encodeString(args.profileUri.trim()),
-    displayBytes,
+    zeroDisplay,
     parsed.spendPk,
     encodeBytes(parsed.viewingEk),
     parsed.checksum
   );
   return bytesToHex(payload, true);
+}
+
+export function encodeLinkDisplayAddressCalldata(args: {
+  fort1DisplayAddress: string;
+  mlDsaPkHex: string;
+  mlDsaSigHex: string;
+}): string {
+  const displayBytes = decodeFortAddress(args.fort1DisplayAddress);
+  const pkBytes = hexToBytes(args.mlDsaPkHex);
+  const sigBytes = hexToBytes(args.mlDsaSigHex);
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("linkDisplayAddress(bytes32,bytes,bytes)"),
+      displayBytes,
+      encodeBytes(pkBytes),
+      encodeBytes(sigBytes)
+    ),
+    true
+  );
+}
+
+export function encodeSyncDecayedReputationCalldata(accountTagHex: string): string {
+  return bytesToHex(
+    concatBytes(fip4Selector("syncDecayedReputation(tag32)"), encodeBytes32(accountTagHex)),
+    true
+  );
+}
+
+export function encodeRenounceGrantAuthorityCalldata(): string {
+  return bytesToHex(fip4Selector("renounceGrantAuthority()"), true);
+}
+
+export function encodeExecuteGovernanceParamsCalldata(): string {
+  return bytesToHex(fip4Selector("executeGovernanceParams()"), true);
+}
+
+export function encodeVoteRevokeGrantCalldata(proposalId: number, fraudSlash: boolean): string {
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("voteRevokeGrant(u64,bool)"),
+      encodeU64Le(proposalId),
+      encodeBool(fraudSlash)
+    ),
+    true
+  );
+}
+
+export function encodeBridgePool4ToL1Calldata(
+  targetContract: string,
+  sponsorIdHex: string
+): string {
+  const targetBytes = targetContract.trim().toLowerCase().startsWith("fort1")
+    ? decodeFortAddress(targetContract)
+    : encodeBytes32(targetContract);
+  return bytesToHex(
+    concatBytes(
+      fip4Selector("bridgePool4ToL1(bytes32,bytes32)"),
+      targetBytes,
+      encodeBytes32(sponsorIdHex)
+    ),
+    true
+  );
 }
 
 export function encodeUpdateReceivingAddressCalldata(forts2Address: string): string {
@@ -254,6 +319,7 @@ export function encodeSimpleProposalActionCalldata(
     | "finalizeAndAward(u64)"
     | "authorityAwardGrant(u64)"
     | "approveMilestone(u64)"
+    | "challengeMilestone(u64)"
     | "claimGrantVested(u64)",
   proposalId: number
 ): string {
@@ -446,6 +512,7 @@ export async function fetchDaoSnapshot(
     const [
       authOut,
       bootOut,
+      sunsetOut,
       vpOut,
       tlOut,
       qOut,
@@ -456,6 +523,7 @@ export async function fetchDaoSnapshot(
     ] = await Promise.all([
       callContractView(chainId, daoContract, fip4Selector("grantAuthority()")),
       callContractView(chainId, daoContract, fip4Selector("bootstrapMode()")),
+      callContractView(chainId, daoContract, fip4Selector("bootstrapSunsetMs()")).catch(() => null),
       callContractView(chainId, daoContract, fip4Selector("votingPeriodMs()")),
       callContractView(chainId, daoContract, fip4Selector("timelockMs()")),
       callContractView(chainId, daoContract, fip4Selector("quorumBps()")),
@@ -467,6 +535,10 @@ export async function fetchDaoSnapshot(
 
     const grantAuthority = new Fip4Reader(authOut).readBytes32Hex();
     const bootstrapMode = new Fip4Reader(bootOut).readBool();
+    const bootstrapSunsetMs =
+      sunsetOut && sunsetOut.length >= 8
+        ? Number(new Fip4Reader(sunsetOut).readU64())
+        : undefined;
     const votingPeriodMs = Number(new Fip4Reader(vpOut).readU64());
     const timelockMs = Number(new Fip4Reader(tlOut).readU64());
     const quorumBps = new Fip4Reader(qOut).readU16();
@@ -496,143 +568,53 @@ export async function fetchDaoSnapshot(
       })
     );
 
-    // Fetch participants (up to 64)
+    // `[DAO-004]` Fetch participants with per-item error isolation so one failing record never aborts sync
     const partLimit = Math.min(participantCount, 64);
     const participants: ParticipantRecord[] = [];
     const handleByTag = new Map<string, string>();
     for (let i = 0; i < partLimit; i++) {
-      const tagOut = await callContractView(
-        chainId,
-        daoContract,
-        concatBytes(fip4Selector("participantAt(u64)"), encodeU64Le(i))
-      );
-      const tag = new Fip4Reader(tagOut).readBytes32Hex();
-      const infoOut = await callContractView(
-        chainId,
-        daoContract,
-        concatBytes(fip4Selector("getParticipant(tag32)"), encodeBytes32(tag))
-      );
-      const r = new Fip4Reader(infoOut);
-      const rec: ParticipantRecord = {
-        callerTag: tag,
-        registered: r.readBool(),
-        handle: r.readString(),
-        profileUri: r.readString(),
-        spendPk: r.readBytes32Hex(),
-        registeredAt: Number(r.readU64()),
-        validatorBps: r.readU16(),
-        storageUnits: Number(r.readU64()),
-        granteeBps: r.readU16(),
-        reviewerBps: r.readU16(),
-        votingPower: r.readU128(),
-        fraudSlashed: r.readBool(),
-      };
-      participants.push(rec);
-      handleByTag.set(tag.toLowerCase(), rec.handle);
-    }
-
-    // Fetch proposals (latest 50)
-    const proposals: GrantProposal[] = [];
-    const sponsoredContracts: SponsoredContractEntry[] = [];
-    const seenSponsored = new Set<string>();
-    const startPid = Math.max(1, proposalCount - 49);
-    for (let pid = proposalCount; pid >= startPid; pid--) {
-      const [pOut, vOut, vtOut] = await Promise.all([
-        callContractView(
+      try {
+        const tagOut = await callContractView(
           chainId,
           daoContract,
-          concatBytes(fip4Selector("getProposal(u64)"), encodeU64Le(pid))
-        ),
-        callContractView(
-          chainId,
-          daoContract,
-          concatBytes(fip4Selector("getProposalVesting(u64)"), encodeU64Le(pid))
-        ),
-        callContractView(
-          chainId,
-          daoContract,
-          concatBytes(fip4Selector("getProposalVotes(u64)"), encodeU64Le(pid))
-        ),
-      ]);
-      const pr = new Fip4Reader(pOut);
-      const vr = new Fip4Reader(vOut);
-      const vtr = new Fip4Reader(vtOut);
-
-      const poolId = pr.readU8() as PoolId;
-      const status = pr.readU8();
-      const applicant = pr.readBytes32Hex();
-      const recipient = pr.readBytes32Hex();
-      const title = pr.readString();
-      const specUri = pr.readString();
-      const specHash = pr.readBytes32Hex();
-      const requestedAmount = pr.readU128();
-      const claimedAmount = pr.readU128();
-
-      const prop: GrantProposal = {
-        id: pid,
-        poolId,
-        status,
-        applicant,
-        recipient,
-        applicantHandle: handleByTag.get(applicant.toLowerCase()),
-        title,
-        specUri,
-        specHash,
-        requestedAmount,
-        claimedAmount,
-        upfrontBps: vr.readU16(),
-        cliffDurationMs: Number(vr.readU64()),
-        vestingDurationMs: Number(vr.readU64()),
-        milestoneCount: vr.readU8(),
-        approvedMilestones: vr.readU8(),
-        createdAt: Number(vr.readU64()),
-        votingEndsAt: Number(vr.readU64()),
-        timelockEta: Number(vr.readU64()),
-        vestingStartAt: Number(vr.readU64()),
-        claimableNow: vr.readU128(),
-        yesWeight: vtr.readU128(),
-        noWeight: vtr.readU128(),
-        abstainWeight: vtr.readU128(),
-        vetoWeight: vtr.readU128(),
-        voterCount: vtr.readU32(),
-      };
-
-      if (poolId === 4) {
-        const spOut = await callContractView(
-          chainId,
-          daoContract,
-          concatBytes(fip4Selector("getProposalSponsorship(u64)"), encodeU64Le(pid))
+          concatBytes(fip4Selector("participantAt(u64)"), encodeU64Le(i))
         );
-        const sr = new Fip4Reader(spOut);
-        const scHex = sr.readBytes32Hex();
-        prop.sponsoredContract = encodeFortAddress(hexToBytes(scHex));
-        prop.maxFeePerTx = sr.readU128();
-        prop.maxSpendPerEpoch = sr.readU128();
-
-        if (!/^0x0+$/.test(scHex) && !seenSponsored.has(scHex)) {
-          seenSponsored.add(scHex);
-          const scOut = await callContractView(
-            chainId,
-            daoContract,
-            concatBytes(fip4Selector("getSponsoredContract(bytes32)"), hexToBytes(scHex))
-          );
-          const scr = new Fip4Reader(scOut);
-          sponsoredContracts.push({
-            targetContract: prop.sponsoredContract,
-            active: scr.readBool(),
-            proposalId: Number(scr.readU64()),
-            projectTitle: title,
-            approvedAllocation: scr.readU128(),
-            spentAmount: scr.readU128(),
-            maxFeePerTx: scr.readU128(),
-            maxSpendPerEpoch: scr.readU128(),
-            expiresAt: Number(scr.readU64()),
-          });
-        }
+        const tag = new Fip4Reader(tagOut).readBytes32Hex();
+        const infoOut = await callContractView(
+          chainId,
+          daoContract,
+          concatBytes(fip4Selector("getParticipant(tag32)"), encodeBytes32(tag))
+        );
+        const r = new Fip4Reader(infoOut);
+        const rec: ParticipantRecord = {
+          callerTag: tag,
+          registered: r.readBool(),
+          handle: r.readString(),
+          profileUri: r.readString(),
+          spendPk: r.readBytes32Hex(),
+          registeredAt: Number(r.readU64()),
+          validatorBps: r.readU16(),
+          storageUnits: Number(r.readU64()),
+          granteeBps: r.readU16(),
+          reviewerBps: r.readU16(),
+          votingPower: r.readU128(),
+          fraudSlashed: r.readBool(),
+        };
+        participants.push(rec);
+        handleByTag.set(tag.toLowerCase(), rec.handle);
+      } catch {
+        // Isolate individual participant RPC failures
       }
-
-      proposals.push(prop);
     }
+
+    // `[DAO-004]` Fetch latest 50 proposals with per-proposal error isolation; older pages load via fetchProposalsPage()
+    const { proposals, sponsoredContracts } = await fetchProposalsRange(
+      chainId,
+      daoContract,
+      Math.max(1, proposalCount - 49),
+      proposalCount,
+      handleByTag
+    );
 
     return {
       isLive: true,
@@ -647,11 +629,14 @@ export async function fetchDaoSnapshot(
       daoContract,
       grantAuthority,
       bootstrapMode,
+      bootstrapSunsetMs,
       votingPeriodMs,
       timelockMs,
       quorumBps,
       approvalBps,
       totalActiveVotingPower,
+      totalProposalCount: proposalCount,
+      totalParticipantCount: participantCount,
       pools,
       participants,
       proposals,
@@ -713,6 +698,8 @@ export function buildEmptySnapshot(
     quorumBps: 0,
     approvalBps: 0,
     totalActiveVotingPower: 0n,
+    totalProposalCount: 0,
+    totalParticipantCount: 0,
     pools: {
       1: emptyPool(1),
       2: emptyPool(2),
@@ -724,4 +711,131 @@ export function buildEmptySnapshot(
     sponsoredContracts: [],
     supplySnapshot,
   };
+}
+
+/**
+ * `[DAO-004]` Fetches an inclusive descending range `[startPid..=endPid]` of proposals with
+ * per-proposal error isolation so a single malformed or slow proposal cannot blank the directory.
+ */
+export async function fetchProposalsRange(
+  chainId: NetworkId,
+  daoContract: string,
+  startPid: number,
+  endPid: number,
+  handleByTag?: Map<string, string>
+): Promise<{ proposals: GrantProposal[]; sponsoredContracts: SponsoredContractEntry[] }> {
+  const proposals: GrantProposal[] = [];
+  const sponsoredContracts: SponsoredContractEntry[] = [];
+  const seenSponsored = new Set<string>();
+  if (!daoContract || endPid < 1 || startPid > endPid) {
+    return { proposals, sponsoredContracts };
+  }
+  const lo = Math.max(1, startPid);
+  for (let pid = endPid; pid >= lo; pid--) {
+    try {
+      const [pOut, vOut, vtOut] = await Promise.all([
+        callContractView(
+          chainId,
+          daoContract,
+          concatBytes(fip4Selector("getProposal(u64)"), encodeU64Le(pid))
+        ),
+        callContractView(
+          chainId,
+          daoContract,
+          concatBytes(fip4Selector("getProposalVesting(u64)"), encodeU64Le(pid))
+        ),
+        callContractView(
+          chainId,
+          daoContract,
+          concatBytes(fip4Selector("getProposalVotes(u64)"), encodeU64Le(pid))
+        ),
+      ]);
+      const pr = new Fip4Reader(pOut);
+      const vr = new Fip4Reader(vOut);
+      const vtr = new Fip4Reader(vtOut);
+
+      const poolId = pr.readU8() as PoolId;
+      const status = pr.readU8();
+      if (poolId < 1 || poolId > 4 || status === 0) continue;
+      const applicant = pr.readBytes32Hex();
+      const recipient = pr.readBytes32Hex();
+      const title = pr.readString();
+      const specUri = pr.readString();
+      const specHash = pr.readBytes32Hex();
+      const requestedAmount = pr.readU128();
+      const claimedAmount = pr.readU128();
+
+      const prop: GrantProposal = {
+        id: pid,
+        poolId,
+        status,
+        applicant,
+        recipient,
+        applicantHandle: handleByTag?.get(applicant.toLowerCase()),
+        title,
+        specUri,
+        specHash,
+        requestedAmount,
+        claimedAmount,
+        upfrontBps: vr.readU16(),
+        cliffDurationMs: Number(vr.readU64()),
+        vestingDurationMs: Number(vr.readU64()),
+        milestoneCount: vr.readU8(),
+        approvedMilestones: vr.readU8(),
+        createdAt: Number(vr.readU64()),
+        votingEndsAt: Number(vr.readU64()),
+        timelockEta: Number(vr.readU64()),
+        vestingStartAt: Number(vr.readU64()),
+        claimableNow: vr.readU128(),
+        yesWeight: vtr.readU128(),
+        noWeight: vtr.readU128(),
+        abstainWeight: vtr.readU128(),
+        vetoWeight: vtr.readU128(),
+        voterCount: vtr.readU32(),
+      };
+
+      if (poolId === 4) {
+        try {
+          const spOut = await callContractView(
+            chainId,
+            daoContract,
+            concatBytes(fip4Selector("getProposalSponsorship(u64)"), encodeU64Le(pid))
+          );
+          const sr = new Fip4Reader(spOut);
+          const scHex = sr.readBytes32Hex();
+          prop.sponsoredContract = encodeFortAddress(hexToBytes(scHex));
+          prop.maxFeePerTx = sr.readU128();
+          prop.maxSpendPerEpoch = sr.readU128();
+
+          if (!/^0x0+$/.test(scHex) && !seenSponsored.has(scHex)) {
+            seenSponsored.add(scHex);
+            const scOut = await callContractView(
+              chainId,
+              daoContract,
+              concatBytes(fip4Selector("getSponsoredContract(bytes32)"), hexToBytes(scHex))
+            );
+            const scr = new Fip4Reader(scOut);
+            sponsoredContracts.push({
+              targetContract: prop.sponsoredContract,
+              active: scr.readBool(),
+              proposalId: Number(scr.readU64()),
+              projectTitle: title,
+              approvedAllocation: scr.readU128(),
+              spentAmount: scr.readU128(),
+              maxFeePerTx: scr.readU128(),
+              maxSpendPerEpoch: scr.readU128(),
+              expiresAt: Number(scr.readU64()),
+            });
+          }
+        } catch {
+          // Keep core proposal visible even if Pool 4 auxiliary view fails
+        }
+      }
+
+      proposals.push(prop);
+    } catch {
+      // Isolate individual proposal RPC failures
+    }
+  }
+  return { proposals, sponsoredContracts };
 }

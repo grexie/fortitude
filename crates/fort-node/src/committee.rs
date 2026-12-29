@@ -81,6 +81,49 @@ pub fn has_weighted_supermajority(signed_weight: u128, total_weight: u128) -> bo
     signed_weight.saturating_mul(3) > total_weight.saturating_mul(2)
 }
 
+/// Exact integer `> 1/3` weighted `f + 1` threshold check (`signed_weight * 3 > total_weight`)
+/// for weighted BFT round catch-up (`CONSENSUS-001`).
+#[inline]
+pub fn has_weighted_one_third_plus_one(signed_weight: u128, total_weight: u128) -> bool {
+    if total_weight == 0 {
+        return false;
+    }
+    signed_weight.saturating_mul(3) > total_weight
+}
+
+impl SelectedCommittee {
+    /// Converts to durable `fort_state::PersistedCommitteeSnapshot` for `ChainMetaExt` persistence
+    /// across epochs, restarts, and snapshots (`CONSENSUS-001`, `CONSENSUS-009`).
+    pub fn to_persisted_snapshot(&self) -> fort_state::PersistedCommitteeSnapshot {
+        fort_state::PersistedCommitteeSnapshot {
+            epoch: self.epoch,
+            total_weight: self.total_weight.min(u64::MAX as u128) as u64,
+            frozen_fallback: self.frozen_fallback,
+            seats: self
+                .seats
+                .iter()
+                .map(|s| fort_state::PersistedCommitteeSeat {
+                    validator: s.validator,
+                    operator_id: Address(s.operator_id),
+                    weight: s.weight,
+                })
+                .collect(),
+        }
+    }
+
+    /// Reconstructs `Vec<WeightedSeat>` from a persisted `ChainMetaExt` snapshot.
+    pub fn seats_from_persisted(snap: &fort_state::PersistedCommitteeSnapshot) -> Vec<WeightedSeat> {
+        snap.seats
+            .iter()
+            .map(|s| WeightedSeat {
+                validator: s.validator,
+                operator_id: s.operator_id.0,
+                weight: s.weight,
+            })
+            .collect()
+    }
+}
+
 /// Deterministic weighted round-robin proposer selection proportional to `seat.weight`.
 /// Seats are canonically sorted by `validator` address; selects the seat containing slot
 /// `(height * 31 + round as u64) % total_weight` (using `u128` modular arithmetic).
@@ -121,79 +164,166 @@ pub fn weighted_deterministic_proposer(
     sorted.last().map(|s| s.validator)
 }
 
-/// Applies the `FIP-109` exact closed-form `O(M log M)` water-filling 10% single-operator weight cap
-/// across `seats` in exact integer arithmetic.
+/// Applies the `FIP-109` exact water-filling + fixed-point 10% single-operator weight cap
+/// across `seats` in exact integer arithmetic (`CONSENSUS-001`, `CONSENSUS-009`).
 ///
-/// Guarantees that for ANY sector disparity (even `1,000,000 : 1`) when `>= 10` distinct operators
-/// are present in `seats`, every operator's combined weight satisfies `op_weight * 10 <= total_weight`
-/// (at most 10%) with zero iterative convergence failure, while every active seat retains weight `>= 1`.
+/// Guarantees that for ANY sector disparity (even `1,000,000 : 1` or multi-seat skew) when
+/// `>= 10` distinct operators are present in `seats`, EVERY operator's combined post-cap weight
+/// strictly satisfies `op_weight * 10 <= total_weight` (<= 10%), while every active seat retains
+/// weight `>= 1`.
 fn apply_ten_percent_operator_cap(seats: &mut [WeightedSeat]) {
-    let mut op_totals_map: BTreeMap<[u8; 32], u128> = BTreeMap::new();
-    for s in seats.iter_mut() {
-        s.weight = s.weight.saturating_mul(1_000).max(1);
-        *op_totals_map.entry(s.operator_id).or_insert(0) += u128::from(s.weight);
+    if seats.is_empty() {
+        return;
     }
-    let m = op_totals_map.len();
+    // `CONSENSUS-001` / `CONSENSUS-009`: Perform scaling + water-filling in exact `u128` fixed-point
+    // (`SCALE = 1_000_000`) BEFORE downscaling into `u64` so a `u64::MAX` outlier NEVER collapses
+    // `scale` to `1` and breaks multi-seat headroom or the `<= 10%` single-operator cap!
+    const FIXED_SCALE: u128 = 1_000_000;
+    let mut work_w: Vec<u128> = seats
+        .iter()
+        .map(|s| u128::from(s.weight).saturating_mul(FIXED_SCALE).max(1))
+        .collect();
+    let distinct_ops: std::collections::BTreeSet<[u8; 32]> =
+        seats.iter().map(|s| s.operator_id).collect();
+    let m = distinct_ops.len();
     if m < MIN_OPERATORS_FOR_WEIGHTED_CAP {
+        // Still normalize safely into `u64` headroom (`sum <= u64::MAX`).
+        let max_w = work_w.iter().copied().max().unwrap_or(1);
+        let safe_max_seat = (u64::MAX as u128) / (seats.len().max(1) as u128).saturating_mul(16);
+        let div = if max_w > safe_max_seat {
+            max_w.div_ceil(safe_max_seat.max(1))
+        } else {
+            1
+        };
+        for (s, w) in seats.iter_mut().zip(work_w.into_iter()) {
+            s.weight = (w / div).max(1).min(u64::MAX as u128) as u64;
+        }
         return;
     }
 
-    // Sort operators ascending by raw weight so we find the exact water-filling threshold `cap`
-    // in a single O(M) scan: if top `k` operators are capped at `C` and bottom `m - k` stay uncapped
-    // with sum `U`, then `C <= (U + k * C) / 10` <=> `(10 - k) * C <= U` <=> `C = floor(U / (10 - k))`.
-    // Since `m >= 10`, at most `k <= 9` operators can strictly exceed 10% (if `k == 9`, all 9 cap to
-    // `U`, making every operator equal to `U`, i.e., `1/10` each!).
-    let mut ops_sorted: Vec<([u8; 32], u128)> = op_totals_map.into_iter().collect();
-    ops_sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut prefix_sum: u128 = 0;
-    let mut cap_threshold: Option<u128> = None;
-    let total_raw: u128 = ops_sorted.iter().map(|(_, w)| *w).sum();
-    let max_raw = ops_sorted.last().map(|(_, w)| *w).unwrap_or(0);
-    if max_raw.saturating_mul(COMMITTEE_BPS_DENOM)
-        <= total_raw.saturating_mul(MAX_OPERATOR_WEIGHT_BPS)
-    {
-        return;
-    }
-
-    for uncapped_count in 1..=m {
-        prefix_sum = prefix_sum.saturating_add(ops_sorted[uncapped_count - 1].1);
-        let capped_count = m - uncapped_count;
-        if capped_count == 0 {
+    // Iterate exact `u128` water-filling until EVERY operator satisfies `op_weight * 10 <= total_weight`.
+    for _iter in 0..32 {
+        let mut cur_ops: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+        let mut total_w: u128 = 0;
+        for (s, &w) in seats.iter().zip(work_w.iter()) {
+            *cur_ops.entry(s.operator_id).or_insert(0) += w;
+            total_w = total_w.saturating_add(w);
+        }
+        let max_w = cur_ops.values().copied().max().unwrap_or(0);
+        if max_w.saturating_mul(COMMITTEE_BPS_DENOM)
+            <= total_w.saturating_mul(MAX_OPERATOR_WEIGHT_BPS)
+        {
             break;
         }
-        // Only valid when capped_count < 10 (10 - capped_count >= 1).
-        if capped_count >= 10 {
-            continue;
+
+        let mut ops_sorted: Vec<([u8; 32], u128)> = cur_ops.into_iter().collect();
+        ops_sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut prefix_sum: u128 = 0;
+        let mut cap_threshold: Option<u128> = None;
+        for uncapped_count in 1..=m {
+            prefix_sum = prefix_sum.saturating_add(ops_sorted[uncapped_count - 1].1);
+            let capped_count = m - uncapped_count;
+            if capped_count == 0 {
+                break;
+            }
+            if capped_count >= 10 {
+                continue;
+            }
+            let denom = (10 - capped_count) as u128;
+            let cand_cap = (prefix_sum / denom).max(1);
+            let highest_uncapped = ops_sorted[uncapped_count - 1].1;
+            let lowest_capped = ops_sorted[uncapped_count].1;
+            if highest_uncapped <= cand_cap && cand_cap <= lowest_capped {
+                cap_threshold = Some(cand_cap);
+                break;
+            }
         }
-        let denom = (10 - capped_count) as u128;
-        let cand_cap = (prefix_sum / denom).max(1);
-        let highest_uncapped = ops_sorted[uncapped_count - 1].1;
-        let lowest_capped = ops_sorted[uncapped_count].1;
-        if highest_uncapped <= cand_cap && cand_cap <= lowest_capped {
-            cap_threshold = Some(cand_cap);
-            break;
+        let final_cap = cap_threshold.unwrap_or_else(|| ops_sorted[0].1.max(1));
+
+        for (op_id, op_sum) in ops_sorted {
+            if op_sum <= final_cap {
+                continue;
+            }
+            let op_seat_indices: Vec<usize> = seats
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| if s.operator_id == op_id { Some(i) } else { None })
+                .collect();
+            let seat_count = op_seat_indices.len() as u128;
+            let target_sum = final_cap.max(seat_count);
+            let mut allocated = 0u128;
+            for (k, &idx) in op_seat_indices.iter().enumerate() {
+                let remaining_seats = (op_seat_indices.len() - k - 1) as u128;
+                let max_for_this = target_sum
+                    .saturating_sub(allocated)
+                    .saturating_sub(remaining_seats)
+                    .max(1);
+                let old_w = work_w[idx];
+                // Overflow-safe exact proportional division using checked_mul fallback
+                let prop = old_w
+                    .checked_mul(target_sum)
+                    .map(|num| num / op_sum)
+                    .unwrap_or_else(|| {
+                        let q = old_w / op_sum;
+                        let r = old_w % op_sum;
+                        q.saturating_mul(target_sum)
+                            .saturating_add(r.saturating_mul(target_sum) / op_sum)
+                    })
+                    .max(1);
+                let new_w = prop.min(max_for_this).max(1);
+                work_w[idx] = new_w;
+                allocated = allocated.saturating_add(new_w);
+            }
         }
     }
 
-    // Fallback when >= 10 operators exceed equal-weight threshold: clamp all operators to equal share.
-    let final_cap = cap_threshold.unwrap_or_else(|| ops_sorted[0].1.max(1));
+    // Downscale post-cap `u128` weights uniformly ONLY if needed to fit safely inside `u64`
+    // (preserving `total_weight <= u64::MAX` in `PersistedCommitteeSnapshot` with wide headroom).
+    let max_post = work_w.iter().copied().max().unwrap_or(1);
+    let safe_max_seat = (u64::MAX as u128) / (seats.len().max(1) as u128).saturating_mul(16);
+    let div = if max_post > safe_max_seat {
+        max_post.div_ceil(safe_max_seat.max(1))
+    } else {
+        1
+    };
+    for (s, w) in seats.iter_mut().zip(work_w.into_iter()) {
+        s.weight = (w / div).max(1).min(u64::MAX as u128) as u64;
+    }
 
-    for (op_id, op_sum) in ops_sorted {
-        if op_sum <= final_cap {
-            continue;
+    // Final exact integer trim pass in `u64`: if rounding left any operator 1..N units above
+    // `floor(total / 10)`, shave excess down to strict `op_weight * 10 <= total_weight`.
+    for _ in 0..64 {
+        let mut cur_ops: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+        let mut total_w: u128 = 0;
+        for (i, s) in seats.iter().enumerate() {
+            cur_ops.entry(s.operator_id).or_default().push(i);
+            total_w = total_w.saturating_add(u128::from(s.weight));
         }
-        let op_seat_indices: Vec<usize> = seats
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| if s.operator_id == op_id { Some(i) } else { None })
-            .collect();
-        let seat_count = op_seat_indices.len() as u128;
-        let effective_cap = final_cap.max(seat_count);
-        for &idx in &op_seat_indices {
-            let old_w = u128::from(seats[idx].weight);
-            let new_w = ((old_w.saturating_mul(effective_cap)) / op_sum).max(1);
-            seats[idx].weight = new_w.min(u64::MAX as u128) as u64;
+        let max_allowed = total_w / 10;
+        let mut changed = false;
+        for idxs in cur_ops.values() {
+            let op_sum: u128 = idxs.iter().map(|&i| u128::from(seats[i].weight)).sum();
+            if op_sum.saturating_mul(10) > total_w {
+                let mut excess = op_sum.saturating_sub(max_allowed).max(1);
+                let mut sorted_idxs = idxs.clone();
+                sorted_idxs.sort_by(|&a, &b| seats[b].weight.cmp(&seats[a].weight));
+                for idx in sorted_idxs {
+                    if excess == 0 {
+                        break;
+                    }
+                    let reducible = u128::from(seats[idx].weight).saturating_sub(1);
+                    if reducible > 0 {
+                        let take = reducible.min(excess);
+                        seats[idx].weight -= take as u64;
+                        excess -= take;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 }

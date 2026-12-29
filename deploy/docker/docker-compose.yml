@@ -1,6 +1,21 @@
+# Fortitude v0.8.7 Validator + Isolated Public RPC Stack
+#
+# SECURITY (NETWORK-008):
+# - `fort-validator` loads ONLY `./validator.env` (chmod 0600, contains FORT_VALIDATOR_SEED_HEX).
+# - `fort-rpc` loads ONLY `./rpc.env` (NEVER validator.env or FORT_VALIDATOR_SEED_HEX!).
+# - Production operators MUST pin `FORT_IMAGE` to an immutable `@sha256:<digest>` from the signed release manifest.
+
 services:
   fort-validator:
-    image: ghcr.io/grexie/fortitude:v0.7.6
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.7}
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     stop_grace_period: 30s
     env_file:
@@ -18,25 +33,45 @@ services:
       - 0.0.0.0:9090
       - --p2p-bind
       - 0.0.0.0:9665
+      - --p2p-extra-peers
+      - fort-rpc:9666
+      - --p2p-allow-public-followers
+      - "false"
       - --metrics-bind
       - 0.0.0.0:9100
       - --serve-history
       - "true"
+      - --min-quorum
+      - "3"
     ports:
       - "9665:9665/tcp"
       - "127.0.0.1:9090:9090/tcp"
       - "127.0.0.1:9100:9100/tcp"
     volumes:
       - fort-validator-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/sync/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
   fort-rpc:
-    image: ghcr.io/grexie/fortitude:v0.7.6
+    image: ${FORT_IMAGE:-ghcr.io/grexie/fortitude:v0.8.7}
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     stop_grace_period: 30s
     depends_on:
       - fort-validator
     env_file:
-      - ./validator.env
+      - ./rpc.env
     environment:
       FORT_P2P_PEERS: "fort-validator:9665"
     command:
@@ -63,6 +98,12 @@ services:
       - "127.0.0.1:9101:9101/tcp"
     volumes:
       - fort-rpc-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8545/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
 volumes:
   fort-validator-data:

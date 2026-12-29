@@ -479,6 +479,80 @@ impl SupplySnapshot {
         Ok(())
     }
 
+    /// Chain-aware `FIP-104` + `SupplyStateExt` conservation check (`MONETARY-006`, `MONETARY-008`, `MONETARY-011`):
+    /// - Enforces all caps (`40M` vesting, `60M` rewards pool, `100M` lifetime ceiling).
+    /// - On Mainnet (`4134`): enforces `ext.testnet_genesis_liquid == 0`, strict
+    ///   `total_burns <= total_emitted`, and `total_contract_custody + ext.unspent_sponsor_budgets <= issued_net_of_burns`.
+    /// - On Testnet/Devnet (`4314`, etc.): tracks `available_supply = issued_net_of_burns + ext.testnet_genesis_liquid`
+    ///   and enforces `total_contract_custody + ext.unspent_sponsor_budgets <= available_supply`.
+    pub fn verify_invariants_for_chain_with_ext(
+        &self,
+        chain_id: u64,
+        ext: &fort_state::SupplyStateExt,
+    ) -> Result<()> {
+        let treasury_vested = self.treasury_vested_emitted()?;
+        ensure!(
+            self.genesis_initial_minted <= GENESIS_VESTING_CAP,
+            "genesis_initial_minted exceeds 40M FORT cap"
+        );
+        ensure!(
+            treasury_vested <= GENESIS_VESTING_CAP,
+            "treasury_vested_emitted exceeds 40M FORT cap"
+        );
+        ensure!(
+            self.grexie_treasury_emitted <= 10_000_000 * FORT,
+            "grexie_treasury_emitted exceeds 10M FORT cap"
+        );
+        ensure!(
+            self.ecosystem_grants_emitted <= 15_000_000 * FORT,
+            "ecosystem_grants_emitted exceeds 15M FORT cap"
+        );
+        ensure!(
+            self.community_adoption_emitted <= 5_000_000 * FORT,
+            "community_adoption_emitted exceeds 5M FORT cap"
+        );
+        ensure!(
+            self.security_research_emitted <= 5_000_000 * FORT,
+            "security_research_emitted exceeds 5M FORT cap"
+        );
+        ensure!(
+            self.sponsored_transactions_emitted <= 5_000_000 * FORT,
+            "sponsored_transactions_emitted exceeds 5M FORT cap"
+        );
+        let rewards_committed = self
+            .validator_rewards_emitted
+            .checked_add(self.validator_pending_liabilities)
+            .context("rewards commitment overflow")?;
+        ensure!(
+            rewards_committed <= REWARDS_POOL_CAP,
+            "validator rewards + pending liabilities exceed 60M FORT pool cap"
+        );
+        let expected_emitted = if self.genesis_initial_minted > 0 {
+            self.genesis_initial_minted
+                .checked_add(self.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        } else {
+            treasury_vested
+                .checked_add(self.validator_rewards_emitted)
+                .context("total_emitted overflow")?
+        };
+        ensure!(
+            self.total_emitted == expected_emitted,
+            "total_emitted != expected emitted supply"
+        );
+        let total_committed = self
+            .total_emitted
+            .checked_add(self.validator_pending_liabilities)
+            .context("total supply commitment overflow")?;
+        ensure!(
+            total_committed <= MAX_SUPPLY_CAP,
+            "total_emitted + pending_liabilities exceed 100M FORT lifetime cap"
+        );
+        fort_state::SupplyState::from(self.clone())
+            .verify_conservation_with_ext(chain_id, ext)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     /// Chain-aware `FIP-104` invariant verification:
     /// - On mainnet (`4134`), strictly enforces `total_base_fee_burned + total_contract_burned <= total_emitted`.
     /// - On testnets/devnets (where faucet notes may burn gas before vesting releases), enforces all caps
@@ -554,10 +628,10 @@ impl SupplySnapshot {
             self.issued_net_of_burns == expected_net,
             "issued_net_of_burns mismatch on testnet"
         );
-        ensure!(
-            self.total_contract_custody <= self.issued_net_of_burns,
-            "total_contract_custody exceeds issued_net_of_burns"
-        );
+        // Note: On testnets/devnets, `total_contract_custody + unspent_sponsor_budgets <=
+        // issued_net_of_burns + testnet_genesis_liquid` is strictly enforced via
+        // `verify_invariants_for_chain_with_ext` (while mainnet enforces `total_contract_custody
+        // <= issued_net_of_burns` unconditionally in `verify_invariants()` above).
         Ok(())
     }
 

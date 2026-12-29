@@ -40,8 +40,31 @@ export interface ProposalDiscussionSummary {
   my_reaction: -1 | 0 | 1;
 }
 
-const TOKEN_STORAGE_PREFIX = "fortitude_grants:discussion_token:v1:";
+const LEGACY_TOKEN_STORAGE_PREFIX = "fortitude_grants:discussion_token:v1:";
 const ANON_REPORTER_ID_KEY = "fortitude_grants:anon_reporter_id:v1";
+const COOKIE_AUTH_SENTINEL = "cookie";
+
+/**
+ * `[DAO-015]` Scrubs any legacy plaintext `gc_...` tokens left in `localStorage` from prior builds.
+ * Browser discussion sessions now live strictly in `HttpOnly; Secure; SameSite=Strict` cookies.
+ */
+function scrubLegacyLocalStorageTokens(): void {
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(LEGACY_TOKEN_STORAGE_PREFIX)) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) localStorage.removeItem(k);
+  } catch {}
+}
+
+scrubLegacyLocalStorageTokens();
+
+// In-memory hint that the current browser session already has a valid HttpOnly cookie for this address.
+const cookieAuthAddresses = new Set<string>();
 
 /**
  * Generates and persists a random anonymous browser reporter ID (`rep_<24 hex>`) so even
@@ -67,7 +90,7 @@ export function getOrCreateReporterId(): string {
 
 function reporterHeaders(token: string | null): Record<string, string> {
   const hdrs: Record<string, string> = {};
-  if (token) hdrs.authorization = `Bearer ${token}`;
+  if (token && token !== COOKIE_AUTH_SENTINEL) hdrs.authorization = `Bearer ${token}`;
   const rid = getOrCreateReporterId();
   if (rid) hdrs["x-reporter-id"] = rid;
   return hdrs;
@@ -75,50 +98,46 @@ function reporterHeaders(token: string | null): Record<string, string> {
 
 export function getSavedDiscussionToken(address: string | undefined | null): string | null {
   if (!address) return null;
-  try {
-    const raw = localStorage.getItem(`${TOKEN_STORAGE_PREFIX}${address.toLowerCase()}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { token?: string; expires_at_ms?: number };
-    if (!parsed.token || (parsed.expires_at_ms && Date.now() > parsed.expires_at_ms)) {
-      localStorage.removeItem(`${TOKEN_STORAGE_PREFIX}${address.toLowerCase()}`);
-      return null;
-    }
-    return parsed.token;
-  } catch {
-    return null;
-  }
+  return cookieAuthAddresses.has(address.toLowerCase()) ? COOKIE_AUTH_SENTINEL : null;
 }
 
-export function saveDiscussionToken(address: string, token: string, expiresAtMs: number): void {
-  try {
-    localStorage.setItem(
-      `${TOKEN_STORAGE_PREFIX}${address.toLowerCase()}`,
-      JSON.stringify({ token, expires_at_ms: expiresAtMs })
-    );
-  } catch {}
+export function saveDiscussionToken(address: string, _token: string, _expiresAtMs: number): void {
+  scrubLegacyLocalStorageTokens();
+  cookieAuthAddresses.add(address.toLowerCase());
 }
 
 export function clearDiscussionToken(address: string | undefined | null): void {
-  if (!address) return;
-  try {
-    localStorage.removeItem(`${TOKEN_STORAGE_PREFIX}${address.toLowerCase()}`);
-  } catch {}
+  scrubLegacyLocalStorageTokens();
+  if (address) cookieAuthAddresses.delete(address.toLowerCase());
+  void fetch("/api/comments/auth/logout", {
+    method: "POST",
+    credentials: "same-origin",
+  }).catch(() => {});
 }
 
 function authHeaders(token: string | null): Record<string, string> {
-  return token ? { authorization: `Bearer ${token}` } : {};
+  return token && token !== COOKIE_AUTH_SENTINEL ? { authorization: `Bearer ${token}` } : {};
 }
 
 /**
- * Ensures the connected Honeypot wallet has an active off-chain discussion session token
+ * Ensures the connected Honeypot wallet has an active HttpOnly cookie discussion session
  * (0 gas, 0 reputation required). Uses ML-DSA-65 `fort_signMessage` once per 30 days.
  */
 export async function ensureDiscussionSession(
   walletSession: HoneypotSession,
   chainId: number
 ): Promise<string> {
-  const existing = getSavedDiscussionToken(walletSession.fortAddress);
-  if (existing) return existing;
+  const addrKey = walletSession.fortAddress.toLowerCase();
+  if (cookieAuthAddresses.has(addrKey)) return COOKIE_AUTH_SENTINEL;
+
+  // Check whether an existing HttpOnly cookie session is already active on this browser.
+  try {
+    const me = await fetchDiscussionMe(COOKIE_AUTH_SENTINEL);
+    if (me.authenticated) {
+      cookieAuthAddresses.add(addrKey);
+      return COOKIE_AUTH_SENTINEL;
+    }
+  } catch {}
 
   if (!walletSession.publicKeyHex) {
     throw new Error(
@@ -128,8 +147,9 @@ export async function ensureDiscussionSession(
 
   const chalRes = await fetch("/api/comments/auth/challenge", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ flow: "web" }),
   });
   const chalData = await chalRes.json().catch(() => ({}));
   if (!chalRes.ok || !chalData.nonce || !chalData.message) {
@@ -140,6 +160,7 @@ export async function ensureDiscussionSession(
 
   const verRes = await fetch("/api/comments/auth/verify", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       nonce: chalData.nonce,
@@ -148,15 +169,11 @@ export async function ensureDiscussionSession(
     }),
   });
   const verData = await verRes.json().catch(() => ({}));
-  if (!verRes.ok || !verData.token) {
+  if (!verRes.ok || !verData.author_id) {
     throw new Error(verData.error || "Failed to verify wallet signature");
   }
-  saveDiscussionToken(
-    walletSession.fortAddress,
-    String(verData.token),
-    Number(verData.expires_at_ms || Date.now() + 30 * 86_400_000)
-  );
-  return String(verData.token);
+  cookieAuthAddresses.add(addrKey);
+  return COOKIE_AUTH_SENTINEL;
 }
 
 export async function fetchProposalDiscussion(
@@ -168,6 +185,7 @@ export async function fetchProposalDiscussion(
     `/api/comments?chain=${encodeURIComponent(chainId)}&proposal_id=${encodeURIComponent(proposalId)}`,
     {
       cache: "no-store",
+      credentials: "same-origin",
       headers: reporterHeaders(token),
     }
   );
@@ -198,6 +216,7 @@ export async function fetchProposalsDiscussionSummary(
     `/api/comments/summary?chain=${encodeURIComponent(chainId)}&ids=${encodeURIComponent(idsCsv)}`,
     {
       cache: "no-store",
+      credentials: "same-origin",
       headers: reporterHeaders(token),
     }
   );
@@ -234,6 +253,7 @@ export async function postProposalComment(args: {
 }): Promise<ProposalComment> {
   const res = await fetch("/api/comments", {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "content-type": "application/json",
       ...authHeaders(args.token),
@@ -264,6 +284,7 @@ export async function deleteProposalComment(args: {
 }): Promise<void> {
   const res = await fetch("/api/comments/delete", {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "content-type": "application/json",
       ...authHeaders(args.token),
@@ -290,6 +311,7 @@ export async function toggleCommentLike(args: {
 }): Promise<{ comment_id: string; liked: boolean; like_count: number }> {
   const res = await fetch("/api/comments/like", {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "content-type": "application/json",
       ...authHeaders(args.token),
@@ -321,6 +343,7 @@ export async function reactToProposal(args: {
 }): Promise<ProposalSentiment> {
   const res = await fetch("/api/proposals/react", {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "content-type": "application/json",
       ...authHeaders(args.token),
@@ -371,17 +394,9 @@ export interface ModeratorRecord {
 }
 
 export async function fetchDiscussionMe(token: string | null): Promise<DiscussionAuthMe> {
-  if (!token) {
-    return {
-      authenticated: false,
-      author_id: null,
-      default_handle: null,
-      is_bootstrap_authority: false,
-      is_moderator: false,
-    };
-  }
   const res = await fetch("/api/comments/auth/me", {
     cache: "no-store",
+    credentials: "same-origin",
     headers: authHeaders(token),
   });
   const data = await res.json().catch(() => ({}));
@@ -406,6 +421,7 @@ export async function modBlockUser(args: {
 }> {
   const res = await fetch("/api/comments/mod/block", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "content-type": "application/json", ...authHeaders(args.token) },
     body: JSON.stringify({
       chain_id: args.chainId,
@@ -430,6 +446,7 @@ export async function modUnblockUser(args: {
 }): Promise<void> {
   const res = await fetch("/api/comments/mod/unblock", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "content-type": "application/json", ...authHeaders(args.token) },
     body: JSON.stringify({ chain_id: args.chainId, author_id: args.authorId }),
   });
@@ -447,6 +464,7 @@ export async function modListBlocked(
 ): Promise<BlockedUserRecord[]> {
   const res = await fetch(`/api/comments/mod/blocked?chain=${encodeURIComponent(chainId)}`, {
     cache: "no-store",
+    credentials: "same-origin",
     headers: authHeaders(token),
   });
   const data = await res.json().catch(() => ({}));
@@ -466,6 +484,7 @@ export async function modGrantModerator(args: {
 }): Promise<void> {
   const res = await fetch("/api/comments/mod/grant", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "content-type": "application/json", ...authHeaders(args.token) },
     body: JSON.stringify({
       chain_id: args.chainId,
@@ -488,6 +507,7 @@ export async function modRevokeModerator(args: {
 }): Promise<void> {
   const res = await fetch("/api/comments/mod/revoke", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "content-type": "application/json", ...authHeaders(args.token) },
     body: JSON.stringify({ chain_id: args.chainId, author_id: args.authorId }),
   });
@@ -505,6 +525,7 @@ export async function modListModerators(
 ): Promise<ModeratorRecord[]> {
   const res = await fetch(`/api/comments/mod/moderators?chain=${encodeURIComponent(chainId)}`, {
     cache: "no-store",
+    credentials: "same-origin",
     headers: authHeaders(token),
   });
   const data = await res.json().catch(() => ({}));
@@ -549,6 +570,7 @@ export async function submitContentReport(args: {
 }> {
   const res = await fetch("/api/comments/report", {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "content-type": "application/json",
       ...reporterHeaders(args.token ?? null),
@@ -577,6 +599,7 @@ export async function modListReports(
     `/api/comments/mod/reports?chain=${encodeURIComponent(chainId)}&status=${encodeURIComponent(status)}`,
     {
       cache: "no-store",
+      credentials: "same-origin",
       headers: authHeaders(token),
     }
   );
@@ -598,6 +621,7 @@ export async function modResolveReport(args: {
 }): Promise<any> {
   const res = await fetch("/api/comments/mod/reports/resolve", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "content-type": "application/json", ...authHeaders(args.token) },
     body: JSON.stringify({
       chain_id: args.chainId,

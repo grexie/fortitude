@@ -5,9 +5,10 @@ use crate::bft::{
 };
 use crate::fee::LocalFeeMarket;
 use crate::scheduler::{
-    execute_block_staged_with_policy, execute_block_staged_with_seals,
+    current_consensus_epoch, execute_block_staged_with_policy, execute_block_staged_with_seals,
     execute_block_staged_with_seals_and_hashes, parallel_pre_verify_full,
-    required_shielded_base_fee, BlockExecutionOutput, ProposerTipPolicy,
+    required_shielded_base_fee, required_shielded_base_fee_with_hotspot, BlockExecutionOutput,
+    ProposerTipPolicy,
 };
 use crate::sync::{DeltaSyncBundle, FinalityCertificate, StateCheckpoint, StateSyncBundle};
 use crate::types::{
@@ -84,6 +85,9 @@ pub struct NodeConfig {
     pub proposer_shielded_address: Option<ShieldedPaymentAddress>,
     /// Number of blocks per FIP-103 sponsor epoch for per-epoch cap renewal (`[A15]`).
     pub sponsor_epoch_blocks: u64,
+    /// Optional canonical `GenesisDocument` (`CONSENSUS-006`) whose SHA3-256 hash overrides the
+    /// default chain-ID-only `genesis_hash` when provided.
+    pub genesis_document: Option<crate::types::GenesisDocument>,
 }
 
 impl NodeConfig {
@@ -106,7 +110,15 @@ impl NodeConfig {
             validator_key: PqKeypair::generate(SigAlg::MlDsa65)?,
             proposer_shielded_address: None,
             sponsor_epoch_blocks: 12_000,
+            genesis_document: None,
         })
+    }
+
+    /// Attaches a canonical `GenesisDocument` (`CONSENSUS-006`) and binds `genesis_hash` to its hash.
+    pub fn with_genesis_document(mut self, doc: crate::types::GenesisDocument) -> Self {
+        self.genesis_hash = doc.canonical_hash();
+        self.genesis_document = Some(doc);
+        self
     }
 
     /// Shared network configuration (`--role validator`, `--role follower`, `--role rpc`).
@@ -292,6 +304,7 @@ pub struct BlockEvent {
 #[derive(Clone)]
 pub struct FortNode {
     config: Arc<NodeConfig>,
+    validator_signer: Arc<dyn fort_crypto::ValidatorSigner>,
     provider: Arc<dyn StateProvider>,
     vm: FortVm,
     archiver: Arc<dyn BlockArchiver>,
@@ -322,11 +335,21 @@ impl FortNode {
     }
 
     pub fn with_archiver(
-        config: NodeConfig,
+        mut config: NodeConfig,
         provider: Arc<dyn StateProvider>,
         vm: FortVm,
         archiver: Arc<dyn BlockArchiver>,
     ) -> Self {
+        if let Some(ref doc) = config.genesis_document {
+            if config.genesis_hash == default_genesis_hash(config.chain_id) {
+                config.genesis_hash = doc.canonical_hash();
+            }
+        }
+        // `ZK-005`: Always bind the node's exact `(chain_id, genesis_hash)` into the live `FortVm`
+        // so zero contract/read-only/genesis executions ever run with hardcoded `(4314, [0; 32])`.
+        let vm = vm.with_chain_context(config.chain_id, config.genesis_hash);
+        let validator_signer: Arc<dyn fort_crypto::ValidatorSigner> =
+            Arc::new(fort_crypto::LocalKeypairSigner::new(config.validator_key.clone()));
         // Hydrate durable ChainMeta (height, parent_hash, timestamp, local fee map, activations, finality)
         // directly from `StateProvider` on startup so SQLite reopens at exact committed state (`[P0-03]`)!
         let persisted_meta = provider.get_chain_meta().unwrap_or_default();
@@ -356,13 +379,27 @@ impl FortNode {
         if let Some(ref c) = latest_finality_cert {
             finality_certs.insert(c.height, c.clone());
         }
+        // `BENCH-004` / `STORAGE-003`: Hydrate `latest_bft_qc` and `recent_headers` via header-only
+        // compact decoder (with provider-backed fallback) so `FORTBK02`/`FORTBK03` restart cleanly.
         let latest_bft_qc = if persisted_meta.height > 0 {
             provider
                 .load_persisted_block_json(persisted_meta.height)
                 .ok()
                 .flatten()
-                .and_then(|j| crate::packed::decode_block_storage(&j).ok())
-                .and_then(|b| b.bft_qc)
+                .and_then(|j| {
+                    crate::packed::decode_block_header_and_qc_storage(&j)
+                        .ok()
+                        .map(|(_, qc)| qc)
+                        .or_else(|| {
+                            crate::packed::decode_block_storage_with_provider(
+                                &j,
+                                Some(provider.as_ref()),
+                            )
+                            .ok()
+                            .map(|b| b.bft_qc)
+                        })
+                })
+                .flatten()
         } else {
             None
         };
@@ -376,7 +413,12 @@ impl FortNode {
             let start_h = persisted_meta.height.saturating_sub(255).max(1);
             for h in start_h..=persisted_meta.height {
                 if let Ok(Some(j)) = provider.load_persisted_block_json(h) {
-                    if let Ok(b) = crate::packed::decode_block_storage(&j) {
+                    if let Ok((hdr, _)) = crate::packed::decode_block_header_and_qc_storage(&j) {
+                        recent_headers.push_back(hdr);
+                    } else if let Ok(b) = crate::packed::decode_block_storage_with_provider(
+                        &j,
+                        Some(provider.as_ref()),
+                    ) {
                         recent_headers.push_back(b.header);
                     }
                 }
@@ -384,6 +426,7 @@ impl FortNode {
         }
         let node = Self {
             config: Arc::new(config),
+            validator_signer,
             provider,
             vm,
             archiver,
@@ -556,17 +599,38 @@ impl FortNode {
                 return Ok((batch_id, batch.txs.len() as u64, false));
             }
         }
-        let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
-        let (verified_id, weight) = pne.verify_mempool_sealed_batch(
-            self.config.chain_id,
-            self.config.genesis_hash,
-            &batch,
-        )?;
-        ensure!(verified_id == batch_id, "sealed batch id mismatch");
-
+        // `NETWORK-006` / `ZK-001` / `Grok MONETARY-005` / `MONETARY-013`: Perform ALL O(1)/O(N)
+        // cheap structural, queue-capacity, deployment, sponsor, fee-floor (with local hotspot
+        // multiplier), anchor, nullifier, and duplicate/historical output-commitment checks
+        // STRICTLY BEFORE running expensive outer STARK verification!
+        const MAX_QUEUED_SEALED_BATCHES: usize = 256;
+        const MAX_SEALED_BATCH_QUEUE_BYTES: usize = 512 * 1024 * 1024;
+        const MAX_SEALED_BATCH_CACHE_BYTES: usize = 768 * 1024 * 1024;
+        let incoming_bytes = exact_sealed_batch_bytes(&batch);
+        {
+            let q = self.sealed_batches.lock().unwrap();
+            let queued_bytes: usize = q.iter().map(|(_, sb)| exact_sealed_batch_bytes(sb)).sum();
+            if q.len() >= MAX_QUEUED_SEALED_BATCHES
+                || queued_bytes.saturating_add(incoming_bytes) > MAX_SEALED_BATCH_QUEUE_BYTES
+            {
+                bail!(
+                    "sealed batch queue full ({} batches, {} MiB)",
+                    q.len(),
+                    queued_bytes / (1024 * 1024)
+                );
+            }
+        }
+        ensure!(
+            !batch.txs.is_empty() && batch.txs.len() <= active_params.max_txs_per_block,
+            "sealed batch tx count {} out of bounds (1..={})",
+            batch.txs.len(),
+            active_params.max_txs_per_block
+        );
         let mut batch_nfs: HashSet<[u8; 32]> = HashSet::with_capacity(batch.txs.len() * 2);
+        let mut batch_cms: HashSet<[u8; 32]> = HashSet::with_capacity(batch.txs.len() * 2);
         let mut batch_gas: u64 = 0;
         let pq_cost = self.vm.pq_fuel().shielded_proof_verify;
+        let fm_snap = self.fee_market.read().unwrap().clone();
         for (i, body) in batch.txs.iter().enumerate() {
             ensure!(
                 body.chain_id == self.config.chain_id,
@@ -579,9 +643,41 @@ impl FortNode {
             batch_gas = batch_gas
                 .checked_add(body.gas_limit)
                 .ok_or_else(|| anyhow!("sealed batch gas overflow"))?;
+            active_params
+                .check_deployment(&body.kind)
+                .map_err(|e| anyhow!("sealed batch tx[{i}] deployment policy rejected: {e}"))?;
             let TxKind::Shielded(ref s) = body.kind else {
                 bail!("sealed batch tx[{i}] is not shielded");
             };
+            ensure!(
+                !(s.deploy_salt.is_some() && s.target_contract.is_some()),
+                "ZK-001: sealed batch tx[{i}] cannot set both deploy_salt and target_contract"
+            );
+            // `ZK-001` & `Grok MONETARY-005`: Enforce sealed-batch shielded tx field invariants
+            // and unique/uncommitted output commitments at admission before STARK verify!
+            fort_crypto::validate_sealed_batch_tx_fields(
+                &s.nullifiers,
+                &s.output_commitments,
+                &s.encrypted_notes,
+                s.fee,
+                body.gas_limit,
+                s.disclosed_value,
+                s.has_mode_b_deposit,
+                self.vm.pq_fuel(),
+            )
+            .map_err(|e| anyhow!("sealed batch tx[{i}] violates ZK-001 invariants: {e}"))?;
+            fort_crypto::validate_unique_output_commitments(&s.output_commitments)
+                .map_err(|e| anyhow!("sealed batch tx[{i}] duplicate output commitment: {e}"))?;
+            for cm in &s.output_commitments {
+                ensure!(
+                    batch_cms.insert(*cm),
+                    "sealed batch contains duplicate output commitment across txs"
+                );
+                ensure!(
+                    !self.provider.has_note_commitment(cm)?,
+                    "sealed batch tx[{i}] duplicates an already-committed note commitment"
+                );
+            }
             ensure!(
                 s.fee_sponsor.is_none(),
                 "sealed batch tx[{i}] cannot carry fee_sponsor"
@@ -590,12 +686,13 @@ impl FortNode {
                 s.target_contract != Some(Address::ZERO),
                 "sealed batch tx[{i}] cannot use Address::ZERO target_contract"
             );
-            // `[HIGH-01]` Enforce shielded fee floor on sealed batch admission so zero-fee
-            // batches can never be admitted to drain Proof Network escrow/emissions.
-            let base_fee = self.base_fee_for(s.target_contract);
-            let min_fee_needed = required_shielded_base_fee(
+            // `[HIGH-01]` + `MONETARY-013`: Enforce shielded fee floor with local hotspot multiplier!
+            let base_fee = fm_snap.base_fee_for(s.target_contract);
+            let hotspot_bps = fm_snap.hotspot_multiplier_bps(s.target_contract);
+            let min_fee_needed = required_shielded_base_fee_with_hotspot(
                 active_params.fixed_resource_fees,
                 base_fee,
+                hotspot_bps,
                 body.gas_limit,
                 pq_cost,
                 s,
@@ -626,6 +723,14 @@ impl FortNode {
             active_params.max_block_gas
         );
 
+        let pne = crate::prover_network::ProverNetworkEngine::new(self.provider.clone());
+        let (verified_id, weight) = pne.verify_mempool_sealed_batch(
+            self.config.chain_id,
+            self.config.genesis_hash,
+            &batch,
+        )?;
+        ensure!(verified_id == batch_id, "sealed batch id mismatch");
+
         let precomputed_hashes: Arc<Vec<[u8; 32]>> = {
             use rayon::prelude::*;
             Arc::new(batch.txs.par_iter().map(|body| body.tx_hash()).collect())
@@ -645,10 +750,6 @@ impl FortNode {
                     }
                 }
                 let mut q = self.sealed_batches.lock().unwrap();
-                const MAX_QUEUED_SEALED_BATCHES: usize = 256;
-                const MAX_SEALED_BATCH_QUEUE_BYTES: usize = 512 * 1024 * 1024;
-                const MAX_SEALED_BATCH_CACHE_BYTES: usize = 768 * 1024 * 1024;
-                let incoming_bytes = exact_sealed_batch_bytes(&batch_arc);
                 let queued_bytes: usize = q.iter().map(|(_, sb)| exact_sealed_batch_bytes(sb)).sum();
                 if q.len() >= MAX_QUEUED_SEALED_BATCHES
                     || queued_bytes.saturating_add(incoming_bytes) > MAX_SEALED_BATCH_QUEUE_BYTES
@@ -703,15 +804,30 @@ impl FortNode {
         self.bft_stats.get()
     }
 
-    /// Evaluates the deterministic V13 `FIP-109` 100-seat weighted BFT committee from durable
-    /// `EpochEngine` state, falling back cleanly to the equal-weight active bootstrap roster
-    /// whenever fewer than `MIN_OPERATORS_FOR_WEIGHTED_CAP` (`10`) storage operators are active.
-    pub fn selected_weighted_committee(&self) -> crate::committee::SelectedCommittee {
-        let active = self.active_committee();
+    /// Returns the raw bootstrap BFT committee (`trusted_validators \ excluded`, or `[local_validator]`
+    /// in solo `N = 1` mode), used strictly as the fallback roster when `< 10` storage operators exist.
+    pub fn bootstrap_committee_with_excluded(&self, excluded: &[Address]) -> Vec<Address> {
+        if self.config.trusted_validators.is_empty() {
+            vec![self.validator_address()]
+        } else {
+            active_bft_committee(&self.config.trusted_validators, excluded)
+        }
+    }
+
+    /// Evaluates a fresh epoch-handover weighted committee from `EpochEngine` state using explicit
+    /// `prev_seats` (called strictly at epoch settlement or before any epoch has settled).
+    fn select_weighted_committee_for_settlement_static(
+        chain_id: u64,
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+        prev_seats: &[crate::committee::WeightedSeat],
+        bootstrap_active: &[Address],
+    ) -> crate::committee::SelectedCommittee {
+        let excluded_set: HashSet<Address> = excluded.iter().copied().collect();
         let epoch_eng = crate::epoch::EpochEngine::new(
-            self.provider.clone(),
+            provider,
             crate::epoch::EpochConfig {
-                chain_id: self.config.chain_id,
+                chain_id,
                 ..Default::default()
             },
         );
@@ -724,15 +840,112 @@ impl FortNode {
                 validator: p.address,
                 operator_id: p.operator_id,
                 verified_active_sectors: counts.get(&p.provider_id).copied().unwrap_or(0),
-                equivocated: p.equivocated,
+                equivocated: p.equivocated || excluded_set.contains(&p.address),
             })
             .collect();
         crate::committee::select_weighted_committee(
             epoch_st.last_settled_epoch,
             &candidates,
-            &[],
-            &active,
+            prev_seats,
+            bootstrap_active,
         )
+    }
+
+    /// Evaluates the deterministic V13 `FIP-109` 100-seat weighted BFT committee (`CONSENSUS-001`,
+    /// `CONSENSUS-009`). Once an epoch has settled, the persisted `ChainMetaExt.active_committee`
+    /// is the SINGLE frozen source of truth for the entire next epoch (never mutated mid-epoch!),
+    /// with only newly equivocated (`excluded`) validators filtered out.
+    pub fn selected_weighted_committee(&self) -> crate::committee::SelectedCommittee {
+        let excluded = self.excluded_validators();
+        self.selected_weighted_committee_with_provider(self.provider.clone(), &excluded)
+    }
+
+    pub fn selected_weighted_committee_with_provider(
+        &self,
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+    ) -> crate::committee::SelectedCommittee {
+        let bootstrap = self.bootstrap_committee_with_excluded(excluded);
+        let excluded_set: HashSet<Address> = excluded.iter().copied().collect();
+        let meta_ext = provider.get_chain_meta_ext().unwrap_or_default();
+        if let Some(ref persisted) = meta_ext.active_committee {
+            let mut seats: Vec<crate::committee::WeightedSeat> =
+                crate::committee::SelectedCommittee::seats_from_persisted(persisted)
+                    .into_iter()
+                    .filter(|s| !excluded_set.contains(&s.validator) && s.weight > 0)
+                    .collect();
+            seats.sort_by_key(|s| s.validator);
+            if !seats.is_empty() {
+                let total_weight: u128 = seats.iter().map(|s| u128::from(s.weight)).sum();
+                let committee_root = crate::committee::compute_weighted_committee_root(&seats);
+                return crate::committee::SelectedCommittee {
+                    epoch: persisted.epoch,
+                    seats,
+                    total_weight,
+                    committee_root,
+                    frozen_fallback: persisted.frozen_fallback,
+                    churn_replaced: 0,
+                };
+            }
+        }
+        let prev_seats: Vec<crate::committee::WeightedSeat> = meta_ext
+            .prev_committee
+            .as_ref()
+            .map(crate::committee::SelectedCommittee::seats_from_persisted)
+            .unwrap_or_default();
+        Self::select_weighted_committee_for_settlement_static(
+            self.config.chain_id,
+            provider,
+            excluded,
+            &prev_seats,
+            &bootstrap,
+        )
+    }
+
+    /// Evaluates the active weighted committee layered over uncommitted Chained HotStuff `ancestors`
+    /// so epoch settlements and equivocation exclusions in uncommitted pipeline entries apply cleanly.
+    pub fn selected_weighted_committee_with_ancestors(
+        &self,
+        ancestors: &[StagedBlockProposal],
+    ) -> crate::committee::SelectedCommittee {
+        let mut excluded = self.excluded_validators();
+        for anc in ancestors {
+            for addr in &anc.newly_excluded {
+                if !excluded.contains(addr) {
+                    excluded.push(*addr);
+                }
+            }
+        }
+        excluded.sort();
+        excluded.dedup();
+        if ancestors.is_empty() {
+            return self.selected_weighted_committee_with_provider(self.provider.clone(), &excluded);
+        }
+        let overlay: Arc<dyn StateProvider> = match fort_state::ChainedStateOverlay::new(
+            self.provider.clone(),
+            ancestors
+                .iter()
+                .map(|a| (a.batch.clone(), a.roots))
+                .collect(),
+        ) {
+            Ok(ov) => Arc::new(ov),
+            Err(_) => self.provider.clone(),
+        };
+        self.selected_weighted_committee_with_provider(overlay, &excluded)
+    }
+
+    /// Returns a `FortNode` clone wired with an external `ValidatorSigner` (e.g. HSM/KMS, `PQ-007`).
+    pub fn with_validator_signer(
+        mut self,
+        signer: Arc<dyn fort_crypto::ValidatorSigner>,
+    ) -> Self {
+        self.validator_signer = signer;
+        self
+    }
+
+    /// Returns the active `ValidatorSigner` used for BFT proposals, votes, and headers (`PQ-007`).
+    pub fn validator_signer(&self) -> Arc<dyn fort_crypto::ValidatorSigner> {
+        self.validator_signer.clone()
     }
 
     /// Returns `(quorum_weight, total_weight)` satisfying exact integer `signed_weight * 3 > total_weight * 2`.
@@ -759,19 +972,104 @@ impl FortNode {
         &self.config.trusted_validators
     }
 
-    /// Returns the sorted, deduplicated active BFT validator committee (`trusted_validators \ excluded_validators`),
-    /// falling back to `[local_validator]` in solo `N = 1` mode when `trusted_validators` is empty.
+    /// Returns the sorted, deduplicated active BFT validator committee (`CONSENSUS-001`):
+    /// includes non-bootstrap elected seats from persisted `meta_ext.active_committee` whenever
+    /// weighted BFT is active (`!frozen_fallback`), otherwise falls back to `bootstrap \ excluded`.
     pub fn active_committee(&self) -> Vec<Address> {
         let excluded = self.history.read().unwrap().excluded_validators.clone();
         self.active_committee_with_excluded(&excluded)
     }
 
     pub fn active_committee_with_excluded(&self, excluded: &[Address]) -> Vec<Address> {
-        if self.config.trusted_validators.is_empty() {
-            vec![self.validator_address()]
-        } else {
-            active_bft_committee(&self.config.trusted_validators, excluded)
+        self.active_committee_with_provider(self.provider.clone(), excluded)
+    }
+
+    pub fn active_committee_with_provider(
+        &self,
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+    ) -> Vec<Address> {
+        let sel = self.selected_weighted_committee_with_provider(provider, excluded);
+        if !sel.frozen_fallback && !sel.seats.is_empty() {
+            let mut addrs: Vec<Address> = sel.seats.iter().map(|s| s.validator).collect();
+            addrs.sort();
+            addrs.dedup();
+            return addrs;
         }
+        self.bootstrap_committee_with_excluded(excluded)
+    }
+
+    pub fn active_committee_with_ancestors(&self, ancestors: &[StagedBlockProposal]) -> Vec<Address> {
+        let sel = self.selected_weighted_committee_with_ancestors(ancestors);
+        if !sel.frozen_fallback && !sel.seats.is_empty() {
+            let mut addrs: Vec<Address> = sel.seats.iter().map(|s| s.validator).collect();
+            addrs.sort();
+            addrs.dedup();
+            return addrs;
+        }
+        let mut excluded = self.excluded_validators();
+        for anc in ancestors {
+            for addr in &anc.newly_excluded {
+                if !excluded.contains(addr) {
+                    excluded.push(*addr);
+                }
+            }
+        }
+        excluded.sort();
+        excluded.dedup();
+        self.bootstrap_committee_with_excluded(&excluded)
+    }
+
+    /// Unified canonical `BlockHeader.committee_root` matching `selected_weighted_committee` when
+    /// weighted BFT is active (`!frozen_fallback`) and `compute_committee_root` otherwise (`CONSENSUS-001`).
+    pub fn expected_committee_root_for_height_with_provider(
+        &self,
+        active_params: &ProtocolParams,
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+    ) -> [u8; 32] {
+        if active_params.enable_weighted_bft_committee() {
+            let sel = self.selected_weighted_committee_with_provider(provider.clone(), excluded);
+            if !sel.frozen_fallback && !sel.seats.is_empty() {
+                return sel.committee_root;
+            }
+        }
+        let comm = self.active_committee_with_provider(provider, excluded);
+        compute_committee_root(&comm)
+    }
+
+    /// Unified canonical proposer for `(height, round)` matching `weighted_deterministic_proposer`
+    /// whenever weighted BFT is active (`!frozen_fallback`) and equal-weight `deterministic_proposer`
+    /// otherwise (`CONSENSUS-001`, `Grok CONSENSUS-003`).
+    pub fn expected_proposer_for_height_with_provider(
+        &self,
+        height: u64,
+        round: u32,
+        active_params: &ProtocolParams,
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+    ) -> Option<Address> {
+        if active_params.enable_weighted_bft_committee() {
+            let sel = self.selected_weighted_committee_with_provider(provider.clone(), excluded);
+            if !sel.frozen_fallback && !sel.seats.is_empty() {
+                return crate::committee::weighted_deterministic_proposer(&sel.seats, height, round);
+            }
+        }
+        let comm = self.active_committee_with_provider(provider, excluded);
+        deterministic_proposer(&comm, height, round)
+    }
+
+    /// Convenience wrapper over [`Self::expected_proposer_for_height_with_provider`] at committed state.
+    pub fn expected_proposer_for_height(&self, height: u64, round: u32) -> Option<Address> {
+        let active_params = self.active_protocol_params(height);
+        let excluded = self.excluded_validators();
+        self.expected_proposer_for_height_with_provider(
+            height,
+            round,
+            &active_params,
+            self.provider.clone(),
+            &excluded,
+        )
     }
 
     pub fn excluded_validators(&self) -> Vec<Address> {
@@ -802,6 +1100,26 @@ impl FortNode {
         votes: &[SignedReadinessVote],
         next_activated: &mut BTreeMap<u32, u64>,
     ) {
+        let excluded = self.excluded_validators();
+        self.resolve_signaling_activations_with_provider(
+            self.provider.clone(),
+            &excluded,
+            next_height,
+            recent_headers,
+            votes,
+            next_activated,
+        );
+    }
+
+    fn resolve_signaling_activations_with_provider(
+        &self,
+        provider: Arc<dyn StateProvider>,
+        excluded_now: &[Address],
+        next_height: u64,
+        recent_headers: &[BlockHeader],
+        votes: &[SignedReadinessVote],
+        next_activated: &mut BTreeMap<u32, u64>,
+    ) {
         let tv = if self.config.trusted_validators.is_empty() {
             None
         } else {
@@ -813,41 +1131,122 @@ impl FortNode {
                 .protocol_schedule
                 .params_for_height_with_activations(next_height - 1, next_activated)
                 .enable_bft_consensus();
+        if prev_bft_active {
+            // `CONSENSUS-005`: Merge persisted `ChainMetaExt.signaling_voters` with `recent_headers`
+            // and evaluate strict `> 2/3` weighted committee quorum + grace delay so snapshot-hydrated,
+            // stateless, and pipelined nodes activate upgrades at the EXACT same height!
+            let meta_ext = provider.get_chain_meta_ext().unwrap_or_default();
+            let mut merged: BTreeMap<u32, std::collections::BTreeSet<Address>> = BTreeMap::new();
+            for (&ver, voters) in &meta_ext.signaling_voters {
+                merged
+                    .entry(ver)
+                    .or_default()
+                    .extend(voters.keys().copied());
+            }
+            for h in recent_headers {
+                if let Some(sig_ver) = h.upgrade_signal {
+                    merged.entry(sig_ver).or_default().insert(h.proposer);
+                }
+            }
+            let selected = self.selected_weighted_committee_with_provider(provider, excluded_now);
+            let grace = if self
+                .config
+                .protocol_schedule
+                .params_for_height_with_activations(next_height - 1, next_activated)
+                .enable_multi_batch_seal()
+            {
+                crate::upgrade::UPGRADE_ACTIVATION_GRACE_BLOCKS
+            } else {
+                0
+            };
+            self.config
+                .protocol_schedule
+                .evaluate_signaling_activations_weighted(
+                    &merged,
+                    &selected.seats,
+                    next_height,
+                    grace,
+                    next_activated,
+                );
+            return;
+        }
         self.config.protocol_schedule.evaluate_signaling_activations(
             recent_headers,
             tv,
             next_height,
             next_activated,
         );
-        if !prev_bft_active {
-            if let Some(roster) = tv {
-                for u in &self.config.protocol_schedule.upgrades {
-                    if u.require_signaling
-                        && next_height >= u.activation_height
-                        && !next_activated.contains_key(&u.params.protocol_version)
-                        && ProtocolSchedule::signed_roster_quorum_reached(
-                            votes,
-                            self.config.chain_id,
-                            u.params.protocol_version,
-                            roster,
-                            u.quorum_num,
-                            u.quorum_den,
-                        )
-                    {
-                        next_activated.insert(u.params.protocol_version, next_height);
-                    }
+        if let Some(roster) = tv {
+            for u in &self.config.protocol_schedule.upgrades {
+                if u.require_signaling
+                    && next_height >= u.activation_height
+                    && !next_activated.contains_key(&u.params.protocol_version)
+                    && ProtocolSchedule::signed_roster_quorum_reached_with_genesis(
+                        votes,
+                        self.config.chain_id,
+                        Some(self.config.genesis_hash),
+                        u.params.protocol_version,
+                        roster,
+                        u.quorum_num,
+                        u.quorum_den,
+                    )
+                {
+                    next_activated.insert(u.params.protocol_version, next_height);
                 }
             }
         }
     }
 
+    /// Computes updated `ChainMetaExt` (`signaling_voters`, `prev_committee`, `active_committee`)
+    /// to commit atomically inside `StateWriteBatch.chain_meta_ext` (`CONSENSUS-005`, `CONSENSUS-009`).
+    /// When `epoch_settled == true`, passes the former `active_committee` directly as `prev_seats`
+    /// into `select_weighted_committee` so Epoch 2+ strictly enforces `MAX_CHURN_SEATS` (`CONSENSUS-001`)!
+    fn compute_next_chain_meta_ext_static(
+        chain_id: u64,
+        provider: Arc<dyn StateProvider>,
+        height: u64,
+        proposer: Address,
+        upgrade_signal: Option<u32>,
+        next_excluded: &[Address],
+        bootstrap_active: &[Address],
+        epoch_settled: bool,
+    ) -> fort_state::ChainMetaExt {
+        let mut ext = provider.get_chain_meta_ext().unwrap_or_default();
+        if let Some(ver) = upgrade_signal {
+            ext.signaling_voters
+                .entry(ver)
+                .or_default()
+                .entry(proposer)
+                .or_insert(height);
+        }
+        if epoch_settled {
+            let prev_seats: Vec<crate::committee::WeightedSeat> = ext
+                .active_committee
+                .as_ref()
+                .map(crate::committee::SelectedCommittee::seats_from_persisted)
+                .unwrap_or_default();
+            ext.prev_committee = ext.active_committee.take();
+            let selected = Self::select_weighted_committee_for_settlement_static(
+                chain_id,
+                provider,
+                next_excluded,
+                &prev_seats,
+                bootstrap_active,
+            );
+            ext.active_committee = Some(selected.to_persisted_snapshot());
+        }
+        ext
+    }
+
     /// Computes the next `FIP-104` `(header.supply_root, ChainMeta.supply_snapshot)` for a block transition,
-    /// including `FIP-101` immutable vesting releases and `FIP-115` contract custody/burn deltas.
+    /// binding `SupplyStateExt` (`unspent_sponsor_budgets` & `testnet_genesis_liquid`) into `supply_root_with_ext`
+    /// (`MONETARY-008`, `MONETARY-011`).
     #[allow(clippy::too_many_arguments)]
     fn next_supply_commitment(
         &self,
         active_params: &ProtocolParams,
         prev_meta: &ChainMeta,
+        next_supply_ext: &fort_state::SupplyStateExt,
         base_fee_burned: u128,
         priority_tips_paid: u128,
         vesting_releases: [u128; 5],
@@ -872,8 +1271,9 @@ impl FortNode {
             custody_credit,
             custody_debit,
         )?;
-        let root = next.supply_root();
-        Ok((Some(root), Some(fort_state::SupplyState::from(next))))
+        let st = fort_state::SupplyState::from(next);
+        let root = st.supply_root_with_ext(next_supply_ext);
+        Ok((Some(root), Some(st)))
     }
 
     pub fn latest_bft_qc(&self) -> Option<QuorumCertificate> {
@@ -922,9 +1322,10 @@ impl FortNode {
     }
 
     /// Durably records and fsyncs a BFT vote `(height, round, vote_type, block_hash)` under the
-    /// cross-host signer lease BEFORE emitting the vote onto the network (`v0.6.0`).
-    /// For `BftVoteType::Commit`, also records the paired checkpoint watermark so startup signer
-    /// continuity (`[A-H01]`) remains unified across PoA and BFT.
+    /// cross-host signer lease BEFORE emitting the vote onto the network (`v0.6.0`, `CONSENSUS-002`).
+    /// Does NOT burn a height-only checkpoint watermark during multi-round `Commit` vote casting —
+    /// height-only watermarks are written strictly upon `CommitQC` finalization via
+    /// `record_finalized_checkpoint` so legitimate higher-round unlocks are never blocked!
     pub fn record_bft_vote_durably(
         &self,
         height: u64,
@@ -940,12 +1341,31 @@ impl FortNode {
             round,
             vote_type.wal_tag(),
             block_hash,
-        )?;
-        if vote_type == BftVoteType::Commit {
-            self.provider
-                .record_signed_checkpoint(self.config.chain_id, &val, height, block_hash)?;
-        }
-        Ok(())
+        )
+    }
+
+    /// Atomically persists per-height `BftLockState` AND records the `(height, round, "commit")`
+    /// BFT vote BEFORE emitting a `Commit` vote (`CONSENSUS-002`, `CONSENSUS-003`).
+    pub fn record_bft_commit_vote_with_lock(
+        &self,
+        height: u64,
+        round: u32,
+        block_hash: [u8; 32],
+        lock: &BftLockState,
+    ) -> Result<()> {
+        ensure!(
+            lock.height == height,
+            "record_bft_commit_vote_with_lock height mismatch: lock.height={} != {height}",
+            lock.height
+        );
+        let val = self.validator_address();
+        self.provider.record_bft_commit_vote_with_lock(
+            self.config.chain_id,
+            &val,
+            lock,
+            round,
+            block_hash,
+        )
     }
 
     /// Durably records and fsyncs a BFT block proposal `(height, round, "proposal", block_hash)`
@@ -976,6 +1396,55 @@ impl FortNode {
         let val = self.validator_address();
         self.provider
             .save_bft_lock_state(self.config.chain_id, &val, lock)
+    }
+
+    pub fn load_bft_lock_state_for_height(&self, height: u64) -> Result<Option<BftLockState>> {
+        let val = self.validator_address();
+        self.provider
+            .load_bft_lock_state_for_height(self.config.chain_id, &val, height)
+    }
+
+    pub fn save_bft_lock_state_for_height(&self, lock: &BftLockState) -> Result<()> {
+        let val = self.validator_address();
+        self.provider
+            .save_bft_lock_state_for_height(self.config.chain_id, &val, lock)
+    }
+
+    pub fn prune_bft_lock_states_below(&self, min_keep_height: u64) -> Result<usize> {
+        let val = self.validator_address();
+        self.provider
+            .prune_bft_lock_states_below(self.config.chain_id, &val, min_keep_height)
+    }
+
+    /// Durably persists pending BFT equivocation evidence across validator restarts (`CONSENSUS-011`).
+    pub fn persist_pending_evidence(&self, ev: &EquivocationEvidence) -> Result<()> {
+        let rec = fort_state::PendingEvidenceRecord {
+            evidence_id: ev.evidence_id(),
+            height: ev.height(),
+            offender: ev.offender(),
+            evidence_json: serde_json::to_string(ev)?,
+        };
+        self.provider.persist_pending_evidence(rec)
+    }
+
+    /// Loads persisted pending BFT equivocation evidence records (`CONSENSUS-011`).
+    pub fn list_pending_evidence(&self) -> Result<Vec<EquivocationEvidence>> {
+        let recs = self.provider.list_pending_evidence()?;
+        let mut out = Vec::with_capacity(recs.len());
+        for rec in recs {
+            if let Ok(ev) = serde_json::from_str::<EquivocationEvidence>(&rec.evidence_json) {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn remove_pending_evidence(&self, evidence_id: &[u8; 32]) -> Result<bool> {
+        self.provider.remove_pending_evidence(evidence_id)
+    }
+
+    pub fn prune_pending_evidence_below(&self, min_height: u64) -> Result<usize> {
+        self.provider.prune_pending_evidence_below(min_height)
     }
 
     /// Records and durably persists a cryptographically verified validator readiness vote
@@ -1283,17 +1752,41 @@ impl FortNode {
     }
 
     /// Centralized V10–V14 QuorumCertificate verifier dispatching uniformly to storage-weighted
-    /// `verify_weighted` when `enable_weighted_bft_committee()` is active (`[C-05]`).
+    /// `verify_weighted` when `enable_weighted_bft_committee()` is active (`CONSENSUS-001`, `[C-05]`).
     pub fn verify_qc_for_height(
         &self,
         qc: &QuorumCertificate,
         committee: &[Address],
     ) -> Result<()> {
+        let excluded = self.excluded_validators();
+        self.verify_qc_for_height_with_ancestors(qc, committee, self.provider.clone(), &excluded, &[])
+    }
+
+    pub fn verify_qc_for_height_with_provider(
+        &self,
+        qc: &QuorumCertificate,
+        committee: &[Address],
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+    ) -> Result<()> {
+        self.verify_qc_for_height_with_ancestors(qc, committee, provider, excluded, &[])
+    }
+
+    pub fn verify_qc_for_height_with_ancestors(
+        &self,
+        qc: &QuorumCertificate,
+        committee: &[Address],
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+        ancestors: &[StagedBlockProposal],
+    ) -> Result<()> {
         if self
-            .active_protocol_params(qc.height)
+            .active_protocol_params_with_ancestors(qc.height, ancestors)
             .enable_weighted_bft_committee()
         {
-            let seats = self.selected_weighted_committee().seats;
+            let seats = self
+                .selected_weighted_committee_with_provider(provider, excluded)
+                .seats;
             qc.verify_weighted(self.config.chain_id, self.config.genesis_hash, &seats)
         } else {
             qc.verify(self.config.chain_id, self.config.genesis_hash, committee)
@@ -1301,21 +1794,323 @@ impl FortNode {
     }
 
     /// Centralized V10–V14 TimeoutCertificate verifier dispatching uniformly to storage-weighted
-    /// `verify_weighted` when `enable_weighted_bft_committee()` is active (`[C-05]`).
+    /// `verify_weighted` when `enable_weighted_bft_committee()` is active (`CONSENSUS-001`, `[C-05]`).
     pub fn verify_tc_for_height(
         &self,
         tc: &crate::bft::TimeoutCertificate,
         committee: &[Address],
     ) -> Result<()> {
+        let excluded = self.excluded_validators();
+        self.verify_tc_for_height_with_ancestors(tc, committee, self.provider.clone(), &excluded, &[])
+    }
+
+    pub fn verify_tc_for_height_with_provider(
+        &self,
+        tc: &crate::bft::TimeoutCertificate,
+        committee: &[Address],
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+    ) -> Result<()> {
+        self.verify_tc_for_height_with_ancestors(tc, committee, provider, excluded, &[])
+    }
+
+    pub fn verify_tc_for_height_with_ancestors(
+        &self,
+        tc: &crate::bft::TimeoutCertificate,
+        committee: &[Address],
+        provider: Arc<dyn StateProvider>,
+        excluded: &[Address],
+        ancestors: &[StagedBlockProposal],
+    ) -> Result<()> {
         if self
-            .active_protocol_params(tc.height)
+            .active_protocol_params_with_ancestors(tc.height, ancestors)
             .enable_weighted_bft_committee()
         {
-            let seats = self.selected_weighted_committee().seats;
+            let seats = self
+                .selected_weighted_committee_with_provider(provider, excluded)
+                .seats;
             tc.verify_weighted(self.config.chain_id, self.config.genesis_hash, &seats)
         } else {
             tc.verify(self.config.chain_id, self.config.genesis_hash, committee)
         }
+    }
+
+    /// Deterministic post-execution V13/V14 consensus subsystem staging & `STORAGE-002` canonical
+    /// pre-header `batch.meta`/`batch.chain_meta_ext`/`batch.supply_ext` finalization (`MONETARY-001`,
+    /// `MONETARY-004`, `MONETARY-008/011`, `STORAGE-002`, `STORAGE-014`, `CONSENSUS-001/012`).
+    ///
+    /// Shared identically across `build_block_proposal_with_ancestors`,
+    /// `validate_block_proposal_with_ancestors`, `apply_verified_block`, and `replay_block_with_policy`.
+    /// Populates `batch.meta`, `batch.chain_meta_ext`, and `batch.supply_ext` STRICTLY BEFORE calling
+    /// `preview_batch_roots_staged(batch)` so `BlockHeader.state_root` matches post-commit
+    /// `provider.state_roots().state_root` bit-for-bit across upgrade signals, fee updates,
+    /// equivocations, and epoch settlements!
+    #[allow(clippy::too_many_arguments)]
+    fn stage_post_exec_subsystems(
+        base_provider: Arc<dyn StateProvider>,
+        chain_id: u64,
+        genesis_hash: [u8; 32],
+        height: u64,
+        proposer: Address,
+        upgrade_signal: Option<u32>,
+        active_params: &ProtocolParams,
+        excluded_now: &[Address],
+        next_excluded: &[Address],
+        bootstrap_next_active: &[Address],
+        proposer_bft_weight: u128,
+        post_fee_supply: Option<crate::economics::SupplySnapshot>,
+        next_supply_ext: fort_state::SupplyStateExt,
+        mut consensus_meta_base: ChainMeta,
+        effective_verified_seals: &[([u8; 32], u64)],
+        attached_seals: &[&fort_crypto::KoalaBatchSeal],
+        exec_roots: StateRoots,
+        batch: &mut StateWriteBatch,
+    ) -> Result<(
+        StateRoots,
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+        Option<fort_state::SupplyState>,
+        Option<[u8; 32]>,
+        bool,
+    )> {
+        let epoch_cfg = crate::epoch::EpochConfig {
+            chain_id,
+            ..Default::default()
+        };
+        let is_v13 = active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080;
+        let is_epoch_boundary = is_v13
+            && active_params.allow_storage_consensus
+            && height > 0
+            && epoch_cfg.blocks_per_epoch > 0
+            && height % epoch_cfg.blocks_per_epoch == 0;
+
+        let mut drained_seal_work: Vec<crate::economics::VerifiedSealWork> = Vec::new();
+        if !effective_verified_seals.is_empty() || is_epoch_boundary {
+            let overlay: Arc<dyn StateProvider> = Arc::new(fort_state::ChainedStateOverlay::new(
+                base_provider.clone(),
+                vec![(Arc::new(batch.clone()), exec_roots)],
+            )?);
+            let pne = crate::prover_network::ProverNetworkEngine::new(overlay);
+            // `MONETARY-004`: Fund prover escrow strictly from explicit user prover fees (`0` here;
+            // never conjure unbacked FORT!) and align work draining strictly with epoch settlement.
+            let (work, maybe_pne_batch) = pne.stage_block_seals_with_settlement_drain(
+                height,
+                is_epoch_boundary,
+                effective_verified_seals,
+                attached_seals,
+                0,
+            )?;
+            drained_seal_work = work;
+            if let Some(sbatch) = maybe_pne_batch {
+                if !sbatch.storage.is_empty() {
+                    for (k, v) in sbatch.storage {
+                        batch.storage.insert(k, v);
+                    }
+                }
+            }
+        }
+
+        let mut final_supply = post_fee_supply;
+        let mut epoch_settled = false;
+        let mut new_notes_grew = false;
+        if is_v13 && active_params.allow_storage_consensus {
+            let overlay: Arc<dyn StateProvider> = if batch.storage.is_empty() {
+                base_provider.clone()
+            } else {
+                Arc::new(fort_state::ChainedStateOverlay::new(
+                    base_provider.clone(),
+                    vec![(Arc::new(batch.clone()), exec_roots)],
+                )?)
+            };
+            let epoch_eng = crate::epoch::EpochEngine::new(overlay.clone(), epoch_cfg.clone());
+            let epoch_st = epoch_eng.load_state().unwrap_or_default();
+            // `MONETARY-001` / `CONSENSUS-012`: Use the unified synchronized epoch helper shared with `scheduler.rs`!
+            let current_epoch = current_consensus_epoch(
+                overlay.clone(),
+                chain_id,
+                height,
+                epoch_cfg.blocks_per_epoch,
+            );
+            // Record deterministic BFT attestation weight for registered storage providers (no-op if unregistered).
+            if proposer_bft_weight > 0 && !epoch_st.providers.is_empty() {
+                let att_batch = epoch_eng.stage_record_bft_attestation_weights(
+                    current_epoch,
+                    &[(proposer, proposer_bft_weight)],
+                )?;
+                if !att_batch.storage.is_empty() {
+                    for (k, v) in att_batch.storage {
+                        batch.storage.insert(k, v);
+                    }
+                }
+            }
+            if is_epoch_boundary {
+                let post_att_overlay: Arc<dyn StateProvider> =
+                    Arc::new(fort_state::ChainedStateOverlay::new(
+                        base_provider.clone(),
+                        vec![(Arc::new(batch.clone()), exec_roots)],
+                    )?);
+                let beacon_eng =
+                    crate::beacon::BeaconEngine::new(post_att_overlay.clone(), genesis_hash);
+                let (beacon_rec, beacon_batch) =
+                    beacon_eng.stage_finalize_epoch(current_epoch, epoch_cfg.min_beacon_reveals)?;
+                if !beacon_batch.storage.is_empty() {
+                    for (k, v) in beacon_batch.storage {
+                        batch.storage.insert(k, v);
+                    }
+                }
+                let epoch_eng2 =
+                    crate::epoch::EpochEngine::new(post_att_overlay.clone(), epoch_cfg.clone());
+                let arch_svc = crate::archive_service::ArchiveService::new(post_att_overlay.clone());
+                let por_eng = crate::por::PorAuditEngine::new(post_att_overlay.clone());
+                let pne2 =
+                    crate::prover_network::ProverNetworkEngine::new(post_att_overlay.clone());
+                let mut prover_payout_addresses = pne2
+                    .payout_addresses_for_work(&drained_seal_work)
+                    .unwrap_or_default();
+                // `MONETARY-004` / `PRIVACY-002`: Also resolve registered `forts2:` addresses for
+                // prior-epoch maturing `ProofNetwork` pending liabilities (even if the prover did
+                // not submit new seals in the maturity epoch).
+                if let Ok(ep_st_pending) = epoch_eng2.load_state() {
+                    for liab in &ep_st_pending.pending_liabilities {
+                        if !liab.matured
+                            && !liab.cancelled
+                            && liab.pillar == crate::RewardPillar::ProofNetwork
+                            && !prover_payout_addresses.contains_key(&liab.payout_commitment)
+                        {
+                            if let Ok(Some(addr)) =
+                                pne2.get_prover_payout_address(&liab.payout_commitment)
+                            {
+                                prover_payout_addresses.insert(liab.payout_commitment, addr);
+                            }
+                        }
+                    }
+                }
+                let work_weights = crate::epoch::EpochWorkWeights {
+                    archive_shards_by_provider: arch_svc
+                        .confirmed_shards_by_provider()
+                        .unwrap_or_default(),
+                    bft_weight_by_provider: epoch_eng2
+                        .bft_attestation_weights_for_epoch(current_epoch)
+                        .unwrap_or_default(),
+                    por_audits_by_provider: por_eng
+                        .por_passed_credits_for_epoch(current_epoch)
+                        .unwrap_or_default(),
+                    prover_payout_addresses,
+                };
+                let base_supply = final_supply
+                    .clone()
+                    .unwrap_or_else(|| crate::economics::SupplySnapshot::genesis_baseline(chain_id));
+                let (receipt, epoch_batch) = epoch_eng2.stage_settle_epoch(
+                    current_epoch,
+                    &beacon_rec,
+                    drained_seal_work,
+                    &work_weights,
+                    excluded_now,
+                    &base_supply,
+                )?;
+                for (k, v) in epoch_batch.storage {
+                    batch.storage.insert(k, v);
+                }
+                if !epoch_batch.new_notes.is_empty() {
+                    batch.new_notes.extend(epoch_batch.new_notes);
+                    new_notes_grew = true;
+                }
+                // `STORAGE-014`: Prune settled epoch PoR challenge & credit keys cleanly.
+                if let Ok(prune_batch) = por_eng.stage_prune_epoch(current_epoch) {
+                    for (k, v) in prune_batch.storage {
+                        batch.storage.insert(k, v);
+                    }
+                }
+                final_supply = Some(receipt.next_supply_snapshot);
+                epoch_settled = true;
+            }
+        }
+
+        // `MONETARY-008/011`: Verify supply invariants with `next_supply_ext` and bind `supply_root_with_ext`!
+        let (final_supply_state, final_supply_root) = if active_params.enable_fip104_supply_root() {
+            let sup = final_supply
+                .unwrap_or_else(|| crate::economics::SupplySnapshot::genesis_baseline(chain_id));
+            sup.verify_invariants_for_chain_with_ext(chain_id, &next_supply_ext)?;
+            let st = fort_state::SupplyState::from(sup);
+            let sroot = st.supply_root_with_ext(&next_supply_ext);
+            (Some(st), Some(sroot))
+        } else {
+            (consensus_meta_base.supply_snapshot.clone(), None)
+        };
+        consensus_meta_base.supply_snapshot = final_supply_state.clone();
+        consensus_meta_base.excluded_validators = next_excluded.to_vec();
+
+        // Compute `next_meta_ext` over the post-subsystem overlay so an epoch settlement that JUST
+        // ran immediately reflects updated `EpochEngine` state and passes former `active_committee`
+        // as `prev_committee` (`CONSENSUS-001` / `STORAGE-002`)!
+        let post_sub_overlay: Arc<dyn StateProvider> =
+            if epoch_settled || !batch.storage.is_empty() {
+                Arc::new(fort_state::ChainedStateOverlay::new(
+                    base_provider.clone(),
+                    vec![(Arc::new(batch.clone()), exec_roots)],
+                )?)
+            } else {
+                base_provider.clone()
+            };
+        let next_meta_ext = Self::compute_next_chain_meta_ext_static(
+            chain_id,
+            post_sub_overlay,
+            height,
+            proposer,
+            upgrade_signal,
+            next_excluded,
+            bootstrap_next_active,
+            epoch_settled,
+        );
+        if new_notes_grew {
+            batch.precomputed_transition = None;
+        }
+        // `STORAGE-002`: Populate `batch.meta`, `batch.chain_meta_ext`, and `batch.supply_ext`
+        // STRICTLY BEFORE computing `final_roots` via `preview_batch_roots_staged(batch)`!
+        batch.meta = Some(consensus_meta_base);
+        batch.chain_meta_ext = if next_meta_ext.is_empty() {
+            None
+        } else {
+            Some(next_meta_ext)
+        };
+        batch.supply_ext = if next_supply_ext.is_empty() {
+            None
+        } else {
+            Some(next_supply_ext)
+        };
+
+        let final_roots = base_provider.preview_batch_roots_staged(batch)?;
+
+        let (beacon_root, storage_root, archive_manifest_root) = if is_v13 {
+            let final_overlay: Arc<dyn StateProvider> = if batch.storage.is_empty() {
+                base_provider
+            } else {
+                Arc::new(fort_state::ChainedStateOverlay::new(
+                    base_provider,
+                    vec![(Arc::new(batch.clone()), final_roots)],
+                )?)
+            };
+            let br = crate::beacon::BeaconEngine::new(final_overlay.clone(), genesis_hash)
+                .beacon_root()?;
+            let sr = crate::epoch::EpochEngine::new(final_overlay.clone(), epoch_cfg)
+                .storage_root()?;
+            let ar = crate::archive_service::ArchiveService::new(final_overlay)
+                .archive_manifest_root()?;
+            (Some(br), Some(sr), Some(ar))
+        } else {
+            (None, None, None)
+        };
+
+        Ok((
+            final_roots,
+            beacon_root,
+            storage_root,
+            archive_manifest_root,
+            final_supply_state,
+            final_supply_root,
+            epoch_settled,
+        ))
     }
 
     pub fn active_protocol_params(&self, height: u64) -> ProtocolParams {
@@ -1329,13 +2124,14 @@ impl FortNode {
         height: u64,
         ancestors: &[StagedBlockProposal],
     ) -> ProtocolParams {
-        let (latest_height, mut act, mut recent, votes) = {
+        let (latest_height, mut act, mut recent, votes, mut excluded_now) = {
             let h = self.history.read().unwrap();
             (
                 h.latest_height,
                 h.activated_upgrades.clone(),
                 h.recent_headers.iter().cloned().collect::<Vec<_>>(),
                 h.readiness_votes.clone(),
+                h.excluded_validators.clone(),
             )
         };
         for anc in ancestors {
@@ -1347,10 +2143,37 @@ impl FortNode {
                 for (&v, &h) in &anc.next_activated {
                     act.entry(v).or_insert(h);
                 }
+                for addr in &anc.newly_excluded {
+                    if !excluded_now.contains(addr) {
+                        excluded_now.push(*addr);
+                    }
+                }
             }
         }
+        excluded_now.sort();
+        excluded_now.dedup();
+        let active_provider: Arc<dyn StateProvider> = if ancestors.is_empty() {
+            self.provider.clone()
+        } else {
+            fort_state::ChainedStateOverlay::new(
+                self.provider.clone(),
+                ancestors
+                    .iter()
+                    .map(|a| (a.batch.clone(), a.roots))
+                    .collect(),
+            )
+            .map(|o| Arc::new(o) as Arc<dyn StateProvider>)
+            .unwrap_or_else(|_| self.provider.clone())
+        };
         if height > latest_height {
-            self.resolve_signaling_activations(height, &recent, &votes, &mut act);
+            self.resolve_signaling_activations_with_provider(
+                active_provider,
+                &excluded_now,
+                height,
+                &recent,
+                &votes,
+                &mut act,
+            );
         }
         self.config
             .protocol_schedule
@@ -1643,16 +2466,46 @@ impl FortNode {
         })?;
         // [A-H04] Under V10+ BFT, validate certificates against the active committee matching
         // `blk.header.committee_root` (excluding equivocators), never un-excluded `trusted_validators`!
-        let v10_bft = self
-            .active_protocol_params(cert.height)
-            .enable_bft_consensus();
-        let active_comm_owned: Option<Vec<Address>> = if self.config.trusted_validators.is_empty() {
+        let active_params_cert = self.active_protocol_params(cert.height);
+        let v10_bft = active_params_cert.enable_bft_consensus();
+        let weighted_bft = active_params_cert.enable_weighted_bft_committee();
+        let selected_weighted = if weighted_bft {
+            Some(self.selected_weighted_committee())
+        } else {
+            None
+        };
+        let active_comm_owned: Option<Vec<Address>> = if self.config.trusted_validators.is_empty()
+            && selected_weighted
+                .as_ref()
+                .map(|s| s.frozen_fallback)
+                .unwrap_or(true)
+        {
             None
         } else if v10_bft {
             let cur_active = self.active_committee();
-            if blk.header.committee_root == Some(compute_committee_root(&cur_active)) {
+            let weighted_root_match = selected_weighted.as_ref().and_then(|sel| {
+                let expected = if !sel.frozen_fallback && !sel.seats.is_empty() {
+                    crate::committee::compute_weighted_committee_root(&sel.seats)
+                } else {
+                    compute_committee_root(&cur_active)
+                };
+                if blk.header.committee_root == Some(expected) {
+                    let mut v: Vec<Address> = sel.seats.iter().map(|s| s.validator).collect();
+                    v.sort();
+                    v.dedup();
+                    Some(v)
+                } else {
+                    None
+                }
+            });
+            if let Some(w_addrs) = weighted_root_match {
+                Some(w_addrs)
+            } else if blk.header.committee_root == Some(compute_committee_root(&cur_active)) {
                 Some(cur_active)
             } else {
+                None
+            }
+            .or_else(|| {
                 let mut prior_excluded: Vec<Address> = Vec::new();
                 let mut complete_walk = true;
                 for h in 1..cert.height {
@@ -1674,34 +2527,97 @@ impl FortNode {
                 {
                     Some(hist_comm)
                 } else {
-                    bail!(
-                        "historical V10+ finality certificate at height {}: cannot verify committee_root against active committee",
-                        cert.height
-                    );
+                    None
                 }
-            }
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "historical V10+ finality certificate at height {}: cannot verify committee_root against active committee",
+                    cert.height
+                )
+            })
+            .map(Some)?
         } else {
             Some(self.config.trusted_validators.clone())
         };
-        let min_quorum = match (&active_comm_owned, v10_bft) {
-            (Some(comm), true) => crate::upgrade::strict_bft_quorum(comm.len()),
-            _ => self.quorum_threshold_for_height(cert.height),
-        };
-        cert.check_quorum(
-            self.config.chain_id,
-            self.config.genesis_hash,
-            active_comm_owned.as_deref(),
-            min_quorum,
-        )
-        .map_err(|reason| {
-            anyhow!(
-                "historical finality certificate height={} reason={} attestations={} threshold={}",
-                cert.height,
-                reason,
-                cert.attestations.len(),
-                min_quorum
+        if weighted_bft {
+            // `CONSENSUS-001`: Under V13+ weighted BFT, validate attestations STRICTLY against
+            // exact weighted `> 2/3` seat quorum (NO equal-weight fallback when weighted seats are active!).
+            let sel = selected_weighted.unwrap_or_else(|| self.selected_weighted_committee());
+            let seats = sel.seats;
+            let weight_map: HashMap<Address, u128> =
+                seats.iter().map(|s| (s.validator, u128::from(s.weight))).collect();
+            let total_weight: u128 = seats.iter().map(|s| u128::from(s.weight)).sum();
+            let mut seen_signers = HashSet::new();
+            let mut signed_weight: u128 = 0;
+            for att in &cert.attestations {
+                ensure!(
+                    att.height == cert.height
+                        && att.block_hash == cert.block_hash
+                        && att.roots == cert.roots
+                        && att.manifest_hash == cert.manifest_hash
+                        && att.verify(self.config.chain_id, self.config.genesis_hash),
+                    "historical weighted finality certificate height={} invalid attestation",
+                    cert.height
+                );
+                if seen_signers.insert(att.validator) {
+                    if let Some(&w) = weight_map.get(&att.validator) {
+                        signed_weight = signed_weight.saturating_add(w);
+                    }
+                }
+            }
+            if !sel.frozen_fallback && !seats.is_empty() {
+                ensure!(
+                    crate::committee::has_weighted_supermajority(signed_weight, total_weight),
+                    "historical weighted finality certificate height={} insufficient weighted quorum ({signed_weight}/{total_weight})",
+                    cert.height
+                );
+            } else if total_weight > 0
+                && crate::committee::has_weighted_supermajority(signed_weight, total_weight)
+            {
+                // Equal-weight bootstrap fallback passed weighted supermajority!
+            } else {
+                let min_quorum = match (&active_comm_owned, v10_bft) {
+                    (Some(comm), true) => crate::upgrade::strict_bft_quorum(comm.len()),
+                    _ => self.quorum_threshold_for_height(cert.height),
+                };
+                cert.check_quorum(
+                    self.config.chain_id,
+                    self.config.genesis_hash,
+                    active_comm_owned.as_deref(),
+                    min_quorum,
+                )
+                .map_err(|reason| {
+                    anyhow!(
+                        "historical finality certificate height={} reason={} attestations={} threshold={}",
+                        cert.height,
+                        reason,
+                        cert.attestations.len(),
+                        min_quorum
+                    )
+                })?;
+            }
+        } else {
+            let min_quorum = match (&active_comm_owned, v10_bft) {
+                (Some(comm), true) => crate::upgrade::strict_bft_quorum(comm.len()),
+                _ => self.quorum_threshold_for_height(cert.height),
+            };
+            cert.check_quorum(
+                self.config.chain_id,
+                self.config.genesis_hash,
+                active_comm_owned.as_deref(),
+                min_quorum,
             )
-        })?;
+            .map_err(|reason| {
+                anyhow!(
+                    "historical finality certificate height={} reason={} attestations={} threshold={}",
+                    cert.height,
+                    reason,
+                    cert.attestations.len(),
+                    min_quorum
+                )
+            })?;
+        }
         if blk.header.chain_id != cert.chain_id || blk.header.height != cert.height {
             bail!(
                 "historical finality certificate chain/height mismatch at height {}",
@@ -1786,20 +2702,28 @@ impl FortNode {
         let recorded = self
             .provider
             .get_signed_checkpoint_hashes(self.config.chain_id, &validator)?;
-        // [A-H01] Inspect BOTH checkpoint watermarks AND BFT vote/lock records so BFT validators
-        // pass continuity cleanly across restarts and fail closed on stale/conflicting commits!
+        // [A-H01 / CONSENSUS-003] Inspect checkpoint watermarks, BFT vote WAL, AND per-height BFT lock
+        // records so pipelined Chained HotStuff validators survive restarts cleanly while failing closed
+        // on any unbacked gap, gap > MAX_CHAINED_PIPELINE_DEPTH, or conflicting-hash regression!
         let bft_votes = self
             .provider
             .get_bft_votes(self.config.chain_id, &validator)?;
         let bft_lock = self
             .provider
             .load_bft_lock_state(self.config.chain_id, &validator)?;
+        let per_height_locks = self
+            .provider
+            .list_bft_lock_states(self.config.chain_id, &validator)?;
         let local_h = self.latest_height();
         let initialized = self
             .provider
             .is_signer_initialized(self.config.chain_id, &validator)?;
 
-        if recorded.is_empty() && bft_votes.is_empty() && bft_lock.is_none() {
+        if recorded.is_empty()
+            && bft_votes.is_empty()
+            && bft_lock.is_none()
+            && per_height_locks.is_empty()
+        {
             if local_h == 0 {
                 // True first startup on a clean genesis volume: persist durable identity sentinel.
                 if self.is_durable_signer() && !initialized {
@@ -1822,11 +2746,8 @@ impl FortNode {
         }
 
         if let Some((&highest_h, &highest_hash)) = recorded.iter().next_back() {
-            // In V10+ BFT consensus, `record_bft_vote_durably` writes the Commit watermark for
-            // `local_h + 1` BEFORE receiving the Commit QC and committing `local_h + 1` to disk.
-            // A SIGTERM/crash in that window leaves `highest_h == local_h + 1` with a matching
-            // BFT `"commit"` vote; allow catching up that single in-flight height while still
-            // failing closed on any gap >= 2 or any non-BFT / conflicting-hash regression!
+            // `CONSENSUS-002`: Height-only checkpoints are now recorded strictly on finalization,
+            // while still preserving backward-compatible single-height recovery for pre-v0.8.7 disks.
             let in_flight_bft_commit = highest_h == local_h.saturating_add(1)
                 && bft_votes.iter().any(|((h, _, vt), bh)| {
                     *h == highest_h && vt == "commit" && *bh == highest_hash
@@ -1855,7 +2776,20 @@ impl FortNode {
             .filter(|((_, _, vt), _)| vt == "commit")
             .max_by_key(|((h, r, _), _)| (*h, *r))
         {
-            if local_h + 1 < *highest_commit_h {
+            const MAX_PIPELINE_GAP: u64 = 3;
+            let gap = highest_commit_h.saturating_sub(local_h);
+            let backed_by_durable_pipeline = gap <= MAX_PIPELINE_GAP
+                && (local_h.saturating_add(1)..=*highest_commit_h).all(|h| {
+                    let has_commit = bft_votes
+                        .iter()
+                        .any(|((vh, _, vt), _)| *vh == h && vt == "commit");
+                    let has_lock = per_height_locks
+                        .get(&h)
+                        .and_then(|l| l.locked_block_hash)
+                        .is_some();
+                    has_commit && (gap <= 1 || has_lock)
+                });
+            if *highest_commit_h > local_h && !backed_by_durable_pipeline {
                 bail!(
                     "signer continuity violation: validator {} previously emitted BFT Commit for height {highest_commit_h}, but local ledger is at stale height {local_h}",
                     validator.to_bech32m(),
@@ -2034,11 +2968,11 @@ impl FortNode {
                 roots,
                 manifest_hash,
                 validator: self.validator_address(),
-                sig_alg: self.config.validator_key.alg,
+                sig_alg: self.validator_signer.sig_alg(),
                 pubkey: Vec::new(),
                 signature: Vec::new(),
             }
-            .sign(&self.config.validator_key)?;
+            .sign_with_signer(self.validator_signer.as_ref())?;
             if height > 0 {
                 let mut hist = self.history.write().unwrap();
                 if hist.latest_height == height && hist.last_block_hash == block_hash {
@@ -2187,11 +3121,8 @@ impl FortNode {
             )?;
         }
         let meta = snapshot.meta.clone();
-        self.provider
-            .import_snapshot_verified(snapshot, checkpoint.roots, expected_manifest)?;
-
-        // [A-H05] Derive exact Commit QC `statement_hash` for V10+ snapshot checkpoints so the next
-        // block's `parent_qc_hash` is verified/built deterministically even without the prior QC struct!
+        // [A-H05] + `STORAGE-005/010`: Derive exact Commit QC `statement_hash` for V10+ snapshot
+        // checkpoints and import BOTH snapshot + `last_bft_qc_statement_hash` in ONE atomic transaction!
         let hydrated_qc_stmt_hash = if checkpoint.protocol_version >= PROTOCOL_VERSION_V10_BFT
             && checkpoint.height > 0
         {
@@ -2199,10 +3130,12 @@ impl FortNode {
         } else {
             None
         };
-        if let Ok(mut persisted_meta) = self.provider.get_chain_meta() {
-            persisted_meta.last_bft_qc_statement_hash = hydrated_qc_stmt_hash;
-            let _ = self.provider.commit_chain_meta(persisted_meta);
-        }
+        self.provider.import_snapshot_verified_with_qc_hash(
+            snapshot,
+            checkpoint.roots,
+            expected_manifest,
+            hydrated_qc_stmt_hash,
+        )?;
 
         // Atomically restore LocalFeeMarket & BlockHistory from verified durable ChainMeta (`[P0-03]`),
         // keeping local finality SEPARATE from untrusted snapshot metadata (`[P0-04]`)!
@@ -2366,6 +3299,10 @@ impl FortNode {
     /// validates proposer signature, trusted membership, parent link, protocol version, tx/witness roots,
     /// deterministically executes the block, asserts exact state/receipt/fee root equality, and commits!
     pub async fn apply_verified_block(&self, block: Block) -> Result<()> {
+        Box::pin(self.apply_verified_block_inner(block)).await
+    }
+
+    async fn apply_verified_block_inner(&self, block: Block) -> Result<()> {
         let (expected_height, expected_parent, prev_ts, activated) = {
             let hist = self.history.read().unwrap();
             (
@@ -2377,6 +3314,12 @@ impl FortNode {
         };
         if block.header.chain_id != self.config.chain_id {
             bail!("delta block chain_id mismatch");
+        }
+        if let Some(hdr_gen) = block.header.genesis_hash {
+            ensure!(
+                hdr_gen == self.config.genesis_hash,
+                "delta block {expected_height} genesis_hash mismatch (CONSENSUS-010)"
+            );
         }
         if block.header.height != expected_height {
             bail!(
@@ -2400,7 +3343,11 @@ impl FortNode {
         if !block.header.verify_proposer_sig() {
             bail!("invalid proposer signature on delta block {expected_height}");
         }
+        // `CONSENSUS-001`: Allow proposers from the active committee (which includes dynamically
+        // elected non-bootstrap V13+ weighted seats) as well as static `trusted_validators` pre-V13!
+        let pre_active_comm = self.active_committee();
         if !self.config.trusted_validators.is_empty()
+            && !pre_active_comm.contains(&block.header.proposer)
             && !self.config.trusted_validators.contains(&block.header.proposer)
         {
             bail!(
@@ -2441,8 +3388,13 @@ impl FortNode {
         let mut newly_excluded: Vec<Address> = Vec::new();
         let mut verified_bft_cert: Option<(QuorumCertificate, FinalityCertificate)> = None;
         if active_params.enable_bft_consensus() {
-            let active_comm = self.active_committee();
-            let expected_comm_root = compute_committee_root(&active_comm);
+            let excluded_now = self.excluded_validators();
+            let active_comm = self.active_committee_with_excluded(&excluded_now);
+            let expected_comm_root = self.expected_committee_root_for_height_with_provider(
+                &active_params,
+                self.provider.clone(),
+                &excluded_now,
+            );
             ensure!(
                 block.header.committee_root == Some(expected_comm_root),
                 "delta BFT block {expected_height} committee_root mismatch"
@@ -2452,9 +3404,13 @@ impl FortNode {
                 block.header.parent_qc_hash == expected_pqc,
                 "delta BFT block {expected_height} parent_qc_hash mismatch"
             );
-            if let Some(expected_proposer) =
-                deterministic_proposer(&active_comm, expected_height, block.header.round)
-            {
+            if let Some(expected_proposer) = self.expected_proposer_for_height_with_provider(
+                expected_height,
+                block.header.round,
+                &active_params,
+                self.provider.clone(),
+                &excluded_now,
+            ) {
                 ensure!(
                     block.header.proposer == expected_proposer,
                     "delta BFT block {expected_height} round {} proposer {} != expected {}",
@@ -2542,29 +3498,6 @@ impl FortNode {
                     && block.header.storage_root.is_none()
                     && block.header.archive_manifest_root.is_none(),
                 "pre-V13 delta block {expected_height} cannot carry V13 header commitments"
-            );
-        } else {
-            let expected_beacon_root = crate::beacon::BeaconEngine::new(
-                self.provider.clone(),
-                self.config.genesis_hash,
-            )
-            .beacon_root()?;
-            let expected_storage_root = crate::epoch::EpochEngine::new(
-                self.provider.clone(),
-                crate::epoch::EpochConfig {
-                    chain_id: self.config.chain_id,
-                    ..Default::default()
-                },
-            )
-            .storage_root()?;
-            let expected_archive_root =
-                crate::archive_service::ArchiveService::new(self.provider.clone())
-                    .archive_manifest_root()?;
-            ensure!(
-                block.header.beacon_root == Some(expected_beacon_root)
-                    && block.header.storage_root == Some(expected_storage_root)
-                    && block.header.archive_manifest_root == Some(expected_archive_root),
-                "V13 delta block {expected_height} beacon/storage/archive header roots mismatch"
             );
         }
 
@@ -2695,14 +3628,114 @@ impl FortNode {
         )
         .await?;
 
-        let (final_roots, mut batch, computed_receipts_root) = {
+        fm_snapshot.update_after_block(&exec_out.gas_by_target);
+        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
+        let mut next_supply_ext = self.provider.get_supply_ext().unwrap_or_default();
+        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
+            .unspent_sponsor_budgets
+            .saturating_add(exec_out.total_sponsor_funded)
+            .saturating_sub(exec_out.total_sponsor_debited);
+        let (_, post_fee_supply_state) = self.next_supply_commitment(
+            &active_params,
+            &prev_meta,
+            &next_supply_ext,
+            exec_out.total_base_fee_burned,
+            exec_out.total_priority_tips,
+            exec_out.vesting_releases,
+            exec_out.total_contract_burned,
+            exec_out.total_custody_credit,
+            exec_out.total_custody_debit,
+        )?;
+        let excluded_now = self.excluded_validators();
+        let mut next_excluded = prev_meta.excluded_validators.clone();
+        for addr in &newly_excluded {
+            if !next_excluded.contains(addr) {
+                next_excluded.push(*addr);
+            }
+        }
+        next_excluded.sort();
+        next_excluded.dedup();
+        let bootstrap_next_active = self.bootstrap_committee_with_excluded(&next_excluded);
+        let (mut finalized_height, mut finalized_block_hash, pending_votes_json, history_synced_floor) = {
+            let hist = self.history.read().unwrap();
+            let votes_j = hist
+                .readiness_votes
+                .iter()
+                .filter(|v| !next_activated.contains_key(&v.target_version))
+                .filter_map(|v| serde_json::to_string(v).ok())
+                .collect::<Vec<_>>();
+            (
+                hist.finalized_height,
+                hist.finalized_block_hash,
+                votes_j,
+                hist.history_synced_floor,
+            )
+        };
+        let block_hash = block.header.block_hash();
+        let next_qc_stmt_hash = verified_bft_cert
+            .as_ref()
+            .map(|(qc, _)| qc.statement_hash())
+            .or(prev_meta.last_bft_qc_statement_hash);
+        if verified_bft_cert.is_some() && expected_height > finalized_height {
+            finalized_height = expected_height;
+            finalized_block_hash = block_hash;
+        }
+        let consensus_meta_base = ChainMeta {
+            height: block.header.height,
+            last_block_hash: block_hash,
+            last_timestamp_ms: Some(block.header.timestamp_ms),
+            active_protocol_version: active_params.protocol_version,
+            min_base_fee: fm_snapshot.min_base_fee,
+            hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
+            activated_upgrades: next_activated.clone(),
+            finalized_height,
+            finalized_block_hash,
+            pending_upgrade_votes_json: pending_votes_json.clone(),
+            history_synced_floor,
+            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes.clone(),
+            note_tree_epoch: prev_meta.note_tree_epoch,
+            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots.clone(),
+            cert_sync_cursor: prev_meta.cert_sync_cursor,
+            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors.clone(),
+            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors.clone(),
+            excluded_validators: next_excluded.clone(),
+            last_bft_qc_statement_hash: next_qc_stmt_hash,
+            supply_snapshot: post_fee_supply_state.clone(),
+        };
+        let proposer_bft_weight = self
+            .selected_weighted_committee()
+            .seats
+            .iter()
+            .find(|s| s.validator == block.header.proposer)
+            .map(|s| u128::from(s.weight))
+            .unwrap_or(1);
+        let (
+            final_roots,
+            mut batch,
+            computed_receipts_root,
+            expected_beacon_root,
+            expected_storage_root,
+            expected_archive_root,
+            expected_supply_root,
+        ) = {
             let provider_c = self.provider.clone();
+            let chain_id = self.config.chain_id;
+            let genesis_hash = self.config.genesis_hash;
             let exec_roots = exec_out.roots;
             let rcpts_c = exec_out.receipts.clone();
-            let enable_auto_drain = active_params.enable_multi_batch_seal();
+            let active_params_c = active_params.clone();
+            let excluded_c = excluded_now;
+            let next_excluded_c = next_excluded.clone();
+            let bootstrap_c = bootstrap_next_active;
             let blk_height = block.header.height;
+            let blk_proposer = block.header.proposer;
+            let blk_upgrade_sig = block.header.upgrade_signal;
+            let post_fee_supply_opt = post_fee_supply_state
+                .clone()
+                .map(crate::economics::SupplySnapshot::from);
             let seals_owned: Vec<fort_crypto::KoalaBatchSeal> =
                 attached_seals.iter().map(|s| (*s).clone()).collect();
+            let next_supply_ext_c = next_supply_ext.clone();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 use rayon::prelude::*;
                 let effective_verified = if !verified_seals_for_staging.is_empty() {
@@ -2712,28 +3745,63 @@ impl FortNode {
                 };
                 let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
                     seals_owned.iter().collect();
-                let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
-                let final_roots = if let Some(sbatch) = pne.stage_block_seals_and_epoch_rollover(
+                let (
+                    final_roots,
+                    br,
+                    sr,
+                    ar,
+                    _final_sup_st,
+                    final_sup_root,
+                    _epoch_settled,
+                ) = FortNode::stage_post_exec_subsystems(
+                    provider_c,
+                    chain_id,
+                    genesis_hash,
                     blk_height,
-                    enable_auto_drain,
+                    blk_proposer,
+                    blk_upgrade_sig,
+                    &active_params_c,
+                    &excluded_c,
+                    &next_excluded_c,
+                    &bootstrap_c,
+                    proposer_bft_weight,
+                    post_fee_supply_opt,
+                    next_supply_ext_c,
+                    consensus_meta_base,
                     &effective_verified,
                     &seal_refs,
-                )? {
-                    for (k, v) in sbatch.storage {
-                        batch.storage.insert(k, v);
-                    }
-                    provider_c.preview_batch_roots_staged(&mut batch)?
-                } else {
-                    exec_roots
-                };
+                    exec_roots,
+                    &mut batch,
+                )?;
                 let receipt_hashes: Vec<[u8; 32]> =
                     rcpts_c.par_iter().map(|r| r.digest()).collect();
                 let rroot = compute_list_root(&receipt_hashes);
-                Ok((final_roots, batch, rroot))
+                Ok((final_roots, batch, rroot, br, sr, ar, final_sup_root))
             })
             .await
             .map_err(|e| anyhow!("apply_verified_block root worker panicked: {e}"))??
         };
+        if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            ensure!(
+                block.header.beacon_root == expected_beacon_root
+                    && block.header.storage_root == expected_storage_root
+                    && block.header.archive_manifest_root == expected_archive_root,
+                "V13 delta block {expected_height} beacon/storage/archive header roots mismatch"
+            );
+        }
+        // `[VM-AUD-06]` / `CONSENSUS-012`: Mirror proposal validation's zero-gas reverting deposit check!
+        for (env, rcpt) in envs.iter().zip(exec_out.receipts.iter()) {
+            if let TxKind::Shielded(ref s) = env.body.kind {
+                if (s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit)
+                    && !rcpt.success
+                    && rcpt.gas_paid == 0
+                {
+                    bail!(
+                        "delta block {expected_height} contains reverting FIP-115 deposit transaction with zero gas_paid"
+                    );
+                }
+            }
+        }
         if final_roots.state_root != block.header.state_root
             || final_roots.accounts_root != block.header.accounts_root
             || final_roots.note_root != block.header.note_root
@@ -2751,118 +3819,30 @@ impl FortNode {
                 "delta block supplied receipts do not match locally executed receipts at height {expected_height} (NODE-C01)"
             );
         }
-
-        fm_snapshot.update_after_block(&exec_out.gas_by_target);
-        let block_hash = block.header.block_hash();
-        let (mut finalized_height, mut finalized_block_hash, pending_votes_json, history_synced_floor) = {
-            let hist = self.history.read().unwrap();
-            let votes_j = hist
-                .readiness_votes
-                .iter()
-                .filter(|v| !next_activated.contains_key(&v.target_version))
-                .filter_map(|v| serde_json::to_string(v).ok())
-                .collect::<Vec<_>>();
-            (
-                hist.finalized_height,
-                hist.finalized_block_hash,
-                votes_j,
-                hist.history_synced_floor,
-            )
-        };
-        let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
-        let (expected_supply_root, next_supply_state) = self.next_supply_commitment(
-            &active_params,
-            &prev_meta,
-            exec_out.total_base_fee_burned,
-            exec_out.total_priority_tips,
-            exec_out.vesting_releases,
-            exec_out.total_contract_burned,
-            exec_out.total_custody_credit,
-            exec_out.total_custody_debit,
-        )?;
         ensure!(
             block.header.supply_root == expected_supply_root,
             "delta block {expected_height} FIP-104 supply_root mismatch"
         );
-        let mut next_excluded = prev_meta.excluded_validators.clone();
-        for addr in &newly_excluded {
-            if !next_excluded.contains(addr) {
-                next_excluded.push(*addr);
-            }
-        }
-        next_excluded.sort();
-        next_excluded.dedup();
         if let Some((ref qc, _)) = verified_bft_cert {
-            if expected_height > finalized_height {
-                finalized_height = expected_height;
-                finalized_block_hash = block_hash;
-            }
             // Verify QC's manifest_hash matches deterministic post-commit manifest!
-            let mut check_batch = batch.clone();
-            check_batch.meta = Some(ChainMeta {
-                height: block.header.height,
-                last_block_hash: block_hash,
-                last_timestamp_ms: Some(block.header.timestamp_ms),
-                active_protocol_version: active_params.protocol_version,
-                min_base_fee: fm_snapshot.min_base_fee,
-                hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
-                activated_upgrades: next_activated.clone(),
-                finalized_height,
-                finalized_block_hash,
-                pending_upgrade_votes_json: pending_votes_json.clone(),
-                history_synced_floor,
-                signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes.clone(),
-                note_tree_epoch: prev_meta.note_tree_epoch,
-                retained_epoch_note_roots: prev_meta.retained_epoch_note_roots.clone(),
-                cert_sync_cursor: prev_meta.cert_sync_cursor,
-                cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors.clone(),
-                cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors.clone(),
-                excluded_validators: next_excluded.clone(),
-                last_bft_qc_statement_hash: Some(qc.statement_hash()),
-                supply_snapshot: next_supply_state.clone(),
-            });
             let expected_manifest = self
                 .provider
-                .preview_batch_manifest_hash(&check_batch, &final_roots)?;
+                .preview_batch_manifest_hash(&batch, &final_roots)?;
             ensure!(
                 qc.manifest_hash == expected_manifest && qc.roots == final_roots,
                 "delta BFT block {expected_height} Commit QC manifest/roots mismatch"
             );
         }
-        let next_qc_stmt_hash = verified_bft_cert
-            .as_ref()
-            .map(|(qc, _)| qc.statement_hash())
-            .or(prev_meta.last_bft_qc_statement_hash);
-        let new_meta = ChainMeta {
-            height: block.header.height,
-            last_block_hash: block_hash,
-            last_timestamp_ms: Some(block.header.timestamp_ms),
-            active_protocol_version: active_params.protocol_version,
-            min_base_fee: fm_snapshot.min_base_fee,
-            hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
-            activated_upgrades: next_activated.clone(),
-            finalized_height,
-            finalized_block_hash,
-            pending_upgrade_votes_json: pending_votes_json,
-            history_synced_floor,
-            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
-            note_tree_epoch: prev_meta.note_tree_epoch,
-            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
-            cert_sync_cursor: prev_meta.cert_sync_cursor,
-            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
-            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
-            excluded_validators: next_excluded.clone(),
-            last_bft_qc_statement_hash: next_qc_stmt_hash,
-            supply_snapshot: next_supply_state,
-        };
-        batch.meta = Some(new_meta);
         if let Some((_, ref cert)) = verified_bft_cert {
             if let Ok(cert_json) = serde_json::to_string(cert) {
                 batch.finality_cert_record = Some((expected_height, cert_json));
             }
         }
         if self.config.max_retained_blocks > 0 {
-            if let Ok(blk_json) = crate::packed::encode_block_storage(&block) {
+            let note_epoch_start = self.provider.active_note_epoch_and_len().ok();
+            if let Ok(blk_json) =
+                crate::packed::encode_block_storage_with_note_layout(&block, None, note_epoch_start)
+            {
                 let rcpt_pairs: Vec<([u8; 32], String)> = block
                     .receipts
                     .iter()
@@ -2871,8 +3851,13 @@ impl FortNode {
                 batch.block_record = Some((block.header.height, blk_json, rcpt_pairs));
             }
         }
-        // `staged_seal_batch` was already merged into `batch.storage` above before verifying roots/manifest.
-        self.provider.commit_batch(batch)?;
+        // `staged_seal_batch` and consensus `batch.meta`/`batch.chain_meta_ext` were already
+        // populated BEFORE computing `final_roots` (`STORAGE-002`); verify exact post-commit parity!
+        let committed_roots = self.provider.commit_batch(batch)?;
+        ensure!(
+            committed_roots.state_root == block.header.state_root,
+            "STORAGE-002: post-commit state_root diverged from block header at height {expected_height}"
+        );
         *self.fee_market.write().unwrap() = fm_snapshot;
 
         // Clear any included transactions (and conflicting spent nullifiers/sponsor nonces) from local mempool
@@ -3216,7 +4201,7 @@ impl FortNode {
     }
 
     pub fn validator_address(&self) -> Address {
-        self.config.validator_key.address()
+        self.validator_signer.address()
     }
 
     pub fn validator_key(&self) -> &PqKeypair {
@@ -3231,18 +4216,31 @@ impl FortNode {
         &self.provider
     }
 
-    /// Mints a genesis shielded note privately for `recipient` (local devnet/genesis only!).
+    /// Mints a genesis shielded note privately for `recipient` (local devnet/testnet genesis only —
+    /// strictly forbidden on Mainnet `Chain 4134` or after height `0` per `MONETARY-006` / `MONETARY-011`).
     pub fn mint_genesis_shielded_note(
         &self,
         recipient: &ShieldedPaymentAddress,
         value: u128,
         memo: &[u8],
     ) -> Result<(ShieldedNote, u64, StateRoots)> {
+        fort_state::ensure_genesis_liquid_mint_allowed(self.config.chain_id)?;
+        ensure!(
+            self.latest_height() == 0,
+            "genesis minting is only permitted at height 0 (current height {})",
+            self.latest_height()
+        );
         let (note, enc) = EncryptedNote::seal(recipient, value, NATIVE_FORT_ASSET_ID, memo)?;
         let cm = note.commitment();
         let before_len = self.provider.list_notes(0, usize::MAX)?.len() as u64;
         let mut batch = StateWriteBatch::default();
         batch.new_notes.push((cm, enc));
+        let mut supply_ext = self.provider.get_supply_ext().unwrap_or_default();
+        supply_ext.testnet_genesis_liquid = supply_ext
+            .testnet_genesis_liquid
+            .checked_add(value)
+            .ok_or_else(|| anyhow!("testnet_genesis_liquid overflow"))?;
+        batch.supply_ext = Some(supply_ext);
         let roots = self.provider.commit_batch(batch)?;
         self.history.write().unwrap().cached_checkpoint = None;
         Ok((note, before_len, roots))
@@ -3250,6 +4248,7 @@ impl FortNode {
 
     /// Deterministically mints a genesis shielded note across all multi-validator BFT genesis nodes
     /// so every validator computes the exact same height-0 `state_root` and `note_root` (`v0.6.0`).
+    /// Strictly forbidden on Mainnet `Chain 4134` or after height `0` (`MONETARY-006` / `MONETARY-011`).
     pub fn mint_genesis_shielded_note_deterministic(
         &self,
         recipient: &ShieldedPaymentAddress,
@@ -3258,6 +4257,12 @@ impl FortNode {
         kem_seed: &[u8; 32],
         blinding: [u8; 32],
     ) -> Result<(ShieldedNote, u64, StateRoots)> {
+        fort_state::ensure_genesis_liquid_mint_allowed(self.config.chain_id)?;
+        ensure!(
+            self.latest_height() == 0,
+            "genesis minting is only permitted at height 0 (current height {})",
+            self.latest_height()
+        );
         let (note, enc) = EncryptedNote::seal_deterministic(
             recipient,
             value,
@@ -3270,9 +4275,154 @@ impl FortNode {
         let before_len = self.provider.list_notes(0, usize::MAX)?.len() as u64;
         let mut batch = StateWriteBatch::default();
         batch.new_notes.push((cm, enc));
+        let mut supply_ext = self.provider.get_supply_ext().unwrap_or_default();
+        supply_ext.testnet_genesis_liquid = supply_ext
+            .testnet_genesis_liquid
+            .checked_add(value)
+            .ok_or_else(|| anyhow!("testnet_genesis_liquid overflow"))?;
+        batch.supply_ext = Some(supply_ext);
         let roots = self.provider.commit_batch(batch)?;
         self.history.write().unwrap().cached_checkpoint = None;
         Ok((note, before_len, roots))
+    }
+
+    /// Canonical Block-0 Mainnet `4134` / Maranaia `4314` monetary policy genesis installer WITH
+    /// a deterministic `FIP-103` bootstrap sponsor carved strictly out of Role 4 Pool 4's initial 10%
+    /// release (`MONETARY-006`, `MONETARY-012`, `Grok MONETARY-004`) so zero-liquid-supply Mainnet
+    /// genesis can pay gas for the very first vesting claim & governance calls cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_monetary_policy_genesis_with_bootstrap_sponsor(
+        &self,
+        genesis_ms: u64,
+        vesting_wasm: &[u8],
+        grants_dao_wasm: &[u8],
+        initial_authority_tag: [u8; 32],
+        bootstrap_sponsor_id: [u8; 32],
+        bootstrap_amount: u128,
+        max_fee_per_tx: u128,
+        max_spend_per_epoch: u128,
+        target_contract: Option<Address>,
+        expires_at_ms: u64,
+    ) -> Result<(Address, [Address; 5], StateRoots)> {
+        let chain_id = self.config.chain_id;
+        anyhow::ensure!(
+            fort_state::treasury::is_monetary_policy_chain(chain_id),
+            "install_monetary_policy_genesis_with_bootstrap_sponsor only applies to Mainnet (4134) and Maranaia (4314)"
+        );
+        anyhow::ensure!(
+            self.latest_height() == 0,
+            "genesis installation is only permitted at height 0"
+        );
+        anyhow::ensure!(
+            initial_authority_tag != [0u8; 32],
+            "initial_authority_tag must be non-zero"
+        );
+        let dao_addr = fort_state::treasury::dao_treasury_address_for_chain(chain_id);
+        let vesting_addrs = [
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 0),
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 1),
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 2),
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 3),
+            fort_state::treasury::vesting_contract_address_for_chain(chain_id, 4),
+        ];
+        if self.provider.get_account(&dao_addr)?.is_some() {
+            let roots = self.provider.state_roots()?;
+            return Ok((dao_addr, vesting_addrs, roots));
+        }
+        let active_proto = self.active_protocol_params(0).protocol_version;
+        let active_vm = self.vm.for_protocol(active_proto);
+        let prep_vest = active_vm.prepare_contract(vesting_wasm)?;
+        let prep_dao = active_vm.prepare_contract(grants_dao_wasm)?;
+        let grexie_recipient = fort_state::treasury::MainnetTreasury::GrexieTreasury.recipient()?;
+
+        let mut batch = fort_state::treasury::vesting_genesis_dao_v2_with_bootstrap_sponsor(
+            chain_id,
+            genesis_ms,
+            &prep_vest.component_bytes,
+            prep_vest.code_hash,
+            &grexie_recipient,
+            dao_addr,
+            bootstrap_sponsor_id,
+            bootstrap_amount,
+            max_fee_per_tx,
+            max_spend_per_epoch,
+            target_contract,
+            expires_at_ms,
+        )?;
+        batch
+            .code
+            .insert(prep_dao.code_hash, prep_dao.component_bytes.clone());
+        batch.accounts.insert(
+            dao_addr,
+            Account {
+                balance: 0,
+                code_hash: Some(prep_dao.code_hash),
+                ..Default::default()
+            },
+        );
+        // `MONETARY-006` + `Grok MONETARY-004` + Addendum:
+        // 1. Preserve the initialized `ChainMeta.supply_snapshot` and `supply_ext` populated by
+        //    `vesting_genesis_dao_v2_with_bootstrap_sponsor` (do NOT overwrite or double-count!).
+        // 2. Use chain-specific `timelockMs` (7 days on Mainnet 4134, 3 days on Maranaia 4314)
+        //    matching `contracts/FortitudeGrantsDAO.for:790`.
+        // 3. Stage DAO `init` on a `ChainedStateOverlay` over `batch`, merge, and commit ONCE atomically!
+        let pre_init_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+        let pre_init_overlay: Arc<dyn StateProvider> = Arc::new(fort_state::ChainedStateOverlay::new(
+            self.provider.clone(),
+            vec![(Arc::new(batch.clone()), pre_init_roots)],
+        )?);
+
+        let timelock_ms = if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
+            7 * 86_400_000u64
+        } else {
+            3 * 86_400_000u64
+        };
+        let mut init_payload = Vec::with_capacity(4 + 8 + 8 + 8 + 2 + 2);
+        init_payload.extend_from_slice(&fort_crypto::INIT_SELECTOR);
+        init_payload.extend_from_slice(&chain_id.to_le_bytes());
+        init_payload.extend_from_slice(&(7 * 86_400_000u64).to_le_bytes());
+        init_payload.extend_from_slice(&timelock_ms.to_le_bytes());
+        init_payload.extend_from_slice(&1500u16.to_le_bytes());
+        init_payload.extend_from_slice(&5500u16.to_le_bytes());
+
+        let init_ctx = fort_vm::ChainCallContext {
+            block_height: 0,
+            block_timestamp: genesis_ms,
+            tx_hash: fort_crypto::sha3_256(
+                format!("fort:{chain_id}:fip116:dao:init:v1:").as_bytes(),
+            ),
+            caller_tag: initial_authority_tag,
+            contract_address: dao_addr,
+            attached_value_commitment: [0u8; 32],
+            disclosed_value: None,
+            has_mode_b_deposit: false,
+        };
+        let snap = fort_state::StateSnapshot::from_provider(pre_init_overlay);
+        let init_res = active_vm
+            .execute_contract(
+                prep_dao.code_hash,
+                &prep_dao.component_bytes,
+                init_ctx,
+                init_payload,
+                2_000_000,
+                snap,
+                fort_state::AccessScope::Unrestricted,
+                0,
+            )
+            .await?;
+        match init_res.status {
+            fort_vm::VmStatus::Success(_) => {
+                if let Some(init_batch) = init_res.write_batch {
+                    batch.merge(init_batch);
+                }
+            }
+            other => {
+                anyhow::bail!("genesis FortitudeGrantsDAO init failed: {other:?}");
+            }
+        }
+        let roots = self.provider.commit_batch(batch)?;
+        self.history.write().unwrap().cached_checkpoint = None;
+        Ok((dao_addr, vesting_addrs, roots))
     }
 
     /// Deterministically installs the `FIP-101` / `FIP-116` monetary policy genesis contracts
@@ -3335,15 +4485,24 @@ impl FortNode {
                 ..Default::default()
             },
         );
-        self.provider.commit_batch(batch)?;
+        let pre_init_roots = self.provider.preview_batch_roots_staged(&mut batch)?;
+        let pre_init_overlay: Arc<dyn StateProvider> = Arc::new(fort_state::ChainedStateOverlay::new(
+            self.provider.clone(),
+            vec![(Arc::new(batch.clone()), pre_init_roots)],
+        )?);
 
-        // Deterministically initialize FortitudeGrantsDAO at height 0 (zero front-run window):
-        // votingPeriodMs = 7d, timelockMs = 3d, quorumBps = 1500 (15%), approvalBps = 5500 (55%)
+        // Deterministically initialize FortitudeGrantsDAO atomically at height 0 (zero front-run window):
+        // votingPeriodMs = 7d, timelockMs = 7d on Mainnet (4134) / 3d on Maranaia (4314), quorumBps = 1500, approvalBps = 5500
+        let timelock_ms = if chain_id == fort_state::treasury::MAINNET_CHAIN_ID {
+            7 * 86_400_000u64
+        } else {
+            3 * 86_400_000u64
+        };
         let mut init_payload = Vec::with_capacity(4 + 8 + 8 + 8 + 2 + 2);
         init_payload.extend_from_slice(&fort_crypto::INIT_SELECTOR);
         init_payload.extend_from_slice(&chain_id.to_le_bytes());
         init_payload.extend_from_slice(&(7 * 86_400_000u64).to_le_bytes());
-        init_payload.extend_from_slice(&(3 * 86_400_000u64).to_le_bytes());
+        init_payload.extend_from_slice(&timelock_ms.to_le_bytes());
         init_payload.extend_from_slice(&1500u16.to_le_bytes());
         init_payload.extend_from_slice(&5500u16.to_le_bytes());
 
@@ -3359,7 +4518,7 @@ impl FortNode {
             disclosed_value: None,
             has_mode_b_deposit: false,
         };
-        let snap = fort_state::StateSnapshot::from_provider(self.provider.clone());
+        let snap = fort_state::StateSnapshot::from_provider(pre_init_overlay);
         let init_res = active_vm
             .execute_contract(
                 prep_dao.code_hash,
@@ -3375,7 +4534,7 @@ impl FortNode {
         match init_res.status {
             fort_vm::VmStatus::Success(_) => {
                 if let Some(init_batch) = init_res.write_batch {
-                    self.provider.commit_batch(init_batch)?;
+                    batch.merge(init_batch);
                 }
             }
             other => {
@@ -3383,7 +4542,7 @@ impl FortNode {
             }
         }
 
-        let roots = self.provider.state_roots()?;
+        let roots = self.provider.commit_batch(batch)?;
         self.history.write().unwrap().cached_checkpoint = None;
         Ok((dao_addr, vesting_addrs, roots))
     }
@@ -3430,6 +4589,7 @@ impl FortNode {
 
     /// Deterministically seeds `count` individual shielded genesis accounts (each with `amount_per_account`
     /// atomic FORT) in a SINGLE atomic `StateWriteBatch` using Rayon parallel derivation + `append_bulk`.
+    /// Strictly forbidden on Mainnet `Chain 4134` or after height `0` (`MONETARY-006` / `MONETARY-011`).
     pub fn seed_genesis_bulk_shielded_accounts(
         &self,
         count: u32,
@@ -3438,6 +4598,14 @@ impl FortNode {
     ) -> Result<StateRoots> {
         use rayon::prelude::*;
         let chain_id = self.config.chain_id;
+        fort_state::ensure_genesis_liquid_mint_allowed(chain_id)?;
+        ensure!(
+            self.latest_height() == 0,
+            "bulk genesis seeding is only permitted at height 0"
+        );
+        let total_minted = u128::from(count)
+            .checked_mul(amount_per_account)
+            .ok_or_else(|| anyhow!("bulk genesis liquid mint overflow"))?;
         let entries: Vec<([u8; 32], EncryptedNote)> = (0..count)
             .into_par_iter()
             .map(|i| {
@@ -3454,17 +4622,35 @@ impl FortNode {
             .collect();
         let mut batch = StateWriteBatch::default();
         batch.new_notes = entries;
+        let mut supply_ext = self.provider.get_supply_ext().unwrap_or_default();
+        supply_ext.testnet_genesis_liquid = supply_ext
+            .testnet_genesis_liquid
+            .checked_add(total_minted)
+            .ok_or_else(|| anyhow!("testnet_genesis_liquid overflow"))?;
+        batch.supply_ext = Some(supply_ext);
         let roots = self.provider.commit_batch(batch)?;
         self.history.write().unwrap().cached_checkpoint = None;
         Ok(roots)
     }
 
-    /// Credits a genesis transparent account (for validator/bootstrap/testing).
+    /// Credits a genesis transparent account (local devnet/testnet genesis only — strictly forbidden
+    /// on Mainnet `Chain 4134` or after height `0` per `MONETARY-006`).
     pub fn credit_genesis_account(&self, addr: Address, amount: u128) -> Result<StateRoots> {
+        fort_state::ensure_genesis_liquid_mint_allowed(self.config.chain_id)?;
+        ensure!(
+            self.latest_height() == 0,
+            "credit_genesis_account is only permitted at height 0"
+        );
         let mut acct = self.provider.get_account(&addr)?.unwrap_or_default();
         acct.balance = acct.balance.saturating_add(amount);
         let mut batch = StateWriteBatch::default();
         batch.accounts.insert(addr, acct);
+        let mut supply_ext = self.provider.get_supply_ext().unwrap_or_default();
+        supply_ext.testnet_genesis_liquid = supply_ext
+            .testnet_genesis_liquid
+            .checked_add(amount)
+            .ok_or_else(|| anyhow!("testnet_genesis_liquid overflow"))?;
+        batch.supply_ext = Some(supply_ext);
         let roots = self.provider.commit_batch(batch)?;
         self.history.write().unwrap().cached_checkpoint = None;
         Ok(roots)
@@ -3528,7 +4714,12 @@ impl FortNode {
                                 "FIP-103 sponsor budget funding requires disclosed_value (not Mode B)"
                             ));
                         }
-                        fort_state::parse_fip103_sponsor_fund_payload(&s.payload)
+                        if s.payload.starts_with(fort_state::FIP103_SPONSOR_RECLAIM_MAGIC) {
+                            return Err(anyhow!(
+                                "MONETARY-008: FORT103R reclaim must not attach value"
+                            ));
+                        }
+                        fort_state::parse_fip103_sponsor_fund_payload_v2(&s.payload)
                             .map_err(|e| anyhow!("{e}"))?;
                     } else {
                         let has_code = self
@@ -3644,13 +4835,23 @@ impl FortNode {
                                 "FIP-103 sponsor budget funding cannot itself be gas-sponsored"
                             ));
                         }
-                        if s.disclosed_value.unwrap_or(0) == 0 || s.has_mode_b_deposit {
-                            return Err(anyhow!(
-                                "FIP-103 sponsor budget funding requires positive disclosed_value"
-                            ));
+                        if s.payload.starts_with(fort_state::FIP103_SPONSOR_RECLAIM_MAGIC) {
+                            if s.disclosed_value.unwrap_or(0) != 0 || s.has_mode_b_deposit {
+                                return Err(anyhow!(
+                                    "FIP-103 sponsor reclamation cannot attach disclosed_value or Mode B deposit"
+                                ));
+                            }
+                            fort_state::parse_fip103_sponsor_reclaim_payload(&s.payload)
+                                .map_err(|e| anyhow!("{e}"))?;
+                        } else {
+                            if s.disclosed_value.unwrap_or(0) == 0 || s.has_mode_b_deposit {
+                                return Err(anyhow!(
+                                    "FIP-103 sponsor budget funding requires positive disclosed_value"
+                                ));
+                            }
+                            fort_state::parse_fip103_sponsor_fund_payload_v2(&s.payload)
+                                .map_err(|e| anyhow!("{e}"))?;
                         }
-                        fort_state::parse_fip103_sponsor_fund_payload(&s.payload)
-                            .map_err(|e| anyhow!("{e}"))?;
                     }
                     if active_params.allow_clone_and_creator_init {
                         let is_init_opcode =
@@ -3714,7 +4915,13 @@ impl FortNode {
                         "shielded tx gas_price must be non-zero"
                     ));
                 }
-                let base_fee = self.base_fee_for(s.target_contract);
+                let (base_fee, hotspot_bps) = {
+                    let fm = self.fee_market.read().unwrap();
+                    (
+                        fm.base_fee_for(s.target_contract),
+                        fm.hotspot_multiplier_bps(s.target_contract),
+                    )
+                };
                 let pq_cost = if is_mode_a {
                     self.vm.pq_fuel().ml_dsa_65_verify
                 } else if s.fee_sponsor.is_some() {
@@ -3737,9 +4944,10 @@ impl FortNode {
                             "FIP-103 sponsor authorization must use ML-DSA-65"
                         ));
                     }
-                    let min_fee_needed = required_shielded_base_fee(
+                    let min_fee_needed = required_shielded_base_fee_with_hotspot(
                         active_params.fixed_resource_fees,
                         base_fee,
+                        hotspot_bps,
                         tx.body.gas_limit,
                         pq_cost,
                         s,
@@ -3766,6 +4974,32 @@ impl FortNode {
                         .provider
                         .get_sponsor_budget(&sp.sponsor_id)?
                         .ok_or_else(|| anyhow!("FIP-103 unknown sponsor_id"))?;
+                    // `DAO-001` / `MONETARY-008`: Enforce persisted `SponsorBudgetMeta` expiry and
+                    // `target_contract` scoping right at mempool admission!
+                    if let Some(meta) = self.provider.get_sponsor_budget_meta(&sp.sponsor_id)? {
+                        let ref_ts = self
+                            .history
+                            .read()
+                            .unwrap()
+                            .last_timestamp_ms
+                            .unwrap_or_else(|| {
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis() as u64
+                            });
+                        if meta.is_expired(ref_ts) {
+                            return Err(anyhow!("FIP-103 sponsor budget has expired"));
+                        }
+                        if let Some(scoped_target) = meta.target_contract {
+                            if s.target_contract != Some(scoped_target) {
+                                return Err(anyhow!(
+                                    "FIP-103 sponsor budget is scoped to target_contract {}",
+                                    scoped_target.to_bech32m()
+                                ));
+                            }
+                        }
+                    }
                     if sp.max_sponsored_fee > budget.max_fee_per_tx {
                         return Err(anyhow!(
                             "FIP-103 max_sponsored_fee {} exceeds sponsor cap {}",
@@ -3785,10 +5019,11 @@ impl FortNode {
                         return Err(anyhow!("FIP-103 sponsor epoch spending cap exceeded"));
                     }
                 } else {
-                    // Enforce fee floor matching scheduler execution rules (`[NODE-H02]`, `FIP-100`).
-                    let min_fee_needed = required_shielded_base_fee(
+                    // Enforce fee floor with local hotspot multiplier matching scheduler execution (`[NODE-H02]`, `MONETARY-013`).
+                    let min_fee_needed = required_shielded_base_fee_with_hotspot(
                         active_params.fixed_resource_fees,
                         base_fee,
+                        hotspot_bps,
                         tx.body.gas_limit,
                         pq_cost,
                         s,
@@ -3798,6 +5033,16 @@ impl FortNode {
                             "insufficient shielded fee: {} < base fee floor {}",
                             s.fee,
                             min_fee_needed
+                        ));
+                    }
+                }
+                // `Grok MONETARY-005`: Reject duplicate/historical output commitments at mempool admission!
+                fort_crypto::validate_unique_output_commitments(&s.output_commitments)
+                    .map_err(|e| anyhow!("duplicate output commitment in shielded tx: {e}"))?;
+                for cm in &s.output_commitments {
+                    if self.provider.has_note_commitment(cm)? {
+                        return Err(anyhow!(
+                            "shielded output commitment already exists in note tree (MONETARY-005)"
                         ));
                     }
                 }
@@ -3867,6 +5112,19 @@ impl FortNode {
                         "FIP-103 duplicate pending sponsor nonce already in mempool"
                     ));
                 }
+                // `NETWORK-015`: Per-sponsor pending mempool slot cap prevents one sponsor from
+                // monopolizing the entire mempool queue.
+                const MAX_MEMPOOL_TXS_PER_SPONSOR: usize = 64;
+                let sponsor_pending_count = mp
+                    .pending_sponsor_nonces
+                    .iter()
+                    .filter(|(sid, _)| *sid == sp.sponsor_id)
+                    .count();
+                if sponsor_pending_count >= MAX_MEMPOOL_TXS_PER_SPONSOR {
+                    return Err(anyhow!(
+                        "FIP-103 sponsor pending mempool slot cap ({MAX_MEMPOOL_TXS_PER_SPONSOR}) reached"
+                    ));
+                }
                 let budget = self
                     .provider
                     .get_sponsor_budget(&sp.sponsor_id)?
@@ -3895,17 +5153,71 @@ impl FortNode {
                 }
             }
         }
-        if mp.queue.len() >= self.config.max_mempool_txs {
-            return Err(anyhow!(
-                "mempool capacity ({}) exceeded; retry shortly",
-                self.config.max_mempool_txs
-            ));
-        }
-        if mp.total_bytes.saturating_add(exact_wire_bytes) > self.config.max_mempool_bytes {
-            return Err(anyhow!(
-                "mempool byte budget ({} bytes) exceeded; retry shortly",
-                self.config.max_mempool_bytes
-            ));
+        // `NETWORK-015`: Atomic fee-priority RBF eviction — pre-compute whether strictly lower-fee
+        // transactions free enough count AND bytes BEFORE mutating mempool state!
+        let fixed_fees = self
+            .active_protocol_params(self.latest_height() + 1)
+            .fixed_resource_fees;
+        let incoming_prio = tx_mempool_priority(&tx, fixed_fees);
+        if mp.queue.len() >= self.config.max_mempool_txs
+            || mp.total_bytes.saturating_add(exact_wire_bytes) > self.config.max_mempool_bytes
+        {
+            if exact_wire_bytes > self.config.max_mempool_bytes {
+                return Err(anyhow!(
+                    "transaction wire size ({exact_wire_bytes} bytes) exceeds mempool byte budget ({})",
+                    self.config.max_mempool_bytes
+                ));
+            }
+            let mut evictable: Vec<(usize, (u128, u128), usize)> = mp
+                .queue
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (qtx, sz))| {
+                    let prio = tx_mempool_priority(qtx, fixed_fees);
+                    if incoming_prio > prio {
+                        Some((i, prio, *sz))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            evictable.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut projected_len = mp.queue.len();
+            let mut projected_bytes = mp.total_bytes;
+            let mut to_evict_indices: Vec<usize> = Vec::new();
+            for (idx, _prio, sz) in evictable {
+                if projected_len < self.config.max_mempool_txs
+                    && projected_bytes.saturating_add(exact_wire_bytes)
+                        <= self.config.max_mempool_bytes
+                {
+                    break;
+                }
+                projected_len = projected_len.saturating_sub(1);
+                projected_bytes = projected_bytes.saturating_sub(sz);
+                to_evict_indices.push(idx);
+            }
+            if projected_len >= self.config.max_mempool_txs {
+                return Err(anyhow!(
+                    "mempool capacity ({}) exceeded; retry shortly",
+                    self.config.max_mempool_txs
+                ));
+            }
+            if projected_bytes.saturating_add(exact_wire_bytes) > self.config.max_mempool_bytes {
+                return Err(anyhow!(
+                    "mempool byte budget ({} bytes) exceeded; retry shortly",
+                    self.config.max_mempool_bytes
+                ));
+            }
+            // All capacity checks passed — remove selected indices in reverse order cleanly.
+            to_evict_indices.sort_unstable_by(|a, b| b.cmp(a));
+            for idx in to_evict_indices {
+                if let Some((evicted, ev_sz)) = mp.queue.remove(idx) {
+                    mp.seen_hashes.remove(&evicted.tx_hash());
+                    mp.untrack_tx(&evicted);
+                    mp.total_bytes = mp.total_bytes.saturating_sub(ev_sz);
+                }
+            }
         }
         mp.seen_hashes.insert(hash);
         mp.track_tx(&tx);
@@ -4208,7 +5520,7 @@ impl FortNode {
                     "FIP-103 sponsor budget funding requires disclosed_value"
                 ));
             }
-            let parsed = fort_state::parse_fip103_sponsor_fund_payload(&s.payload)
+            let parsed = fort_state::parse_fip103_sponsor_fund_payload_v2(&s.payload)
                 .map_err(|e| anyhow!("{e}"))?;
             let pq_fuel = self.vm.pq_fuel().shielded_proof_verify;
             if pq_fuel.saturating_add(50_000) > tx.body.gas_limit {
@@ -4218,6 +5530,24 @@ impl FortNode {
                 prev.remaining_budget
                     .checked_add(attached_value)
                     .ok_or_else(|| anyhow!("FIP-103 sponsor remaining_budget overflow"))?;
+            } else {
+                // `MONETARY-008`: Initial sponsor registration requires valid ML-DSA-65 PoP!
+                let Some((ref pk, ref sig)) = parsed.pop else {
+                    return Err(anyhow!(
+                        "MONETARY-008: FORT103F initial sponsor registration requires ML-DSA-65 Proof-of-Possession"
+                    ));
+                };
+                fort_crypto::verify_fip103_sponsor_pop(
+                    self.config.chain_id,
+                    &self.config.genesis_hash,
+                    &parsed.sponsor_id,
+                    pk,
+                    &s.caller_tag,
+                    parsed.max_fee_per_tx,
+                    parsed.max_spend_per_epoch,
+                    parsed.target_contract,
+                    sig,
+                )?;
             }
             return Ok(());
         }
@@ -4553,9 +5883,15 @@ impl FortNode {
 
         let receipt_hashes: Vec<[u8; 32]> = exec_out.receipts.iter().map(|r| r.digest()).collect();
         let prev_meta = self.provider.get_chain_meta().unwrap_or_default();
-        let (hdr_supply_root, next_supply_state) = self.next_supply_commitment(
+        let mut next_supply_ext = self.provider.get_supply_ext().unwrap_or_default();
+        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
+            .unspent_sponsor_budgets
+            .saturating_add(exec_out.total_sponsor_funded)
+            .saturating_sub(exec_out.total_sponsor_debited);
+        let (_, post_fee_supply_state) = self.next_supply_commitment(
             &active_params,
             &prev_meta,
+            &next_supply_ext,
             exec_out.total_base_fee_burned,
             exec_out.total_priority_tips,
             exec_out.vesting_releases,
@@ -4563,78 +5899,7 @@ impl FortNode {
             exec_out.total_custody_credit,
             exec_out.total_custody_debit,
         )?;
-
-        let mut header = BlockHeader {
-            chain_id: self.config.chain_id,
-            protocol_version: active_params.protocol_version,
-            upgrade_signal: self.config.protocol_schedule.local_upgrade_signal,
-            height,
-            timestamp_ms: effective_ts,
-            parent_hash,
-            state_root: exec_out.roots.state_root,
-            accounts_root: exec_out.roots.accounts_root,
-            note_root: exec_out.roots.note_root,
-            nullifier_root: exec_out.roots.nullifier_root,
-            txs_root: compute_list_root(&tx_hashes),
-            witness_root: compute_list_root(&wit_hashes),
-            receipts_root: compute_list_root(&receipt_hashes),
-            base_fee_burned: exec_out.total_base_fee_burned,
-            priority_tips: exec_out.total_priority_tips,
-            proposer,
-            proposer_sig_alg: self.config.validator_key.alg,
-            proposer_pubkey: self.config.validator_key.pubkey.clone(),
-            proposer_sig: Vec::new(),
-            round: 0,
-            parent_qc_hash: None,
-            evidence_root: None,
-            committee_root: None,
-            supply_root: hdr_supply_root,
-            batch_seal_root: None,
-            beacon_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
-                Some(
-                    crate::beacon::BeaconEngine::new(
-                        self.provider.clone(),
-                        self.config.genesis_hash,
-                    )
-                    .beacon_root()
-                    .unwrap_or([0u8; 32]),
-                )
-            } else {
-                None
-            },
-            storage_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
-                Some(
-                    crate::epoch::EpochEngine::new(
-                        self.provider.clone(),
-                        crate::epoch::EpochConfig {
-                            chain_id: self.config.chain_id,
-                            ..Default::default()
-                        },
-                    )
-                    .storage_root()
-                    .unwrap_or([0u8; 32]),
-                )
-            } else {
-                None
-            },
-            archive_manifest_root: if active_params.protocol_version
-                >= crate::upgrade::PROTOCOL_VERSION_V13_080
-            {
-                Some(
-                    crate::archive_service::ArchiveService::new(self.provider.clone())
-                        .archive_manifest_root()
-                        .unwrap_or([0u8; 32]),
-                )
-            } else {
-                None
-            },
-        };
-        let digest = header.signing_digest();
-        header.proposer_sig = self.config.validator_key.sign(&digest)?;
-
-        let block_hash = header.block_hash();
-
-        let (finalized_height, finalized_block_hash, pending_votes_json, history_synced_floor) = {
+        let (finalized_height, finalized_block_hash_prev, pending_votes_json, history_synced_floor) = {
             let hist = self.history.read().unwrap();
             let votes_j = hist
                 .readiness_votes
@@ -4643,7 +5908,7 @@ impl FortNode {
                 .filter_map(|v| serde_json::to_string(v).ok())
                 .collect::<Vec<_>>();
             if self.config.trusted_validators.len() <= 1 {
-                (height, block_hash, votes_j, hist.history_synced_floor)
+                (height, [0u8; 32], votes_j, hist.history_synced_floor)
             } else {
                 (
                     hist.finalized_height,
@@ -4653,16 +5918,25 @@ impl FortNode {
                 )
             }
         };
-        let next_meta = ChainMeta {
+        let excluded_now = prev_meta.excluded_validators.clone();
+        let bootstrap_next_active = self.bootstrap_committee_with_excluded(&excluded_now);
+        let proposer_bft_weight = self
+            .selected_weighted_committee()
+            .seats
+            .iter()
+            .find(|s| s.validator == proposer)
+            .map(|s| u128::from(s.weight))
+            .unwrap_or(1);
+        let consensus_meta_base = ChainMeta {
             height,
-            last_block_hash: block_hash,
+            last_block_hash: [0u8; 32],
             last_timestamp_ms: Some(effective_ts),
             active_protocol_version: active_params.protocol_version,
             min_base_fee: fm_snapshot.min_base_fee,
             hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
             activated_upgrades: next_activated.clone(),
             finalized_height,
-            finalized_block_hash,
+            finalized_block_hash: finalized_block_hash_prev,
             pending_upgrade_votes_json: pending_votes_json,
             history_synced_floor,
             signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
@@ -4671,10 +5945,87 @@ impl FortNode {
             cert_sync_cursor: prev_meta.cert_sync_cursor,
             cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
             cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
-            excluded_validators: prev_meta.excluded_validators,
+            excluded_validators: excluded_now.clone(),
             last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
-            supply_snapshot: next_supply_state,
+            supply_snapshot: post_fee_supply_state.clone(),
         };
+        let (
+            final_roots,
+            hdr_beacon_root,
+            hdr_storage_root,
+            hdr_archive_root,
+            _final_supply_state,
+            hdr_supply_root,
+            _epoch_settled,
+        ) = FortNode::stage_post_exec_subsystems(
+            self.provider.clone(),
+            self.config.chain_id,
+            self.config.genesis_hash,
+            height,
+            proposer,
+            self.config.protocol_schedule.local_upgrade_signal,
+            &active_params,
+            &excluded_now,
+            &excluded_now,
+            &bootstrap_next_active,
+            proposer_bft_weight,
+            post_fee_supply_state.map(crate::economics::SupplySnapshot::from),
+            next_supply_ext,
+            consensus_meta_base,
+            &[],
+            &[],
+            exec_out.roots,
+            &mut batch,
+        )?;
+
+        let mut header = BlockHeader {
+            chain_id: self.config.chain_id,
+            genesis_hash: if active_params.enable_bft_consensus() {
+                Some(self.config.genesis_hash)
+            } else {
+                None
+            },
+            protocol_version: active_params.protocol_version,
+            upgrade_signal: self.config.protocol_schedule.local_upgrade_signal,
+            height,
+            timestamp_ms: effective_ts,
+            parent_hash,
+            state_root: final_roots.state_root,
+            accounts_root: final_roots.accounts_root,
+            note_root: final_roots.note_root,
+            nullifier_root: final_roots.nullifier_root,
+            txs_root: compute_list_root(&tx_hashes),
+            witness_root: compute_list_root(&wit_hashes),
+            receipts_root: compute_list_root(&receipt_hashes),
+            base_fee_burned: exec_out.total_base_fee_burned,
+            priority_tips: exec_out.total_priority_tips,
+            proposer,
+            proposer_sig_alg: self.validator_signer.sig_alg(),
+            proposer_pubkey: self.validator_signer.pubkey().to_vec(),
+            proposer_sig: Vec::new(),
+            round: 0,
+            parent_qc_hash: None,
+            evidence_root: None,
+            committee_root: None,
+            supply_root: hdr_supply_root,
+            batch_seal_root: None,
+            beacon_root: hdr_beacon_root,
+            storage_root: hdr_storage_root,
+            archive_manifest_root: hdr_archive_root,
+        };
+        header.sign_with_signer(self.validator_signer.as_ref())?;
+
+        let block_hash = header.block_hash();
+        let finalized_block_hash = if self.config.trusted_validators.len() <= 1 {
+            block_hash
+        } else {
+            finalized_block_hash_prev
+        };
+        if let Some(ref mut meta) = batch.meta {
+            meta.last_block_hash = block_hash;
+            meta.finalized_height = finalized_height;
+            meta.finalized_block_hash = finalized_block_hash;
+        }
 
         let block = Block {
             header: header.clone(),
@@ -4688,10 +6039,12 @@ impl FortNode {
             equivocation_evidence: Vec::new(),
         };
 
-        // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts (`[P0-03]`)!
-        batch.meta = Some(next_meta);
+        // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts (`[P0-03]`, `STORAGE-002`)!
         if self.config.max_retained_blocks > 0 {
-            if let Ok(blk_json) = crate::packed::encode_block_storage(&block) {
+            let note_epoch_start = self.provider.active_note_epoch_and_len().ok();
+            if let Ok(blk_json) =
+                crate::packed::encode_block_storage_with_note_layout(&block, None, note_epoch_start)
+            {
                 let rcpt_pairs: Vec<([u8; 32], String)> = block
                     .receipts
                     .iter()
@@ -4700,7 +6053,11 @@ impl FortNode {
                 batch.block_record = Some((height, blk_json, rcpt_pairs));
             }
         }
-        self.provider.commit_batch(batch)?;
+        let committed_roots = self.provider.commit_batch(batch)?;
+        ensure!(
+            committed_roots.state_root == header.state_root,
+            "STORAGE-002: post-commit state_root diverged from block header at height {height}"
+        );
         *self.fee_market.write().unwrap() = fm_snapshot;
         self.archiver.enqueue_block(block.clone());
 
@@ -4772,6 +6129,24 @@ impl FortNode {
         candidate_evidence: Vec<EquivocationEvidence>,
         ancestors: &[StagedBlockProposal],
     ) -> Result<StagedBlockProposal> {
+        Box::pin(self.build_block_proposal_with_ancestors_inner(
+            round,
+            timestamp_ms,
+            parent_qc_hash,
+            candidate_evidence,
+            ancestors,
+        ))
+        .await
+    }
+
+    async fn build_block_proposal_with_ancestors_inner(
+        &self,
+        round: u32,
+        timestamp_ms: u64,
+        parent_qc_hash: Option<[u8; 32]>,
+        candidate_evidence: Vec<EquivocationEvidence>,
+        ancestors: &[StagedBlockProposal],
+    ) -> Result<StagedBlockProposal> {
         let build_t0 = std::time::Instant::now();
         let (
             mut height,
@@ -4827,22 +6202,57 @@ impl FortNode {
                     .collect(),
             )?)
         };
-        self.resolve_signaling_activations(height, &recent_headers, &votes, &mut next_activated);
+        self.resolve_signaling_activations_with_provider(
+            active_provider.clone(),
+            &excluded_now,
+            height,
+            &recent_headers,
+            &votes,
+            &mut next_activated,
+        );
         let active_params = self
             .config
             .protocol_schedule
             .params_for_height_with_activations(height, &next_activated)
             .clone();
-        let active_comm = self.active_committee_with_excluded(&excluded_now);
+        let active_comm = self.active_committee_with_provider(active_provider.clone(), &excluded_now);
+        let selected_weighted_now =
+            self.selected_weighted_committee_with_provider(active_provider.clone(), &excluded_now);
+        let expected_comm_root = self.expected_committee_root_for_height_with_provider(
+            &active_params,
+            active_provider.clone(),
+            &excluded_now,
+        );
         let proposer = self.validator_address();
         if active_params.enable_bft_consensus() {
-            if let Some(expected) = deterministic_proposer(&active_comm, height, round) {
+            if let Some(expected) = self.expected_proposer_for_height_with_provider(
+                height,
+                round,
+                &active_params,
+                active_provider.clone(),
+                &excluded_now,
+            ) {
                 ensure!(
                     proposer == expected,
                     "local validator {} is not deterministic proposer {} for (h={height}, r={round})",
                     proposer.to_bech32m(),
                     expected.to_bech32m()
                 );
+            }
+        }
+
+        // `Grok CONSENSUS-007`: Track uncommitted ancestor tx hashes and sponsor nonces so pipelined
+        // proposals NEVER re-include a tx or sponsor nonce already present in an uncommitted ancestor!
+        let mut ancestor_tx_hashes: HashSet<[u8; 32]> = HashSet::new();
+        let mut ancestor_sponsor_nonces: HashSet<([u8; 32], u64)> = HashSet::new();
+        for anc in ancestors {
+            for (b, w) in anc.block.txs.iter().zip(anc.block.witnesses.iter()) {
+                ancestor_tx_hashes.insert(TxEnvelope::tx_hash_parts(b, w));
+                if let TxKind::Shielded(ref s) = b.kind {
+                    if let Some(ref sp) = s.fee_sponsor {
+                        ancestor_sponsor_nonces.insert((sp.sponsor_id, sp.sponsor_nonce));
+                    }
+                }
             }
         }
 
@@ -4898,11 +6308,15 @@ impl FortNode {
         let mut covered_shielded_count: usize = 0;
         let mut block_gas_used: u64 = 0;
         let mut used_block_nfs: HashSet<[u8; 32]> = HashSet::new();
+        let mut used_block_cms: HashSet<[u8; 32]> = HashSet::new();
+        let mut used_block_tx_hashes: HashSet<[u8; 32]> = ancestor_tx_hashes.clone();
+        let mut used_sponsor_nonces: HashSet<([u8; 32], u64)> = ancestor_sponsor_nonces.clone();
 
         if active_params.enable_multi_batch_seal() {
             let pne = crate::prover_network::ProverNetworkEngine::new(active_provider.clone());
             let mut seen_stmt_roots: HashSet<[u8; 32]> = HashSet::new();
             let mut seen_batch_ids: HashSet<[u8; 32]> = HashSet::new();
+            let mut evict_bad_batch_ids: HashSet<[u8; 32]> = HashSet::new();
             let candidates: Vec<([u8; 32], Arc<crate::prover_network::SealedBatch>)> = {
                 let q = self.sealed_batches.lock().unwrap();
                 q.iter().cloned().collect()
@@ -4940,25 +6354,78 @@ impl FortNode {
                         .is_statements_root_seen(&sb.seal.statements_root)
                         .unwrap_or(true)
                 {
+                    evict_bad_batch_ids.insert(batch_id);
                     continue;
                 }
                 let mut sb_gas: u64 = 0;
                 let mut sb_ok = true;
+                let mut sb_perm_bad = false;
                 let mut sb_nfs: Vec<[u8; 32]> = Vec::with_capacity(sb.txs.len() * 2);
+                let mut sb_cms: Vec<[u8; 32]> = Vec::with_capacity(sb.txs.len() * 2);
+                let mut sb_local_cms: HashSet<[u8; 32]> = HashSet::with_capacity(sb.txs.len() * 2);
                 for body in &sb.txs {
                     sb_gas = sb_gas.saturating_add(body.gas_limit);
+                    if active_params.check_deployment(&body.kind).is_err() {
+                        sb_ok = false;
+                        sb_perm_bad = true;
+                        break;
+                    }
                     let TxKind::Shielded(ref s) = body.kind else {
                         sb_ok = false;
+                        sb_perm_bad = true;
                         break;
                     };
+                    if s.deploy_salt.is_some() && s.target_contract.is_some() {
+                        sb_ok = false;
+                        sb_perm_bad = true;
+                        break;
+                    }
+                    // `ZK-001` & `Grok MONETARY-005`: Auto-evict invalid sealed batches cleanly!
+                    if fort_crypto::validate_sealed_batch_tx_fields(
+                        &s.nullifiers,
+                        &s.output_commitments,
+                        &s.encrypted_notes,
+                        s.fee,
+                        body.gas_limit,
+                        s.disclosed_value,
+                        s.has_mode_b_deposit,
+                        self.vm.pq_fuel(),
+                    )
+                    .is_err()
+                        || fort_crypto::validate_unique_output_commitments(&s.output_commitments)
+                            .is_err()
+                    {
+                        sb_ok = false;
+                        sb_perm_bad = true;
+                        break;
+                    }
                     if s.fee_sponsor.is_some() || s.target_contract == Some(Address::ZERO) {
                         sb_ok = false;
+                        sb_perm_bad = true;
+                        break;
+                    }
+                    for cm in &s.output_commitments {
+                        if used_block_cms.contains(cm)
+                            || !sb_local_cms.insert(*cm)
+                            || active_provider.has_note_commitment(cm).unwrap_or(true)
+                        {
+                            sb_ok = false;
+                            if self.provider.has_note_commitment(cm).unwrap_or(false) {
+                                sb_perm_bad = true;
+                            }
+                            break;
+                        }
+                        sb_cms.push(*cm);
+                    }
+                    if !sb_ok {
                         break;
                     }
                     let base_fee = fm_snapshot.base_fee_for(s.target_contract);
-                    let min_fee = required_shielded_base_fee(
+                    let hotspot_bps = fm_snapshot.hotspot_multiplier_bps(s.target_contract);
+                    let min_fee = required_shielded_base_fee_with_hotspot(
                         active_params.fixed_resource_fees,
                         base_fee,
+                        hotspot_bps,
                         body.gas_limit,
                         pq_cost,
                         s,
@@ -4970,6 +6437,7 @@ impl FortNode {
                     }
                     if !active_provider.is_known_note_root(&s.anchor_root).unwrap_or(false) {
                         sb_ok = false;
+                        sb_perm_bad = true;
                         break;
                     }
                     for nf in &s.nullifiers {
@@ -4977,6 +6445,9 @@ impl FortNode {
                             || active_provider.has_nullifier(nf).unwrap_or(true)
                         {
                             sb_ok = false;
+                            if self.provider.has_nullifier(nf).unwrap_or(false) {
+                                sb_perm_bad = true;
+                            }
                             break;
                         }
                         sb_nfs.push(*nf);
@@ -4986,25 +6457,40 @@ impl FortNode {
                     }
                 }
                 if !sb_ok || block_gas_used.saturating_add(sb_gas) > effective_block_gas {
+                    if sb_perm_bad {
+                        evict_bad_batch_ids.insert(batch_id);
+                    }
                     continue;
                 }
                 let weight = sb.txs.len() as u64;
-                for nf in sb_nfs {
-                    used_block_nfs.insert(nf);
-                }
                 let cached_hashes_opt = self
                     .sealed_batch_tx_hashes
                     .lock()
                     .unwrap()
                     .get(&batch_id)
                     .cloned();
-                if let Some(ch) = cached_hashes_opt.filter(|v| v.len() == sb.txs.len()) {
-                    precomputed_tx_hashes.extend_from_slice(&ch);
-                } else {
-                    for body in &sb.txs {
-                        precomputed_tx_hashes.push(body.tx_hash());
-                    }
+                let batch_hashes: Vec<[u8; 32]> =
+                    if let Some(ch) = cached_hashes_opt.filter(|v| v.len() == sb.txs.len()) {
+                        (*ch).clone()
+                    } else {
+                        sb.txs.iter().map(|body| body.tx_hash()).collect()
+                    };
+                if batch_hashes
+                    .iter()
+                    .any(|h| used_block_tx_hashes.contains(h))
+                {
+                    continue;
                 }
+                for h in &batch_hashes {
+                    used_block_tx_hashes.insert(*h);
+                }
+                for nf in sb_nfs {
+                    used_block_nfs.insert(nf);
+                }
+                for cm in sb_cms {
+                    used_block_cms.insert(cm);
+                }
+                precomputed_tx_hashes.extend_from_slice(&batch_hashes);
                 for body in &sb.txs {
                     selected.push(TxEnvelope {
                         body: body.clone(),
@@ -5019,6 +6505,10 @@ impl FortNode {
                 covered_shielded_count = covered_shielded_count.saturating_add(weight as usize);
                 included_seal_meta.push((batch_id, weight));
                 included_seals.push(sb.seal.clone());
+            }
+            if !evict_bad_batch_ids.is_empty() {
+                let mut q = self.sealed_batches.lock().unwrap();
+                q.retain(|(bid, _)| !evict_bad_batch_ids.contains(bid));
             }
         }
 
@@ -5045,6 +6535,10 @@ impl FortNode {
                     (base_block_wire_bytes >> round.min(2)).max(256 * 1024);
                 let mut block_wire_bytes: usize = 0;
                 for (_idx, _prio, tx, wire_sz) in candidates {
+                    let txh = tx.tx_hash();
+                    if used_block_tx_hashes.contains(&txh) {
+                        continue;
+                    }
                     if active_params.check_deployment(&tx.body.kind).is_err() {
                         continue;
                     }
@@ -5068,6 +6562,24 @@ impl FortNode {
                         }) {
                             continue;
                         }
+                        if fort_crypto::validate_unique_output_commitments(&s.output_commitments)
+                            .is_err()
+                            || s.output_commitments.iter().any(|cm| {
+                                used_block_cms.contains(cm)
+                                    || active_provider.has_note_commitment(cm).unwrap_or(true)
+                            })
+                        {
+                            continue;
+                        }
+                        if let Some(ref sp) = s.fee_sponsor {
+                            if used_sponsor_nonces.contains(&(sp.sponsor_id, sp.sponsor_nonce))
+                                || active_provider
+                                    .has_sponsor_nonce(&sp.sponsor_id, sp.sponsor_nonce)
+                                    .unwrap_or(true)
+                            {
+                                continue;
+                            }
+                        }
                     }
                     let gas = tx.body.gas_limit;
                     let fits_gas = selected.is_empty()
@@ -5077,10 +6589,15 @@ impl FortNode {
                     if selected.len() < effective_max_txs && fits_gas && fits_wire {
                         if let TxKind::Shielded(ref s) = tx.body.kind {
                             used_block_nfs.extend(s.nullifiers.iter().copied());
+                            used_block_cms.extend(s.output_commitments.iter().copied());
+                            if let Some(ref sp) = s.fee_sponsor {
+                                used_sponsor_nonces.insert((sp.sponsor_id, sp.sponsor_nonce));
+                            }
                         }
+                        used_block_tx_hashes.insert(txh);
                         block_gas_used = block_gas_used.saturating_add(gas);
                         block_wire_bytes = block_wire_bytes.saturating_add(wire_sz);
-                        precomputed_tx_hashes.push(tx.tx_hash());
+                        precomputed_tx_hashes.push(txh);
                         selected.push(tx);
                     }
                 }
@@ -5120,45 +6637,105 @@ impl FortNode {
         )
         .await?;
 
-        // [H-1] Never propose a BFT block containing an unsponsored `FIP-115` `disclosed_value > 0`
-        // tx that reverted with `gas_paid == 0`; evict it from the mempool and re-stage cleanly.
-        let drop_indices: std::collections::HashSet<usize> = selected
-            .iter()
-            .zip(exec_out.receipts.iter())
-            .enumerate()
-            .filter_map(|(i, (tx, rcpt))| {
-                // Only drop trailing unbatched mempool txs (sealed batches never carry disclosed_value > 0)
-                if i >= covered_shielded_count && !rcpt.success && rcpt.gas_paid == 0 {
-                    if let TxKind::Shielded(s) = &tx.body.kind {
-                        if s.fee_sponsor.is_none()
-                            && (s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit)
-                        {
-                            return Some(i);
+        // `ZK-001` (#9): If any included sealed batch yielded `paid_count == 0` during execution,
+        // skip & evict that batch cleanly instead of aborting proposal construction!
+        let mut need_rerun = false;
+        if !included_seal_meta.is_empty() {
+            let paid_weights = paid_seal_weights(&included_seal_meta, &exec_out.receipts);
+            let mut zero_paid_batches: HashSet<[u8; 32]> = HashSet::new();
+            for (&(bid, _orig_w), &(_, paid_w)) in
+                included_seal_meta.iter().zip(paid_weights.iter())
+            {
+                if paid_w == 0 {
+                    zero_paid_batches.insert(bid);
+                }
+            }
+            if !zero_paid_batches.is_empty() {
+                need_rerun = true;
+                let mut new_selected: Vec<TxEnvelope> = Vec::with_capacity(selected.len());
+                let mut new_pre_hashes: Vec<[u8; 32]> = Vec::with_capacity(precomputed_tx_hashes.len());
+                let mut new_seals: Vec<fort_crypto::KoalaBatchSeal> = Vec::new();
+                let mut new_seal_meta: Vec<([u8; 32], u64)> = Vec::new();
+                let mut new_covered = 0usize;
+                let mut cursor = 0usize;
+                for ((bid, w), seal) in included_seal_meta
+                    .into_iter()
+                    .zip(included_seals.into_iter())
+                {
+                    let end = (cursor + w as usize).min(selected.len());
+                    if !zero_paid_batches.contains(&bid) {
+                        new_selected.extend_from_slice(&selected[cursor..end]);
+                        if precomputed_tx_hashes.len() == selected.len() {
+                            new_pre_hashes.extend_from_slice(&precomputed_tx_hashes[cursor..end]);
                         }
+                        new_seals.push(seal);
+                        new_seal_meta.push((bid, w));
+                        new_covered = new_covered.saturating_add(end - cursor);
+                    }
+                    cursor = end;
+                }
+                if cursor < selected.len() {
+                    new_selected.extend_from_slice(&selected[cursor..]);
+                    if precomputed_tx_hashes.len() == selected.len() {
+                        new_pre_hashes.extend_from_slice(&precomputed_tx_hashes[cursor..]);
                     }
                 }
-                None
-            })
-            .collect();
-        if !drop_indices.is_empty() {
-            let dropped_hashes: std::collections::HashSet<[u8; 32]> = drop_indices
+                selected = new_selected;
+                precomputed_tx_hashes = new_pre_hashes;
+                included_seals = new_seals;
+                included_seal_meta = new_seal_meta;
+                covered_shielded_count = new_covered;
+                let mut q = self.sealed_batches.lock().unwrap();
+                q.retain(|(bid, _)| !zero_paid_batches.contains(bid));
+            }
+        }
+
+        // [H-1] Never propose a BFT block containing an unsponsored `FIP-115` `disclosed_value > 0`
+        // tx that reverted with `gas_paid == 0`; evict it from the mempool and re-stage cleanly.
+        let drop_indices: std::collections::HashSet<usize> = if !need_rerun {
+            selected
                 .iter()
-                .map(|&i| selected[i].tx_hash())
-                .collect();
-            let mut idx = 0usize;
-            selected.retain(|_| {
-                let keep = !drop_indices.contains(&idx);
-                idx += 1;
-                keep
-            });
-            {
-                let mut mp = self.mempool.lock().unwrap();
-                mp.queue
-                    .retain(|(t, _)| !dropped_hashes.contains(&t.tx_hash()));
-                for h in &dropped_hashes {
-                    mp.seen_hashes.remove(h);
+                .zip(exec_out.receipts.iter())
+                .enumerate()
+                .filter_map(|(i, (tx, rcpt))| {
+                    // Only drop trailing unbatched mempool txs (sealed batches never carry disclosed_value > 0)
+                    if i >= covered_shielded_count && !rcpt.success && rcpt.gas_paid == 0 {
+                        if let TxKind::Shielded(s) = &tx.body.kind {
+                            if s.fee_sponsor.is_none()
+                                && (s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit)
+                            {
+                                return Some(i);
+                            }
+                        }
+                    }
+                    None
+                })
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        if !drop_indices.is_empty() || need_rerun {
+            if !drop_indices.is_empty() {
+                let dropped_hashes: std::collections::HashSet<[u8; 32]> = drop_indices
+                    .iter()
+                    .map(|&i| selected[i].tx_hash())
+                    .collect();
+                let mut idx = 0usize;
+                selected.retain(|_| {
+                    let keep = !drop_indices.contains(&idx);
+                    idx += 1;
+                    keep
+                });
+                precomputed_tx_hashes.clear();
+                {
+                    let mut mp = self.mempool.lock().unwrap();
+                    mp.queue
+                        .retain(|(t, _)| !dropped_hashes.contains(&t.tx_hash()));
+                    for h in &dropped_hashes {
+                        mp.seen_hashes.remove(h);
+                    }
+                    mp.rebuild_indexes();
                 }
-                mp.rebuild_indexes();
             }
             let (rerun_out, rerun_batch) = execute_block_staged_with_seals(
                 self.config.chain_id,
@@ -5185,16 +6762,93 @@ impl FortNode {
             batch = rerun_batch;
         }
 
-        // Stage ProverNetworkRegistry updates & compute tx/witness/receipt roots off Tokio workers!
+        // Stage ProverNetworkRegistry + Epoch/Beacon settlement + consensus `ChainMeta`/`ChainMetaExt`
+        // & compute post-block roots off Tokio workers BEFORE header signing (`STORAGE-002`)!
+        fm_snapshot.update_after_block(&exec_out.gas_by_target);
+        let prev_meta = active_provider.get_chain_meta().unwrap_or_default();
+        let mut next_supply_ext = active_provider.get_supply_ext().unwrap_or_default();
+        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
+            .unspent_sponsor_budgets
+            .saturating_add(exec_out.total_sponsor_funded)
+            .saturating_sub(exec_out.total_sponsor_debited);
+        let (_, post_fee_supply_state) = self.next_supply_commitment(
+            &active_params,
+            &prev_meta,
+            &next_supply_ext,
+            exec_out.total_base_fee_burned,
+            exec_out.total_priority_tips,
+            exec_out.vesting_releases,
+            exec_out.total_contract_burned,
+            exec_out.total_custody_credit,
+            exec_out.total_custody_debit,
+        )?;
+        let pending_votes_json = {
+            let hist = self.history.read().unwrap();
+            hist.readiness_votes
+                .iter()
+                .filter(|v| !next_activated.contains_key(&v.target_version))
+                .filter_map(|v| serde_json::to_string(v).ok())
+                .collect::<Vec<_>>()
+        };
+        let mut next_excluded = excluded_now.clone();
+        for addr in &newly_excluded {
+            if !next_excluded.contains(addr) {
+                next_excluded.push(*addr);
+            }
+        }
+        next_excluded.sort();
+        next_excluded.dedup();
+        let bootstrap_next_active = self.bootstrap_committee_with_excluded(&next_excluded);
+        let consensus_meta_base = ChainMeta {
+            height,
+            last_block_hash: [0u8; 32],
+            last_timestamp_ms: Some(effective_ts),
+            active_protocol_version: active_params.protocol_version,
+            min_base_fee: fm_snapshot.min_base_fee,
+            hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
+            activated_upgrades: next_activated.clone(),
+            finalized_height: height,
+            finalized_block_hash: [0u8; 32],
+            pending_upgrade_votes_json: pending_votes_json,
+            history_synced_floor: self.history_synced_floor(),
+            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
+            note_tree_epoch: prev_meta.note_tree_epoch,
+            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
+            cert_sync_cursor: prev_meta.cert_sync_cursor,
+            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
+            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
+            excluded_validators: next_excluded.clone(),
+            last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
+            supply_snapshot: post_fee_supply_state.clone(),
+        };
+        let proposer_bft_weight = selected_weighted_now
+            .seats
+            .iter()
+            .find(|s| s.validator == proposer)
+            .map(|s| u128::from(s.weight))
+            .unwrap_or(1);
         let provider_c = active_provider.clone();
+        let chain_id_c = self.config.chain_id;
+        let genesis_hash_c = self.config.genesis_hash;
         let exec_roots_orig = exec_out.roots;
         let receipts_for_hash = exec_out.receipts.clone();
-        let enable_auto_drain = active_params.enable_multi_batch_seal();
+        let active_params_c = active_params.clone();
+        let excluded_c = excluded_now;
+        let next_excluded_c = next_excluded;
+        let bootstrap_c = bootstrap_next_active;
+        let local_upgrade_sig = self.config.protocol_schedule.local_upgrade_signal;
+        let post_fee_supply_opt = post_fee_supply_state
+            .clone()
+            .map(crate::economics::SupplySnapshot::from);
         let (
             hdr_batch_seal_root,
             block_batch_seal,
             block_batch_seals,
             final_roots,
+            hdr_beacon_root,
+            hdr_storage_root,
+            hdr_archive_root,
+            hdr_supply_root,
             mut batch,
             tx_bodies,
             witnesses,
@@ -5203,29 +6857,42 @@ impl FortNode {
             receipts_root,
         ) = tokio::task::spawn_blocking(move || -> Result<_> {
             use rayon::prelude::*;
-            let (hdr_batch_seal_root, block_batch_seal, block_batch_seals, final_roots) = {
-                let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
-                    included_seals.iter().collect();
-                let effective_seal_meta = if !included_seals.is_empty() {
-                    paid_seal_weights(&included_seal_meta, &receipts_for_hash)
-                } else {
-                    Vec::new()
-                };
-                let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
-                let maybe_sbatch = pne.stage_block_seals_and_epoch_rollover(
-                    height,
-                    enable_auto_drain,
-                    &effective_seal_meta,
-                    &seal_refs,
-                )?;
-                let updated_roots = if let Some(sbatch) = maybe_sbatch {
-                    for (k, v) in sbatch.storage {
-                        batch.storage.insert(k, v);
-                    }
-                    provider_c.preview_batch_roots_staged(&mut batch)?
-                } else {
-                    exec_roots_orig
-                };
+            let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
+                included_seals.iter().collect();
+            let effective_seal_meta = if !included_seals.is_empty() {
+                paid_seal_weights(&included_seal_meta, &receipts_for_hash)
+            } else {
+                Vec::new()
+            };
+            let (
+                updated_roots,
+                hdr_beacon_root,
+                hdr_storage_root,
+                hdr_archive_root,
+                _final_supply_state,
+                hdr_supply_root,
+                _epoch_settled,
+            ) = FortNode::stage_post_exec_subsystems(
+                provider_c,
+                chain_id_c,
+                genesis_hash_c,
+                height,
+                proposer,
+                local_upgrade_sig,
+                &active_params_c,
+                &excluded_c,
+                &next_excluded_c,
+                &bootstrap_c,
+                proposer_bft_weight,
+                post_fee_supply_opt,
+                next_supply_ext,
+                consensus_meta_base,
+                &effective_seal_meta,
+                &seal_refs,
+                exec_roots_orig,
+                &mut batch,
+            )?;
+            let (hdr_batch_seal_root, block_batch_seal, block_batch_seals, final_roots) =
                 if !included_seals.is_empty() {
                     let root = crate::prover_network::compute_batch_seals_root(&seal_refs);
                     if included_seals.len() == 1 {
@@ -5240,8 +6907,7 @@ impl FortNode {
                     }
                 } else {
                     (None, None, Vec::new(), updated_roots)
-                }
-            };
+                };
 
             let tx_hashes: Vec<[u8; 32]> = if precomputed_tx_hashes.len() == selected.len() {
                 precomputed_tx_hashes
@@ -5283,6 +6949,10 @@ impl FortNode {
                 block_batch_seal,
                 block_batch_seals,
                 final_roots,
+                hdr_beacon_root,
+                hdr_storage_root,
+                hdr_archive_root,
+                hdr_supply_root,
                 batch,
                 tx_bodies,
                 witnesses,
@@ -5294,32 +6964,23 @@ impl FortNode {
         .await
         .map_err(|e| anyhow!("build_block_proposal blocking stage failed: {e}"))??;
 
-        fm_snapshot.update_after_block(&exec_out.gas_by_target);
-
         let (hdr_parent_qc, hdr_ev_root, hdr_comm_root) = if active_params.enable_bft_consensus() {
             (
                 parent_qc_hash,
                 Some(compute_evidence_root(&valid_evidence)),
-                Some(compute_committee_root(&active_comm)),
+                Some(expected_comm_root),
             )
         } else {
             (None, None, None)
         };
 
-        let prev_meta = active_provider.get_chain_meta().unwrap_or_default();
-        let (hdr_supply_root, next_supply_state) = self.next_supply_commitment(
-            &active_params,
-            &prev_meta,
-            exec_out.total_base_fee_burned,
-            exec_out.total_priority_tips,
-            exec_out.vesting_releases,
-            exec_out.total_contract_burned,
-            exec_out.total_custody_credit,
-            exec_out.total_custody_debit,
-        )?;
-
         let mut header = BlockHeader {
             chain_id: self.config.chain_id,
+            genesis_hash: if active_params.enable_bft_consensus() {
+                Some(self.config.genesis_hash)
+            } else {
+                None
+            },
             protocol_version: active_params.protocol_version,
             upgrade_signal: self.config.protocol_schedule.local_upgrade_signal,
             height,
@@ -5335,8 +6996,8 @@ impl FortNode {
             base_fee_burned: exec_out.total_base_fee_burned,
             priority_tips: exec_out.total_priority_tips,
             proposer,
-            proposer_sig_alg: self.config.validator_key.alg,
-            proposer_pubkey: self.config.validator_key.pubkey.clone(),
+            proposer_sig_alg: self.validator_signer.sig_alg(),
+            proposer_pubkey: self.validator_signer.pubkey().to_vec(),
             proposer_sig: Vec::new(),
             round: if active_params.enable_bft_consensus() {
                 round
@@ -5348,88 +7009,20 @@ impl FortNode {
             committee_root: hdr_comm_root,
             supply_root: hdr_supply_root,
             batch_seal_root: hdr_batch_seal_root,
-            beacon_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
-                Some(
-                    crate::beacon::BeaconEngine::new(
-                        active_provider.clone(),
-                        self.config.genesis_hash,
-                    )
-                    .beacon_root()
-                    .unwrap_or([0u8; 32]),
-                )
-            } else {
-                None
-            },
-            storage_root: if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
-                Some(
-                    crate::epoch::EpochEngine::new(
-                        active_provider.clone(),
-                        crate::epoch::EpochConfig {
-                            chain_id: self.config.chain_id,
-                            ..Default::default()
-                        },
-                    )
-                    .storage_root()
-                    .unwrap_or([0u8; 32]),
-                )
-            } else {
-                None
-            },
-            archive_manifest_root: if active_params.protocol_version
-                >= crate::upgrade::PROTOCOL_VERSION_V13_080
-            {
-                Some(
-                    crate::archive_service::ArchiveService::new(active_provider.clone())
-                        .archive_manifest_root()
-                        .unwrap_or([0u8; 32]),
-                )
-            } else {
-                None
-            },
+            beacon_root: hdr_beacon_root,
+            storage_root: hdr_storage_root,
+            archive_manifest_root: hdr_archive_root,
         };
-        let digest = header.signing_digest();
-        header.proposer_sig = self.config.validator_key.sign(&digest)?;
+        header.sign_with_signer(self.validator_signer.as_ref())?;
         let block_hash = header.block_hash();
 
-        let pending_votes_json = {
-            let hist = self.history.read().unwrap();
-            hist.readiness_votes
-                .iter()
-                .filter(|v| !next_activated.contains_key(&v.target_version))
-                .filter_map(|v| serde_json::to_string(v).ok())
-                .collect::<Vec<_>>()
-        };
-        let mut next_excluded = excluded_now;
-        for addr in &newly_excluded {
-            if !next_excluded.contains(addr) {
-                next_excluded.push(*addr);
-            }
+        // `STORAGE-002`: Consensus fields of `batch.meta`, `batch.chain_meta_ext`, and `batch.supply_ext`
+        // were already finalized BEFORE computing `final_roots`! Update ONLY non-consensus fields here.
+        if let Some(ref mut meta) = batch.meta {
+            meta.last_block_hash = block_hash;
+            meta.finalized_height = height;
+            meta.finalized_block_hash = block_hash;
         }
-        next_excluded.sort();
-        next_excluded.dedup();
-        let next_meta = ChainMeta {
-            height,
-            last_block_hash: block_hash,
-            last_timestamp_ms: Some(effective_ts),
-            active_protocol_version: active_params.protocol_version,
-            min_base_fee: fm_snapshot.min_base_fee,
-            hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
-            activated_upgrades: next_activated.clone(),
-            finalized_height: height,
-            finalized_block_hash: block_hash,
-            pending_upgrade_votes_json: pending_votes_json,
-            history_synced_floor: self.history_synced_floor(),
-            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
-            note_tree_epoch: prev_meta.note_tree_epoch,
-            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
-            cert_sync_cursor: prev_meta.cert_sync_cursor,
-            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
-            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
-            excluded_validators: next_excluded,
-            last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
-            supply_snapshot: next_supply_state,
-        };
-        batch.meta = Some(next_meta);
         let batch_arc = Arc::new(batch);
         let manifest_hash = {
             let prov_c = active_provider.clone();
@@ -5500,6 +7093,22 @@ impl FortNode {
         ancestors: &[StagedBlockProposal],
         expected_parent_qc_override: Option<Option<[u8; 32]>>,
     ) -> Result<StagedBlockProposal> {
+        Box::pin(self.validate_block_proposal_with_ancestors_inner(
+            block,
+            max_clock_drift_ms,
+            ancestors,
+            expected_parent_qc_override,
+        ))
+        .await
+    }
+
+    async fn validate_block_proposal_with_ancestors_inner(
+        &self,
+        block: &Block,
+        max_clock_drift_ms: u64,
+        ancestors: &[StagedBlockProposal],
+        expected_parent_qc_override: Option<Option<[u8; 32]>>,
+    ) -> Result<StagedBlockProposal> {
         let (
             mut expected_height,
             mut expected_parent,
@@ -5560,6 +7169,12 @@ impl FortNode {
             block.header.chain_id == self.config.chain_id,
             "proposal chain_id mismatch"
         );
+        if let Some(hdr_gen) = block.header.genesis_hash {
+            ensure!(
+                hdr_gen == self.config.genesis_hash,
+                "proposal genesis_hash mismatch at height {expected_height} (CONSENSUS-010)"
+            );
+        }
         ensure!(
             block.header.height == expected_height,
             "proposal height {} != expected {expected_height}",
@@ -5595,7 +7210,9 @@ impl FortNode {
             "proposal proposer PQ signature invalid at height {expected_height}"
         );
 
-        self.resolve_signaling_activations(
+        self.resolve_signaling_activations_with_provider(
+            active_provider.clone(),
+            &excluded_now,
             expected_height,
             &recent_headers,
             &votes,
@@ -5616,17 +7233,25 @@ impl FortNode {
             .params_for_height_with_activations(expected_height, &next_activated)
             .clone();
 
-        let active_comm = self.active_committee_with_excluded(&excluded_now);
+        let active_comm = self.active_committee_with_provider(active_provider.clone(), &excluded_now);
         let mut newly_excluded: Vec<Address> = Vec::new();
         if active_params.enable_bft_consensus() {
-            let expected_comm_root = compute_committee_root(&active_comm);
+            let expected_comm_root = self.expected_committee_root_for_height_with_provider(
+                &active_params,
+                active_provider.clone(),
+                &excluded_now,
+            );
             ensure!(
                 block.header.committee_root == Some(expected_comm_root),
                 "proposal committee_root mismatch at height {expected_height}"
             );
-            if let Some(expected_proposer) =
-                deterministic_proposer(&active_comm, expected_height, block.header.round)
-            {
+            if let Some(expected_proposer) = self.expected_proposer_for_height_with_provider(
+                expected_height,
+                block.header.round,
+                &active_params,
+                active_provider.clone(),
+                &excluded_now,
+            ) {
                 ensure!(
                     block.header.proposer == expected_proposer,
                     "proposal proposer {} != deterministic proposer {} at (h={expected_height}, r={})",
@@ -5706,29 +7331,6 @@ impl FortNode {
                     && block.header.storage_root.is_none()
                     && block.header.archive_manifest_root.is_none(),
                 "pre-V13 proposal at height {expected_height} cannot carry V13 header commitments"
-            );
-        } else {
-            let expected_beacon_root = crate::beacon::BeaconEngine::new(
-                active_provider.clone(),
-                self.config.genesis_hash,
-            )
-            .beacon_root()?;
-            let expected_storage_root = crate::epoch::EpochEngine::new(
-                active_provider.clone(),
-                crate::epoch::EpochConfig {
-                    chain_id: self.config.chain_id,
-                    ..Default::default()
-                },
-            )
-            .storage_root()?;
-            let expected_archive_root =
-                crate::archive_service::ArchiveService::new(active_provider.clone())
-                    .archive_manifest_root()?;
-            ensure!(
-                block.header.beacon_root == Some(expected_beacon_root)
-                    && block.header.storage_root == Some(expected_storage_root)
-                    && block.header.archive_manifest_root == Some(expected_archive_root),
-                "V13 proposal at height {expected_height} beacon/storage/archive header roots mismatch"
             );
         }
 
@@ -5889,6 +7491,25 @@ impl FortNode {
             .map_err(|e| anyhow!("validate_block_proposal seal/hash worker panicked: {e}"))??
         };
 
+        // `Grok CONSENSUS-007`: Reject any tx already included in an uncommitted ancestor or
+        // duplicated inside this proposal (strictly deterministic across pruned & archival nodes —
+        // NEVER reject based on local-only receipt retention!).
+        {
+            let mut seen_tx_hashes: HashSet<[u8; 32]> = HashSet::with_capacity(validated_tx_hashes.len());
+            for anc in ancestors {
+                for (b, w) in anc.block.txs.iter().zip(anc.block.witnesses.iter()) {
+                    seen_tx_hashes.insert(TxEnvelope::tx_hash_parts(b, w));
+                }
+            }
+            for &txh in &validated_tx_hashes {
+                ensure!(
+                    seen_tx_hashes.insert(txh),
+                    "proposal at height {expected_height} duplicates transaction {} from same block or uncommitted ancestor (CONSENSUS-007)",
+                    hex::encode(txh)
+                );
+            }
+        }
+
         fm_snapshot.set_min_base_fee(active_params.min_base_fee);
         let tip_policy = if active_params.shielded_proposer_tips {
             ProposerTipPolicy::V6Verify(block.proposer_tip_note.as_ref())
@@ -5923,12 +7544,95 @@ impl FortNode {
         )
         .await?;
 
-        let (final_roots, mut batch, computed_receipts_root) = {
+        fm_snapshot.update_after_block(&exec_out.gas_by_target);
+        let prev_meta = active_provider.get_chain_meta().unwrap_or_default();
+        let mut next_supply_ext = active_provider.get_supply_ext().unwrap_or_default();
+        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
+            .unspent_sponsor_budgets
+            .saturating_add(exec_out.total_sponsor_funded)
+            .saturating_sub(exec_out.total_sponsor_debited);
+        let (_, post_fee_supply_state) = self.next_supply_commitment(
+            &active_params,
+            &prev_meta,
+            &next_supply_ext,
+            exec_out.total_base_fee_burned,
+            exec_out.total_priority_tips,
+            exec_out.vesting_releases,
+            exec_out.total_contract_burned,
+            exec_out.total_custody_credit,
+            exec_out.total_custody_debit,
+        )?;
+        let pending_votes_json = {
+            let hist = self.history.read().unwrap();
+            hist.readiness_votes
+                .iter()
+                .filter(|v| !next_activated.contains_key(&v.target_version))
+                .filter_map(|v| serde_json::to_string(v).ok())
+                .collect::<Vec<_>>()
+        };
+        let mut next_excluded = excluded_now.clone();
+        for addr in &newly_excluded {
+            if !next_excluded.contains(addr) {
+                next_excluded.push(*addr);
+            }
+        }
+        next_excluded.sort();
+        next_excluded.dedup();
+        let bootstrap_next_active = self.bootstrap_committee_with_excluded(&next_excluded);
+        let block_hash = block.header.block_hash();
+        let consensus_meta_base = ChainMeta {
+            height: expected_height,
+            last_block_hash: block_hash,
+            last_timestamp_ms: Some(block.header.timestamp_ms),
+            active_protocol_version: active_params.protocol_version,
+            min_base_fee: fm_snapshot.min_base_fee,
+            hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
+            activated_upgrades: next_activated.clone(),
+            finalized_height: expected_height,
+            finalized_block_hash: block_hash,
+            pending_upgrade_votes_json: pending_votes_json,
+            history_synced_floor: self.history_synced_floor(),
+            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
+            note_tree_epoch: prev_meta.note_tree_epoch,
+            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
+            cert_sync_cursor: prev_meta.cert_sync_cursor,
+            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
+            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
+            excluded_validators: next_excluded.clone(),
+            last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
+            supply_snapshot: post_fee_supply_state.clone(),
+        };
+        let proposer_bft_weight = self
+            .selected_weighted_committee_with_provider(active_provider.clone(), &excluded_now)
+            .seats
+            .iter()
+            .find(|s| s.validator == block.header.proposer)
+            .map(|s| u128::from(s.weight))
+            .unwrap_or(1);
+        let (
+            final_roots,
+            batch,
+            computed_receipts_root,
+            expected_beacon_root,
+            expected_storage_root,
+            expected_archive_root,
+            expected_supply_root,
+        ) = {
             let provider_c = active_provider.clone();
+            let chain_id = self.config.chain_id;
+            let genesis_hash = self.config.genesis_hash;
             let exec_roots = exec_out.roots;
             let rcpts_c = exec_out.receipts.clone();
-            let enable_auto_drain = active_params.enable_multi_batch_seal();
+            let active_params_c = active_params.clone();
+            let excluded_c = excluded_now;
+            let next_excluded_c = next_excluded;
+            let bootstrap_c = bootstrap_next_active;
             let blk_height = block.header.height;
+            let blk_proposer = block.header.proposer;
+            let blk_upgrade_sig = block.header.upgrade_signal;
+            let post_fee_supply_opt = post_fee_supply_state
+                .clone()
+                .map(crate::economics::SupplySnapshot::from);
             tokio::task::spawn_blocking(move || -> Result<_> {
                 use rayon::prelude::*;
                 let effective_verified = if !verified_seals_for_staging.is_empty() {
@@ -5938,28 +7642,50 @@ impl FortNode {
                 };
                 let seal_refs: Vec<&fort_crypto::KoalaBatchSeal> =
                     attached_seals_owned.iter().collect();
-                let pne = crate::prover_network::ProverNetworkEngine::new(provider_c.clone());
-                let final_roots = if let Some(sbatch) = pne.stage_block_seals_and_epoch_rollover(
+                let (
+                    final_roots,
+                    br,
+                    sr,
+                    ar,
+                    _final_sup_st,
+                    final_sup_root,
+                    _epoch_settled,
+                ) = FortNode::stage_post_exec_subsystems(
+                    provider_c,
+                    chain_id,
+                    genesis_hash,
                     blk_height,
-                    enable_auto_drain,
+                    blk_proposer,
+                    blk_upgrade_sig,
+                    &active_params_c,
+                    &excluded_c,
+                    &next_excluded_c,
+                    &bootstrap_c,
+                    proposer_bft_weight,
+                    post_fee_supply_opt,
+                    next_supply_ext,
+                    consensus_meta_base,
                     &effective_verified,
                     &seal_refs,
-                )? {
-                    for (k, v) in sbatch.storage {
-                        batch.storage.insert(k, v);
-                    }
-                    provider_c.preview_batch_roots_staged(&mut batch)?
-                } else {
-                    exec_roots
-                };
+                    exec_roots,
+                    &mut batch,
+                )?;
                 let receipt_hashes: Vec<[u8; 32]> =
                     rcpts_c.par_iter().map(|r| r.digest()).collect();
                 let rroot = compute_list_root(&receipt_hashes);
-                Ok((final_roots, batch, rroot))
+                Ok((final_roots, batch, rroot, br, sr, ar, final_sup_root))
             })
             .await
             .map_err(|e| anyhow!("validate_block_proposal root worker panicked: {e}"))??
         };
+        if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            ensure!(
+                block.header.beacon_root == expected_beacon_root
+                    && block.header.storage_root == expected_storage_root
+                    && block.header.archive_manifest_root == expected_archive_root,
+                "V13 proposal at height {expected_height} beacon/storage/archive header roots mismatch"
+            );
+        }
         // `[VM-AUD-06]` Reject blocks packing zero-fee reverting `disclosed_value > 0` calls
         // (prevents Byzantine proposers from replaying 0-gas reverting txs in every block).
         for (env, rcpt) in envs.iter().zip(exec_out.receipts.iter()) {
@@ -5985,63 +7711,10 @@ impl FortNode {
                 && block.receipts == exec_out.receipts,
             "proposal execution roots/receipts/fees diverged from signed header at height {expected_height}"
         );
-
-        fm_snapshot.update_after_block(&exec_out.gas_by_target);
-        let block_hash = block.header.block_hash();
-        let prev_meta = active_provider.get_chain_meta().unwrap_or_default();
-        let (expected_supply_root, next_supply_state) = self.next_supply_commitment(
-            &active_params,
-            &prev_meta,
-            exec_out.total_base_fee_burned,
-            exec_out.total_priority_tips,
-            exec_out.vesting_releases,
-            exec_out.total_contract_burned,
-            exec_out.total_custody_credit,
-            exec_out.total_custody_debit,
-        )?;
         ensure!(
             block.header.supply_root == expected_supply_root,
             "proposal FIP-104 supply_root mismatch at height {expected_height}"
         );
-        let pending_votes_json = {
-            let hist = self.history.read().unwrap();
-            hist.readiness_votes
-                .iter()
-                .filter(|v| !next_activated.contains_key(&v.target_version))
-                .filter_map(|v| serde_json::to_string(v).ok())
-                .collect::<Vec<_>>()
-        };
-        let mut next_excluded = excluded_now;
-        for addr in &newly_excluded {
-            if !next_excluded.contains(addr) {
-                next_excluded.push(*addr);
-            }
-        }
-        next_excluded.sort();
-        next_excluded.dedup();
-        let next_meta = ChainMeta {
-            height: expected_height,
-            last_block_hash: block_hash,
-            last_timestamp_ms: Some(block.header.timestamp_ms),
-            active_protocol_version: active_params.protocol_version,
-            min_base_fee: fm_snapshot.min_base_fee,
-            hotspot_base_fees: fm_snapshot.hotspot_base_fees(),
-            activated_upgrades: next_activated.clone(),
-            finalized_height: expected_height,
-            finalized_block_hash: block_hash,
-            pending_upgrade_votes_json: pending_votes_json,
-            history_synced_floor: self.history_synced_floor(),
-            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
-            note_tree_epoch: prev_meta.note_tree_epoch,
-            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
-            cert_sync_cursor: prev_meta.cert_sync_cursor,
-            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
-            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
-            excluded_validators: next_excluded,
-            last_bft_qc_statement_hash: prev_meta.last_bft_qc_statement_hash,
-            supply_snapshot: next_supply_state,
-        };
-        batch.meta = Some(next_meta);
         let batch_arc = Arc::new(batch);
         let manifest_hash = {
             let prov_c = active_provider.clone();
@@ -6133,17 +7806,17 @@ impl FortNode {
             .unwrap_or_default();
         owned_batch.finality_cert_record = Some((height, cert_json));
 
-        // Capture exact pre-commit active note leaf offset so `FORTBK02:` compact blocks can
-        // transparently rehydrate & verify `encrypted_notes` on `get_block(height)` (`[CRIT-04]`).
-        let pre_commit_note_len = owned_batch
-            .precomputed_transition
-            .as_ref()
-            .map(|pt| pt.base_note_len as u64)
+        // Capture exact pre-commit `(note_epoch, leaf_offset)` so `FORTBK03:` compact blocks
+        // transparently rehydrate & verify `encrypted_notes` across epoch rollovers (`STORAGE-003`).
+        let pre_commit_note_epoch_len = self
+            .provider
+            .active_note_epoch_and_len()
+            .ok()
             .or_else(|| {
-                self.provider
-                    .list_notes(0, usize::MAX)
-                    .ok()
-                    .map(|v| v.len() as u64)
+                owned_batch
+                    .precomputed_transition
+                    .as_ref()
+                    .map(|pt| (self.provider.note_tree_epoch(), pt.base_note_len as u64))
             });
 
         // Offload block/receipt serialization AND durable SQLite `commit_batch` onto the blocking
@@ -6154,12 +7827,23 @@ impl FortNode {
         let provider_for_commit = self.provider.clone();
         let retain_blocks = self.config.max_retained_blocks > 0;
         let block_for_commit = staged.block.clone();
+        let committed_ev_ids: Vec<[u8; 32]> = staged
+            .block
+            .equivocation_evidence
+            .iter()
+            .map(|e| e.evidence_id())
+            .collect();
+        let local_val = self.validator_address();
+        let signed_commit_qc = commit_qc.signatures.iter().any(|v| v.validator == local_val)
+            || active_comm.contains(&local_val);
+        let chain_id_commit = self.config.chain_id;
         let (encode_ms, sqlite_ms) = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
             let enc_t0 = std::time::Instant::now();
             if retain_blocks {
-                if let Ok(blk_json) = crate::packed::encode_block_storage_with_note_offset(
+                if let Ok(blk_json) = crate::packed::encode_block_storage_with_note_layout(
                     &block_for_commit,
-                    pre_commit_note_len,
+                    None,
+                    pre_commit_note_epoch_len,
                 ) {
                     use rayon::prelude::*;
                     let rcpt_pairs: Vec<([u8; 32], String)> = block_for_commit
@@ -6177,7 +7861,30 @@ impl FortNode {
             let encode_ms = enc_t0.elapsed().as_millis() as u64;
             let sql_t0 = std::time::Instant::now();
             // Single crash-safe atomic commit of ledger + ChainMeta + block + receipts + finality_certificate!
-            provider_for_commit.commit_batch(owned_batch)?;
+            let committed_roots = provider_for_commit.commit_batch(owned_batch)?;
+            ensure!(
+                committed_roots.state_root == block_for_commit.header.state_root,
+                "STORAGE-002: committed state_root diverged from finalized block header at height {height}"
+            );
+            // `CONSENSUS-002`: Write height-only finalized checkpoint watermark STRICTLY on CommitQC
+            // finalization (never during multi-round Commit voting!).
+            if signed_commit_qc {
+                let _ = provider_for_commit.record_finalized_checkpoint(
+                    chain_id_commit,
+                    &local_val,
+                    height,
+                    block_hash,
+                );
+            }
+            let _ = provider_for_commit.prune_bft_lock_states_below(
+                chain_id_commit,
+                &local_val,
+                height.saturating_sub(4),
+            );
+            // `CONSENSUS-011`: Remove committed equivocation evidence from durable SQLite pool!
+            for ev_id in &committed_ev_ids {
+                let _ = provider_for_commit.remove_pending_evidence(ev_id);
+            }
             let sqlite_ms = sql_t0.elapsed().as_millis() as u64;
             Ok((encode_ms, sqlite_ms))
         })
@@ -6390,13 +8097,240 @@ impl FortNode {
         activated_upgrades: &BTreeMap<u32, u64>,
         allow_shielded: bool,
     ) -> Result<BlockExecutionOutput> {
+        Self::replay_block_with_committee(
+            block,
+            genesis_hash,
+            provider,
+            vm,
+            fee_market,
+            schedule,
+            activated_upgrades,
+            allow_shielded,
+            &[],
+        )
+        .await
+    }
+
+    /// Replays and verifies a block with full V10–V14 BFT parity (`committee_root`, weighted or
+    /// equal-weight proposer, `bft_qc` quorum & signatures, `equivocation_evidence`, `proposer_bft_weight`,
+    /// `ChainMetaExt`, `SupplyStateExt`, and `STORAGE-002` post-commit `state_root` parity)
+    /// (`MONETARY-001`, `CONSENSUS-012`, `STORAGE-002`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replay_block_with_committee(
+        block: &Block,
+        genesis_hash: [u8; 32],
+        provider: Arc<dyn StateProvider>,
+        vm: &FortVm,
+        fee_market: &LocalFeeMarket,
+        schedule: &ProtocolSchedule,
+        activated_upgrades: &BTreeMap<u32, u64>,
+        allow_shielded: bool,
+        trusted_validators: &[Address],
+    ) -> Result<BlockExecutionOutput> {
         if !block.header.verify_proposer_sig() {
             bail!("replay rejected block with invalid proposer signature");
+        }
+        if let Some(hdr_gen) = block.header.genesis_hash {
+            ensure!(
+                hdr_gen == genesis_hash,
+                "replay rejected block {} with mismatched genesis_hash (CONSENSUS-010)",
+                block.header.height
+            );
         }
         schedule.validate_header_version(&block.header, activated_upgrades)?;
         let active_params = schedule
             .params_for_height_with_activations(block.header.height, activated_upgrades)
             .clone();
+
+        let prev_meta = provider.get_chain_meta().unwrap_or_default();
+        let excluded_now = prev_meta.excluded_validators.clone();
+        let bootstrap_now = if trusted_validators.is_empty() {
+            vec![block.header.proposer]
+        } else {
+            active_bft_committee(trusted_validators, &excluded_now)
+        };
+        let selected_now = {
+            let excluded_set: HashSet<Address> = excluded_now.iter().copied().collect();
+            let meta_ext = provider.get_chain_meta_ext().unwrap_or_default();
+            if let Some(ref persisted) = meta_ext.active_committee {
+                let mut seats: Vec<crate::committee::WeightedSeat> =
+                    crate::committee::SelectedCommittee::seats_from_persisted(persisted)
+                        .into_iter()
+                        .filter(|s| !excluded_set.contains(&s.validator) && s.weight > 0)
+                        .collect();
+                seats.sort_by_key(|s| s.validator);
+                if !seats.is_empty() {
+                    let total_weight: u128 = seats.iter().map(|s| u128::from(s.weight)).sum();
+                    let committee_root = crate::committee::compute_weighted_committee_root(&seats);
+                    crate::committee::SelectedCommittee {
+                        epoch: persisted.epoch,
+                        seats,
+                        total_weight,
+                        committee_root,
+                        frozen_fallback: persisted.frozen_fallback,
+                        churn_replaced: 0,
+                    }
+                } else {
+                    Self::select_weighted_committee_for_settlement_static(
+                        block.header.chain_id,
+                        provider.clone(),
+                        &excluded_now,
+                        &[],
+                        &bootstrap_now,
+                    )
+                }
+            } else {
+                let prev_seats: Vec<crate::committee::WeightedSeat> = meta_ext
+                    .prev_committee
+                    .as_ref()
+                    .map(crate::committee::SelectedCommittee::seats_from_persisted)
+                    .unwrap_or_default();
+                Self::select_weighted_committee_for_settlement_static(
+                    block.header.chain_id,
+                    provider.clone(),
+                    &excluded_now,
+                    &prev_seats,
+                    &bootstrap_now,
+                )
+            }
+        };
+        let active_comm: Vec<Address> =
+            if !selected_now.frozen_fallback && !selected_now.seats.is_empty() {
+                let mut v: Vec<Address> = selected_now.seats.iter().map(|s| s.validator).collect();
+                v.sort();
+                v.dedup();
+                v
+            } else {
+                bootstrap_now.clone()
+            };
+
+        // `CONSENSUS-012`: Mirror V10+ BFT checks (`committee_root`, weighted/unweighted proposer,
+        // `equivocation_evidence`, and mandatory Commit `bft_qc`) identically to `apply_verified_block`!
+        let mut newly_excluded: Vec<Address> = Vec::new();
+        let mut verified_bft_cert: Option<(QuorumCertificate, FinalityCertificate)> = None;
+        let have_pinned_roster =
+            !trusted_validators.is_empty() || !selected_now.frozen_fallback;
+        if active_params.enable_bft_consensus()
+            && (block.header.committee_root.is_some() || have_pinned_roster)
+        {
+            if have_pinned_roster {
+                let expected_comm_root = if active_params.enable_weighted_bft_committee()
+                    && !selected_now.frozen_fallback
+                    && !selected_now.seats.is_empty()
+                {
+                    selected_now.committee_root
+                } else {
+                    compute_committee_root(&active_comm)
+                };
+                ensure!(
+                    block.header.committee_root == Some(expected_comm_root),
+                    "replay BFT block {} committee_root mismatch (CONSENSUS-012)",
+                    block.header.height
+                );
+                let expected_proposer = if active_params.enable_weighted_bft_committee()
+                    && !selected_now.frozen_fallback
+                    && !selected_now.seats.is_empty()
+                {
+                    crate::committee::weighted_deterministic_proposer(
+                        &selected_now.seats,
+                        block.header.height,
+                        block.header.round,
+                    )
+                } else {
+                    deterministic_proposer(&active_comm, block.header.height, block.header.round)
+                };
+                if let Some(exp_prop) = expected_proposer {
+                    ensure!(
+                        block.header.proposer == exp_prop,
+                        "replay BFT block {} round {} proposer {} != expected {}",
+                        block.header.height,
+                        block.header.round,
+                        block.header.proposer.to_bech32m(),
+                        exp_prop.to_bech32m()
+                    );
+                }
+            }
+            ensure!(
+                block.equivocation_evidence.len() <= MAX_EVIDENCE_PER_BLOCK,
+                "replay BFT block {} exceeds MAX_EVIDENCE_PER_BLOCK",
+                block.header.height
+            );
+            ensure!(
+                block.header.evidence_root
+                    == Some(compute_evidence_root(&block.equivocation_evidence)),
+                "replay BFT block {} evidence_root mismatch",
+                block.header.height
+            );
+            let already_excluded: HashSet<Address> = excluded_now.iter().copied().collect();
+            let mut seen_ev_ids = HashSet::new();
+            let mut seen_offenders = HashSet::new();
+            for ev in &block.equivocation_evidence {
+                ensure!(
+                    seen_ev_ids.insert(ev.evidence_id()),
+                    "replay BFT block {} duplicate EquivocationEvidence",
+                    block.header.height
+                );
+                ensure!(
+                    ev.height() <= block.header.height
+                        && block.header.height.saturating_sub(ev.height())
+                            <= MAX_EVIDENCE_AGE_BLOCKS,
+                    "replay BFT block {} EquivocationEvidence outside valid window",
+                    block.header.height
+                );
+                let ev_comm: &[Address] = if have_pinned_roster {
+                    &active_comm
+                } else {
+                    &[]
+                };
+                ev.verify(block.header.chain_id, genesis_hash, ev_comm)?;
+                let offender = ev.offender();
+                ensure!(
+                    !already_excluded.contains(&offender),
+                    "replay BFT block {} replays already-excluded validator evidence",
+                    block.header.height
+                );
+                ensure!(
+                    seen_offenders.insert(offender),
+                    "replay BFT block {} duplicate EquivocationEvidence offender",
+                    block.header.height
+                );
+                newly_excluded.push(offender);
+            }
+            let qc = block.bft_qc.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "replay BFT block {} missing mandatory Commit bft_qc (CONSENSUS-012)",
+                    block.header.height
+                )
+            })?;
+            if active_params.enable_weighted_bft_committee() && have_pinned_roster {
+                qc.verify_weighted(block.header.chain_id, genesis_hash, &selected_now.seats)?;
+            } else {
+                let qc_comm: &[Address] = if have_pinned_roster { &active_comm } else { &[] };
+                qc.verify(block.header.chain_id, genesis_hash, qc_comm)?;
+            }
+            ensure!(
+                qc.vote_type == BftVoteType::Commit
+                    && qc.height == block.header.height
+                    && qc.protocol_version == block.header.protocol_version
+                    && qc.timestamp_ms == block.header.timestamp_ms
+                    && qc.block_hash == block.header.block_hash(),
+                "replay BFT block {} attached QC statement mismatch",
+                block.header.height
+            );
+            let cert = qc.to_finality_certificate()?;
+            verified_bft_cert = Some((qc.clone(), cert));
+        } else if !active_params.enable_bft_consensus() {
+            ensure!(
+                block.header.round == 0
+                    && block.header.parent_qc_hash.is_none()
+                    && block.header.evidence_root.is_none()
+                    && block.header.committee_root.is_none()
+                    && block.equivocation_evidence.is_empty()
+                    && block.bft_qc.is_none(),
+                "pre-V10 replay block {} cannot carry BFT header fields, QC, or equivocation_evidence",
+                block.header.height
+            );
+        }
 
         if block.txs.len() != block.witnesses.len() || block.txs.len() != block.receipts.len() {
             bail!(
@@ -6495,6 +8429,11 @@ impl FortNode {
             ProposerTipPolicy::LegacyPublicAccount
         };
 
+        let mut fm_next = fee_market.clone();
+        fm_next.set_min_base_fee(active_params.min_base_fee);
+        let bound_vm = vm
+            .for_protocol(active_params.protocol_version)
+            .with_chain_context(block.header.chain_id, genesis_hash);
         let (out, mut batch) = execute_block_staged_with_seals(
             block.header.chain_id,
             genesis_hash,
@@ -6503,8 +8442,8 @@ impl FortNode {
             block.header.proposer,
             &envs,
             provider.clone(),
-            &vm.for_protocol(active_params.protocol_version),
-            fee_market,
+            &bound_vm,
+            &fm_next,
             active_params.max_tx_gas,
             allow_shielded,
             active_params.shielded_only,
@@ -6517,25 +8456,148 @@ impl FortNode {
         )
         .await?;
 
+        // `[VM-AUD-06]` / `CONSENSUS-012`: Mirror proposal validation's reverting zero-gas deposit check!
+        for (env, rcpt) in envs.iter().zip(out.receipts.iter()) {
+            if let TxKind::Shielded(ref s) = env.body.kind {
+                if (s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit)
+                    && !rcpt.success
+                    && rcpt.gas_paid == 0
+                {
+                    bail!(
+                        "replay rejected block {} containing reverting FIP-115 deposit with zero gas_paid",
+                        block.header.height
+                    );
+                }
+            }
+        }
+        fm_next.update_after_block(&out.gas_by_target);
+        let mut next_supply_ext = provider.get_supply_ext().unwrap_or_default();
+        next_supply_ext.unspent_sponsor_budgets = next_supply_ext
+            .unspent_sponsor_budgets
+            .saturating_add(out.total_sponsor_funded)
+            .saturating_sub(out.total_sponsor_debited);
+        let post_fee_supply = if active_params.enable_fip104_supply_root() {
+            let prev = prev_meta
+                .supply_snapshot
+                .clone()
+                .map(crate::economics::SupplySnapshot::from)
+                .unwrap_or_else(|| {
+                    crate::economics::SupplySnapshot::genesis_baseline(block.header.chain_id)
+                });
+            Some(prev.apply_block_transition_full(
+                block.header.chain_id,
+                out.total_base_fee_burned,
+                out.total_priority_tips,
+                out.vesting_releases,
+                out.total_contract_burned,
+                out.total_custody_credit,
+                out.total_custody_debit,
+            )?)
+        } else {
+            None
+        };
+        let mut next_excluded = excluded_now.clone();
+        for addr in &newly_excluded {
+            if !next_excluded.contains(addr) {
+                next_excluded.push(*addr);
+            }
+        }
+        next_excluded.sort();
+        next_excluded.dedup();
+        let bootstrap_next = if trusted_validators.is_empty() {
+            vec![block.header.proposer]
+        } else {
+            active_bft_committee(trusted_validators, &next_excluded)
+        };
+        let proposer_bft_weight = selected_now
+            .seats
+            .iter()
+            .find(|s| s.validator == block.header.proposer)
+            .map(|s| u128::from(s.weight))
+            .unwrap_or(1);
+        let block_hash = block.header.block_hash();
+        let finalized_height = if verified_bft_cert.is_some()
+            && block.header.height > prev_meta.finalized_height
+        {
+            block.header.height
+        } else {
+            prev_meta.finalized_height
+        };
+        let finalized_block_hash = if verified_bft_cert.is_some()
+            && block.header.height > prev_meta.finalized_height
+        {
+            block_hash
+        } else {
+            prev_meta.finalized_block_hash
+        };
+        let next_qc_stmt_hash = verified_bft_cert
+            .as_ref()
+            .map(|(qc, _)| qc.statement_hash())
+            .or(prev_meta.last_bft_qc_statement_hash);
+        let consensus_meta_base = ChainMeta {
+            height: block.header.height,
+            last_block_hash: block_hash,
+            last_timestamp_ms: Some(block.header.timestamp_ms),
+            active_protocol_version: active_params.protocol_version,
+            min_base_fee: fm_next.min_base_fee,
+            hotspot_base_fees: fm_next.hotspot_base_fees(),
+            activated_upgrades: activated_upgrades.clone(),
+            finalized_height,
+            finalized_block_hash,
+            pending_upgrade_votes_json: prev_meta.pending_upgrade_votes_json,
+            history_synced_floor: prev_meta.history_synced_floor,
+            signed_checkpoint_hashes: prev_meta.signed_checkpoint_hashes,
+            note_tree_epoch: prev_meta.note_tree_epoch,
+            retained_epoch_note_roots: prev_meta.retained_epoch_note_roots,
+            cert_sync_cursor: prev_meta.cert_sync_cursor,
+            cert_sync_peer_cursors: prev_meta.cert_sync_peer_cursors,
+            cert_reconcile_peer_cursors: prev_meta.cert_reconcile_peer_cursors,
+            excluded_validators: next_excluded.clone(),
+            last_bft_qc_statement_hash: next_qc_stmt_hash,
+            supply_snapshot: post_fee_supply.clone().map(fort_state::SupplyState::from),
+        };
         let effective_verified = if !verified_seals_for_staging.is_empty() {
             paid_seal_weights(&verified_seals_for_staging, &out.receipts)
         } else {
             Vec::new()
         };
-        let pne = crate::prover_network::ProverNetworkEngine::new(provider.clone());
-        let final_roots = if let Some(sbatch) = pne.stage_block_seals_and_epoch_rollover(
+        let (
+            final_roots,
+            expected_beacon_root,
+            expected_storage_root,
+            expected_archive_root,
+            _final_supply_state,
+            expected_supply_root,
+            _epoch_settled,
+        ) = FortNode::stage_post_exec_subsystems(
+            provider.clone(),
+            block.header.chain_id,
+            genesis_hash,
             block.header.height,
-            active_params.enable_multi_batch_seal(),
+            block.header.proposer,
+            block.header.upgrade_signal,
+            &active_params,
+            &excluded_now,
+            &next_excluded,
+            &bootstrap_next,
+            proposer_bft_weight,
+            post_fee_supply,
+            next_supply_ext,
+            consensus_meta_base,
             &effective_verified,
             &attached_seals,
-        )? {
-            for (k, v) in sbatch.storage {
-                batch.storage.insert(k, v);
-            }
-            provider.preview_batch_roots_staged(&mut batch)?
-        } else {
-            out.roots
-        };
+            out.roots,
+            &mut batch,
+        )?;
+        if active_params.protocol_version >= crate::upgrade::PROTOCOL_VERSION_V13_080 {
+            ensure!(
+                block.header.beacon_root == expected_beacon_root
+                    && block.header.storage_root == expected_storage_root
+                    && block.header.archive_manifest_root == expected_archive_root,
+                "replay mismatch at height {}: V13 beacon/storage/archive roots diverged from header",
+                block.header.height
+            );
+        }
 
         let rcpt_hashes: Vec<[u8; 32]> = out.receipts.iter().map(|r| r.digest()).collect();
         if final_roots.state_root != block.header.state_root
@@ -6551,33 +8613,13 @@ impl FortNode {
                 block.header.height
             );
         }
-        if active_params.enable_fip104_supply_root() {
-            let mut meta = provider.get_chain_meta().unwrap_or_default();
-            let prev = meta
-                .supply_snapshot
-                .clone()
-                .map(crate::economics::SupplySnapshot::from)
-                .unwrap_or_else(|| {
-                    crate::economics::SupplySnapshot::genesis_baseline(block.header.chain_id)
-                });
-            let next = prev.apply_block_transition_full(
-                block.header.chain_id,
-                out.total_base_fee_burned,
-                out.total_priority_tips,
-                out.vesting_releases,
-                out.total_contract_burned,
-                out.total_custody_credit,
-                out.total_custody_debit,
-            )?;
-            let expected_supply_root = Some(next.supply_root());
-            if expected_supply_root != block.header.supply_root {
-                bail!(
-                    "replay mismatch at height {}: FIP-104 supply_root diverged from header",
-                    block.header.height
-                );
-            }
-            meta.supply_snapshot = Some(fort_state::SupplyState::from(next));
-            batch.meta = Some(meta);
+        if active_params.enable_fip104_supply_root()
+            && expected_supply_root != block.header.supply_root
+        {
+            bail!(
+                "replay mismatch at height {}: FIP-104 supply_root diverged from header",
+                block.header.height
+            );
         }
         if block.receipts != out.receipts {
             bail!(
@@ -6585,7 +8627,23 @@ impl FortNode {
                 block.header.height
             );
         }
-        provider.commit_batch(batch)?;
+        if let Some((ref qc, ref cert)) = verified_bft_cert {
+            let expected_manifest = provider.preview_batch_manifest_hash(&batch, &final_roots)?;
+            ensure!(
+                qc.manifest_hash == expected_manifest && qc.roots == final_roots,
+                "replay BFT block {} Commit QC manifest/roots mismatch",
+                block.header.height
+            );
+            if let Ok(cert_json) = serde_json::to_string(cert) {
+                batch.finality_cert_record = Some((block.header.height, cert_json));
+            }
+        }
+        let committed_roots = provider.commit_batch(batch)?;
+        ensure!(
+            committed_roots.state_root == block.header.state_root,
+            "STORAGE-002: replay post-commit state_root diverged from header at height {}",
+            block.header.height
+        );
 
         Ok(out)
     }
@@ -6943,6 +9001,13 @@ mod v051_audit_tests {
         let provider = Arc::new(MemoryStateProvider::new());
         let node = FortNode::new(cfg, provider.clone(), FortVm::with_defaults().unwrap());
 
+        // Mint genesis test note at height 0 before producing Block 1 (`MONETARY-006`).
+        let alice = ShieldedWallet::generate().unwrap();
+        let bob = ShieldedWallet::generate().unwrap();
+        let (note, leaf, _) = node
+            .mint_genesis_shielded_note(&alice.payment_address(), 500_000_000, b"h02")
+            .unwrap();
+
         let blk1 = node.produce_block_with_timestamp(1000).await.unwrap();
         // Record conflicting hash at height 1 in signer watermark store -> export_sync_bundle MUST fail closed!
         provider
@@ -6955,11 +9020,6 @@ mod v051_audit_tests {
         assert_eq!(blk1.header.height, 1);
 
         // [NODE-H02] Unknown anchor_root and duplicate pending nullifiers rejected at submit_tx.
-        let alice = ShieldedWallet::generate().unwrap();
-        let bob = ShieldedWallet::generate().unwrap();
-        let (note, leaf, _) = node
-            .mint_genesis_shielded_note(&alice.payment_address(), 500_000_000, b"h02")
-            .unwrap();
         let path = node.note_merkle_path(leaf).unwrap().unwrap();
         let good_root = path.compute_root(&note.commitment());
         let (o0, e0) = EncryptedNote::seal(&bob.payment_address(), 1000, NATIVE_FORT_ASSET_ID, b"1").unwrap();
@@ -7181,10 +9241,7 @@ mod v051_audit_tests {
             ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine, NATIVE_FORT_ASSET_ID,
             SHIELDED_CALLER_TAG_PROOF_VERSION,
         };
-        use fort_state::{
-            encode_fip103_sponsor_fund_payload, fip103_sponsor_registry_address,
-            MemoryStateProvider,
-        };
+        use fort_state::{fip103_sponsor_registry_address, MemoryStateProvider};
 
         let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
         let mut cfg = NodeConfig::devnet_default().unwrap();
@@ -7216,21 +9273,12 @@ mod v051_audit_tests {
         .await
         .unwrap();
 
-        // Fund a treasury wallet with 100 FORT (shielded note) to fund our FIP-103 paymaster
+        // Fund a treasury wallet with 100 FORT (shielded note) via canonical testnet genesis helper (`MONETARY-011`)
         let funder = ShieldedWallet::generate().unwrap();
         let hundred_fort: u128 = 100 * 1_000_000_000_000_000_000u128;
-        let (seed_note, seed_enc) = EncryptedNote::seal(
-            &funder.payment_address(),
-            hundred_fort,
-            NATIVE_FORT_ASSET_ID,
-            b"sponsor-seed",
-        )
-        .unwrap();
-        let mut init_batch = fort_state::StateWriteBatch::default();
-        init_batch
-            .new_notes
-            .push((seed_note.commitment(), seed_enc));
-        provider.commit_batch(init_batch).unwrap();
+        let (seed_note, _seed_leaf, _) = node
+            .mint_genesis_shielded_note(&funder.payment_address(), hundred_fort, b"sponsor-seed")
+            .unwrap();
 
         // Paymaster keypair (ML-DSA-65)
         let sponsor_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
@@ -7260,8 +9308,27 @@ mod v051_audit_tests {
         let val_blind = random_bytes::<32>().unwrap();
         let val_cm = compute_value_commitment(deposit, &val_blind);
         let funder_tag = funder.derive_caller_tag(&registry_addr, None);
-        let fund_payload =
-            encode_fip103_sponsor_fund_payload(&sponsor_id, max_fee_per_tx, max_spend_per_epoch);
+        // `MONETARY-008`: Initial FORT103F sponsor registration requires ML-DSA-65 Proof-of-Possession!
+        let pop_digest = fort_crypto::compute_fip103_sponsor_pop_digest(
+            4314,
+            &node.genesis_hash(),
+            &sponsor_id,
+            &funder_tag,
+            max_fee_per_tx,
+            max_spend_per_epoch,
+            None,
+        );
+        let pop_sig = sponsor_kp.sign(&pop_digest).unwrap();
+        let fund_payload = fort_state::encode_fip103_sponsor_fund_payload_with_pop(
+            &sponsor_id,
+            max_fee_per_tx,
+            max_spend_per_epoch,
+            None,
+            0,
+            &sponsor_kp.pubkey,
+            &pop_sig,
+        )
+        .unwrap();
         let fund_body = TxBody {
             chain_id: 4314,
             gas_limit,
@@ -7363,7 +9430,7 @@ mod v051_audit_tests {
         let uri = b"https://fortitude.grexie.com";
         reg_payload.extend_from_slice(&(uri.len() as u16).to_le_bytes());
         reg_payload.extend_from_slice(uri);
-        reg_payload.extend_from_slice(user_pay.display_id.as_bytes());
+        reg_payload.extend_from_slice(&[0u8; 32]); // display_id linked via PoP in linkDisplayAddress
         reg_payload.extend_from_slice(&user_pay.spend_pk);
         reg_payload.extend_from_slice(&(user_pay.viewing_ek.len() as u16).to_le_bytes());
         reg_payload.extend_from_slice(&user_pay.viewing_ek);
@@ -7489,10 +9556,40 @@ mod v051_audit_tests {
         // Replay of nonce 1 MUST fail!
         assert!(node.submit_tx(tx_ok).is_err());
 
-        // Verify on-chain DAO state recorded the exact authenticated non-zero caller_tag!
+        // Link display address via ML-DSA-65 proof-of-possession (`linkDisplayAddress`) and verify
+        // on-chain DAO state recorded the exact authenticated non-zero caller_tag!
+        let user_disp_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
+        let mut disp_pre = Vec::with_capacity(13 + user_disp_kp.pubkey.len());
+        disp_pre.extend_from_slice(b"fort:addr:v1:");
+        disp_pre.extend_from_slice(&user_disp_kp.pubkey);
+        let disp_bytes = fort_crypto::sha3_256(&disp_pre);
+        let mut pop_pre = Vec::new();
+        pop_pre.extend_from_slice(b"fort:grants:pop:v1:");
+        pop_pre.extend_from_slice(&4314u64.to_le_bytes());
+        pop_pre.extend_from_slice(dao_addr.as_bytes());
+        pop_pre.extend_from_slice(&user_tag);
+        pop_pre.extend_from_slice(&disp_bytes);
+        let pop_sig = user_disp_kp.sign(&fort_crypto::sha3_256(&pop_pre)).unwrap();
+        let mut link_pl = Vec::new();
+        link_pl.extend_from_slice(&fip4_selector("linkDisplayAddress(bytes32,bytes,bytes)"));
+        link_pl.extend_from_slice(&disp_bytes);
+        link_pl.extend_from_slice(&(user_disp_kp.pubkey.len() as u16).to_le_bytes());
+        link_pl.extend_from_slice(&user_disp_kp.pubkey);
+        link_pl.extend_from_slice(&(pop_sig.len() as u16).to_le_bytes());
+        link_pl.extend_from_slice(&pop_sig);
+        let tx_link = build_mode_b0_tx(&zero_balance_user, user_tag, link_pl, 2, Some(dao_addr));
+        node.submit_tx(tx_link).unwrap();
+        let blk_link = commit_bft_block(base_ts + 3_000).await;
+        assert!(
+            blk_link.receipts[0].success,
+            "Mode B0 linkDisplayAddress must succeed: {:?}",
+            blk_link.receipts[0]
+        );
+        let budget_after = provider.get_sponsor_budget(&sponsor_id).unwrap().unwrap();
+
         let mut lookup_call = Vec::with_capacity(36);
         lookup_call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
-        lookup_call.extend_from_slice(user_pay.display_id.as_bytes());
+        lookup_call.extend_from_slice(&disp_bytes);
         let view_res = node
             .call_contract_readonly(dao_addr, [0u8; 32], lookup_call)
             .await

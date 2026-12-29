@@ -13,9 +13,10 @@ use crate::economics::{VerifiedSealWork, PROVER_FEE_PER_WEIGHT};
 use crate::types::{TxBody, TxEnvelope, TxKind, TxWitness};
 use anyhow::{bail, ensure, Result};
 use fort_crypto::{
-    aggregate_koala_batch, canonical_koala_descriptor, compute_batch_statements_root,
-    decode_koala_descriptor, descriptor_verifier_id, koala_digest_to_bytes32, sha3_256,
-    verify_koala_batch_seal, Address, BatchTreeShape, KoalaBatchSeal, KoalaPublic,
+    aggregate_koala_batch, compute_batch_statements_root, decode_koala_descriptor,
+    descriptor_verifier_id, koala_digest_to_bytes32, resolve_canonical_koala_descriptor_cold,
+    seal_spendable_forts2_reward_note, sha3_256, verify_koala_batch_seal, Address, BatchTreeShape,
+    KoalaBatchSeal, KoalaPublic, PqFuelSchedule, ShieldedPaymentAddress,
 };
 use fort_state::{StateProvider, StateWriteBatch};
 use rayon::prelude::*;
@@ -133,13 +134,16 @@ pub fn shape_for_batch_size(batch_size: u32) -> Result<BatchTreeShape> {
     }
 }
 
-/// Extracts ordered `KoalaPublic` statements from a contiguous slice of shielded transactions.
-/// Rejects `fee_sponsor.is_some()` and `target_contract == Some(Address::ZERO)` because those
-/// fields affect `TxBody::tx_hash()` while not being distinct inside `ShieldedPublicInputs` (`[CRIT-03]`).
+/// Extracts ordered `KoalaPublic` statements from a contiguous slice of shielded transactions
+/// while enforcing ALL `ZK-001` & `Grok MONETARY-005` sealed-batch transaction invariants:
+/// - Rejects `fee_sponsor.is_some()` and `target_contract == Some(Address::ZERO)` (`[CRIT-03]`).
+/// - Rejects empty `encrypted_notes`, `gas_limit <= shielded_proof_verify`, `disclosed_value > 0`,
+///   `has_mode_b_deposit`, duplicate `output_commitments`, and non-canonical encrypted note sizes (`ZK-001`).
 pub fn extract_shielded_koala_publics(
     txs: &[TxBody],
     genesis_hash: [u8; 32],
 ) -> Result<Vec<KoalaPublic>> {
+    let pq_fuel = PqFuelSchedule::default();
     let mut pubs = Vec::new();
     for (i, body) in txs.iter().enumerate() {
         if let TxKind::Shielded(ref s) = &body.kind {
@@ -151,7 +155,15 @@ pub fn extract_shielded_koala_publics(
                 s.target_contract != Some(Address::ZERO),
                 "batch-sealed shielded tx[{i}] cannot use Address::ZERO target_contract"
             );
+            ensure!(
+                !(s.deploy_salt.is_some() && s.target_contract.is_some()),
+                "ZK-001: batch-sealed shielded tx[{i}] cannot set both deploy_salt and target_contract"
+            );
             if let Some(spi) = body.shielded_public_inputs(genesis_hash) {
+                spi.validate_sealed_batch_tx_invariants(&s.encrypted_notes, &pq_fuel)
+                    .map_err(|e| {
+                        anyhow::anyhow!("ZK-001: batch-sealed shielded tx[{i}] invalid: {e}")
+                    })?;
                 let kp = spi.to_koala_inputs()?;
                 pubs.push(kp);
             }
@@ -327,14 +339,110 @@ impl ProverNetworkEngine {
             .unwrap_or(0))
     }
 
+    /// Stages registration of a spendable `forts2:` payout address for `prover_payout`
+    /// (`PRIVACY-002`, `MONETARY-004`) inside a `StateWriteBatch`.
+    pub fn stage_register_prover_payout_address(
+        &self,
+        prover_payout: [u8; 32],
+        forts2_address: &str,
+    ) -> Result<StateWriteBatch> {
+        ensure!(prover_payout != [0u8; 32], "prover_payout must be non-zero");
+        let parsed = ShieldedPaymentAddress::from_shielded_str(forts2_address)?;
+        parsed.validate_public_keys()?;
+        let canonical = parsed.to_forts2()?;
+        let mut batch = StateWriteBatch::default();
+        batch.storage.insert(
+            (self.reg_addr, Self::key(b"payout_addr:", &prover_payout)),
+            Some(canonical.into_bytes()),
+        );
+        Ok(batch)
+    }
+
+    /// Registers a `forts2:` payout address for a `prover_payout` commitment (`PRIVACY-002`, `MONETARY-004`)
+    /// so both escrowed prover fees and matured 20% Proof Network epoch rewards mint spendable shielded notes!
+    pub fn register_prover_payout_address(
+        &self,
+        prover_payout: [u8; 32],
+        forts2_address: &str,
+    ) -> Result<()> {
+        let batch = self.stage_register_prover_payout_address(prover_payout, forts2_address)?;
+        self.provider.commit_batch(batch)?;
+        Ok(())
+    }
+
+    pub fn get_prover_payout_address(&self, prover_payout: &[u8; 32]) -> Result<Option<String>> {
+        let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::key(b"payout_addr:", prover_payout))?
+        else {
+            return Ok(None);
+        };
+        Ok(String::from_utf8(raw).ok())
+    }
+
+    /// Collects registered `forts2:` payout addresses for a list of `VerifiedSealWork` provers (`PRIVACY-002`).
+    pub fn payout_addresses_for_work(
+        &self,
+        work: &[VerifiedSealWork],
+    ) -> Result<BTreeMap<[u8; 32], String>> {
+        let mut out = BTreeMap::new();
+        for w in work {
+            if !out.contains_key(&w.prover_payout) {
+                if let Some(addr) = self.get_prover_payout_address(&w.prover_payout)? {
+                    out.insert(w.prover_payout, addr);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stages a spendable shielded payout claim of accumulated user-funded `prover_fee` escrow
+    /// (`MONETARY-004`, `PRIVACY-002`), emitting a spendable `forts2:` note into `batch.new_notes`
+    /// and debiting `escrow:<prover_payout>` to `0`.
+    pub fn stage_claim_prover_escrow(
+        &self,
+        prover_payout: [u8; 32],
+        claim_height: u64,
+    ) -> Result<(u128, StateWriteBatch)> {
+        let credit = self.get_escrow_credit(&prover_payout)?;
+        ensure!(credit > 0, "no claimable prover escrow credit for payout key");
+        let forts2 = self
+            .get_prover_payout_address(&prover_payout)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "PRIVACY-002: register a forts2: payout address before claiming prover escrow"
+                )
+            })?;
+        let mut ctx = Vec::with_capacity(64);
+        ctx.extend_from_slice(b"fort:v14:prover-escrow-claim:v1:");
+        ctx.extend_from_slice(&claim_height.to_le_bytes());
+        ctx.extend_from_slice(&prover_payout);
+        let (note, enc) = seal_spendable_forts2_reward_note(&forts2, credit, &ctx)?;
+        let mut st = self.load_state()?;
+        st.escrow_credits_by_payout
+            .remove(&hex::encode(prover_payout));
+        let mut batch = StateWriteBatch::default();
+        batch.storage.insert(
+            (self.reg_addr, Self::key(b"escrow:", &prover_payout)),
+            Some(0u128.to_le_bytes().to_vec()),
+        );
+        batch.storage.insert(
+            (self.reg_addr, b"state".to_vec()),
+            Some(serde_json::to_vec(&st)?),
+        );
+        batch.new_notes.push((note.commitment(), enc));
+        Ok((credit, batch))
+    }
+
     pub fn get_descriptor(&self, verifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         self.provider
             .get_storage(&self.reg_addr, &Self::key(b"desc:", verifier_id))
     }
 
     /// Resolves a verified `FTDESC01` descriptor from on-chain registry state or, when
-    /// `allow_canonical_builtin` is enabled (Protocol V14+), from the deterministic built-in
-    /// canonical descriptor for `(chain_id, shape)` whose `verifier_id` MUST match `verifier_id`.
+    /// `allow_canonical_builtin` is enabled (Protocol V14+), via `Grok ZK-002` cold O(1) lookup
+    /// (`resolve_canonical_koala_descriptor_cold`) rejecting unknown `verifier_id`s immediately
+    /// without building prover stages!
     pub fn resolve_descriptor(
         &self,
         chain_id: u32,
@@ -346,10 +454,7 @@ impl ProverNetworkEngine {
             return Ok(desc_bytes);
         }
         if allow_canonical_builtin {
-            let canonical = canonical_koala_descriptor(chain_id, shape)?;
-            if descriptor_verifier_id(&canonical) == *verifier_id {
-                return Ok(canonical);
-            }
+            return resolve_canonical_koala_descriptor_cold(chain_id, shape, verifier_id);
         }
         bail!(
             "unregistered batch_seal verifier_id {}",
@@ -443,10 +548,10 @@ impl ProverNetworkEngine {
             "batch_seals total batch_size {total_covered} out of bounds for {} txs",
             txs.len()
         );
-        // `[CRIT-01]` All batch-sealed transactions MUST form a contiguous all-shielded prefix
-        // `txs[0..total_covered]` so cache-hit slices (`txs[offset..offset+len]`), cold-verified
-        // `pubs[start..end]`, and `parallel_pre_verify_with_seals` (`tx_idx < total_covered`)
-        // operate over the exact same 1-to-1 transaction index domain!
+        // `[CRIT-01]` + `ZK-001`: All batch-sealed transactions MUST form a contiguous all-shielded
+        // prefix `txs[0..total_covered]` satisfying `validate_sealed_batch_tx_invariants` BEFORE
+        // accepting even cached seals!
+        let pq_fuel = PqFuelSchedule::default();
         for (i, body) in txs[..total_covered].iter().enumerate() {
             let TxKind::Shielded(ref s) = body.kind else {
                 bail!(
@@ -461,6 +566,11 @@ impl ProverNetworkEngine {
                 s.target_contract != Some(Address::ZERO),
                 "batch-sealed tx[{i}] cannot use Address::ZERO target_contract"
             );
+            let spi = body
+                .shielded_public_inputs(genesis_hash)
+                .ok_or_else(|| anyhow::anyhow!("missing shielded public inputs for tx[{i}]"))?;
+            spi.validate_sealed_batch_tx_invariants(&s.encrypted_notes, &pq_fuel)
+                .map_err(|e| anyhow::anyhow!("ZK-001: batch-sealed tx[{i}] invalid: {e}"))?;
         }
 
         let mut seen_batch_ids = HashSet::with_capacity(seals.len());
@@ -622,11 +732,13 @@ impl ProverNetworkEngine {
     }
 
     /// Stages state mutations for `1..=MAX_BATCH_SEALS_PER_BLOCK` verified seals atomically into
-    /// one `StateWriteBatch` for single-transaction SQLite commit.
-    pub fn stage_verified_seals_batch(
+    /// one `StateWriteBatch` using ONLY explicitly funded `user_prover_fees_collected` (`MONETARY-004`).
+    /// Never conjures unbacked escrow credits!
+    pub fn stage_verified_seals_batch_with_funding(
         &self,
         verified: &[([u8; 32], u64)],
         seals: &[&KoalaBatchSeal],
+        user_prover_fees_collected: u128,
     ) -> Result<(ProverNetworkState, StateWriteBatch)> {
         ensure!(verified.len() == seals.len(), "verified/seals length mismatch");
         let mut st = self.load_state()?;
@@ -639,6 +751,11 @@ impl ProverNetworkEngine {
             .into_iter()
             .collect();
         let initial_provers_len = epoch_provers.len();
+        // MONETARY-004: Fund prover escrow strictly from actual user-paid prover fees collected in the block!
+        st.escrow_balance = st
+            .escrow_balance
+            .checked_add(user_prover_fees_collected)
+            .ok_or_else(|| anyhow::anyhow!("prover escrow_balance overflow"))?;
         for (&(batch_id, verified_weight), &seal) in verified.iter().zip(seals.iter()) {
             ensure!(
                 seal.prover_payout != [0u8; 32],
@@ -650,11 +767,6 @@ impl ProverNetworkEngine {
             {
                 bail!("duplicate batch_seal replay rejected in stage_verified_seals_batch");
             }
-            let escrow_added = PROVER_FEE_PER_WEIGHT.saturating_mul(u128::from(verified_weight));
-            st.escrow_balance = st
-                .escrow_balance
-                .checked_add(escrow_added)
-                .ok_or_else(|| anyhow::anyhow!("prover escrow_balance overflow"))?;
             let payout_amount = PROVER_FEE_PER_WEIGHT
                 .saturating_mul(u128::from(verified_weight))
                 .min(st.escrow_balance);
@@ -726,6 +838,16 @@ impl ProverNetworkEngine {
             Some(serde_json::to_vec(&st)?),
         );
         Ok((st, batch))
+    }
+
+    /// Backwards-compatible wrapper staging verified seals with zero conjured escrow (`MONETARY-004`).
+    /// Callers collecting user fees MUST call `stage_verified_seals_batch_with_funding`.
+    pub fn stage_verified_seals_batch(
+        &self,
+        verified: &[([u8; 32], u64)],
+        seals: &[&KoalaBatchSeal],
+    ) -> Result<(ProverNetworkState, StateWriteBatch)> {
+        self.stage_verified_seals_batch_with_funding(verified, seals, 0)
     }
 
     pub fn is_batch_seen(&self, batch_id: &[u8; 32]) -> Result<bool> {
@@ -972,23 +1094,29 @@ impl ProverNetworkEngine {
         Ok(drained)
     }
 
-    /// Unified deterministic per-block staging hook (`[CRIT-03]`): stages any verified block seals
-    /// AND automatically drains completed epoch seals at deterministic `PROVER_EPOCH_BLOCKS`
-    /// boundaries (`height > 0 && height % PROVER_EPOCH_BLOCKS == 0`) so `ProverNetworkEngine`
-    /// storage stays O(active_provers) forever without separate off-chain drain calls.
-    pub fn stage_block_seals_and_epoch_rollover(
+    /// Unified deterministic per-block staging hook (`MONETARY-004`, `[CRIT-03]`):
+    /// stages any verified block seals funded by `user_prover_fees_collected` AND, when called
+    /// at an epoch settlement boundary (`drain_for_settlement == true`), drains and RETURNS
+    /// `Vec<VerifiedSealWork>` so `EpochEngine::stage_settle_epoch` distributes the 20% Proof Network
+    /// pillar — NEVER silently deleting prover work without settlement!
+    pub fn stage_block_seals_with_settlement_drain(
         &self,
         height: u64,
-        enable_auto_drain: bool,
+        drain_for_settlement: bool,
         verified: &[([u8; 32], u64)],
         seals: &[&KoalaBatchSeal],
-    ) -> Result<Option<StateWriteBatch>> {
+        user_prover_fees_collected: u128,
+    ) -> Result<(Vec<VerifiedSealWork>, Option<StateWriteBatch>)> {
         let mut st_and_batch = if !verified.is_empty() {
-            Some(self.stage_verified_seals_batch(verified, seals)?)
+            Some(self.stage_verified_seals_batch_with_funding(
+                verified,
+                seals,
+                user_prover_fees_collected,
+            )?)
         } else {
             None
         };
-        if enable_auto_drain && height > 0 && height % PROVER_EPOCH_BLOCKS == 0 {
+        if drain_for_settlement && height > 0 && height % PROVER_EPOCH_BLOCKS == 0 {
             let target_epoch = height / PROVER_EPOCH_BLOCKS;
             let (mut st, mut batch) = match st_and_batch.take() {
                 Some(pair) => pair,
@@ -996,11 +1124,37 @@ impl ProverNetworkEngine {
             };
             if st.current_epoch < target_epoch {
                 let cur_epoch = st.current_epoch;
+                let mut by_payout: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+                for w in &st.epoch_seals {
+                    *by_payout.entry(w.prover_payout).or_insert(0) += w.verified_proof_weight;
+                }
                 let mut provers: std::collections::BTreeSet<[u8; 32]> =
                     self.load_epoch_provers(cur_epoch)?.into_iter().collect();
-                for s in seals {
-                    provers.insert(s.prover_payout);
+                for p in &provers {
+                    let wt = self.load_epoch_work(cur_epoch, p)?;
+                    if wt > 0 {
+                        *by_payout.entry(*p).or_insert(0) += wt;
+                    }
                 }
+                for (&(_, verified_w), &seal) in verified.iter().zip(seals.iter()) {
+                    provers.insert(seal.prover_payout);
+                    *by_payout.entry(seal.prover_payout).or_insert(0) += verified_w;
+                }
+                let drained: Vec<VerifiedSealWork> = by_payout
+                    .into_iter()
+                    .filter(|(_, w)| *w > 0)
+                    .map(|(prover_payout, verified_proof_weight)| {
+                        let mut pre = Vec::with_capacity(64);
+                        pre.extend_from_slice(b"fort:v14:epoch-seal-agg:");
+                        pre.extend_from_slice(&cur_epoch.to_le_bytes());
+                        pre.extend_from_slice(&prover_payout);
+                        VerifiedSealWork {
+                            batch_id: sha3_256(&pre),
+                            prover_payout,
+                            verified_proof_weight,
+                        }
+                    })
+                    .collect();
                 for p in provers {
                     batch
                         .storage
@@ -1017,14 +1171,33 @@ impl ProverNetworkEngine {
                     (self.reg_addr, b"state".to_vec()),
                     Some(serde_json::to_vec(&st)?),
                 );
-                return Ok(Some(batch));
+                return Ok((drained, Some(batch)));
             }
             if !batch.storage.is_empty() {
-                return Ok(Some(batch));
+                return Ok((Vec::new(), Some(batch)));
             }
-            return Ok(None);
+            return Ok((Vec::new(), None));
         }
-        Ok(st_and_batch.map(|(_, b)| b))
+        Ok((Vec::new(), st_and_batch.map(|(_, b)| b)))
+    }
+
+    /// Backwards-compatible wrapper that NEVER silently drops work when `enable_auto_drain` is called
+    /// without an attached epoch settlement (`MONETARY-004`).
+    pub fn stage_block_seals_and_epoch_rollover(
+        &self,
+        height: u64,
+        _enable_auto_drain: bool,
+        verified: &[([u8; 32], u64)],
+        seals: &[&KoalaBatchSeal],
+    ) -> Result<Option<StateWriteBatch>> {
+        let (_, batch) = self.stage_block_seals_with_settlement_drain(
+            height,
+            false,
+            verified,
+            seals,
+            0,
+        )?;
+        Ok(batch)
     }
 }
 

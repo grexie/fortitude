@@ -1,8 +1,9 @@
 //! Reference `FRC-134` Decentralised Service Settlement & Credit Routing contract
 //! built on `FIP-115` General Shielded Custody (`fort:contract/contract-custody@0.1.0`).
 //!
-//! Strictly `no_std`, integer-only (zero floating-point ops), `FIP-4` 4-byte SHA3-256
-//! selectors + Protocol V12 reserved `0x00000000` creator-only `init()` + `FRC-165`.
+//! Strictly `no_std`, integer-only (zero floating-point ops), full 16-method `IFRC134Settlement`
+//! dispatch with canonical `FIP-4` 4-byte SHA3-256 selectors + Protocol V12 reserved `0x00000000`
+//! creator-only `init()` + `FRC-165` (`IFRC134_ID = 0xb198c790`).
 #![no_std]
 extern crate alloc;
 
@@ -17,6 +18,7 @@ struct BumpAlloc {
     buf: UnsafeCell<[u8; 256 * 1024]>,
     pos: UnsafeCell<usize>,
 }
+const _: () = assert!(core::mem::align_of::<BumpAlloc>() >= 16);
 unsafe impl Sync for BumpAlloc {}
 
 #[global_allocator]
@@ -74,15 +76,16 @@ wit_bindgen::generate!({
 });
 
 use solid::chain_ctx::context;
-use solid::chain_ctx::custody::{self, SealedNoteEnvelope};
+use solid::chain_ctx::custody::{self, RebalanceOp, SealedNoteEnvelope};
 use solid::chain_state::slots;
 use solid::crypto_pq::primitives;
 
-// Canonical Protocol V12 + FRC-165 + FRC-134 FIP-4 4-byte selectors.
+type Res<T> = Result<T, &'static str>;
+
+// Canonical Protocol V12 + FRC-165 + full 16-method FRC-134 FIP-4 4-byte selectors.
 const SEL_INIT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 const SEL_SUPPORTS_INTERFACE: [u8; 4] = [0x80, 0xad, 0xa4, 0x1b];
 const IFRC165_ID: [u8; 4] = [0x80, 0xad, 0xa4, 0x1b];
-const IFRC134_ID: [u8; 4] = [0x23, 0x51, 0x69, 0xae];
 
 const SEL_REGISTER_KEY: [u8; 4] = [0x90, 0x99, 0xf5, 0x19];
 const SEL_CREATE_VAULT: [u8; 4] = [0x91, 0xb5, 0xb0, 0x42];
@@ -90,26 +93,72 @@ const SEL_DEPOSIT_VAULT: [u8; 4] = [0xe0, 0xcc, 0x90, 0x9b];
 const SEL_REQUEST_WITHDRAW: [u8; 4] = [0xeb, 0x99, 0xcf, 0x94];
 const SEL_FINALIZE_WITHDRAW: [u8; 4] = [0x47, 0x27, 0x19, 0xbd];
 const SEL_OPEN_BUCKET: [u8; 4] = [0x37, 0xc1, 0xee, 0xd0];
+const SEL_RESIZE_BUCKET_COSIGNED: [u8; 4] = [0xf5, 0x68, 0x2a, 0x30];
+const SEL_REBALANCE_BUCKETS: [u8; 4] = [0xa0, 0xfb, 0xf1, 0x57];
 const SEL_REGISTER_CLAIM: [u8; 4] = [0x11, 0xa0, 0x58, 0xfc];
+const SEL_SUBMIT_COMPLETION_CLAIM: [u8; 4] = [0x9b, 0xec, 0xdd, 0xb9];
 const SEL_VETO_TICKET: [u8; 4] = [0xdb, 0xa9, 0xe9, 0x67];
+const SEL_SETTLE_BATCH_TIER1: [u8; 4] = [0x67, 0x05, 0x90, 0x07];
+const SEL_SETTLE_CHECKPOINT_TIER2: [u8; 4] = [0x12, 0x5e, 0x14, 0xd6];
 const SEL_RECLAIM_EXPIRED: [u8; 4] = [0xd4, 0xe0, 0x2c, 0xb1];
+const SEL_SLASH_EQUIVOCATION: [u8; 4] = [0x02, 0x15, 0x05, 0xc0];
+const SEL_CLAIM_INSOLVENCY_PRO_RATA: [u8; 4] = [0x6c, 0xdf, 0x30, 0x4c];
 
-const ML_DSA_65_PK_LEN: usize = 1952;
-const ML_DSA_65_SIG_LEN: usize = 3309;
-const TICKET_PREIMAGE_LEN: usize = 286;
-const MIN_GRACE_BLOCKS: u64 = 2;
-const DEFAULT_CHAIN_ID: u64 = 4314;
-
-fn slot_const(id: u8) -> [u8; 32] {
-    let mut s = [0u8; 32];
-    s[31] = id;
-    s
+const fn xor_selectors(list: &[[u8; 4]]) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    let mut i = 0;
+    while i < list.len() {
+        out[0] ^= list[i][0];
+        out[1] ^= list[i][1];
+        out[2] ^= list[i][2];
+        out[3] ^= list[i][3];
+        i += 1;
+    }
+    out
 }
+
+/// Canonical full 16-method `IFRC134Settlement` interface ID (`0xb198c790`).
+const IFRC134_ID: [u8; 4] = xor_selectors(&[
+    SEL_REGISTER_KEY,
+    SEL_CREATE_VAULT,
+    SEL_DEPOSIT_VAULT,
+    SEL_REQUEST_WITHDRAW,
+    SEL_FINALIZE_WITHDRAW,
+    SEL_OPEN_BUCKET,
+    SEL_RESIZE_BUCKET_COSIGNED,
+    SEL_REBALANCE_BUCKETS,
+    SEL_REGISTER_CLAIM,
+    SEL_SUBMIT_COMPLETION_CLAIM,
+    SEL_VETO_TICKET,
+    SEL_SETTLE_BATCH_TIER1,
+    SEL_SETTLE_CHECKPOINT_TIER2,
+    SEL_RECLAIM_EXPIRED,
+    SEL_SLASH_EQUIVOCATION,
+    SEL_CLAIM_INSOLVENCY_PRO_RATA,
+]);
+const _: () = assert!(
+    IFRC134_ID[0] == 0xb1
+        && IFRC134_ID[1] == 0x98
+        && IFRC134_ID[2] == 0xc7
+        && IFRC134_ID[3] == 0x90
+);
+
+const PK_LEN: usize = 1952;
+const SIG_LEN: usize = 3309;
+const PRE_LEN: usize = 286;
+const HELD_LEN: usize = PRE_LEN + 16 + SIG_LEN;
+const MIN_GRACE: u64 = 2;
+const MAX_GRACE: u64 = 1_008_000;
+const MAX_DELAY: u64 = 2_016_000;
+const MAX_REBAL: usize = 16;
+const MAX_T1: usize = 64;
+const DEFAULT_CHAIN_ID: u64 = 4314;
+const FLAG_SLASHED: u64 = 1;
 
 const SLOT_INIT: u8 = 1;
 const SLOT_CREATOR: u8 = 2;
 const SLOT_CHAIN_ID: u8 = 3;
-const SLOT_GENESIS_HASH: u8 = 4;
+const SLOT_GENESIS: u8 = 4;
 const SLOT_KEYS: u8 = 10;
 const SLOT_VAULT_OWNER: u8 = 20;
 const SLOT_VAULT_TICKET: u8 = 21;
@@ -118,63 +167,128 @@ const SLOT_VAULT_META: u8 = 23;
 const SLOT_BUCKET_OWNER: u8 = 30;
 const SLOT_BUCKET_BEN: u8 = 31;
 const SLOT_BUCKET_META: u8 = 32;
+const SLOT_BUCKET_WM: u8 = 33;
+const SLOT_BUCKET_T2: u8 = 34;
+const SLOT_BUCKET_VETO_AMT: u8 = 35;
 const SLOT_VETOED: u8 = 40;
-const SLOT_CONSUMED_CLAIMS: u8 = 41;
+const SLOT_CLAIMS: u8 = 41;
+const SLOT_SETTLED: u8 = 42;
+const SLOT_COMPLETION: u8 = 43;
+const SLOT_REBAL_USED: u8 = 44;
 
+#[inline(never)]
+fn slot_const(id: u8) -> [u8; 32] {
+    let mut s = [0u8; 32];
+    s[31] = id;
+    s
+}
+
+#[inline(never)]
+fn map_load(ns: u8, key: &[u8]) -> Vec<u8> {
+    let s = slots::mapping_slot(key, &slot_const(ns));
+    slots::load(&s)
+}
+
+#[inline(never)]
+fn map_store(ns: u8, key: &[u8], val: &[u8]) {
+    let s = slots::mapping_slot(key, &slot_const(ns));
+    slots::store(&s, val);
+}
+
+#[inline(never)]
 fn is_zero32(b: &[u8]) -> bool {
     b.len() != 32 || b.iter().all(|&x| x == 0)
 }
 
+#[inline(never)]
 fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff = 0u8;
-    let mut i = 0usize;
+    let mut d = 0u8;
+    let mut i = 0;
     while i < a.len() {
-        diff |= a[i] ^ b[i];
+        d |= a[i] ^ b[i];
         i += 1;
     }
-    diff == 0
+    d == 0
 }
 
-fn read_slice<'a>(inp: &'a [u8], off: &mut usize, n: usize) -> Result<&'a [u8], String> {
-    let end = off.checked_add(n).ok_or("input overflow")?;
+#[inline(never)]
+fn require_end(inp: &[u8], off: usize) -> Res<()> {
+    if off != inp.len() {
+        return Err("trailing calldata");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn read_slice<'a>(inp: &'a [u8], off: &mut usize, n: usize) -> Res<&'a [u8]> {
+    let end = off.checked_add(n).ok_or("overflow")?;
     if end > inp.len() {
-        return Err("truncated input".into());
+        return Err("truncated");
     }
     let s = &inp[*off..end];
     *off = end;
     Ok(s)
 }
 
-fn read_u16(inp: &[u8], off: &mut usize) -> Result<u16, String> {
+#[inline(never)]
+fn read_u8(inp: &[u8], off: &mut usize) -> Res<u8> {
+    Ok(read_slice(inp, off, 1)?[0])
+}
+
+#[inline(never)]
+fn read_u16(inp: &[u8], off: &mut usize) -> Res<u16> {
     let b = read_slice(inp, off, 2)?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
-fn read_u64(inp: &[u8], off: &mut usize) -> Result<u64, String> {
+#[inline(never)]
+fn read_u64(inp: &[u8], off: &mut usize) -> Res<u64> {
     let b = read_slice(inp, off, 8)?;
-    Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
 }
 
-fn read_u128(inp: &[u8], off: &mut usize) -> Result<u128, String> {
+#[inline(never)]
+fn read_u128(inp: &[u8], off: &mut usize) -> Res<u128> {
     let b = read_slice(inp, off, 16)?;
-    Ok(u128::from_le_bytes(b.try_into().unwrap()))
+    parse_u128(b)
 }
 
-fn read_bytes_prefixed<'a>(inp: &'a [u8], off: &mut usize) -> Result<&'a [u8], String> {
+#[inline(never)]
+fn read_prefixed<'a>(inp: &'a [u8], off: &mut usize) -> Res<&'a [u8]> {
     let len = read_u16(inp, off)? as usize;
     read_slice(inp, off, len)
 }
 
-fn read_sealed_envelope(inp: &[u8], off: &mut usize) -> Result<SealedNoteEnvelope, String> {
-    let spend_pk = read_slice(inp, off, 32)?.to_vec();
-    let blinding = read_slice(inp, off, 32)?.to_vec();
-    let kem_len = read_u16(inp, off)? as usize;
-    let kem_ciphertext = read_slice(inp, off, kem_len)?.to_vec();
-    let aead_len = read_u16(inp, off)? as usize;
-    let aead_ciphertext = read_slice(inp, off, aead_len)?.to_vec();
+#[inline(never)]
+fn parse_u128(b: &[u8]) -> Res<u128> {
+    if b.len() != 16 {
+        return Err("bad u128");
+    }
+    let mut a = [0u8; 16];
+    a.copy_from_slice(b);
+    Ok(u128::from_le_bytes(a))
+}
+
+#[inline(never)]
+fn parse_u64_at(b: &[u8], off: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[off..off + 8]);
+    u64::from_le_bytes(a)
+}
+
+#[inline(never)]
+fn read_env_exact(env_bytes: &[u8]) -> Res<SealedNoteEnvelope> {
+    let mut off = 0usize;
+    let spend_pk = read_slice(env_bytes, &mut off, 32)?.to_vec();
+    let blinding = read_slice(env_bytes, &mut off, 32)?.to_vec();
+    let kem_ciphertext = read_prefixed(env_bytes, &mut off)?.to_vec();
+    let aead_ciphertext = read_prefixed(env_bytes, &mut off)?.to_vec();
+    if off != env_bytes.len() {
+        return Err("trailing envelope bytes");
+    }
     Ok(SealedNoteEnvelope {
         spend_pk,
         blinding,
@@ -183,23 +297,28 @@ fn read_sealed_envelope(inp: &[u8], off: &mut usize) -> Result<SealedNoteEnvelop
     })
 }
 
-fn pack_u128_pair(a: u128, b: u128) -> [u8; 32] {
+#[inline(never)]
+fn pack_u128x2(a: u128, b: u128) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[0..16].copy_from_slice(&a.to_le_bytes());
     out[16..32].copy_from_slice(&b.to_le_bytes());
     out
 }
 
-fn unpack_u128_pair(slot: &[u8]) -> (u128, u128) {
+#[inline(never)]
+fn unpack_u128x2(slot: &[u8]) -> (u128, u128) {
     if slot.len() < 32 {
         return (0, 0);
     }
-    let a = u128::from_le_bytes(slot[0..16].try_into().unwrap());
-    let b = u128::from_le_bytes(slot[16..32].try_into().unwrap());
-    (a, b)
+    let mut a = [0u8; 16];
+    let mut b = [0u8; 16];
+    a.copy_from_slice(&slot[0..16]);
+    b.copy_from_slice(&slot[16..32]);
+    (u128::from_le_bytes(a), u128::from_le_bytes(b))
 }
 
-fn pack_u64_quad(a: u64, b: u64, c: u64, d: u64) -> [u8; 32] {
+#[inline(never)]
+fn pack_u64x4(a: u64, b: u64, c: u64, d: u64) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[0..8].copy_from_slice(&a.to_le_bytes());
     out[8..16].copy_from_slice(&b.to_le_bytes());
@@ -208,51 +327,77 @@ fn pack_u64_quad(a: u64, b: u64, c: u64, d: u64) -> [u8; 32] {
     out
 }
 
-fn unpack_u64_quad(slot: &[u8]) -> (u64, u64, u64, u64) {
+#[inline(never)]
+fn unpack_u64x4(slot: &[u8]) -> (u64, u64, u64, u64) {
     if slot.len() < 32 {
         return (0, 0, 0, 0);
     }
     (
-        u64::from_le_bytes(slot[0..8].try_into().unwrap()),
-        u64::from_le_bytes(slot[8..16].try_into().unwrap()),
-        u64::from_le_bytes(slot[16..24].try_into().unwrap()),
-        u64::from_le_bytes(slot[24..32].try_into().unwrap()),
+        parse_u64_at(slot, 0),
+        parse_u64_at(slot, 8),
+        parse_u64_at(slot, 16),
+        parse_u64_at(slot, 24),
     )
 }
 
-fn require_initialized() -> Result<(), String> {
-    let init = slots::load(&slot_const(SLOT_INIT));
-    if init.len() != 32 || init[31] != 1 {
-        return Err("FRC-134 settlement contract not initialized".into());
+#[inline(never)]
+fn accept_u128() -> Res<u128> {
+    let b = custody::accept_custody().map_err(|_| "accept_custody failed")?;
+    parse_u128(&b)
+}
+
+#[inline(never)]
+fn is_flag(ns: u8, key: &[u8]) -> bool {
+    let v = map_load(ns, key);
+    v.len() == 32 && v[31] != 0
+}
+
+#[inline(never)]
+fn set_flag(ns: u8, key: &[u8]) {
+    let mut m = [0u8; 32];
+    m[31] = 1;
+    map_store(ns, key, &m);
+}
+
+#[inline(never)]
+fn require_init() -> Res<()> {
+    let v = slots::load(&slot_const(SLOT_INIT));
+    if v.len() != 32 || v[31] != 1 {
+        return Err("not initialized");
     }
     Ok(())
 }
 
-fn load_chain_domain() -> ([u8; 8], Vec<u8>) {
-    let cid_slot = slots::load(&slot_const(SLOT_CHAIN_ID));
-    let mut cid_le = [0u8; 8];
-    if cid_slot.len() >= 8 {
-        cid_le.copy_from_slice(&cid_slot[0..8]);
+#[inline(never)]
+fn load_domain() -> ([u8; 8], Vec<u8>, Vec<u8>) {
+    let cs = slots::load(&slot_const(SLOT_CHAIN_ID));
+    let mut cid = [0u8; 8];
+    if cs.len() >= 8 {
+        cid.copy_from_slice(&cs[0..8]);
     }
-    let genesis = slots::load(&slot_const(SLOT_GENESIS_HASH));
-    (cid_le, genesis)
+    (cid, slots::load(&slot_const(SLOT_GENESIS)), context::contract_address())
 }
 
-fn load_registered_key(pk_hash: &[u8]) -> Result<Vec<u8>, String> {
-    let kslot = slots::mapping_slot(pk_hash, &slot_const(SLOT_KEYS));
-    let pk = slots::load_bytes(&kslot);
-    if pk.len() != ML_DSA_65_PK_LEN {
-        return Err("key not registered in FRC-134 registry".into());
+#[inline(never)]
+fn load_pk(pk_hash: &[u8]) -> Res<Vec<u8>> {
+    if is_zero32(pk_hash) {
+        return Err("zero pk_hash");
+    }
+    let s = slots::mapping_slot(pk_hash, &slot_const(SLOT_KEYS));
+    let pk = slots::load_bytes(&s);
+    if pk.len() != PK_LEN {
+        return Err("key not registered");
     }
     Ok(pk)
 }
 
-fn hash_with_domain(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-    let mut len = domain.len();
+#[inline(never)]
+fn hdom(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    let mut n = domain.len();
     for p in parts {
-        len += p.len();
+        n += p.len();
     }
-    let mut buf = Vec::with_capacity(len);
+    let mut buf = Vec::with_capacity(n);
     buf.extend_from_slice(domain);
     for p in parts {
         buf.extend_from_slice(p);
@@ -260,556 +405,1176 @@ fn hash_with_domain(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     primitives::sha3256(&buf)
 }
 
+#[inline(never)]
+fn verify_sig(pk: &[u8], digest: &[u8], sig: &[u8]) -> Res<()> {
+    if sig.len() != SIG_LEN || !primitives::mldsa65_verify(pk, digest, sig) {
+        return Err("invalid ML-DSA-65 sig");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn emit_ev(tag: &[u8; 4], parts: &[&[u8]]) {
+    let mut n = 4;
+    for p in parts {
+        n += p.len();
+    }
+    let mut ev = Vec::with_capacity(n);
+    ev.extend_from_slice(tag);
+    for p in parts {
+        ev.extend_from_slice(p);
+    }
+    slots::emit_event(&ev);
+}
+
+#[inline(never)]
+fn be_key(bucket_id: &[u8], epoch: u64) -> Vec<u8> {
+    hdom(b"fort:frc134:be:v1:", &[bucket_id, &epoch.to_le_bytes()])
+}
+
+#[inline(never)]
+fn mul_div_bps(gross: u128, bps: u16) -> u128 {
+    let b = bps as u128;
+    (gross / 10_000)
+        .saturating_mul(b)
+        .saturating_add(((gross % 10_000).saturating_mul(b)) / 10_000)
+}
+
+#[inline(never)]
+fn resize_digest(
+    cid: &[u8],
+    gen: &[u8],
+    caddr: &[u8],
+    bid: &[u8],
+    epoch: u64,
+    new_bal: u128,
+    new_exp: u64,
+    seq_wm: u64,
+) -> Vec<u8> {
+    hdom(
+        b"fort:frc134:sig:resize:v1:",
+        &[
+            cid,
+            gen,
+            caddr,
+            bid,
+            &epoch.to_le_bytes(),
+            &new_bal.to_le_bytes(),
+            &new_exp.to_le_bytes(),
+            &seq_wm.to_le_bytes(),
+        ],
+    )
+}
+
+struct Ticket<'a> {
+    tid: Vec<u8>,
+    class: u8,
+    src: &'a [u8],
+    epoch: u64,
+    seq: u64,
+    payer: &'a [u8],
+    ben: &'a [u8],
+    veto_pk: &'a [u8],
+    gross: u128,
+    deadline: u64,
+    sat: u64,
+    relay: u64,
+    fin: u64,
+    vmode: u8,
+    sbps: u16,
+    tpol: u8,
+}
+
+#[inline(never)]
+fn parse_ticket<'a>(pre: &'a [u8], cid: &[u8], gen: &[u8], caddr: &[u8]) -> Res<Ticket<'a>> {
+    if pre.len() != PRE_LEN {
+        return Err("bad ticket preimage len");
+    }
+    if !eq_bytes(&pre[0..8], cid) || !eq_bytes(&pre[8..40], gen) || !eq_bytes(&pre[40..72], caddr) {
+        return Err("ticket domain mismatch");
+    }
+    let class = pre[72];
+    let vmode = pre[281];
+    let sbps = u16::from_le_bytes([pre[282], pre[283]]);
+    let tpol = pre[284];
+    if class > 4 || vmode > 2 || sbps > 10_000 || (vmode != 2 && sbps != 0) || tpol > 1 {
+        return Err("invalid ticket flags");
+    }
+    let tid = hdom(b"fort:frc134:ticket:v1:", &[pre]);
+    Ok(Ticket {
+        tid,
+        class,
+        src: &pre[73..105],
+        epoch: parse_u64_at(pre, 105),
+        seq: parse_u64_at(pre, 113),
+        payer: &pre[121..153],
+        ben: &pre[153..185],
+        veto_pk: &pre[185..217],
+        gross: parse_u128(&pre[217..233])?,
+        deadline: parse_u64_at(pre, 249),
+        sat: parse_u64_at(pre, 257),
+        relay: parse_u64_at(pre, 265),
+        fin: parse_u64_at(pre, 273),
+        vmode,
+        sbps,
+        tpol,
+    })
+}
+
+#[inline(never)]
+fn delivery_base(tid: &[u8], deadline: u64) -> u64 {
+    let (dh, _, _, anc) = unpack_u64x4(&map_load(SLOT_COMPLETION, tid));
+    if anc == 1 {
+        dh.min(deadline)
+    } else {
+        deadline
+    }
+}
+
+#[inline(never)]
+fn verify_ticket_sig(pk: &[u8], tid: &[u8], cum: &[u8], sig: &[u8]) -> Res<()> {
+    let d = hdom(b"fort:frc134:sig:ticket:v1:", &[tid, cum]);
+    verify_sig(pk, &d, sig)
+}
+
+#[inline(never)]
+fn handle_init(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let init = slots::load(&slot_const(SLOT_INIT));
+    if init.len() == 32 && init[31] == 1 {
+        return Err("already initialized");
+    }
+    let (cid, gen) = if input.len() == 4 {
+        let c = DEFAULT_CHAIN_ID;
+        (c, hdom(b"fort:genesis:v1:", &[&c.to_le_bytes()]))
+    } else {
+        let c = read_u64(input, off)?;
+        let g = read_slice(input, off, 32)?.to_vec();
+        require_end(input, *off)?;
+        if is_zero32(&g) {
+            return Err("zero genesis");
+        }
+        (c, g)
+    };
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    slots::store(&slot_const(SLOT_INIT), &one);
+    let mut cs = [0u8; 32];
+    cs[0..8].copy_from_slice(&cid.to_le_bytes());
+    slots::store(&slot_const(SLOT_CHAIN_ID), &cs);
+    slots::store(&slot_const(SLOT_GENESIS), &gen);
+    let caller = context::caller_tag();
+    if caller.len() == 32 {
+        slots::store(&slot_const(SLOT_CREATOR), &caller);
+    }
+    emit_ev(b"INIT", &[&caller]);
+    Ok(vec![1])
+}
+
+#[inline(never)]
+fn handle_register_key(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let pk = if input.len() == 4 + PK_LEN {
+        read_slice(input, off, PK_LEN)?
+    } else {
+        read_prefixed(input, off)?
+    };
+    require_end(input, *off)?;
+    if pk.len() != PK_LEN {
+        return Err("bad pk len");
+    }
+    let h = hdom(b"fort:frc134:pk:v1:", &[pk]);
+    let s = slots::mapping_slot(&h, &slot_const(SLOT_KEYS));
+    if slots::load_bytes(&s).is_empty() {
+        slots::store_bytes(&s, pk);
+        emit_ev(b"KEYR", &[&h]);
+    }
+    Ok(h)
+}
+
+#[inline(never)]
+fn handle_create_vault(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let vid = read_slice(input, off, 32)?;
+    let opk_h = read_slice(input, off, 32)?;
+    let tpk_h = read_slice(input, off, 32)?;
+    let delay = read_u64(input, off)?;
+    let bond = read_u128(input, off)?;
+    let pop_sig = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    if is_zero32(vid) || delay > MAX_DELAY {
+        return Err("bad vault params");
+    }
+    if !is_zero32(&map_load(SLOT_VAULT_OWNER, vid)) {
+        return Err("vault exists");
+    }
+    let opk = load_pk(opk_h)?;
+    let _ = load_pk(tpk_h)?;
+    let (cid, gen, caddr) = load_domain();
+    let d = hdom(
+        b"fort:frc134:sig:create-vault:v1:",
+        &[&cid, &gen, &caddr, vid, opk_h, tpk_h, &delay.to_le_bytes(), &bond.to_le_bytes()],
+    );
+    verify_sig(&opk, &d, pop_sig)?;
+
+    let acc = if context::disclosed_value_le().is_some() {
+        accept_u128()?
+    } else {
+        0
+    };
+    if acc < bond {
+        return Err("custody < bond");
+    }
+    map_store(SLOT_VAULT_OWNER, vid, opk_h);
+    map_store(SLOT_VAULT_TICKET, vid, tpk_h);
+    map_store(SLOT_VAULT_BAL, vid, &pack_u128x2(acc, bond));
+    map_store(SLOT_VAULT_META, vid, &pack_u64x4(delay, 0, 1, 0));
+    emit_ev(b"VCRT", &[vid, &acc.to_le_bytes()]);
+    Ok(vid.to_vec())
+}
+
+#[inline(never)]
+fn handle_deposit_vault(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let vid = read_slice(input, off, 32)?;
+    require_end(input, *off)?;
+    if is_zero32(&map_load(SLOT_VAULT_OWNER, vid)) {
+        return Err("no vault");
+    }
+    let (_, _, _, flags) = unpack_u64x4(&map_load(SLOT_VAULT_META, vid));
+    if (flags & FLAG_SLASHED) != 0 {
+        return Err("vault slashed");
+    }
+    let added = accept_u128()?;
+    if added == 0 {
+        return Err("zero deposit");
+    }
+    let (bal, bond) = unpack_u128x2(&map_load(SLOT_VAULT_BAL, vid));
+    let nb = bal.checked_add(added).ok_or("overflow")?;
+    map_store(SLOT_VAULT_BAL, vid, &pack_u128x2(nb, bond));
+    Ok(nb.to_le_bytes().to_vec())
+}
+
+#[inline(never)]
+fn handle_request_withdraw(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let vid = read_slice(input, off, 32)?;
+    let sig = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+    let opk_h = map_load(SLOT_VAULT_OWNER, vid);
+    if is_zero32(&opk_h) {
+        return Err("no vault");
+    }
+    let (delay, prev_u, ep, flags) = unpack_u64x4(&map_load(SLOT_VAULT_META, vid));
+    if (flags & FLAG_SLASHED) != 0 || prev_u != 0 {
+        return Err("vault frozen or pending");
+    }
+    let opk = load_pk(&opk_h)?;
+    let (cid, gen, caddr) = load_domain();
+    let d = hdom(b"fort:frc134:sig:withdraw:v1:", &[&cid, &gen, &caddr, vid, &ep.to_le_bytes()]);
+    verify_sig(&opk, &d, sig)?;
+    let unlock = context::block_height().saturating_add(delay).max(1);
+    let nep = ep.checked_add(1).ok_or("epoch overflow")?;
+    map_store(SLOT_VAULT_META, vid, &pack_u64x4(delay, unlock, nep, flags));
+    Ok(unlock.to_le_bytes().to_vec())
+}
+
+#[inline(never)]
+fn handle_finalize_withdraw(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let vid = read_slice(input, off, 32)?;
+    let pl = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+    if pl.len() <= SIG_LEN + 16 {
+        return Err("short finalize payload");
+    }
+    let sig = &pl[..SIG_LEN];
+    let amt = parse_u128(&pl[SIG_LEN..SIG_LEN + 16])?;
+    let env_b = &pl[SIG_LEN + 16..];
+
+    let opk_h = map_load(SLOT_VAULT_OWNER, vid);
+    if is_zero32(&opk_h) {
+        return Err("no vault");
+    }
+    let (delay, unlock, ep, flags) = unpack_u64x4(&map_load(SLOT_VAULT_META, vid));
+    if (flags & FLAG_SLASHED) != 0 || unlock == 0 || context::block_height() < unlock {
+        return Err("withdraw locked");
+    }
+    let (bal, bond) = unpack_u128x2(&map_load(SLOT_VAULT_BAL, vid));
+    if amt == 0 || amt > bal {
+        return Err("bad withdraw amt");
+    }
+    let rem = bal - amt;
+    if rem > 0 && rem < bond {
+        return Err("partial withdraw breaks bond");
+    }
+    let opk = load_pk(&opk_h)?;
+    let (cid, gen, caddr) = load_domain();
+    let eh = primitives::sha3256(env_b);
+    let d = hdom(
+        b"fort:frc134:sig:finalize-withdraw:v1:",
+        &[&cid, &gen, &caddr, vid, &ep.to_le_bytes(), &amt.to_le_bytes(), &eh],
+    );
+    verify_sig(&opk, &d, sig)?;
+    let env = read_env_exact(env_b)?;
+    let nbond = if rem == 0 { 0 } else { bond };
+    let nep = ep.checked_add(1).ok_or("epoch overflow")?;
+    map_store(SLOT_VAULT_BAL, vid, &pack_u128x2(rem, nbond));
+    map_store(SLOT_VAULT_META, vid, &pack_u64x4(delay, 0, nep, flags));
+    custody::emit_sealed_output(&amt.to_le_bytes(), &env).map_err(|_| "emit_sealed failed")?;
+    Ok(amt.to_le_bytes().to_vec())
+}
+
+#[inline(never)]
+fn handle_open_bucket(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let bid = read_slice(input, off, 32)?;
+    let opk_h = read_slice(input, off, 32)?;
+    let bpk_h = read_slice(input, off, 32)?;
+    let amt = read_u128(input, off)?;
+    let exp = read_u64(input, off)?;
+    let grace = read_u64(input, off)?;
+    require_end(input, *off)?;
+
+    if is_zero32(bid) || amt == 0 || grace < MIN_GRACE || grace > MAX_GRACE
+        || exp.checked_add(grace).is_none() || exp <= context::block_height()
+    {
+        return Err("bad openBucket params");
+    }
+    let _ = load_pk(opk_h)?;
+    let _ = load_pk(bpk_h)?;
+    if accept_u128()? != amt {
+        return Err("custody != amt");
+    }
+    let ocm = hdom(b"fort:frc134:owner:v1:", &[bid, opk_h]);
+    let bcm = hdom(b"fort:frc134:beneficiary:v1:", &[bid, bpk_h]);
+    let ep = custody::reserve_bucket(bid, &ocm, &bcm, &amt.to_le_bytes(), exp)
+        .map_err(|_| "reserve_bucket failed")?;
+
+    map_store(SLOT_BUCKET_OWNER, bid, opk_h);
+    map_store(SLOT_BUCKET_BEN, bid, bpk_h);
+    map_store(SLOT_BUCKET_META, bid, &pack_u64x4(grace, ep, exp, 0));
+    emit_ev(b"BKOP", &[bid, &ep.to_le_bytes(), &amt.to_le_bytes()]);
+    Ok(ep.to_le_bytes().to_vec())
+}
+
+#[inline(never)]
+fn handle_resize_cosigned(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let bid = read_slice(input, off, 32)?;
+    let ep = read_u64(input, off)?;
+    let nbal = read_u128(input, off)?;
+    let nexp = read_u64(input, off)?;
+    let wm = read_u64(input, off)?;
+    let bsig = read_prefixed(input, off)?;
+    let opl = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    if opl.len() < SIG_LEN {
+        return Err("short owner resize payload");
+    }
+    let osig = &opl[..SIG_LEN];
+    let env_b = &opl[SIG_LEN..];
+
+    let opk_h = map_load(SLOT_BUCKET_OWNER, bid);
+    if is_zero32(&opk_h) {
+        return Err("no bucket");
+    }
+    let bpk_h = map_load(SLOT_BUCKET_BEN, bid);
+    let (grace, sep, sexp, rnonce) = unpack_u64x4(&map_load(SLOT_BUCKET_META, bid));
+    if sep != ep {
+        return Err("epoch mismatch");
+    }
+    let nexp_opt = if nexp == 0 {
+        None
+    } else {
+        if nexp.checked_add(grace).is_none() {
+            return Err("expiry overflow");
+        }
+        Some(nexp)
+    };
+    let bek = be_key(bid, ep);
+    let (rseq, t2seq, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_WM, &bek));
+    if wm <= rseq {
+        return Err("stale resize seq");
+    }
+
+    let info = custody::get_bucket(bid).ok_or("bucket missing")?;
+    let obal = parse_u128(&info.balance_le)?;
+    let (cid, gen, caddr) = load_domain();
+    let rd = resize_digest(&cid, &gen, &caddr, bid, ep, nbal, nexp, wm);
+    verify_sig(&load_pk(&bpk_h)?, &rd, bsig)?;
+    let eh = primitives::sha3256(env_b);
+    let od = hdom(b"fort:frc134:sig:resize-owner:v1:", &[&rd, &eh]);
+    verify_sig(&load_pk(&opk_h)?, &od, osig)?;
+
+    if nbal > obal {
+        if !env_b.is_empty() || accept_u128()? != nbal - obal {
+            return Err("bad expand custody");
+        }
+        custody::resize_bucket(bid, &nbal.to_le_bytes(), nexp_opt).map_err(|_| "resize failed")?;
+    } else if nbal < obal {
+        if context::disclosed_value_le().is_some() || env_b.is_empty() {
+            return Err("bad contract envelope");
+        }
+        let env = read_env_exact(env_b)?;
+        custody::resize_bucket(bid, &nbal.to_le_bytes(), nexp_opt).map_err(|_| "resize failed")?;
+        custody::emit_sealed_output(&(obal - nbal).to_le_bytes(), &env)
+            .map_err(|_| "emit_sealed failed")?;
+    } else {
+        if context::disclosed_value_le().is_some() || !env_b.is_empty() {
+            return Err("unexpected custody/env");
+        }
+        custody::resize_bucket(bid, &nbal.to_le_bytes(), nexp_opt).map_err(|_| "resize failed")?;
+    }
+
+    map_store(SLOT_BUCKET_WM, &bek, &pack_u64x4(wm, t2seq, 0, 0));
+    map_store(SLOT_BUCKET_META, bid, &pack_u64x4(grace, sep, nexp_opt.unwrap_or(sexp), rnonce));
+    emit_ev(b"BKRS", &[bid, &ep.to_le_bytes(), &nbal.to_le_bytes()]);
+    Ok(vec![1])
+}
+
+#[inline(never)]
+fn handle_rebalance(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let ops_b = read_prefixed(input, off)?;
+    let opl = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    if opl.len() < 32 + SIG_LEN {
+        return Err("short rebalance auth");
+    }
+    let opk_h = &opl[..32];
+    let osig = &opl[32..32 + SIG_LEN];
+    let env_b = &opl[32 + SIG_LEN..];
+
+    let (cid, gen, caddr) = load_domain();
+    let opk = load_pk(opk_h)?;
+    let oh = primitives::sha3256(ops_b);
+    let eh = primitives::sha3256(env_b);
+    let od = hdom(b"fort:frc134:sig:rebalance:v1:", &[&cid, &gen, &caddr, opk_h, &oh, &eh]);
+    if is_flag(SLOT_REBAL_USED, &od) {
+        return Err("rebalance replayed");
+    }
+    verify_sig(&opk, &od, osig)?;
+
+    let mut oo = 0usize;
+    let cnt = read_u16(ops_b, &mut oo)? as usize;
+    if cnt == 0 || cnt > MAX_REBAL {
+        return Err("bad rebalance count");
+    }
+    let mut wops: Vec<RebalanceOp> = Vec::with_capacity(cnt);
+    let mut seen: Vec<&[u8]> = Vec::with_capacity(cnt);
+    let mut upd: Vec<(&[u8], u64, u64, u64, u64, u64, u64)> = Vec::with_capacity(cnt);
+    let mut tot_exp: u128 = 0;
+    let mut tot_con: u128 = 0;
+
+    for _ in 0..cnt {
+        let bid = read_slice(ops_b, &mut oo, 32)?;
+        let ep = read_u64(ops_b, &mut oo)?;
+        let is_exp_u8 = read_u8(ops_b, &mut oo)?;
+        if is_exp_u8 > 1 {
+            return Err("bad is_expand");
+        }
+        let is_exp = is_exp_u8 == 1;
+        let delta = read_u128(ops_b, &mut oo)?;
+        let nexp = read_u64(ops_b, &mut oo)?;
+        let wm = read_u64(ops_b, &mut oo)?;
+        let bsig = read_prefixed(ops_b, &mut oo)?;
+        if delta == 0 {
+            return Err("zero delta");
+        }
+        for s in &seen {
+            if eq_bytes(s, bid) {
+                return Err("dup bucketId");
+            }
+        }
+        seen.push(bid);
+
+        if !eq_bytes(&map_load(SLOT_BUCKET_OWNER, bid), opk_h) {
+            return Err("bucket owner mismatch");
+        }
+        let (grace, sep, sexp, rnonce) = unpack_u64x4(&map_load(SLOT_BUCKET_META, bid));
+        if sep != ep {
+            return Err("epoch mismatch");
+        }
+        let nexp_opt = if nexp == 0 {
+            None
+        } else {
+            if nexp.checked_add(grace).is_none() {
+                return Err("expiry overflow");
+            }
+            Some(nexp)
+        };
+        let info = custody::get_bucket(bid).ok_or("bucket missing")?;
+        let obal = parse_u128(&info.balance_le)?;
+        let nbal = if is_exp {
+            tot_exp = tot_exp.checked_add(delta).ok_or("overflow")?;
+            obal.checked_add(delta).ok_or("overflow")?
+        } else {
+            tot_con = tot_con.checked_add(delta).ok_or("overflow")?;
+            obal.checked_sub(delta).ok_or("underflow")?
+        };
+        let bek = be_key(bid, ep);
+        let (rseq, t2seq, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_WM, &bek));
+        // Enforce monotonic per-bucket `seq_watermark` on BOTH contractions and expansions
+        // (alongside single-use batch digest `SLOT_REBAL_USED[od]`) so expand-only rebalances
+        // cannot be replayed (`FRC-005`).
+        if wm <= rseq {
+            return Err("stale resize seq");
+        }
+        if !is_exp {
+            let bpk = load_pk(&map_load(SLOT_BUCKET_BEN, bid))?;
+            let rd = resize_digest(&cid, &gen, &caddr, bid, ep, nbal, nexp, wm);
+            verify_sig(&bpk, &rd, bsig)?;
+        } else if !bsig.is_empty() {
+            return Err("unexpected bsig");
+        }
+        upd.push((bid, ep, wm, t2seq, grace, nexp_opt.unwrap_or(sexp), rnonce));
+        wops.push(RebalanceOp {
+            bucket_id: bid.to_vec(),
+            is_expand: is_exp,
+            delta_le: delta.to_le_bytes().to_vec(),
+            new_acceptance_expiry: nexp_opt,
+        });
+    }
+    require_end(ops_b, oo)?;
+
+    let att = if context::disclosed_value_le().is_some() {
+        accept_u128()?
+    } else {
+        0
+    };
+    let inflow = tot_con.checked_add(att).ok_or("overflow")?;
+    if inflow < tot_exp {
+        return Err("insufficient rebalance funding");
+    }
+    let net_out = inflow - tot_exp;
+    let penv = if net_out > 0 {
+        if env_b.is_empty() {
+            return Err("missing net_out env");
+        }
+        Some(read_env_exact(env_b)?)
+    } else {
+        if !env_b.is_empty() {
+            return Err("unexpected env");
+        }
+        None
+    };
+
+    custody::rebalance_buckets_batch(&wops).map_err(|_| "rebalance_batch failed")?;
+    set_flag(SLOT_REBAL_USED, &od);
+    for (bid, ep, nrseq, t2seq, grace, ne, rn) in upd {
+        map_store(SLOT_BUCKET_WM, &be_key(bid, ep), &pack_u64x4(nrseq, t2seq, 0, 0));
+        map_store(SLOT_BUCKET_META, bid, &pack_u64x4(grace, ep, ne, rn));
+    }
+    if let Some(env) = penv {
+        custody::emit_sealed_output(&net_out.to_le_bytes(), &env)
+            .map_err(|_| "emit_sealed failed")?;
+    }
+    emit_ev(b"BKRB", &[opk_h, &(cnt as u16).to_le_bytes()]);
+    Ok(vec![1])
+}
+
+#[inline(never)]
+fn handle_register_claim(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let bid = read_slice(input, off, 32)?;
+    let ep = read_u64(input, off)?;
+    let tcnt = read_u64(input, off)?;
+    let amt = read_u128(input, off)?;
+    let max_h = read_u64(input, off)?;
+    let sig = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    if tcnt == 0 || amt == 0 {
+        return Err("zero claim");
+    }
+    let bpk_h = map_load(SLOT_BUCKET_BEN, bid);
+    if is_zero32(&bpk_h) {
+        return Err("no bucket");
+    }
+    let (grace, sep, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_META, bid));
+    if sep != ep {
+        return Err("epoch mismatch");
+    }
+    let info = custody::get_bucket(bid).ok_or("bucket missing")?;
+    if context::block_height() >= info.acceptance_expiry.saturating_add(grace) {
+        return Err("past grace window");
+    }
+    let (cid, gen, caddr) = load_domain();
+    let d = hdom(
+        b"fort:frc134:sig:claim:v1:",
+        &[
+            &cid,
+            &gen,
+            &caddr,
+            bid,
+            &ep.to_le_bytes(),
+            &tcnt.to_le_bytes(),
+            &amt.to_le_bytes(),
+            &max_h.to_le_bytes(),
+        ],
+    );
+    if is_flag(SLOT_CLAIMS, &d) {
+        return Err("claim replayed");
+    }
+    verify_sig(&load_pk(&bpk_h)?, &d, sig)?;
+    set_flag(SLOT_CLAIMS, &d);
+    custody::encumber_bucket(bid, &amt.to_le_bytes(), max_h).map_err(|_| "encumber failed")?;
+    Ok(vec![1])
+}
+
+#[inline(never)]
+fn handle_completion_claim(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let tid = read_slice(input, off, 32)?;
+    let dh = read_u64(input, off)?;
+    let ek = read_u8(input, off)?;
+    let eb = read_prefixed(input, off)?;
+    let bsig = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    if ek > 1 || eb.len() < PRE_LEN {
+        return Err("bad completion claim");
+    }
+    let (cid, gen, caddr) = load_domain();
+    let p = parse_ticket(&eb[..PRE_LEN], &cid, &gen, &caddr)?;
+    if !eq_bytes(&p.tid, tid) {
+        return Err("tid mismatch");
+    }
+    let now = context::block_height();
+    if dh > now || dh > p.deadline || is_flag(SLOT_VETOED, tid) || is_flag(SLOT_SETTLED, tid) {
+        return Err("invalid completion state");
+    }
+    let (_, _, _, anc) = unpack_u64x4(&map_load(SLOT_COMPLETION, tid));
+    if anc == 1 {
+        return Err("already anchored");
+    }
+    let evh = primitives::sha3256(&eb[PRE_LEN..]);
+    let d = hdom(
+        b"fort:frc134:sig:completion:v1:",
+        &[&cid, &gen, &caddr, tid, &dh.to_le_bytes(), &[ek], &evh],
+    );
+    verify_sig(&load_pk(p.ben)?, &d, bsig)?;
+    map_store(SLOT_COMPLETION, tid, &pack_u64x4(dh, ek as u64, now, 1));
+    emit_ev(b"CCLM", &[tid, &dh.to_le_bytes(), &[ek]]);
+    Ok(vec![1])
+}
+
+#[inline(never)]
+fn handle_veto(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let tid = read_slice(input, off, 32)?;
+    let cpk = read_prefixed(input, off)?;
+    let csig = read_prefixed(input, off)?;
+    let up = read_slice(input, off, 32)?;
+    let dn = read_slice(input, off, 32)?;
+    let pre = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    if cpk.len() != PK_LEN {
+        return Err("bad consumer pk len");
+    }
+    let (cid, gen, caddr) = load_domain();
+    let p = parse_ticket(pre, &cid, &gen, &caddr)?;
+    if !eq_bytes(&p.tid, tid) || !eq_bytes(p.src, up) {
+        return Err("veto preimage mismatch");
+    }
+    if !is_zero32(dn) {
+        if eq_bytes(dn, up) || is_zero32(&map_load(SLOT_BUCKET_OWNER, dn)) {
+            return Err("invalid downstreamBucketId");
+        }
+    }
+    if !eq_bytes(&hdom(b"fort:frc134:pk:v1:", &[cpk]), p.veto_pk) {
+        return Err("veto pk mismatch");
+    }
+    let max_vh = delivery_base(tid, p.deadline)
+        .saturating_add(p.sat)
+        .saturating_add(p.relay);
+    if context::block_height() > max_vh {
+        return Err("past veto cutoff");
+    }
+    if is_flag(SLOT_VETOED, tid) || is_flag(SLOT_SETTLED, tid) {
+        return Err("already vetoed or settled");
+    }
+    // `[FRC-005]` Bind chain, genesis, contract, ticketId, upstreamBucketId, AND downstreamBucketId!
+    let d = hdom(b"fort:frc134:sig:veto:v2:", &[&cid, &gen, &caddr, tid, up, dn]);
+    verify_sig(cpk, &d, csig)?;
+    set_flag(SLOT_VETOED, tid);
+
+    let bshare = if p.vmode == 2 {
+        mul_div_bps(p.gross, p.sbps)
+    } else {
+        0
+    };
+    let deduct = p.gross.saturating_sub(bshare);
+    let burn = match p.vmode {
+        0 => p.gross,
+        2 => deduct,
+        _ => 0,
+    };
+
+    let bek = be_key(up, p.epoch);
+    let (pd, pb) = unpack_u128x2(&map_load(SLOT_BUCKET_VETO_AMT, &bek));
+    let nd = pd.checked_add(deduct).ok_or("overflow")?;
+    let nb = pb.checked_add(burn).ok_or("overflow")?;
+    map_store(SLOT_BUCKET_VETO_AMT, &bek, &pack_u128x2(nd, nb));
+
+    if burn > 0 {
+        if p.class >= 3 {
+            if let Some(info) = custody::get_bucket(up) {
+                if info.epoch == p.epoch {
+                    let bal = parse_u128(&info.balance_le)?;
+                    let enc = parse_u128(&info.encumbered_balance_le)?;
+                    let ab = burn.min(bal);
+                    if ab > 0 {
+                        let fe = ab.min(enc);
+                        custody::burn_from_bucket(up, &ab.to_le_bytes(), &fe.to_le_bytes())
+                            .map_err(|_| "burn_from_bucket failed")?;
+                    }
+                }
+            }
+        } else if !is_zero32(&map_load(SLOT_VAULT_OWNER, up)) {
+            let (vb, vbond) = unpack_u128x2(&map_load(SLOT_VAULT_BAL, up));
+            let ab = burn.min(vb);
+            if ab > 0 {
+                let rem = vb - ab;
+                map_store(SLOT_VAULT_BAL, up, &pack_u128x2(rem, vbond.min(rem)));
+                custody::burn_custody(&ab.to_le_bytes()).map_err(|_| "burn_custody failed")?;
+            }
+        }
+    }
+
+    emit_ev(b"VETO", &[tid, up, dn]);
+    Ok(vec![1])
+}
+
+#[inline(never)]
+fn handle_settle_t1(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let bid = read_slice(input, off, 32)?;
+    let tb = read_prefixed(input, off)?;
+    let bsig = read_prefixed(input, off)?;
+    let env_b = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    let opk_h = map_load(SLOT_BUCKET_OWNER, bid);
+    if is_zero32(&opk_h) {
+        return Err("no bucket");
+    }
+    let bpk_h = map_load(SLOT_BUCKET_BEN, bid);
+    let (_, sep, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_META, bid));
+    let info = custody::get_bucket(bid).ok_or("bucket missing")?;
+    let bal = parse_u128(&info.balance_le)?;
+    let enc = parse_u128(&info.encumbered_balance_le)?;
+    let opk = load_pk(&opk_h)?;
+    let bpk = load_pk(&bpk_h)?;
+    let (cid, gen, caddr) = load_domain();
+    let now = context::block_height();
+
+    let mut to = 0usize;
+    let cnt = read_u16(tb, &mut to)? as usize;
+    if cnt == 0 || cnt > MAX_T1 {
+        return Err("bad T1 count");
+    }
+    let mut tot: u128 = 0;
+
+    for _ in 0..cnt {
+        let pre = read_slice(tb, &mut to, PRE_LEN)?;
+        let cum = read_slice(tb, &mut to, 16)?;
+        let psig = read_slice(tb, &mut to, SIG_LEN)?;
+        let has_acc = read_u8(tb, &mut to)?;
+
+        let p = parse_ticket(pre, &cid, &gen, &caddr)?;
+        if p.class < 3
+            || !eq_bytes(p.src, bid)
+            || p.epoch != sep
+            || !eq_bytes(p.payer, &opk_h)
+            || !eq_bytes(p.ben, &bpk_h)
+        {
+            return Err("ticket mismatch");
+        }
+        if is_flag(SLOT_SETTLED, &p.tid) {
+            return Err("already settled");
+        }
+        verify_ticket_sig(&opk, &p.tid, cum, psig)?;
+
+        if has_acc == 1 {
+            let cpk = read_slice(tb, &mut to, PK_LEN)?;
+            let asig = read_slice(tb, &mut to, SIG_LEN)?;
+            if !eq_bytes(&hdom(b"fort:frc134:pk:v1:", &[cpk]), p.veto_pk) {
+                return Err("accept pk mismatch");
+            }
+            verify_sig(cpk, &hdom(b"fort:frc134:sig:accept:v1:", &[&p.tid]), asig)?;
+        } else if has_acc != 0 {
+            return Err("bad has_accept");
+        } else {
+            if p.tpol == 1 {
+                return Err("ExplicitAccept needs AcceptAck");
+            }
+            let eligible = delivery_base(&p.tid, p.deadline)
+                .saturating_add(p.sat)
+                .saturating_add(p.relay)
+                .saturating_add(p.fin);
+            if now < eligible {
+                return Err("before T_claim_eligible");
+            }
+        }
+
+        let pay_i = if is_flag(SLOT_VETOED, &p.tid) {
+            if p.vmode == 2 {
+                mul_div_bps(p.gross, p.sbps)
+            } else {
+                return Err("ticket vetoed");
+            }
+        } else {
+            p.gross
+        };
+        set_flag(SLOT_SETTLED, &p.tid);
+        tot = tot.checked_add(pay_i).ok_or("overflow")?;
+    }
+    require_end(tb, to)?;
+    if tot == 0 || tot > bal {
+        return Err("bad T1 payable");
+    }
+
+    let th = primitives::sha3256(tb);
+    let eh = primitives::sha3256(env_b);
+    let bd = hdom(
+        b"fort:frc134:sig:settle-t1:v1:",
+        &[&cid, &gen, &caddr, bid, &sep.to_le_bytes(), &th, &tot.to_le_bytes(), &eh],
+    );
+    verify_sig(&bpk, &bd, bsig)?;
+    let env = read_env_exact(env_b)?;
+    let fe = tot.min(enc);
+    custody::payout_from_bucket_sealed(bid, &tot.to_le_bytes(), &fe.to_le_bytes(), &env)
+        .map_err(|_| "payout_sealed failed")?;
+    emit_ev(b"ST1P", &[bid, &sep.to_le_bytes(), &tot.to_le_bytes()]);
+    Ok(tot.to_le_bytes().to_vec())
+}
+
+#[inline(never)]
+fn handle_settle_t2(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let bid = read_slice(input, off, 32)?;
+    let ep = read_u64(input, off)?;
+    let mseq = read_u64(input, off)?;
+    let cum = read_u128(input, off)?;
+    let mch = read_u64(input, off)?;
+    let psig = read_prefixed(input, off)?;
+    let bsig = read_prefixed(input, off)?;
+    let env_b = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    if context::block_height() < mch {
+        return Err("before maxClaimEligibleHeight");
+    }
+    let opk_h = map_load(SLOT_BUCKET_OWNER, bid);
+    if is_zero32(&opk_h) {
+        return Err("no bucket");
+    }
+    let bpk_h = map_load(SLOT_BUCKET_BEN, bid);
+    let (_, sep, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_META, bid));
+    if sep != ep {
+        return Err("epoch mismatch");
+    }
+    let bek = be_key(bid, ep);
+    let (rseq, lseq, _, _) = unpack_u64x4(&map_load(SLOT_BUCKET_WM, &bek));
+    if mseq <= lseq {
+        return Err("stale T2 seq");
+    }
+    let (lcum, acc_v) = unpack_u128x2(&map_load(SLOT_BUCKET_T2, &bek));
+    if cum <= lcum {
+        return Err("stale T2 cum");
+    }
+    let (vtot, _) = unpack_u128x2(&map_load(SLOT_BUCKET_VETO_AMT, &bek));
+    let pay = (cum - lcum)
+        .checked_sub(vtot.saturating_sub(acc_v))
+        .ok_or("veto > T2 delta")?;
+    if pay == 0 {
+        return Err("zero T2 payable");
+    }
+
+    let info = custody::get_bucket(bid).ok_or("bucket missing")?;
+    let bal = parse_u128(&info.balance_le)?;
+    let enc = parse_u128(&info.encumbered_balance_le)?;
+    if pay > bal {
+        return Err("T2 payable > balance");
+    }
+
+    let (cid, gen, caddr) = load_domain();
+    let cpd = hdom(
+        b"fort:frc134:sig:tier2:v1:",
+        &[
+            &cid,
+            &gen,
+            &caddr,
+            bid,
+            &ep.to_le_bytes(),
+            &mseq.to_le_bytes(),
+            &cum.to_le_bytes(),
+            &mch.to_le_bytes(),
+        ],
+    );
+    verify_sig(&load_pk(&opk_h)?, &cpd, psig)?;
+    let eh = primitives::sha3256(env_b);
+    let bd = hdom(b"fort:frc134:sig:tier2-ben:v1:", &[&cpd, &pay.to_le_bytes(), &eh]);
+    verify_sig(&load_pk(&bpk_h)?, &bd, bsig)?;
+
+    let env = read_env_exact(env_b)?;
+    map_store(SLOT_BUCKET_WM, &bek, &pack_u64x4(rseq, mseq, 0, 0));
+    map_store(SLOT_BUCKET_T2, &bek, &pack_u128x2(cum, vtot));
+    let fe = pay.min(enc);
+    custody::payout_from_bucket_sealed(bid, &pay.to_le_bytes(), &fe.to_le_bytes(), &env)
+        .map_err(|_| "payout_sealed failed")?;
+    emit_ev(b"ST2P", &[bid, &ep.to_le_bytes(), &mseq.to_le_bytes(), &pay.to_le_bytes()]);
+    Ok(pay.to_le_bytes().to_vec())
+}
+
+#[inline(never)]
+fn handle_reclaim(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let bid = read_slice(input, off, 32)?;
+    let pl = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+    if pl.len() < SIG_LEN + 16 {
+        return Err("short reclaim payload");
+    }
+    let sig = &pl[..SIG_LEN];
+    let exp_amt = parse_u128(&pl[SIG_LEN..SIG_LEN + 16])?;
+    let env_b = &pl[SIG_LEN + 16..];
+
+    let opk_h = map_load(SLOT_BUCKET_OWNER, bid);
+    if is_zero32(&opk_h) {
+        return Err("no bucket");
+    }
+    let (grace, sep, sexp, rnonce) = unpack_u64x4(&map_load(SLOT_BUCKET_META, bid));
+    let info = custody::get_bucket(bid).ok_or("bucket missing")?;
+    let now = context::block_height();
+    if now < info.acceptance_expiry.saturating_add(grace) {
+        return Err("inside grace window");
+    }
+    let mut enc = parse_u128(&info.encumbered_balance_le)?;
+    if enc > 0 && info.final_reclaim_height > 0 && now >= info.final_reclaim_height {
+        let _ = custody::expire_encumbrance(bid).map_err(|_| "expire_encumbrance failed")?;
+        enc = 0;
+    }
+    let bal = parse_u128(&info.balance_le)?;
+    let rel = bal.saturating_sub(enc);
+    if rel != exp_amt {
+        return Err("expectedAmount mismatch");
+    }
+
+    let (cid, gen, caddr) = load_domain();
+    let eh = primitives::sha3256(env_b);
+    let d = hdom(
+        b"fort:frc134:sig:reclaim:v1:",
+        &[
+            &cid,
+            &gen,
+            &caddr,
+            bid,
+            &sep.to_le_bytes(),
+            &rnonce.to_le_bytes(),
+            &exp_amt.to_le_bytes(),
+            &eh,
+        ],
+    );
+    verify_sig(&load_pk(&opk_h)?, &d, sig)?;
+    let nn = rnonce.checked_add(1).ok_or("nonce overflow")?;
+    map_store(SLOT_BUCKET_META, bid, &pack_u64x4(grace, sep, sexp, nn));
+
+    if rel > 0 {
+        if env_b.is_empty() {
+            return Err("missing reclaim env");
+        }
+        let env = read_env_exact(env_b)?;
+        custody::release_bucket_to_free(bid, &rel.to_le_bytes()).map_err(|_| "release failed")?;
+        custody::emit_sealed_output(&rel.to_le_bytes(), &env).map_err(|_| "emit_sealed failed")?;
+    } else if !env_b.is_empty() {
+        return Err("unexpected reclaim env");
+    }
+    if enc == 0 && bal == rel {
+        let _ = custody::close_bucket(bid);
+    }
+    Ok(rel.to_le_bytes().to_vec())
+}
+
+#[inline(never)]
+fn handle_slash(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let t1 = read_prefixed(input, off)?;
+    let t2 = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+    if t1.len() != HELD_LEN || t2.len() != HELD_LEN {
+        return Err("bad HeldTicket len");
+    }
+    let (cid, gen, caddr) = load_domain();
+    let p1 = parse_ticket(&t1[..PRE_LEN], &cid, &gen, &caddr)?;
+    let p2 = parse_ticket(&t2[..PRE_LEN], &cid, &gen, &caddr)?;
+    let c1 = &t1[PRE_LEN..PRE_LEN + 16];
+    let c2 = &t2[PRE_LEN..PRE_LEN + 16];
+
+    if p1.class > 2 || p2.class > 2
+        || !eq_bytes(p1.src, p2.src)
+        || p1.epoch != p2.epoch
+        || p1.seq != p2.seq
+    {
+        return Err("not vault equivocation");
+    }
+    if eq_bytes(&p1.tid, &p2.tid) && eq_bytes(c1, c2) {
+        return Err("identical tickets");
+    }
+
+    let vid = p1.src;
+    if is_zero32(&map_load(SLOT_VAULT_OWNER, vid)) {
+        return Err("no vault");
+    }
+    let tpk_h = map_load(SLOT_VAULT_TICKET, vid);
+    if !eq_bytes(p1.payer, &tpk_h) || !eq_bytes(p2.payer, &tpk_h) {
+        return Err("payer != ticketPk");
+    }
+    let (delay, _, vep, flags) = unpack_u64x4(&map_load(SLOT_VAULT_META, vid));
+    if vep != p1.epoch || (flags & FLAG_SLASHED) != 0 {
+        return Err("bad vault epoch/state");
+    }
+    let tpk = load_pk(&tpk_h)?;
+    verify_ticket_sig(&tpk, &p1.tid, c1, &t1[PRE_LEN + 16..])?;
+    verify_ticket_sig(&tpk, &p2.tid, c2, &t2[PRE_LEN + 16..])?;
+
+    let (bal, bond) = unpack_u128x2(&map_load(SLOT_VAULT_BAL, vid));
+    let slash = bond.min(bal);
+    map_store(SLOT_VAULT_BAL, vid, &pack_u128x2(bal - slash, 0));
+    map_store(SLOT_VAULT_META, vid, &pack_u64x4(delay, 0, vep, flags | FLAG_SLASHED));
+    if slash > 0 {
+        custody::burn_custody(&slash.to_le_bytes()).map_err(|_| "burn_custody failed")?;
+    }
+    emit_ev(b"SLSH", &[vid, &slash.to_le_bytes()]);
+    Ok(slash.to_le_bytes().to_vec())
+}
+
+/// `claimInsolvencyProRata(bytes32 vaultId, bytes ticketsBlob, bytes beneficiarySig, bytes payoutEnvBytes) -> uint128`
+///
+/// **Distribution semantics (FCFS capped claim on slashed vault):**
+/// Once `slashEquivocation` proves equivocation, burns `bond`, and freezes the vault
+/// (`FLAG_SLASHED`, blocking `depositVault`/`requestWithdraw`/`finalizeWithdraw`), verified
+/// ticket beneficiaries may claim post-`T_claim_eligible`, non-vetoed, unsettled vault tickets.
+/// To remain single-phase and avoid indefinite global-claim lockup, this reference contract
+/// disburses claims **first-come-first-served (FCFS), capped to the vault's remaining balance**
+/// (`pay = min(claim_total, remaining_vault_bal)`), rather than holding a two-phase global
+/// registration window for proportional pro-rata splitting across all unknown off-chain creditors.
+#[inline(never)]
+fn handle_insolvency(input: &[u8], off: &mut usize) -> Res<Vec<u8>> {
+    let vid = read_slice(input, off, 32)?;
+    let tb = read_prefixed(input, off)?;
+    let bsig = read_prefixed(input, off)?;
+    let env_b = read_prefixed(input, off)?;
+    require_end(input, *off)?;
+
+    if is_zero32(&map_load(SLOT_VAULT_OWNER, vid)) {
+        return Err("no vault");
+    }
+    let (_, _, vep, flags) = unpack_u64x4(&map_load(SLOT_VAULT_META, vid));
+    if (flags & FLAG_SLASHED) == 0 {
+        return Err("vault not slashed");
+    }
+    let (bal, bond) = unpack_u128x2(&map_load(SLOT_VAULT_BAL, vid));
+    if bal == 0 {
+        return Err("vault empty");
+    }
+    let tpk_h = map_load(SLOT_VAULT_TICKET, vid);
+    let tpk = load_pk(&tpk_h)?;
+    let (cid, gen, caddr) = load_domain();
+    let now = context::block_height();
+
+    let mut to = 0usize;
+    let cnt = read_u16(tb, &mut to)? as usize;
+    if cnt == 0 || cnt > MAX_T1 {
+        return Err("bad claim count");
+    }
+    let mut tot: u128 = 0;
+    let mut ben_h: Option<[u8; 32]> = None;
+
+    for _ in 0..cnt {
+        let pre = read_slice(tb, &mut to, PRE_LEN)?;
+        let cum = read_slice(tb, &mut to, 16)?;
+        let psig = read_slice(tb, &mut to, SIG_LEN)?;
+        let p = parse_ticket(pre, &cid, &gen, &caddr)?;
+        if p.class > 2 || !eq_bytes(p.src, vid) || p.epoch != vep || !eq_bytes(p.payer, &tpk_h) {
+            return Err("insolvency ticket mismatch");
+        }
+        if let Some(ref eb) = ben_h {
+            if !eq_bytes(p.ben, eb) {
+                return Err("mixed beneficiaries");
+            }
+        } else {
+            let mut b = [0u8; 32];
+            b.copy_from_slice(p.ben);
+            ben_h = Some(b);
+        }
+        if is_flag(SLOT_VETOED, &p.tid) || is_flag(SLOT_SETTLED, &p.tid) {
+            return Err("vetoed or settled");
+        }
+        let eligible = delivery_base(&p.tid, p.deadline)
+            .saturating_add(p.sat)
+            .saturating_add(p.relay)
+            .saturating_add(p.fin);
+        if now < eligible {
+            return Err("before T_claim_eligible");
+        }
+        verify_ticket_sig(&tpk, &p.tid, cum, psig)?;
+        set_flag(SLOT_SETTLED, &p.tid);
+        tot = tot.checked_add(p.gross).ok_or("overflow")?;
+    }
+    require_end(tb, to)?;
+    let pay = tot.min(bal);
+    if pay == 0 {
+        return Err("zero payout");
+    }
+    let bh = ben_h.ok_or("no beneficiary")?;
+    let th = primitives::sha3256(tb);
+    let eh = primitives::sha3256(env_b);
+    let bd = hdom(
+        b"fort:frc134:sig:insolvency:v1:",
+        &[&cid, &gen, &caddr, vid, &vep.to_le_bytes(), &th, &pay.to_le_bytes(), &eh],
+    );
+    verify_sig(&load_pk(&bh)?, &bd, bsig)?;
+    let env = read_env_exact(env_b)?;
+    map_store(SLOT_VAULT_BAL, vid, &pack_u128x2(bal - pay, bond));
+    custody::emit_sealed_output(&pay.to_le_bytes(), &env).map_err(|_| "emit_sealed failed")?;
+    emit_ev(b"INSP", &[vid, &pay.to_le_bytes()]);
+    Ok(pay.to_le_bytes().to_vec())
+}
+
+fn execute_inner(input: &[u8]) -> Res<Vec<u8>> {
+    if input.len() < 4 {
+        return Err("missing selector");
+    }
+    let sel = [input[0], input[1], input[2], input[3]];
+    let mut off = 4usize;
+
+    if sel == SEL_INIT {
+        return handle_init(input, &mut off);
+    }
+    if sel == SEL_SUPPORTS_INTERFACE {
+        let iid = read_slice(input, &mut off, 4)?;
+        require_end(input, off)?;
+        return Ok(vec![u8::from(iid == IFRC165_ID || iid == IFRC134_ID)]);
+    }
+
+    require_init()?;
+    match sel {
+        SEL_REGISTER_KEY => handle_register_key(input, &mut off),
+        SEL_CREATE_VAULT => handle_create_vault(input, &mut off),
+        SEL_DEPOSIT_VAULT => handle_deposit_vault(input, &mut off),
+        SEL_REQUEST_WITHDRAW => handle_request_withdraw(input, &mut off),
+        SEL_FINALIZE_WITHDRAW => handle_finalize_withdraw(input, &mut off),
+        SEL_OPEN_BUCKET => handle_open_bucket(input, &mut off),
+        SEL_RESIZE_BUCKET_COSIGNED => handle_resize_cosigned(input, &mut off),
+        SEL_REBALANCE_BUCKETS => handle_rebalance(input, &mut off),
+        SEL_REGISTER_CLAIM => handle_register_claim(input, &mut off),
+        SEL_SUBMIT_COMPLETION_CLAIM => handle_completion_claim(input, &mut off),
+        SEL_VETO_TICKET => handle_veto(input, &mut off),
+        SEL_SETTLE_BATCH_TIER1 => handle_settle_t1(input, &mut off),
+        SEL_SETTLE_CHECKPOINT_TIER2 => handle_settle_t2(input, &mut off),
+        SEL_RECLAIM_EXPIRED => handle_reclaim(input, &mut off),
+        SEL_SLASH_EQUIVOCATION => handle_slash(input, &mut off),
+        SEL_CLAIM_INSOLVENCY_PRO_RATA => handle_insolvency(input, &mut off),
+        _ => Err("unknown selector"),
+    }
+}
+
 struct Frc134Settlement;
 
 impl Guest for Frc134Settlement {
     fn execute(input: Vec<u8>) -> Result<Vec<u8>, String> {
-        if input.len() < 4 {
-            return Err("missing 4-byte FIP-4 selector".into());
-        }
-        let sel: [u8; 4] = [input[0], input[1], input[2], input[3]];
-        let mut off = 4usize;
-
-        match sel {
-            // Protocol V12 reserved creator-only one-time init([chain_id_le(8), genesis_hash(32)])
-            SEL_INIT => {
-                let init = slots::load(&slot_const(SLOT_INIT));
-                if init.len() == 32 && init[31] == 1 {
-                    return Err("already initialized".into());
-                }
-                let (chain_id, genesis_hash) = if input.len() == 4 {
-                    let cid = DEFAULT_CHAIN_ID;
-                    let gen = hash_with_domain(b"fort:genesis:v1:", &[&cid.to_le_bytes()]);
-                    (cid, gen)
-                } else {
-                    let cid = read_u64(&input, &mut off)?;
-                    let gen = read_slice(&input, &mut off, 32)?.to_vec();
-                    (cid, gen)
-                };
-                let mut one = [0u8; 32];
-                one[31] = 1;
-                slots::store(&slot_const(SLOT_INIT), &one);
-                let mut cid_slot = [0u8; 32];
-                cid_slot[0..8].copy_from_slice(&chain_id.to_le_bytes());
-                slots::store(&slot_const(SLOT_CHAIN_ID), &cid_slot);
-                slots::store(&slot_const(SLOT_GENESIS_HASH), &genesis_hash);
-                let caller = context::caller_tag();
-                if caller.len() == 32 {
-                    slots::store(&slot_const(SLOT_CREATOR), &caller);
-                }
-                let mut ev = Vec::with_capacity(36);
-                ev.extend_from_slice(b"INIT");
-                ev.extend_from_slice(&caller);
-                slots::emit_event(&ev);
-                Ok(vec![1])
-            }
-
-            // FRC-165 supportsInterface(bytes4)
-            SEL_SUPPORTS_INTERFACE => {
-                let iid = read_slice(&input, &mut off, 4)?;
-                let supported = iid == IFRC165_ID || iid == IFRC134_ID;
-                Ok(vec![u8::from(supported)])
-            }
-
-            // registerKey(bytes pk) -> bytes32 pk_hash
-            SEL_REGISTER_KEY => {
-                require_initialized()?;
-                let pk = if input.len() == 4 + ML_DSA_65_PK_LEN {
-                    read_slice(&input, &mut off, ML_DSA_65_PK_LEN)?
-                } else {
-                    read_bytes_prefixed(&input, &mut off)?
-                };
-                if pk.len() != ML_DSA_65_PK_LEN {
-                    return Err("ML-DSA-65 public key must be 1952 bytes".into());
-                }
-                let pk_hash = hash_with_domain(b"fort:frc134:pk:v1:", &[pk]);
-                let kslot = slots::mapping_slot(&pk_hash, &slot_const(SLOT_KEYS));
-                if slots::load_bytes(&kslot).is_empty() {
-                    slots::store_bytes(&kslot, pk);
-                    let mut ev = Vec::with_capacity(36);
-                    ev.extend_from_slice(b"KEYR");
-                    ev.extend_from_slice(&pk_hash);
-                    slots::emit_event(&ev);
-                }
-                Ok(pk_hash)
-            }
-
-            // createVault(bytes32 vaultId, bytes32 ownerPkHash, bytes32 ticketPkHash, u64 withdrawalDelay, uint128 bondAmount)
-            SEL_CREATE_VAULT => {
-                require_initialized()?;
-                let vault_id = read_slice(&input, &mut off, 32)?;
-                let owner_pk_hash = read_slice(&input, &mut off, 32)?;
-                let ticket_pk_hash = read_slice(&input, &mut off, 32)?;
-                let withdrawal_delay = read_u64(&input, &mut off)?;
-                let bond_amount = read_u128(&input, &mut off)?;
-                // `[FRC134-H02]` Bound withdrawal delay to <= 2,016,000 blocks (~7 days) preventing u64::MAX permanent lockup!
-                const MAX_WITHDRAWAL_DELAY: u64 = 2_016_000;
-                if withdrawal_delay > MAX_WITHDRAWAL_DELAY {
-                    return Err("withdrawalDelay exceeds maximum (2,016,000 blocks)".into());
-                }
-
-                let oslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_OWNER));
-                if !is_zero32(&slots::load(&oslot)) {
-                    return Err("vault already exists".into());
-                }
-                let _ = load_registered_key(owner_pk_hash)?;
-                let _ = load_registered_key(ticket_pk_hash)?;
-
-                let accepted = if context::disclosed_value_le().is_some() {
-                    let b = custody::accept_custody()?;
-                    if b.len() != 16 {
-                        return Err("invalid custody return".into());
-                    }
-                    u128::from_le_bytes(b.try_into().unwrap())
-                } else {
-                    0u128
-                };
-                if accepted < bond_amount {
-                    return Err("attached custody below required bondAmount".into());
-                }
-
-                slots::store(&oslot, owner_pk_hash);
-                let tslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_TICKET));
-                slots::store(&tslot, ticket_pk_hash);
-                let bslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_BAL));
-                slots::store(&bslot, &pack_u128_pair(accepted, bond_amount));
-                let mslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_META));
-                slots::store(&mslot, &pack_u64_quad(withdrawal_delay, 0, 1, 0));
-
-                let mut ev = Vec::with_capacity(52);
-                ev.extend_from_slice(b"VCRT");
-                ev.extend_from_slice(vault_id);
-                ev.extend_from_slice(&accepted.to_le_bytes());
-                slots::emit_event(&ev);
-                Ok(vault_id.to_vec())
-            }
-
-            // depositVault(bytes32 vaultId) -> uint128 newBalance
-            SEL_DEPOSIT_VAULT => {
-                require_initialized()?;
-                let vault_id = read_slice(&input, &mut off, 32)?;
-                let oslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_OWNER));
-                if is_zero32(&slots::load(&oslot)) {
-                    return Err("vault does not exist".into());
-                }
-                let b = custody::accept_custody()?;
-                if b.len() != 16 {
-                    return Err("invalid custody return".into());
-                }
-                let added = u128::from_le_bytes(b.try_into().unwrap());
-                if added == 0 {
-                    return Err("zero deposit".into());
-                }
-                let bslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_BAL));
-                let (bal, bond) = unpack_u128_pair(&slots::load(&bslot));
-                let new_bal = bal.checked_add(added).ok_or("vault balance overflow")?;
-                slots::store(&bslot, &pack_u128_pair(new_bal, bond));
-                Ok(new_bal.to_le_bytes().to_vec())
-            }
-
-            // requestWithdraw(bytes32 vaultId) (+ trailing u16-prefixed owner ML-DSA-65 sig) -> u64 unlockHeight
-            SEL_REQUEST_WITHDRAW => {
-                require_initialized()?;
-                let vault_id = read_slice(&input, &mut off, 32)?;
-                let oslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_OWNER));
-                let owner_pk_hash = slots::load(&oslot);
-                if is_zero32(&owner_pk_hash) {
-                    return Err("vault does not exist".into());
-                }
-                let mslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_META));
-                let (delay, prev_unlock, epoch, _) = unpack_u64_quad(&slots::load(&mslot));
-                if prev_unlock != 0 {
-                    return Err("withdrawal already pending".into());
-                }
-                let sig = read_bytes_prefixed(&input, &mut off)?;
-                if sig.len() != ML_DSA_65_SIG_LEN {
-                    return Err("ML-DSA-65 signature required for requestWithdraw".into());
-                }
-                let owner_pk = load_registered_key(&owner_pk_hash)?;
-                let (cid_le, genesis) = load_chain_domain();
-                let caddr = context::contract_address();
-                let digest = hash_with_domain(
-                    b"fort:frc134:sig:withdraw:v1:",
-                    &[&cid_le, &genesis, &caddr, vault_id, &epoch.to_le_bytes()],
-                );
-                if !primitives::mldsa65_verify(&owner_pk, &digest, sig) {
-                    return Err("invalid owner ML-DSA-65 signature".into());
-                }
-                let unlock_h = context::block_height().saturating_add(delay).max(1);
-                let next_epoch = epoch.checked_add(1).ok_or("vault epoch overflow")?;
-                slots::store(&mslot, &pack_u64_quad(delay, unlock_h, next_epoch, 0));
-                Ok(unlock_h.to_le_bytes().to_vec())
-            }
-
-            // finalizeWithdraw(bytes32 vaultId, bytes ownerSigAndAmountAndSealedEnv) -> uint128 withdrawnAmount
-            SEL_FINALIZE_WITHDRAW => {
-                require_initialized()?;
-                let vault_id = read_slice(&input, &mut off, 32)?;
-                let payload = read_bytes_prefixed(&input, &mut off)?;
-                if payload.len() <= ML_DSA_65_SIG_LEN + 16 {
-                    return Err("owner signature, expected amount, and sealed envelope required".into());
-                }
-                let owner_sig = &payload[..ML_DSA_65_SIG_LEN];
-                let expected_amt = u128::from_le_bytes(
-                    payload[ML_DSA_65_SIG_LEN..ML_DSA_65_SIG_LEN + 16]
-                        .try_into()
-                        .unwrap(),
-                );
-                let env_bytes = &payload[ML_DSA_65_SIG_LEN + 16..];
-
-                let oslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_OWNER));
-                let owner_pk_hash = slots::load(&oslot);
-                if is_zero32(&owner_pk_hash) {
-                    return Err("vault does not exist".into());
-                }
-                let mslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_META));
-                let (delay, unlock_h, epoch, _) = unpack_u64_quad(&slots::load(&mslot));
-                if unlock_h == 0 || context::block_height() < unlock_h {
-                    return Err("vault withdrawal delay not elapsed".into());
-                }
-                let bslot = slots::mapping_slot(vault_id, &slot_const(SLOT_VAULT_BAL));
-                let (bal, bond) = unpack_u128_pair(&slots::load(&bslot));
-                // `[FRC134-H01]` Allow withdrawing `expected_amt <= bal` so 1-wei `depositVault`
-                // front-running can NEVER permanently DoS `finalizeWithdraw`!
-                if expected_amt == 0 || expected_amt > bal {
-                    return Err("invalid expectedAmount for finalizeWithdraw".into());
-                }
-
-                let owner_pk = load_registered_key(&owner_pk_hash)?;
-                let (cid_le, genesis) = load_chain_domain();
-                let caddr = context::contract_address();
-                let env_hash = primitives::sha3256(env_bytes);
-                let digest = hash_with_domain(
-                    b"fort:frc134:sig:finalize-withdraw:v1:",
-                    &[
-                        &cid_le,
-                        &genesis,
-                        &caddr,
-                        vault_id,
-                        &epoch.to_le_bytes(),
-                        &expected_amt.to_le_bytes(),
-                        &env_hash,
-                    ],
-                );
-                if !primitives::mldsa65_verify(&owner_pk, &digest, owner_sig) {
-                    return Err("invalid owner ML-DSA-65 signature for finalizeWithdraw".into());
-                }
-
-                let mut eoff = 0usize;
-                let env = read_sealed_envelope(env_bytes, &mut eoff)?;
-                if eoff != env_bytes.len() {
-                    return Err("trailing bytes in sealed envelope".into());
-                }
-                let remaining_bal = bal.checked_sub(expected_amt).ok_or("vault underflow")?;
-                let next_bond = if remaining_bal == 0 { 0 } else { bond };
-                let next_epoch = epoch.checked_add(1).ok_or("vault epoch overflow")?;
-                slots::store(&bslot, &pack_u128_pair(remaining_bal, next_bond));
-                slots::store(&mslot, &pack_u64_quad(delay, 0, next_epoch, 0));
-                let _ = custody::emit_sealed_output(&expected_amt.to_le_bytes(), &env)?;
-                Ok(expected_amt.to_le_bytes().to_vec())
-            }
-
-            // openBucket(bytes32 bucketId, bytes32 ownerPkHash, bytes32 beneficiaryPkHash, uint128 amount, u64 acceptanceExpiry, u64 graceBlocks) -> u64 epoch
-            SEL_OPEN_BUCKET => {
-                require_initialized()?;
-                let bucket_id = read_slice(&input, &mut off, 32)?;
-                let owner_pk_hash = read_slice(&input, &mut off, 32)?;
-                let beneficiary_pk_hash = read_slice(&input, &mut off, 32)?;
-                let amount = read_u128(&input, &mut off)?;
-                let acceptance_expiry = read_u64(&input, &mut off)?;
-                let grace_blocks = read_u64(&input, &mut off)?;
-
-                if amount == 0 {
-                    return Err("bucket amount must be > 0".into());
-                }
-                // `[FRC134-M01]` Enforce upper bound on graceBlocks (< MAX_EXTENSION_WINDOW) and checked_add!
-                const MAX_GRACE_BLOCKS: u64 = 1_008_000;
-                if grace_blocks < MIN_GRACE_BLOCKS || grace_blocks > MAX_GRACE_BLOCKS {
-                    return Err("graceBlocks out of allowed range [2, 1_008_000]".into());
-                }
-                if acceptance_expiry.checked_add(grace_blocks).is_none() {
-                    return Err("acceptanceExpiry + graceBlocks overflow".into());
-                }
-                if acceptance_expiry <= context::block_height() {
-                    return Err("acceptanceExpiry must be in the future".into());
-                }
-                let _ = load_registered_key(owner_pk_hash)?;
-                let _ = load_registered_key(beneficiary_pk_hash)?;
-
-                let accepted_bytes = custody::accept_custody()?;
-                if accepted_bytes.len() != 16 {
-                    return Err("invalid custody return".into());
-                }
-                let accepted = u128::from_le_bytes(accepted_bytes.try_into().unwrap());
-                if accepted != amount {
-                    return Err("attached custody must equal bucket amount".into());
-                }
-
-                let owner_cm = hash_with_domain(b"fort:frc134:owner:v1:", &[bucket_id, owner_pk_hash]);
-                let ben_cm = hash_with_domain(
-                    b"fort:frc134:beneficiary:v1:",
-                    &[bucket_id, beneficiary_pk_hash],
-                );
-                let epoch = custody::reserve_bucket(
-                    bucket_id,
-                    &owner_cm,
-                    &ben_cm,
-                    &amount.to_le_bytes(),
-                    acceptance_expiry,
-                )?;
-
-                let oslot = slots::mapping_slot(bucket_id, &slot_const(SLOT_BUCKET_OWNER));
-                slots::store(&oslot, owner_pk_hash);
-                let bslot = slots::mapping_slot(bucket_id, &slot_const(SLOT_BUCKET_BEN));
-                slots::store(&bslot, beneficiary_pk_hash);
-                // word 0 = grace_blocks, word 1 = epoch, word 2 = acceptance_expiry, word 3 = reclaim_nonce
-                let mslot = slots::mapping_slot(bucket_id, &slot_const(SLOT_BUCKET_META));
-                slots::store(&mslot, &pack_u64_quad(grace_blocks, epoch, acceptance_expiry, 0));
-
-                let mut ev = Vec::with_capacity(60);
-                ev.extend_from_slice(b"BKOP");
-                ev.extend_from_slice(bucket_id);
-                ev.extend_from_slice(&epoch.to_le_bytes());
-                ev.extend_from_slice(&amount.to_le_bytes());
-                slots::emit_event(&ev);
-                Ok(epoch.to_le_bytes().to_vec())
-            }
-
-            // registerClaim(bytes32 bucketId, u64 epoch, u64 ticketCount, uint128 totalAmount, u64 maxClaimEligibleHeight, bytes beneficiarySig)
-            SEL_REGISTER_CLAIM => {
-                require_initialized()?;
-                let bucket_id = read_slice(&input, &mut off, 32)?;
-                let epoch = read_u64(&input, &mut off)?;
-                let ticket_count = read_u64(&input, &mut off)?;
-                let total_amount = read_u128(&input, &mut off)?;
-                let max_claim_h = read_u64(&input, &mut off)?;
-                let sig = read_bytes_prefixed(&input, &mut off)?;
-
-                if ticket_count == 0 || total_amount == 0 {
-                    return Err("claim ticketCount and totalAmount must be > 0".into());
-                }
-                if sig.len() != ML_DSA_65_SIG_LEN {
-                    return Err("invalid ML-DSA-65 signature length".into());
-                }
-                let bslot = slots::mapping_slot(bucket_id, &slot_const(SLOT_BUCKET_BEN));
-                let ben_pk_hash = slots::load(&bslot);
-                if is_zero32(&ben_pk_hash) {
-                    return Err("bucket not registered in FRC-134".into());
-                }
-                let mslot = slots::mapping_slot(bucket_id, &slot_const(SLOT_BUCKET_META));
-                let (grace_blocks, stored_epoch, _, _) = unpack_u64_quad(&slots::load(&mslot));
-                if stored_epoch != epoch {
-                    return Err("bucket epoch mismatch".into());
-                }
-                let info = custody::get_bucket(bucket_id).ok_or("FIP-115 bucket missing")?;
-                let grace_deadline = info.acceptance_expiry.saturating_add(grace_blocks);
-                if context::block_height() >= grace_deadline {
-                    return Err("past acceptance_expiry + delta_encumber_grace window".into());
-                }
-
-                let ben_pk = load_registered_key(&ben_pk_hash)?;
-                let (cid_le, genesis) = load_chain_domain();
-                let caddr = context::contract_address();
-                let digest = hash_with_domain(
-                    b"fort:frc134:sig:claim:v1:",
-                    &[
-                        &cid_le,
-                        &genesis,
-                        &caddr,
-                        bucket_id,
-                        &epoch.to_le_bytes(),
-                        &ticket_count.to_le_bytes(),
-                        &total_amount.to_le_bytes(),
-                        &max_claim_h.to_le_bytes(),
-                    ],
-                );
-                // Block replay of an already-applied registerClaim digest (encumber_bucket is additive!).
-                let cslot = slots::mapping_slot(&digest, &slot_const(SLOT_CONSUMED_CLAIMS));
-                let used = slots::load(&cslot);
-                if used.len() == 32 && used[31] != 0 {
-                    return Err("registerClaim digest already consumed".into());
-                }
-                if !primitives::mldsa65_verify(&ben_pk, &digest, sig) {
-                    return Err("invalid beneficiary ML-DSA-65 signature".into());
-                }
-                let mut one = [0u8; 32];
-                one[31] = 1;
-                slots::store(&cslot, &one);
-
-                custody::encumber_bucket(bucket_id, &total_amount.to_le_bytes(), max_claim_h)?;
-                Ok(vec![1])
-            }
-
-            // vetoTicket(bytes32 ticketId, bytes consumerVetoPk, bytes consumerVetoSig, bytes32 upstreamBucketId, bytes32 downstreamBucketId)
-            // + trailing u16-prefixed canonical 286-byte `ticket_id` preimage binding `consumerVetoPk`, chain, contract, and veto deadline!
-            SEL_VETO_TICKET => {
-                require_initialized()?;
-                let ticket_id = read_slice(&input, &mut off, 32)?;
-                let consumer_pk = read_bytes_prefixed(&input, &mut off)?;
-                let consumer_sig = read_bytes_prefixed(&input, &mut off)?;
-                let upstream_bucket = read_slice(&input, &mut off, 32)?;
-                let downstream_bucket = read_slice(&input, &mut off, 32)?;
-                let preimage = read_bytes_prefixed(&input, &mut off)?;
-
-                if consumer_pk.len() != ML_DSA_65_PK_LEN || consumer_sig.len() != ML_DSA_65_SIG_LEN {
-                    return Err("invalid consumer ML-DSA-65 key or signature length".into());
-                }
-                if preimage.len() != TICKET_PREIMAGE_LEN {
-                    return Err("canonical 286-byte ticket preimage required for vetoTicket".into());
-                }
-                let recomputed_tid = hash_with_domain(b"fort:frc134:ticket:v1:", &[preimage]);
-                if !eq_bytes(&recomputed_tid, ticket_id) {
-                    return Err("ticket preimage does not match ticketId".into());
-                }
-                let (cid_le, genesis) = load_chain_domain();
-                let caddr = context::contract_address();
-                if !eq_bytes(&preimage[0..8], &cid_le)
-                    || !eq_bytes(&preimage[8..40], &genesis)
-                    || !eq_bytes(&preimage[40..72], &caddr)
-                {
-                    return Err("ticket preimage chain/genesis/contract mismatch".into());
-                }
-                // `[FRC134-H03]` Bind upstream_bucket to canonical `source_id` (`preimage[73..105]`)
-                // so a front-runner cannot spoof bucket IDs in the emitted VETO event!
-                if !eq_bytes(&preimage[73..105], upstream_bucket) {
-                    return Err("upstreamBucketId does not match ticket preimage source_id".into());
-                }
-                let committed_veto_pk_hash = &preimage[185..217];
-                let supplied_pk_hash = hash_with_domain(b"fort:frc134:pk:v1:", &[consumer_pk]);
-                if !eq_bytes(&supplied_pk_hash, committed_veto_pk_hash) {
-                    return Err("consumerVetoPk does not match ticket consumer_veto_pk_hash".into());
-                }
-                let delivery_deadline = u64::from_le_bytes(preimage[249..257].try_into().unwrap());
-                let satisfaction_blocks = u64::from_le_bytes(preimage[257..265].try_into().unwrap());
-                let delta_relay_blocks = u64::from_le_bytes(preimage[265..273].try_into().unwrap());
-                let max_veto_height = delivery_deadline
-                    .saturating_add(satisfaction_blocks)
-                    .saturating_add(delta_relay_blocks);
-                if context::block_height() > max_veto_height {
-                    return Err("past T_veto_router cutoff height".into());
-                }
-
-                let vslot = slots::mapping_slot(ticket_id, &slot_const(SLOT_VETOED));
-                let cur = slots::load(&vslot);
-                if cur.len() == 32 && cur[31] != 0 {
-                    return Err("ticket already vetoed".into());
-                }
-                let digest = hash_with_domain(b"fort:frc134:sig:veto:v1:", &[ticket_id]);
-                if !primitives::mldsa65_verify(consumer_pk, &digest, consumer_sig) {
-                    return Err("invalid consumer veto ML-DSA-65 signature".into());
-                }
-
-                let mut marked = [0u8; 32];
-                marked[31] = 1;
-                slots::store(&vslot, &marked);
-
-                let mut ev = Vec::with_capacity(100);
-                ev.extend_from_slice(b"VETO");
-                ev.extend_from_slice(ticket_id);
-                ev.extend_from_slice(upstream_bucket);
-                ev.extend_from_slice(downstream_bucket);
-                slots::emit_event(&ev);
-                Ok(vec![1])
-            }
-
-            // reclaimExpired(bytes32 bucketId, bytes ownerSigAndExpectedAmtAndSealedEnv) -> uint128 releasedAmount
-            // Payload encodes: `owner_sig(3309 B) || expected_amount_u128_le(16 B) || sealed_envelope(bytes)`
-            // Monotonic `reclaim_nonce` + exact `expected_amount == releasable` binding prevent replay & note mismatch!
-            SEL_RECLAIM_EXPIRED => {
-                require_initialized()?;
-                let bucket_id = read_slice(&input, &mut off, 32)?;
-                let payload = read_bytes_prefixed(&input, &mut off)?;
-                if payload.len() < ML_DSA_65_SIG_LEN + 16 {
-                    return Err("owner ML-DSA-65 signature and expectedAmount required for reclaimExpired".into());
-                }
-                let owner_sig = &payload[..ML_DSA_65_SIG_LEN];
-                let expected_amt = u128::from_le_bytes(
-                    payload[ML_DSA_65_SIG_LEN..ML_DSA_65_SIG_LEN + 16]
-                        .try_into()
-                        .unwrap(),
-                );
-                let env_bytes = &payload[ML_DSA_65_SIG_LEN + 16..];
-
-                let oslot = slots::mapping_slot(bucket_id, &slot_const(SLOT_BUCKET_OWNER));
-                let owner_pk_hash = slots::load(&oslot);
-                if is_zero32(&owner_pk_hash) {
-                    return Err("bucket not registered in FRC-134".into());
-                }
-                let mslot = slots::mapping_slot(bucket_id, &slot_const(SLOT_BUCKET_META));
-                let (grace_blocks, stored_epoch, stored_expiry, reclaim_nonce) =
-                    unpack_u64_quad(&slots::load(&mslot));
-                let info = custody::get_bucket(bucket_id).ok_or("FIP-115 bucket missing")?;
-                let now = context::block_height();
-                let grace_deadline = info.acceptance_expiry.saturating_add(grace_blocks);
-                if now < grace_deadline {
-                    return Err("bucket still within acceptance_expiry + delta_encumber_grace".into());
-                }
-
-                let mut encumbered = u128::from_le_bytes(
-                    info.encumbered_balance_le
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| "invalid encumbered balance")?,
-                );
-                if encumbered > 0 && info.final_reclaim_height > 0 && now >= info.final_reclaim_height {
-                    let _ = custody::expire_encumbrance(bucket_id)?;
-                    encumbered = 0;
-                }
-                let balance = u128::from_le_bytes(
-                    info.balance_le
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| "invalid bucket balance")?,
-                );
-                let releasable = balance.saturating_sub(encumbered);
-                if releasable != expected_amt {
-                    return Err("releasable bucket balance does not match signed expectedAmount".into());
-                }
-
-                let owner_pk = load_registered_key(&owner_pk_hash)?;
-                let (cid_le, genesis) = load_chain_domain();
-                let caddr = context::contract_address();
-                let env_hash = primitives::sha3256(env_bytes);
-                let digest = hash_with_domain(
-                    b"fort:frc134:sig:reclaim:v1:",
-                    &[
-                        &cid_le,
-                        &genesis,
-                        &caddr,
-                        bucket_id,
-                        &stored_epoch.to_le_bytes(),
-                        &reclaim_nonce.to_le_bytes(),
-                        &expected_amt.to_le_bytes(),
-                        &env_hash,
-                    ],
-                );
-                if !primitives::mldsa65_verify(&owner_pk, &digest, owner_sig) {
-                    return Err("invalid owner ML-DSA-65 signature for reclaimExpired".into());
-                }
-
-                let next_nonce = reclaim_nonce.checked_add(1).ok_or("reclaim nonce overflow")?;
-                slots::store(
-                    &mslot,
-                    &pack_u64_quad(grace_blocks, stored_epoch, stored_expiry, next_nonce),
-                );
-
-                if releasable > 0 {
-                    if env_bytes.is_empty() {
-                        return Err("sealed payout envelope required when releasable > 0".into());
-                    }
-                    let mut eoff = 0usize;
-                    let env = read_sealed_envelope(env_bytes, &mut eoff)?;
-                    custody::release_bucket_to_free(bucket_id, &releasable.to_le_bytes())?;
-                    let _ = custody::emit_sealed_output(&releasable.to_le_bytes(), &env)?;
-                }
-                if encumbered == 0 && balance == releasable {
-                    let _ = custody::close_bucket(bucket_id);
-                }
-                Ok(releasable.to_le_bytes().to_vec())
-            }
-
-            _ => Err("unknown FRC-134 selector".into()),
-        }
+        execute_inner(&input).map_err(String::from)
     }
 }
 

@@ -42,10 +42,25 @@ fn response_digest(body: &[u8]) -> [u8; 32] {
         .into()
 }
 
+/// Domain tag for octary Merkle tree internal nodes (levels 1..=9).
+pub const OCTARY_NODE_TAG: &[u8] = b"fort:oct:node:v2:";
+/// Distinct domain tag for octary Merkle tree level-0 leaves (`STORAGE-014`), preventing
+/// second-preimage ambiguity between 256-byte leaf chunks and 8×32-byte internal node tuples.
+pub const OCTARY_LEAF_TAG: &[u8] = b"fort:oct:leaf:v2:";
+
+#[inline]
+pub fn octary_leaf_hash(leaf_chunk_256: &[u8]) -> [u8; 32] {
+    Sha3_256::new()
+        .chain_update(OCTARY_LEAF_TAG)
+        .chain_update(leaf_chunk_256)
+        .finalize()
+        .into()
+}
+
 #[inline]
 pub fn octary_hash8(children: &[[u8; 32]; 8]) -> [u8; 32] {
     let mut b = [0u8; 17 + 256];
-    b[..17].copy_from_slice(b"fort:oct:node:v2:");
+    b[..17].copy_from_slice(OCTARY_NODE_TAG);
     for (i, c) in children.iter().enumerate() {
         b[17 + i * 32..17 + (i + 1) * 32].copy_from_slice(c);
     }
@@ -358,14 +373,11 @@ fn verify_openings(
         let region = &openings[off..off + 4096];
         let sibs = &openings[off + 4096..off + FIP107_OPENING_BYTES];
 
-        // Level 0: 128 consecutive 32-byte leaves -> 16 groups of 8 (16 hashes).
+        // Level 0: 128 consecutive 32-byte leaves -> 16 groups of 8 (16 hashes) using distinct
+        // `OCTARY_LEAF_TAG` (`STORAGE-014`) to eliminate leaf/internal-node second-preimage ambiguity.
         let mut lvl1 = [[0u8; 32]; 16];
         for (result, chunk) in lvl1.iter_mut().zip(region.chunks_exact(256)) {
-            *result = Sha3_256::new()
-                .chain_update(b"fort:oct:node:v2:")
-                .chain_update(chunk)
-                .finalize()
-                .into();
+            *result = octary_leaf_hash(chunk);
         }
 
         // Level 1: 16 nodes -> 2 groups of 8 (2 hashes).

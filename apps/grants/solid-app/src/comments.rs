@@ -28,6 +28,106 @@ use wasi::random::random as wasi_random;
 
 const TABLE_COMMENTS: &str = "grants_comments";
 const GENESIS_CACHE_TTL_MS: u64 = 60_000;
+const CANONICAL_MARANAIA_GENESIS_SHORT: &str = "79c5bed52116e841";
+const SCOPE_COMMENTS_WRITE: &str = "comments:write";
+const SCOPE_REACTIONS_WRITE: &str = "reactions:write";
+const SCOPE_MODERATION_WRITE: &str = "moderation:write";
+
+/// `[DAO-011]` Paginates `solid:db` `query_page` calls using `after_sk` so large comment,
+/// reaction, blocklist, or report partitions are never silently truncated.
+fn query_all_pages(
+    pk: &str,
+    sk_prefix: Option<&str>,
+    consistent_read: bool,
+    max_items: usize,
+) -> Result<Vec<db::Item>, String> {
+    let mut out = Vec::new();
+    let mut after_sk: Option<String> = None;
+    let page_size = 250u32;
+    while out.len() < max_items {
+        let take = ((max_items - out.len()) as u32).min(page_size);
+        let res = db::query_page(&db::QueryPageRequest {
+            table: TABLE_COMMENTS.to_string(),
+            pk: pk.to_string(),
+            sk_prefix: sk_prefix.map(|s| s.to_string()),
+            after_sk: after_sk.clone(),
+            limit: Some(take),
+            consistent_read,
+        })?;
+        out.extend(res.items);
+        match res.next_sk {
+            Some(next) if !next.is_empty() => after_sk = Some(next),
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+/// `[DAO-007]` Validates and normalizes requested MCP authorization scopes.
+/// Defaults strictly to `["comments:write", "reactions:write"]` (NEVER grants
+/// `moderation:write` unless explicitly requested and approved by the user).
+pub(crate) fn normalize_mcp_scopes(raw: Option<&Value>) -> Result<Vec<String>, &'static str> {
+    let default_scopes = || {
+        vec![
+            SCOPE_COMMENTS_WRITE.to_string(),
+            SCOPE_REACTIONS_WRITE.to_string(),
+        ]
+    };
+    let Some(val) = raw else {
+        return Ok(default_scopes());
+    };
+    if val.is_null() {
+        return Ok(default_scopes());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err("`scopes` must be an array of scope strings");
+    };
+    if arr.is_empty() {
+        return Ok(default_scopes());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in arr {
+        let Some(s) = item.as_str().map(|x| x.trim().to_ascii_lowercase()) else {
+            return Err("each scope must be a string");
+        };
+        let canonical = match s.as_str() {
+            "comments:write" => SCOPE_COMMENTS_WRITE,
+            "reactions:write" => SCOPE_REACTIONS_WRITE,
+            "moderation:write" => SCOPE_MODERATION_WRITE,
+            _ => {
+                return Err(
+                    "unsupported scope (allowed: comments:write, reactions:write, moderation:write)",
+                )
+            }
+        };
+        if !out.iter().any(|x| x == canonical) {
+            out.push(canonical.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn format_challenge_message(
+    flow: &str,
+    auth_id: Option<&str>,
+    agent_name: Option<&str>,
+    scopes: &[String],
+    nonce: &str,
+    issued_at: u64,
+) -> String {
+    let scopes_csv = scopes.join(", ");
+    if flow == "mcp" {
+        let aid = auth_id.unwrap_or("");
+        let agent = agent_name.unwrap_or("AI Agent");
+        format!(
+            "Fortitude Grants DAO — AI Agent Authorization\nDomain: grants.fortitude.grexie.com\nFlow: mcp-agent-authorization\nAuth-ID: {aid}\nAgent: {agent}\nScopes: {scopes_csv}\nPrivacy: Your wallet address is NEVER stored or published.\nNonce: {nonce}\nIssued: {issued_at}"
+        )
+    } else {
+        format!(
+            "Fortitude Grants DAO — Off-Chain Discussion Sign-In\nDomain: grants.fortitude.grexie.com\nFlow: web-signin\nScopes: {scopes_csv}\nPrivacy: Your wallet address is NEVER stored or published.\nNonce: {nonce}\nIssued: {issued_at}"
+        )
+    }
+}
 
 /// Fetches the first 16 hex chars of the live chain's `genesis_hash` from RPC `/status`
 /// (cached in DynamoDB per `(chain_id, dao)` for 60s so normal requests add 0 RPC roundtrips,
@@ -95,7 +195,13 @@ fn resolve_genesis_short(chain_id: u64, dao: &str) -> String {
         }
     }
 
-    cached_hash.unwrap_or_else(|| "unlaunched".to_string())
+    cached_hash.unwrap_or_else(|| {
+        if chain_id == 4314 {
+            CANONICAL_MARANAIA_GENESIS_SHORT.to_string()
+        } else {
+            "unlaunched".to_string()
+        }
+    })
 }
 
 /// Canonical, collision-free database scope combining:
@@ -170,32 +276,32 @@ fn sanitize_report_details(raw: Option<&str>) -> String {
         .to_string()
 }
 
-fn anonymous_reporter_id(client_ip: &str) -> String {
-    let pepper = get_or_init_pepper().unwrap_or([0u8; 32]);
+fn anonymous_reporter_id(client_ip: &str) -> Result<String, &'static str> {
+    let pepper = get_or_init_pepper()?;
     let mut h = Sha3_256::new();
     h.update(b"fort:grants:reporter-ip:v1:");
     h.update(pepper);
     h.update(client_ip.as_bytes());
     let digest: [u8; 32] = h.finalize().into();
-    format!("anon_{}", &hex::encode(digest)[..16])
+    Ok(format!("anon_{}", &hex::encode(digest)[..16]))
 }
 
-fn anonymous_browser_reporter_id(hint: &str) -> Option<String> {
+fn anonymous_browser_reporter_id(hint: &str) -> Result<Option<String>, &'static str> {
     let clean = hint.trim();
     if !clean.starts_with("rep_")
         || clean.len() < 16
         || clean.len() > 64
         || !clean[4..].bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return None;
+        return Ok(None);
     }
-    let pepper = get_or_init_pepper().unwrap_or([0u8; 32]);
+    let pepper = get_or_init_pepper()?;
     let mut h = Sha3_256::new();
     h.update(b"fort:grants:reporter-browser:v1:");
     h.update(pepper);
     h.update(clean.as_bytes());
     let digest: [u8; 32] = h.finalize().into();
-    Some(format!("anonb_{}", &hex::encode(digest)[..16]))
+    Ok(Some(format!("anonb_{}", &hex::encode(digest)[..16])))
 }
 
 /// Loads all `target_author_id` values temporarily hidden from this viewer because they filed an
@@ -210,28 +316,23 @@ fn load_reporter_muted_authors(
     if let Some(uid) = viewer_author_id {
         mute_keys.push(uid.to_string());
     }
-    if let Some(bk) = reporter_hint.and_then(anonymous_browser_reporter_id) {
+    if let Some(bk) = reporter_hint.and_then(|h| anonymous_browser_reporter_id(h).ok().flatten()) {
         if !mute_keys.contains(&bk) {
             mute_keys.push(bk);
         }
     } else if !client_ip.is_empty() && client_ip != "unknown" {
-        let ipk = anonymous_reporter_id(client_ip);
-        if !mute_keys.contains(&ipk) {
-            mute_keys.push(ipk);
+        if let Ok(ipk) = anonymous_reporter_id(client_ip) {
+            if !mute_keys.contains(&ipk) {
+                mute_keys.push(ipk);
+            }
         }
     }
     let scope = db_scope(chain_id);
     let mut muted = HashSet::new();
     for mk in mute_keys {
-        let req = db::QueryRequest {
-            table: TABLE_COMMENTS.to_string(),
-            pk: format!("REPORTER_MUTES#{scope}#{mk}"),
-            sk_prefix: Some("M#".to_string()),
-            limit: Some(200),
-            consistent_read: true,
-        };
-        if let Ok(res) = db::query(&req) {
-            for item in res.items {
+        let pk = format!("REPORTER_MUTES#{scope}#{mk}");
+        if let Ok(items) = query_all_pages(&pk, Some("M#"), true, 2000) {
+            for item in items {
                 if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                     if let Some(aid) = v.get("target_author_id").and_then(|x| x.as_str()) {
                         if !aid.is_empty() {
@@ -459,9 +560,15 @@ struct SessionContext {
     author_id: String,
     default_handle: String,
     authority_tags: HashMap<String, String>,
+    scopes: Vec<String>,
+    flow: String,
 }
 
 impl SessionContext {
+    fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+
     fn authority_tag_for(&self, chain_id: u64) -> Option<&str> {
         let scope = db_scope(chain_id);
         self.authority_tags
@@ -471,6 +578,9 @@ impl SessionContext {
     }
 
     fn is_bootstrap_authority_on(&self, chain_id: u64) -> bool {
+        if !self.has_scope(SCOPE_MODERATION_WRITE) {
+            return false;
+        }
         self.authority_tag_for(chain_id)
             .map(|tag| is_live_bootstrap_authority_tag(chain_id, tag))
             .unwrap_or(false)
@@ -499,6 +609,9 @@ impl SessionContext {
     }
 
     fn is_moderator_on(&self, chain_id: u64) -> bool {
+        if !self.has_scope(SCOPE_MODERATION_WRITE) {
+            return false;
+        }
         if self.is_bootstrap_authority_on(chain_id) {
             return true;
         }
@@ -528,42 +641,50 @@ fn random_hex(len: usize) -> Result<String, &'static str> {
     Ok(hex::encode(bytes))
 }
 
+/// `[DAO-015]` Fail-closed pepper loader. NEVER overwrites `SYSTEM#PEPPER` on transient DB read
+/// errors or corrupt records (only initializes once when `db::get_item` returns `Ok(None)`).
+fn parse_pepper_doc(attributes_json: &str) -> Result<[u8; 32], &'static str> {
+    let doc: Value = serde_json::from_str(attributes_json)
+        .map_err(|_| "corrupt server pepper JSON")?;
+    let hex_str = doc
+        .get("pepper_hex")
+        .and_then(|v| v.as_str())
+        .ok_or("missing pepper_hex in SYSTEM#PEPPER")?;
+    let bytes = hex::decode(hex_str).map_err(|_| "invalid hex in SYSTEM#PEPPER")?;
+    <[u8; 32]>::try_from(bytes).map_err(|_| "invalid pepper length in SYSTEM#PEPPER")
+}
+
 fn get_or_init_pepper() -> Result<[u8; 32], &'static str> {
     if let Ok(env_hex) = std::env::var("GRANTS_PEPPER_HEX") {
-        if let Ok(bytes) = hex::decode(env_hex.trim()) {
-            if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
-                return Ok(arr);
-            }
+        let trimmed = env_hex.trim();
+        if !trimmed.is_empty() {
+            let bytes = hex::decode(trimmed).map_err(|_| "invalid GRANTS_PEPPER_HEX")?;
+            return <[u8; 32]>::try_from(bytes).map_err(|_| "GRANTS_PEPPER_HEX must be 32 bytes");
         }
     }
     let key = db::KeyValue {
         pk: "SYSTEM#PEPPER".to_string(),
         sk: None,
     };
-    if let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) {
-            if let Some(hex_str) = doc.get("pepper_hex").and_then(|v| v.as_str()) {
-                if let Ok(bytes) = hex::decode(hex_str) {
-                    if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
-                        return Ok(arr);
-                    }
-                }
-            }
+    match db::get_item(TABLE_COMMENTS, &key, true) {
+        Ok(Some(item)) => parse_pepper_doc(&item.attributes_json),
+        Err(_) => Err("server pepper storage temporarily unavailable"),
+        Ok(None) => {
+            let fresh = wasi_random::get_random_bytes(32);
+            let arr: [u8; 32] = fresh.try_into().map_err(|_| "entropy unavailable")?;
+            let item = db::Item {
+                pk: "SYSTEM#PEPPER".to_string(),
+                sk: None,
+                attributes_json: json!({
+                    "pepper_hex": hex::encode(arr),
+                    "created_at_ms": now_ms(),
+                })
+                .to_string(),
+            };
+            db::put_item(TABLE_COMMENTS, &item).map_err(|_| "failed to persist server pepper")?;
+            Ok(arr)
         }
     }
-    let fresh = wasi_random::get_random_bytes(32);
-    let arr: [u8; 32] = fresh.try_into().map_err(|_| "entropy unavailable")?;
-    let item = db::Item {
-        pk: "SYSTEM#PEPPER".to_string(),
-        sk: None,
-        attributes_json: json!({
-            "pepper_hex": hex::encode(arr),
-            "created_at_ms": now_ms(),
-        })
-        .to_string(),
-    };
-    db::put_item(TABLE_COMMENTS, &item).map_err(|_| "failed to persist server pepper")?;
-    Ok(arr)
 }
 
 fn derive_fort_address_bytes(pk: &[u8]) -> [u8; 32] {
@@ -690,11 +811,33 @@ fn resolve_session_context(auth_header: Option<&str>) -> Option<SessionContext> 
             }
         }
     }
+    let flow = doc
+        .get("flow")
+        .and_then(|v| v.as_str())
+        .unwrap_or("web")
+        .to_string();
+    // `[DAO-007]` Sessions without explicit `scopes` NEVER receive implicit `moderation:write`.
+    let scopes: Vec<String> = doc
+        .get("scopes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            vec![
+                SCOPE_COMMENTS_WRITE.to_string(),
+                SCOPE_REACTIONS_WRITE.to_string(),
+            ]
+        });
     if let Some(aid) = doc.get("author_id").and_then(|v| v.as_str()) {
         return Some(SessionContext {
             author_id: aid.to_string(),
             default_handle,
             authority_tags,
+            scopes,
+            flow,
         });
     }
     // Scrub legacy session item containing `address` into pseudonymous `author_id`
@@ -707,6 +850,8 @@ fn resolve_session_context(auth_header: Option<&str>) -> Option<SessionContext> 
             attributes_json: json!({
                 "author_id": aid,
                 "default_handle": default_handle,
+                "scopes": scopes,
+                "flow": flow,
                 "created_at_ms": doc.get("created_at_ms").and_then(|v| v.as_u64()).unwrap_or_else(now_ms),
                 "expires_at_ms": exp,
             })
@@ -717,61 +862,152 @@ fn resolve_session_context(auth_header: Option<&str>) -> Option<SessionContext> 
             author_id: aid,
             default_handle,
             authority_tags,
+            scopes,
+            flow,
         });
     }
     None
-}
-
-fn resolve_session_info(auth_header: Option<&str>) -> Option<(String, String)> {
-    resolve_session_context(auth_header).map(|c| (c.author_id, c.default_handle))
 }
 
 fn resolve_session_author_id(auth_header: Option<&str>) -> Option<String> {
     resolve_session_context(auth_header).map(|c| c.author_id)
 }
 
-fn check_rate_limit(author_id: &str, bucket: &str, max_count: u64) -> Result<(), &'static str> {
+fn check_rate_limit(author_id: &str, bucket: &str, max_count: u64) -> Result<(), (u16, &'static str)> {
     let window = now_ms() / RATE_WINDOW_MS;
-    let key = db::KeyValue {
-        pk: format!("RATE#{bucket}#{author_id}#{window}"),
-        sk: None,
-    };
-    let current = match db::get_item(TABLE_COMMENTS, &key, true) {
-        Ok(Some(item)) => serde_json::from_str::<Value>(&item.attributes_json)
-            .ok()
-            .and_then(|v| v.get("count").and_then(|c| c.as_u64()))
-            .unwrap_or(0),
-        _ => 0,
-    };
-    if current >= max_count {
-        return Err("rate limit exceeded — please wait a few minutes before posting again");
+    let pk = format!("RATE#{bucket}#{author_id}#{window}");
+    let items = db::query(&db::QueryRequest {
+        table: TABLE_COMMENTS.to_string(),
+        pk: pk.clone(),
+        sk_prefix: Some("E#".to_string()),
+        limit: Some((max_count.saturating_add(1)).min(500) as u32),
+        consistent_read: true,
+    })
+    .map_err(|_| (503, "rate-limit storage temporarily unavailable"))?;
+    if (items.items.len() as u64) >= max_count {
+        return Err((
+            429,
+            "rate limit exceeded — please wait a few minutes before trying again",
+        ));
     }
-    let next = current + 1;
+    let rnd = wasi_random::get_random_u64();
     let item = db::Item {
-        pk: key.pk,
-        sk: None,
-        attributes_json: json!({ "count": next, "window": window }).to_string(),
+        pk,
+        sk: Some(format!("E#{:013}#{rnd:016x}", now_ms())),
+        attributes_json: json!({ "window": window }).to_string(),
     };
-    let _ = db::put_item(TABLE_COMMENTS, &item);
+    db::put_item(TABLE_COMMENTS, &item).map_err(|_| (503, "rate-limit write failed"))?;
     Ok(())
 }
 
-/// `POST /api/comments/auth/challenge` -> mints an anonymous single-use challenge (no address stored)
-pub fn handle_auth_challenge(_body: &[u8]) -> (u16, Value) {
+/// `[DAO-007]` `POST /api/comments/auth/challenge`
+/// Mints a flow-bound, scope-bound, single-use challenge (rate-limited by IP).
+/// Supports `{ flow?: "web" | "mcp", auth_id?: "gma_...", scopes?: [...] }`.
+pub fn handle_auth_challenge(body: &[u8], client_ip: &str) -> (u16, Value) {
+    let ip_key = match anonymous_reporter_id(client_ip) {
+        Ok(k) => k,
+        Err(e) => return (503, json!({ "error": e })),
+    };
+    if let Err((code, msg)) = check_rate_limit(&ip_key, "chal", 30) {
+        return (code, json!({ "error": msg }));
+    }
+    let val: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => return (400, json!({ "error": "invalid JSON body" })),
+        }
+    };
+    let flow = match val
+        .get("flow")
+        .and_then(|v| v.as_str())
+        .unwrap_or("web")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "web" => "web",
+        "mcp" => "mcp",
+        _ => return (400, json!({ "error": "`flow` must be 'web' or 'mcp'" })),
+    };
+
+    let (auth_id_opt, agent_name_opt, scopes) = if flow == "mcp" {
+        let Some(aid) = val
+            .get("auth_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| validate_mcp_auth_id(s))
+        else {
+            return (
+                400,
+                json!({ "error": "MCP flow requires a valid `auth_id` (`gma_...`)" }),
+            );
+        };
+        let key = db::KeyValue {
+            pk: format!("MCP_AUTH#{aid}"),
+            sk: None,
+        };
+        let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) else {
+            return (404, json!({ "error": "MCP authorization request not found or expired" }));
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&item.attributes_json) else {
+            return (500, json!({ "error": "corrupt authorization record" }));
+        };
+        let exp = doc.get("expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        if now_ms() > exp {
+            let _ = db::delete_item(TABLE_COMMENTS, &key);
+            return (410, json!({ "error": "MCP authorization request expired" }));
+        }
+        if doc.get("status").and_then(|v| v.as_str()) != Some("pending") {
+            return (409, json!({ "error": "MCP authorization request already approved" }));
+        }
+        let agent_name = doc
+            .get("agent_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("AI Agent")
+            .to_string();
+        // Default strictly to least-privilege discussion scopes; user must explicitly opt into moderation:write.
+        let chosen_scopes = match normalize_mcp_scopes(val.get("scopes")) {
+            Ok(s) => s,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        (Some(aid.to_string()), Some(agent_name), chosen_scopes)
+    } else {
+        (
+            None,
+            None,
+            vec![
+                SCOPE_COMMENTS_WRITE.to_string(),
+                SCOPE_REACTIONS_WRITE.to_string(),
+                SCOPE_MODERATION_WRITE.to_string(),
+            ],
+        )
+    };
+
     let nonce = match random_hex(16) {
         Ok(n) => n,
         Err(e) => return (500, json!({ "error": e })),
     };
     let issued_at = now_ms();
     let expires_at = issued_at.saturating_add(CHALLENGE_TTL_MS);
-    let message = format!(
-        "Fortitude Grants DAO — Off-Chain Discussion Sign-In\nDomain: grants.fortitude.grexie.com\nPrivacy: Your wallet address is NEVER stored or published.\nNonce: {nonce}\nIssued: {issued_at}"
+    let message = format_challenge_message(
+        flow,
+        auth_id_opt.as_deref(),
+        agent_name_opt.as_deref(),
+        &scopes,
+        &nonce,
+        issued_at,
     );
     let item = db::Item {
         pk: format!("AUTH_CHALLENGE#{nonce}"),
         sk: None,
         attributes_json: json!({
             "nonce": nonce,
+            "flow": flow,
+            "auth_id": auth_id_opt,
+            "agent_name": agent_name_opt,
+            "scopes": scopes,
             "message": message,
             "expires_at_ms": expires_at,
         })
@@ -784,6 +1020,9 @@ pub fn handle_auth_challenge(_body: &[u8]) -> (u16, Value) {
         200,
         json!({
             "nonce": nonce,
+            "flow": flow,
+            "auth_id": auth_id_opt,
+            "scopes": scopes,
             "message": message,
             "expires_at_ms": expires_at,
         }),
@@ -793,7 +1032,9 @@ pub fn handle_auth_challenge(_body: &[u8]) -> (u16, Value) {
 fn verify_challenge_and_mint_session(
     val: &Value,
     default_handle: &str,
-) -> Result<(String, String, u64), (u16, Value)> {
+    expected_flow: &str,
+    expected_auth_id: Option<&str>,
+) -> Result<(String, String, u64, Vec<String>), (u16, Value)> {
     let Some(nonce) = val
         .get("nonce")
         .and_then(|v| v.as_str())
@@ -817,23 +1058,78 @@ fn verify_challenge_and_mint_session(
         _ => return Err((400, json!({ "error": "invalid ML-DSA-65 signature (expected 3309 bytes)" }))),
     };
 
+    // `[DAO-007]` Check used-nonce tombstone (fail-closed) and consume challenge atomically
+    // via `db::transact_write` so concurrent replays of the same nonce cannot mint two sessions.
+    let used_key = db::KeyValue {
+        pk: format!("CHALLENGE_USED#{nonce}"),
+        sk: None,
+    };
+    match db::get_item(TABLE_COMMENTS, &used_key, true) {
+        Ok(Some(_)) => {
+            return Err((400, json!({ "error": "challenge already used" })));
+        }
+        Err(_) => {
+            return Err((503, json!({ "error": "auth challenge storage unavailable" })));
+        }
+        Ok(None) => {}
+    }
+
     let key = db::KeyValue {
         pk: format!("AUTH_CHALLENGE#{nonce}"),
         sk: None,
     };
-    let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &key, true) else {
-        return Err((400, json!({ "error": "challenge expired or already used" })));
+    let item = match db::get_item(TABLE_COMMENTS, &key, true) {
+        Ok(Some(it)) => it,
+        Ok(None) => return Err((400, json!({ "error": "challenge expired or already used" }))),
+        Err(_) => return Err((503, json!({ "error": "auth challenge storage unavailable" }))),
     };
-    // Single-use challenge: consume immediately
-    let _ = db::delete_item(TABLE_COMMENTS, &key);
 
     let Ok(chal) = serde_json::from_str::<Value>(&item.attributes_json) else {
         return Err((500, json!({ "error": "corrupt challenge record" })));
     };
+    let chal_flow = chal.get("flow").and_then(|v| v.as_str()).unwrap_or("web");
+    if chal_flow != expected_flow {
+        return Err((
+            403,
+            json!({ "error": "challenge flow mismatch — request a fresh challenge for this flow" }),
+        ));
+    }
+    if let Some(exp_aid) = expected_auth_id {
+        if chal.get("auth_id").and_then(|v| v.as_str()) != Some(exp_aid) {
+            return Err((
+                403,
+                json!({ "error": "challenge is not bound to this MCP auth_id" }),
+            ));
+        }
+    }
     let exp = chal.get("expires_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
     if now_ms() > exp {
+        let _ = db::delete_item(TABLE_COMMENTS, &key);
         return Err((400, json!({ "error": "challenge expired — please sign in again" })));
     }
+
+    let consume_ops = vec![
+        db::TransactItem {
+            table: TABLE_COMMENTS.to_string(),
+            op: db::WriteOp::Delete(key),
+        },
+        db::TransactItem {
+            table: TABLE_COMMENTS.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: used_key.pk,
+                sk: None,
+                attributes_json: json!({
+                    "consumed_at_ms": now_ms(),
+                    "flow": chal_flow,
+                })
+                .to_string(),
+            }),
+        },
+    ];
+    if db::transact_write(&consume_ops).is_err() {
+        return Err((409, json!({ "error": "challenge could not be atomically consumed" })));
+    }
+
     let message = chal.get("message").and_then(|v| v.as_str()).unwrap_or("");
     let mut framed_msg = Vec::with_capacity(FORT_MSG_DOMAIN_SEP.len() + message.len());
     framed_msg.extend_from_slice(FORT_MSG_DOMAIN_SEP);
@@ -843,34 +1139,51 @@ fn verify_challenge_and_mint_session(
         return Err((403, json!({ "error": "ML-DSA-65 wallet signature verification failed" })));
     }
 
+    let scopes: Vec<String> = chal
+        .get("scopes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            vec![
+                SCOPE_COMMENTS_WRITE.to_string(),
+                SCOPE_REACTIONS_WRITE.to_string(),
+            ]
+        });
+
     let pepper = match get_or_init_pepper() {
         Ok(p) => p,
-        Err(e) => return Err((500, json!({ "error": e }))),
+        Err(e) => return Err((503, json!({ "error": e }))),
     };
     let addr_bytes = derive_fort_address_bytes(&pk_bytes);
     let author_id = derive_author_id(&pepper, &addr_bytes);
 
-    // Cryptographically check on-chain whether this ML-DSA-65 signer is the live Bootstrap Grant Authority
-    // (addr_bytes stays strictly in RAM and is never persisted).
+    // `[DAO-007]` Only attach on-chain Bootstrap Grant Authority claims when the signed
+    // challenge explicitly includes `moderation:write`. Default MCP tokens carry zero authority tags.
     let mut authority_tags_map = serde_json::Map::new();
-    for cid in [4314u64, 4134u64] {
-        if let Some(tag_hex) = lookup_bootstrap_authority_tag(cid, &addr_bytes) {
-            let scope = db_scope(cid);
-            authority_tags_map.insert(scope.clone(), json!(tag_hex));
-            let _ = db::put_item(
-                TABLE_COMMENTS,
-                &db::Item {
-                    pk: format!("AUTHORITY_ID#{scope}"),
-                    sk: None,
-                    attributes_json: json!({
-                        "author_id": author_id,
-                        "authority_tag_hex": tag_hex,
-                        "db_scope": scope,
-                        "updated_at_ms": now_ms(),
-                    })
-                    .to_string(),
-                },
-            );
+    if scopes.iter().any(|s| s == SCOPE_MODERATION_WRITE) {
+        for cid in [4314u64, 4134u64] {
+            if let Some(tag_hex) = lookup_bootstrap_authority_tag(cid, &addr_bytes) {
+                let scope = db_scope(cid);
+                authority_tags_map.insert(scope.clone(), json!(tag_hex));
+                let _ = db::put_item(
+                    TABLE_COMMENTS,
+                    &db::Item {
+                        pk: format!("AUTHORITY_ID#{scope}"),
+                        sk: None,
+                        attributes_json: json!({
+                            "author_id": author_id,
+                            "authority_tag_hex": tag_hex,
+                            "db_scope": scope,
+                            "updated_at_ms": now_ms(),
+                        })
+                        .to_string(),
+                    },
+                );
+            }
         }
     }
 
@@ -888,6 +1201,8 @@ fn verify_challenge_and_mint_session(
         attributes_json: json!({
             "author_id": author_id,
             "default_handle": default_handle,
+            "flow": chal_flow,
+            "scopes": scopes,
             "authority_tags": Value::Object(authority_tags_map),
             "created_at_ms": now_ms(),
             "expires_at_ms": sess_exp,
@@ -897,24 +1212,25 @@ fn verify_challenge_and_mint_session(
     if db::put_item(TABLE_COMMENTS, &sess_item).is_err() {
         return Err((500, json!({ "error": "failed to save session" })));
     }
-    Ok((raw_tok, author_id, sess_exp))
+    Ok((raw_tok, author_id, sess_exp, scopes))
 }
 
 /// `POST /api/comments/auth/verify` -> `{ nonce, public_key_hex, signature_hex }`
-/// Verifies ML-DSA-65 signature in RAM, derives a server-peppered unlinkable `usr_...` ID,
-/// and NEVER stores the user's `fort1...` address or public key.
+/// Verifies ML-DSA-65 signature over a `web` flow challenge in RAM, derives a server-peppered
+/// unlinkable `usr_...` ID, and NEVER stores the user's `fort1...` address or public key.
 pub fn handle_auth_verify(body: &[u8]) -> (u16, Value) {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
     };
     let default_handle = sanitize_handle(val.get("default_handle").and_then(|v| v.as_str()));
-    match verify_challenge_and_mint_session(&val, &default_handle) {
-        Ok((raw_tok, author_id, sess_exp)) => (
+    match verify_challenge_and_mint_session(&val, &default_handle, "web", None) {
+        Ok((raw_tok, author_id, sess_exp, scopes)) => (
             200,
             json!({
                 "token": raw_tok,
                 "author_id": author_id,
                 "default_handle": default_handle,
+                "scopes": scopes,
                 "expires_at_ms": sess_exp,
             }),
         ),
@@ -942,6 +1258,8 @@ pub fn handle_auth_me(auth_header: Option<&str>) -> (u16, Value) {
                     "authenticated": true,
                     "author_id": ctx.author_id,
                     "default_handle": ctx.default_handle,
+                    "flow": ctx.flow,
+                    "scopes": ctx.scopes,
                     "is_bootstrap_authority": auth_4314 || auth_4134,
                     "is_moderator": mod_4314 || mod_4134,
                     "bootstrap_authority_chains": { "4314": auth_4314, "4134": auth_4134 },
@@ -955,6 +1273,7 @@ pub fn handle_auth_me(auth_header: Option<&str>) -> (u16, Value) {
                 "authenticated": false,
                 "author_id": Value::Null,
                 "default_handle": Value::Null,
+                "scopes": [],
                 "is_bootstrap_authority": false,
                 "is_moderator": false,
             }),
@@ -984,8 +1303,18 @@ pub fn handle_auth_revoke(auth_header: Option<&str>) -> (u16, Value) {
     (200, json!({ "ok": true, "revoked": true }))
 }
 
-/// Starts an ephemeral 10-minute Honeypot wallet authorization flow for MCP agents.
-pub fn start_mcp_wallet_auth(agent_name: Option<&str>) -> Result<Value, &'static str> {
+/// `[DAO-007]` Starts an ephemeral 10-minute Honeypot wallet authorization flow for MCP agents.
+/// Rate-limited by IP and defaults strictly to least-privilege `["comments:write", "reactions:write"]`.
+pub fn start_mcp_wallet_auth(
+    agent_name: Option<&str>,
+    requested_scopes: Option<&Value>,
+    client_ip: &str,
+) -> Result<Value, &'static str> {
+    let ip_key = anonymous_reporter_id(client_ip)?;
+    if let Err((_, msg)) = check_rate_limit(&ip_key, "mcp_auth", 15) {
+        return Err(msg);
+    }
+    let scopes = normalize_mcp_scopes(requested_scopes)?;
     let rnd = random_hex(12)?;
     let auth_id = format!("gma_{rnd}");
     let clean_name: String = agent_name
@@ -1011,6 +1340,7 @@ pub fn start_mcp_wallet_auth(agent_name: Option<&str>) -> Result<Value, &'static
         attributes_json: json!({
             "auth_id": auth_id,
             "agent_name": label,
+            "requested_scopes": scopes,
             "status": "pending",
             "created_at_ms": now,
             "expires_at_ms": exp,
@@ -1021,12 +1351,13 @@ pub fn start_mcp_wallet_auth(agent_name: Option<&str>) -> Result<Value, &'static
     Ok(json!({
         "auth_id": auth_id,
         "agent_name": label,
+        "requested_scopes": scopes,
         "status": "pending",
         "authorize_url": authorize_url,
         "expires_at_ms": exp,
         "next_steps": [
-            format!("Open {authorize_url} in your browser, connect Honeypot, and sign the free off-chain message (0 gas; your fort1... address is never stored or published)."),
-            format!("Once signed, call `grants_poll_wallet_auth` with `auth_id: \"{auth_id}\"` to receive your 30-day pseudonymous `session_token` (`gc_...`).")
+            format!("Open {authorize_url} in your browser, connect Honeypot, review the exact scopes, and sign the free off-chain message (0 gas; your fort1... address is never stored or published)."),
+            format!("Once signed, call `grants_poll_wallet_auth` with `auth_id: \"{auth_id}\"` to receive your 30-day scoped pseudonymous `session_token` (`gc_...`).")
         ]
     }))
 }
@@ -1052,18 +1383,24 @@ pub fn handle_mcp_auth_status(auth_id: &str) -> (u16, Value) {
         let _ = db::delete_item(TABLE_COMMENTS, &key);
         return (410, json!({ "error": "authorization request expired" }));
     }
+    let requested_scopes = doc
+        .get("requested_scopes")
+        .cloned()
+        .unwrap_or_else(|| json!([SCOPE_COMMENTS_WRITE, SCOPE_REACTIONS_WRITE]));
     (
         200,
         json!({
             "auth_id": clean,
             "agent_name": doc.get("agent_name").and_then(|v| v.as_str()).unwrap_or("AI Agent"),
+            "requested_scopes": requested_scopes,
             "status": doc.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
             "expires_at_ms": exp,
         }),
     )
 }
 
-/// `POST /api/comments/auth/mcp-approve` -> `{ auth_id, nonce, public_key_hex, signature_hex, default_handle? }`
+/// `[DAO-007]` `POST /api/comments/auth/mcp-approve` -> `{ auth_id, nonce, public_key_hex, signature_hex, default_handle? }`
+/// Strictly requires a challenge minted for `flow == "mcp"` and bound to this exact `auth_id`.
 pub fn handle_mcp_auth_approve(body: &[u8]) -> (u16, Value) {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
@@ -1096,11 +1433,11 @@ pub fn handle_mcp_auth_approve(body: &[u8]) -> (u16, Value) {
     }
 
     let default_handle = sanitize_handle(val.get("default_handle").and_then(|v| v.as_str()));
-    let (raw_tok, author_id, sess_exp) = match verify_challenge_and_mint_session(&val, &default_handle)
-    {
-        Ok(x) => x,
-        Err(e) => return e,
-    };
+    let (raw_tok, author_id, sess_exp, scopes) =
+        match verify_challenge_and_mint_session(&val, &default_handle, "mcp", Some(auth_id)) {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
 
     let agent_name = doc
         .get("agent_name")
@@ -1113,6 +1450,7 @@ pub fn handle_mcp_auth_approve(body: &[u8]) -> (u16, Value) {
             "auth_id": auth_id,
             "agent_name": agent_name,
             "status": "approved",
+            "scopes": scopes,
             "session_token": raw_tok,
             "author_id": author_id,
             "default_handle": default_handle,
@@ -1132,6 +1470,7 @@ pub fn handle_mcp_auth_approve(body: &[u8]) -> (u16, Value) {
             "status": "approved",
             "author_id": author_id,
             "default_handle": default_handle,
+            "scopes": scopes,
             "expires_at_ms": sess_exp,
         }),
     )
@@ -1173,6 +1512,7 @@ pub fn poll_mcp_wallet_auth(auth_id: &str) -> Result<Value, &'static str> {
     Ok(json!({
         "auth_id": clean,
         "status": "approved",
+        "scopes": doc.get("scopes").cloned().unwrap_or_else(|| json!([SCOPE_COMMENTS_WRITE, SCOPE_REACTIONS_WRITE])),
         "session_token": doc.get("session_token").and_then(|v| v.as_str()).unwrap_or(""),
         "author_id": doc.get("author_id").and_then(|v| v.as_str()).unwrap_or(""),
         "default_handle": doc.get("default_handle").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1198,19 +1538,13 @@ pub fn get_proposal_discussion_summary(
         get_or_init_pepper().ok()
     };
     let scope = db_scope(chain_id);
-    let cmts_req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: format!("COMMENTS#{scope}#{proposal_id}"),
-        sk_prefix: Some("C#".to_string()),
-        limit: Some(500),
-        consistent_read: false,
-    };
-    let comment_count = db::query(&cmts_req)
-        .map(|r| {
+    let cmts_pk = format!("COMMENTS#{scope}#{proposal_id}");
+    let comment_count = query_all_pages(&cmts_pk, Some("C#"), false, 10_000)
+        .map(|items| {
             if muted_authors.is_empty() {
-                r.items.len() as u64
+                items.len() as u64
             } else {
-                r.items
+                items
                     .iter()
                     .filter(|item| {
                         serde_json::from_str::<Value>(&item.attributes_json)
@@ -1253,19 +1587,12 @@ fn load_proposal_sentiment(
 ) -> (u64, u64, i64, i8) {
     let scope = db_scope(chain_id);
     let pk = format!("REACTIONS#{scope}#{proposal_id}");
-    let req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: pk.clone(),
-        sk_prefix: Some("R#".to_string()),
-        limit: Some(1000),
-        consistent_read: true,
-    };
     let pepper = get_or_init_pepper().ok();
     // Deduplicate strictly by canonical `author_id` so the same wallet can NEVER be counted twice
     // even across rolling deployments or legacy record migration.
     let mut by_author: HashMap<String, (i64, u64)> = HashMap::new();
-    if let Ok(res) = db::query(&req) {
-        for item in res.items {
+    if let Ok(items) = query_all_pages(&pk, Some("R#"), true, 20_000) {
+        for item in items {
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 let r = v.get("reaction").and_then(|x| x.as_i64()).unwrap_or(0);
                 let ts = v.get("updated_at_ms").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -1352,20 +1679,13 @@ pub fn handle_list_comments(
         load_reporter_muted_authors(chain_id, viewer.as_deref(), client_ip, reporter_hint);
     let pepper = get_or_init_pepper().ok();
 
-    // 1. Load all comment likes for this proposal (strictly deduplicated by (comment_id, author_id))
+    // 1. Load all comment likes for this proposal (paginated & strictly deduplicated by (comment_id, author_id))
     let likes_pk = format!("LIKES#{scope}#{proposal_id}");
-    let likes_req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: likes_pk.clone(),
-        sk_prefix: Some("L#".to_string()),
-        limit: Some(2000),
-        consistent_read: true,
-    };
     let mut seen_likes: HashSet<(String, String)> = HashSet::new();
     let mut like_counts: HashMap<String, u64> = HashMap::new();
     let mut liked_by_me: HashMap<String, bool> = HashMap::new();
-    if let Ok(lres) = db::query(&likes_req) {
-        for item in lres.items {
+    if let Ok(items) = query_all_pages(&likes_pk, Some("L#"), true, 25_000) {
+        for item in items {
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 if let (Some(cid), Some(aid)) = (
                     v.get("comment_id").and_then(|x| x.as_str()),
@@ -1411,18 +1731,11 @@ pub fn handle_list_comments(
         }
     }
 
-    // 2. Load proposal comments (never emit `author_address`; auto-scrub legacy items in-place)
+    // 2. Load proposal comments (paginated; never emit `author_address`; auto-scrub legacy items in-place)
     let cmts_pk = format!("COMMENTS#{scope}#{proposal_id}");
-    let cmts_req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: cmts_pk.clone(),
-        sk_prefix: Some("C#".to_string()),
-        limit: Some(500),
-        consistent_read: true,
-    };
     let mut comments = Vec::new();
-    if let Ok(cres) = db::query(&cmts_req) {
-        for item in cres.items {
+    if let Ok(items) = query_all_pages(&cmts_pk, Some("C#"), true, 10_000) {
+        for item in items {
             if let Ok(mut v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 let cid = v
                     .get("id")
@@ -1545,19 +1858,13 @@ pub fn handle_summary(
         if pid == 0 {
             continue;
         }
-        let cmts_req = db::QueryRequest {
-            table: TABLE_COMMENTS.to_string(),
-            pk: format!("COMMENTS#{scope}#{pid}"),
-            sk_prefix: Some("C#".to_string()),
-            limit: Some(500),
-            consistent_read: false,
-        };
-        let comment_count = db::query(&cmts_req)
-            .map(|r| {
+        let cmts_pk = format!("COMMENTS#{scope}#{pid}");
+        let comment_count = query_all_pages(&cmts_pk, Some("C#"), false, 10_000)
+            .map(|items| {
                 if muted_authors.is_empty() {
-                    r.items.len() as u64
+                    items.len() as u64
                 } else {
-                    r.items
+                    items
                         .iter()
                         .filter(|item| {
                             serde_json::from_str::<Value>(&item.attributes_json)
@@ -1586,16 +1893,24 @@ pub fn handle_summary(
     (200, json!({ "chain_id": chain_id, "proposals": Value::Object(out) }))
 }
 
-/// `POST /api/comments` (Bearer `gc_...` required)
+/// `POST /api/comments` (Bearer `gc_...` or HttpOnly cookie with `comments:write` required)
 pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some((author_id, default_handle)) = resolve_session_info(auth_header) else {
+    let Some(ctx) = resolve_session_context(auth_header) else {
         return (
             401,
             json!({ "error": "sign in with your Honeypot wallet to post a comment" }),
         );
     };
-    if let Err(e) = check_rate_limit(&author_id, "cmt", COMMENTS_PER_WINDOW) {
-        return (429, json!({ "error": e }));
+    if !ctx.has_scope(SCOPE_COMMENTS_WRITE) {
+        return (
+            403,
+            json!({ "error": "session token lacks `comments:write` scope" }),
+        );
+    }
+    let author_id = ctx.author_id;
+    let default_handle = ctx.default_handle;
+    if let Err((code, msg)) = check_rate_limit(&author_id, "cmt", COMMENTS_PER_WINDOW) {
+        return (code, json!({ "error": msg }));
     }
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
@@ -1652,24 +1967,35 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         if !validate_comment_id(raw_pid) {
             return (400, json!({ "error": "invalid parent_id" }));
         }
-        let lookup = db::QueryRequest {
-            table: TABLE_COMMENTS.to_string(),
-            pk: format!("COMMENTS#{scope}#{proposal_id}"),
-            sk_prefix: Some("C#".to_string()),
-            limit: Some(500),
-            consistent_read: true,
+        // `[DAO-011]` Check O(1) direct COMMENT_BY_ID# index first, falling back to paginated scan.
+        let by_id_key = db::KeyValue {
+            pk: format!("COMMENT_BY_ID#{scope}#{proposal_id}#{raw_pid}"),
+            sk: None,
         };
-        if let Ok(res) = db::query(&lookup) {
-            for item in res.items {
-                if let Ok(pv) = serde_json::from_str::<Value>(&item.attributes_json) {
-                    if pv.get("id").and_then(|x| x.as_str()) == Some(raw_pid) {
-                        let root_parent = pv
-                            .get("parent_id")
-                            .and_then(|x| x.as_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(raw_pid);
-                        parent_id = Some(root_parent.to_string());
-                        break;
+        if let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &by_id_key, true) {
+            if let Ok(pv) = serde_json::from_str::<Value>(&item.attributes_json) {
+                let root_parent = pv
+                    .get("parent_id")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_pid);
+                parent_id = Some(root_parent.to_string());
+            }
+        }
+        if parent_id.is_none() {
+            let cmts_pk = format!("COMMENTS#{scope}#{proposal_id}");
+            if let Ok(items) = query_all_pages(&cmts_pk, Some("C#"), true, 10_000) {
+                for item in items {
+                    if let Ok(pv) = serde_json::from_str::<Value>(&item.attributes_json) {
+                        if pv.get("id").and_then(|x| x.as_str()) == Some(raw_pid) {
+                            let root_parent = pv
+                                .get("parent_id")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(raw_pid);
+                            parent_id = Some(root_parent.to_string());
+                            break;
+                        }
                     }
                 }
             }
@@ -1700,13 +2026,28 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         "body": raw_body,
         "created_at_ms": ts,
     });
+    let mut index_obj = stored_obj.clone();
+    index_obj["comment_sk"] = json!(sk);
 
-    let item = db::Item {
-        pk: format!("COMMENTS#{scope}#{proposal_id}"),
-        sk: Some(sk),
-        attributes_json: stored_obj.to_string(),
-    };
-    if db::put_item(TABLE_COMMENTS, &item).is_err() {
+    let ops = vec![
+        db::TransactItem {
+            table: TABLE_COMMENTS.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: format!("COMMENTS#{scope}#{proposal_id}"),
+                sk: Some(sk),
+                attributes_json: stored_obj.to_string(),
+            }),
+        },
+        db::TransactItem {
+            table: TABLE_COMMENTS.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: format!("COMMENT_BY_ID#{scope}#{proposal_id}#{comment_id}"),
+                sk: None,
+                attributes_json: index_obj.to_string(),
+            }),
+        },
+    ];
+    if db::transact_write(&ops).is_err() {
         return (500, json!({ "error": "failed to store comment" }));
     }
     record_user_activity(chain_id, &author_id, proposal_id);
@@ -1730,11 +2071,18 @@ pub fn handle_create_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     )
 }
 
-/// `POST /api/comments/delete` (Bearer `gc_...` required, author-only)
+/// `POST /api/comments/delete` (Bearer `gc_...` or HttpOnly cookie with `comments:write`, author-only)
 pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some(author_id) = resolve_session_author_id(auth_header) else {
+    let Some(ctx) = resolve_session_context(auth_header) else {
         return (401, json!({ "error": "sign in required" }));
     };
+    if !ctx.has_scope(SCOPE_COMMENTS_WRITE) {
+        return (
+            403,
+            json!({ "error": "session token lacks `comments:write` scope" }),
+        );
+    }
+    let author_id = ctx.author_id;
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
     };
@@ -1754,46 +2102,73 @@ pub fn handle_delete_comment(body: &[u8], auth_header: Option<&str>) -> (u16, Va
     let scope = db_scope(chain_id);
     let pepper = get_or_init_pepper().ok();
     let pk = format!("COMMENTS#{scope}#{proposal_id}");
-    let req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: pk.clone(),
-        sk_prefix: Some("C#".to_string()),
-        limit: Some(500),
-        consistent_read: true,
-    };
-    let Ok(res) = db::query(&req) else {
-        return (500, json!({ "error": "storage query failed" }));
+    let by_id_key = db::KeyValue {
+        pk: format!("COMMENT_BY_ID#{scope}#{proposal_id}#{comment_id}"),
+        sk: None,
     };
     let mut target_sk: Option<String> = None;
-    for item in res.items {
-        if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
-            if v.get("id").and_then(|x| x.as_str()) == Some(comment_id) {
-                let item_aid = resolve_item_author_id(&v, pepper.as_ref());
-                if item_aid.as_deref() != Some(author_id.as_str()) {
-                    return (403, json!({ "error": "you can only delete your own comments" }));
+    if let Ok(Some(idx_item)) = db::get_item(TABLE_COMMENTS, &by_id_key, true) {
+        if let Ok(v) = serde_json::from_str::<Value>(&idx_item.attributes_json) {
+            let item_aid = resolve_item_author_id(&v, pepper.as_ref());
+            if item_aid.as_deref() != Some(author_id.as_str()) {
+                return (403, json!({ "error": "you can only delete your own comments" }));
+            }
+            target_sk = v
+                .get("comment_sk")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+        }
+    }
+    if target_sk.is_none() {
+        let Ok(items) = query_all_pages(&pk, Some("C#"), true, 10_000) else {
+            return (500, json!({ "error": "storage query failed" }));
+        };
+        for item in items {
+            if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                if v.get("id").and_then(|x| x.as_str()) == Some(comment_id) {
+                    let item_aid = resolve_item_author_id(&v, pepper.as_ref());
+                    if item_aid.as_deref() != Some(author_id.as_str()) {
+                        return (403, json!({ "error": "you can only delete your own comments" }));
+                    }
+                    target_sk = item.sk;
+                    break;
                 }
-                target_sk = item.sk;
-                break;
             }
         }
     }
     let Some(sk) = target_sk else {
         return (404, json!({ "error": "comment not found" }));
     };
-    let del_key = db::KeyValue { pk, sk: Some(sk) };
-    if db::delete_item(TABLE_COMMENTS, &del_key).is_err() {
+    let ops = vec![
+        db::TransactItem {
+            table: TABLE_COMMENTS.to_string(),
+            op: db::WriteOp::Delete(db::KeyValue { pk, sk: Some(sk) }),
+        },
+        db::TransactItem {
+            table: TABLE_COMMENTS.to_string(),
+            op: db::WriteOp::Delete(by_id_key),
+        },
+    ];
+    if db::transact_write(&ops).is_err() {
         return (500, json!({ "error": "failed to delete comment" }));
     }
     (200, json!({ "ok": true, "deleted_id": comment_id }))
 }
 
-/// `POST /api/comments/like` (Bearer `gc_...` required) -> toggles heart/like on a comment
+/// `POST /api/comments/like` (Bearer `gc_...` or HttpOnly cookie with `reactions:write`)
 pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some(author_id) = resolve_session_author_id(auth_header) else {
+    let Some(ctx) = resolve_session_context(auth_header) else {
         return (401, json!({ "error": "sign in with your Honeypot wallet to like comments" }));
     };
-    if let Err(e) = check_rate_limit(&author_id, "act", ACTIONS_PER_WINDOW) {
-        return (429, json!({ "error": e }));
+    if !ctx.has_scope(SCOPE_REACTIONS_WRITE) {
+        return (
+            403,
+            json!({ "error": "session token lacks `reactions:write` scope" }),
+        );
+    }
+    let author_id = ctx.author_id;
+    if let Err((code, msg)) = check_rate_limit(&author_id, "act", ACTIONS_PER_WINDOW) {
+        return (code, json!({ "error": msg }));
     }
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
@@ -1884,17 +2259,11 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
     };
 
     let pepper = get_or_init_pepper().ok();
-    let count_req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk,
-        sk_prefix: Some(format!("L#{comment_id}#")),
-        limit: Some(2000),
-        consistent_read: true,
-    };
-    let like_count = db::query(&count_req)
-        .map(|r| {
+    let like_prefix = format!("L#{comment_id}#");
+    let like_count = query_all_pages(&pk, Some(&like_prefix), true, 25_000)
+        .map(|items| {
             let mut uniq: HashSet<String> = HashSet::new();
-            for item in r.items {
+            for item in items {
                 if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                     if let Some(aid) = resolve_item_author_id(&v, pepper.as_ref()) {
                         uniq.insert(aid);
@@ -1915,16 +2284,23 @@ pub fn handle_toggle_comment_like(body: &[u8], auth_header: Option<&str>) -> (u1
     )
 }
 
-/// `POST /api/proposals/react` (Bearer `gc_...` required) -> open thumbs up (+1) / down (-1) / clear (0)
+/// `POST /api/proposals/react` (Bearer `gc_...` or HttpOnly cookie with `reactions:write`)
 pub fn handle_proposal_react(body: &[u8], auth_header: Option<&str>) -> (u16, Value) {
-    let Some(author_id) = resolve_session_author_id(auth_header) else {
+    let Some(ctx) = resolve_session_context(auth_header) else {
         return (
             401,
             json!({ "error": "sign in with your Honeypot wallet to like or dislike proposals" }),
         );
     };
-    if let Err(e) = check_rate_limit(&author_id, "act", ACTIONS_PER_WINDOW) {
-        return (429, json!({ "error": e }));
+    if !ctx.has_scope(SCOPE_REACTIONS_WRITE) {
+        return (
+            403,
+            json!({ "error": "session token lacks `reactions:write` scope" }),
+        );
+    }
+    let author_id = ctx.author_id;
+    if let Err((code, msg)) = check_rate_limit(&author_id, "act", ACTIONS_PER_WINDOW) {
+        return (code, json!({ "error": msg }));
     }
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid JSON body" }));
@@ -2039,18 +2415,11 @@ fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, 
     let pepper = get_or_init_pepper().ok();
     let mut proposal_ids: BTreeSet<u64> = BTreeSet::new();
 
-    // 1. Collect proposals from per-user activity index
+    // 1. Collect proposals from per-user activity index (paginated)
     let act_pk = format!("USER_ACTIVITY#{scope}#{target_author_id}");
-    let act_req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: act_pk.clone(),
-        sk_prefix: Some("P#".to_string()),
-        limit: Some(1000),
-        consistent_read: true,
-    };
     let mut act_sks: Vec<String> = Vec::new();
-    if let Ok(res) = db::query(&act_req) {
-        for item in res.items {
+    if let Ok(items) = query_all_pages(&act_pk, Some("P#"), true, 10_000) {
+        for item in items {
             if let Some(sk) = item.sk {
                 act_sks.push(sk);
             }
@@ -2075,18 +2444,11 @@ fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, 
     let mut purged_reactions: u64 = 0;
 
     for pid in proposal_ids {
-        // A. Delete all comments authored by target_author_id on this proposal
+        // A. Delete all comments authored by target_author_id on this proposal (paginated)
         let cmts_pk = format!("COMMENTS#{scope}#{pid}");
-        let cmts_req = db::QueryRequest {
-            table: TABLE_COMMENTS.to_string(),
-            pk: cmts_pk.clone(),
-            sk_prefix: Some("C#".to_string()),
-            limit: Some(500),
-            consistent_read: true,
-        };
         let mut deleted_comment_ids: HashSet<String> = HashSet::new();
-        if let Ok(res) = db::query(&cmts_req) {
-            for item in res.items {
+        if let Ok(items) = query_all_pages(&cmts_pk, Some("C#"), true, 10_000) {
+            for item in items {
                 if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                     let aid = resolve_item_author_id(&v, pepper.as_ref());
                     if aid.as_deref() == Some(target_author_id) {
@@ -2102,6 +2464,13 @@ fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, 
                             {
                                 purged_comments += 1;
                                 if let Some(cid) = v.get("id").and_then(|x| x.as_str()) {
+                                    let _ = db::delete_item(
+                                        TABLE_COMMENTS,
+                                        &db::KeyValue {
+                                            pk: format!("COMMENT_BY_ID#{scope}#{pid}#{cid}"),
+                                            sk: None,
+                                        },
+                                    );
                                     deleted_comment_ids.insert(cid.to_string());
                                 }
                             }
@@ -2113,15 +2482,8 @@ fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, 
 
         // B. Delete all comment likes cast by target_author_id (and orphan likes on deleted comments)
         let likes_pk = format!("LIKES#{scope}#{pid}");
-        let likes_req = db::QueryRequest {
-            table: TABLE_COMMENTS.to_string(),
-            pk: likes_pk.clone(),
-            sk_prefix: Some("L#".to_string()),
-            limit: Some(2000),
-            consistent_read: true,
-        };
-        if let Ok(res) = db::query(&likes_req) {
-            for item in res.items {
+        if let Ok(items) = query_all_pages(&likes_pk, Some("L#"), true, 25_000) {
+            for item in items {
                 if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                     let aid = resolve_item_author_id(&v, pepper.as_ref());
                     let cid = v.get("comment_id").and_then(|x| x.as_str()).unwrap_or("");
@@ -2149,15 +2511,8 @@ fn purge_all_user_activity(chain_id: u64, target_author_id: &str) -> (u64, u64, 
 
         // C. Delete any proposal thumbs up / down reaction cast by target_author_id
         let react_pk = format!("REACTIONS#{scope}#{pid}");
-        let react_req = db::QueryRequest {
-            table: TABLE_COMMENTS.to_string(),
-            pk: react_pk.clone(),
-            sk_prefix: Some("R#".to_string()),
-            limit: Some(1000),
-            consistent_read: true,
-        };
-        if let Ok(res) = db::query(&react_req) {
-            for item in res.items {
+        if let Ok(items) = query_all_pages(&react_pk, Some("R#"), true, 20_000) {
+            for item in items {
                 if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                     let aid = resolve_item_author_id(&v, pepper.as_ref());
                     if aid.as_deref() == Some(target_author_id) {
@@ -2204,6 +2559,12 @@ fn require_bootstrap_authority(
             json!({ "error": "sign in with your Bootstrap Grant Authority Honeypot wallet" }),
         ));
     };
+    if !ctx.has_scope(SCOPE_MODERATION_WRITE) {
+        return Err((
+            403,
+            json!({ "error": "session token lacks `moderation:write` scope (re-authorize with explicit moderation scope opt-in)" }),
+        ));
+    }
     if !ctx.is_bootstrap_authority_on(chain_id) {
         return Err((
             403,
@@ -2224,6 +2585,12 @@ fn require_moderator_or_authority(
             json!({ "error": "sign in with your Honeypot wallet to moderate" }),
         ));
     };
+    if !ctx.has_scope(SCOPE_MODERATION_WRITE) {
+        return Err((
+            403,
+            json!({ "error": "session token lacks `moderation:write` scope (re-authorize with explicit moderation scope opt-in)" }),
+        ));
+    }
     if !ctx.is_moderator_on(chain_id) {
         return Err((
             403,
@@ -2256,15 +2623,20 @@ fn resolve_target_author_id(val: &Value, chain_id: u64) -> Result<String, (u16, 
     ) {
         let scope = db_scope(chain_id);
         let pepper = get_or_init_pepper().ok();
-        let req = db::QueryRequest {
-            table: TABLE_COMMENTS.to_string(),
-            pk: format!("COMMENTS#{scope}#{pid}"),
-            sk_prefix: Some("C#".to_string()),
-            limit: Some(500),
-            consistent_read: true,
+        let by_id_key = db::KeyValue {
+            pk: format!("COMMENT_BY_ID#{scope}#{pid}#{cid}"),
+            sk: None,
         };
-        if let Ok(res) = db::query(&req) {
-            for item in res.items {
+        if let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &by_id_key, true) {
+            if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                if let Some(aid) = resolve_item_author_id(&v, pepper.as_ref()) {
+                    return Ok(aid);
+                }
+            }
+        }
+        let cmts_pk = format!("COMMENTS#{scope}#{pid}");
+        if let Ok(items) = query_all_pages(&cmts_pk, Some("C#"), true, 10_000) {
+            for item in items {
                 if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                     if v.get("id").and_then(|x| x.as_str()) == Some(cid) {
                         if let Some(aid) = resolve_item_author_id(&v, pepper.as_ref()) {
@@ -2362,39 +2734,71 @@ pub fn handle_mod_block_user(body: &[u8], auth_header: Option<&str>) -> (u16, Va
         return (500, json!({ "error": "failed to store user block record" }));
     }
 
-    // Auto-mark any open reports targeting this blocked user as `actioned` & clear temp mutes
-    let rep_pk = format!("REPORTS#{scope}");
-    let rep_req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: rep_pk.clone(),
-        sk_prefix: Some("REP#".to_string()),
-        limit: Some(500),
-        consistent_read: true,
-    };
-    if let Ok(rres) = db::query(&rep_req) {
-        for ritem in rres.items {
-            if let Ok(mut rv) = serde_json::from_str::<Value>(&ritem.attributes_json) {
-                if rv.get("status").and_then(|x| x.as_str()) == Some("open")
-                    && rv.get("target_author_id").and_then(|x| x.as_str())
-                        == Some(target_author_id.as_str())
-                {
-                    if let Some(rid) = rv.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()) {
-                        clear_reporter_mute(chain_id, &rv, &rid);
-                    }
-                    if let Some(obj) = rv.as_object_mut() {
-                        obj.insert("status".to_string(), json!("actioned"));
-                        obj.insert("resolved_by".to_string(), json!(ctx.author_id));
-                        obj.insert("resolved_at_ms".to_string(), json!(blocked_at_ms));
-                    }
-                    if let Some(sk) = ritem.sk {
-                        let _ = db::put_item(
-                            TABLE_COMMENTS,
-                            &db::Item {
-                                pk: rep_pk.clone(),
-                                sk: Some(sk),
-                                attributes_json: rv.to_string(),
-                            },
-                        );
+    // `[DAO-011]` Auto-mark any open reports targeting this blocked user as `actioned`,
+    // atomically moving them from REPORTS_OPEN# to REPORTS_CLOSED# & clearing temp mutes.
+    let open_pk = format!("REPORTS_OPEN#{scope}");
+    let closed_pk = format!("REPORTS_CLOSED#{scope}");
+    let legacy_pk = format!("REPORTS#{scope}");
+    for (src_pk, is_new_partition) in [(open_pk.clone(), true), (legacy_pk.clone(), false)] {
+        if let Ok(items) = query_all_pages(&src_pk, Some("REP#"), true, 10_000) {
+            for ritem in items {
+                if let Ok(mut rv) = serde_json::from_str::<Value>(&ritem.attributes_json) {
+                    if rv.get("status").and_then(|x| x.as_str()) == Some("open")
+                        && rv.get("target_author_id").and_then(|x| x.as_str())
+                            == Some(target_author_id.as_str())
+                    {
+                        let rid_opt = rv.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        if let Some(ref rid) = rid_opt {
+                            clear_reporter_mute(chain_id, &rv, rid);
+                        }
+                        if let Some(obj) = rv.as_object_mut() {
+                            obj.insert("status".to_string(), json!("actioned"));
+                            obj.insert("resolved_by".to_string(), json!(ctx.author_id));
+                            obj.insert("resolved_at_ms".to_string(), json!(blocked_at_ms));
+                        }
+                        if let Some(sk) = ritem.sk {
+                            if is_new_partition {
+                                let mut ops = vec![
+                                    db::TransactItem {
+                                        table: TABLE_COMMENTS.to_string(),
+                                        op: db::WriteOp::Delete(db::KeyValue {
+                                            pk: open_pk.clone(),
+                                            sk: Some(sk.clone()),
+                                        }),
+                                    },
+                                    db::TransactItem {
+                                        table: TABLE_COMMENTS.to_string(),
+                                        op: db::WriteOp::Put(db::Item {
+                                            pk: closed_pk.clone(),
+                                            sk: Some(sk.clone()),
+                                            attributes_json: rv.to_string(),
+                                        }),
+                                    },
+                                ];
+                                if let Some(ref rid) = rid_opt {
+                                    let mut idx = rv.clone();
+                                    idx["report_sk"] = json!(sk);
+                                    ops.push(db::TransactItem {
+                                        table: TABLE_COMMENTS.to_string(),
+                                        op: db::WriteOp::Put(db::Item {
+                                            pk: format!("REPORT_BY_ID#{scope}#{rid}"),
+                                            sk: None,
+                                            attributes_json: idx.to_string(),
+                                        }),
+                                    });
+                                }
+                                let _ = db::transact_write(&ops);
+                            } else {
+                                let _ = db::put_item(
+                                    TABLE_COMMENTS,
+                                    &db::Item {
+                                        pk: legacy_pk.clone(),
+                                        sk: Some(sk),
+                                        attributes_json: rv.to_string(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2481,16 +2885,10 @@ pub fn handle_mod_list_blocked(chain_id: u64, auth_header: Option<&str>) -> (u16
         return e;
     }
     let scope = db_scope(chain_id);
-    let req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: format!("BLOCKED#{scope}"),
-        sk_prefix: Some("U#".to_string()),
-        limit: Some(500),
-        consistent_read: true,
-    };
+    let pk = format!("BLOCKED#{scope}");
     let mut users = Vec::new();
-    if let Ok(res) = db::query(&req) {
-        for item in res.items {
+    if let Ok(items) = query_all_pages(&pk, Some("U#"), true, 10_000) {
+        for item in items {
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 users.push(v);
             }
@@ -2627,16 +3025,10 @@ pub fn handle_mod_list_moderators(chain_id: u64, auth_header: Option<&str>) -> (
         return e;
     }
     let scope = db_scope(chain_id);
-    let req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: format!("MODERATORS#{scope}"),
-        sk_prefix: Some("U#".to_string()),
-        limit: Some(200),
-        consistent_read: true,
-    };
+    let pk = format!("MODERATORS#{scope}");
     let mut mods = Vec::new();
-    if let Ok(res) = db::query(&req) {
-        for item in res.items {
+    if let Ok(items) = query_all_pages(&pk, Some("U#"), true, 2000) {
+        for item in items {
             if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
                 mods.push(v);
             }
@@ -2671,17 +3063,26 @@ pub fn handle_submit_report(
 ) -> (u16, Value) {
     let signed_in_id = resolve_session_author_id(auth_header);
     // Always rate-limit anonymous callers by IP hash (never trust client-supplied header for rate limiting)
-    let rate_key = signed_in_id
-        .clone()
-        .unwrap_or_else(|| anonymous_reporter_id(client_ip));
-    if let Err(e) = check_rate_limit(&rate_key, "rpt", REPORTS_PER_WINDOW) {
-        return (429, json!({ "error": e }));
+    let ip_anon_id = match anonymous_reporter_id(client_ip) {
+        Ok(id) => id,
+        Err(e) => return (503, json!({ "error": e })),
+    };
+    let rate_key = signed_in_id.clone().unwrap_or_else(|| ip_anon_id.clone());
+    if let Err((code, msg)) = check_rate_limit(&rate_key, "rpt", REPORTS_PER_WINDOW) {
+        return (code, json!({ "error": msg }));
     }
     // For personal temporary hiding, prefer signed-in `usr_...`, then anonymous browser ID, then IP hash
+    let browser_id = match reporter_hint {
+        Some(h) => match anonymous_browser_reporter_id(h) {
+            Ok(opt) => opt,
+            Err(e) => return (503, json!({ "error": e })),
+        },
+        None => None,
+    };
     let reporter_mute_key = signed_in_id
         .clone()
-        .or_else(|| reporter_hint.and_then(anonymous_browser_reporter_id))
-        .unwrap_or_else(|| anonymous_reporter_id(client_ip));
+        .or(browser_id)
+        .unwrap_or(ip_anon_id);
     let reporter_id = reporter_mute_key.clone();
 
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
@@ -2714,28 +3115,40 @@ pub fn handle_submit_report(
                 return (400, json!({ "error": "invalid comment_id" }));
             }
             let pepper = get_or_init_pepper().ok();
-            let req = db::QueryRequest {
-                table: TABLE_COMMENTS.to_string(),
-                pk: format!("COMMENTS#{scope}#{proposal_id}"),
-                sk_prefix: Some("C#".to_string()),
-                limit: Some(500),
-                consistent_read: true,
-            };
             let mut found_author: Option<String> = None;
             let mut found_excerpt = String::new();
-            if let Ok(res) = db::query(&req) {
-                for item in res.items {
-                    if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
-                        if v.get("id").and_then(|x| x.as_str()) == Some(cid) {
-                            found_author = resolve_item_author_id(&v, pepper.as_ref());
-                            found_excerpt = v
-                                .get("body")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .chars()
-                                .take(160)
-                                .collect();
-                            break;
+            let by_id_key = db::KeyValue {
+                pk: format!("COMMENT_BY_ID#{scope}#{proposal_id}#{cid}"),
+                sk: None,
+            };
+            if let Ok(Some(item)) = db::get_item(TABLE_COMMENTS, &by_id_key, true) {
+                if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    found_author = resolve_item_author_id(&v, pepper.as_ref());
+                    found_excerpt = v
+                        .get("body")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(160)
+                        .collect();
+                }
+            }
+            if found_author.is_none() {
+                let cmts_pk = format!("COMMENTS#{scope}#{proposal_id}");
+                if let Ok(items) = query_all_pages(&cmts_pk, Some("C#"), true, 10_000) {
+                    for item in items {
+                        if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                            if v.get("id").and_then(|x| x.as_str()) == Some(cid) {
+                                found_author = resolve_item_author_id(&v, pepper.as_ref());
+                                found_excerpt = v
+                                    .get("body")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(160)
+                                    .collect();
+                                break;
+                            }
                         }
                     }
                 }
@@ -2798,12 +3211,30 @@ pub fn handle_submit_report(
         "created_at_ms": ts,
     });
 
-    let item = db::Item {
-        pk: format!("REPORTS#{scope}"),
-        sk: Some(sk),
-        attributes_json: report_obj.to_string(),
-    };
-    if db::put_item(TABLE_COMMENTS, &item).is_err() {
+    let mut index_obj = report_obj.clone();
+    index_obj["report_sk"] = json!(sk);
+
+    // `[DAO-011]` Write into dedicated `REPORTS_OPEN#{scope}` partition + O(1) `REPORT_BY_ID#` index
+    // atomically so historical resolved reports can never starve the open moderation queue.
+    let ops = vec![
+        db::TransactItem {
+            table: TABLE_COMMENTS.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: format!("REPORTS_OPEN#{scope}"),
+                sk: Some(sk),
+                attributes_json: report_obj.to_string(),
+            }),
+        },
+        db::TransactItem {
+            table: TABLE_COMMENTS.to_string(),
+            op: db::WriteOp::Put(db::Item {
+                pk: format!("REPORT_BY_ID#{scope}#{report_id}"),
+                sk: None,
+                attributes_json: index_obj.to_string(),
+            }),
+        },
+    ];
+    if db::transact_write(&ops).is_err() {
         return (500, json!({ "error": "failed to store report" }));
     }
     // Temporarily hide all comments by the reported author from this reporter's view until actioned
@@ -2868,19 +3299,45 @@ pub fn handle_mod_list_reports(
         _ => return (400, json!({ "error": "status must be open, dismissed, actioned, or all" })),
     };
     let scope = db_scope(chain_id);
-    let req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: format!("REPORTS#{scope}"),
-        sk_prefix: Some("REP#".to_string()),
-        limit: Some(500),
-        consistent_read: true,
-    };
+    // `[DAO-011]` Read dedicated open/closed partitions (paginated), merging any legacy `REPORTS#` items
+    // without duplicates so historical closed reports can NEVER push open reports off the queue.
+    let mut partitions: Vec<String> = Vec::new();
+    match filter {
+        "open" => {
+            partitions.push(format!("REPORTS_OPEN#{scope}"));
+            partitions.push(format!("REPORTS#{scope}"));
+        }
+        "dismissed" | "actioned" => {
+            partitions.push(format!("REPORTS_CLOSED#{scope}"));
+            partitions.push(format!("REPORTS#{scope}"));
+        }
+        _ => {
+            partitions.push(format!("REPORTS_OPEN#{scope}"));
+            partitions.push(format!("REPORTS_CLOSED#{scope}"));
+            partitions.push(format!("REPORTS#{scope}"));
+        }
+    }
+    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut reports = Vec::new();
-    if let Ok(res) = db::query(&req) {
-        for item in res.items {
-            if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
-                let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("open");
-                if filter == "all" || st == filter {
+    for pk in partitions {
+        if let Ok(items) = query_all_pages(&pk, Some("REP#"), true, 10_000) {
+            for item in items {
+                if let Ok(mut v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("open");
+                    if filter != "all" && st != filter {
+                        continue;
+                    }
+                    let rid = v
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if rid.is_empty() || !seen_ids.insert(rid) {
+                        continue;
+                    }
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("report_sk");
+                    }
                     reports.push(v);
                 }
             }
@@ -2948,199 +3405,360 @@ pub fn handle_mod_resolve_report(body: &[u8], auth_header: Option<&str>) -> (u16
     };
 
     let scope = db_scope(chain_id);
-    let pk = format!("REPORTS#{scope}");
-    let req = db::QueryRequest {
-        table: TABLE_COMMENTS.to_string(),
-        pk: pk.clone(),
-        sk_prefix: Some("REP#".to_string()),
-        limit: Some(500),
-        consistent_read: true,
+    let open_pk = format!("REPORTS_OPEN#{scope}");
+    let closed_pk = format!("REPORTS_CLOSED#{scope}");
+    let legacy_pk = format!("REPORTS#{scope}");
+    let by_id_pk = format!("REPORT_BY_ID#{scope}#{report_id}");
+
+    // `[DAO-011]` O(1) direct lookup via REPORT_BY_ID#, with graceful fallback for legacy reports.
+    let mut found: Option<(Value, String, bool)> = None;
+    if let Ok(Some(idx_item)) = db::get_item(
+        TABLE_COMMENTS,
+        &db::KeyValue {
+            pk: by_id_pk.clone(),
+            sk: None,
+        },
+        true,
+    ) {
+        if let Ok(mut v) = serde_json::from_str::<Value>(&idx_item.attributes_json) {
+            if let Some(sk) = v
+                .get("report_sk")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+            {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("report_sk");
+                }
+                found = Some((v, sk, true));
+            }
+        }
+    }
+    if found.is_none() {
+        if let Ok(items) = query_all_pages(&legacy_pk, Some("REP#"), true, 10_000) {
+            for item in items {
+                if let Ok(v) = serde_json::from_str::<Value>(&item.attributes_json) {
+                    if v.get("id").and_then(|x| x.as_str()) == Some(report_id) {
+                        if let Some(sk) = item.sk {
+                            found = Some((v, sk, false));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((mut v, sk, is_partitioned)) = found else {
+        return (404, json!({ "error": "report not found" }));
     };
-    let Ok(res) = db::query(&req) else {
-        return (500, json!({ "error": "failed to query reports" }));
-    };
-    for item in res.items {
-        if let Ok(mut v) = serde_json::from_str::<Value>(&item.attributes_json) {
-            if v.get("id").and_then(|x| x.as_str()) == Some(report_id) {
-                let mut action_result = json!(null);
-                if action == "delete_comment" {
-                    let pid = v.get("proposal_id").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let Some(cid) = v.get("comment_id").and_then(|x| x.as_str()) else {
-                        return (400, json!({ "error": "delete_comment only applies to comment reports" }));
-                    };
-                    let target_aid = v
-                        .get("target_author_id")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("");
-                    if !target_aid.is_empty() && !ctx.is_bootstrap_authority_on(chain_id) {
-                        if is_bootstrap_authority_author_id(chain_id, target_aid) {
+
+    let mut action_result = json!(null);
+    if action == "delete_comment" {
+        let pid = v.get("proposal_id").and_then(|x| x.as_u64()).unwrap_or(0);
+        let Some(cid) = v.get("comment_id").and_then(|x| x.as_str()) else {
+            return (400, json!({ "error": "delete_comment only applies to comment reports" }));
+        };
+        let target_aid = v
+            .get("target_author_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if !target_aid.is_empty() && !ctx.is_bootstrap_authority_on(chain_id) {
+            if is_bootstrap_authority_author_id(chain_id, target_aid) {
+                return (
+                    403,
+                    json!({ "error": "moderators cannot delete comments by the Bootstrap Grant Authority" }),
+                );
+            }
+            if is_appointed_moderator(chain_id, target_aid) && target_aid != ctx.author_id {
+                return (
+                    403,
+                    json!({ "error": "moderators cannot delete comments by other moderators" }),
+                );
+            }
+        }
+        let pepper = get_or_init_pepper().ok();
+        let cmts_pk = format!("COMMENTS#{scope}#{pid}");
+        let mut deleted = false;
+        let c_by_id = db::KeyValue {
+            pk: format!("COMMENT_BY_ID#{scope}#{pid}#{cid}"),
+            sk: None,
+        };
+        let mut target_csk: Option<String> = None;
+        if let Ok(Some(idx_item)) = db::get_item(TABLE_COMMENTS, &c_by_id, true) {
+            if let Ok(cv) = serde_json::from_str::<Value>(&idx_item.attributes_json) {
+                if let Some(caid) = resolve_item_author_id(&cv, pepper.as_ref()) {
+                    if !ctx.is_bootstrap_authority_on(chain_id) {
+                        if is_bootstrap_authority_author_id(chain_id, &caid) {
                             return (
                                 403,
                                 json!({ "error": "moderators cannot delete comments by the Bootstrap Grant Authority" }),
                             );
                         }
-                        if is_appointed_moderator(chain_id, target_aid) && target_aid != ctx.author_id {
+                        if is_appointed_moderator(chain_id, &caid) && caid != ctx.author_id {
                             return (
                                 403,
                                 json!({ "error": "moderators cannot delete comments by other moderators" }),
                             );
                         }
                     }
-                    let pepper = get_or_init_pepper().ok();
-                    let cmts_pk = format!("COMMENTS#{scope}#{pid}");
-                    let cmts_req = db::QueryRequest {
-                        table: TABLE_COMMENTS.to_string(),
-                        pk: cmts_pk.clone(),
-                        sk_prefix: Some("C#".to_string()),
-                        limit: Some(500),
-                        consistent_read: true,
-                    };
-                    let mut deleted = false;
-                    if let Ok(cres) = db::query(&cmts_req) {
-                        for citem in cres.items {
-                            if let Ok(cv) = serde_json::from_str::<Value>(&citem.attributes_json) {
-                                if cv.get("id").and_then(|x| x.as_str()) == Some(cid) {
-                                    if let Some(caid) = resolve_item_author_id(&cv, pepper.as_ref()) {
-                                        if !ctx.is_bootstrap_authority_on(chain_id) {
-                                            if is_bootstrap_authority_author_id(chain_id, &caid) {
-                                                return (
-                                                    403,
-                                                    json!({ "error": "moderators cannot delete comments by the Bootstrap Grant Authority" }),
-                                                );
-                                            }
-                                            if is_appointed_moderator(chain_id, &caid)
-                                                && caid != ctx.author_id
-                                            {
-                                                return (
-                                                    403,
-                                                    json!({ "error": "moderators cannot delete comments by other moderators" }),
-                                                );
-                                            }
-                                        }
+                }
+                target_csk = cv
+                    .get("comment_sk")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+            }
+        }
+        if target_csk.is_none() {
+            if let Ok(items) = query_all_pages(&cmts_pk, Some("C#"), true, 10_000) {
+                for citem in items {
+                    if let Ok(cv) = serde_json::from_str::<Value>(&citem.attributes_json) {
+                        if cv.get("id").and_then(|x| x.as_str()) == Some(cid) {
+                            if let Some(caid) = resolve_item_author_id(&cv, pepper.as_ref()) {
+                                if !ctx.is_bootstrap_authority_on(chain_id) {
+                                    if is_bootstrap_authority_author_id(chain_id, &caid) {
+                                        return (
+                                            403,
+                                            json!({ "error": "moderators cannot delete comments by the Bootstrap Grant Authority" }),
+                                        );
                                     }
-                                    if let Some(csk) = citem.sk {
-                                        if db::delete_item(
-                                            TABLE_COMMENTS,
-                                            &db::KeyValue {
-                                                pk: cmts_pk.clone(),
-                                                sk: Some(csk),
-                                            },
-                                        )
-                                        .is_ok()
-                                        {
-                                            deleted = true;
-                                        }
+                                    if is_appointed_moderator(chain_id, &caid)
+                                        && caid != ctx.author_id
+                                    {
+                                        return (
+                                            403,
+                                            json!({ "error": "moderators cannot delete comments by other moderators" }),
+                                        );
                                     }
-                                    break;
                                 }
                             }
+                            target_csk = citem.sk;
+                            break;
                         }
                     }
-                    // Clean up likes on the deleted comment
-                    let likes_pk = format!("LIKES#{scope}#{pid}");
-                    let likes_req = db::QueryRequest {
-                        table: TABLE_COMMENTS.to_string(),
-                        pk: likes_pk.clone(),
-                        sk_prefix: Some(format!("L#{cid}#")),
-                        limit: Some(2000),
-                        consistent_read: true,
-                    };
-                    if let Ok(lres) = db::query(&likes_req) {
-                        for litem in lres.items {
-                            if let Some(lsk) = litem.sk {
-                                let _ = db::delete_item(
-                                    TABLE_COMMENTS,
-                                    &db::KeyValue {
-                                        pk: likes_pk.clone(),
-                                        sk: Some(lsk),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    action_result = json!({ "deleted_comment_id": cid, "deleted": deleted });
-                } else if action == "block_and_purge" {
-                    let Some(target_aid) = v
-                        .get("target_author_id")
-                        .and_then(|x| x.as_str())
-                        .filter(|s| validate_author_id(s))
-                    else {
-                        return (
-                            400,
-                            json!({ "error": "block_and_purge requires a comment report with a target_author_id" }),
-                        );
-                    };
-                    let reason_str = val
-                        .get("reason")
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.to_string())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            format!(
-                                "Reported as {}",
-                                v.get("category").and_then(|x| x.as_str()).unwrap_or("abuse")
-                            )
-                        });
-                    let block_body = serde_json::to_vec(&json!({
-                        "chain_id": chain_id,
-                        "author_id": target_aid,
-                        "reason": reason_str,
-                        "purge_existing": true,
-                    }))
-                    .unwrap_or_default();
-                    let (bst, bval) = handle_mod_block_user(&block_body, auth_header);
-                    if !(200..300).contains(&bst) {
-                        return (bst, bval);
-                    }
-                    return (
-                        200,
-                        json!({
-                            "ok": true,
-                            "report_id": report_id,
-                            "action": "block_and_purge",
-                            "status": "actioned",
-                            "block_result": bval,
-                        }),
-                    );
                 }
-
-                // Lift temporary per-reporter hide now that the report has been actioned/dismissed
-                clear_reporter_mute(chain_id, &v, report_id);
-
-                let next_status = if action == "dismiss" { "dismissed" } else { "actioned" };
-                let ts = now_ms();
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("status".to_string(), json!(next_status));
-                    obj.insert("resolution_action".to_string(), json!(action));
-                    obj.insert("resolved_by".to_string(), json!(ctx.author_id));
-                    obj.insert("resolved_at_ms".to_string(), json!(ts));
-                }
-                if let Some(sk) = item.sk {
-                    if db::put_item(
+            }
+        }
+        if let Some(csk) = target_csk {
+            let del_ops = vec![
+                db::TransactItem {
+                    table: TABLE_COMMENTS.to_string(),
+                    op: db::WriteOp::Delete(db::KeyValue {
+                        pk: cmts_pk.clone(),
+                        sk: Some(csk),
+                    }),
+                },
+                db::TransactItem {
+                    table: TABLE_COMMENTS.to_string(),
+                    op: db::WriteOp::Delete(c_by_id),
+                },
+            ];
+            if db::transact_write(&del_ops).is_ok() {
+                deleted = true;
+            }
+        }
+        // Clean up likes on the deleted comment (paginated)
+        let likes_pk = format!("LIKES#{scope}#{pid}");
+        let like_prefix = format!("L#{cid}#");
+        if let Ok(items) = query_all_pages(&likes_pk, Some(&like_prefix), true, 25_000) {
+            for litem in items {
+                if let Some(lsk) = litem.sk {
+                    let _ = db::delete_item(
                         TABLE_COMMENTS,
-                        &db::Item {
-                            pk,
-                            sk: Some(sk),
-                            attributes_json: v.to_string(),
+                        &db::KeyValue {
+                            pk: likes_pk.clone(),
+                            sk: Some(lsk),
                         },
-                    )
-                    .is_err()
-                    {
-                        return (500, json!({ "error": "failed to update report" }));
-                    }
-                    return (
-                        200,
-                        json!({
-                            "ok": true,
-                            "report_id": report_id,
-                            "action": action,
-                            "status": next_status,
-                            "action_result": action_result,
-                        }),
                     );
                 }
             }
         }
+        action_result = json!({ "deleted_comment_id": cid, "deleted": deleted });
+    } else if action == "block_and_purge" {
+        let Some(target_aid) = v
+            .get("target_author_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| validate_author_id(s))
+        else {
+            return (
+                400,
+                json!({ "error": "block_and_purge requires a comment report with a target_author_id" }),
+            );
+        };
+        let reason_str = val
+            .get("reason")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "Reported as {}",
+                    v.get("category").and_then(|x| x.as_str()).unwrap_or("abuse")
+                )
+            });
+        let block_body = serde_json::to_vec(&json!({
+            "chain_id": chain_id,
+            "author_id": target_aid,
+            "reason": reason_str,
+            "purge_existing": true,
+        }))
+        .unwrap_or_default();
+        let (bst, bval) = handle_mod_block_user(&block_body, auth_header);
+        if !(200..300).contains(&bst) {
+            return (bst, bval);
+        }
+        return (
+            200,
+            json!({
+                "ok": true,
+                "report_id": report_id,
+                "action": "block_and_purge",
+                "status": "actioned",
+                "block_result": bval,
+            }),
+        );
     }
-    (404, json!({ "error": "report not found" }))
+
+    // Lift temporary per-reporter hide now that the report has been actioned/dismissed
+    clear_reporter_mute(chain_id, &v, report_id);
+
+    let next_status = if action == "dismiss" { "dismissed" } else { "actioned" };
+    let ts = now_ms();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("status".to_string(), json!(next_status));
+        obj.insert("resolution_action".to_string(), json!(action));
+        obj.insert("resolved_by".to_string(), json!(ctx.author_id));
+        obj.insert("resolved_at_ms".to_string(), json!(ts));
+    }
+
+    if is_partitioned {
+        let mut idx_doc = v.clone();
+        idx_doc["report_sk"] = json!(sk);
+        let ops = vec![
+            db::TransactItem {
+                table: TABLE_COMMENTS.to_string(),
+                op: db::WriteOp::Delete(db::KeyValue {
+                    pk: open_pk,
+                    sk: Some(sk.clone()),
+                }),
+            },
+            db::TransactItem {
+                table: TABLE_COMMENTS.to_string(),
+                op: db::WriteOp::Put(db::Item {
+                    pk: closed_pk,
+                    sk: Some(sk),
+                    attributes_json: v.to_string(),
+                }),
+            },
+            db::TransactItem {
+                table: TABLE_COMMENTS.to_string(),
+                op: db::WriteOp::Put(db::Item {
+                    pk: by_id_pk,
+                    sk: None,
+                    attributes_json: idx_doc.to_string(),
+                }),
+            },
+        ];
+        if db::transact_write(&ops).is_err() {
+            return (500, json!({ "error": "failed to move resolved report" }));
+        }
+    } else if db::put_item(
+        TABLE_COMMENTS,
+        &db::Item {
+            pk: legacy_pk,
+            sk: Some(sk),
+            attributes_json: v.to_string(),
+        },
+    )
+    .is_err()
+    {
+        return (500, json!({ "error": "failed to update report" }));
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "report_id": report_id,
+            "action": action,
+            "status": next_status,
+            "action_result": action_result,
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dao007_mcp_scopes_default_to_least_privilege_without_moderation() {
+        let def = normalize_mcp_scopes(None).unwrap();
+        assert_eq!(def, vec!["comments:write", "reactions:write"]);
+        assert!(!def.iter().any(|s| s == "moderation:write"));
+
+        let empty = normalize_mcp_scopes(Some(&json!([]))).unwrap();
+        assert_eq!(empty, vec!["comments:write", "reactions:write"]);
+
+        let explicit = normalize_mcp_scopes(Some(&json!(["comments:write", "moderation:write"]))).unwrap();
+        assert_eq!(explicit, vec!["comments:write", "moderation:write"]);
+
+        assert!(normalize_mcp_scopes(Some(&json!(["admin:all"]))).is_err());
+        assert!(normalize_mcp_scopes(Some(&json!("comments:write"))).is_err());
+    }
+
+    #[test]
+    fn dao007_challenge_messages_are_distinct_and_flow_bound() {
+        let web_msg = format_challenge_message(
+            "web",
+            None,
+            None,
+            &["comments:write".into(), "reactions:write".into(), "moderation:write".into()],
+            "0123456789abcdef0123456789abcdef",
+            1700000000000,
+        );
+        let mcp_msg = format_challenge_message(
+            "mcp",
+            Some("gma_aabbccddeeff001122334455"),
+            Some("Claude Code"),
+            &["comments:write".into(), "reactions:write".into()],
+            "0123456789abcdef0123456789abcdef",
+            1700000000000,
+        );
+        assert!(web_msg.contains("Flow: web-signin"));
+        assert!(!web_msg.contains("Auth-ID:"));
+        assert!(mcp_msg.contains("Flow: mcp-agent-authorization"));
+        assert!(mcp_msg.contains("Auth-ID: gma_aabbccddeeff001122334455"));
+        assert!(mcp_msg.contains("Agent: Claude Code"));
+        assert!(mcp_msg.contains("Scopes: comments:write, reactions:write"));
+        assert!(!mcp_msg.contains("moderation:write"));
+    }
+
+    #[test]
+    fn dao007_session_context_enforces_moderation_scope_even_with_authority_tag() {
+        let mut tags = HashMap::new();
+        tags.insert("4314".to_string(), "aa".repeat(32));
+        let mcp_ctx = SessionContext {
+            author_id: "usr_0123456789abcdef".to_string(),
+            default_handle: "agent".to_string(),
+            authority_tags: tags,
+            scopes: vec!["comments:write".into(), "reactions:write".into()],
+            flow: "mcp".to_string(),
+        };
+        assert!(mcp_ctx.has_scope(SCOPE_COMMENTS_WRITE));
+        assert!(mcp_ctx.has_scope(SCOPE_REACTIONS_WRITE));
+        assert!(!mcp_ctx.has_scope(SCOPE_MODERATION_WRITE));
+        // Even if authority_tags were present, missing `moderation:write` MUST deny authority/mod!
+        assert!(!mcp_ctx.is_bootstrap_authority_on(4314));
+        assert!(!mcp_ctx.is_moderator_on(4314));
+    }
+
+    #[test]
+    fn dao015_parse_pepper_doc_rejects_corrupt_records_instead_of_overwriting() {
+        let valid_hex = "ab".repeat(32);
+        let valid_doc = json!({ "pepper_hex": valid_hex }).to_string();
+        assert_eq!(parse_pepper_doc(&valid_doc).unwrap(), [0xabu8; 32]);
+        assert!(parse_pepper_doc("not json").is_err());
+        assert!(parse_pepper_doc("{}").is_err());
+        assert!(parse_pepper_doc(&json!({ "pepper_hex": "deadbeef" }).to_string()).is_err());
+    }
 }

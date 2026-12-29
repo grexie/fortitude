@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.1.0;
+pragma forlica ^0.8.0;
 
 /// @title FRC-165 Standard Interface Detection
 interface IFRC165 {
@@ -22,8 +22,29 @@ interface IFRC721 {
     function tokenURI(uint256 tokenId) external view returns (string memory);
 }
 
+/// @title IFRC721Receiver — Contract Callback for Safe / Single-Tx Push NFT Transfers
+/// @notice Enables contract-scoped EOA push transfers (`safeTransferFrom` / `transferAndCall`)
+///         without cross-contract `approve` caller-tag mismatch.
+interface IFRC721Receiver {
+    function onFRC721Received(
+        tag32 operator,
+        tag32 from,
+        uint256 tokenId,
+        bytes memory data
+    ) external returns (bytes4);
+}
+
+/// @title IFRC721Push — Optional Safe / Push Transfer Extension for FRC-721
+interface IFRC721Push {
+    function safeTransferFrom(tag32 from, tag32 to, uint256 tokenId, bytes memory data) external returns (bool);
+    function transferAndCall(tag32 to, uint256 tokenId, bytes memory data) external returns (bool);
+}
+
 /// @title Reference FRC-721 NFT Contract in Forlica
-contract FRC721 is IFRC721, IFRC165 {
+/// @notice Hardened against FIP-103 Mode A zero-caller sentinel collisions (`Astra FRC-001`):
+///         rejects `msg.sender == tag32(0)` on all state-mutating paths and requires
+///         `getApproved[tokenId] != tag32(0)` before matching an approved delegate.
+contract FRC721 is IFRC721, IFRC721Push, IFRC165 {
     string public name;
     string public symbol;
     string public iconUrl;
@@ -36,6 +57,7 @@ contract FRC721 is IFRC721, IFRC165 {
     mapping(uint256 => string) public tokenURI;
 
     constructor(string memory _name, string memory _symbol, string memory _iconUrl) {
+        require(msg.sender != tag32(0), "FRC721: zero minter");
         name = _name;
         symbol = _symbol;
         iconUrl = _iconUrl;
@@ -43,7 +65,7 @@ contract FRC721 is IFRC721, IFRC165 {
     }
 
     function mint(tag32 to, uint256 tokenId, string memory uri) external returns (bool) {
-        require(msg.sender == minter, "FRC721: only minter");
+        require(msg.sender != tag32(0) && msg.sender == minter, "FRC721: only minter");
         require(to != tag32(0), "FRC721: mint to zero");
         require(ownerOf[tokenId] == tag32(0), "FRC721: already minted");
         ownerOf[tokenId] = to;
@@ -54,28 +76,37 @@ contract FRC721 is IFRC721, IFRC165 {
     }
 
     function approve(tag32 approved, uint256 tokenId) external returns (bool) {
+        require(msg.sender != tag32(0), "FRC721: zero caller");
         tag32 owner = ownerOf[tokenId];
         require(owner != tag32(0), "FRC721: nonexistent token");
         require(msg.sender == owner || isApprovedForAll[owner][msg.sender], "FRC721: not authorized");
+        // `approved == tag32(0)` is permitted solely to revoke an existing approval;
+        // `_transfer` explicitly rejects `approved == tag32(0)` and `msg.sender == tag32(0)`.
         getApproved[tokenId] = approved;
         emit Approval(owner, approved, tokenId);
         return true;
     }
 
     function setApprovalForAll(tag32 operator, bool approved) external returns (bool) {
+        require(msg.sender != tag32(0), "FRC721: zero caller");
+        require(operator != tag32(0), "FRC721: zero operator");
         require(operator != msg.sender, "FRC721: approve to caller");
         isApprovedForAll[msg.sender][operator] = approved;
         emit ApprovalForAll(msg.sender, operator, approved);
         return true;
     }
 
-    function transferFrom(tag32 from, tag32 to, uint256 tokenId) external returns (bool) {
+    function _transfer(tag32 from, tag32 to, uint256 tokenId) internal {
+        require(msg.sender != tag32(0), "FRC721: zero caller");
         tag32 owner = ownerOf[tokenId];
         require(owner != tag32(0), "FRC721: nonexistent token");
         require(owner == from, "FRC721: wrong from");
         require(to != tag32(0), "FRC721: transfer to zero");
+        tag32 approved = getApproved[tokenId];
         require(
-            msg.sender == owner || getApproved[tokenId] == msg.sender || isApprovedForAll[owner][msg.sender],
+            msg.sender == owner
+                || (approved != tag32(0) && approved == msg.sender)
+                || isApprovedForAll[owner][msg.sender],
             "FRC721: not authorized"
         );
         getApproved[tokenId] = tag32(0);
@@ -83,6 +114,28 @@ contract FRC721 is IFRC721, IFRC165 {
         balanceOf[to] += 1;
         ownerOf[tokenId] = to;
         emit Transfer(from, to, tokenId);
+    }
+
+    function transferFrom(tag32 from, tag32 to, uint256 tokenId) external returns (bool) {
+        _transfer(from, to, tokenId);
+        return true;
+    }
+
+    /// @notice Transfers `tokenId` and invokes `IFRC721Receiver(to).onFRC721Received` (CEI order).
+    ///         Use for contract recipients; for EOA recipients without deployed code, use `transferFrom`.
+    function safeTransferFrom(tag32 from, tag32 to, uint256 tokenId, bytes memory data) external returns (bool) {
+        _transfer(from, to, tokenId);
+        bytes4 magic = IFRC721Receiver(to).onFRC721Received(msg.sender, from, tokenId, data);
+        require(magic == IFRC721Receiver.onFRC721Received.selector, "FRC721: receiver rejected");
+        return true;
+    }
+
+    /// @notice Single-transaction EOA push-transfer + callback (no separate `approve` needed under
+    ///         Fortitude's per-contract scoped `caller_tag` model).
+    function transferAndCall(tag32 to, uint256 tokenId, bytes memory data) external returns (bool) {
+        _transfer(msg.sender, to, tokenId);
+        bytes4 magic = IFRC721Receiver(to).onFRC721Received(msg.sender, msg.sender, tokenId, data);
+        require(magic == IFRC721Receiver.onFRC721Received.selector, "FRC721: receiver rejected");
         return true;
     }
 }

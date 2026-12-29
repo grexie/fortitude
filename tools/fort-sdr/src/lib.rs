@@ -3,6 +3,7 @@
 //! The native graph, labels and paths are checked directly. The Winterfell
 //! subproof checks encoding carries. This is not a succinct seal proof.
 mod encoding;
+pub mod koala_sdr;
 use anyhow::{ensure, Result};
 use blstrs::Scalar;
 use filecoin_hashers::poseidon::{PoseidonDomain as D, PoseidonFunction, PoseidonHasher as H};
@@ -92,6 +93,28 @@ fn parent_d(a: Node, b: Node) -> Node {
     v[31] &= 63;
     v
 }
+
+/// Canonical `FIP-106` zero-data `comm_d` commitment at Merkle `depth` (`STORAGE-007`).
+/// At `depth == 30`, matches `fort_crypto::fip106_reserved_comm_d()` byte-for-byte.
+pub fn reserved_comm_d(depth: usize) -> Node {
+    let mut node = [0u8; 32];
+    for _ in 0..depth {
+        node = parent_d(node, node);
+    }
+    node
+}
+/// **LEGACY RESEARCH / OFFLINE CONFORMANCE HELPER (`STORAGE-007`):**
+/// Computes a BLS12-381 Poseidon-8 octary parent node for the offline Filecoin-style
+/// reference fixture in `tools/fort-sdr`.
+///
+/// **Distinct from production `fort-node` (`v0.8.7`):** Production PoSt verification in
+/// `crates/fort-node/src/post_pipeline.rs` uses SHA3-256 domain-separated octary Merkle hashing
+/// (`fort:oct:leaf:v2:` / `fort:oct:node:v2:`), and production `FIP-106` PoRep sealing uses
+/// 11-layer KoalaBear `FTSEAL03` (`tools/fort-sdr/src/koala_sdr.rs`). Do NOT cross-verify
+/// proofs between this legacy BLS12-381 Poseidon-8 helper and `fort-node` production PoSt.
+#[deprecated(
+    note = "Legacy BLS12-381 Poseidon-8 octary helper for offline fort-sdr fixtures only; production fort-node PoSt uses SHA3-256 fort:oct:leaf:v2: / fort:oct:node:v2: (post_pipeline.rs)"
+)]
 fn octary(group: &[Node; 8]) -> Result<Node> {
     let mut elems = [D::from([0u8; 32]); 8];
     for (dst, n) in elems.iter_mut().zip(group) {
@@ -99,6 +122,9 @@ fn octary(group: &[Node; 8]) -> Result<Node> {
     }
     Ok(PoseidonFunction::default().multi_node(&elems, 0).into())
 }
+/// Legacy BLS12-381 Poseidon-8 octary Merkle path verifier (distinct from production `fort-node`
+/// SHA3-256 `fort:oct:leaf:v2:` / `fort:oct:node:v2:` in `post_pipeline.rs`, `STORAGE-007`).
+#[allow(deprecated)]
 fn authenticate(mut current: Node, mut index: u32, path: &[[Node; 7]], root: Node) -> Result<()> {
     for siblings in path {
         let pos = (index & 7) as usize;
@@ -112,6 +138,7 @@ fn authenticate(mut current: Node, mut index: u32, path: &[[Node; 7]], root: Nod
     ensure!(index == 0 && current == root, "wrong octary path");
     Ok(())
 }
+/// Legacy BLS12-381 Poseidon-11 column hash helper for offline `fort-sdr` fixtures (`STORAGE-007`).
 fn column_hash(i: u32, labels: &[Node; LAYERS]) -> Result<Node> {
     ensure!(labels.iter().all(|l| l[31] < 64), "non-canonical label");
     Ok(
@@ -149,6 +176,20 @@ impl Statement {
             "wrong experiment profile or assignment kind"
         );
         ensure!(ctx[248] < 64, "non-canonical data root");
+        // STORAGE-007 / ZK-004: Enforce canonical reserved_comm_d(depth) for RC vs AC sectors.
+        let reserved = reserved_comm_d(depth);
+        let comm_d: Node = ctx[217..249].try_into().unwrap();
+        if ctx[184] == 0 {
+            ensure!(
+                comm_d == reserved,
+                "RC sector (kind=0) comm_d must equal reserved_comm_d(depth)"
+            );
+        } else {
+            ensure!(
+                comm_d != reserved,
+                "AC sector (kind=1) comm_d must not equal reserved_comm_d(depth)"
+            );
+        }
         let ticket = hash(b"ticket", &[ctx]);
         let pc = hash(b"precommit", &[&ticket, &self.comm_c, &self.comm_r]);
         let (stage, seed) = match self.stage {

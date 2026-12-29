@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { sha3_256 } from "@noble/hashes/sha3";
-import { isGrantAuthorityCaller } from "../api/daoClient";
-import { tokenizeTextWithLinks } from "../components/ExternalLinkGuard";
+import {
+  encodeRegisterParticipantCalldata,
+  isGrantAuthorityCaller,
+} from "../api/daoClient";
+import { parseSafeHttpUrl, tokenizeTextWithLinks } from "../components/ExternalLinkGuard";
 import {
   ONE_FORT,
   computeClaimableAt,
@@ -40,10 +43,62 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
     expect(fip4SelectorHex("claimGrantVested(u64)")).toBe("0xe5484703");
     expect(fip4SelectorHex("getSponsoredContract(bytes32)")).toBe("0x13daa511");
     expect(fip4SelectorHex("getProposalSponsorship(u64)")).toBe("0xd26f57ef");
-    expect(fip4SelectorHex("setModerator(tag32,bool)")).toMatch(/^0x[0-9a-f]{8}$/);
-    expect(fip4SelectorHex("setProposalBlacklist(tag32,bool)")).toMatch(/^0x[0-9a-f]{8}$/);
-    expect(fip4SelectorHex("setDisplayAddrProposalBlacklist(bytes32,bool)")).toMatch(/^0x[0-9a-f]{8}$/);
-    expect(fip4SelectorHex("isProposalBlacklisted(tag32)")).toMatch(/^0x[0-9a-f]{8}$/);
+    expect(fip4SelectorHex("setModerator(tag32,bool)")).toBe("0x2f7c383f");
+    expect(fip4SelectorHex("setProposalBlacklist(tag32,bool)")).toBe("0x175213a8");
+    expect(fip4SelectorHex("setDisplayAddrProposalBlacklist(bytes32,bool)")).toBe("0x34bb24d4");
+    expect(fip4SelectorHex("isProposalBlacklisted(tag32)")).toBe("0x604c7288");
+    // v0.8.7 security remediation selectors
+    expect(fip4SelectorHex("bootstrapSunsetMs()")).toBe("0xc6bcada1");
+    expect(fip4SelectorHex("executeGovernanceParams()")).toBe("0xe1b1cf1b");
+    expect(fip4SelectorHex("renounceGrantAuthority()")).toBe("0x0f9f6d74");
+    expect(fip4SelectorHex("linkDisplayAddress(bytes32,bytes,bytes)")).toBe("0x2d6e3c38");
+    expect(fip4SelectorHex("syncDecayedReputation(tag32)")).toBe("0x4c534e92");
+    expect(fip4SelectorHex("challengeMilestone(u64)")).toBe("0x6e7c72da");
+    expect(fip4SelectorHex("voteRevokeGrant(u64,bool)")).toBe("0xecdea539");
+    expect(fip4SelectorHex("bridgePool4ToL1(bytes32,bytes32)")).toBe("0x8e1ea9c3");
+  });
+
+  it("[DAO-015] parseSafeHttpUrl and tokenizeTextWithLinks block userinfo, punycode, and dangerous schemes", () => {
+    expect(parseSafeHttpUrl("https://grants.fortitude.grexie.com/proposals")?.hostname).toBe(
+      "grants.fortitude.grexie.com"
+    );
+    // Reject credential-spoofing userinfo URLs
+    expect(parseSafeHttpUrl("https://grants.fortitude.grexie.com@evil.example/phish")).toBeNull();
+    expect(parseSafeHttpUrl("https://user:pass@evil.example/")).toBeNull();
+    // Reject Punycode / IDN homograph URLs
+    expect(parseSafeHttpUrl("https://xn--pple-43d.com/login")).toBeNull();
+    expect(parseSafeHttpUrl("https://sub.xn--fortitude-00a.com/")).toBeNull();
+    // Reject non-HTTP(S) schemes
+    expect(parseSafeHttpUrl("javascript:alert(1)")).toBeNull();
+    expect(parseSafeHttpUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+
+    const tokens = tokenizeTextWithLinks(
+      "Check https://grants.fortitude.grexie.com@evil.com and https://xn--pple-43d.com and https://fortitude.grexie.com/specs"
+    );
+    const links = tokens.filter((t) => t.type === "link");
+    expect(links).toHaveLength(1);
+    expect(links[0].href).toBe("https://fortitude.grexie.com/specs");
+  });
+
+  it("[DAO-009] encodeRegisterParticipantCalldata always passes bytes32(0) for fortDisplayAddr", () => {
+    const spendPk = new Uint8Array(32);
+    spendPk[0] = 42;
+    const viewingEk = new Uint8Array(1184);
+    viewingEk[0] = 7;
+    const pub = concatBytes(spendPk, viewingEk);
+    const csum = sha3_256(concatBytes(new TextEncoder().encode("fort:forts2:v1:"), pub)).slice(0, 4);
+    const forts2 = `forts2:${toBase64Url(concatBytes(pub, csum))}`;
+
+    const calldata = encodeRegisterParticipantCalldata({
+      handle: "alice",
+      profileUri: "https://alice.example",
+      fort1DisplayAddress: "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
+      forts2Address: forts2,
+    });
+    // Selector (4B) + handle (2+5=7B) + profileUri (2+21=23B) = offset 34B -> next 32B MUST be all zeros
+    const rawHex = calldata.replace(/^0x/, "");
+    const displayHex = rawHex.slice(34 * 2, (34 + 32) * 2);
+    expect(displayHex).toBe("00".repeat(32));
   });
 
   it("validates canonical KoalaBear forts2: addresses and rejects corrupted checksums", () => {

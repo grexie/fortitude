@@ -129,6 +129,7 @@ fn finish(mut writer: BufWriter<File>) -> Result<File> {
 }
 struct Tree(Vec<File>);
 impl Tree {
+    #[allow(deprecated)]
     fn build(
         root: &Path,
         name: &str,
@@ -335,6 +336,7 @@ impl Replica {
     }
     /// Re-read and decode. Write only to a new quarantine file. The caller must
     /// discard a partial stream on any error and authenticate the archive manifest.
+    #[allow(deprecated)]
     pub fn recover(&self, mut sink: impl Write) -> Result<()> {
         let mut frontier = vec![None; self.depth + 1];
         // Recompute the replica root from the very bytes being decoded. Keep
@@ -555,6 +557,7 @@ mod tests {
     pub(super) fn input(depth: usize) -> ([u8; 281], Vec<u8>) {
         let mut ctx = [1; 281];
         ctx[40..72].copy_from_slice(&profile());
+        ctx[112..120].copy_from_slice(&1u64.to_le_bytes());
         let mut leaves = vec![];
         for i in 0..1u32 << depth {
             let mut v: Node = Sha256::digest(i.to_le_bytes()).into();
@@ -626,12 +629,34 @@ mod tests {
             }
             assert!(stmt.authenticate(SMALL, &bad).is_err(), "mutation {t}");
         }
+        // STORAGE-007: RC sector (kind=0) with non-reserved comm_d MUST fail in draw() before openings.
         let mut rc = screen.clone();
         rc.context[184..217].fill(0);
+        assert!(
+            rc.authenticate(SMALL, &a)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("RC sector (kind=0) comm_d must equal reserved_comm_d")
+        );
+        // Even if RC sets comm_d to reserved_comm_d(SMALL), non-zero data leaf MUST still be rejected.
+        rc.context[217..249].copy_from_slice(&reserved_comm_d(SMALL));
         assert_eq!(
             rc.authenticate(SMALL, &a).err().unwrap().to_string(),
             "wrong path depth or data node"
         );
+        // AC sector (kind=1) with reserved_comm_d(SMALL) MUST be rejected.
+        let mut ac_zero = screen.clone();
+        ac_zero.context[217..249].copy_from_slice(&reserved_comm_d(SMALL));
+        assert!(
+            ac_zero
+                .authenticate(SMALL, &a)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("AC sector (kind=1) comm_d must not equal reserved_comm_d")
+        );
+        assert_eq!(reserved_comm_d(DEPTH), fort_crypto::fip106_reserved_comm_d());
         let mut recovered = vec![];
         store.recover(&mut recovered)?;
         assert_eq!(raw, recovered);

@@ -16,10 +16,12 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
+#[repr(align(16))]
 struct BumpAlloc {
     buf: UnsafeCell<[u8; 256 * 1024]>,
     pos: UnsafeCell<usize>,
 }
+const _: () = assert!(core::mem::align_of::<BumpAlloc>() >= 16);
 unsafe impl Sync for BumpAlloc {}
 
 #[global_allocator]

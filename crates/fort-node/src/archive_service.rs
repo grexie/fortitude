@@ -17,7 +17,7 @@ use anyhow::{bail, ensure, Result};
 use fort_crypto::{sha3_256, Address};
 use fort_state::{StateProvider, StateWriteBatch};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Default `FIP-113` chunk size for shard Merkle trees (4 KiB).
@@ -73,6 +73,9 @@ pub struct ArchiveSegmentRecord {
     pub shard_roots: [[u8; 32]; ARCHIVE_TOTAL_SHARDS],
     /// Confirmed provider IDs holding each shard (`shard_index_str -> hex provider_id`).
     pub confirmed_shards: BTreeMap<String, String>,
+    /// Shards that have passed at least one verified `FIP-113` PoR audit (`STORAGE-006`).
+    #[serde(default)]
+    pub por_verified_shards: BTreeSet<String>,
     pub pruned_local: bool,
     /// SHA3-256 of the exact compressed segment payload (verified upon shard reconstruction!).
     #[serde(default)]
@@ -82,6 +85,13 @@ pub struct ArchiveSegmentRecord {
 impl ArchiveSegmentRecord {
     pub fn confirmed_shard_count(&self) -> usize {
         self.confirmed_shards.len()
+    }
+
+    pub fn por_verified_shard_count(&self) -> usize {
+        self.por_verified_shards
+            .iter()
+            .filter(|idx| self.confirmed_shards.contains_key(*idx))
+            .count()
     }
 
     /// Counts distinct non-zero providers confirming shards for this segment (`[AUD-ARCH-01]`).
@@ -94,9 +104,31 @@ impl ArchiveSegmentRecord {
             .len()
     }
 
-    /// Pruning-floor safety invariant: NEVER prune local finalized blocks until `>= 6` distinct shards
-    /// are confirmed across `>= 6` distinct non-zero providers!
+    /// Counts distinct non-zero providers holding shards that are BOTH confirmed AND PoR-verified (`STORAGE-006`).
+    pub fn distinct_por_verified_providers(&self) -> usize {
+        let zero_hex = hex::encode([0u8; 32]);
+        self.confirmed_shards
+            .iter()
+            .filter(|(idx, pid)| {
+                self.por_verified_shards.contains(*idx) && *pid != &zero_hex && !pid.is_empty()
+            })
+            .map(|(_, pid)| pid)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    /// Pruning-floor safety invariant (`STORAGE-006`): NEVER prune local finalized blocks until
+    /// `>= 6` distinct shards are confirmed across `>= 6` distinct non-zero providers AND
+    /// verified via `FIP-113` Proof-of-Retrievability (`por_verified_shards`).
     pub fn is_safe_to_prune(&self) -> bool {
+        self.confirmed_shards.len() >= ARCHIVE_DATA_SHARDS
+            && self.distinct_confirmed_providers() >= ARCHIVE_DATA_SHARDS
+            && self.por_verified_shard_count() >= ARCHIVE_DATA_SHARDS
+            && self.distinct_por_verified_providers() >= ARCHIVE_DATA_SHARDS
+    }
+
+    /// Structural placement check (ignoring PoR verification) used for repair diagnostics.
+    pub fn has_six_confirmed_placements(&self) -> bool {
         self.confirmed_shards.len() >= ARCHIVE_DATA_SHARDS
             && self.distinct_confirmed_providers() >= ARCHIVE_DATA_SHARDS
     }
@@ -138,6 +170,11 @@ impl ArchiveRegistryState {
                 buf.extend_from_slice(idx_s.as_bytes());
                 buf.extend_from_slice(&(pid_hex.len() as u16).to_le_bytes());
                 buf.extend_from_slice(pid_hex.as_bytes());
+            }
+            buf.extend_from_slice(&(seg.por_verified_shards.len() as u32).to_le_bytes());
+            for idx_s in &seg.por_verified_shards {
+                buf.extend_from_slice(&(idx_s.len() as u16).to_le_bytes());
+                buf.extend_from_slice(idx_s.as_bytes());
             }
         }
         sha3_256(&buf)
@@ -296,6 +333,7 @@ pub fn package_blocks_to_erasure_segment(
         manifest_hash,
         shard_roots,
         confirmed_shards: BTreeMap::new(),
+        por_verified_shards: BTreeSet::new(),
         pruned_local: false,
         segment_root: payload_sha,
     };
@@ -414,6 +452,26 @@ impl ArchiveService {
         }
     }
 
+    fn seg_key(segment_id: &[u8; 32]) -> Vec<u8> {
+        let mut k = Vec::with_capacity(4 + 32);
+        k.extend_from_slice(b"seg:");
+        k.extend_from_slice(segment_id);
+        k
+    }
+
+    pub fn get_segment(&self, segment_id: &[u8; 32]) -> Result<Option<ArchiveSegmentRecord>> {
+        if let Some(raw) = self
+            .provider
+            .get_storage(&self.reg_addr, &Self::seg_key(segment_id))?
+        {
+            if let Some(bin) = raw.strip_prefix(ARCHIVE_REG_BIN_MAGIC) {
+                return Ok(Some(postcard::from_bytes(bin)?));
+            }
+            return Ok(Some(serde_json::from_slice(&raw)?));
+        }
+        Ok(self.load_state()?.get_segment(segment_id).cloned())
+    }
+
     pub fn load_state(&self) -> Result<ArchiveRegistryState> {
         let Some(raw) = self.provider.get_storage(&self.reg_addr, b"state")? else {
             return Ok(ArchiveRegistryState::default());
@@ -424,18 +482,29 @@ impl ArchiveService {
         Ok(serde_json::from_slice(&raw)?)
     }
 
-    fn save_state(&self, st: &ArchiveRegistryState) -> Result<()> {
+    fn build_state_batch(
+        &self,
+        st: &ArchiveRegistryState,
+        updated_segment: Option<&ArchiveSegmentRecord>,
+    ) -> Result<StateWriteBatch> {
         let mut batch = StateWriteBatch::default();
         let mut bin = Vec::with_capacity(ARCHIVE_REG_BIN_MAGIC.len() + 256);
         bin.extend_from_slice(ARCHIVE_REG_BIN_MAGIC);
         bin.extend_from_slice(&postcard::to_allocvec(st)?);
         batch.storage.insert((self.reg_addr, b"state".to_vec()), Some(bin));
+        if let Some(seg) = updated_segment {
+            let mut sbin = Vec::with_capacity(ARCHIVE_REG_BIN_MAGIC.len() + 256);
+            sbin.extend_from_slice(ARCHIVE_REG_BIN_MAGIC);
+            sbin.extend_from_slice(&postcard::to_allocvec(seg)?);
+            batch
+                .storage
+                .insert((self.reg_addr, Self::seg_key(&seg.segment_id)), Some(sbin));
+        }
         batch.storage.insert(
             (self.reg_addr, b"root".to_vec()),
             Some(st.archive_manifest_root().to_vec()),
         );
-        self.provider.commit_batch(batch)?;
-        Ok(())
+        Ok(batch)
     }
 
     pub fn archive_manifest_root(&self) -> Result<[u8; 32]> {
@@ -448,27 +517,86 @@ impl ArchiveService {
         Ok(self.load_state()?.archive_manifest_root())
     }
 
-    /// Registers a newly packaged `6`-of-`10` segment into durable state.
-    pub fn register_segment(&self, record: ArchiveSegmentRecord) -> Result<ArchiveRegistryState> {
+    /// Stages registration of a newly packaged `6`-of-`10` segment into a `StateWriteBatch`.
+    pub fn stage_register_segment(
+        &self,
+        record: ArchiveSegmentRecord,
+    ) -> Result<(ArchiveRegistryState, StateWriteBatch)> {
         let mut st = self.load_state()?;
         let key = hex::encode(record.segment_id);
         if st.segments.contains_key(&key) {
             bail!("archive segment {key} already registered");
         }
         st.highest_packaged_height = st.highest_packaged_height.max(record.end_height);
+        let seg_copy = record.clone();
         st.segments.insert(key, record);
-        self.save_state(&st)?;
+        let batch = self.build_state_batch(&st, Some(&seg_copy))?;
+        Ok((st, batch))
+    }
+
+    /// Registers a newly packaged `6`-of-`10` segment into durable state.
+    pub fn register_segment(&self, record: ArchiveSegmentRecord) -> Result<ArchiveRegistryState> {
+        let (st, batch) = self.stage_register_segment(record)?;
+        self.provider.commit_batch(batch)?;
         Ok(st)
     }
 
-    /// Confirms that `provider_id` holds and verified `shard_index` matching `expected_shard_root`.
-    pub fn confirm_shard_placement(
+    /// Stages verified shard placement confirmation (`STORAGE-006`):
+    /// requires BOTH a registered non-equivocated provider in `EpochEngine` AND an active
+    /// `FIP-106` Archive Capacity (`kind == 1`) sector in `Fip106AdmissionEngine` whose `comm_d == shard_root`.
+    pub fn stage_confirm_shard_placement_verified(
         &self,
         segment_id: &[u8; 32],
         shard_index: u8,
         provider_id: &[u8; 32],
         shard_root: &[u8; 32],
+        epoch_eng: &crate::epoch::EpochEngine,
+        porep_eng: &crate::porep::Fip106AdmissionEngine,
+    ) -> Result<(ArchiveSegmentRecord, StateWriteBatch)> {
+        let ep_st = epoch_eng.load_state()?;
+        let Some(prov) = ep_st.get_provider(provider_id) else {
+            bail!("STORAGE-006: shard confirmation requires registered provider");
+        };
+        ensure!(
+            !prov.equivocated,
+            "STORAGE-006: equivocated provider cannot confirm archive shard placement"
+        );
+        ensure!(
+            porep_eng.has_active_ac_sector_for_comm_d(provider_id, shard_root)?,
+            "STORAGE-006: provider must hold an active FIP-106 AC sector with comm_d == shard_root"
+        );
+        self.stage_confirm_shard_placement_unchecked(segment_id, shard_index, provider_id, shard_root)
+    }
+
+    /// Verified shard placement confirmation committing atomically (`STORAGE-006`).
+    pub fn confirm_shard_placement_verified(
+        &self,
+        segment_id: &[u8; 32],
+        shard_index: u8,
+        provider_id: &[u8; 32],
+        shard_root: &[u8; 32],
+        epoch_eng: &crate::epoch::EpochEngine,
+        porep_eng: &crate::porep::Fip106AdmissionEngine,
     ) -> Result<ArchiveSegmentRecord> {
+        let (seg, batch) = self.stage_confirm_shard_placement_verified(
+            segment_id,
+            shard_index,
+            provider_id,
+            shard_root,
+            epoch_eng,
+            porep_eng,
+        )?;
+        self.provider.commit_batch(batch)?;
+        Ok(seg)
+    }
+
+    fn stage_confirm_shard_placement_unchecked(
+        &self,
+        segment_id: &[u8; 32],
+        shard_index: u8,
+        provider_id: &[u8; 32],
+        shard_root: &[u8; 32],
+    ) -> Result<(ArchiveSegmentRecord, StateWriteBatch)> {
         ensure!(
             (shard_index as usize) < ARCHIVE_TOTAL_SHARDS,
             "invalid shard_index {shard_index}"
@@ -502,12 +630,89 @@ impl ArchiveService {
         if safe {
             st.highest_prunable_height = st.highest_prunable_height.max(end_h);
         }
-        self.save_state(&st)?;
+        let batch = self.build_state_batch(&st, Some(&out))?;
+        Ok((out, batch))
+    }
+
+    /// Confirms that `provider_id` holds and verified `shard_index` matching `expected_shard_root`.
+    /// Note: Consensus `ConfirmShardRepair` transactions MUST use `stage_confirm_shard_placement_verified`
+    /// (`STORAGE-006`) so unbacked AC claims cannot satisfy shard placement!
+    pub fn confirm_shard_placement(
+        &self,
+        segment_id: &[u8; 32],
+        shard_index: u8,
+        provider_id: &[u8; 32],
+        shard_root: &[u8; 32],
+    ) -> Result<ArchiveSegmentRecord> {
+        let (out, batch) = self.stage_confirm_shard_placement_unchecked(
+            segment_id,
+            shard_index,
+            provider_id,
+            shard_root,
+        )?;
+        self.provider.commit_batch(batch)?;
         Ok(out)
     }
 
+    /// Stages a verified `FIP-113` PoR pass on `(segment_id, shard_index)` (`STORAGE-006`),
+    /// unlocking pruning-floor eligibility once `>= 6` distinct shards across `>= 6` providers pass PoR.
+    pub fn stage_record_por_verification(
+        &self,
+        segment_id: &[u8; 32],
+        shard_index: u8,
+        provider_id: &[u8; 32],
+    ) -> Result<(ArchiveSegmentRecord, StateWriteBatch)> {
+        ensure!(
+            (shard_index as usize) < ARCHIVE_TOTAL_SHARDS,
+            "invalid shard_index {shard_index}"
+        );
+        let mut st = self.load_state()?;
+        let key = hex::encode(segment_id);
+        let Some(seg) = st.segments.get_mut(&key) else {
+            bail!("unknown archive segment {key}");
+        };
+        let idx_key = shard_index.to_string();
+        let pid_hex = hex::encode(provider_id);
+        ensure!(
+            seg.confirmed_shards.get(&idx_key) == Some(&pid_hex),
+            "STORAGE-006: cannot record PoR verification for unconfirmed shard {shard_index}"
+        );
+        seg.por_verified_shards.insert(idx_key);
+        let end_h = seg.end_height;
+        let safe = seg.is_safe_to_prune();
+        let out = seg.clone();
+        if safe {
+            st.highest_prunable_height = st.highest_prunable_height.max(end_h);
+        }
+        let batch = self.build_state_batch(&st, Some(&out))?;
+        Ok((out, batch))
+    }
+
+    /// Counts confirmed + PoR-verified archive shards per `provider_id` (feeds `FIP-110` 25%
+    /// work-weighted Archive Preservation pillar, `MONETARY-002`).
+    pub fn confirmed_shards_by_provider(&self) -> Result<BTreeMap<[u8; 32], u64>> {
+        let st = self.load_state()?;
+        let mut counts: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        for seg in st.segments.values() {
+            for (idx_key, pid_hex) in &seg.confirmed_shards {
+                if !seg.por_verified_shards.contains(idx_key) {
+                    continue;
+                }
+                if let Ok(raw) = hex::decode(pid_hex) {
+                    if let Ok(pid) = <[u8; 32]>::try_from(raw) {
+                        if pid != [0u8; 32] {
+                            *counts.entry(pid).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(counts)
+    }
+
     /// Attempts to authorize local pruning of `segment_id`; FAILS CLOSED (pruning-floor halt)
-    /// unless `>= 6` distinct shards are confirmed!
+    /// unless `>= 6` distinct shards across `>= 6` distinct providers are BOTH confirmed AND
+    /// verified via `FIP-113` PoR (`STORAGE-006`)!
     pub fn authorize_local_prune(&self, segment_id: &[u8; 32]) -> Result<()> {
         let mut st = self.load_state()?;
         let key = hex::encode(segment_id);
@@ -516,17 +721,21 @@ impl ArchiveService {
         };
         if !seg.is_safe_to_prune() {
             bail!(
-                "pruning-floor halt: segment {key} only has {}/{ARCHIVE_DATA_SHARDS} confirmed shards",
-                seg.confirmed_shard_count()
+                "pruning-floor halt (STORAGE-006): segment {key} has {}/{ARCHIVE_DATA_SHARDS} confirmed shards and {}/{ARCHIVE_DATA_SHARDS} PoR-verified shards",
+                seg.confirmed_shard_count(),
+                seg.por_verified_shard_count(),
             );
         }
         seg.pruned_local = true;
         st.highest_prunable_height = st.highest_prunable_height.max(seg.end_height);
-        self.save_state(&st)?;
+        let seg_copy = seg.clone();
+        let batch = self.build_state_batch(&st, Some(&seg_copy))?;
+        self.provider.commit_batch(batch)?;
         Ok(())
     }
 
-    /// True when at least one segment has `>= 6` confirmed shards (feeds `FIP-110` 25% Archive Preservation pillar).
+    /// True when at least one segment has `>= 6` confirmed + PoR-verified shards across `>= 6` providers
+    /// (feeds `FIP-110` 25% Archive Preservation pillar).
     pub fn has_useful_archive_bytes(&self) -> Result<bool> {
         let st = self.load_state()?;
         Ok(st.segments.values().any(|s| s.is_safe_to_prune()))

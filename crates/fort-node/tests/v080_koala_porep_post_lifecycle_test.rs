@@ -1,15 +1,13 @@
-//! Protocol V13 (`v0.8.0`) Integration Test:
-//! Unified Plonky3 KoalaBear `StorageSealAir` (`FTSEAL02`) `FIP-106` PoRep lifecycle,
-//! PQ Commit-Reveal Randomness Beacon (`BeaconEngine`, finalized + safe `Stalled` fallback),
-//! and `EpochEngine` 60-cohort PoSt settlement, `FIP-111` fault/recovery/termination & equivocation
-//! pending-liability cancellation, `FIP-110`/`112` 5-pillar emission accrual, and shielded maturity
-//! minting into `NoteCommitmentTree` + `FIP-104` `SupplySnapshot`.
+//! Protocol V13 (`v0.8.7`) Integration Test:
+//! 11-layer Stacked DRG + Expander Plonky3 KoalaBear `KoalaSdrSealAir` (`FTSEAL03`) `FIP-106` PoRep
+//! lifecycle (`STORAGE-001`, `ZK-004`), PQ Commit-Reveal Randomness Beacon (`BeaconEngine`, finalized
+//! + safe `Stalled` fallback), and `EpochEngine` 60-cohort PoSt settlement, `FIP-111` fault/recovery/
+//! termination & equivocation pending-liability cancellation, `FIP-110`/`112` 5-pillar emission accrual,
+//! and spendable shielded maturity minting into `NoteCommitmentTree` + `FIP-104` `SupplySnapshot`.
 
 use fort_crypto::{
-    compute_koala_storage_seal_sample, hash_bytes_to_koala_bytes32,
-    koala_merkle_hash_bytes32_strict, prove_koala_storage_seal, KoalaStorageMerkleProof,
-    KoalaStorageSealPublicInputs, KoalaStorageSealSampleOpening, KoalaStorageSealSampleWitness,
-    PqKeypair, ShieldedWallet, SigAlg, KOALA_SEAL_SAMPLES,
+    prove_koala_sdr_seal, seal_koala_sdr_sector, KoalaSdrBatchProof, KoalaSdrPublicInputs,
+    PqKeypair, ShieldedWallet, SigAlg, KOALA_SDR_SAMPLES_PER_PROOF,
 };
 use fort_node::{
     beacon::{compute_beacon_commitment, BeaconEngine, BeaconStatus},
@@ -17,136 +15,33 @@ use fort_node::{
     economics::{SupplySnapshot, VerifiedSealWork, MAX_SUPPLY_CAP, REWARDS_POOL_CAP},
     encode_precommit_unsigned_body, encode_provecommit_unsigned_body,
     epoch::{EpochConfig, EpochEngine, SectorPostStatus},
-    fip106_koala_storage_seal_profile_v2, porep_hash, Fip106AdmissionEngine, Fip106SectorRecord,
-    Fip106SectorStatus,
+    fip106_koala_reserved_comm_d, fip106_koala_sdr_seal_profile_v3, porep_hash,
+    Fip106AdmissionEngine, Fip106SectorRecord, Fip106SectorStatus,
 };
 use fort_state::{MemoryStateProvider, NoteCommitmentTree};
 use std::sync::Arc;
-
-fn build_koala_merkle_tree(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
-    assert!(leaves.len().is_power_of_two());
-    let mut levels = vec![leaves.to_vec()];
-    while levels.last().unwrap().len() > 1 {
-        let prev = levels.last().unwrap();
-        let mut next = Vec::with_capacity(prev.len() / 2);
-        for pair in prev.chunks_exact(2) {
-            next.push(koala_merkle_hash_bytes32_strict(&pair[0], &pair[1]).unwrap());
-        }
-        levels.push(next);
-    }
-    levels
-}
-
-fn koala_merkle_proof(levels: &[Vec<[u8; 32]>], idx: u32) -> KoalaStorageMerkleProof {
-    let mut cur = idx as usize;
-    let mut siblings = Vec::with_capacity(levels.len() - 1);
-    for lvl in 0..levels.len() - 1 {
-        siblings.push(levels[lvl][cur ^ 1]);
-        cur >>= 1;
-    }
-    KoalaStorageMerkleProof {
-        leaf_index: idx,
-        siblings,
-    }
-}
-
-struct SealedKoalaSector {
-    data_leaves: Vec<[u8; 32]>,
-    col_leaves: Vec<[u8; 32]>,
-    rep_leaves: Vec<[u8; 32]>,
-    tree_d: Vec<Vec<[u8; 32]>>,
-    tree_c: Vec<Vec<[u8; 32]>>,
-    tree_r: Vec<Vec<[u8; 32]>>,
-    comm_d: [u8; 32],
-    comm_c: [u8; 32],
-    comm_r: [u8; 32],
-}
-
-fn seal_test_sector_koala(depth: usize, replica_id: &[u8; 32], seed_byte: u8) -> SealedKoalaSector {
-    let n = 1usize << depth;
-    let mut data_leaves = Vec::with_capacity(n);
-    let mut col_leaves = Vec::with_capacity(n);
-    let mut rep_leaves = Vec::with_capacity(n);
-
-    data_leaves.push(hash_bytes_to_koala_bytes32(&[seed_byte; 32]));
-    col_leaves.push(hash_bytes_to_koala_bytes32(&[seed_byte ^ 0x11; 32]));
-    rep_leaves.push(hash_bytes_to_koala_bytes32(&[seed_byte ^ 0x22; 32]));
-
-    for i in 1..n {
-        let mut raw = [seed_byte; 32];
-        raw[0..4].copy_from_slice(&(i as u32).to_le_bytes());
-        let d = hash_bytes_to_koala_bytes32(&raw);
-        let parent = i - 1;
-        let w = KoalaStorageSealSampleWitness {
-            index: i as u32,
-            parent_col_digest: col_leaves[parent],
-            data_digest: d,
-        };
-        let (_, _, col, rep) = compute_koala_storage_seal_sample(replica_id, &w).unwrap();
-        data_leaves.push(d);
-        col_leaves.push(col);
-        rep_leaves.push(rep);
-    }
-
-    let tree_d = build_koala_merkle_tree(&data_leaves);
-    let tree_c = build_koala_merkle_tree(&col_leaves);
-    let tree_r = build_koala_merkle_tree(&rep_leaves);
-    let comm_d = *tree_d.last().unwrap().first().unwrap();
-    let comm_c = *tree_c.last().unwrap().first().unwrap();
-    let comm_r = *tree_r.last().unwrap().first().unwrap();
-
-    SealedKoalaSector {
-        data_leaves,
-        col_leaves,
-        rep_leaves,
-        tree_d,
-        tree_c,
-        tree_r,
-        comm_d,
-        comm_c,
-        comm_r,
-    }
-}
-
-impl SealedKoalaSector {
-    fn openings_for(&self, indices: [u32; KOALA_SEAL_SAMPLES]) -> [KoalaStorageSealSampleOpening; KOALA_SEAL_SAMPLES] {
-        std::array::from_fn(|s| {
-            let idx = indices[s];
-            let parent = idx - 1;
-            KoalaStorageSealSampleOpening {
-                index: idx,
-                parent_index: parent,
-                parent_col_digest: self.col_leaves[parent as usize],
-                data_digest: self.data_leaves[idx as usize],
-                col_leaf: self.col_leaves[idx as usize],
-                replica_leaf: self.rep_leaves[idx as usize],
-                col_merkle_proof: koala_merkle_proof(&self.tree_c, idx),
-                replica_merkle_proof: koala_merkle_proof(&self.tree_r, idx),
-                data_merkle_proof: koala_merkle_proof(&self.tree_d, idx),
-                parent_merkle_proof: koala_merkle_proof(&self.tree_c, parent),
-            }
-        })
-    }
-}
 
 #[test]
 fn v13_koala_porep_beacon_epoch_post_and_shielded_reward_maturity() {
     let chain_id = fort_node::FINAL_TESTNET_CHAIN_ID;
     let genesis_hash = fort_node::default_genesis_hash(chain_id);
     let provider = Arc::new(MemoryStateProvider::new());
-    let depth = 6usize;
+    let depth = 6usize; // 64 leaves for fast 11-layer SDR+Expander integration test (min depth = 6)
+    let n_leaves = 1usize << depth;
     let mask = ((1u64 << depth) - 1) as u32;
 
-    // 1. Unified Plonky3 KoalaBear FIP-106 PoRep Admission (FTSEAL02)
+    // 1. 11-layer Stacked DRG + Expander Plonky3 KoalaBear FIP-106 PoRep Admission (FTSEAL03)
     let porep = Fip106AdmissionEngine::new_for_network(provider.clone(), chain_id, genesis_hash)
-        .with_sector_depth(depth);
-    let profile = fip106_koala_storage_seal_profile_v2();
+        .with_sector_depth(depth)
+        .with_min_sdr_samples(KOALA_SDR_SAMPLES_PER_PROOF);
+    let profile = fip106_koala_sdr_seal_profile_v3();
     porep.register_profile(profile).unwrap();
 
     let prov_kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
     let prov_wallet = ShieldedWallet::generate().unwrap();
     let prov_reward_addr_bytes = serde_json::to_vec(&prov_wallet.payment_address()).unwrap();
 
+    let rc_comm_d = fip106_koala_reserved_comm_d(depth);
     let mut rec = Fip106SectorRecord {
         chain_id,
         genesis_hash,
@@ -158,7 +53,7 @@ fn v13_koala_porep_beacon_epoch_post_and_shielded_reward_maturity() {
         beacon_0: [0x20; 32],
         kind: 0, // Reserved Capacity
         assignment_id: [0u8; 32],
-        comm_d: [1u8; 32], // placeholder before seal
+        comm_d: rc_comm_d,
         comm_c: [1u8; 32],
         comm_r: [1u8; 32],
         replaces_pc_id: [0u8; 32],
@@ -167,22 +62,22 @@ fn v13_koala_porep_beacon_epoch_post_and_shielded_reward_maturity() {
         prove_window: 20,
     };
 
-    // First compute real comm_d from data leaves, then replica_id (depends on comm_d), then seal!
-    let pre_data = seal_test_sector_koala(depth, &[0x01; 32], 0x33);
-    rec.comm_d = pre_data.comm_d;
     let replica_id = rec.replica_id().unwrap();
-    let sealed = seal_test_sector_koala(depth, &replica_id, 0x33);
-    assert_eq!(sealed.comm_d, rec.comm_d);
+    let sealed = seal_koala_sdr_sector(replica_id, vec![[0u8; 32]; n_leaves]).unwrap();
+    assert_eq!(sealed.comm_d, rc_comm_d);
     rec.comm_c = sealed.comm_c;
     rec.comm_r = sealed.comm_r;
 
     let (_, ctx, ticket, pc_id) = rec.derive_ids().unwrap();
     let screen_seed = rec.screen_seed().unwrap();
-    let screen_idx_vec = derive_fip106_challenge_indices_masked(&screen_seed, KOALA_SEAL_SAMPLES, mask).unwrap();
-    let screen_indices: [u32; KOALA_SEAL_SAMPLES] = std::array::from_fn(|i| screen_idx_vec[i]);
-    let screen_openings = sealed.openings_for(screen_indices);
+    let screen_idx_vec =
+        derive_fip106_challenge_indices_masked(&screen_seed, KOALA_SDR_SAMPLES_PER_PROOF, mask)
+            .unwrap();
+    let screen_indices: [u32; KOALA_SDR_SAMPLES_PER_PROOF] =
+        std::array::from_fn(|i| screen_idx_vec[i]);
+    let screen_openings = std::array::from_fn(|i| sealed.opening_for(screen_indices[i]).unwrap());
 
-    let screen_pi = KoalaStorageSealPublicInputs {
+    let screen_pi = KoalaSdrPublicInputs {
         stage: 0,
         profile,
         pc_id,
@@ -196,15 +91,31 @@ fn v13_koala_porep_beacon_epoch_post_and_shielded_reward_maturity() {
         precommit_height: rec.precommit_height,
         challenge_height: rec.precommit_height + rec.min_delay,
         indices: screen_indices,
-        openings: screen_openings.clone(),
+        openings: screen_openings,
     };
-    let screen_proof = prove_koala_storage_seal(&screen_pi, [0xA1; 32]).unwrap();
-    let pre_unsigned =
-        encode_precommit_unsigned_body(&ctx, &rec.provider_pubkey, &rec.comm_c, &rec.comm_r, &screen_proof).unwrap();
+    let screen_proof = prove_koala_sdr_seal(&screen_pi, [0xA1; 32]).unwrap();
+    let screen_batch = KoalaSdrBatchProof {
+        chunks: vec![(screen_pi, screen_proof.clone())],
+    };
+    let pre_unsigned = encode_precommit_unsigned_body(
+        &ctx,
+        &rec.provider_pubkey,
+        &rec.comm_c,
+        &rec.comm_r,
+        &screen_proof,
+    )
+    .unwrap();
     let pre_sig = prov_kp.sign(&porep_hash("message", &pre_unsigned)).unwrap();
 
     let pre_entry = porep
-        .precommit_koala(&rec, pc_id, screen_openings, &screen_proof, &pre_sig)
+        .precommit_koala_sdr(
+            &rec,
+            pc_id,
+            &screen_batch,
+            &screen_proof,
+            &pre_sig,
+            Some((rec.precommit_height, rec.reg_epoch, rec.beacon_0)),
+        )
         .unwrap();
     assert_eq!(pre_entry.status, Fip106SectorStatus::Pending);
 
@@ -220,12 +131,15 @@ fn v13_koala_porep_beacon_epoch_post_and_shielded_reward_maturity() {
     assert_eq!(beacon1_rec.status, BeaconStatus::Finalized);
     assert!(!beacon1_rec.is_stalled());
 
-    // 3. Stage-1 ProveCommitSector using real beacon_1
+    // 3. Stage-1 ProveCommitSector using real beacon_1 (FTSEAL03)
     let chal_seed = rec.challenge_seed(&beacon1_rec.beacon_value).unwrap();
-    let chal_idx_vec = derive_fip106_challenge_indices_masked(&chal_seed, KOALA_SEAL_SAMPLES, mask).unwrap();
-    let chal_indices: [u32; KOALA_SEAL_SAMPLES] = std::array::from_fn(|i| chal_idx_vec[i]);
-    let chal_openings = sealed.openings_for(chal_indices);
-    let chal_pi = KoalaStorageSealPublicInputs {
+    let chal_idx_vec =
+        derive_fip106_challenge_indices_masked(&chal_seed, KOALA_SDR_SAMPLES_PER_PROOF, mask)
+            .unwrap();
+    let chal_indices: [u32; KOALA_SDR_SAMPLES_PER_PROOF] =
+        std::array::from_fn(|i| chal_idx_vec[i]);
+    let chal_openings = std::array::from_fn(|i| sealed.opening_for(chal_indices[i]).unwrap());
+    let chal_pi = KoalaSdrPublicInputs {
         stage: 1,
         profile,
         pc_id,
@@ -239,15 +153,26 @@ fn v13_koala_porep_beacon_epoch_post_and_shielded_reward_maturity() {
         precommit_height: rec.precommit_height,
         challenge_height: rec.precommit_height + rec.min_delay,
         indices: chal_indices,
-        openings: chal_openings.clone(),
+        openings: chal_openings,
     };
-    let chal_proof = prove_koala_storage_seal(&chal_pi, [0xB2; 32]).unwrap();
+    let chal_proof = prove_koala_sdr_seal(&chal_pi, [0xB2; 32]).unwrap();
+    let chal_batch = KoalaSdrBatchProof {
+        chunks: vec![(chal_pi, chal_proof.clone())],
+    };
     let prove_unsigned =
-        encode_provecommit_unsigned_body(chain_id, &genesis_hash, &profile, &pc_id, &chal_proof).unwrap();
+        encode_provecommit_unsigned_body(chain_id, &genesis_hash, &profile, &pc_id, &chal_proof)
+            .unwrap();
     let prove_sig = prov_kp.sign(&porep_hash("message", &prove_unsigned)).unwrap();
 
     let active_entry = porep
-        .prove_commit_koala(pc_id, 20, beacon1_rec.beacon_value, chal_openings, &chal_proof, &prove_sig)
+        .prove_commit_koala_sdr(
+            pc_id,
+            20,
+            beacon1_rec.beacon_value,
+            &chal_batch,
+            &chal_proof,
+            &prove_sig,
+        )
         .unwrap();
     assert_eq!(active_entry.status, Fip106SectorStatus::Active);
     assert_eq!(porep.credited_lineage_count().unwrap(), 1);
@@ -283,7 +208,7 @@ fn v13_koala_porep_beacon_epoch_post_and_shielded_reward_maturity() {
     epoch_eng.record_preverified_post(pc_id, 1).unwrap();
     let seal_work = VerifiedSealWork {
         batch_id: [0xD1; 32],
-        prover_payout: [0xE1; 32],
+        prover_payout: pid,
         verified_proof_weight: 2,
     };
     let r1 = epoch_eng

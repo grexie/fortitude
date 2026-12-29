@@ -177,18 +177,19 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   useEffect(() => {
     let active = true;
     const tok = getSavedDiscussionToken(walletSession?.fortAddress);
-    if (!tok) {
-      setSessionIsAuthority(false);
-      setSessionIsModerator(false);
-      return;
-    }
+    // `[DAO-015]` Query `/api/comments/auth/me` with credentials so HttpOnly cookie sessions
+    // hydrate moderation/authority claims cleanly without storing tokens in localStorage.
     void fetchDiscussionMe(tok)
       .then((me) => {
         if (!active) return;
         setSessionIsAuthority(me.is_bootstrap_authority);
         setSessionIsModerator(me.is_moderator);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!active) return;
+        setSessionIsAuthority(false);
+        setSessionIsModerator(false);
+      });
     return () => {
       active = false;
     };

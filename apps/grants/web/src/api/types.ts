@@ -301,6 +301,21 @@ export interface SupplySnapshotData {
   invariantsOk: boolean;
 }
 
+export interface L1SponsorStatus {
+  enabled: boolean;
+  active: boolean;
+  funded?: boolean;
+  chain_id: number;
+  dao_contract?: string;
+  sign_url?: string;
+  remaining_budget?: string;
+  max_fee_per_tx?: string;
+  max_spend_per_epoch?: string;
+  epoch_spent?: string;
+  max_gas_limit?: number;
+  reason?: string;
+}
+
 export interface DaoStateSnapshot {
   isLive: boolean;
   chainId: NetworkId;
@@ -314,11 +329,14 @@ export interface DaoStateSnapshot {
   daoContract: string;
   grantAuthority: string;
   bootstrapMode: boolean;
+  bootstrapSunsetMs?: number;
   votingPeriodMs: number;
   timelockMs: number;
   quorumBps: number;
   approvalBps: number;
   totalActiveVotingPower: bigint;
+  totalProposalCount: number;
+  totalParticipantCount: number;
   pools: Record<PoolId, PoolAccounting>;
   participants: ParticipantRecord[];
   proposals: GrantProposal[];

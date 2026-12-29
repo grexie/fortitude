@@ -586,6 +586,10 @@ struct RpcRuntimePolicy {
     ws_per_bucket: Arc<Mutex<HashMap<String, usize>>>,
     ws_block_cache: Arc<tokio::sync::RwLock<Option<Arc<CachedBlockFanout>>>>,
     ws_block_cache_fill_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bounded concurrency gate for expensive `/prover/submit-batch` STARK verifications (`NETWORK-006`).
+    prover_verify_sem: Arc<Semaphore>,
+    /// Negative reject cache for deterministically invalid `SealedBatch` payloads (`NETWORK-006`).
+    prover_reject_cache: Arc<Mutex<(VecDeque<[u8; 32]>, HashSet<[u8; 32]>)>>,
 }
 
 impl RpcRuntimePolicy {
@@ -1407,6 +1411,808 @@ fn hexify_rpc_bytes(v: Value) -> Value {
     }
 }
 
+/// Hard-capped `std::io::Write` sink aborting serialization the instant output exceeds `limit` (`NETWORK-004`).
+struct LimitedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl LimitedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(64 * 1024)),
+            limit,
+        }
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.buf.len().saturating_add(bytes.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "RPC response exceeded MAX_RPC_RESPONSE_BYTES",
+            ));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.write_raw(data)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HexFieldMode {
+    Normal,
+    DirectBytes,
+    NestedByteArray,
+    NestedElem,
+}
+
+#[derive(Debug)]
+struct StreamSerErr(String);
+
+impl std::fmt::Display for StreamSerErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StreamSerErr {}
+
+impl serde::ser::Error for StreamSerErr {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+impl From<std::io::Error> for StreamSerErr {
+    fn from(e: std::io::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
+fn write_hex_byte(w: &mut LimitedWriter, b: u8) -> Result<(), StreamSerErr> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let pair = [HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]];
+    w.write_raw(&pair)?;
+    Ok(())
+}
+
+/// Direct streaming `serde::Serializer` writing canonical JSON with `0x`-hex byte fields straight
+/// into `LimitedWriter` with ZERO intermediate `serde_json::Value` DOM allocation (`NETWORK-004`).
+struct StreamingHexJsonSerializer<'a> {
+    w: &'a mut LimitedWriter,
+    mode: HexFieldMode,
+}
+
+impl<'a> StreamingHexJsonSerializer<'a> {
+    fn new(w: &'a mut LimitedWriter, mode: HexFieldMode) -> Self {
+        Self { w, mode }
+    }
+
+    fn write_json_str(&mut self, s: &str) -> Result<(), StreamSerErr> {
+        serde_json::to_writer(&mut *self.w, s).map_err(|e| StreamSerErr(e.to_string()))
+    }
+}
+
+struct StreamingHexSeq<'a> {
+    w: &'a mut LimitedWriter,
+    mode: HexFieldMode,
+    /// `None` = no elements seen yet, `Some(true)` = streaming `"0x..."` hex bytes,
+    /// `Some(false)` = streaming regular JSON array `[...]`.
+    as_hex_bytes: Option<bool>,
+    count: usize,
+    tuple_bool_first: bool,
+}
+
+impl<'a> StreamingHexSeq<'a> {
+    fn new(w: &'a mut LimitedWriter, mode: HexFieldMode) -> Self {
+        Self {
+            w,
+            mode,
+            as_hex_bytes: None,
+            count: 0,
+            tuple_bool_first: false,
+        }
+    }
+
+    fn push_elem<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), StreamSerErr> {
+        let can_be_bytes = matches!(self.mode, HexFieldMode::DirectBytes | HexFieldMode::NestedElem);
+        if can_be_bytes {
+            // Probe whether this element is a bare `u8` without allocating!
+            let mut probe = U8Probe(None);
+            if value.serialize(&mut probe).is_ok() {
+                if let Some(byte) = probe.0 {
+                    if self.as_hex_bytes.is_none() {
+                        self.w.write_raw(b"\"0x")?;
+                        self.as_hex_bytes = Some(true);
+                    }
+                    if self.as_hex_bytes == Some(true) {
+                        write_hex_byte(self.w, byte)?;
+                        self.count += 1;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if self.as_hex_bytes.is_none() {
+            self.w.write_raw(b"[")?;
+            self.as_hex_bytes = Some(false);
+        }
+        if self.count > 0 {
+            self.w.write_raw(b",")?;
+        }
+        let elem_mode = match self.mode {
+            HexFieldMode::NestedByteArray => HexFieldMode::NestedElem,
+            HexFieldMode::NestedElem if self.count == 0 => {
+                let mut bprobe = BoolProbe(None);
+                if value.serialize(&mut bprobe).is_ok() && bprobe.0.is_some() {
+                    self.tuple_bool_first = true;
+                }
+                HexFieldMode::Normal
+            }
+            HexFieldMode::NestedElem if self.count == 1 && self.tuple_bool_first => {
+                HexFieldMode::DirectBytes
+            }
+            _ => HexFieldMode::Normal,
+        };
+        value.serialize(StreamingHexJsonSerializer::new(self.w, elem_mode))?;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), StreamSerErr> {
+        match self.as_hex_bytes {
+            Some(true) => {
+                self.w.write_raw(b"\"")?;
+            }
+            Some(false) => {
+                self.w.write_raw(b"]")?;
+            }
+            None => {
+                if matches!(self.mode, HexFieldMode::DirectBytes | HexFieldMode::NestedElem) {
+                    self.w.write_raw(b"\"0x\"")?;
+                } else {
+                    self.w.write_raw(b"[]")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct U8Probe(Option<u8>);
+impl<'a> serde::Serializer for &'a mut U8Probe {
+    type Ok = ();
+    type Error = StreamSerErr;
+    type SerializeSeq = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTuple = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeMap = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeStruct = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeStructVariant = serde::ser::Impossible<(), StreamSerErr>;
+    fn serialize_u8(self, v: u8) -> Result<(), StreamSerErr> {
+        self.0 = Some(v);
+        Ok(())
+    }
+    fn serialize_bool(self, _: bool) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i8(self, _: i8) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i16(self, _: i16) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i32(self, _: i32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i64(self, _: i64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i128(self, _: i128) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u16(self, _: u16) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u32(self, _: u32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u64(self, _: u64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u128(self, _: u128) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_f32(self, _: f32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_f64(self, _: f64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_char(self, _: char) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_str(self, _: &str) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_none(self) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit(self) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, StreamSerErr> { Err(StreamSerErr(String::new())) }
+}
+
+struct BoolProbe(Option<bool>);
+impl<'a> serde::Serializer for &'a mut BoolProbe {
+    type Ok = ();
+    type Error = StreamSerErr;
+    type SerializeSeq = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTuple = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeMap = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeStruct = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeStructVariant = serde::ser::Impossible<(), StreamSerErr>;
+    fn serialize_bool(self, v: bool) -> Result<(), StreamSerErr> {
+        self.0 = Some(v);
+        Ok(())
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i8(self, _: i8) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i16(self, _: i16) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i32(self, _: i32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i64(self, _: i64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i128(self, _: i128) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u16(self, _: u16) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u32(self, _: u32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u64(self, _: u64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u128(self, _: u128) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_f32(self, _: f32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_f64(self, _: f64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_char(self, _: char) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_str(self, _: &str) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_none(self) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit(self) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, StreamSerErr> { Err(StreamSerErr(String::new())) }
+}
+
+struct StrKeyExtractor(Option<String>);
+impl<'a> serde::Serializer for &'a mut StrKeyExtractor {
+    type Ok = ();
+    type Error = StreamSerErr;
+    type SerializeSeq = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTuple = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeMap = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeStruct = serde::ser::Impossible<(), StreamSerErr>;
+    type SerializeStructVariant = serde::ser::Impossible<(), StreamSerErr>;
+    fn serialize_str(self, v: &str) -> Result<(), StreamSerErr> {
+        self.0 = Some(v.to_string());
+        Ok(())
+    }
+    fn serialize_bool(self, _: bool) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i8(self, _: i8) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i16(self, _: i16) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i32(self, _: i32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i64(self, _: i64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_i128(self, _: i128) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u8(self, _: u8) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u16(self, _: u16) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u32(self, _: u32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u64(self, _: u64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_u128(self, _: u128) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_f32(self, _: f32) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_f64(self, _: f64) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_char(self, _: char) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_none(self) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit(self) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, StreamSerErr> { Err(StreamSerErr(String::new())) }
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, StreamSerErr> { Err(StreamSerErr(String::new())) }
+}
+
+impl<'a> serde::ser::SerializeSeq for StreamingHexSeq<'a> {
+    type Ok = ();
+    type Error = StreamSerErr;
+    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), StreamSerErr> {
+        self.push_elem(value)
+    }
+    fn end(self) -> Result<(), StreamSerErr> {
+        self.finish()
+    }
+}
+
+impl<'a> serde::ser::SerializeTuple for StreamingHexSeq<'a> {
+    type Ok = ();
+    type Error = StreamSerErr;
+    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), StreamSerErr> {
+        self.push_elem(value)
+    }
+    fn end(self) -> Result<(), StreamSerErr> {
+        self.finish()
+    }
+}
+
+impl<'a> serde::ser::SerializeTupleStruct for StreamingHexSeq<'a> {
+    type Ok = ();
+    type Error = StreamSerErr;
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), StreamSerErr> {
+        self.push_elem(value)
+    }
+    fn end(self) -> Result<(), StreamSerErr> {
+        self.finish()
+    }
+}
+
+struct StreamingHexTupleVariant<'a> {
+    w: &'a mut LimitedWriter,
+    count: usize,
+}
+
+impl<'a> serde::ser::SerializeTupleVariant for StreamingHexTupleVariant<'a> {
+    type Ok = ();
+    type Error = StreamSerErr;
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), StreamSerErr> {
+        if self.count > 0 {
+            self.w.write_raw(b",")?;
+        }
+        value.serialize(StreamingHexJsonSerializer::new(self.w, HexFieldMode::Normal))?;
+        self.count += 1;
+        Ok(())
+    }
+    fn end(self) -> Result<(), StreamSerErr> {
+        self.w.write_raw(b"]}")?;
+        Ok(())
+    }
+}
+
+struct StreamingHexMap<'a> {
+    w: &'a mut LimitedWriter,
+    count: usize,
+    next_mode: HexFieldMode,
+    closing_brace_twice: bool,
+}
+
+impl<'a> StreamingHexMap<'a> {
+    fn mode_for_key(key: &str) -> HexFieldMode {
+        if is_rpc_byte_field(key) {
+            HexFieldMode::DirectBytes
+        } else if is_rpc_nested_byte_array_field(key) {
+            HexFieldMode::NestedByteArray
+        } else {
+            HexFieldMode::Normal
+        }
+    }
+}
+
+impl<'a> serde::ser::SerializeMap for StreamingHexMap<'a> {
+    type Ok = ();
+    type Error = StreamSerErr;
+    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> Result<(), StreamSerErr> {
+        if self.count > 0 {
+            self.w.write_raw(b",")?;
+        }
+        let mut ke = StrKeyExtractor(None);
+        self.next_mode = if key.serialize(&mut ke).is_ok() {
+            ke.0.as_deref().map(Self::mode_for_key).unwrap_or(HexFieldMode::Normal)
+        } else {
+            HexFieldMode::Normal
+        };
+        key.serialize(StreamingHexJsonSerializer::new(self.w, HexFieldMode::Normal))?;
+        self.w.write_raw(b":")?;
+        self.count += 1;
+        Ok(())
+    }
+    fn serialize_value<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), StreamSerErr> {
+        value.serialize(StreamingHexJsonSerializer::new(self.w, self.next_mode))
+    }
+    fn end(self) -> Result<(), StreamSerErr> {
+        self.w.write_raw(b"}")?;
+        Ok(())
+    }
+}
+
+impl<'a> serde::ser::SerializeStruct for StreamingHexMap<'a> {
+    type Ok = ();
+    type Error = StreamSerErr;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), StreamSerErr> {
+        if self.count > 0 {
+            self.w.write_raw(b",")?;
+        }
+        serde_json::to_writer(&mut *self.w, key).map_err(|e| StreamSerErr(e.to_string()))?;
+        self.w.write_raw(b":")?;
+        value.serialize(StreamingHexJsonSerializer::new(self.w, Self::mode_for_key(key)))?;
+        self.count += 1;
+        Ok(())
+    }
+    fn end(self) -> Result<(), StreamSerErr> {
+        if self.closing_brace_twice {
+            self.w.write_raw(b"}}")?;
+        } else {
+            self.w.write_raw(b"}")?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> serde::ser::SerializeStructVariant for StreamingHexMap<'a> {
+    type Ok = ();
+    type Error = StreamSerErr;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), StreamSerErr> {
+        serde::ser::SerializeStruct::serialize_field(self, key, value)
+    }
+    fn end(self) -> Result<(), StreamSerErr> {
+        serde::ser::SerializeStruct::end(self)
+    }
+}
+
+impl<'a> serde::Serializer for StreamingHexJsonSerializer<'a> {
+    type Ok = ();
+    type Error = StreamSerErr;
+    type SerializeSeq = StreamingHexSeq<'a>;
+    type SerializeTuple = StreamingHexSeq<'a>;
+    type SerializeTupleStruct = StreamingHexSeq<'a>;
+    type SerializeTupleVariant = StreamingHexTupleVariant<'a>;
+    type SerializeMap = StreamingHexMap<'a>;
+    type SerializeStruct = StreamingHexMap<'a>;
+    type SerializeStructVariant = StreamingHexMap<'a>;
+
+    fn serialize_bool(self, v: bool) -> Result<(), StreamSerErr> {
+        self.w.write_raw(if v { b"true" } else { b"false" })?;
+        Ok(())
+    }
+    fn serialize_i8(self, v: i8) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_i16(self, v: i16) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_i32(self, v: i32) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_i128(self, v: i128) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_u8(self, v: u8) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_u16(self, v: u16) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_u32(self, v: u32) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_u128(self, v: u128) -> Result<(), StreamSerErr> {
+        self.w.write_raw(v.to_string().as_bytes())?;
+        Ok(())
+    }
+    fn serialize_f32(self, v: f32) -> Result<(), StreamSerErr> {
+        serde_json::to_writer(&mut *self.w, &v).map_err(|e| StreamSerErr(e.to_string()))
+    }
+    fn serialize_f64(self, v: f64) -> Result<(), StreamSerErr> {
+        serde_json::to_writer(&mut *self.w, &v).map_err(|e| StreamSerErr(e.to_string()))
+    }
+    fn serialize_char(mut self, v: char) -> Result<(), StreamSerErr> {
+        let mut buf = [0u8; 4];
+        self.write_json_str(v.encode_utf8(&mut buf))
+    }
+    fn serialize_str(mut self, v: &str) -> Result<(), StreamSerErr> {
+        self.write_json_str(v)
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), StreamSerErr> {
+        if matches!(self.mode, HexFieldMode::DirectBytes | HexFieldMode::NestedElem) {
+            self.w.write_raw(b"\"0x")?;
+            for &b in v {
+                write_hex_byte(self.w, b)?;
+            }
+            self.w.write_raw(b"\"")?;
+            Ok(())
+        } else {
+            self.w.write_raw(b"[")?;
+            for (i, &b) in v.iter().enumerate() {
+                if i > 0 {
+                    self.w.write_raw(b",")?;
+                }
+                self.w.write_raw(b.to_string().as_bytes())?;
+            }
+            self.w.write_raw(b"]")?;
+            Ok(())
+        }
+    }
+    fn serialize_none(self) -> Result<(), StreamSerErr> {
+        self.w.write_raw(b"null")?;
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<(), StreamSerErr> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), StreamSerErr> {
+        self.w.write_raw(b"null")?;
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), StreamSerErr> {
+        self.w.write_raw(b"null")?;
+        Ok(())
+    }
+    fn serialize_unit_variant(
+        mut self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+    ) -> Result<(), StreamSerErr> {
+        self.write_json_str(variant)
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), StreamSerErr> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        mut self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<(), StreamSerErr> {
+        self.w.write_raw(b"{")?;
+        self.write_json_str(variant)?;
+        self.w.write_raw(b":")?;
+        value.serialize(StreamingHexJsonSerializer::new(self.w, HexFieldMode::Normal))?;
+        self.w.write_raw(b"}")?;
+        Ok(())
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, StreamSerErr> {
+        Ok(StreamingHexSeq::new(self.w, self.mode))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, StreamSerErr> {
+        Ok(StreamingHexSeq::new(self.w, self.mode))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, StreamSerErr> {
+        Ok(StreamingHexSeq::new(self.w, self.mode))
+    }
+    fn serialize_tuple_variant(
+        mut self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, StreamSerErr> {
+        self.w.write_raw(b"{")?;
+        self.write_json_str(variant)?;
+        self.w.write_raw(b":[")?;
+        Ok(StreamingHexTupleVariant {
+            w: self.w,
+            count: 0,
+        })
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, StreamSerErr> {
+        self.w.write_raw(b"{")?;
+        Ok(StreamingHexMap {
+            w: self.w,
+            count: 0,
+            next_mode: HexFieldMode::Normal,
+            closing_brace_twice: false,
+        })
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, StreamSerErr> {
+        self.w.write_raw(b"{")?;
+        Ok(StreamingHexMap {
+            w: self.w,
+            count: 0,
+            next_mode: HexFieldMode::Normal,
+            closing_brace_twice: false,
+        })
+    }
+    fn serialize_struct_variant(
+        mut self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, StreamSerErr> {
+        self.w.write_raw(b"{")?;
+        self.write_json_str(variant)?;
+        self.w.write_raw(b":{")?;
+        Ok(StreamingHexMap {
+            w: self.w,
+            count: 0,
+            next_mode: HexFieldMode::Normal,
+            closing_brace_twice: true,
+        })
+    }
+}
+
+/// Streams a `Block` directly into `LimitedWriter` one tx/witness/receipt at a time via
+/// `StreamingHexJsonSerializer` with ZERO intermediate `serde_json::Value` DOM blowup (`NETWORK-004`).
+fn write_block_json_capped(
+    w: &mut LimitedWriter,
+    blk: &Block,
+    include_witnesses: bool,
+    enrich_finalized_height: Option<u64>,
+) -> std::io::Result<()> {
+    fn write_hexified_item<T: serde::Serialize>(
+        w: &mut LimitedWriter,
+        item: &T,
+    ) -> std::io::Result<()> {
+        item.serialize(StreamingHexJsonSerializer::new(w, HexFieldMode::Normal))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::WriteZero, e.0))
+    }
+
+    w.write_raw(b"{\"header\":")?;
+    write_hexified_item(w, &blk.header)?;
+
+    w.write_raw(b",\"txs\":[")?;
+    for (i, tx) in blk.txs.iter().enumerate() {
+        if i > 0 {
+            w.write_raw(b",")?;
+        }
+        write_hexified_item(w, tx)?;
+    }
+
+    w.write_raw(b"],\"witnesses\":[")?;
+    if include_witnesses {
+        for (i, wit) in blk.witnesses.iter().enumerate() {
+            if i > 0 {
+                w.write_raw(b",")?;
+            }
+            write_hexified_item(w, wit)?;
+        }
+    }
+
+    w.write_raw(b"],\"receipts\":[")?;
+    for (i, rcpt) in blk.receipts.iter().enumerate() {
+        if i > 0 {
+            w.write_raw(b",")?;
+        }
+        write_hexified_item(w, rcpt)?;
+    }
+    w.write_raw(b"]")?;
+
+    if let Some(ref tip) = blk.proposer_tip_note {
+        w.write_raw(b",\"proposer_tip_note\":")?;
+        write_hexified_item(w, tip)?;
+    }
+    if let Some(ref seal) = blk.batch_seal {
+        w.write_raw(b",\"batch_seal\":")?;
+        write_hexified_item(w, seal)?;
+    }
+    if !blk.batch_seals.is_empty() {
+        w.write_raw(b",\"batch_seals\":[")?;
+        for (i, seal) in blk.batch_seals.iter().enumerate() {
+            if i > 0 {
+                w.write_raw(b",")?;
+            }
+            write_hexified_item(w, seal)?;
+        }
+        w.write_raw(b"]")?;
+    }
+    if let Some(ref qc) = blk.bft_qc {
+        w.write_raw(b",\"bft_qc\":")?;
+        write_hexified_item(w, qc)?;
+    }
+    if !blk.equivocation_evidence.is_empty() {
+        w.write_raw(b",\"equivocation_evidence\":[")?;
+        for (i, ev) in blk.equivocation_evidence.iter().enumerate() {
+            if i > 0 {
+                w.write_raw(b",")?;
+            }
+            write_hexified_item(w, ev)?;
+        }
+        w.write_raw(b"]")?;
+    }
+    if let Some(finalized_height) = enrich_finalized_height {
+        let block_hash = hex::encode(blk.header.block_hash());
+        let finalized = blk.header.height <= finalized_height;
+        w.write_raw(b",\"block_hash\":\"")?;
+        w.write_raw(block_hash.as_bytes())?;
+        w.write_raw(b"\",\"tx_count\":")?;
+        w.write_raw(blk.txs.len().to_string().as_bytes())?;
+        w.write_raw(b",\"finalized\":")?;
+        w.write_raw(if finalized { b"true" } else { b"false" })?;
+        w.write_raw(b",\"tx_hashes\":[")?;
+        for (i, r) in blk.receipts.iter().enumerate() {
+            if i > 0 {
+                w.write_raw(b",")?;
+            }
+            w.write_raw(b"\"")?;
+            w.write_raw(hex::encode(r.tx_hash).as_bytes())?;
+            w.write_raw(b"\"")?;
+        }
+        w.write_raw(b"]")?;
+    }
+    w.write_raw(b"}")
+}
+
+fn serialize_block_capped_bytes(
+    blk: &Block,
+    include_witnesses: bool,
+    enrich_finalized_height: Option<u64>,
+) -> std::result::Result<Vec<u8>, ()> {
+    let mut w = LimitedWriter::new(MAX_RPC_RESPONSE_BYTES);
+    write_block_json_capped(&mut w, blk, include_witnesses, enrich_finalized_height)
+        .map_err(|_| ())?;
+    Ok(w.into_vec())
+}
+
+/// Rejects unsupported query parameters (such as `?height=...`) on tip-only endpoints with HTTP 400 (`Grok STORAGE-002`).
+fn reject_unsupported_tip_query(endpoint: &str, query: &str) -> Option<Response<Full<Bytes>>> {
+    if query.is_empty() {
+        return None;
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        if key == "api_key" {
+            continue;
+        }
+        let msg = if key == "height" || key == "block" || key == "block_height" {
+            format!("historical `{key}` queries are not supported on {endpoint}; omit ?{key} to query current tip")
+        } else {
+            format!("unsupported query parameter `{key}` on {endpoint}")
+        };
+        return Some(json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": msg }),
+        ));
+    }
+    None
+}
+
 fn finality_cert_to_rpc_json(cert: crate::FinalityCertificate) -> Value {
     hexify_rpc_bytes(serde_json::to_value(cert).unwrap_or(Value::Null))
 }
@@ -1738,7 +2544,11 @@ fn build_supply_value(node: &FortNode) -> Value {
         .and_then(|m| m.supply_snapshot);
     let active = params.enable_fip104_supply_root() || persisted.is_some();
     let snap = node.supply_snapshot();
-    let root = format!("0x{}", hex::encode(snap.supply_root()));
+    let supply_ext = node.provider().get_supply_ext().unwrap_or_default();
+    let root = format!(
+        "0x{}",
+        hex::encode(fort_state::SupplyState::from(snap.clone()).supply_root_with_ext(&supply_ext))
+    );
     let cert = if finalized_height > 0 {
         node.get_finality_certificate(finalized_height)
     } else {
@@ -2126,6 +2936,8 @@ pub async fn start_rpc_server(
         ws_per_bucket: Arc::new(Mutex::new(HashMap::new())),
         ws_block_cache: Arc::new(tokio::sync::RwLock::new(None)),
         ws_block_cache_fill_lock: Arc::new(tokio::sync::Mutex::new(())),
+        prover_verify_sem: Arc::new(Semaphore::new(2)),
+        prover_reject_cache: Arc::new(Mutex::new((VecDeque::with_capacity(4096), HashSet::with_capacity(4096)))),
     });
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -2410,6 +3222,9 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path == "/supply" {
+        if let Some(err_resp) = reject_unsupported_tip_query("/supply", &query) {
+            return err_resp;
+        }
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || Ok(build_supply_value(&node_c))).await {
             Ok(v) => json_response(StatusCode::OK, v),
@@ -2418,6 +3233,9 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path == "/status" {
+        if let Some(err_resp) = reject_unsupported_tip_query("/status", &query) {
+            return err_resp;
+        }
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
             build_status_value(&node_c).map_err(|e| (-32000, e))
@@ -2430,6 +3248,9 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path == "/validators" {
+        if let Some(err_resp) = reject_unsupported_tip_query("/validators", &query) {
+            return err_resp;
+        }
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || Ok(build_validators_value(&node_c))).await {
             Ok(v) => json_response(StatusCode::OK, v),
@@ -2442,6 +3263,9 @@ async fn handle_http_route(
     }
 
     if method == Method::GET && path == "/committee" {
+        if let Some(err_resp) = reject_unsupported_tip_query("/committee", &query) {
+            return err_resp;
+        }
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
             let height = node_c.latest_height();
@@ -2937,7 +3761,16 @@ async fn handle_http_route(
             return rest_quorum_not_ready();
         }
         return match res {
-            Ok(v) => json_response(StatusCode::OK, v),
+            Ok(v) => {
+                let mut resp = json_response(StatusCode::OK, v);
+                resp.headers_mut().insert(
+                    "x-fortitude-privacy-warning",
+                    http::HeaderValue::from_static(
+                        "direct-nullifier-lookup-reveals-query-to-rpc-operator; prefer-local-sync",
+                    ),
+                );
+                resp
+            }
             Err((_, e)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
         };
     }
@@ -3005,24 +3838,42 @@ async fn handle_http_route(
             );
         }
         let node_c = node.clone();
+        // `NETWORK-004`: Stream blocks directly into a hard-capped `LimitedWriter(MAX_RPC_RESPONSE_BYTES)`!
         return match run_blocking_rpc(&policy, move || {
             let fh = node_c.finalized_height();
-            let mut blocks = Vec::new();
+            let mut blocks_buf = LimitedWriter::new(MAX_RPC_RESPONSE_BYTES);
+            let mut count = 0usize;
+            if blocks_buf.write_raw(b"[").is_err() {
+                return Err((413, "response too large".to_string()));
+            }
             for h in from..=to {
                 if let Some(blk) = get_visible_block(&node_c, req_quorum, h) {
-                    blocks.push(enrich_block_value(blk, include_witnesses, fh));
+                    if count > 0 && blocks_buf.write_raw(b",").is_err() {
+                        return Err((413, "response too large".to_string()));
+                    }
+                    if write_block_json_capped(&mut blocks_buf, &blk, include_witnesses, Some(fh)).is_err() {
+                        return Err((413, "response too large".to_string()));
+                    }
+                    count += 1;
                 }
             }
-            Ok(json!({
-                "from": from,
-                "to": to,
-                "count": blocks.len(),
-                "blocks": blocks,
-            }))
+            if blocks_buf.write_raw(b"]").is_err() {
+                return Err((413, "response too large".to_string()));
+            }
+            let prefix = format!("{{\"from\":{from},\"to\":{to},\"count\":{count},\"blocks\":");
+            let mut final_w = LimitedWriter::new(MAX_RPC_RESPONSE_BYTES);
+            if final_w.write_raw(prefix.as_bytes()).is_err()
+                || final_w.write_raw(&blocks_buf.into_vec()).is_err()
+                || final_w.write_raw(b"}").is_err()
+            {
+                return Err((413, "response too large".to_string()));
+            }
+            Ok(final_w.into_vec())
         })
         .await
         {
-            Ok(v) => json_response(StatusCode::OK, v),
+            Ok(bytes) => raw_json_response(StatusCode::OK, bytes),
+            Err((413, _)) => json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": "response too large" })),
             Err((_, msg)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": msg })),
         };
     }
@@ -3053,6 +3904,7 @@ async fn handle_http_route(
     }
 
     // Block lookup by canonical 32-byte header hash: `GET /block/hash/{hash}?witnesses=false`
+    // `NETWORK-004`: Stream directly through `write_block_json_capped` (ZERO 40× DOM blowup)!
     if method == Method::GET && path.starts_with("/block/hash/") {
         let hash_hex = &path["/block/hash/".len()..];
         let hash = match parse_hash32(hash_hex) {
@@ -3063,14 +3915,29 @@ async fn handle_http_route(
         let req_quorum = policy.require_quorum_readiness;
         let node_c = node.clone();
         return match run_blocking_rpc(&policy, move || {
-            Ok(get_visible_block_by_hash(&node_c, req_quorum, &hash)
-                .map(|blk| enrich_block_value(blk, include_witnesses, node_c.finalized_height())))
+            let Some(blk) = get_visible_block_by_hash(&node_c, req_quorum, &hash) else {
+                return Ok(None);
+            };
+            let fin_h = node_c.finalized_height();
+            match serialize_block_capped_bytes(&blk, include_witnesses, Some(fin_h)) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(()) => Err((
+                    -32001,
+                    "block response exceeds MAX_RPC_RESPONSE_BYTES; retry with ?witnesses=false"
+                        .to_string(),
+                )),
+            }
         })
         .await
         {
-            Ok(Some(v)) => json_response(StatusCode::OK, v),
+            Ok(Some(bytes)) => raw_json_response(StatusCode::OK, bytes),
             Ok(None) => json_response(StatusCode::NOT_FOUND, json!({ "error": "block not found" })),
-            Err((_, msg)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": msg })),
+            Err((-32001, msg)) => {
+                json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": msg }))
+            }
+            Err((_, msg)) => {
+                json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": msg }))
+            }
         };
     }
 
@@ -3121,34 +3988,38 @@ async fn handle_http_route(
         let omit_witnesses = query.split('&').any(|p| p == "witnesses=false");
         let header_only = query.split('&').any(|p| p == "header_only=true");
         let node_c = node.clone();
+        // `NETWORK-004`: Stream full block JSON through `LimitedWriter(MAX_RPC_RESPONSE_BYTES)` without 40× DOM blowup!
         return match run_blocking_rpc(&policy, move || {
-            Ok(get_visible_block(&node_c, req_quorum, height).map(|mut blk| {
-                if header_only {
-                    let block_hash = format!("0x{}", hex::encode(blk.header.block_hash()));
-                    let finalized = blk.header.height <= node_c.finalized_height();
-                    let tx_count = blk.txs.len();
-                    let receipt_count = blk.receipts.len();
-                    let seal_count = blk.all_batch_seals().map(|s| s.len()).unwrap_or(0);
-                    return json!({
-                        "header": hexify_rpc_bytes(serde_json::to_value(&blk.header).unwrap_or_else(|_| json!({}))),
-                        "block_hash": block_hash,
-                        "finalized": finalized,
-                        "tx_count": tx_count,
-                        "receipt_count": receipt_count,
-                        "seal_count": seal_count,
-                    });
-                }
-                // Witness-separated light-client / sync fetch (`[N-01]`): omit large PQ witness payloads.
-                if omit_witnesses {
-                    blk.witnesses.clear();
-                }
-                serde_json::to_value(blk).unwrap()
-            }))
+            let Some(blk) = get_visible_block(&node_c, req_quorum, height) else {
+                return Ok(None);
+            };
+            if header_only {
+                let block_hash = format!("0x{}", hex::encode(blk.header.block_hash()));
+                let finalized = blk.header.height <= node_c.finalized_height();
+                let tx_count = blk.txs.len();
+                let receipt_count = blk.receipts.len();
+                let seal_count = blk.all_batch_seals().map(|s| s.len()).unwrap_or(0);
+                let v = json!({
+                    "header": hexify_rpc_bytes(serde_json::to_value(&blk.header).unwrap_or_else(|_| json!({}))),
+                    "block_hash": block_hash,
+                    "finalized": finalized,
+                    "tx_count": tx_count,
+                    "receipt_count": receipt_count,
+                    "seal_count": seal_count,
+                });
+                let bytes = serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec());
+                return Ok(Some(bytes));
+            }
+            match serialize_block_capped_bytes(&blk, !omit_witnesses, None) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(()) => Err((413, "response too large".to_string())),
+            }
         })
         .await
         {
-            Ok(Some(v)) => json_response(StatusCode::OK, v),
+            Ok(Some(bytes)) => raw_json_response(StatusCode::OK, bytes),
             Ok(None) => json_response(StatusCode::NOT_FOUND, json!({ "error": "block not found" })),
+            Err((413, _)) => json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": "response too large" })),
             Err((_, msg)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": msg })),
         };
     }
@@ -3854,7 +4725,16 @@ async fn handle_http_route(
             return rest_quorum_not_ready();
         }
         return match res {
-            Ok(Some(v)) => json_response(StatusCode::OK, v),
+            Ok(Some(v)) => {
+                let mut resp = json_response(StatusCode::OK, v);
+                resp.headers_mut().insert(
+                    "x-fortitude-privacy-warning",
+                    http::HeaderValue::from_static(
+                        "direct-note-path-lookup-reveals-leaf-index-to-rpc-operator; prefer-local-sync",
+                    ),
+                );
+                resp
+            }
             Ok(None) => json_response(
                 StatusCode::NOT_FOUND,
                 json!({ "error": "note leaf not found" }),
@@ -3978,6 +4858,17 @@ async fn handle_http_route(
 
     if method == Method::POST && path == "/prover/submit-batch" {
         const MAX_SEALED_BATCH_HTTP_BYTES: usize = 8 * 1024 * 1024;
+        // `NETWORK-006`: Charge weighted rate-limit cost (25 permits) BEFORE decoding or verifying STARKs!
+        let prover_extra = clamped_permit_cost(active_limiter, 25).saturating_sub(1);
+        if prover_extra > 0 && !active_limiter.try_consume_burst(bucket_key, prover_extra) {
+            return rate_limited(
+                active_limiter.burst_window.as_millis().div_ceil(1000) as u64,
+                json!({
+                    "error": "rate_limited",
+                    "message": "prover batch submission rate limit exhausted",
+                }),
+            );
+        }
         let is_binary = req
             .headers()
             .get(hyper::header::CONTENT_TYPE)
@@ -3994,6 +4885,19 @@ async fn handle_http_route(
             Ok(b) => b,
             Err(resp) => return resp,
         };
+        // `NETWORK-006`: O(1) negative reject cache hit BEFORE deserialization or STARK verification!
+        let content_digest = {
+            let mut h_in = Vec::with_capacity(48);
+            h_in.extend_from_slice(b"fort:rpc:sb:v1:");
+            h_in.extend_from_slice(&sha3_256(&collected));
+            sha3_256(&h_in)
+        };
+        if policy.prover_reject_cache.lock().unwrap().1.contains(&content_digest) {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "sealed batch previously rejected (cached)" }),
+            );
+        }
         let sb: crate::prover_network::SealedBatch = if is_binary {
             match postcard::from_bytes(&collected) {
                 Ok(v) => v,
@@ -4015,7 +4919,141 @@ async fn handle_http_route(
                 }
             }
         };
+        // `NETWORK-006` + `ZK-001`: Cheap structural, chain_id, field, anchor, and nullifier checks
+        // BEFORE acquiring `prover_verify_sem` or running expensive STARK verification!
+        let next_h = node.latest_height() + 1;
+        let active_params = node.active_protocol_params(next_h);
+        if !active_params.enable_multi_batch_seal() {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("sealed batch requires Protocol V14+ (current={})", active_params.protocol_version) }),
+            );
+        }
+        if sb.txs.is_empty()
+            || sb.txs.len() > active_params.max_txs_per_block
+            || sb.seal.batch_size as usize != sb.txs.len()
+            || sb.seal.chain_id as u64 != node.chain_id()
+            || sb.seal.seal_bytes.is_empty()
+            || crate::prover_network::shape_for_batch_size(sb.seal.batch_size).is_err()
+        {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "sealed batch header/size/shape/chain_id invalid" }),
+            );
+        }
+        let mut pre_nfs = HashSet::with_capacity(sb.txs.len() * 2);
+        let mut pre_cms = HashSet::with_capacity(sb.txs.len() * 2);
+        let mut pre_gas: u64 = 0;
+        let pq_cost = node.vm().pq_fuel().shielded_proof_verify;
+        for (i, body) in sb.txs.iter().enumerate() {
+            if body.chain_id != node.chain_id()
+                || body.gas_limit == 0
+                || body.gas_limit > active_params.max_tx_gas
+            {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sealed batch tx[{i}] chain_id/gas_limit invalid") }),
+                );
+            }
+            pre_gas = match pre_gas.checked_add(body.gas_limit) {
+                Some(g) if g <= active_params.max_block_gas => g,
+                _ => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": "sealed batch declared gas exceeds max_block_gas" }),
+                    );
+                }
+            };
+            if let Err(e) = active_params.check_deployment(&body.kind) {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sealed batch tx[{i}] deployment rejected: {e}") }),
+                );
+            }
+            let TxKind::Shielded(ref s) = body.kind else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sealed batch tx[{i}] is not shielded") }),
+                );
+            };
+            if s.fee_sponsor.is_some()
+                || s.target_contract == Some(Address::ZERO)
+                || (s.deploy_salt.is_some() && s.target_contract.is_some())
+            {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sealed batch tx[{i}] invalid sponsor/target/deploy_salt combination") }),
+                );
+            }
+            if let Err(e) = fort_crypto::validate_sealed_batch_tx_fields(
+                &s.nullifiers,
+                &s.output_commitments,
+                &s.encrypted_notes,
+                s.fee,
+                body.gas_limit,
+                s.disclosed_value,
+                s.has_mode_b_deposit,
+                node.vm().pq_fuel(),
+            ) {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sealed batch tx[{i}] violates ZK-001 invariants: {e}") }),
+                );
+            }
+            if let Err(e) = fort_crypto::validate_unique_output_commitments(&s.output_commitments) {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sealed batch tx[{i}] duplicate output commitment: {e}") }),
+                );
+            }
+            for cm in &s.output_commitments {
+                if !pre_cms.insert(*cm)
+                    || node.provider().has_note_commitment(cm).unwrap_or(true)
+                {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("sealed batch tx[{i}] duplicate or already-committed output commitment") }),
+                    );
+                }
+            }
+            let base_fee = node.base_fee_for(s.target_contract);
+            let min_fee = crate::scheduler::required_shielded_base_fee(
+                active_params.fixed_resource_fees,
+                base_fee,
+                body.gas_limit,
+                pq_cost,
+                s,
+            )
+            .unwrap_or(u128::MAX);
+            if s.fee < min_fee {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sealed batch tx[{i}] fee {} below floor {min_fee}", s.fee) }),
+                );
+            }
+            if !node.provider().is_known_note_root(&s.anchor_root).unwrap_or(false) {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("sealed batch tx[{i}] references unknown note anchor") }),
+                );
+            }
+            for nf in &s.nullifiers {
+                if !pre_nfs.insert(*nf) || node.provider().has_nullifier(nf).unwrap_or(true) {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("sealed batch tx[{i}] duplicate or spent nullifier") }),
+                    );
+                }
+            }
+        }
+        let Ok(_prover_permit) = policy.prover_verify_sem.clone().try_acquire_owned() else {
+            return json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": "prover verification concurrency limit reached; retry shortly" }),
+            );
+        };
         let node_c = node.clone();
+        let reject_cache = policy.prover_reject_cache.clone();
         return match run_blocking_rpc(&policy, move || {
             node_c
                 .submit_sealed_batch(sb)
@@ -4033,7 +5071,22 @@ async fn handle_http_route(
                     "queue_len": node.sealed_batch_queue_len(),
                 }),
             ),
-            Err((_, msg)) => json_response(StatusCode::BAD_REQUEST, json!({ "error": msg })),
+            Err((_, msg)) => {
+                let lower = msg.to_ascii_lowercase();
+                let transient = lower.contains("queue full") || lower.contains("anchor");
+                if !transient {
+                    let mut guard = reject_cache.lock().unwrap();
+                    if guard.1.insert(content_digest) {
+                        guard.0.push_back(content_digest);
+                        while guard.0.len() > 4096 {
+                            if let Some(old) = guard.0.pop_front() {
+                                guard.1.remove(&old);
+                            }
+                        }
+                    }
+                }
+                json_response(StatusCode::BAD_REQUEST, json!({ "error": msg }))
+            }
         };
     }
 
@@ -4163,19 +5216,21 @@ async fn handle_http_route(
                 } else {
                     item_cost
                 };
-                let resp_item = if extra_cost > 0 && !active_limiter.try_consume_burst(bucket_key, extra_cost) {
-                    json!({
+                let item_bytes = if extra_cost > 0
+                    && !active_limiter.try_consume_burst(bucket_key, extra_cost)
+                {
+                    let err_val = json!({
                         "jsonrpc": "2.0",
                         "id": item_id,
                         "error": {
                             "code": -32029,
                             "message": "RPC request budget exhausted",
                         },
-                    })
+                    });
+                    serde_json::to_vec(&err_val).unwrap_or_else(|_| b"{}".to_vec())
                 } else {
-                    execute_json_rpc_value(&node, &policy, item).await
+                    execute_json_rpc_bytes(&node, &policy, item).await
                 };
-                let item_bytes = serde_json::to_vec(&resp_item).unwrap_or_else(|_| b"{}".to_vec());
                 let comma_len = usize::from(idx > 0);
                 if batch_buf
                     .len()
@@ -4228,35 +5283,91 @@ async fn handle_http_route(
             );
         }
 
-        let resp_val = execute_json_rpc_value(&node, &policy, parsed).await;
-        return json_response(StatusCode::OK, resp_val);
+        let resp_bytes = execute_json_rpc_bytes(&node, &policy, parsed).await;
+        return raw_json_response(StatusCode::OK, resp_bytes);
     }
 
     json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" }))
 }
 
-async fn execute_json_rpc_value(
+/// Streams JSON-RPC responses directly to capped UTF-8 JSON bytes, routing `fort_getBlock`,
+/// `fort_getBlockByNumber`, and `fort_getBlockByHash` through `write_block_json_capped` so large
+/// blocks NEVER allocate a 40× `serde_json::Value` DOM (`NETWORK-004`)!
+async fn execute_json_rpc_bytes(
     node: &FortNode,
     policy: &RpcRuntimePolicy,
     item: Value,
-) -> Value {
+) -> Vec<u8> {
     let rpc: JsonRpcReq = match serde_json::from_value(item) {
         Ok(v) => v,
         Err(e) => {
-            return json!({
+            return serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
                 "error": { "code": -32600, "message": format!("invalid request: {e}") },
-            });
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
         }
     };
     let id = rpc.id.unwrap_or(Value::Null);
+    if matches!(
+        rpc.method.as_str(),
+        "fort_getBlock" | "fort_getBlockByNumber" | "fort_getBlockByHash" | "fort_getBlocks"
+    ) {
+        let streamed = tokio::time::timeout(
+            RPC_CALL_TIMEOUT,
+            dispatch_json_rpc_block_stream(node, policy, &rpc.method, rpc.params),
+        )
+        .await;
+        return match streamed {
+            Ok(Ok(Some(raw_block_bytes))) => {
+                let id_bytes = serde_json::to_vec(&id).unwrap_or_else(|_| b"null".to_vec());
+                let total = 27 + id_bytes.len() + raw_block_bytes.len();
+                if total > MAX_RPC_RESPONSE_BYTES {
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32001,
+                            "message": "block response exceeds MAX_RPC_RESPONSE_BYTES; retry with include_witnesses=false",
+                        },
+                    }))
+                    .unwrap_or_else(|_| b"{}".to_vec())
+                } else {
+                    let mut out = Vec::with_capacity(total);
+                    out.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+                    out.extend_from_slice(&id_bytes);
+                    out.extend_from_slice(b",\"result\":");
+                    out.extend_from_slice(&raw_block_bytes);
+                    out.push(b'}');
+                    out
+                }
+            }
+            Ok(Ok(None)) => {
+                serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }))
+                    .unwrap_or_else(|_| b"{}".to_vec())
+            }
+            Ok(Err((code, msg))) => serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg },
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec()),
+            Err(_) => serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": "RPC request timed out" },
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec()),
+        };
+    }
+
     let dispatched = tokio::time::timeout(
         RPC_CALL_TIMEOUT,
         dispatch_json_rpc(node, policy, &rpc.method, rpc.params),
     )
     .await;
-    match dispatched {
+    let resp_val = match dispatched {
         Ok(Ok(val)) => json!({ "jsonrpc": "2.0", "id": id, "result": val }),
         Ok(Err((code, msg))) => {
             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })
@@ -4266,6 +5377,181 @@ async fn execute_json_rpc_value(
             "id": id,
             "error": { "code": -32000, "message": "RPC request timed out" },
         }),
+    };
+    let resp_hex = hexify_rpc_bytes(resp_val);
+    serde_json::to_vec(&resp_hex).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+/// Direct streaming dispatcher for `fort_getBlock`, `fort_getBlockByNumber`, and `fort_getBlockByHash`
+/// via `write_block_json_capped` (`NETWORK-004`).
+async fn dispatch_json_rpc_block_stream(
+    node: &FortNode,
+    policy: &RpcRuntimePolicy,
+    method: &str,
+    params: Value,
+) -> std::result::Result<Option<Vec<u8>>, (i32, String)> {
+    let req_quorum = policy.require_quorum_readiness;
+    match method {
+        "fort_getBlock" => {
+            let h_val = param_at(&params, "height", 0)
+                .or_else(|| params.get("block"))
+                .ok_or_else(|| (-32602, "missing height".to_string()))?;
+            let h = resolve_block_tag_value(node, req_quorum, h_val).map_err(|e| (-32602, e))?;
+            let include_witnesses = param_at(&params, "include_witnesses", 1)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || {
+                let blk = get_visible_block(&node_c, req_quorum, h)
+                    .ok_or_else(|| (-32000, "block not found".to_string()))?;
+                serialize_block_capped_bytes(&blk, include_witnesses, None)
+                    .map(Some)
+                    .map_err(|_| {
+                        (
+                            -32001,
+                            "block response exceeds MAX_RPC_RESPONSE_BYTES; retry with include_witnesses=false"
+                                .to_string(),
+                        )
+                    })
+            })
+            .await
+        }
+        "fort_getBlockByNumber" => {
+            let h_val = param_at(&params, "block", 0)
+                .or_else(|| params.get("height"))
+                .ok_or_else(|| (-32602, "missing block number or tag".to_string()))?;
+            let h = resolve_block_tag_value(node, req_quorum, h_val).map_err(|e| (-32602, e))?;
+            let include_witnesses = param_at(&params, "include_witnesses", 1)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || {
+                let Some(blk) = get_visible_block(&node_c, req_quorum, h) else {
+                    return Ok(None);
+                };
+                serialize_block_capped_bytes(
+                    &blk,
+                    include_witnesses,
+                    Some(node_c.finalized_height()),
+                )
+                .map(Some)
+                .map_err(|_| {
+                    (
+                        -32001,
+                        "block response exceeds MAX_RPC_RESPONSE_BYTES; retry with include_witnesses=false"
+                            .to_string(),
+                    )
+                })
+            })
+            .await
+        }
+        "fort_getBlockByHash" => {
+            let hash_s = param_at(&params, "block_hash", 0)
+                .or_else(|| params.get("hash"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing block_hash".to_string()))?;
+            let hash = parse_hash32(hash_s).map_err(|e| (-32602, e))?;
+            let include_witnesses = param_at(&params, "include_witnesses", 1)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || {
+                let Some(blk) = get_visible_block_by_hash(&node_c, req_quorum, &hash) else {
+                    return Ok(None);
+                };
+                serialize_block_capped_bytes(
+                    &blk,
+                    include_witnesses,
+                    Some(node_c.finalized_height()),
+                )
+                .map(Some)
+                .map_err(|_| {
+                    (
+                        -32001,
+                        "block response exceeds MAX_RPC_RESPONSE_BYTES; retry with include_witnesses=false"
+                            .to_string(),
+                    )
+                })
+            })
+            .await
+        }
+        "fort_getBlocks" => {
+            let from_v = param_at(&params, "from", 0)
+                .or_else(|| params.get("from_block"))
+                .ok_or_else(|| (-32602, "missing `from` height".to_string()))?;
+            let raw_from =
+                resolve_block_tag_value(node, req_quorum, from_v).map_err(|e| (-32602, e))?;
+            if is_finalized_tag_val(from_v) && raw_from == 0 {
+                return Ok(Some(b"[]".to_vec()));
+            }
+            let from = raw_from.max(1);
+            let tip = effective_tip_height(node, req_quorum);
+            let to = match param_at(&params, "to", 1).or_else(|| params.get("to_block")) {
+                Some(v) if !v.is_null() => {
+                    resolve_block_tag_value(node, req_quorum, v).map_err(|e| (-32602, e))?
+                }
+                _ => from.saturating_add(19),
+            }
+            .min(tip);
+            let include_witnesses = param_at(&params, "include_witnesses", 2)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if to < from {
+                return Ok(Some(b"[]".to_vec()));
+            }
+            let range_len = (to - from + 1) as usize;
+            if range_len > MAX_BLOCKS_BATCH_RANGE {
+                return Err((
+                    -32602,
+                    format!("block range exceeds maximum of {MAX_BLOCKS_BATCH_RANGE} blocks"),
+                ));
+            }
+            if include_witnesses && range_len > MAX_WITNESS_BLOCKS_RANGE {
+                return Err((
+                    -32602,
+                    format!(
+                        "include_witnesses=true is only permitted for ranges of at most {MAX_WITNESS_BLOCKS_RANGE} blocks"
+                    ),
+                ));
+            }
+            let node_c = node.clone();
+            run_blocking_rpc(policy, move || {
+                let fh = node_c.finalized_height();
+                let mut w = LimitedWriter::new(MAX_RPC_RESPONSE_BYTES);
+                w.write_raw(b"[").map_err(|_| {
+                    (-32001, "block range response exceeds MAX_RPC_RESPONSE_BYTES".to_string())
+                })?;
+                let mut count = 0usize;
+                for h in from..=to {
+                    if let Some(blk) = get_visible_block(&node_c, req_quorum, h) {
+                        if count > 0 {
+                            w.write_raw(b",").map_err(|_| {
+                                (
+                                    -32001,
+                                    "block range response exceeds MAX_RPC_RESPONSE_BYTES"
+                                        .to_string(),
+                                )
+                            })?;
+                        }
+                        write_block_json_capped(&mut w, &blk, include_witnesses, Some(fh))
+                            .map_err(|_| {
+                                (
+                                    -32001,
+                                    "block range response exceeds MAX_RPC_RESPONSE_BYTES; retry with include_witnesses=false"
+                                        .to_string(),
+                                )
+                            })?;
+                        count += 1;
+                    }
+                }
+                w.write_raw(b"]").map_err(|_| {
+                    (-32001, "block range response exceeds MAX_RPC_RESPONSE_BYTES".to_string())
+                })?;
+                Ok(Some(w.into_vec()))
+            })
+            .await
+        }
+        _ => Err((-32601, format!("method not found: {method}"))),
     }
 }
 
@@ -5543,14 +6829,15 @@ async fn get_or_build_ws_block_fanout(
         let head_result_json: Arc<str> = Arc::from(
             serde_json::to_string(&head_val).unwrap_or_else(|_| "{}".to_string()),
         );
-        let no_wit_val = enrich_block_value(blk.clone(), false, fh);
-        let block_no_witness_json: Arc<str> = Arc::from(
-            serde_json::to_string(&no_wit_val).unwrap_or_else(|_| "{}".to_string()),
-        );
-        let with_wit_val = enrich_block_value(blk.clone(), true, fh);
-        let block_with_witness_json: Arc<str> = Arc::from(
-            serde_json::to_string(&with_wit_val).unwrap_or_else(|_| "{}".to_string()),
-        );
+        // `NETWORK-004`: Stream WS block fanout JSON through `LimitedWriter` without building 40× Value DOMs!
+        let block_no_witness_json: Arc<str> = match serialize_block_capped_bytes(&blk, false, Some(fh)) {
+            Ok(bytes) => Arc::from(String::from_utf8(bytes).unwrap_or_else(|_| "{}".to_string())),
+            Err(()) => Arc::from("{}"),
+        };
+        let block_with_witness_json: Arc<str> = match serialize_block_capped_bytes(&blk, true, Some(fh)) {
+            Ok(bytes) => Arc::from(String::from_utf8(bytes).unwrap_or_else(|_| "{}".to_string())),
+            Err(()) => Arc::from("{}"),
+        };
         let mut logs = Vec::new();
         let mut log_index = 0u32;
         for receipt in &blk.receipts {
@@ -6118,6 +7405,74 @@ fn handle_ws_upgrade(
                                                 if let Some(_ws_call_permits) =
                                                     active_limiter.try_acquire_weighted(&bucket_key, cost)
                                                 {
+                                                    if matches!(
+                                                        other,
+                                                        "fort_getBlock"
+                                                            | "fort_getBlockByNumber"
+                                                            | "fort_getBlockByHash"
+                                                            | "fort_getBlocks"
+                                                    ) {
+                                                        // `NETWORK-004`: Stream block JSON directly over WebSocket
+                                                        // without materializing a `serde_json::Value` DOM!
+                                                        let streamed_out = match tokio::time::timeout(
+                                                            RPC_CALL_TIMEOUT,
+                                                            dispatch_json_rpc_block_stream(
+                                                                &node,
+                                                                &policy,
+                                                                other,
+                                                                rpc.params,
+                                                            ),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(Ok(Some(raw_bytes))) => {
+                                                                let id_bytes = serde_json::to_vec(&id)
+                                                                    .unwrap_or_else(|_| b"null".to_vec());
+                                                                let total = 27 + id_bytes.len() + raw_bytes.len();
+                                                                if total > MAX_RPC_RESPONSE_BYTES {
+                                                                    serde_json::to_string(&json!({
+                                                                        "jsonrpc": "2.0",
+                                                                        "id": id,
+                                                                        "error": {
+                                                                            "code": -32001,
+                                                                            "message": "block response exceeds MAX_RPC_RESPONSE_BYTES; retry with include_witnesses=false",
+                                                                        },
+                                                                    }))
+                                                                    .unwrap_or_else(|_| "{}".into())
+                                                                } else {
+                                                                    let mut out = Vec::with_capacity(total);
+                                                                    out.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+                                                                    out.extend_from_slice(&id_bytes);
+                                                                    out.extend_from_slice(b",\"result\":");
+                                                                    out.extend_from_slice(&raw_bytes);
+                                                                    out.push(b'}');
+                                                                    String::from_utf8(out).unwrap_or_else(|_| "{}".into())
+                                                                }
+                                                            }
+                                                            Ok(Ok(None)) => serde_json::to_string(&json!({
+                                                                "jsonrpc": "2.0",
+                                                                "id": id,
+                                                                "result": Value::Null,
+                                                            }))
+                                                            .unwrap_or_else(|_| "{}".into()),
+                                                            Ok(Err((code, msg))) => serde_json::to_string(&json!({
+                                                                "jsonrpc": "2.0",
+                                                                "id": id,
+                                                                "error": { "code": code, "message": msg },
+                                                            }))
+                                                            .unwrap_or_else(|_| "{}".into()),
+                                                            Err(_) => serde_json::to_string(&json!({
+                                                                "jsonrpc": "2.0",
+                                                                "id": id,
+                                                                "error": { "code": -32000, "message": "RPC request timed out" },
+                                                            }))
+                                                            .unwrap_or_else(|_| "{}".into()),
+                                                        };
+                                                        if !ws_send_bounded(&mut ws, Message::Text(streamed_out.into())).await {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    }
                                                     match tokio::time::timeout(
                                                         RPC_CALL_TIMEOUT,
                                                         dispatch_json_rpc(&node, &policy, other, rpc.params),
@@ -6151,6 +7506,8 @@ fn handle_ws_upgrade(
                                     }
                                 }
                             };
+                            // `NETWORK-015`: Apply `hexify_rpc_bytes` uniformly to WebSocket JSON-RPC replies!
+                            let resp_val = hexify_rpc_bytes(resp_val);
                             if let Ok(out) = serde_json::to_string(&resp_val) {
                                 let final_out = if out.len() > MAX_RPC_RESPONSE_BYTES {
                                     let id = resp_val.get("id").cloned().unwrap_or(Value::Null);
@@ -6312,6 +7669,8 @@ fn partner_api_key_hash_authentication_is_strict() {
         ws_per_bucket: Arc::new(Mutex::new(HashMap::new())),
         ws_block_cache: Arc::new(tokio::sync::RwLock::new(None)),
         ws_block_cache_fill_lock: Arc::new(tokio::sync::Mutex::new(())),
+        prover_verify_sem: Arc::new(Semaphore::new(2)),
+        prover_reject_cache: Arc::new(Mutex::new((VecDeque::new(), HashSet::new()))),
     };
 
     let expected1 = Some(("routescan".to_string(), hex::encode(&digest1[..8])));

@@ -162,90 +162,28 @@ fn build_chunk_proof(leaves: &[[u8; 32]], mut idx: usize) -> Vec<(bool, [u8; 32]
     proof
 }
 
-/// Builds a real 10-level arity-8 tree opening for a single region (`reg_idx` in `0..num_regions`).
-/// Returns `(comm_r, region_bytes_4096, siblings_55_x_32)`.
-fn build_synthetic_octary_opening(reg_bytes: &[u8; 4096], reg_idx: u32, salt: u8) -> ([u8; 32], Vec<u8>) {
-    let mut lvl1 = [[0u8; 32]; 16];
-    for g in 0..16usize {
-        let mut ch = [[0u8; 32]; 8];
-        for c in 0..8usize {
-            let s = (g * 8 + c) * 32;
-            ch[c].copy_from_slice(&reg_bytes[s..s + 32]);
-        }
-        lvl1[g] = octary_hash8(&ch);
-    }
-    let mut sub0 = [[0u8; 32]; 8];
-    let mut sub1 = [[0u8; 32]; 8];
-    sub0.copy_from_slice(&lvl1[0..8]);
-    sub1.copy_from_slice(&lvl1[8..16]);
-    let r0 = octary_hash8(&sub0);
-    let r1 = octary_hash8(&sub1);
-
-    let pair_pos = ((reg_idx % 4) * 2) as usize;
-    let mut sibs = Vec::with_capacity(55 * 32);
-    let mut p_children = [[0u8; 32]; 8];
-    for c in 0..8usize {
-        if c == pair_pos {
-            p_children[c] = r0;
-        } else if c == pair_pos + 1 {
-            p_children[c] = r1;
-        } else {
-            let h = sha3_256(&[salt, 2, c as u8]);
-            p_children[c] = h;
-            sibs.extend_from_slice(&h);
-        }
-    }
-    let mut cur = octary_hash8(&p_children);
-    let mut idx = (reg_idx / 4) as usize;
-    for lvl in 3..=9u8 {
-        let pos = idx % 8;
-        let mut lc = [[0u8; 32]; 8];
-        for c in 0..8usize {
-            if c == pos {
-                lc[c] = cur;
-            } else {
-                let h = sha3_256(&[salt, lvl, c as u8]);
-                lc[c] = h;
-                sibs.extend_from_slice(&h);
-            }
-        }
-        cur = octary_hash8(&lc);
-        idx /= 8;
-    }
-    assert_eq!(sibs.len(), 55 * 32);
-    (cur, sibs)
-}
-
-/// Builds a valid full-tree arity-8 root over `num_regions` (power of 4/8) padded to 10 levels
-/// using deterministic zero sibling hashes for upper unused slots so EVERY region index in
-/// `0..num_regions` opens validly against ONE single `comm_r`.
+/// Builds a full 10-level arity-8 tree (`1 << 23` = 8,388,608 regions = 32 GiB) by tiling
+/// `n = 4 * 8^k` (`k in 0..=7`) physical regions across the full 23-bit address space using
+/// `STORAGE-014` `octary_leaf_hash` at level 0 so production `verify_fip107_response_bytes`
+/// (`0x7F_FFFF` full mask) verifies EVERY drawn 23-bit region index against ONE `comm_r`.
 struct FullOctaryTree {
-    /// Bottom level: 16 nodes/region? No: 2 subtree roots per region -> level2 has num_regions/4 nodes.
+    n: usize,
     levels: Vec<Vec<[u8; 32]>>,
-    zero_hashes: [[u8; 32]; 10],
     root: [u8; 32],
 }
 
 impl FullOctaryTree {
     fn from_regions(regions: &[[u8; 4096]]) -> Self {
         let n = regions.len();
-        assert!(n.is_power_of_two() && n >= 4);
-        // zero_hashes[0] = leaf zero, zero_hashes[d] = octary_hash8([zero_hashes[d-1]; 8])
-        let mut zero_hashes = [[0u8; 32]; 10];
-        for d in 1..10 {
-            zero_hashes[d] = octary_hash8(&[zero_hashes[d - 1]; 8]);
-        }
-        // Level 2 holds pairs (r0, r1) for each region -> 2 * n nodes
+        assert!(
+            n >= 4 && (n % 4 == 0) && (n / 4).is_power_of_two() && ((n / 4).trailing_zeros() % 3 == 0),
+            "n={n} must equal 4 * 8^k for clean tiling across 8,388,608 regions"
+        );
         let mut lvl2 = Vec::with_capacity(2 * n);
         for reg in regions {
             let mut lvl1 = [[0u8; 32]; 16];
-            for g in 0..16usize {
-                let mut ch = [[0u8; 32]; 8];
-                for c in 0..8usize {
-                    let s = (g * 8 + c) * 32;
-                    ch[c].copy_from_slice(&reg[s..s + 32]);
-                }
-                lvl1[g] = octary_hash8(&ch);
+            for (g, chunk) in reg.chunks_exact(256).enumerate() {
+                lvl1[g] = fort_node::post_pipeline::octary_leaf_hash(chunk);
             }
             let mut sub0 = [[0u8; 32]; 8];
             let mut sub1 = [[0u8; 32]; 8];
@@ -254,67 +192,59 @@ impl FullOctaryTree {
             lvl2.push(octary_hash8(&sub0));
             lvl2.push(octary_hash8(&sub1));
         }
-        // Build levels 3..=10 (8 upward hashes: 1 at lvl2->3, 7 at lvl3->10)
+        // levels[0] = Level 2 (len 2*n = 8^(k+1)), ..., levels[7] = Level 9
         let mut levels = Vec::with_capacity(8);
         levels.push(lvl2);
-        for d in 2..9 {
+        for _ in 1..8 {
             let prev = levels.last().unwrap();
-            let num_parents = (prev.len() + 7) / 8;
-            let mut next = Vec::with_capacity(num_parents);
-            for p in 0..num_parents {
-                let mut ch = [zero_hashes[d]; 8];
-                for c in 0..8 {
-                    if let Some(&h) = prev.get(p * 8 + c) {
-                        ch[c] = h;
-                    }
-                }
-                next.push(octary_hash8(&ch));
-            }
+            let next = if prev.len() == 1 {
+                vec![octary_hash8(&[prev[0]; 8])]
+            } else {
+                prev.chunks_exact(8)
+                    .map(|c| octary_hash8(c.try_into().unwrap()))
+                    .collect()
+            };
             levels.push(next);
         }
-        // Final root level
         let last = levels.last().unwrap();
-        let mut root_ch = [zero_hashes[9]; 8];
-        for c in 0..8 {
-            if let Some(&h) = last.get(c) {
-                root_ch[c] = h;
-            }
-        }
-        let root = octary_hash8(&root_ch);
-        Self { levels, zero_hashes, root }
+        let root = if last.len() == 1 {
+            octary_hash8(&[last[0]; 8])
+        } else {
+            octary_hash8(last[..8].try_into().unwrap())
+        };
+        Self { n, levels, root }
     }
 
     fn open_region_siblings(&self, reg_idx: u32) -> Vec<u8> {
+        let phys = (reg_idx as usize) % self.n;
         let mut sibs = Vec::with_capacity(55 * 32);
-        // Level 2: 2*reg_idx and 2*reg_idx+1 live inside group reg_idx / 4
-        let pair_base = (reg_idx / 4) as usize * 8;
-        let pair_pos = ((reg_idx % 4) * 2) as usize;
+        // Level 2: 2*phys and 2*phys+1 live inside group phys / 4
+        let pair_base = (phys / 4) * 8;
+        let pair_pos = (phys % 4) * 2;
         for c in 0..8usize {
             if c == pair_pos || c == pair_pos + 1 {
                 continue;
             }
-            let h = self.levels[0]
-                .get(pair_base + c)
-                .copied()
-                .unwrap_or(self.zero_hashes[2]);
-            sibs.extend_from_slice(&h);
+            sibs.extend_from_slice(&self.levels[0][pair_base + c]);
         }
         // Levels 3..=9 (levels[1..=7])
-        let mut idx = (reg_idx / 4) as usize;
+        let mut idx = phys / 4;
         for li in 1..8usize {
-            let base = (idx / 8) * 8;
-            let pos = idx % 8;
-            for c in 0..8usize {
-                if c == pos {
-                    continue;
+            if self.levels[li].len() == 1 {
+                for _ in 0..7 {
+                    sibs.extend_from_slice(&self.levels[li][0]);
                 }
-                let h = self.levels[li]
-                    .get(base + c)
-                    .copied()
-                    .unwrap_or(self.zero_hashes[li + 2]);
-                sibs.extend_from_slice(&h);
+            } else {
+                let base = (idx / 8) * 8;
+                let pos = idx % 8;
+                for c in 0..8usize {
+                    if c == pos {
+                        continue;
+                    }
+                    sibs.extend_from_slice(&self.levels[li][base + c]);
+                }
+                idx /= 8;
             }
-            idx /= 8;
         }
         debug_assert_eq!(sibs.len(), 55 * 32);
         sibs
@@ -362,6 +292,7 @@ fn build_active_shielded_tx(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract,
@@ -388,8 +319,8 @@ fn build_active_shielded_tx(
 }
 
 fn build_real_fip107_response(kp: &PqKeypair, region_bytes: &[u8; 4096], reg_seed: u32) -> (Vec<u8>, [u8; 32], [u32; 32]) {
-    let mut regions = Vec::with_capacity(64);
-    for r in 0..64u8 {
+    let mut regions = Vec::with_capacity(32);
+    for r in 0..32u8 {
         let mut reg = *region_bytes;
         reg[0] ^= r;
         regions.push(reg);
@@ -397,14 +328,14 @@ fn build_real_fip107_response(kp: &PqKeypair, region_bytes: &[u8; 4096], reg_see
     let tree = FullOctaryTree::from_regions(&regions);
     let comm_r = tree.root;
     let challenge_seed = post_h("challenge", &reg_seed.to_le_bytes());
-    let region_indices = fort_node::derive_fip107_region_indices(&challenge_seed, 63).unwrap();
+    let region_indices = fort_node::derive_fip107_region_indices(&challenge_seed, 0x7F_FFFF).unwrap();
     let mut body = vec![0u8; FIP107_BODY_BYTES];
     body[0] = 0x01;
     body[117..149].copy_from_slice(&challenge_seed);
     for (q, &ri) in region_indices.iter().enumerate() {
         let sibs = tree.open_region_siblings(ri);
         let off = 149 + q * FIP107_OPENING_BYTES;
-        body[off..off + 4096].copy_from_slice(&regions[ri as usize]);
+        body[off..off + 4096].copy_from_slice(&regions[(ri as usize) % regions.len()]);
         body[off + 4096..off + FIP107_OPENING_BYTES].copy_from_slice(&sibs);
     }
     let body_digest = post_h("response", &body);
@@ -626,8 +557,9 @@ async fn r10_a15_portable_snapshot_exhaustion_epoch_renewal_and_onboarding() {
                 encrypted_notes: Vec::new(),
                 attached_value_commitment: [0u8; 32],
                 disclosed_value: None,
+                has_mode_b_deposit: false,
                 fee: 0,
-                caller_tag: [0x88u8; 32],
+                caller_tag: [0u8; 32],
                 target_contract: Some(contract_addr),
                 deploy_salt: None,
                 payload,
@@ -745,6 +677,7 @@ async fn r10_a15_portable_snapshot_exhaustion_epoch_renewal_and_onboarding() {
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee: 0,
             caller_tag,
             target_contract: Some(contract_addr),
@@ -791,7 +724,8 @@ async fn r10_a15_portable_snapshot_exhaustion_epoch_renewal_and_onboarding() {
         kind: TxKind::Shielded(ShieldedTxBody {
             anchor_root: [0u8; 32], nullifiers: Vec::new(), output_commitments: Vec::new(),
             encrypted_notes: Vec::new(), attached_value_commitment: [0u8; 32], disclosed_value: None,
-            fee: 0, caller_tag: [0x77u8; 32], target_contract: Some(contract_addr),
+            has_mode_b_deposit: false,
+            fee: 0, caller_tag: [0u8; 32], target_contract: Some(contract_addr),
             deploy_salt: None, payload: vec![0x01], fee_sponsor: None,
         }),
     };
@@ -1065,7 +999,8 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
         for q in 0..32 {
             let ri = idxs[q];
             reg_arr[q] = ri;
-            f.read_exact_at(&mut buf, (ri as u64) * (REGION_BYTES as u64)).unwrap();
+            let phys = (ri as usize) % NUM_REGIONS;
+            f.read_exact_at(&mut buf, (phys as u64) * (REGION_BYTES as u64)).unwrap();
             let sibs = tree.open_region_siblings(ri);
             let off = 149 + q * FIP107_OPENING_BYTES;
             body[off..off + 4096].copy_from_slice(&buf);
@@ -1082,11 +1017,12 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
     let mut healthy_fails = 0u32;
     for ep in 1..=24u64 {
         let seed = post_h("challenge", &ep.to_le_bytes());
-        let idxs = draw_fip107_indices(&seed, 32, (NUM_REGIONS as u32) - 1);
+        let idxs = draw_fip107_indices(&seed, 32, 0x7F_FFFF);
         let t0 = Instant::now();
         let mut tmp = [0u8; REGION_BYTES];
         for &ri in &idxs {
-            rf.read_exact_at(&mut tmp, (ri as u64) * (REGION_BYTES as u64)).unwrap();
+            let phys = (ri as usize) % NUM_REGIONS;
+            rf.read_exact_at(&mut tmp, (phys as u64) * (REGION_BYTES as u64)).unwrap();
         }
         read_lats.push(t0.elapsed().as_micros() as u64);
         if ep <= 2 && !verify_drawn(&rf, &seed, &idxs) {
@@ -1120,8 +1056,8 @@ fn r10_a09_fully_committed_nonsparse_sector_cold_reads_and_random_loss() {
     let mut hit_epoch = None;
     for ep in 101..=124u64 {
         let seed = post_h("challenge", &ep.to_le_bytes());
-        let idxs = draw_fip107_indices(&seed, 32, (NUM_REGIONS as u32) - 1);
-        if idxs.iter().any(|&ri| corrupt_set.contains(&(ri as usize))) {
+        let idxs = draw_fip107_indices(&seed, 32, 0x7F_FFFF);
+        if idxs.iter().any(|&ri| corrupt_set.contains(&((ri as usize) % NUM_REGIONS))) {
             assert!(!verify_drawn(&rf2, &seed, &idxs), "corrupted region must fail octary comm_r opening");
             detected = true;
             hit_epoch = Some(ep);
@@ -1527,7 +1463,7 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
             output_commitments: vec![dep_out0.commitment(), dep_out1.commitment()],
             encrypted_notes: vec![dep_enc0, dep_enc1],
             attached_value_commitment: compute_value_commitment(0, &dep_vb),
-            disclosed_value: None, fee: 500_000_000,
+            disclosed_value: None, has_mode_b_deposit: false, fee: 500_000_000,
             caller_tag: alice.derive_caller_tag(&Address::ZERO, None),
             target_contract: None, deploy_salt: Some([0xB1u8; 32]),
             payload: compiled.solid_bytes,
@@ -1568,7 +1504,7 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
                 output_commitments: vec![i_out0.commitment(), i_out1.commitment()],
                 encrypted_notes: vec![i_enc0, i_enc1],
                 attached_value_commitment: compute_value_commitment(0, &i_vb),
-                disclosed_value: None, fee: 200_000_000,
+                disclosed_value: None, has_mode_b_deposit: false, fee: 200_000_000,
                 caller_tag: registrar_tag,
                 target_contract: Some(reg_addr), deploy_salt: None, payload: i_payload, fee_sponsor: None,
             }),
@@ -1607,7 +1543,7 @@ async fn r10_a11_real_block_two_height_publication_order_and_fresh_client_verifi
             output_commitments: vec![c_out0.commitment(), c_out1.commitment()],
             encrypted_notes: vec![c_enc0, c_enc1],
             attached_value_commitment: compute_value_commitment(0, &c_vb),
-            disclosed_value: None, fee: 200_000_000,
+            disclosed_value: None, has_mode_b_deposit: false, fee: 200_000_000,
             caller_tag: alice.derive_caller_tag(&reg_addr, None),
             target_contract: Some(reg_addr), deploy_salt: None, payload: c_payload, fee_sponsor: None,
         }),

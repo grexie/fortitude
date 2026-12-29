@@ -8,7 +8,9 @@ export interface PendingExternalLink {
 }
 
 /**
- * Strictly parses an external HTTP(S) URL. Rejects `javascript:`, `data:`, `file:`, etc.
+ * `[DAO-015]` Strictly parses an external HTTP(S) URL.
+ * Rejects `javascript:`, `data:`, `file:`, userinfo credentials (`user@host`),
+ * Punycode IDN labels (`xn--...`), and non-ASCII hostnames to prevent phishing/spoofing.
  */
 export function parseSafeHttpUrl(raw: string): URL | null {
   const trimmed = raw.trim();
@@ -17,7 +19,11 @@ export function parseSafeHttpUrl(raw: string): URL | null {
   try {
     const u = new URL(candidate);
     if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    if (u.username || u.password) return null;
     if (!u.hostname || !u.hostname.includes(".")) return null;
+    if (!/^[a-z0-9.-]+$/i.test(u.hostname)) return null;
+    const labels = u.hostname.toLowerCase().split(".");
+    if (labels.some((l) => !l || l.startsWith("xn--"))) return null;
     return u;
   } catch {
     return null;
@@ -119,20 +125,18 @@ export const LinkifiedText: React.FC<{
           );
         }
         if (tok.type === "link" && tok.href) {
+          // `[DAO-015]` Render as <button type="button"> with NO `href` attribute so middle-click,
+          // Cmd/Ctrl-click, and context-menu "Open in New Tab" cannot bypass the warning modal.
           return (
-            <a
+            <button
               key={i}
-              href={tok.href}
-              rel="noopener noreferrer nofollow"
-              onClick={(e) => {
-                e.preventDefault();
-                onOpenLink(tok.href!);
-              }}
-              className="fs-link inline-flex items-baseline gap-0.5 break-all underline decoration-current/40 underline-offset-2 hover:decoration-current"
+              type="button"
+              onClick={() => onOpenLink(tok.href!)}
+              className="fs-link inline-flex cursor-pointer items-baseline gap-0.5 border-0 bg-transparent p-0 text-left break-all underline decoration-current/40 underline-offset-2 hover:decoration-current"
             >
               <span>{tok.value}</span>
               <ExternalLink className="inline h-3 w-3 shrink-0 self-center opacity-75" />
-            </a>
+            </button>
           );
         }
         return <React.Fragment key={i}>{tok.value}</React.Fragment>;

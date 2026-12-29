@@ -4,6 +4,8 @@ pragma forlica ^0.1.0;
 /// @title FIP-1967 Standard Initializable Guard (Forlica Stdlib)
 /// @notice Prevents re-initialization of proxied implementations and allows locking
 ///         bare implementation contracts via `disableInitializers()`.
+/// @dev All privileged mutations strictly reject anonymous zero callers (`msg.sender == tag32(0)`),
+///      eliminating FIP-103 Mode A sentinel-collision takeovers on uninitialized proxies.
 interface IInitializable {
     event Initialized(uint64 version);
 
@@ -18,6 +20,7 @@ contract Initializable is IInitializable {
     tag32 public deployer;
 
     constructor() {
+        require(msg.sender != tag32(0), "Initializable: zero deployer");
         deployer = msg.sender;
     }
 
@@ -25,7 +28,9 @@ contract Initializable is IInitializable {
         return initializedVersion > 0;
     }
 
+    /// @notice One-time initializer (MUST be invoked atomically via proxy constructor `initData`).
     function initialize(tag32 initialOwner) external returns (bool) {
+        require(msg.sender != tag32(0), "Initializable: zero caller");
         require(!initializersDisabled, "Initializable: disabled");
         require(initializedVersion == 0, "Initializable: already initialized");
         require(initialOwner != tag32(0), "Initializable: zero owner");
@@ -35,9 +40,12 @@ contract Initializable is IInitializable {
         return true;
     }
 
+    /// @notice Strictly owner-gated upgrade re-initializer for already-initialized proxies.
     function reinitialize(uint64 version) external returns (bool) {
+        require(msg.sender != tag32(0), "Initializable: zero caller");
         require(!initializersDisabled, "Initializable: disabled");
-        require(msg.sender == owner, "Initializable: only owner");
+        require(initializedVersion > 0, "Initializable: not initialized");
+        require(owner != tag32(0) && msg.sender == owner, "Initializable: only owner");
         require(version > initializedVersion, "Initializable: version not increasing");
         initializedVersion = version;
         emit Initialized(version);
@@ -45,11 +53,13 @@ contract Initializable is IInitializable {
     }
 
     /// @notice Irreversibly locks this bare implementation contract against direct initialization.
-    ///         Only the contract owner (once initialized) or the bare implementation deployer
+    ///         Only the contract owner (once initialized, non-zero) or the bare implementation deployer
     ///         (where `constructor()` set `deployer`, never set on an uninitialized proxy) may lock.
     function disableInitializers() external returns (bool) {
+        require(msg.sender != tag32(0), "Initializable: zero caller");
         require(
-            msg.sender == owner || (initializedVersion == 0 && deployer != tag32(0) && msg.sender == deployer),
+            (owner != tag32(0) && msg.sender == owner)
+                || (initializedVersion == 0 && deployer != tag32(0) && msg.sender == deployer),
             "Initializable: unauthorized"
         );
         initializersDisabled = true;

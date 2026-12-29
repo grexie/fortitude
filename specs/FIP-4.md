@@ -23,7 +23,7 @@ selector(sig)         = SHA3-256(UTF8(sig))[0..4]   // All other methods (MUST N
     ```text
     FORTDEP1 (8 B) || creator_tag (32 B; all-zero disables init lock) || component_bytes (1..=65,536 B)
     ```
-    Only a call carrying that STARK-proven contract-scoped `caller_tag` may invoke `0x00000000`; all other callers (and all pre-init calls) are rejected at both mempool admission and execution. Once `0x00000000` succeeds, the pending-init lock is cleared atomically and `0x00000000` can never be called again.
+    Only a call carrying that STARK-proven contract-scoped `caller_tag` (including STARK-authenticated `FIP-103` Mode B0 `version: 4` calls when `caller_tag == expected_creator_tag`) may invoke `0x00000000`; unauthenticated Mode A (`caller_tag == 0`) calls, wrong callers, and all pre-init calls are rejected at both mempool admission and execution. Once `0x00000000` succeeds, the pending-init lock is cleared atomically and `0x00000000` can never be called again.
   - **Top-level code-copying deploy (`FORTCLN1`, exact 72 bytes):**
     ```text
     FORTCLN1 (8 B) || source_contract_addr (32 B, non-zero, non-FIP-101) || creator_tag (32 B; all-zero disables init lock)
@@ -49,15 +49,15 @@ selector(sig)         = SHA3-256(UTF8(sig))[0..4]   // All other methods (MUST N
 | `i32` / `int32` | Little-endian signed 32-bit integer (canonical: `i32`) | 4 bytes |
 | `u64` / `uint64` | Little-endian unsigned 64-bit integer (canonical: `u64`) | 8 bytes |
 | `i64` / `int64` | Little-endian signed 64-bit integer (canonical: `i64`) | 8 bytes |
+| `uint<N>` / `int<N>` (`N = 24, 40, ..., 248`) | **Exact non-power-of-2 integer widths (`forc >= 0.8.7`):** little-endian unsigned / two's-complement signed `N`-bit integer (canonical selector name: `uint<N>` / `int<N>`, e.g., `uint24`, `int40`, `uint96`) | `N / 8` bytes |
 | `uint128` | Little-endian unsigned 128-bit integer | 16 bytes |
 | `int128` | Little-endian signed two's-complement 128-bit integer | 16 bytes |
 | `uint256` | Little-endian unsigned 256-bit integer (canonical token amount / ID type) | 32 bytes |
 | `int256` | Little-endian signed two's-complement 256-bit integer | 32 bytes |
-| `bytes4` | Raw 4-byte fixed array (big-endian selector / FRC-165 interface ID) | 4 bytes |
-| `bytes32` | Raw 32-byte digest or commitment | 32 bytes |
-| `tag32` | 32-byte contract-scoped caller tag or Fortitude address payload | 32 bytes |
+| `bytes1`..`bytes32` | Raw fixed big-endian byte arrays (`bytes4` = 4B selector / FRC-165 ID; `bytes32` = 32B digest/commitment) | `1`..`32` bytes |
+| `tag32` | 32-byte big-endian contract-scoped caller tag or Fortitude address payload | 32 bytes |
 | `string` | `u16` LE byte length (0..65535) followed by UTF-8 bytes | `2 + len` bytes |
-| `bytes` | `u16` LE byte length (0..65535) followed by raw bytes (or `u32` LE up to `196,608` bytes for trailing `FIP-114` Level 2 `zkProof` parameters; see below) | `2 + len` (or `4 + len` for `zkProof`) |
+| `bytes` | `u16` LE byte length (0..65535) followed by raw bytes (or `u32` LE up to **`262,144` bytes** = `256 KiB` in `v0.8.7` for trailing `FIP-114` Level 2 `zkProof` parameters; see below) | `2 + len` (or `4 + len` for `zkProof`) |
 | `T[]` | `u16` LE element count followed by concatenated fixed-width elements (`uint256[]`, `int256[]`, `uint128[]`, `int128[]`, `u64[]`, `i64[]`, `u32[]`, `i32[]`, `u16[]`, `i16[]`, `u8[]`, `i8[]`, `bool[]`, `bytes4[]`, `bytes32[]`, `tag32[]`, `address[]`) | `2 + count * sizeof(T)` |
 
 ## Calldata Framing
@@ -65,9 +65,9 @@ selector(sig)         = SHA3-256(UTF8(sig))[0..4]   // All other methods (MUST N
 calldata = selector (4 bytes) || encoded_arg_0 || encoded_arg_1 || ...
 ```
 
-### `FIP-114` Level 2 `shielded external` Extensions (Protocol V9+)
+### `FIP-114` Level 2 `shielded external` Extensions (Protocol V9–V14)
 1. **`private` Parameter Stripping:** Parameters marked `private` in a Forlica `shielded external` function are client-side STARK witnesses only; they are **excluded** from both the canonical selector signature string and on-chain calldata.
-2. **Trailing `zkProof: bytes` Framing (`u32` LE):** Every `shielded external` function appends a trailing `bytes` parameter (`zkProof`) in its canonical selector signature and encodes `zkProof` on the wire with a **4-byte `u32` LE** byte length prefix (`<= 196,608` bytes = `MAX_L2_PROOF_BYTES`) followed by the raw `FTL2PF01` proof bytes. All other `bytes` arguments retain standard 2-byte `u16` LE framing.
+2. **Trailing `zkProof: bytes` Framing (`u32` LE):** Every `shielded external` function appends a trailing `bytes` parameter (`zkProof`) in its canonical selector signature and encodes `zkProof` on the wire with a **4-byte `u32` LE** byte length prefix (`<= 262,144` bytes = `MAX_L2_PROOF_BYTES` in `v0.8.7` for hardened `q = 20` `FTL2PF02` proofs; historical V9–V13 limit was `196,608` bytes) followed by the raw `FTL2PF02` / `FTL2PF01` proof bytes. All other `bytes` arguments retain standard 2-byte `u16` LE framing.
 
 ## Return Data Framing
 Contracts return either `Ok(encoded_return_value)` or `Err(utf8_revert_reason)`. On `Err(...)` or Wasm trap, `fort-vm` atomically reverts all `solid:chain-state/kv` and `solid:chain-state/slots` writes (along with any pending events and emitted shielded outputs) while retaining gas fees paid.

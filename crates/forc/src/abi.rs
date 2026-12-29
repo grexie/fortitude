@@ -44,6 +44,7 @@ pub fn public_abi_params(sig: &FunctionSig) -> Vec<Param> {
             ty: Type::Bytes,
             name: "zkProof".into(),
             is_private: false,
+            is_storage_ref: false,
         });
     }
     pub_params
@@ -83,8 +84,15 @@ pub fn selector_of(name: &str, param_types: &[Type]) -> [u8; 4] {
 }
 
 pub fn interface_id_of(iface: &InterfaceDecl) -> [u8; 4] {
-    let sigs: Vec<String> = iface
-        .functions
+    // EIP-165 / FRC-165: an inherited interface's ID is the XOR of its OWN declared function
+    // selectors (not its parent interfaces', which are advertised separately via supportsInterface).
+    // An empty child marker interface (`interface IChild is IParent {}`) MUST return `0x00000000`.
+    let fns = if !iface.bases.is_empty() || !iface.own_functions.is_empty() {
+        &iface.own_functions
+    } else {
+        &iface.functions
+    };
+    let sigs: Vec<String> = fns
         .iter()
         .map(|f| {
             let pub_params = public_abi_params(f);
@@ -94,6 +102,30 @@ pub fn interface_id_of(iface: &InterfaceDecl) -> [u8; 4] {
         .collect();
     let refs: Vec<&str> = sigs.iter().map(|s| s.as_str()).collect();
     frc165_interface_id(&refs)
+}
+
+/// Collects all interfaces implemented by `contract`, including transitively inherited parent interfaces.
+pub fn collect_supported_interfaces<'a>(
+    unit: &'a SourceUnit,
+    contract: &ContractDecl,
+) -> Vec<&'a InterfaceDecl> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut queue: std::collections::VecDeque<String> = contract.bases.iter().cloned().collect();
+    while let Some(name) = queue.pop_front() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(iface) = unit.interfaces.iter().find(|i| i.name == name) {
+            out.push(iface);
+            for parent in &iface.bases {
+                if !seen.contains(parent) {
+                    queue.push_back(parent.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Flattens a public state variable into its synthesized getter signature (matching Solidity/Forlica).
@@ -311,15 +343,13 @@ pub fn build_contract_abi(unit: &SourceUnit, contract: &ContractDecl) -> Contrac
         });
     }
 
-    // Compute FRC-165 interface IDs for all declared base interfaces
+    // Compute FRC-165 interface IDs for all declared and transitively inherited base interfaces
     let mut interface_ids = Vec::new();
     interface_ids.push(("IFRC165".into(), "0x80ada41b".into()));
-    for base in &contract.bases {
-        if let Some(iface) = unit.interfaces.iter().find(|i| &i.name == base) {
-            if base != "IFRC165" {
-                let id = interface_id_of(iface);
-                interface_ids.push((base.clone(), format!("0x{}", hex::encode(id))));
-            }
+    for iface in collect_supported_interfaces(unit, contract) {
+        if iface.name != "IFRC165" {
+            let id = interface_id_of(iface);
+            interface_ids.push((iface.name.clone(), format!("0x{}", hex::encode(id))));
         }
     }
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Fortitude v0.6.0 Public JSON-RPC & Peer History Node
+Description=Fortitude v0.8.7 Public JSON-RPC & Peer History Node
 After=network-online.target
 Wants=network-online.target
 
@@ -11,6 +11,8 @@ EnvironmentFile=/etc/fortitude/rpc.env
 ExecStart=/usr/local/bin/fort node \
   --role rpc \
   --consensus bft \
+  --min-quorum 3 \
+  --require-quorum-readiness \
   --db /var/lib/fortitude/rpc.sqlite \
   --bind 0.0.0.0:8545 \
   --sync-bind 127.0.0.1:9091 \
@@ -27,6 +29,11 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 ReadWritePaths=/var/lib/fortitude
 
 [Install]

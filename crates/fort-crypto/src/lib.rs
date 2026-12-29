@@ -2,6 +2,7 @@
 //! unlinkable shielded note primitives for Fortitude (`FORT`).
 
 pub mod address;
+pub mod consensus;
 pub mod fuel;
 pub mod hex_serde;
 pub mod pq;
@@ -10,46 +11,64 @@ pub mod signer;
 pub mod webauthn_prf;
 mod payment_address;
 
+#[allow(deprecated)]
 pub use fort_zk::koala::{
     caller_tag_auth_l2_program, compile_l2_program, compiled_caller_tag_auth_circuit,
-    compute_koala_storage_merkle_root, compute_koala_storage_seal_sample,
-    custody_transform_verifier_id, decode_custody_transform_proof, decode_koala_storage_seal_proof,
-    decode_l2_descriptor, decode_l2_proof, decode_l2_statement_envelope,
-    derive_custody_transform_public, detect_cpu_simd, encode_custody_transform_proof,
-    encode_koala_storage_seal_proof, encode_l2_descriptor, encode_l2_proof,
-    encode_l2_statement_envelope, hash_bytes_to_koala_bytes32,
+    compute_custody_transform_context_hash_v2_raw, compute_koala_sdr_layer_label,
+    compute_koala_sdr_layer_parents_digest, compute_koala_storage_merkle_root,
+    compute_koala_storage_seal_sample, compute_l2_domain_context, custody_transform_verifier_id,
+    decode_custody_transform_proof, decode_koala_sdr_seal_proof, decode_koala_storage_seal_proof,
+    decode_l2_descriptor, decode_l2_proof, decode_l2_proof_v2, decode_l2_statement_envelope,
+    decode_l2_statement_envelope_v2, derive_custody_transform_public,
+    derive_koala_sdr_challenge_indices, detect_cpu_simd, encode_custody_transform_proof,
+    encode_koala_sdr_seal_proof, encode_koala_storage_seal_proof, encode_l2_descriptor,
+    encode_l2_proof, encode_l2_proof_v2, encode_l2_statement_envelope,
+    encode_l2_statement_envelope_v2, expected_koala_sdr_drg_parents,
+    expected_koala_sdr_expander_parents, hash_bytes_to_koala_bytes32,
     koala_compute_custody_note_commitment, koala_digest_to_bytes32,
     koala_empty_note_tree_root_bytes, koala_empty_subtree_hashes, koala_leaf_verifier_id,
-    koala_merkle_hash_bytes32_strict, koala_storage_seal_verifier_id, l2_descriptor_verifier_id,
-    l2_proof_weight, peek_l2_proof_weight, prove_custody_transform, prove_fip114_l2,
-    prove_koala_caller_tag_auth, prove_koala_storage_seal,
-    try_koala_compute_custody_note_commitment_bytes, validate_custody_transform_witness,
-    verify_custody_transform, verify_fip114_l2_cold, verify_host_stark, verify_host_stark_with_l2,
-    verify_koala_caller_tag_auth, verify_koala_storage_merkle_proof, verify_koala_storage_seal,
+    koala_merkle_hash_bytes32_strict, koala_sdr_seal_verifier_id, koala_storage_seal_verifier_id,
+    l2_descriptor_verifier_id, l2_proof_weight, p2_sponge_felts_v2, p2_sponge_v2,
+    peek_l2_proof_weight, prove_custody_transform, prove_fip114_l2, prove_fip114_l2_v2,
+    prove_koala_caller_tag_auth, prove_koala_sdr_seal, prove_koala_storage_seal,
+    seal_koala_sdr_sector, try_koala_compute_custody_note_commitment_bytes,
+    validate_custody_transform_witness, verify_custody_transform, verify_fip114_l2_cold,
+    verify_fip114_l2_cold_v2, verify_host_stark, verify_host_stark_with_l2,
+    verify_host_stark_with_l2_and_context, verify_koala_caller_tag_auth, verify_koala_sdr_seal,
+    verify_koala_sdr_seal_batch, verify_koala_sdr_seal_batch_with_min_depth,
+    verify_koala_sdr_seal_openings,
+    verify_koala_storage_merkle_proof, verify_koala_storage_seal,
     verify_koala_storage_seal_openings, CompiledL2Circuit, CpuSimdInfo, CustodyNoteWitness,
     CustodyTransformAir, CustodyTransformPublic, CustodyTransformWitness, CustodyUserOutputWitness,
     DigestSrc, FieldAluOp, Fip114L2Descriptor, Fip114L2Witness, Fip114Op, Fip114Program,
-    KoalaPublic, KoalaStorageMerkleProof, KoalaStorageSealAir, KoalaStorageSealPublicInputs,
-    KoalaStorageSealSampleOpening, KoalaStorageSealSampleWitness, CALLER_TAG_AUTH_PROGRAM_NAME,
-    CUSTODY_PROOF_MAGIC, CUSTODY_PUB_N, DOM_CUSTODY_NOTE, DOM_FRC2634_CONSUME_NF, DOM_FRC2634_NF,
-    DOM_FRC2634_PERMIT, DOM_FRC2634_SPEND, DOM_FRC2634_SPENDER, DOM_FRC3455_ENTRY,
-    DOM_FRC3455_MINT_NF, DOM_FRC3455_NF, DOM_FRC34_CTX, DOM_FRC34_ENTRY, DOM_FRC34_KV,
-    DOM_FRC34_KV_INIT, DOM_FRC34_MAP, DOM_FRC34_MINT_NF, DOM_FRC34_NF, DOM_FRC34_OWNER,
-    DOM_FRC4634_CLAIM, DOM_FRC4634_CLAIM_NF, DOM_FRC4634_DEPOSIT_NF, DOM_FRC4634_NF,
-    DOM_FRC4634_SHARE, DOM_FRC4634_YIELD_NF, DOM_FRC734_NF, DOM_FRC734_NFT, DOM_SEAL_COLUMN,
-    DOM_SEAL_ENCODE, DOM_SEAL_LABEL, DOM_SPEND_PK, KOALABEAR_MODULUS, KOALA_SEAL_PROOF_MAGIC,
-    KOALA_SEAL_SAMPLES, KOALA_TREE_DEPTH, L2_DESCRIPTOR_BYTES, L2_DESC_MAGIC, L2_PROOF_MAGIC,
-    L2_STMT_MAGIC, MAX_CUSTODY_TRANSFORM_PROOF_BYTES, MAX_KOALA_STORAGE_MERKLE_DEPTH,
-    MAX_KOALA_STORAGE_SEAL_PROOF_BYTES, MAX_L2_LOG_ROWS, MAX_L2_PROOF_BYTES, MAX_L2_PUBLIC_BLOCKS,
-    MIN_L2_LOG_ROWS,
+    KoalaPublic, KoalaSdrBatchProof, KoalaSdrPublicInputs, KoalaSdrSampleOpening, KoalaSdrSealAir,
+    KoalaStorageMerkleProof, KoalaStorageSealAir, KoalaStorageSealPublicInputs,
+    KoalaStorageSealSampleOpening, KoalaStorageSealSampleWitness, SealedKoalaSdrSector,
+    CALLER_TAG_AUTH_PROGRAM_NAME, CUSTODY_CONTEXT_DOMAIN_V2, CUSTODY_PROOF_MAGIC, CUSTODY_PUB_N,
+    DOM_CUSTODY_NOTE, DOM_FRC2634_CONSUME_NF, DOM_FRC2634_NF, DOM_FRC2634_PERMIT,
+    DOM_FRC2634_SPEND, DOM_FRC2634_SPENDER, DOM_FRC3455_ENTRY, DOM_FRC3455_MINT_NF,
+    DOM_FRC3455_NF, DOM_FRC34_CTX, DOM_FRC34_ENTRY, DOM_FRC34_KV, DOM_FRC34_KV_INIT,
+    DOM_FRC34_MAP, DOM_FRC34_MINT_NF, DOM_FRC34_NF, DOM_FRC34_OWNER, DOM_FRC4634_CLAIM,
+    DOM_FRC4634_CLAIM_NF, DOM_FRC4634_DEPOSIT_NF, DOM_FRC4634_NF, DOM_FRC4634_SHARE,
+    DOM_FRC4634_YIELD_NF, DOM_FRC734_NF, DOM_FRC734_NFT, DOM_SEAL_COLUMN, DOM_SEAL_COLUMN_V3,
+    DOM_SEAL_ENCODE, DOM_SEAL_ENCODE_V3, DOM_SEAL_LABEL, DOM_SEAL_LABEL_V3, DOM_SEAL_PARENTS_V3,
+    DOM_SPEND_PK, KOALABEAR_MODULUS, KOALA_SDR_DRG_PARENTS, KOALA_SDR_EXP_PARENTS,
+    KOALA_SDR_GRAPH_SEED, KOALA_SDR_LAYERS, KOALA_SDR_MIN_ADMISSION_SAMPLES, KOALA_SDR_PROOF_MAGIC,
+    KOALA_SDR_SAMPLES_PER_PROOF, KOALA_SEAL_PROOF_MAGIC, KOALA_SEAL_SAMPLES, KOALA_TREE_DEPTH,
+    L2_DESCRIPTOR_BYTES, L2_DESC_MAGIC, L2_PROOF_MAGIC, L2_PROOF_MAGIC_V2, L2_STMT_MAGIC,
+    L2_STMT_MAGIC_V2, MAX_CUSTODY_TRANSFORM_PROOF_BYTES, MAX_KOALA_SDR_SEAL_PROOF_BYTES,
+    MAX_KOALA_STORAGE_MERKLE_DEPTH, MAX_KOALA_STORAGE_SEAL_PROOF_BYTES, MAX_L2_LOG_ROWS,
+    MAX_L2_PROOF_BYTES, MAX_L2_PUBLIC_BLOCKS, MIN_L2_LOG_ROWS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use fort_zk::koala::{
     aggregate_koala_batch, canonical_koala_descriptor, compute_batch_statements_root,
-    decode_host_stark_seal_public_inputs,
-    decode_koala_descriptor, descriptor_verifier_id, encode_host_stark_seal_public_inputs,
+    decode_host_stark_seal_public_inputs, decode_koala_descriptor, descriptor_verifier_id,
+    embedded_koala_descriptor, embedded_koala_verifier_id, encode_host_stark_seal_public_inputs,
+    is_known_canonical_verifier_id, resolve_canonical_koala_descriptor_cold,
     verify_koala_batch_seal, BatchTreeShape, KoalaBatchSeal, STMT_WIRE_MAGIC,
 };
+#[allow(deprecated)]
 pub use fort_zk::{
     compute_storage_merkle_root, compute_storage_seal_sample, digest32_to_u32_limbs,
     prove_storage_seal_stark, storage_seal_proof_options, verify_storage_merkle_proof,
@@ -60,20 +79,49 @@ pub use fort_zk::{
 };
 
 pub use address::{Address, FORT_ADDRESS_HRP};
-pub use signer::{LocalKeypairSigner, ValidatorSigner};
+pub use consensus::{
+    bft_proposal_envelope_v2_preimage, bft_proposal_envelope_v2_signing_digest, bft_vote_v3_preimage,
+    bft_vote_v3_signing_digest, block_header_v7_preimage, block_header_v7_signing_digest,
+    compute_fip103_sponsor_pop_digest, compute_precommit_sector_digest_v2,
+    compute_shielded_tx_hash_v5, compute_unsigned_sponsored_body_digest_v5,
+    derive_fip103_sponsor_id, fip106_fr32, fip106_replica_id, fip106_reserved_comm_d,
+    validate_fip106_sector_comm_d, verify_double_envelope_v2, verify_double_proposal_v2,
+    verify_fip103_sponsor_pop, BftProposalEnvelopeV2Fields, BftVoteV3Fields, BlockHeaderV7Fields,
+    FeeSponsorDigestFields, Fip106PreCommitDigestFields, ShieldedTxDigestFields,
+    DOMAIN_FIP103_SPONSOR_ADMIN_POP, DOMAIN_FIP103_SPONSOR_ID, DOMAIN_SYSTX_PRECOMMIT_V2,
+    DOMAIN_TX_BODY_SHIELDED_V5, DOMAIN_TX_BODY_SPONSORED_UNSIGNED_V5, DOMAIN_TX_BODY_SPONSORED_V5,
+    FIP106_DATA_DEPTH, FIP106_GRAPH_SEED, ML_DSA_65_PUBKEY_LEN,
+};
+pub use signer::{
+    LocalKeypairSigner, ValidatorSigner, DOMAIN_BFT_PROPOSAL_V1, DOMAIN_BFT_PROPOSAL_V2,
+    DOMAIN_BFT_VOTE, DOMAIN_BFT_VOTE_V2, DOMAIN_BFT_VOTE_V3, DOMAIN_BLOCK_HEADER_V3,
+    DOMAIN_BLOCK_HEADER_V4, DOMAIN_BLOCK_HEADER_V5, DOMAIN_BLOCK_HEADER_V6,
+    DOMAIN_BLOCK_HEADER_V7, DOMAIN_CHECKPOINT, DOMAIN_CHECKPOINT_V3, DOMAIN_P2P_ACCEPT,
+    DOMAIN_P2P_ACCEPT_V4, DOMAIN_P2P_HELLO, DOMAIN_P2P_HELLO_V4, DOMAIN_P2P_REKEY_ACK,
+    DOMAIN_P2P_REKEY_INIT, DOMAIN_SNAPSHOT_MANIFEST, DOMAIN_SNAPSHOT_MANIFEST_V2,
+};
 pub use fuel::PqFuelSchedule;
-pub use webauthn_prf::{derive_webauthn_prf_v1_wallet, WEBAUTHN_PRF_SALT_V1};
+pub use webauthn_prf::{
+    derive_webauthn_prf_v1_wallet, derive_webauthn_prf_v2_wallet, webauthn_prf_salt_v2,
+    WEBAUTHN_PRF_SALT_V1, WEBAUTHN_PRF_SALT_V2_DOMAIN,
+};
 pub use pq::{
     batch_verify, blake3_hash, random_bytes, sha3_256, shake256_xof, verify_signature,
-    BatchVerifyItem, ExpandedKemDecapsulator, KemKeypair, PqKeypair, SigAlg, FORT_SIG_CONTEXT,
+    verify_signature_with_context, BatchVerifyItem, ExpandedKemDecapsulator, KemKeypair, PqKeypair,
+    SigAlg, FORT_SIG_CONTEXT,
 };
 pub use privacy::{
-    compute_note_commitment, compute_value_commitment, derive_spend_pk, derive_stealth_pk_hash, hash_encrypted_notes,
+    compute_custody_transform_context_hash_v2, compute_note_commitment, compute_value_commitment,
+    derive_spend_pk, derive_stealth_pk_hash, derive_subkey_seed, hash_encrypted_notes,
+    randomize_output_pair, randomize_shielded_outputs, randomize_spend_inputs,
+    seal_spendable_forts2_note, seal_spendable_forts2_reward_note, validate_proposer_tip_note,
+    validate_sealed_batch_tx_fields, validate_shielded_tx_commitments,
+    validate_stealth_pk_hash_distinct_from_spend_pk, validate_unique_output_commitments,
     EncryptedNote, NoteMerklePath, NoteScanner, ShieldedNote, ShieldedPaymentAddress,
     ShieldedProof, ShieldedProofVerifier, ShieldedPublicInputs, ShieldedWallet, SpendWitness,
     StarkShieldedEngine, CANONICAL_MIN_OUTPUTS, CANONICAL_SHIELDED_INPUTS,
-    FIXED_NOTE_PLAINTEXT_LEN, NATIVE_FORT_ASSET_ID, SHIELDED_CALLER_TAG_PROOF_VERSION,
-    SHIELDED_STARK_PROOF_VERSION,
+    FIXED_NOTE_PLAINTEXT_LEN, ML_KEM_768_CIPHERTEXT_LEN, NATIVE_FORT_ASSET_ID,
+    SHIELDED_CALLER_TAG_PROOF_VERSION, SHIELDED_STARK_PROOF_VERSION,
 };
 
 /// Canonical FIP-1967 reserved proxy storage slot keys (NIST FIPS 202 `SHA3-256`,

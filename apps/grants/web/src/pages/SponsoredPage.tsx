@@ -8,7 +8,7 @@ import {
   RefreshCcw,
   ShieldCheck,
 } from "lucide-react";
-import { NETWORKS, type DaoStateSnapshot } from "../api/types";
+import { NETWORKS, type DaoStateSnapshot, type L1SponsorStatus } from "../api/types";
 import { formatFort, formatFortMetric, formatFortRemaining, shortHex } from "../codec/fip4";
 import { encodeReclaimSponsorshipCalldata } from "../api/daoClient";
 import { CopyButton } from "../components/StatusPill";
@@ -16,12 +16,14 @@ import type { HoneypotSession } from "../wallet/honeypot";
 
 interface SponsoredPageProps {
   snapshot: DaoStateSnapshot;
+  l1SponsorStatus?: L1SponsorStatus | null;
   walletSession: HoneypotSession | null;
   onExecuteTx: (label: string, dataHex: string) => Promise<string | null>;
 }
 
 export const SponsoredPage: React.FC<SponsoredPageProps> = ({
   snapshot,
+  l1SponsorStatus,
   walletSession,
   onExecuteTx,
 }) => {
@@ -98,7 +100,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
             </div>
           </div>
           <div className="p-4">
-            <div className="fs-label">Sponsored Fees Settled</div>
+            <div className="fs-label">DAO Pool 4 Settled On-Chain</div>
             <div
               className="mt-1 font-mono text-[18px] font-semibold tabular-nums text-[#111113] dark:text-white"
               title={`${formatFort(pool4.claimed, 18)} FORT`}
@@ -106,11 +108,58 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
               {formatFortMetric(pool4.claimed)}
             </div>
             <div className="mt-0.5 text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
-              ~10,000,000 simple calls per 1 FORT (FIP-100)
+              Recorded in FortitudeGrantsDAO custody (separate from L1 paymaster telemetry)
             </div>
           </div>
         </div>
       </div>
+
+      {/* `[DAO-001]` Separate Layer-1 FIP-103 Paymaster Telemetry (never conflated with DAO Pool 4 accounting) */}
+      {l1SponsorStatus && l1SponsorStatus.chain_id === snapshot.chainId && (
+        <div className="fs-card overflow-hidden">
+          <div className="fs-card-header">
+            <h2 className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
+              Layer-1 FIP-103 Paymaster Budget (Consensus Node Telemetry)
+            </h2>
+            <span className={l1SponsorStatus.active ? "fs-pill-shielded" : "fs-pill-muted"}>
+              {l1SponsorStatus.active ? "L1 Paymaster Active" : "L1 Paymaster Inactive"}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 divide-y divide-[#E5E5E0] sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:divide-[#20242C]">
+            <div className="p-3.5">
+              <div className="fs-label">L1 Remaining Budget</div>
+              <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#198754] dark:text-[#56D39A]">
+                {formatFortMetric(BigInt(l1SponsorStatus.remaining_budget || "0"))}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                Direct L1 sponsor registry balance
+              </div>
+            </div>
+            <div className="p-3.5">
+              <div className="fs-label">L1 Current Epoch Spent</div>
+              <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#111113] dark:text-white">
+                {formatFortMetric(BigInt(l1SponsorStatus.epoch_spent || "0"))}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                Actual L1 gas burned this epoch
+              </div>
+            </div>
+            <div className="p-3.5">
+              <div className="fs-label">L1 Per-Tx / Per-Epoch Ceiling</div>
+              <div className="mt-1 font-mono text-[13px] font-semibold tabular-nums text-[#111113] dark:text-white">
+                {l1SponsorStatus.max_fee_per_tx
+                  ? `${formatFort(BigInt(l1SponsorStatus.max_fee_per_tx), 8)} / tx`
+                  : "—"}
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                {l1SponsorStatus.max_spend_per_epoch
+                  ? `${formatFort(BigInt(l1SponsorStatus.max_spend_per_epoch), 2)} / epoch`
+                  : l1SponsorStatus.reason || "Not funded on L1"}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {msg && (
         <div className="rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-4 py-2.5 text-[12.5px] font-medium text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#7CE0B0]">

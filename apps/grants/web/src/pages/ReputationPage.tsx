@@ -27,8 +27,10 @@ import {
   encodeEnablePermissionlessCalldata,
   encodeFundPoolCalldata,
   encodeRegisterParticipantCalldata,
+  encodeRenounceGrantAuthorityCalldata,
   encodeRevokeGrantCalldata,
   encodeSetReputationCalldata,
+  encodeSyncDecayedReputationCalldata,
   isGrantAuthorityCaller,
 } from "../api/daoClient";
 import { CopyButton } from "../components/StatusPill";
@@ -107,10 +109,11 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
       return;
     }
     try {
+      // `[DAO-009]` Registration passes bytes32(0) for display address; display-address linking
+      // requires explicit ML-DSA-65 Proof-of-Possession via `linkDisplayAddress`.
       const data = encodeRegisterParticipantCalldata({
         handle,
         profileUri,
-        fort1DisplayAddress: walletSession.fortAddress,
         forts2Address: forts2Input,
       });
       await runTx("Register Participant Profile", data);
@@ -276,7 +279,7 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
               <span className="text-[12px] text-[#71717A] dark:text-[#8B949E]">
                 {walletSession
-                  ? `Linked Honeypot ID: ${shortHex(walletSession.fortAddress, 12, 8)}`
+                  ? `Connected Honeypot: ${shortHex(walletSession.fortAddress, 12, 8)} (display linking uses ML-DSA-65 PoP)`
                   : "Connect Honeypot in header to register"}
               </span>
               <button
@@ -411,7 +414,24 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                         {(p.reviewerBps / 100).toFixed(1)}%
                       </td>
                       <td className="text-right font-mono font-semibold tabular-nums text-[#4E2A9E] dark:text-[#C4B5FD]">
-                        {p.votingPower.toLocaleString()}
+                        <div>{p.votingPower.toLocaleString()}</div>
+                        {walletSession && p.storageUnits > 0 && (
+                          <button
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void runTx(
+                                "Sync Decayed Reputation",
+                                encodeSyncDecayedReputationCalldata(p.callerTag)
+                              );
+                            }}
+                            className="mt-1 font-sans text-[10.5px] font-medium text-[#71717A] underline hover:text-[#4E2A9E] dark:text-[#8B949E] dark:hover:text-[#C4B5FD]"
+                            title="Permissionlessly refresh decayed voting power in totalActiveVotingPower"
+                          >
+                            Sync Decay
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );
@@ -433,23 +453,40 @@ export const ReputationPage: React.FC<ReputationPageProps> = ({
                 Grexie Initial Grant Authority Console (
                 {snapshot.bootstrapMode ? "Bootstrap Active" : "Permissionless Mode"})
               </h2>
-              <div className="inline-flex items-center gap-1 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
+              <div className="inline-flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
                 <span>Authority tag32: {shortHex(snapshot.grantAuthority, 16, 10)}</span>
                 <CopyButton value={snapshot.grantAuthority} label="Copy authority tag" />
+                {snapshot.bootstrapSunsetMs ? (
+                  <span>
+                    · Hard Sunset: {new Date(snapshot.bootstrapSunsetMs).toLocaleDateString()}
+                  </span>
+                ) : null}
               </div>
             </div>
           </div>
           {snapshot.bootstrapMode && (
-            <button
-              type="button"
-              disabled={!walletSession || Boolean(busy)}
-              onClick={() =>
-                runTx("Enable Permissionless DAO Mode", encodeEnablePermissionlessCalldata())
-              }
-              className="fs-btn-secondary text-[12px]"
-            >
-              Hand Over to Permissionless DAO
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!walletSession || Boolean(busy)}
+                onClick={() =>
+                  runTx("Enable Permissionless DAO Mode", encodeEnablePermissionlessCalldata())
+                }
+                className="fs-btn-secondary text-[12px]"
+              >
+                Hand Over to Permissionless DAO
+              </button>
+              <button
+                type="button"
+                disabled={!walletSession || Boolean(busy)}
+                onClick={() =>
+                  runTx("Renounce Grant Authority", encodeRenounceGrantAuthorityCalldata())
+                }
+                className="fs-btn-secondary text-[12px] text-[#B91C1C] dark:text-[#FCA5A5]"
+              >
+                Renounce Authority Permanently
+              </button>
+            </div>
           )}
         </div>
 

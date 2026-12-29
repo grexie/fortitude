@@ -1,7 +1,6 @@
 //! Public recipients for the FIP-101 mainnet draft. No issuance or testnet state changes.
 use anyhow::{ensure, Context, Result};
 use fort_crypto::{sha3_256, ShieldedPaymentAddress};
-use serde::Deserialize;
 
 const MANIFEST: &str = include_str!("../../../specs/FIP-101-treasuries.json");
 
@@ -13,33 +12,184 @@ pub enum MainnetTreasury {
     SecurityResearch,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
-    grexie_treasury: Pin,
-    ecosystem_grants: Pin,
-    community_adoption: Pin,
-    security_research: Pin,
+pub struct Fip101DaoV2GrexiePool {
+    pub role_index: u8,
+    pub allocation_fort: u64,
+    pub vesting_years: u64,
+    pub term_ms: String,
+    pub beneficiary_kind: String,
+    pub dao_pool_id: Option<u8>,
+    pub address: String,
+    pub display_id: String,
+    pub address_sha3_256: String,
+    pub spend_pk: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pin {
-    allocation_fort: u64,
-    address: String,
-    address_sha3_256: String,
-    display_id: String,
-    spend_pk: String,
+pub struct Fip101DaoV2DaoPool {
+    pub role_index: u8,
+    pub allocation_fort: u64,
+    pub vesting_years: u64,
+    pub term_ms: String,
+    pub beneficiary_kind: String,
+    pub dao_pool_id: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fip101DaoV2Pools {
+    pub grexie_treasury: Fip101DaoV2GrexiePool,
+    pub ecosystem_grants: Fip101DaoV2DaoPool,
+    pub community_adoption: Fip101DaoV2DaoPool,
+    pub security_research: Fip101DaoV2DaoPool,
+    pub sponsored_transactions: Fip101DaoV2DaoPool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyTreasuryPin {
+    pub historical_allocation_fort: u64,
+    pub retired_for_mainnet_genesis: bool,
+    pub address: String,
+    pub display_id: String,
+    pub address_sha3_256: String,
+    pub spend_pk: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyPreDaoRecipients {
+    pub historical_scope: String,
+    pub grexie_treasury: LegacyTreasuryPin,
+    pub ecosystem_grants: LegacyTreasuryPin,
+    pub community_adoption: LegacyTreasuryPin,
+    pub security_research: LegacyTreasuryPin,
+}
+
+/// Canonical 5-pool `40,000,000 FORT` `fip101-dao-v2` mainnet treasury manifest (`MONETARY-012`),
+/// matching `specs/FIP-101-treasuries.json` and `libfortitude/src/FIP-101-treasuries.json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fip101DaoV2Manifest {
+    pub schedule_version: String,
+    pub total_allocation_fort: u64,
+    pub pools: Fip101DaoV2Pools,
+    pub legacy_pre_dao_v07_recipients: LegacyPreDaoRecipients,
+}
+
+impl Fip101DaoV2Manifest {
+    /// Extracts the 4 historical ceremony `KoalaTreasuryPin` records (with `grexie_treasury`
+    /// sourced from active `pools.grexie_treasury`) for legacy 4-role compatibility checks.
+    pub fn to_legacy_koala_manifest(&self) -> KoalaTreasuryManifest {
+        KoalaTreasuryManifest {
+            grexie_treasury: KoalaTreasuryPin {
+                allocation_fort: self.pools.grexie_treasury.allocation_fort,
+                address: self.pools.grexie_treasury.address.clone(),
+                address_sha3_256: self.pools.grexie_treasury.address_sha3_256.clone(),
+                display_id: self.pools.grexie_treasury.display_id.clone(),
+                spend_pk: self.pools.grexie_treasury.spend_pk.clone(),
+            },
+            ecosystem_grants: KoalaTreasuryPin {
+                allocation_fort: self
+                    .legacy_pre_dao_v07_recipients
+                    .ecosystem_grants
+                    .historical_allocation_fort,
+                address: self
+                    .legacy_pre_dao_v07_recipients
+                    .ecosystem_grants
+                    .address
+                    .clone(),
+                address_sha3_256: self
+                    .legacy_pre_dao_v07_recipients
+                    .ecosystem_grants
+                    .address_sha3_256
+                    .clone(),
+                display_id: self
+                    .legacy_pre_dao_v07_recipients
+                    .ecosystem_grants
+                    .display_id
+                    .clone(),
+                spend_pk: self
+                    .legacy_pre_dao_v07_recipients
+                    .ecosystem_grants
+                    .spend_pk
+                    .clone(),
+            },
+            community_adoption: KoalaTreasuryPin {
+                allocation_fort: self
+                    .legacy_pre_dao_v07_recipients
+                    .community_adoption
+                    .historical_allocation_fort,
+                address: self
+                    .legacy_pre_dao_v07_recipients
+                    .community_adoption
+                    .address
+                    .clone(),
+                address_sha3_256: self
+                    .legacy_pre_dao_v07_recipients
+                    .community_adoption
+                    .address_sha3_256
+                    .clone(),
+                display_id: self
+                    .legacy_pre_dao_v07_recipients
+                    .community_adoption
+                    .display_id
+                    .clone(),
+                spend_pk: self
+                    .legacy_pre_dao_v07_recipients
+                    .community_adoption
+                    .spend_pk
+                    .clone(),
+            },
+            security_research: KoalaTreasuryPin {
+                allocation_fort: self
+                    .legacy_pre_dao_v07_recipients
+                    .security_research
+                    .historical_allocation_fort,
+                address: self
+                    .legacy_pre_dao_v07_recipients
+                    .security_research
+                    .address
+                    .clone(),
+                address_sha3_256: self
+                    .legacy_pre_dao_v07_recipients
+                    .security_research
+                    .address_sha3_256
+                    .clone(),
+                display_id: self
+                    .legacy_pre_dao_v07_recipients
+                    .security_research
+                    .display_id
+                    .clone(),
+                spend_pk: self
+                    .legacy_pre_dao_v07_recipients
+                    .security_research
+                    .spend_pk
+                    .clone(),
+            },
+        }
+    }
 }
 
 impl MainnetTreasury {
     /// Resolve a treasury payment destination. Grants and sponsor budgets
     /// have their own authorization and routing under FIP-101 and FIP-103.
     pub fn recipient(self) -> Result<ShieldedPaymentAddress> {
-        self.resolve(serde_json::from_str(MANIFEST)?)
+        let parsed: Fip101DaoV2Manifest =
+            serde_json::from_str(MANIFEST).context("parse embedded FIP-101-treasuries.json")?;
+        self.resolve_v2(&parsed)
     }
 
-    fn resolve(self, pins: Manifest) -> Result<ShieldedPaymentAddress> {
+    fn resolve_v2(self, manifest: &Fip101DaoV2Manifest) -> Result<ShieldedPaymentAddress> {
+        validate_fip101_dao_v2_structure(manifest)?;
+        let legacy = manifest.to_legacy_koala_manifest();
+        self.resolve(legacy)
+    }
+
+    fn resolve(self, pins: KoalaTreasuryManifest) -> Result<ShieldedPaymentAddress> {
         // Independent pins prevent swapping two otherwise valid wallet records.
         let (pin, cap, digest) = match self {
             Self::GrexieTreasury => (
@@ -81,28 +231,136 @@ impl MainnetTreasury {
     }
 }
 
+fn validate_fip101_dao_v2_structure(m: &Fip101DaoV2Manifest) -> Result<()> {
+    use crate::vesting::{TERM_MS_10Y, TERM_MS_20Y};
+    ensure!(
+        m.schedule_version == "fip101-dao-v2",
+        "unexpected FIP-101 schedule_version '{}'",
+        m.schedule_version
+    );
+    ensure!(
+        m.total_allocation_fort == 40_000_000,
+        "FIP-101 total_allocation_fort {} != 40,000,000",
+        m.total_allocation_fort
+    );
+    let g = &m.pools.grexie_treasury;
+    ensure!(
+        g.role_index == 0
+            && g.allocation_fort == 10_000_000
+            && g.vesting_years == 10
+            && g.term_ms == TERM_MS_10Y.to_string()
+            && g.beneficiary_kind == "shielded_wallet"
+            && g.dao_pool_id.is_none(),
+        "invalid FIP-101 Role 0 grexie_treasury pool parameters"
+    );
+    let dao_pools = [
+        ("ecosystem_grants", 1u8, 15_000_000u64, &m.pools.ecosystem_grants),
+        ("community_adoption", 2u8, 5_000_000u64, &m.pools.community_adoption),
+        ("security_research", 3u8, 5_000_000u64, &m.pools.security_research),
+        ("sponsored_transactions", 4u8, 5_000_000u64, &m.pools.sponsored_transactions),
+    ];
+    let mut sum_fort = g.allocation_fort;
+    for (name, expected_role, expected_alloc, p) in dao_pools {
+        ensure!(
+            p.role_index == expected_role
+                && p.allocation_fort == expected_alloc
+                && p.vesting_years == 20
+                && p.term_ms == TERM_MS_20Y.to_string()
+                && p.beneficiary_kind == "grants_dao_pool"
+                && p.dao_pool_id == expected_role,
+            "invalid FIP-101 DAO pool '{name}' parameters"
+        );
+        sum_fort = sum_fort.saturating_add(p.allocation_fort);
+    }
+    ensure!(
+        sum_fort == m.total_allocation_fort,
+        "FIP-101 5-pool sum {sum_fort} != total_allocation_fort {}",
+        m.total_allocation_fort
+    );
+    let lg = &m.legacy_pre_dao_v07_recipients.grexie_treasury;
+    ensure!(
+        !lg.retired_for_mainnet_genesis
+            && lg.historical_allocation_fort == g.allocation_fort
+            && lg.address == g.address
+            && lg.display_id == g.display_id
+            && lg.address_sha3_256 == g.address_sha3_256
+            && lg.spend_pk == g.spend_pk,
+        "FIP-101 pools.grexie_treasury must match legacy_pre_dao_v07_recipients.grexie_treasury"
+    );
+    ensure!(
+        m.legacy_pre_dao_v07_recipients
+            .ecosystem_grants
+            .retired_for_mainnet_genesis
+            && m.legacy_pre_dao_v07_recipients
+                .community_adoption
+                .retired_for_mainnet_genesis
+            && m.legacy_pre_dao_v07_recipients
+                .security_research
+                .retired_for_mainnet_genesis,
+        "retired pre-DAO ceremony pools 1..=3 must carry retired_for_mainnet_genesis = true"
+    );
+    Ok(())
+}
+
+/// Strictly verifies a canonical 5-pool `40,000,000 FORT` `fip101-dao-v2` treasury manifest,
+/// returning `(parsed_manifest, verified_grexie_treasury_recipient)` (`MONETARY-012`).
+pub fn verify_fip101_dao_v2_manifest(
+    json_str: &str,
+) -> Result<(Fip101DaoV2Manifest, ShieldedPaymentAddress)> {
+    let manifest: Fip101DaoV2Manifest =
+        serde_json::from_str(json_str).context("parse FIP-101 fip101-dao-v2 treasury manifest")?;
+    validate_fip101_dao_v2_structure(&manifest)?;
+    let legacy = manifest.to_legacy_koala_manifest();
+    let verified = verify_legacy_koala_manifest_struct(&legacy)?;
+    Ok((manifest, verified[0].clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn rejects_swapped_equal_cap_treasuries_and_inconsistent_metadata() {
-        let manifest = || serde_json::from_str::<Manifest>(MANIFEST).unwrap();
+        let v2_manifest = || serde_json::from_str::<Fip101DaoV2Manifest>(MANIFEST).unwrap();
+        let legacy_manifest = || v2_manifest().to_legacy_koala_manifest();
         let role = MainnetTreasury::GrexieTreasury;
-        let mut pins = manifest();
+        let mut pins = legacy_manifest();
         std::mem::swap(&mut pins.grexie_treasury, &mut pins.community_adoption);
         assert!(role.resolve(pins).is_err());
-        let mut pins = manifest();
+        let mut pins = legacy_manifest();
         pins.grexie_treasury.display_id = pins.security_research.display_id.clone();
         assert!(role.resolve(pins).is_err());
-        let mut pins = manifest();
+        let mut pins = legacy_manifest();
         pins.grexie_treasury.allocation_fort += 1;
         assert!(role.resolve(pins).is_err());
+
+        // Tampering any 5-pool fip101-dao-v2 schedule field MUST fail closed!
+        let mut bad_v2 = v2_manifest();
+        bad_v2.pools.sponsored_transactions.allocation_fort -= 1;
+        assert!(role.resolve_v2(&bad_v2).is_err());
+        let mut bad_v2_mismatch = v2_manifest();
+        bad_v2_mismatch.legacy_pre_dao_v07_recipients.grexie_treasury.display_id =
+            bad_v2_mismatch.legacy_pre_dao_v07_recipients.security_research.display_id.clone();
+        assert!(role.resolve_v2(&bad_v2_mismatch).is_err());
     }
 
     #[test]
     fn vesting_genesis_succeeds_with_koala_forts2_pins_and_rejects_tampering() {
-        // 1. All 4 pinned Vault recipients resolve cleanly as canonical KoalaBear forts2: addresses.
+        // 1. Canonical 5-pool fip101-dao-v2 manifest verifies verbatim!
+        let (v2_manifest, grexie_v2) =
+            verify_fip101_dao_v2_manifest(MANIFEST).expect("5-pool fip101-dao-v2 manifest verifies");
+        assert_eq!(v2_manifest.schedule_version, "fip101-dao-v2");
+        assert_eq!(v2_manifest.total_allocation_fort, 40_000_000);
+        assert_eq!(
+            v2_manifest.pools.grexie_treasury.allocation_fort
+                + v2_manifest.pools.ecosystem_grants.allocation_fort
+                + v2_manifest.pools.community_adoption.allocation_fort
+                + v2_manifest.pools.security_research.allocation_fort
+                + v2_manifest.pools.sponsored_transactions.allocation_fort,
+            40_000_000
+        );
+
+        // 2. All 4 pinned Vault recipients resolve cleanly as canonical KoalaBear forts2: addresses.
         let mut seen = std::collections::HashSet::new();
         for role in [
             MainnetTreasury::GrexieTreasury,
@@ -114,16 +372,30 @@ mod tests {
             addr.validate_koala_spend_pk().expect("canonical KoalaBear spend_pk");
             assert!(seen.insert(addr.spend_pk), "duplicate spend_pk across roles");
         }
-        // 2. verify_koala_treasury_manifest accepts the pinned manifest verbatim.
-        let verified = verify_koala_treasury_manifest(MANIFEST).expect("manifest verifies");
-        assert_eq!(verified.len(), 4);
+        assert_eq!(MainnetTreasury::GrexieTreasury.recipient().unwrap(), grexie_v2);
 
-        // 3. Chain 4134 vesting_genesis succeeds with the pinned KoalaBear forts2: recipients.
+        // 3. verify_koala_treasury_manifest accepts BOTH the canonical 5-pool v2 JSON AND legacy 4-key JSON.
+        let verified = verify_koala_treasury_manifest(MANIFEST).expect("v2 manifest verifies");
+        assert_eq!(verified.len(), 4);
+        assert_eq!(verified[0], grexie_v2);
+        let legacy_json = serde_json::to_string(&v2_manifest.to_legacy_koala_manifest()).unwrap();
+        let verified_legacy =
+            verify_koala_treasury_manifest(&legacy_json).expect("legacy 4-key manifest verifies");
+        assert_eq!(verified_legacy, verified);
+
+        // 4. Chain 4134 legacy vesting_genesis builders now delegate to the canonical 5-contract
+        //    40,000,000 FORT layout (fixing MONETARY-012 5M shortfall!).
         let fake_wasm = b"\0asm\x01\x00\x00\x00";
         let hash = sha3_256(fake_wasm);
+        #[allow(deprecated)]
         let batch = vesting_genesis(MAINNET_CHAIN_ID, 1_900_000_000_000, fake_wasm, hash)
-            .expect("vesting_genesis must succeed with canonical KoalaBear forts2: pins");
-        assert_eq!(batch.accounts.len(), 4);
+            .expect("vesting_genesis must succeed with canonical 5-contract 40M layout");
+        assert_eq!(batch.accounts.len(), 5);
+        assert_eq!(
+            batch.accounts.values().map(|a| a.balance).sum::<u128>(),
+            crate::vesting::TOTAL_GENESIS_VESTING_FORT
+        );
+        #[allow(deprecated)]
         let batch2 = vesting_genesis_from_koala_manifest(
             MAINNET_CHAIN_ID,
             1_900_000_000_000,
@@ -131,11 +403,15 @@ mod tests {
             hash,
             MANIFEST,
         )
-        .expect("vesting_genesis_from_koala_manifest must succeed");
-        assert_eq!(batch2.accounts.len(), 4);
+        .expect("vesting_genesis_from_koala_manifest must succeed with 5-contract 40M layout");
+        assert_eq!(batch2.accounts.len(), 5);
+        assert_eq!(
+            batch2.accounts.values().map(|a| a.balance).sum::<u128>(),
+            crate::vesting::TOTAL_GENESIS_VESTING_FORT
+        );
 
-        // 4. Tampered checksum, duplicate role, or legacy forts1: prefix MUST fail closed!
-        let mut bad: KoalaTreasuryManifest = serde_json::from_str(MANIFEST).unwrap();
+        // 5. Tampered checksum, duplicate role, or legacy forts1: prefix MUST fail closed!
+        let mut bad = v2_manifest.to_legacy_koala_manifest();
         let mut addr_bytes = bad.grexie_treasury.address.clone().into_bytes();
         addr_bytes[20] = if addr_bytes[20] == b'A' { b'B' } else { b'A' };
         bad.grexie_treasury.address = String::from_utf8(addr_bytes).unwrap();
@@ -143,12 +419,21 @@ mod tests {
             hex::encode(sha3_256(bad.grexie_treasury.address.as_bytes()));
         assert!(verify_koala_treasury_manifest(&serde_json::to_string(&bad).unwrap()).is_err());
 
-        let mut dup: KoalaTreasuryManifest = serde_json::from_str(MANIFEST).unwrap();
+        let mut dup = v2_manifest.to_legacy_koala_manifest();
         dup.community_adoption = dup.grexie_treasury.clone();
         assert!(verify_koala_treasury_manifest(&serde_json::to_string(&dup).unwrap()).is_err());
 
+        let mut bad_v2 = v2_manifest.clone();
+        bad_v2.pools.grexie_treasury.address = bad.grexie_treasury.address.clone();
+        bad_v2.pools.grexie_treasury.address_sha3_256 = bad.grexie_treasury.address_sha3_256.clone();
+        assert!(verify_koala_treasury_manifest(&serde_json::to_string(&bad_v2).unwrap()).is_err());
+        assert!(verify_fip101_dao_v2_manifest(&serde_json::to_string(&bad_v2).unwrap()).is_err());
+
         // Wrong chain ID must fail closed for legacy mainnet-only helper
-        assert!(vesting_genesis(4314, 1_900_000_000_000, fake_wasm, hash).is_err());
+        #[allow(deprecated)]
+        {
+            assert!(vesting_genesis(4314, 1_900_000_000_000, fake_wasm, hash).is_err());
+        }
 
         // 5. Updated FIP-101/FIP-116 5-pool multi-horizon vesting applies to BOTH Mainnet (4134) & Maranaia (4314)
         let grexie = MainnetTreasury::GrexieTreasury.recipient().unwrap();
@@ -256,6 +541,25 @@ pub const fn is_monetary_policy_chain(chain_id: u64) -> bool {
 /// (`2026-12-28T19:00:00Z` UTC in milliseconds). Overridable via `FORT_VESTING_GENESIS_MS`.
 pub const DEFAULT_MARANAIA_VESTING_GENESIS_MS: u64 = 1_798_484_400_000;
 
+/// Returns the default vesting genesis timestamp for `chain_id`.
+/// Mainnet (`4134`) intentionally returns `None` so mainnet launches MUST supply an explicit
+/// canonical genesis timestamp and never inherit Maranaia testnet defaults (`Grok MONETARY-004`).
+pub const fn default_vesting_genesis_ms_for_chain(chain_id: u64) -> Option<u64> {
+    match chain_id {
+        MARANAIA_CHAIN_ID => Some(DEFAULT_MARANAIA_VESTING_GENESIS_MS),
+        _ => None,
+    }
+}
+
+/// Hard-forbids unauthorized genesis liquid FORT minting on Mainnet (`Chain 4134`, `MONETARY-006`).
+pub fn ensure_genesis_liquid_mint_allowed(chain_id: u64) -> Result<()> {
+    ensure!(
+        chain_id != MAINNET_CHAIN_ID,
+        "MONETARY-006: unauthorized genesis liquid FORT minting is strictly forbidden on Mainnet (chain_id=4134)"
+    );
+    Ok(())
+}
+
 /// Deterministic chain-scoped `FIP-101` immutable genesis vesting contract address for role `index` (`0..=4`):
 /// - `0`: `grexie_treasury` (`10M`, 10-year linear)
 /// - `1`: `ecosystem_grants` (`15M`, 20-year linear -> Fortitude Grants DAO Pool 1)
@@ -273,40 +577,37 @@ pub fn dao_treasury_address_for_chain(chain_id: u64) -> fort_crypto::Address {
     fort_crypto::Address(sha3_256(prefix.as_bytes()))
 }
 
-/// Mainnet (`4134`) legacy 4-role vesting genesis helper retained for existing `v0.7`–`v0.8.3` test fixtures.
+/// Returns `true` iff `addr` is the canonical `FIP-116` `FortitudeGrantsDAO` contract address
+/// for `chain_id` (`MONETARY-008`, `DAO-001`).
+pub fn is_fip116_grants_dao_address(chain_id: u64, addr: &fort_crypto::Address) -> bool {
+    *addr == dao_treasury_address_for_chain(chain_id)
+}
+
+/// Mainnet (`4134`) legacy wrapper now delegating to the canonical 5-contract `40,000,000 FORT`
+/// `FIP-101` / `FIP-116` layout (`MONETARY-012`: eliminates the 5M FORT 4-role shortfall!).
+#[deprecated(
+    note = "use vesting_genesis_dao_v2; legacy 4-role layout underfunded genesis by 5M FORT (MONETARY-012)"
+)]
 pub fn vesting_genesis(
     chain_id: u64,
     genesis_ms: u64,
     component: &[u8],
     expected_code_hash: [u8; 32],
 ) -> Result<crate::StateWriteBatch> {
-    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS_20Y};
-    use MainnetTreasury::*;
-    ensure!(chain_id == MAINNET_CHAIN_ID, "vesting genesis belongs to Fortitude production 4134");
-    ensure!(genesis_ms.checked_add(TERM_MS_20Y).is_some(), "invalid genesis time");
-    ensure!(component.starts_with(b"\0asm") && sha3_256(component) == expected_code_hash,
-        "wrong genesis vesting component");
-    let mut batch = crate::StateWriteBatch::default();
-    batch.code.insert(expected_code_hash, component.to_vec());
-    for (i, role) in [GrexieTreasury, EcosystemGrants, CommunityAdoption, SecurityResearch]
-        .into_iter().enumerate() {
-        let address = vesting_contract_address(i as u8);
-        let receiver = role.recipient()?;
-        receiver.validate_koala_spend_pk().context(
-            "FIP-101 mainnet treasury addresses carry legacy Goldilocks spend_pk and must be re-derived on KoalaBear before mainnet genesis",
-        )?;
-        let mut config = vec![i as u8];
-        config.extend_from_slice(&genesis_ms.to_le_bytes());
-        config.extend_from_slice(&receiver.spend_pk);
-        config.extend_from_slice(&receiver.viewing_ek);
-        ensure!(config.len() == 1225, "invalid treasury address");
-        batch.accounts.insert(address, crate::Account {
-            balance: CAPS[i], code_hash: Some(expected_code_hash), ..Default::default()
-        });
-        batch.storage.insert((address, CONFIG.to_vec()), Some(config));
-        batch.storage.insert((address, RELEASED.to_vec()), Some(0u128.to_le_bytes().to_vec()));
-    }
-    Ok(batch)
+    ensure!(
+        chain_id == MAINNET_CHAIN_ID,
+        "vesting genesis belongs to Fortitude production 4134"
+    );
+    let grexie = MainnetTreasury::GrexieTreasury.recipient()?;
+    let dao_contract = dao_treasury_address_for_chain(chain_id);
+    vesting_genesis_dao_v2(
+        chain_id,
+        genesis_ms,
+        component,
+        expected_code_hash,
+        &grexie,
+        dao_contract,
+    )
 }
 
 /// Updated `FIP-101` / `FIP-116` 5-contract multi-horizon genesis batch for **Mainnet (`4134`)**
@@ -324,7 +625,7 @@ pub fn vesting_genesis_dao_v2(
     grexie_recipient: &ShieldedPaymentAddress,
     dao_contract: fort_crypto::Address,
 ) -> Result<crate::StateWriteBatch> {
-    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS_20Y};
+    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS_20Y, TOTAL_GENESIS_VESTING_FORT};
     ensure!(
         is_monetary_policy_chain(chain_id),
         "FIP-101/116 multi-horizon vesting applies to Mainnet (4134) and Maranaia Testnet (4314)"
@@ -341,6 +642,7 @@ pub fn vesting_genesis_dao_v2(
 
     let mut batch = crate::StateWriteBatch::default();
     batch.code.insert(expected_code_hash, component.to_vec());
+    let mut total_funded: u128 = 0;
     for (i, &cap) in CAPS.iter().enumerate() {
         let address = vesting_contract_address_for_chain(chain_id, i as u8);
         let config = if i == 0 {
@@ -367,11 +669,129 @@ pub fn vesting_genesis_dao_v2(
                 ..Default::default()
             },
         );
+        total_funded = total_funded
+            .checked_add(cap)
+            .ok_or_else(|| anyhow::anyhow!("vesting genesis sum overflow"))?;
         batch.storage.insert((address, CONFIG.to_vec()), Some(config));
         batch
             .storage
             .insert((address, RELEASED.to_vec()), Some(0u128.to_le_bytes().to_vec()));
     }
+    ensure!(
+        batch.accounts.len() == 5 && total_funded == TOTAL_GENESIS_VESTING_FORT,
+        "MONETARY-012: genesis vesting must fund exactly 40,000,000 FORT across 5 contracts, got {total_funded}"
+    );
+    Ok(batch)
+}
+
+/// Mainnet (`4134`) / Maranaia (`4314`) canonical 5-contract genesis batch with an auditable
+/// Block-0 bootstrap `FORT103F` sponsor budget carved strictly out of Role 4 Pool 4's initial
+/// `500,000 FORT` release (`MONETARY-006`).
+///
+/// Resolves the Mainnet Block-1 gas bootstrap deadlock with ZERO unauthorized premine:
+/// `sum(vesting_balances) + bootstrap_sponsor.remaining_budget == 40,000,000 FORT` and Role 4's
+/// `RELEASED` storage counter starts at `bootstrap_amount` so total lifetime releases never exceed
+/// `CAPS[4]`. Unspent bootstrap budget is reclaimable back to `dao_contract` on expiry.
+#[allow(clippy::too_many_arguments)]
+pub fn vesting_genesis_dao_v2_with_bootstrap_sponsor(
+    chain_id: u64,
+    genesis_ms: u64,
+    component: &[u8],
+    expected_code_hash: [u8; 32],
+    grexie_recipient: &ShieldedPaymentAddress,
+    dao_contract: fort_crypto::Address,
+    bootstrap_sponsor_id: [u8; 32],
+    bootstrap_amount: u128,
+    max_fee_per_tx: u128,
+    max_spend_per_epoch: u128,
+    target_contract: Option<fort_crypto::Address>,
+    expires_at_ms: u64,
+) -> Result<crate::StateWriteBatch> {
+    use crate::vesting::{RELEASED, ROLE4_INITIAL_RELEASE_FORT, TOTAL_GENESIS_VESTING_FORT};
+    ensure!(bootstrap_sponsor_id != [0u8; 32], "bootstrap_sponsor_id cannot be all-zero");
+    ensure!(
+        bootstrap_amount > 0 && bootstrap_amount <= ROLE4_INITIAL_RELEASE_FORT,
+        "MONETARY-006: bootstrap sponsor amount {bootstrap_amount} must be in 1..={ROLE4_INITIAL_RELEASE_FORT}"
+    );
+    ensure!(max_fee_per_tx > 0, "bootstrap max_fee_per_tx must be > 0");
+    ensure!(
+        max_spend_per_epoch >= max_fee_per_tx,
+        "bootstrap max_spend_per_epoch must be >= max_fee_per_tx"
+    );
+    ensure!(
+        expires_at_ms > genesis_ms,
+        "bootstrap sponsor expires_at_ms ({expires_at_ms}) must be > genesis_ms ({genesis_ms})"
+    );
+
+    let mut batch = vesting_genesis_dao_v2(
+        chain_id,
+        genesis_ms,
+        component,
+        expected_code_hash,
+        grexie_recipient,
+        dao_contract,
+    )?;
+
+    // Carve `bootstrap_amount` strictly out of Role 4 Pool 4's initial 10% release.
+    let role4_addr = vesting_contract_address_for_chain(chain_id, 4);
+    let role4_acct = batch
+        .accounts
+        .get_mut(&role4_addr)
+        .ok_or_else(|| anyhow::anyhow!("missing Role 4 vesting contract"))?;
+    role4_acct.balance = role4_acct
+        .balance
+        .checked_sub(bootstrap_amount)
+        .ok_or_else(|| anyhow::anyhow!("Role 4 balance underflow"))?;
+    batch.storage.insert(
+        (role4_addr, RELEASED.to_vec()),
+        Some(bootstrap_amount.to_le_bytes().to_vec()),
+    );
+
+    batch.sponsor_updates.insert(
+        bootstrap_sponsor_id,
+        crate::SponsorBudget {
+            sponsor_id: bootstrap_sponsor_id,
+            remaining_budget: bootstrap_amount,
+            max_fee_per_tx,
+            max_spend_per_epoch,
+            epoch_spent: 0,
+        },
+    );
+    batch.sponsor_meta_updates.insert(
+        bootstrap_sponsor_id,
+        Some(crate::SponsorBudgetMeta {
+            funder_contract: Some(dao_contract),
+            admin_tag: None,
+            target_contract,
+            expires_at_ms,
+            pop_verified: true,
+        }),
+    );
+    let mut supply_ext = batch.supply_ext.unwrap_or_default();
+    supply_ext.unspent_sponsor_budgets = bootstrap_amount;
+    batch.supply_ext = Some(supply_ext.clone());
+
+    // `MONETARY-006`: Initialize `ChainMeta.supply_snapshot` with the Block-0 Role 4 bootstrap
+    // release so Mainnet `4134` Block 1 satisfies `verify_invariants_for_chain_with_ext`
+    // (`unspent_sponsor_budgets <= issued_net_of_burns` and `total_emitted == sponsored_transactions_emitted`)!
+    let mut meta = batch.meta.unwrap_or_default();
+    let supply = crate::SupplyState {
+        sponsored_transactions_emitted: bootstrap_amount,
+        total_emitted: bootstrap_amount,
+        issued_net_of_burns: bootstrap_amount,
+        ..Default::default()
+    };
+    supply.verify_conservation_with_ext(chain_id, &supply_ext)?;
+    meta.supply_snapshot = Some(supply);
+    batch.meta = Some(meta);
+
+    let remaining_vesting: u128 = batch.accounts.values().map(|a| a.balance).sum();
+    ensure!(
+        remaining_vesting
+            .checked_add(bootstrap_amount)
+            .is_some_and(|tot| tot == TOTAL_GENESIS_VESTING_FORT),
+        "MONETARY-006: genesis conservation invariant violated"
+    );
     Ok(batch)
 }
 
@@ -400,14 +820,26 @@ pub struct KoalaTreasuryManifest {
     pub security_research: KoalaTreasuryPin,
 }
 
-/// Strictly verifies a 4-role KoalaBear `forts2:` `FIP-101` mainnet treasury manifest:
-/// - Exact lifetime caps (`10M / 15M / 10M / 5M FORT`)
-/// - Strict checksummed `forts2:` decoding (`validate_koala_spend_pk` + canonical `ML-KEM-768` `viewing_ek`)
-/// - Exact `address_sha3_256`, `display_id`, and `spend_pk` consistency
-/// - Zero duplicate `spend_pk`, `viewing_ek`, or `display_id` across the 4 independent roles.
+/// Strictly verifies a `FIP-101` KoalaBear `forts2:` mainnet treasury manifest, supporting BOTH:
+/// - Canonical 5-pool `40,000,000 FORT` `fip101-dao-v2` schema (`pools` + `legacy_pre_dao_v07_recipients`)
+/// - Legacy 4-key `KoalaTreasuryManifest` ceremony output (`fort treasury-ceremony`)
+///
+/// Checks exact lifetime caps, strict checksummed `forts2:` decoding (`validate_koala_spend_pk`),
+/// exact `address_sha3_256` / `display_id` / `spend_pk` consistency, and zero duplicate keys across roles.
 pub fn verify_koala_treasury_manifest(json_str: &str) -> Result<[ShieldedPaymentAddress; 4]> {
+    if let Ok(v2) = serde_json::from_str::<Fip101DaoV2Manifest>(json_str) {
+        validate_fip101_dao_v2_structure(&v2)?;
+        let legacy = v2.to_legacy_koala_manifest();
+        return verify_legacy_koala_manifest_struct(&legacy);
+    }
     let manifest: KoalaTreasuryManifest =
         serde_json::from_str(json_str).context("parse FIP-101 KoalaBear treasury manifest")?;
+    verify_legacy_koala_manifest_struct(&manifest)
+}
+
+fn verify_legacy_koala_manifest_struct(
+    manifest: &KoalaTreasuryManifest,
+) -> Result<[ShieldedPaymentAddress; 4]> {
     let expected = [
         ("grexie_treasury", 10_000_000u64, &manifest.grexie_treasury),
         ("ecosystem_grants", 15_000_000u64, &manifest.ecosystem_grants),
@@ -460,8 +892,12 @@ pub fn verify_koala_treasury_manifest(json_str: &str) -> Result<[ShieldedPayment
     Ok(resolved.try_into().expect("exactly 4 roles"))
 }
 
-/// Builds a fresh Chain `4134` genesis `StateWriteBatch` from an audited KoalaBear `forts2:`
-/// `FIP-101` ceremony manifest (`v0.7.0`).
+/// Legacy Chain `4134` genesis wrapper from an audited KoalaBear `forts2:` ceremony manifest;
+/// delegates to the canonical 5-contract `40,000,000 FORT` `vesting_genesis_dao_v2` layout so it
+/// can never underfund Mainnet genesis by 5M FORT (`MONETARY-012`).
+#[deprecated(
+    note = "use vesting_genesis_dao_v2; legacy 4-role layout underfunded genesis by 5M FORT (MONETARY-012)"
+)]
 pub fn vesting_genesis_from_koala_manifest(
     chain_id: u64,
     genesis_ms: u64,
@@ -469,43 +905,20 @@ pub fn vesting_genesis_from_koala_manifest(
     expected_code_hash: [u8; 32],
     manifest_json: &str,
 ) -> Result<crate::StateWriteBatch> {
-    use crate::vesting::{CAPS, CONFIG, RELEASED, TERM_MS};
     ensure!(
         chain_id == MAINNET_CHAIN_ID,
         "vesting genesis belongs to Fortitude production 4134"
     );
-    ensure!(
-        genesis_ms.checked_add(TERM_MS).is_some(),
-        "invalid genesis time"
-    );
-    ensure!(
-        component.starts_with(b"\0asm") && sha3_256(component) == expected_code_hash,
-        "wrong genesis vesting component"
-    );
     let recipients = verify_koala_treasury_manifest(manifest_json)?;
-    let mut batch = crate::StateWriteBatch::default();
-    batch.code.insert(expected_code_hash, component.to_vec());
-    for (i, receiver) in recipients.iter().enumerate() {
-        let address = vesting_contract_address(i as u8);
-        let mut config = vec![i as u8];
-        config.extend_from_slice(&genesis_ms.to_le_bytes());
-        config.extend_from_slice(&receiver.spend_pk);
-        config.extend_from_slice(&receiver.viewing_ek);
-        ensure!(config.len() == 1225, "invalid treasury config length");
-        batch.accounts.insert(
-            address,
-            crate::Account {
-                balance: CAPS[i],
-                code_hash: Some(expected_code_hash),
-                ..Default::default()
-            },
-        );
-        batch.storage.insert((address, CONFIG.to_vec()), Some(config));
-        batch
-            .storage
-            .insert((address, RELEASED.to_vec()), Some(0u128.to_le_bytes().to_vec()));
-    }
-    Ok(batch)
+    let dao_contract = dao_treasury_address_for_chain(chain_id);
+    vesting_genesis_dao_v2(
+        chain_id,
+        genesis_ms,
+        component,
+        expected_code_hash,
+        &recipients[0],
+        dao_contract,
+    )
 }
 
 /// FIP-101 company inventory limit in base units, within Grexie's first release.
@@ -549,13 +962,22 @@ impl GenesisInventory {
 
 /// Canonical `FIP-103` native Layer 1 Sponsor Registry precompile funding magic (`FORT103F`).
 pub const FIP103_SPONSOR_FUND_MAGIC: &[u8; 8] = b"FORT103F";
-/// Exact payload length for `FIP-103` sponsor budget funding:
+/// Canonical `FIP-103` / `DAO-001` native Layer 1 Sponsor Registry reclamation magic (`FORT103R`).
+pub const FIP103_SPONSOR_RECLAIM_MAGIC: &[u8; 8] = b"FORT103R";
+/// Exact payload length for legacy `FIP-103` sponsor budget funding:
 /// `FORT103F (8B) || sponsor_id (32B) || max_fee_per_tx (u128 LE, 16B) || max_spend_per_epoch (u128 LE, 16B)`.
 pub const FIP103_SPONSOR_FUND_PAYLOAD_LEN: usize = 8 + 32 + 16 + 16;
+/// Exact payload length for `v2` (`DAO-001`) target-scoped + expiry-enforced `FORT103F` funding:
+/// `FORT103F (8B) || sponsor_id (32B) || max_fee_per_tx (u128 LE, 16B) || max_spend_per_epoch (u128 LE, 16B) || target_contract (32B) || expires_at_ms (u64 LE, 8B)`.
+pub const FIP103_SPONSOR_FUND_V2_PAYLOAD_LEN: usize = 8 + 32 + 16 + 16 + 32 + 8;
+/// Exact payload length for `DAO-001` `FORT103R` unspent sponsor budget reclamation:
+/// `FORT103R (8B) || sponsor_id (32B) || target_contract (32B)`.
+pub const FIP103_SPONSOR_RECLAIM_PAYLOAD_LEN: usize = 8 + 32 + 32;
 
 /// Deterministic Layer 1 `FIP-103` native Sponsor Registry precompile address.
-/// Accepts STARK-proven shielded FORT deposits (`disclosed_value > 0`) to register or top up
-/// non-extractable on-chain `SponsorBudget` entries with 1-for-1 `FIP-104` supply conservation.
+/// Accepts STARK-proven shielded FORT deposits (`disclosed_value > 0`) and `DAO-001` L1 custody
+/// bridges (`FORT103F` / `FORT103R`) to register, top up, or reclaim `SponsorBudget` entries
+/// with 1-for-1 `FIP-104` supply conservation.
 pub fn fip103_sponsor_registry_address() -> fort_crypto::Address {
     fort_crypto::Address(sha3_256(b"fort:fip103:sponsor-registry:v1:"))
 }
@@ -565,12 +987,33 @@ pub fn is_fip103_sponsor_registry(addr: &fort_crypto::Address) -> bool {
     *addr == fip103_sponsor_registry_address()
 }
 
-/// Parsed payload for funding/configuring an on-chain `FIP-103` `SponsorBudget`.
+/// Parsed legacy 72-byte payload for funding/configuring an on-chain `FIP-103` `SponsorBudget`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedSponsorFundPayload {
     pub sponsor_id: [u8; 32],
     pub max_fee_per_tx: u128,
     pub max_spend_per_epoch: u128,
+}
+
+/// Parsed `v2` / PoP-authenticated payload for funding an on-chain `FIP-103` / `DAO-001` `FeeSponsorBudget`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSponsorFundPayloadV2 {
+    pub sponsor_id: [u8; 32],
+    pub max_fee_per_tx: u128,
+    pub max_spend_per_epoch: u128,
+    /// Optional target contract scoping (`None` when all-zero `[0u8; 32]`).
+    pub target_contract: Option<fort_crypto::Address>,
+    /// Optional expiry timestamp in milliseconds (`0` = no expiry).
+    pub expires_at_ms: u64,
+    /// Optional ML-DSA-65 Proof-of-Possession `(sponsor_pubkey_1952B, pop_signature)` (`MONETARY-008`).
+    pub pop: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Parsed 72-byte `FORT103R` payload for reclaiming unspent sponsor funds (`DAO-001`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedSponsorReclaimPayload {
+    pub sponsor_id: [u8; 32],
+    pub target_contract: fort_crypto::Address,
 }
 
 /// Encodes a canonical 72-byte `FORT103F` sponsor budget funding payload.
@@ -585,6 +1028,55 @@ pub fn encode_fip103_sponsor_fund_payload(
     out.extend_from_slice(&max_fee_per_tx.to_le_bytes());
     out.extend_from_slice(&max_spend_per_epoch.to_le_bytes());
     out
+}
+
+/// Encodes a canonical 112-byte `v2` (`DAO-001`) `FORT103F` sponsor budget funding payload
+/// matching `FortitudeGrantsDAO.for::bridgePool4ToL1` byte-for-byte.
+pub fn encode_fip103_sponsor_fund_payload_v2(
+    sponsor_id: &[u8; 32],
+    max_fee_per_tx: u128,
+    max_spend_per_epoch: u128,
+    target_contract: Option<fort_crypto::Address>,
+    expires_at_ms: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FIP103_SPONSOR_FUND_V2_PAYLOAD_LEN);
+    out.extend_from_slice(FIP103_SPONSOR_FUND_MAGIC);
+    out.extend_from_slice(sponsor_id);
+    out.extend_from_slice(&max_fee_per_tx.to_le_bytes());
+    out.extend_from_slice(&max_spend_per_epoch.to_le_bytes());
+    out.extend_from_slice(target_contract.unwrap_or(fort_crypto::Address::ZERO).as_bytes());
+    out.extend_from_slice(&expires_at_ms.to_le_bytes());
+    out
+}
+
+/// Encodes a PoP-authenticated `FORT103F` payload carrying ML-DSA-65 `(sponsor_pubkey, pop_signature)`
+/// (`MONETARY-008`: blocks unauthenticated 1-wei front-running admin hijack!).
+pub fn encode_fip103_sponsor_fund_payload_with_pop(
+    sponsor_id: &[u8; 32],
+    max_fee_per_tx: u128,
+    max_spend_per_epoch: u128,
+    target_contract: Option<fort_crypto::Address>,
+    expires_at_ms: u64,
+    sponsor_pubkey: &[u8],
+    pop_signature: &[u8],
+) -> Result<Vec<u8>> {
+    let pk_len = u16::try_from(sponsor_pubkey.len())
+        .map_err(|_| anyhow::anyhow!("sponsor_pubkey length exceeds u16"))?;
+    let sig_len = u16::try_from(pop_signature.len())
+        .map_err(|_| anyhow::anyhow!("pop_signature length exceeds u16"))?;
+    ensure!(pk_len > 0 && sig_len > 0, "PoP pubkey and signature must be non-empty");
+    let mut out = encode_fip103_sponsor_fund_payload_v2(
+        sponsor_id,
+        max_fee_per_tx,
+        max_spend_per_epoch,
+        target_contract,
+        expires_at_ms,
+    );
+    out.extend_from_slice(&pk_len.to_le_bytes());
+    out.extend_from_slice(sponsor_pubkey);
+    out.extend_from_slice(&sig_len.to_le_bytes());
+    out.extend_from_slice(pop_signature);
+    Ok(out)
 }
 
 /// Strictly parses and validates a 72-byte `FORT103F` sponsor budget funding payload.
@@ -619,4 +1111,121 @@ pub fn parse_fip103_sponsor_fund_payload(
         max_fee_per_tx,
         max_spend_per_epoch,
     })
+}
+
+/// Parses a legacy 72B, `DAO-001` 112B, or `MONETARY-008` PoP-authenticated `FORT103F` payload.
+pub fn parse_fip103_sponsor_fund_payload_v2(
+    payload: &[u8],
+) -> std::result::Result<ParsedSponsorFundPayloadV2, String> {
+    if payload.len() == FIP103_SPONSOR_FUND_PAYLOAD_LEN {
+        let v1 = parse_fip103_sponsor_fund_payload(payload)?;
+        return Ok(ParsedSponsorFundPayloadV2 {
+            sponsor_id: v1.sponsor_id,
+            max_fee_per_tx: v1.max_fee_per_tx,
+            max_spend_per_epoch: v1.max_spend_per_epoch,
+            target_contract: None,
+            expires_at_ms: 0,
+            pop: None,
+        });
+    }
+    if payload.len() < FIP103_SPONSOR_FUND_V2_PAYLOAD_LEN {
+        return Err(format!(
+            "FIP-103 v2 sponsor fund payload must be {} bytes (or >= {} with PoP), got {}",
+            FIP103_SPONSOR_FUND_V2_PAYLOAD_LEN,
+            FIP103_SPONSOR_FUND_V2_PAYLOAD_LEN + 4,
+            payload.len()
+        ));
+    }
+    let base = parse_fip103_sponsor_fund_payload(&payload[..FIP103_SPONSOR_FUND_PAYLOAD_LEN])?;
+    let mut target_raw = [0u8; 32];
+    target_raw.copy_from_slice(&payload[72..104]);
+    let target_contract = if target_raw == [0u8; 32] {
+        None
+    } else {
+        Some(fort_crypto::Address(target_raw))
+    };
+    let expires_at_ms = u64::from_le_bytes(payload[104..112].try_into().unwrap());
+    if payload.len() == FIP103_SPONSOR_FUND_V2_PAYLOAD_LEN {
+        return Ok(ParsedSponsorFundPayloadV2 {
+            sponsor_id: base.sponsor_id,
+            max_fee_per_tx: base.max_fee_per_tx,
+            max_spend_per_epoch: base.max_spend_per_epoch,
+            target_contract,
+            expires_at_ms,
+            pop: None,
+        });
+    }
+    let mut off = FIP103_SPONSOR_FUND_V2_PAYLOAD_LEN;
+    if payload.len() < off + 2 {
+        return Err("FIP-103 PoP payload truncated at pubkey length".into());
+    }
+    let pk_len = u16::from_le_bytes(payload[off..off + 2].try_into().unwrap()) as usize;
+    off += 2;
+    if pk_len == 0 || payload.len() < off + pk_len + 2 {
+        return Err("FIP-103 PoP payload invalid or truncated pubkey".into());
+    }
+    let pk = payload[off..off + pk_len].to_vec();
+    off += pk_len;
+    let sig_len = u16::from_le_bytes(payload[off..off + 2].try_into().unwrap()) as usize;
+    off += 2;
+    if sig_len == 0 || payload.len() != off + sig_len {
+        return Err("FIP-103 PoP payload invalid signature length or trailing bytes".into());
+    }
+    let sig = payload[off..off + sig_len].to_vec();
+    Ok(ParsedSponsorFundPayloadV2 {
+        sponsor_id: base.sponsor_id,
+        max_fee_per_tx: base.max_fee_per_tx,
+        max_spend_per_epoch: base.max_spend_per_epoch,
+        target_contract,
+        expires_at_ms,
+        pop: Some((pk, sig)),
+    })
+}
+
+/// Encodes a canonical 72-byte `FORT103R` sponsor reclamation payload (`DAO-001`),
+/// matching `FortitudeGrantsDAO.for::_p4Rec` byte-for-byte.
+pub fn encode_fip103_sponsor_reclaim_payload(
+    sponsor_id: &[u8; 32],
+    target_contract: &fort_crypto::Address,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FIP103_SPONSOR_RECLAIM_PAYLOAD_LEN);
+    out.extend_from_slice(FIP103_SPONSOR_RECLAIM_MAGIC);
+    out.extend_from_slice(sponsor_id);
+    out.extend_from_slice(target_contract.as_bytes());
+    out
+}
+
+/// Strictly parses and validates a 72-byte `FORT103R` sponsor reclamation payload (`DAO-001`).
+pub fn parse_fip103_sponsor_reclaim_payload(
+    payload: &[u8],
+) -> std::result::Result<ParsedSponsorReclaimPayload, String> {
+    if payload.len() != FIP103_SPONSOR_RECLAIM_PAYLOAD_LEN {
+        return Err(format!(
+            "FIP-103 sponsor reclaim payload must be {} bytes, got {}",
+            FIP103_SPONSOR_RECLAIM_PAYLOAD_LEN,
+            payload.len()
+        ));
+    }
+    if &payload[0..8] != FIP103_SPONSOR_RECLAIM_MAGIC {
+        return Err("FIP-103 sponsor reclaim payload missing FORT103R magic".into());
+    }
+    let mut sponsor_id = [0u8; 32];
+    sponsor_id.copy_from_slice(&payload[8..40]);
+    if sponsor_id == [0u8; 32] {
+        return Err("FIP-103 reclaim sponsor_id cannot be all-zero".into());
+    }
+    let mut target_raw = [0u8; 32];
+    target_raw.copy_from_slice(&payload[40..72]);
+    if target_raw == [0u8; 32] {
+        return Err("FIP-103 reclaim target_contract cannot be all-zero".into());
+    }
+    Ok(ParsedSponsorReclaimPayload {
+        sponsor_id,
+        target_contract: fort_crypto::Address(target_raw),
+    })
+}
+
+/// Encodes the canonical 16-byte `u128 LE` return value for `FORT103R` reclamation (`DAO-001`).
+pub fn encode_fip103_reclaim_return(reclaimed: u128) -> [u8; 16] {
+    reclaimed.to_le_bytes()
 }

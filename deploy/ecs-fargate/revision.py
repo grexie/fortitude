@@ -34,9 +34,9 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
             return cmd[cmd.index(flag)+1] if flag in cmd else env[name]
         peers = value("--bootstrap-peers", "FORT_BOOTSTRAP_PEERS")
         roster = value("--trusted-validators", "FORT_TRUSTED_VALIDATORS")
-        if any(len(v.split(",")) != 3 or len(set(v.split(","))) != 3 or
+        if any(len(v.split(",")) < 3 or len(set(v.split(","))) != len(v.split(",")) or
                any(not item.strip() for item in v.split(",")) for v in (peers, roster)):
-            raise ValueError("expected three peers and three pinned identities")
+            raise ValueError("expected at least three distinct peers and pinned identities")
         env = {k: v for k, v in env.items() if k in {
             "AWS_REGION", "FORT_ARCHIVE_S3_BUCKET", "FORT_ARCHIVE_S3_PREFIX", "RUST_LOG",
             "FORT_RPC_API_KEY_HASHES", "FORT_RPC_API_KEY_RPS",
@@ -66,8 +66,8 @@ def revision(task, image, proxies=(), new_reader=None, reader_role=None):
                 env.pop(key, None)
         else:
             out["taskRoleArn"] = reader_role
-        cmd = ["node", "--role", "rpc", "--db", "/tmp/reader.sqlite", "--chain-id", chain_id,
-               "--min-quorum", "2", "--max-inflight", "128", "--max-per-client", "8",
+        cmd = ["node", "--role", "rpc", "--consensus", "bft", "--db", "/tmp/reader.sqlite", "--chain-id", chain_id,
+               "--min-quorum", "3", "--max-inflight", "128", "--max-per-client", "8",
                "--bind", "0.0.0.0:8545"]
         if chain_id == "4080":
             cmd.extend(["--import-certificates", "/etc/fortitude/historical-certs"])

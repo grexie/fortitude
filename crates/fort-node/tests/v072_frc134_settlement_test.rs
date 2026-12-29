@@ -135,7 +135,7 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
         VmStatus::Success(vec![1])
     );
     let mut si_134 = fip4_selector("supportsInterface(bytes4)").to_vec();
-    si_134.extend_from_slice(&[0x23, 0x51, 0x69, 0xae]);
+    si_134.extend_from_slice(&[0xb1, 0x98, 0xc7, 0x90]);
     assert_eq!(
         vm_call(&vm, &provider, contract, prepared.code_hash, &prepared.component_bytes, 102, None, si_134).await.status,
         VmStatus::Success(vec![1])
@@ -236,13 +236,24 @@ async fn frc134_settlement_full_lifecycle_and_security_guards() {
     preimage.extend_from_slice(&20u64.to_le_bytes()); // satisfaction_blocks (257..265)
     preimage.extend_from_slice(&5u64.to_le_bytes()); // delta_relay_blocks (265..273) -> cutoff 215
     preimage.extend_from_slice(&4u64.to_le_bytes()); // delta_finality_blocks (273..281)
-    preimage.push(0u8); // Burn (281)
+    preimage.push(1u8); // Refund (281) — preserves encumbered balance until final_reclaim (250) for step 8 partial + final reclaim
     preimage.extend_from_slice(&0u16.to_le_bytes()); // split_bps (282..284)
     preimage.push(0u8); // AutoRelease (284)
     preimage.push(0u8); // routing_fee_on_veto (285)
     assert_eq!(preimage.len(), 286);
     let ticket_id = sha3_256(&[b"fort:frc134:ticket:v1:".as_slice(), &preimage].concat());
-    let veto_digest = sha3_256(&[b"fort:frc134:sig:veto:v1:".as_slice(), &ticket_id].concat());
+    let veto_digest = sha3_256(
+        &[
+            b"fort:frc134:sig:veto:v2:".as_slice(),
+            &chain_id.to_le_bytes(),
+            &genesis,
+            contract.as_bytes(),
+            &ticket_id,
+            &bucket_id,
+            &[0u8; 32],
+        ]
+        .concat(),
+    );
 
     // Attacker trying to veto with throwaway keypair MUST be rejected!
     let attacker_sig = attacker_kp.sign(&veto_digest).unwrap();

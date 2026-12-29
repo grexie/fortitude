@@ -1,6 +1,6 @@
 //! Fortitude v0.5.0 Unified Shielded Payment & Contract Invocation AIR (`FortV05KoalaAir`).
 //!
-//! Geometry: 512 rows (`2^9`), 88 main columns, 39 preprocessed columns, 91 public inputs, max degree 4.
+//! Geometry: 512 rows (`2^9`), 88 main columns, 39 preprocessed columns, 92 public inputs, max degree 4.
 //! Proves inside one compact KoalaBear + Poseidon2-16 trace:
 //! - 73 exact `default_koalabear_poseidon2_16()` permutations (7 rows/slot = 511 <= 512 rows)
 //! - 2-in / 2-out shielded spend with spend_key -> spend_pk -> stealth_pk_hash -> note_cm -> nullifier
@@ -242,7 +242,7 @@ impl KoalaPublic {
         out
     }
 
-    /// Strictly decodes 364 little-endian bytes into `KoalaPublic` (rejecting non-canonical lanes).
+    /// Strictly decodes 368 little-endian bytes (`92 × u32`) into `KoalaPublic` (rejecting non-canonical lanes).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() != PUB_N * 4 {
             return Err(format!(
@@ -336,6 +336,9 @@ pub fn derive_koala_public(
 pub fn validate_koala_witness(w: &KoalaWitness, pub_in: &KoalaPublic) -> Result<(), String> {
     if pub_in.nf0 == pub_in.nf1 {
         return Err("duplicate nullifiers (nf0 == nf1)".into());
+    }
+    if pub_in.out_cm0 == pub_in.out_cm1 {
+        return Err("duplicate output commitments (out_cm0 == out_cm1)".into());
     }
     if !w.inputs[0].active {
         return Err("input 0 must be active".into());

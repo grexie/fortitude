@@ -7,18 +7,18 @@
 
 use bytes::Bytes;
 use fort_crypto::{
-    compute_storage_seal_sample, compute_value_commitment, fip4_selector,
-    prove_storage_seal_stark, random_bytes, sha3_256, Address, EncryptedNote,
-    PqKeypair, ShieldedWallet, SigAlg, SpendWitness, StarkShieldedEngine,
-    StorageSealMerkleProof, StorageSealPublicInputs, StorageSealSampleOpening,
-    StorageSealSampleWitness, NATIVE_FORT_ASSET_ID, STORAGE_SEAL_SAMPLES,
+    compute_value_commitment, fip4_selector, prove_koala_sdr_seal, random_bytes,
+    seal_koala_sdr_sector, sha3_256, Address, EncryptedNote, KoalaSdrBatchProof,
+    KoalaSdrPublicInputs, PqKeypair, SealedKoalaSdrSector, ShieldedWallet, SigAlg, SpendWitness,
+    StarkShieldedEngine, KOALA_SDR_SAMPLES_PER_PROOF, NATIVE_FORT_ASSET_ID,
 };
 use fort_node::{
     build_fip108_manifest_v2, cauchy_decode_6_10, cauchy_encode_6_10,
     classify_post_audit_window, compress_fip108_deterministic_v1, compute_fip108_manifest_digest,
     decompress_fip108_deterministic_v1, derive_fip106_challenge_indices_masked,
     derive_fip107_region_indices, derive_provider_id, encode_precommit_unsigned_body,
-    encode_provecommit_unsigned_body, fip106_storage_seal_profile_v2, fip113_build_chunk_proof,
+    encode_provecommit_unsigned_body, fip106_koala_reserved_comm_d,
+    fip106_koala_sdr_seal_profile_v3, fip106_storage_seal_profile_v2, fip113_build_chunk_proof,
     fip113_merkle_root_chunks, octary_hash8, porep_hash, verify_certified_archive_range_fresh,
     verify_fip107_response_bytes, ArchiveAppealRecord, ArchiveChunkProof, ArchiveRepairCoordinator,
     CertifiedArchiveRangeResponse, FinalityCertificate, Fip106AdmissionEngine, Fip106SectorRecord,
@@ -137,6 +137,7 @@ fn build_shielded_tx(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract,
@@ -163,29 +164,23 @@ fn build_shielded_tx(
 }
 
 struct FullOctaryTree {
+    n: usize,
     levels: Vec<Vec<[u8; 32]>>,
-    zero_hashes: [[u8; 32]; 10],
     root: [u8; 32],
 }
 
 impl FullOctaryTree {
     fn from_regions(regions: impl ExactSizeIterator<Item = [u8; 4096]>) -> Self {
         let n = regions.len();
-        assert!(n.is_power_of_two() && n >= 4);
-        let mut zero_hashes = [[0u8; 32]; 10];
-        for d in 1..10 {
-            zero_hashes[d] = octary_hash8(&[zero_hashes[d - 1]; 8]);
-        }
+        assert!(
+            n >= 4 && (n % 4 == 0) && (n / 4).is_power_of_two() && ((n / 4).trailing_zeros() % 3 == 0),
+            "n={n} must equal 4 * 8^k for clean tiling across 8,388,608 regions"
+        );
         let mut lvl2 = Vec::with_capacity(2 * n);
         for reg in regions {
             let mut lvl1 = [[0u8; 32]; 16];
-            for g in 0..16usize {
-                let mut ch = [[0u8; 32]; 8];
-                for c in 0..8usize {
-                    let s = (g * 8 + c) * 32;
-                    ch[c].copy_from_slice(&reg[s..s + 32]);
-                }
-                lvl1[g] = octary_hash8(&ch);
+            for (g, chunk) in reg.chunks_exact(256).enumerate() {
+                lvl1[g] = fort_node::post_pipeline::octary_leaf_hash(chunk);
             }
             let mut sub0 = [[0u8; 32]; 8];
             let mut sub1 = [[0u8; 32]; 8];
@@ -196,65 +191,54 @@ impl FullOctaryTree {
         }
         let mut levels = Vec::with_capacity(8);
         levels.push(lvl2);
-        for d in 2..9 {
+        for _ in 1..8 {
             let prev = levels.last().unwrap();
-            let num_parents = (prev.len() + 7) / 8;
-            let mut next = Vec::with_capacity(num_parents);
-            for p in 0..num_parents {
-                let mut ch = [zero_hashes[d]; 8];
-                for c in 0..8 {
-                    if let Some(&h) = prev.get(p * 8 + c) {
-                        ch[c] = h;
-                    }
-                }
-                next.push(octary_hash8(&ch));
-            }
+            let next = if prev.len() == 1 {
+                vec![octary_hash8(&[prev[0]; 8])]
+            } else {
+                prev.chunks_exact(8)
+                    .map(|c| octary_hash8(c.try_into().unwrap()))
+                    .collect()
+            };
             levels.push(next);
         }
         let last = levels.last().unwrap();
-        let mut root_ch = [zero_hashes[9]; 8];
-        for c in 0..8 {
-            if let Some(&h) = last.get(c) {
-                root_ch[c] = h;
-            }
-        }
-        let root = octary_hash8(&root_ch);
-        Self {
-            levels,
-            zero_hashes,
-            root,
-        }
+        let root = if last.len() == 1 {
+            octary_hash8(&[last[0]; 8])
+        } else {
+            octary_hash8(last[..8].try_into().unwrap())
+        };
+        Self { n, levels, root }
     }
 
     fn open_region_siblings(&self, reg_idx: u32) -> Vec<u8> {
+        let phys = (reg_idx as usize) % self.n;
         let mut sibs = Vec::with_capacity(55 * 32);
-        let pair_base = (reg_idx / 4) as usize * 8;
-        let pair_pos = ((reg_idx % 4) * 2) as usize;
+        let pair_base = (phys / 4) * 8;
+        let pair_pos = (phys % 4) * 2;
         for c in 0..8usize {
             if c == pair_pos || c == pair_pos + 1 {
                 continue;
             }
-            let h = self.levels[0]
-                .get(pair_base + c)
-                .copied()
-                .unwrap_or(self.zero_hashes[2]);
-            sibs.extend_from_slice(&h);
+            sibs.extend_from_slice(&self.levels[0][pair_base + c]);
         }
-        let mut idx = (reg_idx / 4) as usize;
+        let mut idx = phys / 4;
         for li in 1..8usize {
-            let base = (idx / 8) * 8;
-            let pos = idx % 8;
-            for c in 0..8usize {
-                if c == pos {
-                    continue;
+            if self.levels[li].len() == 1 {
+                for _ in 0..7 {
+                    sibs.extend_from_slice(&self.levels[li][0]);
                 }
-                let h = self.levels[li]
-                    .get(base + c)
-                    .copied()
-                    .unwrap_or(self.zero_hashes[li + 2]);
-                sibs.extend_from_slice(&h);
+            } else {
+                let base = (idx / 8) * 8;
+                let pos = idx % 8;
+                for c in 0..8usize {
+                    if c == pos {
+                        continue;
+                    }
+                    sibs.extend_from_slice(&self.levels[li][base + c]);
+                }
+                idx /= 8;
             }
-            idx /= 8;
         }
         debug_assert_eq!(sibs.len(), 55 * 32);
         sibs
@@ -740,137 +724,78 @@ async fn r6_a11_replayable_onchain_archive_registration_gzip_and_clean_joiner() 
 }
 
 // ================================================================================================
-// A08: Real Winterfell StorageSealAir stage-0/1 proof admission + durable SQLite uniqueness across
-//      multiple fresh reopen cycles + canonical envelope codecs + TS parity vector export!
+// A08: Real 11-layer Stacked DRG + Expander Plonky3 KoalaBear `KoalaSdrSealAir` (`FTSEAL03`)
+//      stage-0/1 proof admission (`STORAGE-001`) + legacy Winterfell rejection + durable SQLite
+//      uniqueness across multiple fresh reopen cycles + canonical envelope codecs + vector export!
 // ================================================================================================
 #[test]
 fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
-    use fort_zk::{felts_to_bytes32, hash_bytes_to_felts, merkle_hash_felts, Felt4};
-
     const TEST_SECTOR_DEPTH: usize = 6;
     const TEST_SECTOR_LEAVES: usize = 1 << TEST_SECTOR_DEPTH; // 64
     const TEST_SECTOR_MASK: u32 = (TEST_SECTOR_LEAVES as u32) - 1;
 
-    fn build_rp_tree(leaves: &[Felt4]) -> (Vec<Vec<Felt4>>, [u8; 32]) {
-        assert!(leaves.len().is_power_of_two() && leaves.len() >= 2);
-        let mut levels = vec![leaves.to_vec()];
-        while levels.last().unwrap().len() > 1 {
-            let prev = levels.last().unwrap();
-            let mut next = Vec::with_capacity(prev.len() / 2);
-            for pair in prev.chunks_exact(2) {
-                next.push(merkle_hash_felts(&pair[0], &pair[1]));
-            }
-            levels.push(next);
-        }
-        let root = felts_to_bytes32(&levels.last().unwrap()[0]);
-        (levels, root)
-    }
-
-    fn extract_rp_proof(levels: &[Vec<Felt4>], leaf_index: u32) -> StorageSealMerkleProof {
-        let mut siblings = Vec::with_capacity(levels.len() - 1);
-        let mut idx = leaf_index as usize;
-        for lvl in &levels[..levels.len() - 1] {
-            siblings.push(lvl[idx ^ 1]);
-            idx >>= 1;
-        }
-        StorageSealMerkleProof {
-            leaf_index,
-            siblings,
-        }
-    }
-
     struct SealedFixture {
         rec: Fip106SectorRecord,
-        parent_col_digest: [u8; 32],
-        data_nodes: Vec<[u8; 32]>,
-        data_tree: Vec<Vec<Felt4>>,
-        col_tree: Vec<Vec<Felt4>>,
-        rep_tree: Vec<Vec<Felt4>>,
+        sealed: SealedKoalaSdrSector,
     }
 
-    // Commits all 64 Rescue-Prime leaves genuinely into (comm_d, comm_c, comm_r) BEFORE
-    // pc_id / screen_seed / challenge_seed are derived so BOTH stage 0 and stage 1 open
-    // against the exact same Merkle commitments (`[ZK-C02]`).
+    // Commits all 64 leaves through the 11-layer Stacked DRG + Expander `FTSEAL03` prover into
+    // `(comm_d, comm_c, comm_r)` BEFORE `pc_id` / `screen_seed` / `challenge_seed` are derived.
+    let rc_comm_d = fip106_koala_reserved_comm_d(TEST_SECTOR_DEPTH);
     let seal_fixture = |mut rec: Fip106SectorRecord, tag: u8| -> SealedFixture {
-        let data_nodes: Vec<[u8; 32]> = (0..TEST_SECTOR_LEAVES)
-            .map(|i| sha3_256(&[tag, i as u8, 0xD1]))
-            .collect();
-        let data_leaves: Vec<Felt4> = data_nodes.iter().map(|d| hash_bytes_to_felts(d)).collect();
-        let (data_tree, comm_d) = build_rp_tree(&data_leaves);
-        rec.comm_d = comm_d;
-        // `replica_id` binds `(provider, sector_number, ticket, comm_d)` and is independent of `comm_c`/`comm_r`.
+        let data_nodes: Vec<[u8; 32]> = if rec.kind == 0 {
+            vec![[0u8; 32]; TEST_SECTOR_LEAVES]
+        } else {
+            (0..TEST_SECTOR_LEAVES)
+                .map(|i| {
+                    let mut d = sha3_256(&[tag, i as u8, 0xD1]);
+                    // Mask each 32-bit LE lane into canonical KoalaBear range (< 0x7f00_0001).
+                    for chunk in d.chunks_exact_mut(4) {
+                        chunk[3] &= 0x7e;
+                    }
+                    d
+                })
+                .collect()
+        };
+        if rec.kind == 0 {
+            rec.comm_d = rc_comm_d;
+        } else {
+            // Compute exact `comm_d` via a preliminary seal with `replica_id` bound to real `comm_d`.
+            let probe = seal_koala_sdr_sector([0u8; 32], data_nodes.clone()).unwrap();
+            rec.comm_d = probe.comm_d;
+        }
         let replica_id = rec.replica_id().unwrap();
-        let genesis_col = hash_bytes_to_felts(&sha3_256(&[tag, 0x00, 0xC0]));
-        let parent_col_digest = fort_zk::felts_to_bytes32(&genesis_col);
-        let mut col_leaves = vec![genesis_col; TEST_SECTOR_LEAVES];
-        let mut rep_leaves = vec![hash_bytes_to_felts(&data_nodes[0]); TEST_SECTOR_LEAVES];
-        for i in 1..TEST_SECTOR_LEAVES {
-            let w = StorageSealSampleWitness {
-                index: i as u32,
-                parent_col_digest,
-                data_node: data_nodes[i],
-            };
-            let (_, _, col_leaf, replica_leaf) =
-                compute_storage_seal_sample(&replica_id, &w).unwrap();
-            col_leaves[i] = col_leaf;
-            rep_leaves[i] = replica_leaf;
-        }
-        let (col_tree, comm_c) = build_rp_tree(&col_leaves);
-        let (rep_tree, comm_r) = build_rp_tree(&rep_leaves);
-        rec.comm_c = comm_c;
-        rec.comm_r = comm_r;
-        SealedFixture {
-            rec,
-            parent_col_digest,
-            data_nodes,
-            data_tree,
-            col_tree,
-            rep_tree,
-        }
+        let sealed = seal_koala_sdr_sector(replica_id, data_nodes).unwrap();
+        assert_eq!(sealed.comm_d, rec.comm_d);
+        rec.comm_c = sealed.comm_c;
+        rec.comm_r = sealed.comm_r;
+        SealedFixture { rec, sealed }
     };
 
     let chain_id: u64 = 4080;
     let genesis = [0x22u8; 32];
-    let profile = fip106_storage_seal_profile_v2();
+    let profile = fip106_koala_sdr_seal_profile_v3();
     let reg_anchor = [0x44u8; 32];
     let beacon_0 = [0x55u8; 32];
     let beacon_1 = [0x77u8; 32];
     let assignment_id = [0x66u8; 32];
+    let assignment_id_44 = [0x67u8; 32];
 
     let kp = PqKeypair::generate(SigAlg::MlDsa65).unwrap();
 
     let mk_seal_proof = |fx: &SealedFixture, stage: u8, beacon: [u8; 32], seed: [u8; 32]| {
         let (_, _, ticket, pc_id) = fx.rec.derive_ids().unwrap();
         let replica_id = fx.rec.replica_id().unwrap();
-        let indices_vec =
-            derive_fip106_challenge_indices_masked(&seed, STORAGE_SEAL_SAMPLES, TEST_SECTOR_MASK)
-                .unwrap();
-        let indices: [u32; STORAGE_SEAL_SAMPLES] = std::array::from_fn(|i| indices_vec[i]);
-        let witnesses: [StorageSealSampleWitness; STORAGE_SEAL_SAMPLES] =
-            std::array::from_fn(|i| StorageSealSampleWitness {
-                index: indices[i],
-                parent_col_digest: fx.parent_col_digest,
-                data_node: fx.data_nodes[indices[i] as usize],
-            });
-        let openings: [StorageSealSampleOpening; STORAGE_SEAL_SAMPLES] =
-            std::array::from_fn(|i| {
-                let idx = indices[i];
-                let (_, _, col_leaf, replica_leaf) =
-                    compute_storage_seal_sample(&replica_id, &witnesses[i]).unwrap();
-                StorageSealSampleOpening {
-                    index: idx,
-                    parent_index: 0,
-                    parent_col_digest: fx.parent_col_digest,
-                    data_node: witnesses[i].data_node,
-                    col_leaf,
-                    replica_leaf,
-                    col_merkle_proof: extract_rp_proof(&fx.col_tree, idx),
-                    replica_merkle_proof: extract_rp_proof(&fx.rep_tree, idx),
-                    data_merkle_proof: extract_rp_proof(&fx.data_tree, idx),
-                    parent_merkle_proof: extract_rp_proof(&fx.col_tree, 0),
-                }
-            });
-        let pi = StorageSealPublicInputs {
+        let indices_vec = derive_fip106_challenge_indices_masked(
+            &seed,
+            KOALA_SDR_SAMPLES_PER_PROOF,
+            TEST_SECTOR_MASK,
+        )
+        .unwrap();
+        let indices: [u32; KOALA_SDR_SAMPLES_PER_PROOF] =
+            std::array::from_fn(|i| indices_vec[i]);
+        let openings = std::array::from_fn(|i| fx.sealed.opening_for(indices[i]).unwrap());
+        let pi = KoalaSdrPublicInputs {
             stage,
             profile: fx.rec.profile,
             pc_id,
@@ -884,10 +809,13 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
             precommit_height: fx.rec.precommit_height,
             challenge_height: fx.rec.precommit_height + fx.rec.min_delay,
             indices,
-            openings: openings.clone(),
+            openings,
         };
-        let proof_bytes = prove_storage_seal_stark(&witnesses, &pi).unwrap();
-        (openings, proof_bytes, indices_vec)
+        let proof_bytes = prove_koala_sdr_seal(&pi, [stage ^ 0xA5; 32]).unwrap();
+        let batch = KoalaSdrBatchProof {
+            chunks: vec![(pi, proof_bytes.clone())],
+        };
+        (batch, proof_bytes, indices_vec)
     };
 
     let sign_pc = |rec: &Fip106SectorRecord, proof_bytes: &[u8]| {
@@ -940,81 +868,6 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
     );
     let r42 = fx42.rec.clone();
     let (prov_id, _, t42, pc42) = r42.derive_ids().unwrap();
-    let (op42_0, p42_0, idx42_0) = mk_seal_proof(&fx42, 0, beacon_0, r42.screen_seed().unwrap());
-    let (sig42_0, pc42_msg_digest, pc42_body_len) = sign_pc(&r42, &p42_0);
-    let (op42_1, p42_1, idx42_1) =
-        mk_seal_proof(&fx42, 1, beacon_1, r42.challenge_seed(&beacon_1).unwrap());
-    let (sig42_1, pv42_msg_digest, pv42_body_len) = sign_pv(&r42, pc42, &p42_1);
-
-    let db = tmp_path("a08-sqlite", "sqlite");
-    {
-        let eng = Fip106AdmissionEngine::new_for_network(
-            Arc::new(SqliteStateProvider::open(&db).unwrap()),
-            chain_id,
-            genesis,
-        )
-        .with_sector_depth(TEST_SECTOR_DEPTH);
-        // Unregistered profile MUST fail.
-        assert!(eng.precommit(&r42, pc42, op42_0.clone(), &p42_0, &sig42_0).is_err());
-
-        assert!(eng.register_profile([0x33; 32]).is_err());
-        eng.register_profile(profile).unwrap();
-        eng.authorize_assignment(assignment_id).unwrap();
-
-        // Unauthorized AC assignment MUST fail.
-        let fx_unauth = seal_fixture(
-            Fip106SectorRecord {
-                sector_number: 99,
-                kind: 1,
-                assignment_id: [0x99; 32],
-                ..r42.clone()
-            },
-            99,
-        );
-        let (_, _, _, pc_u) = fx_unauth.rec.derive_ids().unwrap();
-        let (opu, pu, _) =
-            mk_seal_proof(&fx_unauth, 0, beacon_0, fx_unauth.rec.screen_seed().unwrap());
-        let (sigu, _, _) = sign_pc(&fx_unauth.rec, &pu);
-        assert!(eng.precommit(&fx_unauth.rec, pc_u, opu, &pu, &sigu).is_err());
-
-        // Bad signature rejected before STARK.
-        let mut bad_sig = sig42_0.clone();
-        bad_sig[0] ^= 1;
-        assert!(eng
-            .precommit(&r42, pc42, op42_0.clone(), &p42_0, &bad_sig)
-            .unwrap_err()
-            .to_string()
-            .contains("signature"));
-
-        // Tampered Merkle opening rejected (`[ZK-C02]`).
-        let mut bad_openings = op42_0.clone();
-        bad_openings[0].data_node[0] ^= 1;
-        assert!(eng
-            .precommit(&r42, pc42, bad_openings, &p42_0, &sig42_0)
-            .is_err());
-
-        // Tampered STARK proof rejected.
-        let mut bad_proof = p42_0.clone();
-        let mid = bad_proof.len() / 2;
-        bad_proof[mid] ^= 1;
-        let (bad_p_sig, _, _) = sign_pc(&r42, &bad_proof);
-        assert!(eng
-            .precommit(&r42, pc42, op42_0.clone(), &bad_proof, &bad_p_sig)
-            .is_err());
-
-        // Valid stage-0 PreCommit for sector 42.
-        eng.precommit(&r42, pc42, op42_0.clone(), &p42_0, &sig42_0).unwrap();
-
-        // Reject at challenge boundary (110 <= 110); accept at 111.
-        assert!(eng
-            .prove_commit(pc42, 110, beacon_1, op42_1.clone(), &p42_1, &sig42_1)
-            .is_err());
-        eng.prove_commit(pc42, 111, beacon_1, op42_1.clone(), &p42_1, &sig42_1)
-            .unwrap();
-        assert_eq!(eng.credited_lineage_count().unwrap(), 1);
-    }
-
-    // Reopen #1: fresh SqliteStateProvider + Fip106AdmissionEngine!
     let fx43 = seal_fixture(
         Fip106SectorRecord {
             sector_number: 43,
@@ -1029,47 +882,11 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
     );
     let r43 = fx43.rec.clone();
     let (_, _, t43, pc43) = r43.derive_ids().unwrap();
-    {
-        let eng = Fip106AdmissionEngine::new_for_network(
-            Arc::new(SqliteStateProvider::open(&db).unwrap()),
-            chain_id,
-            genesis,
-        )
-        .with_sector_depth(TEST_SECTOR_DEPTH);
-        assert_eq!(eng.high_water_sector(&prov_id).unwrap(), Some(42));
-        assert!(eng.is_comm_r_reserved(&r42.comm_r).unwrap());
-        assert!(eng.is_profile_registered(&profile).unwrap());
-        assert!(eng.is_assignment_authorized(&assignment_id).unwrap());
-        assert_eq!(eng.credited_lineage_count().unwrap(), 1);
-
-        let (op43_0, p43_0, _) = mk_seal_proof(&fx43, 0, beacon_0, r43.screen_seed().unwrap());
-        let (sig43_0, _, _) = sign_pc(&r43, &p43_0);
-        eng.precommit(&r43, pc43, op43_0, &p43_0, &sig43_0).unwrap();
-
-        // <= 1 pending replacement MUST reject a concurrent second successor for pc42!
-        let fx43_dup = seal_fixture(
-            Fip106SectorRecord {
-                sector_number: 45,
-                ..r43.clone()
-            },
-            45,
-        );
-        let (_, _, _, pc43_dup) = fx43_dup.rec.derive_ids().unwrap();
-        let (opd, pd, _) =
-            mk_seal_proof(&fx43_dup, 0, beacon_0, fx43_dup.rec.screen_seed().unwrap());
-        let (sigd, _, _) = sign_pc(&fx43_dup.rec, &pd);
-        assert!(eng.precommit(&fx43_dup.rec, pc43_dup, opd, &pd, &sigd).is_err());
-
-        // Expire sector 43 past height 190.
-        let exp = eng.expire_pending(pc43, 191).unwrap();
-        assert_eq!(exp.status, Fip106SectorStatus::Expired);
-    }
-
-    // Reopen #2: expired sector 43's comm_r MUST remain permanently reserved & hw == 43!
     let fx44 = seal_fixture(
         Fip106SectorRecord {
             sector_number: 44,
             reg_epoch: 9,
+            assignment_id: assignment_id_44,
             precommit_height: 200,
             ..r43.clone()
         },
@@ -1077,13 +894,149 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
     );
     let r44 = fx44.rec.clone();
     let (_, _, t44, pc44) = r44.derive_ids().unwrap();
+    let (b42_0, p42_0, idx42_0) = mk_seal_proof(&fx42, 0, beacon_0, r42.screen_seed().unwrap());
+    let (sig42_0, pc42_msg_digest, pc42_body_len) = sign_pc(&r42, &p42_0);
+    let (b42_1, p42_1, idx42_1) =
+        mk_seal_proof(&fx42, 1, beacon_1, r42.challenge_seed(&beacon_1).unwrap());
+    let (sig42_1, pv42_msg_digest, pv42_body_len) = sign_pv(&r42, pc42, &p42_1);
+
+    let db = tmp_path("a08-sqlite", "sqlite");
     {
         let eng = Fip106AdmissionEngine::new_for_network(
             Arc::new(SqliteStateProvider::open(&db).unwrap()),
             chain_id,
             genesis,
         )
-        .with_sector_depth(TEST_SECTOR_DEPTH);
+        .with_sector_depth(TEST_SECTOR_DEPTH)
+        .with_min_sdr_samples(KOALA_SDR_SAMPLES_PER_PROOF);
+        // Non-canonical unregistered profile MUST fail (`MONETARY-001` auto-registers canonical FTSEAL03).
+        let r_unreg = Fip106SectorRecord {
+            profile: [0xAA; 32],
+            ..r42.clone()
+        };
+        let (_, _, _, pc_unreg) = r_unreg.derive_ids().unwrap();
+        assert!(eng
+            .precommit_koala_sdr(&r_unreg, pc_unreg, &b42_0, &p42_0, &sig42_0, None)
+            .is_err());
+
+        // Arbitrary unregistered profile & legacy Winterfell profile MUST fail (`STORAGE-001`).
+        assert!(eng.register_profile([0x33; 32]).is_err());
+        assert!(eng.register_profile(fip106_storage_seal_profile_v2()).is_err());
+        eng.register_profile(profile).unwrap();
+        eng.authorize_assignment_for(assignment_id, prov_id, r43.comm_d)
+            .unwrap();
+        eng.authorize_assignment_for(assignment_id_44, prov_id, r44.comm_d)
+            .unwrap();
+
+        // Unauthorized AC assignment MUST fail.
+        let fx_unauth = seal_fixture(
+            Fip106SectorRecord {
+                sector_number: 99,
+                kind: 1,
+                assignment_id: [0x99; 32],
+                ..r42.clone()
+            },
+            99,
+        );
+        let (_, _, _, pc_u) = fx_unauth.rec.derive_ids().unwrap();
+        let (bu, pu, _) =
+            mk_seal_proof(&fx_unauth, 0, beacon_0, fx_unauth.rec.screen_seed().unwrap());
+        let (sigu, _, _) = sign_pc(&fx_unauth.rec, &pu);
+        assert!(eng
+            .precommit_koala_sdr(&fx_unauth.rec, pc_u, &bu, &pu, &sigu, None)
+            .is_err());
+
+        // Bad signature rejected before STARK.
+        let mut bad_sig = sig42_0.clone();
+        bad_sig[0] ^= 1;
+        assert!(eng
+            .precommit_koala_sdr(&r42, pc42, &b42_0, &p42_0, &bad_sig, None)
+            .unwrap_err()
+            .to_string()
+            .contains("signature"));
+
+        // Tampered Merkle opening rejected (`[ZK-C02]`).
+        let mut bad_batch = b42_0.clone();
+        bad_batch.chunks[0].0.openings[0].data_digest[0] ^= 1;
+        assert!(eng
+            .precommit_koala_sdr(&r42, pc42, &bad_batch, &p42_0, &sig42_0, None)
+            .is_err());
+
+        // Tampered STARK proof rejected.
+        let mut bad_proof = p42_0.clone();
+        let mid = bad_proof.len() / 2;
+        bad_proof[mid] ^= 1;
+        let mut bad_proof_batch = b42_0.clone();
+        bad_proof_batch.chunks[0].1 = bad_proof.clone();
+        let (bad_p_sig, _, _) = sign_pc(&r42, &bad_proof);
+        assert!(eng
+            .precommit_koala_sdr(&r42, pc42, &bad_proof_batch, &bad_proof, &bad_p_sig, None)
+            .is_err());
+
+        // Valid stage-0 PreCommit for sector 42 (`FTSEAL03`).
+        eng.precommit_koala_sdr(&r42, pc42, &b42_0, &p42_0, &sig42_0, None)
+            .unwrap();
+
+        // Reject at challenge boundary (110 <= 110); accept at 111.
+        assert!(eng
+            .prove_commit_koala_sdr(pc42, 110, beacon_1, &b42_1, &p42_1, &sig42_1)
+            .is_err());
+        eng.prove_commit_koala_sdr(pc42, 111, beacon_1, &b42_1, &p42_1, &sig42_1)
+            .unwrap();
+        assert_eq!(eng.credited_lineage_count().unwrap(), 1);
+    }
+
+    // Reopen #1: fresh SqliteStateProvider + Fip106AdmissionEngine!
+    {
+        let eng = Fip106AdmissionEngine::new_for_network(
+            Arc::new(SqliteStateProvider::open(&db).unwrap()),
+            chain_id,
+            genesis,
+        )
+        .with_sector_depth(TEST_SECTOR_DEPTH)
+        .with_min_sdr_samples(KOALA_SDR_SAMPLES_PER_PROOF);
+        assert_eq!(eng.high_water_sector(&prov_id).unwrap(), Some(42));
+        assert!(eng.is_comm_r_reserved(&r42.comm_r).unwrap());
+        assert!(eng.is_profile_registered(&profile).unwrap());
+        assert!(eng.is_assignment_authorized(&assignment_id).unwrap());
+        assert_eq!(eng.credited_lineage_count().unwrap(), 1);
+
+        let (b43_0, p43_0, _) = mk_seal_proof(&fx43, 0, beacon_0, r43.screen_seed().unwrap());
+        let (sig43_0, _, _) = sign_pc(&r43, &p43_0);
+        eng.precommit_koala_sdr(&r43, pc43, &b43_0, &p43_0, &sig43_0, None)
+            .unwrap();
+
+        // <= 1 pending replacement MUST reject a concurrent second successor for pc42!
+        let fx43_dup = seal_fixture(
+            Fip106SectorRecord {
+                sector_number: 45,
+                assignment_id: assignment_id_44,
+                ..r43.clone()
+            },
+            45,
+        );
+        let (_, _, _, pc43_dup) = fx43_dup.rec.derive_ids().unwrap();
+        let (bd, pd, _) =
+            mk_seal_proof(&fx43_dup, 0, beacon_0, fx43_dup.rec.screen_seed().unwrap());
+        let (sigd, _, _) = sign_pc(&fx43_dup.rec, &pd);
+        assert!(eng
+            .precommit_koala_sdr(&fx43_dup.rec, pc43_dup, &bd, &pd, &sigd, None)
+            .is_err());
+
+        // Expire sector 43 past height 190.
+        let exp = eng.expire_pending(pc43, 191).unwrap();
+        assert_eq!(exp.status, Fip106SectorStatus::Expired);
+    }
+
+    // Reopen #2: expired sector 43's comm_r MUST remain permanently reserved & hw == 43!
+    {
+        let eng = Fip106AdmissionEngine::new_for_network(
+            Arc::new(SqliteStateProvider::open(&db).unwrap()),
+            chain_id,
+            genesis,
+        )
+        .with_sector_depth(TEST_SECTOR_DEPTH)
+        .with_min_sdr_samples(KOALA_SDR_SAMPLES_PER_PROOF);
         assert_eq!(eng.high_water_sector(&prov_id).unwrap(), Some(43));
         assert!(eng.is_comm_r_reserved(&r43.comm_r).unwrap());
 
@@ -1097,9 +1050,11 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
             143,
         );
         let (_, _, _, pc_low) = fx_low.rec.derive_ids().unwrap();
-        let (opl, pl, _) = mk_seal_proof(&fx_low, 0, beacon_0, fx_low.rec.screen_seed().unwrap());
+        let (bl, pl, _) = mk_seal_proof(&fx_low, 0, beacon_0, fx_low.rec.screen_seed().unwrap());
         let (sigl, _, _) = sign_pc(&fx_low.rec, &pl);
-        assert!(eng.precommit(&fx_low.rec, pc_low, opl, &pl, &sigl).is_err());
+        assert!(eng
+            .precommit_koala_sdr(&fx_low.rec, pc_low, &bl, &pl, &sigl, None)
+            .is_err());
 
         // Reusing expired sector 43's comm_r MUST fail (rejected before STARK).
         let r_reuse = Fip106SectorRecord {
@@ -1107,20 +1062,25 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
             ..r44.clone()
         };
         let (_, _, _, pc_ru) = r_reuse.derive_ids().unwrap();
-        let (op44_0, p44_0, _) = mk_seal_proof(&fx44, 0, beacon_0, r44.screen_seed().unwrap());
+        let (b44_0, p44_0, _) = mk_seal_proof(&fx44, 0, beacon_0, r44.screen_seed().unwrap());
         let (sigru, _, _) = sign_pc(&r_reuse, &p44_0);
-        assert!(eng.precommit(&r_reuse, pc_ru, op44_0.clone(), &p44_0, &sigru).is_err());
+        assert!(eng
+            .precommit_koala_sdr(&r_reuse, pc_ru, &b44_0, &p44_0, &sigru, None)
+            .is_err());
 
         // Stale pc43 ID MUST fail for sector 44.
         let (sig44_0, _, _) = sign_pc(&r44, &p44_0);
-        assert!(eng.precommit(&r44, pc43, op44_0.clone(), &p44_0, &sig44_0).is_err());
+        assert!(eng
+            .precommit_koala_sdr(&r44, pc43, &b44_0, &p44_0, &sig44_0, None)
+            .is_err());
 
-        // Valid replacement sector 44 stage-0 & stage-1 with real Winterfell proofs!
-        eng.precommit(&r44, pc44, op44_0, &p44_0, &sig44_0).unwrap();
-        let (op44_1, p44_1, _) =
+        // Valid replacement sector 44 stage-0 & stage-1 with real FTSEAL03 KoalaSdrSealAir proofs!
+        eng.precommit_koala_sdr(&r44, pc44, &b44_0, &p44_0, &sig44_0, None)
+            .unwrap();
+        let (b44_1, p44_1, _) =
             mk_seal_proof(&fx44, 1, beacon_1, r44.challenge_seed(&beacon_1).unwrap());
         let (sig44_1, _, _) = sign_pv(&r44, pc44, &p44_1);
-        eng.prove_commit(pc44, 211, beacon_1, op44_1, &p44_1, &sig44_1)
+        eng.prove_commit_koala_sdr(pc44, 211, beacon_1, &b44_1, &p44_1, &sig44_1)
             .unwrap();
     }
 
@@ -1206,7 +1166,7 @@ fn r6_a08_fip106_winterfell_seal_admission_durable_sqlite_and_sdk_parity() {
         }
     });
     export_vector_json("a08-fip106.json", &vec_json);
-    println!("[V046-A08] PASS: Winterfell StorageSealAir stage-0/1 proofs verified, 3 SQLite reopen cycles retained hw/reserved comm_r/profile/assignment/1 lineage (42 Retired, 43 Expired, 44 Active)");
+    println!("[V046-A08] PASS: FTSEAL03 KoalaSdrSealAir stage-0/1 proofs verified, legacy Winterfell rejected (STORAGE-001), 3 SQLite reopen cycles retained hw/reserved comm_r/profile/assignment/1 lineage (42 Retired, 43 Expired, 44 Active)");
 }
 
 // ================================================================================================
@@ -1670,7 +1630,7 @@ async fn r6_a12_real_spare_reassignment_transfer_seal_restart_pruning_and_appeal
 #[tokio::test]
 async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost() {
     let full = std::env::var("FORT_A10_FULL_32GIB").as_deref() == Ok("1");
-    let num_regions: usize = if full { 1 << 23 } else { 64 };
+    let num_regions: usize = if full { 1 << 23 } else { 256 };
     let path = tmp_path("a10-sector", "bin");
     let f = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
     let _guard = TempFileGuard(path.clone());
@@ -1723,15 +1683,14 @@ async fn r6_a10_distinct_32_region_cold_read_async_pipeline_and_worst_block_cost
     let scheduled = window.clone();
     let build_distinct_resp = move |epoch: u64| -> (Vec<u8>, [u32; 32]) {
         let w = window(epoch);
-        let idxs = if full { w.indices() } else {
-            derive_fip107_region_indices(w.header()[117..].try_into().unwrap(), (num_regions as u32)-1).unwrap()
-        };
+        let idxs = w.indices();
         let mut body = Vec::with_capacity(FIP107_RESPONSE_BYTES);
         body.extend_from_slice(w.header());
         body.resize(FIP107_BODY_BYTES,0);
         for (q, &ri) in idxs.iter().enumerate() {
             let off = 149 + q * FIP107_OPENING_BYTES;
-            file.read_exact_at(&mut body[off..off+4096], (ri as u64) * 4096).unwrap();
+            let phys = (ri as usize) % num_regions;
+            file.read_exact_at(&mut body[off..off+4096], (phys as u64) * 4096).unwrap();
             let sibs = tree.open_region_siblings(ri);
             body[off + 4096..off + FIP107_OPENING_BYTES].copy_from_slice(&sibs);
         }

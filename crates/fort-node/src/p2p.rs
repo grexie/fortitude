@@ -94,16 +94,17 @@ fn sig_alg_tag(alg: SigAlg) -> u8 {
     }
 }
 
-fn hello_transcript(
+fn hello_transcript_preimage(
     chain_id: u64,
     genesis_hash: &[u8; 32],
     client_nonce: &[u8; 32],
     node_sig_alg: SigAlg,
     node_pubkey: &[u8],
     kem_ek: &[u8],
-) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(112 + node_pubkey.len() + kem_ek.len());
-    buf.extend_from_slice(b"fort:p2p:hello:v3:");
+    wire_caps: u32,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(116 + node_pubkey.len() + kem_ek.len());
+    buf.extend_from_slice(b"fort:p2p:hello:v4:");
     buf.extend_from_slice(&chain_id.to_le_bytes());
     buf.extend_from_slice(genesis_hash);
     buf.extend_from_slice(client_nonce);
@@ -112,11 +113,32 @@ fn hello_transcript(
     buf.extend_from_slice(node_pubkey);
     buf.extend_from_slice(&(kem_ek.len() as u32).to_le_bytes());
     buf.extend_from_slice(kem_ek);
-    sha3_256(&buf)
+    buf.extend_from_slice(&wire_caps.to_le_bytes());
+    buf
+}
+
+fn hello_transcript(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    client_nonce: &[u8; 32],
+    node_sig_alg: SigAlg,
+    node_pubkey: &[u8],
+    kem_ek: &[u8],
+    wire_caps: u32,
+) -> [u8; 32] {
+    sha3_256(&hello_transcript_preimage(
+        chain_id,
+        genesis_hash,
+        client_nonce,
+        node_sig_alg,
+        node_pubkey,
+        kem_ek,
+        wire_caps,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn accept_transcript(
+fn accept_transcript_preimage(
     chain_id: u64,
     genesis_hash: &[u8; 32],
     client_nonce: &[u8; 32],
@@ -127,11 +149,13 @@ fn accept_transcript(
     peer_pubkey: &[u8],
     kem_ek: &[u8],
     kem_ct: &[u8],
-) -> [u8; 32] {
+    hello_wire_caps: u32,
+    accept_wire_caps: u32,
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(
-        160 + node_pubkey.len() + peer_pubkey.len() + kem_ek.len() + kem_ct.len(),
+        168 + node_pubkey.len() + peer_pubkey.len() + kem_ek.len() + kem_ct.len(),
     );
-    buf.extend_from_slice(b"fort:p2p:accept:v3:");
+    buf.extend_from_slice(b"fort:p2p:accept:v4:");
     buf.extend_from_slice(&chain_id.to_le_bytes());
     buf.extend_from_slice(genesis_hash);
     buf.extend_from_slice(client_nonce);
@@ -146,7 +170,40 @@ fn accept_transcript(
     buf.extend_from_slice(kem_ek);
     buf.extend_from_slice(&(kem_ct.len() as u32).to_le_bytes());
     buf.extend_from_slice(kem_ct);
-    sha3_256(&buf)
+    buf.extend_from_slice(&hello_wire_caps.to_le_bytes());
+    buf.extend_from_slice(&accept_wire_caps.to_le_bytes());
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accept_transcript(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+    node_sig_alg: SigAlg,
+    node_pubkey: &[u8],
+    peer_sig_alg: SigAlg,
+    peer_pubkey: &[u8],
+    kem_ek: &[u8],
+    kem_ct: &[u8],
+    hello_wire_caps: u32,
+    accept_wire_caps: u32,
+) -> [u8; 32] {
+    sha3_256(&accept_transcript_preimage(
+        chain_id,
+        genesis_hash,
+        client_nonce,
+        server_nonce,
+        node_sig_alg,
+        node_pubkey,
+        peer_sig_alg,
+        peer_pubkey,
+        kem_ek,
+        kem_ct,
+        hello_wire_caps,
+        accept_wire_caps,
+    ))
 }
 
 fn derive_session(
@@ -192,31 +249,31 @@ pub fn verify_p2p_confirm(session: &P2pSessionKey, confirm: &P2pConfirm) -> bool
     bool::from(session.confirm_mac.ct_eq(&confirm.mac))
 }
 
-/// Initiator creates an authenticated `P2pHello` advertising a fresh ML-KEM-768 key
-/// bound to `(chain_id, genesis_hash, client_nonce)`.
-pub fn initiate_p2p_handshake(
-    identity: &PqKeypair,
+/// Initiator creates an authenticated `P2pHello` via `ValidatorSigner` (`PQ-007`).
+pub fn initiate_p2p_handshake_with_signer(
+    signer: &dyn fort_crypto::ValidatorSigner,
     chain_id: u64,
     genesis_hash: [u8; 32],
 ) -> Result<(P2pHello, KemKeypair)> {
     let kem = KemKeypair::generate()?;
     let client_nonce = random_bytes::<32>()?;
-    let transcript = hello_transcript(
+    let preimage = hello_transcript_preimage(
         chain_id,
         &genesis_hash,
         &client_nonce,
-        identity.alg,
-        &identity.pubkey,
+        signer.sig_alg(),
+        signer.pubkey(),
         &kem.encapsulation_key,
+        P2P_LOCAL_WIRE_CAPS,
     );
-    let signature = identity.sign(&transcript)?;
+    let signature = signer.sign_p2p_transcript(&preimage)?;
     Ok((
         P2pHello {
             chain_id,
             genesis_hash,
             client_nonce,
-            node_sig_alg: identity.alg,
-            node_pubkey: identity.pubkey.clone(),
+            node_sig_alg: signer.sig_alg(),
+            node_pubkey: signer.pubkey().to_vec(),
             kem_encapsulation_key: kem.encapsulation_key.clone(),
             signature,
             wire_caps: P2P_LOCAL_WIRE_CAPS,
@@ -225,11 +282,22 @@ pub fn initiate_p2p_handshake(
     ))
 }
 
+/// Initiator creates an authenticated `P2pHello` advertising a fresh ML-KEM-768 key
+/// bound to `(chain_id, genesis_hash, client_nonce)`.
+pub fn initiate_p2p_handshake(
+    identity: &PqKeypair,
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+) -> Result<(P2pHello, KemKeypair)> {
+    let signer = fort_crypto::LocalKeypairSigner::new(identity.clone());
+    initiate_p2p_handshake_with_signer(&signer, chain_id, genesis_hash)
+}
+
 /// Responder verifies chain domain, optional peer allowlist (`[NODE-M05]`), and initiator's
 /// ML-DSA signature, encapsulates an ML-KEM-768 shared secret, signs the full transcript
-/// binding both peer identities, and returns `(P2pAccept, P2pSessionKey)`.
-pub fn respond_p2p_handshake(
-    identity: &PqKeypair,
+/// via `ValidatorSigner` (`PQ-007`), and returns `(P2pAccept, P2pSessionKey)`.
+pub fn respond_p2p_handshake_with_signer(
+    signer: &dyn fort_crypto::ValidatorSigner,
     expected_chain_id: u64,
     expected_genesis_hash: [u8; 32],
     hello: &P2pHello,
@@ -238,7 +306,7 @@ pub fn respond_p2p_handshake(
     if hello.chain_id != expected_chain_id || hello.genesis_hash != expected_genesis_hash {
         bail!("peer P2pHello chain_id / genesis_hash mismatch");
     }
-    if hello.node_pubkey == identity.pubkey {
+    if hello.node_pubkey.as_slice() == signer.pubkey() {
         bail!("refusing P2pHello self-handshake");
     }
     if let Some(allowlist) = allowed_peers {
@@ -257,6 +325,7 @@ pub fn respond_p2p_handshake(
         hello.node_sig_alg,
         &hello.node_pubkey,
         &hello.kem_encapsulation_key,
+        hello.wire_caps,
     );
     if !verify_signature(
         hello.node_sig_alg,
@@ -268,19 +337,22 @@ pub fn respond_p2p_handshake(
     }
     let server_nonce = random_bytes::<32>()?;
     let (kem_ciphertext, shared_secret) = KemKeypair::encapsulate(&hello.kem_encapsulation_key)?;
-    let a_tx = accept_transcript(
+    let a_pre = accept_transcript_preimage(
         hello.chain_id,
         &hello.genesis_hash,
         &hello.client_nonce,
         &server_nonce,
         hello.node_sig_alg,
         &hello.node_pubkey,
-        identity.alg,
-        &identity.pubkey,
+        signer.sig_alg(),
+        signer.pubkey(),
         &hello.kem_encapsulation_key,
         &kem_ciphertext,
+        hello.wire_caps,
+        P2P_LOCAL_WIRE_CAPS,
     );
-    let signature = identity.sign(&a_tx)?;
+    let a_tx = sha3_256(&a_pre);
+    let signature = signer.sign_p2p_transcript(&a_pre)?;
     let session = derive_session(&shared_secret, &a_tx, false);
     Ok((
         P2pAccept {
@@ -288,14 +360,34 @@ pub fn respond_p2p_handshake(
             genesis_hash: hello.genesis_hash,
             client_nonce: hello.client_nonce,
             server_nonce,
-            peer_sig_alg: identity.alg,
-            peer_pubkey: identity.pubkey.clone(),
+            peer_sig_alg: signer.sig_alg(),
+            peer_pubkey: signer.pubkey().to_vec(),
             kem_ciphertext,
             signature,
             wire_caps: P2P_LOCAL_WIRE_CAPS,
         },
         session,
     ))
+}
+
+/// Responder verifies chain domain, optional peer allowlist (`[NODE-M05]`), and initiator's
+/// ML-DSA signature, encapsulates an ML-KEM-768 shared secret, signs the full transcript
+/// binding both peer identities, and returns `(P2pAccept, P2pSessionKey)`.
+pub fn respond_p2p_handshake(
+    identity: &PqKeypair,
+    expected_chain_id: u64,
+    expected_genesis_hash: [u8; 32],
+    hello: &P2pHello,
+    allowed_peers: Option<&[Address]>,
+) -> Result<(P2pAccept, P2pSessionKey)> {
+    let signer = fort_crypto::LocalKeypairSigner::new(identity.clone());
+    respond_p2p_handshake_with_signer(
+        &signer,
+        expected_chain_id,
+        expected_genesis_hash,
+        hello,
+        allowed_peers,
+    )
 }
 
 /// Initiator verifies responder's chain domain, echoed `client_nonce`, optional peer allowlist
@@ -336,6 +428,8 @@ pub fn finalize_p2p_handshake(
         &accept.peer_pubkey,
         &kem.encapsulation_key,
         &accept.kem_ciphertext,
+        hello.wire_caps,
+        accept.wire_caps,
     );
     if !verify_signature(
         accept.peer_sig_alg,
@@ -647,8 +741,57 @@ impl CompactBlockAnnouncement {
 
 /// Hard chunk payload budget staying safely below `MAX_P2P_FRAME_BYTES` (4 MiB) after binary/MAC framing (`v0.6.0`).
 pub const P2P_CHUNK_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum total reassembled stream payload (`64 MiB` `ARCHIVE_LIMIT` + 4 KiB envelope headroom `[B-H09]`).
-pub const MAX_P2P_STREAM_REASSEMBLY_BYTES: usize = crate::packed::ARCHIVE_LIMIT + 4096;
+/// Maximum total reassembled stream payload aligned with inbound & outbound chunk caps (`NETWORK-013`, `128 MiB + 4 KiB`).
+pub const MAX_P2P_STREAM_REASSEMBLY_BYTES: usize = crate::packed::P2P_PROPOSAL_META_LIMIT + 4096;
+
+/// Canonical domain-separated signing preimage for `P2pMessage::BftCompactSealedProposal`
+/// (`NETWORK-003`), prefixed with `fort:bft:prop:v2:compact:` so `ValidatorSigner::sign_bft_proposal_preimage`
+/// authenticates `batch_ids`, `skeleton_block_packed`, and `compact_receipts_postcard` cleanly!
+pub fn compact_sealed_proposal_signing_preimage(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    proposal_meta_json: &[u8],
+    batch_ids: &[[u8; 32]],
+    single_seal_mode: bool,
+    skeleton_block_packed: &[u8],
+    compact_receipts_postcard: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(200 + batch_ids.len() * 32);
+    buf.extend_from_slice(b"fort:bft:prop:v2:compact:");
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    buf.extend_from_slice(genesis_hash);
+    buf.extend_from_slice(&sha3_256(proposal_meta_json));
+    buf.extend_from_slice(&(batch_ids.len() as u32).to_le_bytes());
+    for bid in batch_ids {
+        buf.extend_from_slice(bid);
+    }
+    buf.push(u8::from(single_seal_mode));
+    buf.extend_from_slice(&sha3_256(skeleton_block_packed));
+    buf.extend_from_slice(&sha3_256(compact_receipts_postcard));
+    buf
+}
+
+/// Canonical signing digest for `P2pMessage::BftCompactSealedProposal` metadata (`NETWORK-003`),
+/// authenticated by the active proposer BEFORE acquiring `compact_prop_sem`!
+pub fn compact_sealed_proposal_signing_digest(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    proposal_meta_json: &[u8],
+    batch_ids: &[[u8; 32]],
+    single_seal_mode: bool,
+    skeleton_block_packed: &[u8],
+    compact_receipts_postcard: &[u8],
+) -> [u8; 32] {
+    sha3_256(&compact_sealed_proposal_signing_preimage(
+        chain_id,
+        genesis_hash,
+        proposal_meta_json,
+        batch_ids,
+        single_seal_mode,
+        skeleton_block_packed,
+        compact_receipts_postcard,
+    ))
+}
 
 /// Authenticated in-band `ML-KEM-768` session rekey initiation (`v0.6.0`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,12 +810,12 @@ pub struct P2pRekeyAck {
     pub signature: Vec<u8>,
 }
 
-fn rekey_init_digest(
+fn rekey_init_preimage(
     session_fp: &[u8; 32],
     sender_pubkey: &[u8],
     nonce: &[u8; 32],
     kem_ek: &[u8],
-) -> [u8; 32] {
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(112 + sender_pubkey.len() + kem_ek.len());
     buf.extend_from_slice(b"fort:p2p:rekey:init:v1:");
     buf.extend_from_slice(session_fp);
@@ -681,11 +824,20 @@ fn rekey_init_digest(
     buf.extend_from_slice(sender_pubkey);
     buf.extend_from_slice(&(kem_ek.len() as u32).to_le_bytes());
     buf.extend_from_slice(kem_ek);
-    sha3_256(&buf)
+    buf
+}
+
+fn rekey_init_digest(
+    session_fp: &[u8; 32],
+    sender_pubkey: &[u8],
+    nonce: &[u8; 32],
+    kem_ek: &[u8],
+) -> [u8; 32] {
+    sha3_256(&rekey_init_preimage(session_fp, sender_pubkey, nonce, kem_ek))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rekey_ack_digest(
+fn rekey_ack_preimage(
     session_fp: &[u8; 32],
     init_pubkey: &[u8],
     ack_pubkey: &[u8],
@@ -693,7 +845,7 @@ fn rekey_ack_digest(
     ack_nonce: &[u8; 32],
     kem_ek: &[u8],
     kem_ct: &[u8],
-) -> [u8; 32] {
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(
         160 + init_pubkey.len() + ack_pubkey.len() + kem_ek.len() + kem_ct.len(),
     );
@@ -709,17 +861,38 @@ fn rekey_ack_digest(
     buf.extend_from_slice(kem_ek);
     buf.extend_from_slice(&(kem_ct.len() as u32).to_le_bytes());
     buf.extend_from_slice(kem_ct);
-    sha3_256(&buf)
+    buf
 }
 
-pub fn initiate_p2p_rekey(
-    identity: &PqKeypair,
+#[allow(clippy::too_many_arguments)]
+fn rekey_ack_digest(
+    session_fp: &[u8; 32],
+    init_pubkey: &[u8],
+    ack_pubkey: &[u8],
+    init_nonce: &[u8; 32],
+    ack_nonce: &[u8; 32],
+    kem_ek: &[u8],
+    kem_ct: &[u8],
+) -> [u8; 32] {
+    sha3_256(&rekey_ack_preimage(
+        session_fp,
+        init_pubkey,
+        ack_pubkey,
+        init_nonce,
+        ack_nonce,
+        kem_ek,
+        kem_ct,
+    ))
+}
+
+pub fn initiate_p2p_rekey_with_signer(
+    signer: &dyn fort_crypto::ValidatorSigner,
     session_fp: &[u8; 32],
 ) -> Result<(P2pRekeyInit, KemKeypair)> {
     let kem = KemKeypair::generate()?;
     let nonce = random_bytes::<32>()?;
-    let digest = rekey_init_digest(session_fp, &identity.pubkey, &nonce, &kem.encapsulation_key);
-    let signature = identity.sign(&digest)?;
+    let pre = rekey_init_preimage(session_fp, signer.pubkey(), &nonce, &kem.encapsulation_key);
+    let signature = signer.sign_p2p_transcript(&pre)?;
     Ok((
         P2pRekeyInit {
             nonce,
@@ -730,8 +903,16 @@ pub fn initiate_p2p_rekey(
     ))
 }
 
-pub fn respond_p2p_rekey(
+pub fn initiate_p2p_rekey(
     identity: &PqKeypair,
+    session_fp: &[u8; 32],
+) -> Result<(P2pRekeyInit, KemKeypair)> {
+    let signer = fort_crypto::LocalKeypairSigner::new(identity.clone());
+    initiate_p2p_rekey_with_signer(&signer, session_fp)
+}
+
+pub fn respond_p2p_rekey_with_signer(
+    signer: &dyn fort_crypto::ValidatorSigner,
     peer_alg: SigAlg,
     peer_pubkey: &[u8],
     session_fp: &[u8; 32],
@@ -743,16 +924,17 @@ pub fn respond_p2p_rekey(
     }
     let ack_nonce = random_bytes::<32>()?;
     let (kem_ct, shared_secret) = KemKeypair::encapsulate(&init.kem_encapsulation_key)?;
-    let ack_d = rekey_ack_digest(
+    let ack_pre = rekey_ack_preimage(
         session_fp,
         peer_pubkey,
-        &identity.pubkey,
+        signer.pubkey(),
         &init.nonce,
         &ack_nonce,
         &init.kem_encapsulation_key,
         &kem_ct,
     );
-    let signature = identity.sign(&ack_d)?;
+    let ack_d = sha3_256(&ack_pre);
+    let signature = signer.sign_p2p_transcript(&ack_pre)?;
     let new_session = derive_session(&shared_secret, &ack_d, false);
     Ok((
         P2pRekeyAck {
@@ -763,6 +945,17 @@ pub fn respond_p2p_rekey(
         },
         new_session,
     ))
+}
+
+pub fn respond_p2p_rekey(
+    identity: &PqKeypair,
+    peer_alg: SigAlg,
+    peer_pubkey: &[u8],
+    session_fp: &[u8; 32],
+    init: &P2pRekeyInit,
+) -> Result<(P2pRekeyAck, P2pSessionKey)> {
+    let signer = fort_crypto::LocalKeypairSigner::new(identity.clone());
+    respond_p2p_rekey_with_signer(&signer, peer_alg, peer_pubkey, session_fp, init)
 }
 
 pub fn finalize_p2p_rekey(
@@ -845,13 +1038,16 @@ pub enum P2pMessage {
         batch_ids: Vec<[u8; 32]>,
     },
     /// Protocol V14+ compact BFT proposal referencing already-gossiped `SealedBatch`es by 32-byte
-    /// `batch_id` (~250 KiB for 4,096 shielded txs instead of ~37 MiB JSON).
+    /// `batch_id` (~250 KiB for 4,096 shielded txs instead of ~37 MiB JSON), authenticated by the
+    /// proposer's signature `compact_sig` over `compact_sealed_proposal_signing_digest` (`NETWORK-003`).
     BftCompactSealedProposal {
         proposal_meta_json: Vec<u8>,
         batch_ids: Vec<[u8; 32]>,
         single_seal_mode: bool,
         skeleton_block_packed: Vec<u8>,
         compact_receipts_postcard: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", with = "fort_crypto::hex_serde::bytes")]
+        compact_sig: Vec<u8>,
     },
     /// BIP-152-style compact block gossip & missing-tx pull.
     CompactBlock(CompactBlockAnnouncement),

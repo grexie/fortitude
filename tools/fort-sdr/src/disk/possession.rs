@@ -15,8 +15,9 @@ pub struct Window {
 }
 
 fn post_hash(tag: &[u8], parts: &[&[u8]]) -> Node {
+    // STORAGE-007: Domain-separated from production SHA3-256/KoalaBear PoSt (`fort:post:`).
     let mut h = Sha3_256::new()
-        .chain_update(b"fort:post:")
+        .chain_update(b"fort:post-bls:")
         .chain_update(tag)
         .chain_update(b":v2:");
     for part in parts {
@@ -32,12 +33,16 @@ impl Window {
         depth: usize,
     ) -> Result<(Vec<u8>, Vec<usize>)> {
         let c = &st.context;
+        let reg_epoch = u64::from_le_bytes(c[112..120].try_into().unwrap());
         ensure!(
             self.cohort < 60
                 && key.len() == 1952
                 && c[40..72] == profile()
-                && c[72..104] == hash(b"provider", &[key]),
-            "wrong cohort, profile or provider"
+                && c[72..104] == hash(b"provider", &[key])
+                && c[184] <= 1
+                && ((c[184] == 0) == (c[185..217] == [0; 32]))
+                && self.epoch > reg_epoch,
+            "wrong cohort, profile, provider, assignment kind, or pre-registration epoch"
         );
         let ticket = hash(b"ticket", &[c]);
         let pc = hash(b"precommit", &[&ticket, &st.comm_c, &st.comm_r]);
@@ -58,7 +63,7 @@ impl Window {
         );
         let header = [&[1u8][..], &c[..72], &pc, &epoch, &cohort, &seed].concat();
         let mut xof = Shake256::default();
-        Update::update(&mut xof, b"fort:post:indices:v2:");
+        Update::update(&mut xof, b"fort:post-bls:indices:v2:");
         Update::update(&mut xof, &seed);
         let mut stream = xof.finalize_xof();
         let mut indices = Vec::with_capacity(Q);
@@ -79,6 +84,7 @@ impl Window {
     pub fn verify(&self, st: &Statement, key: &[u8], response: &[u8]) -> Result<()> {
         self.verify_at(st, key, response, DEPTH)
     }
+    #[allow(deprecated)]
     pub(super) fn verify_at(
         &self,
         st: &Statement,
@@ -262,6 +268,16 @@ mod tests {
         assert!(check(&read).is_err());
         let corrupt = r.respond(&w, &key)?;
         assert!(w.verify_at(&st, &key.pubkey, &corrupt, SMALL).is_err());
+
+        // STORAGE-007: Window::schedule MUST reject epoch <= reg_epoch and invalid sector kind > 1.
+        let mut pre_reg_window = w.clone();
+        pre_reg_window.epoch = 1; // == reg_epoch
+        assert!(pre_reg_window.schedule(&st, &key.pubkey, SMALL).is_err());
+        pre_reg_window.epoch = 0; // < reg_epoch
+        assert!(pre_reg_window.schedule(&st, &key.pubkey, SMALL).is_err());
+        let mut bad_kind_st = st.clone();
+        bad_kind_st.context[184] = 2;
+        assert!(w.schedule(&bad_kind_st, &key.pubkey, SMALL).is_err());
         Ok(())
     }
 }

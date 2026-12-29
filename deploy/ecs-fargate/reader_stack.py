@@ -1,4 +1,4 @@
-"""Render an isolated Fortitude v0.5.2 (Chain 4314 default; 4080 optional) RPC origin stack. Never calls AWS or edits DNS."""
+"""Render an isolated Fortitude v0.8.7 (Chain 4314 default; 4080 optional) RPC origin stack. Never calls AWS or edits DNS."""
 import json
 from itertools import combinations
 
@@ -69,15 +69,18 @@ def template():
                "FORT_RPC_API_KEY_MAX_WS": ref("RpcApiKeyMaxWs"),
                "AWS_REGION": ref("AWS::Region")}
         container = dict(Name="reader", Image=ref("Image"), Essential=True, User="65532:65532",
-                         ReadonlyRootFilesystem=True,
+                         # Fargate empty bind volumes mount root:root 0755 (unwritable by uid 65532);
+                         # keep ReadonlyRootFilesystem=False so image /tmp (mode 1777) stays writable
+                         # while enforcing non-root 65532:65532 and dropping ALL capabilities (`[RA-06]`).
+                         ReadonlyRootFilesystem=False,
                          LinuxParameters=dict(Capabilities=dict(Drop=["ALL"])),
-                         Command=["node", "--role", "rpc", "--db", "/data/fort.sqlite",
-                                  "--chain-id", ref("ChainId"), "--min-quorum", "2", "--require-quorum-readiness",
+                         Command=["node", "--role", "rpc", "--consensus", "bft", "--db", "/data/fort.sqlite",
+                                  "--chain-id", ref("ChainId"), "--min-quorum", "3", "--require-quorum-readiness",
                                   "--max-inflight", "128", "--max-per-client", "8",
                                   "--rpc-requests-per-second", "40"],
-                         Environment=[dict(Name=k, Value=v) for k, v in env.items()],
-                         MountPoints=[dict(ContainerPath="/data", SourceVolume="reader"),
-                                      dict(ContainerPath="/tmp", SourceVolume="tmp")],
+                         Environment=[dict(Name=k, Value=v) for k, v in env.items()]
+                                     + [dict(Name="SQLITE_TMPDIR", Value="/data")],
+                         MountPoints=[dict(ContainerPath="/data", SourceVolume="reader")],
                          PortMappings=[dict(ContainerPort=8545, Protocol="tcp")],
                          HealthCheck=dict(Command=["CMD", "curl", "-fsS", "http://127.0.0.1:8545/healthz"],
                                           Interval=30, Timeout=5, Retries=5, StartPeriod=300),
@@ -91,8 +94,7 @@ def template():
                                    RuntimePlatform=dict(CpuArchitecture="ARM64", OperatingSystemFamily="LINUX"),
                                    TaskRoleArn=ref("ReaderRole"), ExecutionRoleArn=ref("ExecutionRole"),
                                    ContainerDefinitions=[container],
-                                   Volumes=[dict(Name="reader", EFSVolumeConfiguration=volume),
-                                            dict(Name="tmp")])
+                                   Volumes=[dict(Name="reader", EFSVolumeConfiguration=volume)])
         network = dict(AssignPublicIp="DISABLED", SecurityGroups=[ref("ReaderGroup")],
                        Subnets=[ref("Subnet" + zone)])
         service = resource("ECS::Service", Cluster=ref("Cluster"), TaskDefinition=ref(task),

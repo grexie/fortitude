@@ -87,8 +87,15 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
             if let Some(target) = s.target_contract {
                 reads.insert(ResourceKey::DeploymentBarrier);
                 if fort_state::is_fip103_sponsor_registry(&target) {
-                    if let Ok(parsed) = fort_state::parse_fip103_sponsor_fund_payload(&s.payload) {
+                    if let Ok(parsed) = fort_state::parse_fip103_sponsor_fund_payload_v2(&s.payload)
+                    {
                         writes.insert(ResourceKey::Sponsor(parsed.sponsor_id));
+                    } else if let Ok(parsed) =
+                        fort_state::parse_fip103_sponsor_reclaim_payload(&s.payload)
+                    {
+                        writes.insert(ResourceKey::Sponsor(parsed.sponsor_id));
+                        writes.insert(ResourceKey::Account(parsed.target_contract));
+                        writes.insert(ResourceKey::ContractWhole(parsed.target_contract));
                     }
                 }
                 // Protocol V12 creator-only `init` (0x00000000): always serialize reads/writes on
@@ -150,11 +157,10 @@ fn compute_footprint(tx: &TxEnvelope) -> TxFootprint {
                 if p.data.is_empty() || p.value > 0 {
                     // Native value transfer or value-bearing call mutates target balance.
                     writes.insert(ResourceKey::Account(to));
-                    if !p.data.is_empty()
-                        && tx.body.read_set.is_empty()
-                        && tx.body.write_set.is_empty()
-                    {
-                        // `[WAVE-M01]` `[HIGH-05]` Unrestricted value-bearing contract calls lock storage + barrier.
+                    // FORLICA-016: `execute_public_tx` runs contract code even on empty calldata
+                    // whenever `to_acct.code_hash.is_some()`, so lock `DeploymentBarrier` +
+                    // `ContractWhole(to)` whenever access sets are unrestricted!
+                    if tx.body.read_set.is_empty() && tx.body.write_set.is_empty() {
                         writes.insert(ResourceKey::DeploymentBarrier);
                         writes.insert(ResourceKey::ContractWhole(to));
                     }
@@ -415,14 +421,37 @@ pub struct BlockExecutionOutput {
     pub total_custody_credit: u128,
     /// Aggregate native FORT leaving `FIP-115` contract custody (shielded payouts + contract burns) in this block.
     pub total_custody_debit: u128,
+    /// Aggregate native FORT newly funded into `FIP-103` sponsor budgets in this block (`MONETARY-008`).
+    pub total_sponsor_funded: u128,
+    /// Aggregate native FORT spent or reclaimed from `FIP-103` sponsor budgets in this block (`MONETARY-008`).
+    pub total_sponsor_debited: u128,
 }
 
 /// Canonical base fee floor shared identically between mempool admission and block execution:
 /// - `fixed_resource_fees == false` (`V1..=V10`): `FIP-1559` local fee market (`base_fee * gas`).
-/// - `fixed_resource_fees == true` (`V11+`): `FIP-100` `fixed-fort-v1` deterministic rates.
+/// - `fixed_resource_fees == true` (`V11+`): `FIP-100` `fixed-fort-v1` deterministic rates scaled
+///   by local hotspot multiplier (`10_000` bps = `1.0x`, `MONETARY-013`).
 pub fn required_shielded_base_fee(
     fixed_resource_fees: bool,
     local_base_fee: u128,
+    gas_limit: u64,
+    pq_fuel: u64,
+    s: &crate::types::ShieldedTxBody,
+) -> Result<u128> {
+    required_shielded_base_fee_with_hotspot(
+        fixed_resource_fees,
+        local_base_fee,
+        10_000,
+        gas_limit,
+        pq_fuel,
+        s,
+    )
+}
+
+pub fn required_shielded_base_fee_with_hotspot(
+    fixed_resource_fees: bool,
+    local_base_fee: u128,
+    hotspot_multiplier_bps: u128,
     gas_limit: u64,
     pq_fuel: u64,
     s: &crate::types::ShieldedTxBody,
@@ -431,9 +460,6 @@ pub fn required_shielded_base_fee(
         let op = if s.target_contract.is_none() && s.deploy_salt.is_none() {
             crate::economics::Operation::ShieldedTransfer
         } else if s.deploy_salt.is_some() {
-            // Backwards-compatible fix for `FORTDEP1` envelopes (40-byte header + up to 65,536-byte
-            // component): preserve exact `s.payload.len()` pricing for <= 65,536 bytes while allowing
-            // valid 65,497..=65,536-byte `FORTDEP1` bytecode payloads instead of rejecting them.
             let raw_len = s.payload.len();
             const MAX_DEPLOY_BYTES: usize = 65_536;
             let code_bytes = if raw_len > MAX_DEPLOY_BYTES
@@ -450,7 +476,13 @@ pub fn required_shielded_base_fee(
                 fuel_limit: gas_limit,
             }
         };
-        crate::economics::fixed_base_fee(op)
+        let base = crate::economics::fixed_base_fee(op)?;
+        let mult = hotspot_multiplier_bps.max(10_000);
+        if mult == 10_000 {
+            Ok(base)
+        } else {
+            Ok(base.saturating_mul(mult).div_ceil(10_000))
+        }
     } else {
         let min_gas = if s.target_contract.is_none() && s.deploy_salt.is_none() {
             SHIELDED_TRANSFER_FLAT_GAS
@@ -881,7 +913,18 @@ pub fn parallel_pre_verify_with_seals(
                             reason: Some(
                                 "output_commitments / encrypted_notes length mismatch".into(),
                             ),
-                            pq_fuel: pq_fuel.shielded_proof_verify,
+                            pq_fuel: shielded_pq_cost,
+                            public_sender: None,
+                        };
+                    }
+                    // Grok MONETARY-005: Reject duplicate output_commitments within a single transaction!
+                    if let Err(e) =
+                        fort_crypto::validate_unique_output_commitments(&s.output_commitments)
+                    {
+                        return PreVerifyOutcome {
+                            valid: false,
+                            reason: Some(format!("MONETARY-005: {e}")),
+                            pq_fuel: shielded_pq_cost,
                             public_sender: None,
                         };
                     }
@@ -892,7 +935,7 @@ pub fn parallel_pre_verify_with_seals(
                             return PreVerifyOutcome {
                                 valid: false,
                                 reason: Some("duplicate nullifier in transaction".into()),
-                                pq_fuel: pq_fuel.shielded_proof_verify,
+                                pq_fuel: shielded_pq_cost,
                                 public_sender: None,
                             };
                         }
@@ -902,17 +945,20 @@ pub fn parallel_pre_verify_with_seals(
                         return PreVerifyOutcome {
                             valid: false,
                             reason: Some("missing shielded public inputs".into()),
-                            pq_fuel: pq_fuel.shielded_proof_verify,
+                            pq_fuel: shielded_pq_cost,
                             public_sender: None,
                         };
                     };
                     let ok = if is_covered_by_batch_seal && proof.stark_proof.is_empty() {
-                        // Cryptographically covered by a cold-verified `Block.batch_seal` / `batch_seals`
-                        // whose `statements_root` committed to `pub_inputs.to_koala_inputs()` (`Protocol V14+`).
+                        // ZK-001: Enforce sealed-batch invariants even for stripped leaf witnesses!
                         proof.version == 3
+                            && pub_inputs
+                                .validate_sealed_batch_tx_invariants(&s.encrypted_notes, pq_fuel)
+                                .is_ok()
                     } else {
                         verifier.verify(&pub_inputs, proof)
                     };
+                    // FORLICA-016: Always return `shielded_pq_cost` (including `ml_dsa_65_verify` for sponsored txs)!
                     PreVerifyOutcome {
                         valid: ok,
                         reason: if ok {
@@ -920,7 +966,7 @@ pub fn parallel_pre_verify_with_seals(
                         } else {
                             Some("invalid PQ FRI ZK-STARK shielded proof".into())
                         },
-                        pq_fuel: pq_fuel.shielded_proof_verify,
+                        pq_fuel: shielded_pq_cost,
                         public_sender: None,
                     }
                 }
@@ -1065,6 +1111,8 @@ struct ExecutedTx {
     contract_burned: u128,
     custody_credit: u128,
     custody_debit: u128,
+    sponsor_funded: u128,
+    sponsor_debited: u128,
 }
 
 impl From<SingleTxOutcome> for ExecutedTx {
@@ -1074,7 +1122,82 @@ impl From<SingleTxOutcome> for ExecutedTx {
             contract_burned: 0,
             custody_credit: 0,
             custody_debit: 0,
+            sponsor_funded: 0,
+            sponsor_debited: 0,
         }
+    }
+}
+
+/// Read-only `StateProvider` adapter over an in-block `StateSnapshot` so V13 consensus system
+/// transaction handlers (`BeaconEngine`, `EpochEngine`, `Fip106AdmissionEngine`, `ArchiveService`,
+/// `PorAuditEngine`) execute deterministically against the exact pre-wave overlay state and emit
+/// pure staged `StateWriteBatch` mutations (`MONETARY-001`).
+struct SnapshotStateProvider {
+    snapshot: StateSnapshot,
+}
+
+impl StateProvider for SnapshotStateProvider {
+    fn get_account(&self, address: &Address) -> Result<Option<fort_state::Account>> {
+        Ok(Some(self.snapshot.get_account(address)?))
+    }
+    fn get_storage(&self, contract: &Address, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.snapshot.get_storage(contract, key)
+    }
+    fn get_code(&self, code_hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        self.snapshot.get_code(code_hash)
+    }
+    fn has_nullifier(&self, _nullifier: &[u8; 32]) -> Result<bool> {
+        Ok(false)
+    }
+    fn is_known_note_root(&self, _root: &[u8; 32]) -> Result<bool> {
+        Ok(false)
+    }
+    fn note_merkle_path(&self, _leaf_index: u64) -> Result<Option<fort_crypto::NoteMerklePath>> {
+        Ok(None)
+    }
+    fn list_notes(&self, _from_index: u64, _limit: usize) -> Result<Vec<fort_state::ShieldedNoteRecord>> {
+        Ok(Vec::new())
+    }
+    fn state_roots(&self) -> Result<StateRoots> {
+        Ok(StateRoots::default())
+    }
+    fn preview_batch_roots(&self, _batch: &StateWriteBatch) -> Result<StateRoots> {
+        anyhow::bail!("SnapshotStateProvider is read-only")
+    }
+    fn commit_batch(&self, _batch: StateWriteBatch) -> Result<StateRoots> {
+        anyhow::bail!("SnapshotStateProvider is read-only; stage batches instead")
+    }
+    fn get_chain_meta(&self) -> Result<fort_state::ChainMeta> {
+        Ok(fort_state::ChainMeta::default())
+    }
+    fn commit_chain_meta(&self, _meta: fort_state::ChainMeta) -> Result<()> {
+        anyhow::bail!("SnapshotStateProvider is read-only")
+    }
+    fn certificate_index(&self) -> Result<fort_state::provider::CertificateIndex> {
+        Ok(fort_state::provider::CertificateIndex::default())
+    }
+    fn mark_reconciled(&self, _height: u64) -> Result<()> {
+        anyhow::bail!("SnapshotStateProvider is read-only")
+    }
+    fn export_snapshot(&self) -> Result<fort_state::FullStateSnapshot> {
+        anyhow::bail!("SnapshotStateProvider cannot export snapshots")
+    }
+    fn import_snapshot_verified(
+        &self,
+        _snapshot: fort_state::FullStateSnapshot,
+        _expected_roots: StateRoots,
+        _expected_manifest_hash: Option<[u8; 32]>,
+    ) -> Result<StateRoots> {
+        anyhow::bail!("SnapshotStateProvider cannot import snapshots")
+    }
+    fn get_sponsor_budget(&self, sponsor_id: &[u8; 32]) -> Result<Option<fort_state::SponsorBudget>> {
+        self.snapshot.get_sponsor_budget(sponsor_id)
+    }
+    fn has_sponsor_nonce(&self, _sponsor_id: &[u8; 32], _nonce: u64) -> Result<bool> {
+        Ok(false)
+    }
+    fn get_sponsor_epoch(&self, sponsor_id: &[u8; 32]) -> Result<u64> {
+        self.snapshot.get_sponsor_epoch(sponsor_id)
     }
 }
 
@@ -1353,6 +1476,10 @@ pub async fn execute_block_staged_with_seals_and_hashes(
     batch_sealed_shielded_count: usize,
     precomputed_tx_hashes: Option<Vec<[u8; 32]>>,
 ) -> Result<(BlockExecutionOutput, StateWriteBatch)> {
+    // `ZK-005`: Always bind the block's exact `(chain_id, genesis_hash)` into the `FortVm` handle
+    // so Mode B `CustodyTransformAir` v2, `verify-stark`, and `FORT103F` PoP NEVER see defaults!
+    let bound_vm = vm.clone().with_chain_context(chain_id, genesis_hash);
+    let vm = &bound_vm;
     // Hard consensus gate (`[P0-14]` & `FIP-115` §2.1): when `shielded_only` is active (Protocol V5+),
     // ANY block containing a non-anonymous `TxKind::Public` transaction or unauthorized positive
     // `disclosed_value` MUST fail validation completely leaving ledger state 100% unchanged!
@@ -1476,6 +1603,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             batch.nullifiers.reserve(txs_owned.len() * 2);
             batch.new_notes.reserve(txs_owned.len() * 2);
             let mut used_nfs: HashSet<[u8; 32]> = HashSet::with_capacity(txs_owned.len() * 2);
+            let mut seen_cms: HashSet<[u8; 32]> = HashSet::with_capacity(txs_owned.len() * 2);
             let mut known_roots_cache: HashMap<[u8; 32], bool> = HashMap::new();
             let mut receipts: Vec<TxReceipt> = Vec::with_capacity(txs_owned.len());
             let mut total_base_fee_burned: u128 = 0;
@@ -1506,9 +1634,14 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 let TxKind::Shielded(s) = &env.body.kind else {
                     unreachable!();
                 };
-                let anchor_ok = *known_roots_cache.entry(s.anchor_root).or_insert_with(|| {
-                    provider_c.is_known_note_root(&s.anchor_root).unwrap_or(false)
-                });
+                // FORLICA-016: Propagate state I/O error with `?` instead of `.unwrap_or(false)`!
+                let anchor_ok = if let Some(&cached) = known_roots_cache.get(&s.anchor_root) {
+                    cached
+                } else {
+                    let ok = provider_c.is_known_note_root(&s.anchor_root)?;
+                    known_roots_cache.insert(s.anchor_root, ok);
+                    ok
+                };
                 let mut stateful_err: Option<String> = None;
                 if !anchor_ok {
                     stateful_err = Some("unknown shielded anchor_root".to_string());
@@ -1519,6 +1652,18 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                                 "shielded note double-spend (nullifier already spent)".to_string(),
                             );
                             break;
+                        }
+                    }
+                    // Grok MONETARY-005: Reject duplicate output_commitments (both in-block AND historical!).
+                    if stateful_err.is_none() {
+                        for cm in &s.output_commitments {
+                            if seen_cms.contains(cm) || provider_c.has_note_commitment(cm)? {
+                                stateful_err = Some(
+                                    "MONETARY-005: duplicate shielded output_commitment"
+                                        .to_string(),
+                                );
+                                break;
+                            }
                         }
                     }
                 }
@@ -1574,35 +1719,21 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     continue;
                 }
                 if fuel > env.body.gas_limit {
-                    let burned_override = if fixed_resource_fees {
-                        Some(min_fee_needed)
-                    } else {
-                        None
-                    };
-                    let out = failed_shielded_with_burn(
-                        tx_idx,
+                    // `MONETARY-013`: Do NOT settle output notes on a failed `OutOfFuel` shielded tx!
+                    receipts.push(TxReceipt {
                         tx_hash,
                         block_height,
-                        "OutOfFuel (below flat shielded transfer gas)",
-                        env.body.gas_limit,
-                        s.fee,
-                        base_fee,
-                        burned_override,
-                        s,
-                        None,
-                    );
-                    total_base_fee_burned =
-                        total_base_fee_burned.saturating_add(out.receipt.base_fee_burned);
-                    total_priority_tips =
-                        total_priority_tips.saturating_add(out.receipt.priority_tip);
-                    if let Some(wb) = out.write_batch {
-                        for nf in wb.nullifiers {
-                            used_nfs.insert(nf);
-                            batch.nullifiers.push(nf);
-                        }
-                        batch.new_notes.extend(wb.new_notes);
-                    }
-                    receipts.push(out.receipt);
+                        tx_index: tx_idx as u32,
+                        success: false,
+                        status: "OutOfFuel (below flat shielded transfer gas)".into(),
+                        fuel_consumed: env.body.gas_limit,
+                        gas_paid: 0,
+                        base_fee_burned: 0,
+                        priority_tip: 0,
+                        deployed_contract: None,
+                        events: vec![],
+                        output: Vec::new(),
+                    });
                     continue;
                 }
                 let burned = min_fee_needed.min(s.fee);
@@ -1614,6 +1745,7 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     batch.nullifiers.push(*nf);
                 }
                 for (cm, enc) in s.output_commitments.iter().zip(s.encrypted_notes.iter()) {
+                    seen_cms.insert(*cm);
                     batch.new_notes.push((*cm, enc.clone()));
                 }
                 receipts.push(TxReceipt {
@@ -1700,6 +1832,8 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     total_contract_burned: 0,
                     total_custody_credit: 0,
                     total_custody_debit: 0,
+                    total_sponsor_funded: 0,
+                    total_sponsor_debited: 0,
                 },
                 batch,
             ))
@@ -1729,12 +1863,19 @@ pub async fn execute_block_staged_with_seals_and_hashes(
 
     let mut overlay = BlockOverlay::new(provider.clone());
     let mut receipts_map: BTreeMap<usize, TxReceipt> = BTreeMap::new();
+    // STORAGE-003: Collect new notes keyed by canonical `tx_index` so multi-wave parallel execution
+    // ALWAYS appends notes into `BlockOverlay` in strict canonical `tx_index` order!
+    let mut new_notes_by_tx: BTreeMap<usize, Vec<([u8; 32], fort_crypto::EncryptedNote)>> =
+        BTreeMap::new();
+    let mut seen_block_commitments: HashSet<[u8; 32]> = HashSet::new();
     let mut gas_by_target: BTreeMap<Address, u64> = BTreeMap::new();
     let mut total_base_fee_burned: u128 = 0;
     let mut total_priority_tips: u128 = 0;
     let mut total_contract_burned: u128 = 0;
     let mut total_custody_credit: u128 = 0;
     let mut total_custody_debit: u128 = 0;
+    let mut total_sponsor_funded: u128 = 0;
+    let mut total_sponsor_debited: u128 = 0;
 
     // Stage 3: Execute each wave concurrently against its immutable snapshot, then apply in order.
     for wave in waves {
@@ -1758,14 +1899,13 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             }
         }
 
-        let mut futs = Vec::with_capacity(wave.len());
-
-        for tx_idx in wave {
+        // Precompute per-tx stateful validation errors and exclusivity flags against `snapshot`.
+        let mut wave_prep: Vec<(usize, Option<String>, bool)> = Vec::with_capacity(wave.len());
+        let mut wave_seen_cms: HashSet<[u8; 32]> = HashSet::new();
+        for &tx_idx in &wave {
             let env = &txs[tx_idx];
             let pre = &pre_verified[tx_idx];
-            let snap = snapshot.clone();
 
-            // Check stateful nullifier / anchor_root / FIP-103 sponsor rules against current overlay.
             let mut stateful_err: Option<String> = None;
             if pre.valid {
                 if let TxKind::Shielded(s) = &env.body.kind {
@@ -1783,14 +1923,31 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                             let cur_ep = block_height / sponsor_epoch_blocks.max(1);
                             let last_ep = overlay.get_sponsor_epoch(&sp.sponsor_id)?;
                             let eff_spent = effective_sponsor_epoch_spent(&budget, last_ep, cur_ep);
-                            if sp.max_sponsored_fee > budget.max_fee_per_tx {
+                            if let Some(meta) = overlay.get_sponsor_budget_meta(&sp.sponsor_id)? {
+                                if meta.is_expired(block_timestamp_ms) {
+                                    stateful_err = Some("DAO-001: FIP-103 sponsor budget expired".to_string());
+                                } else if meta.target_contract.is_some()
+                                    && s.target_contract != meta.target_contract
+                                {
+                                    stateful_err = Some(
+                                        "DAO-001: FIP-103 sponsor budget target_contract mismatch"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            if stateful_err.is_none() && sp.max_sponsored_fee > budget.max_fee_per_tx {
                                 stateful_err = Some(format!(
                                     "FIP-103 max_sponsored_fee {} exceeds sponsor cap {}",
                                     sp.max_sponsored_fee, budget.max_fee_per_tx
                                 ));
-                            } else if sp.max_sponsored_fee > budget.remaining_budget {
+                            } else if stateful_err.is_none()
+                                && sp.max_sponsored_fee > budget.remaining_budget
+                            {
                                 stateful_err = Some("FIP-103 insufficient sponsor remaining budget".to_string());
-                            } else if eff_spent.saturating_add(sp.max_sponsored_fee) > budget.max_spend_per_epoch {
+                            } else if stateful_err.is_none()
+                                && eff_spent.saturating_add(sp.max_sponsored_fee)
+                                    > budget.max_spend_per_epoch
+                            {
                                 stateful_err = Some("FIP-103 sponsor epoch spending cap exceeded".to_string());
                             }
                         } else {
@@ -1812,6 +1969,21 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                             }
                         }
                     }
+                    // Grok MONETARY-005: Reject duplicate output_commitments (in-block AND historical!).
+                    if stateful_err.is_none() {
+                        for cm in &s.output_commitments {
+                            if seen_block_commitments.contains(cm)
+                                || !wave_seen_cms.insert(*cm)
+                                || overlay.has_note_commitment(cm)?
+                            {
+                                stateful_err = Some(
+                                    "MONETARY-005: duplicate shielded output_commitment"
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1826,25 +1998,75 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                     .unwrap_or(true),
                 TxKind::System(_) => true,
             };
-
-            futs.push(execute_single_tx(
-                tx_idx,
-                block_height,
-                block_timestamp_ms,
-                allow_fee_sponsorship,
-                sponsor_epoch_blocks,
-                fixed_resource_fees,
-                env,
-                pre,
-                stateful_err,
-                target_exclusive,
-                snap,
-                vm,
-                fee_market,
-            ));
+            wave_prep.push((tx_idx, stateful_err, target_exclusive));
         }
 
-        let mut outcomes: Vec<ExecutedTx> = join_all(futs).await;
+        // FORLICA-015: Execute wave concurrently; if ANY tx hits an internal VM / Wasmtime pooling
+        // exhaustion error, deterministically retry the entire wave sequentially (`concurrency = 1`)
+        // against the exact same `snapshot`, propagating `Err` if sequential execution also fails
+        // (NEVER committing nondeterministic `"VmError"` receipts!).
+        let futs: Vec<_> = wave_prep
+            .iter()
+            .map(|(tx_idx, stateful_err, target_exclusive)| {
+                execute_single_tx(
+                    *tx_idx,
+                    chain_id,
+                    genesis_hash,
+                    block_height,
+                    block_timestamp_ms,
+                    allow_fee_sponsorship,
+                    sponsor_epoch_blocks,
+                    fixed_resource_fees,
+                    &txs[*tx_idx],
+                    &pre_verified[*tx_idx],
+                    stateful_err.clone(),
+                    *target_exclusive,
+                    snapshot.clone(),
+                    vm,
+                    fee_market,
+                )
+            })
+            .collect();
+        let par_results: Vec<Result<ExecutedTx>> = join_all(futs).await;
+        let mut outcomes: Vec<ExecutedTx> = if par_results.iter().all(|r| r.is_ok()) {
+            par_results.into_iter().map(|r| r.unwrap()).collect()
+        } else if wave_prep.len() > 1 {
+            tracing::warn!(
+                block_height,
+                wave_len = wave_prep.len(),
+                "FORLICA-015: parallel wave encountered internal VM/pool error; retrying wave deterministically with concurrency=1"
+            );
+            let mut seq_outcomes = Vec::with_capacity(wave_prep.len());
+            for (tx_idx, stateful_err, target_exclusive) in &wave_prep {
+                let res = execute_single_tx(
+                    *tx_idx,
+                    chain_id,
+                    genesis_hash,
+                    block_height,
+                    block_timestamp_ms,
+                    allow_fee_sponsorship,
+                    sponsor_epoch_blocks,
+                    fixed_resource_fees,
+                    &txs[*tx_idx],
+                    &pre_verified[*tx_idx],
+                    stateful_err.clone(),
+                    *target_exclusive,
+                    snapshot.clone(),
+                    vm,
+                    fee_market,
+                )
+                .await?;
+                seq_outcomes.push(res);
+            }
+            seq_outcomes
+        } else {
+            let mut seq_outcomes = Vec::with_capacity(1);
+            for r in par_results {
+                seq_outcomes.push(r?);
+            }
+            seq_outcomes
+        };
+
         // Apply outcomes in strict canonical tx_index order for bit-for-bit determinism!
         outcomes.sort_by_key(|o| o.outcome.tx_index);
 
@@ -1855,6 +2077,10 @@ pub async fn execute_block_staged_with_seals_and_hashes(
                 total_custody_credit.saturating_add(executed.custody_credit);
             total_custody_debit =
                 total_custody_debit.saturating_add(executed.custody_debit);
+            total_sponsor_funded =
+                total_sponsor_funded.saturating_add(executed.sponsor_funded);
+            total_sponsor_debited =
+                total_sponsor_debited.saturating_add(executed.sponsor_debited);
             let outcome = executed.outcome;
             if let Some(target) = outcome.hotspot_target {
                 *gas_by_target.entry(target).or_insert(0) = gas_by_target
@@ -1868,11 +2094,29 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             total_priority_tips =
                 total_priority_tips.saturating_add(outcome.receipt.priority_tip);
 
-            if let Some(batch) = outcome.write_batch {
+            if let Some(mut batch) = outcome.write_batch {
+                // STORAGE-003: Defer `new_notes` until after all waves finish so notes append
+                // in strict ascending canonical `tx_index` order (NOT wave-major order!).
+                let tx_notes = std::mem::take(&mut batch.new_notes);
+                if !tx_notes.is_empty() {
+                    for (cm, _) in &tx_notes {
+                        seen_block_commitments.insert(*cm);
+                    }
+                    new_notes_by_tx.insert(outcome.tx_index, tx_notes);
+                }
                 overlay.apply_tx_batch(batch);
             }
             receipts_map.insert(outcome.tx_index, outcome.receipt);
         }
+    }
+
+    // STORAGE-003: Append all transaction notes into `BlockOverlay` in strict ascending `tx_index` order!
+    if !new_notes_by_tx.is_empty() {
+        let mut ordered_notes_batch = StateWriteBatch::default();
+        for (_tx_idx, notes) in new_notes_by_tx {
+            ordered_notes_batch.new_notes.extend(notes);
+        }
+        overlay.apply_tx_batch(ordered_notes_batch);
     }
 
     // Settle collected priority tips according to protocol version (`[A16]`):
@@ -1973,6 +2217,8 @@ pub async fn execute_block_staged_with_seals_and_hashes(
             total_contract_burned,
             total_custody_credit,
             total_custody_debit,
+            total_sponsor_funded,
+            total_sponsor_debited,
         },
         batch,
     ))
@@ -1981,6 +2227,8 @@ pub async fn execute_block_staged_with_seals_and_hashes(
 #[allow(clippy::too_many_arguments)]
 async fn execute_single_tx(
     tx_index: usize,
+    chain_id: u64,
+    genesis_hash: [u8; 32],
     block_height: u64,
     block_timestamp_ms: u64,
     allow_fee_sponsorship: bool,
@@ -1993,11 +2241,11 @@ async fn execute_single_tx(
     snapshot: StateSnapshot,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
-) -> ExecutedTx {
+) -> Result<ExecutedTx> {
     let tx_hash = env.tx_hash();
 
     if !pre.valid {
-        return SingleTxOutcome {
+        return Ok(SingleTxOutcome {
             tx_index,
             receipt: TxReceipt {
                 tx_hash,
@@ -2019,11 +2267,11 @@ async fn execute_single_tx(
             write_batch: None,
             hotspot_target: None,
         }
-        .into();
+        .into());
     }
 
     if let Some(err_msg) = stateful_err {
-        return SingleTxOutcome {
+        return Ok(SingleTxOutcome {
             tx_index,
             receipt: TxReceipt {
                 tx_hash,
@@ -2042,7 +2290,7 @@ async fn execute_single_tx(
             write_batch: None,
             hotspot_target: None,
         }
-        .into();
+        .into());
     }
 
     match &env.body.kind {
@@ -2050,6 +2298,8 @@ async fn execute_single_tx(
             execute_shielded_tx(
                 tx_index,
                 tx_hash,
+                chain_id,
+                genesis_hash,
                 block_height,
                 block_timestamp_ms,
                 allow_fee_sponsorship,
@@ -2067,7 +2317,7 @@ async fn execute_single_tx(
         }
         TxKind::Public(p) => {
             let sender = pre.public_sender.unwrap_or(Address::ZERO);
-            execute_public_tx(
+            Ok(execute_public_tx(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -2081,10 +2331,26 @@ async fn execute_single_tx(
                 vm,
                 fee_market,
             )
-            .await
-            .into()
+            .await?
+            .into())
         }
-        TxKind::System(sys) => execute_system_tx(tx_index, tx_hash, block_height, sys, snapshot).into(),
+        TxKind::System(sys) => {
+            let pubkey = match &env.witness {
+                TxWitness::PqSig { pubkey, .. } => pubkey.as_slice(),
+                _ => &[],
+            };
+            Ok(execute_system_tx(
+                tx_index,
+                tx_hash,
+                chain_id,
+                genesis_hash,
+                block_height,
+                sys,
+                pubkey,
+                snapshot,
+            )
+            .into())
+        }
     }
 }
 
@@ -2098,13 +2364,73 @@ pub const MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER: u64 = 64;
 /// Maximum `TxKind::System` transactions permitted in a single block (prevents block censorship!).
 pub const MAX_SYSTEM_TXS_PER_BLOCK: usize = 16;
 
+/// Unified canonical epoch index for block `height` (`1`-indexed: heights `1..=bpe` -> epoch `1`).
+pub fn epoch_for_block_height(height: u64, blocks_per_epoch: u64) -> u64 {
+    if height == 0 {
+        0
+    } else {
+        ((height - 1) / blocks_per_epoch.max(1)) + 1
+    }
+}
+
+/// Shared synchronized active consensus epoch (`last_settled_epoch + 1`) read identically by
+/// `scheduler.rs` (`execute_system_tx`) and `node.rs` (`stage_post_exec_subsystems`) so both
+/// fresh V13 chains and mid-chain upgraded networks agree on the exact epoch number even on
+/// epoch-boundary blocks (`MONETARY-001` / `CONSENSUS-012`).
+pub fn current_consensus_epoch(
+    provider: Arc<dyn StateProvider>,
+    chain_id: u64,
+    block_height: u64,
+    blocks_per_epoch: u64,
+) -> u64 {
+    let eng = crate::epoch::EpochEngine::new(
+        provider,
+        crate::epoch::EpochConfig {
+            chain_id,
+            blocks_per_epoch: blocks_per_epoch.max(1),
+            ..Default::default()
+        },
+    );
+    match eng.load_state() {
+        Ok(st) => st.last_settled_epoch.saturating_add(1),
+        Err(_) => epoch_for_block_height(block_height, blocks_per_epoch),
+    }
+}
+
+/// Hard cap on newly registered non-committee storage providers per epoch (`Grok NETWORK-001` Sybil guard).
+pub const MAX_NEW_PROVIDERS_PER_EPOCH: u64 = 32;
+
+#[allow(clippy::too_many_arguments)]
 fn execute_system_tx(
     tx_index: usize,
     tx_hash: [u8; 32],
+    chain_id: u64,
+    genesis_hash: [u8; 32],
     block_height: u64,
     sys: &crate::types::SystemTxBody,
+    sender_pubkey: &[u8],
     snapshot: StateSnapshot,
 ) -> SingleTxOutcome {
+    let reject = |status: String| SingleTxOutcome {
+        tx_index,
+        receipt: TxReceipt {
+            tx_hash,
+            block_height,
+            tx_index: tx_index as u32,
+            success: false,
+            status,
+            fuel_consumed: 0,
+            gas_paid: 0,
+            base_fee_burned: 0,
+            priority_tip: 0,
+            deployed_contract: None,
+            events: vec![],
+            output: Vec::new(),
+        },
+        write_batch: None,
+        hotspot_target: None,
+    };
+
     let reg = system_tx_registry_address();
     let mut seq_key = Vec::with_capacity(36);
     seq_key.extend_from_slice(b"seq:");
@@ -2115,6 +2441,24 @@ fn execute_system_tx(
     epoch_cnt_key.extend_from_slice(sys.sender.as_bytes());
     epoch_cnt_key.extend_from_slice(&sys.epoch.to_le_bytes());
 
+    let epoch_cfg = crate::epoch::EpochConfig {
+        chain_id,
+        ..Default::default()
+    };
+    let bpe = epoch_cfg.blocks_per_epoch.max(1);
+    let snap_prov_ep: Arc<dyn StateProvider> = Arc::new(SnapshotStateProvider {
+        snapshot: snapshot.clone(),
+    });
+    let current_epoch = current_consensus_epoch(snap_prov_ep, chain_id, block_height, bpe);
+    // MONETARY-001 + Grok NETWORK-001: Bind `sys.epoch` to the current chain epoch so an attacker
+    // cannot bypass `MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER` by varying arbitrary future `sys.epoch`!
+    if sys.epoch != current_epoch {
+        return reject(format!(
+            "rejected: system tx epoch {} != current chain epoch {current_epoch}",
+            sys.epoch
+        ));
+    }
+
     let prev_seq = snapshot
         .get_storage(&reg, &seq_key)
         .ok()
@@ -2122,28 +2466,10 @@ fn execute_system_tx(
         .and_then(|v| v.try_into().ok().map(u64::from_le_bytes));
     if let Some(prev) = prev_seq {
         if sys.seq <= prev {
-            return SingleTxOutcome {
-                tx_index,
-                receipt: TxReceipt {
-                    tx_hash,
-                    block_height,
-                    tx_index: tx_index as u32,
-                    success: false,
-                    status: format!(
-                        "rejected: system tx seq {} must be > previous seq {prev}",
-                        sys.seq
-                    ),
-                    fuel_consumed: 0,
-                    gas_paid: 0,
-                    base_fee_burned: 0,
-                    priority_tip: 0,
-                    deployed_contract: None,
-                    events: vec![],
-                    output: Vec::new(),
-                },
-                write_batch: None,
-                hotspot_target: None,
-            };
+            return reject(format!(
+                "rejected: system tx seq {} must be > previous seq {prev}",
+                sys.seq
+            ));
         }
     }
 
@@ -2154,30 +2480,426 @@ fn execute_system_tx(
         .and_then(|v| v.try_into().ok().map(u64::from_le_bytes))
         .unwrap_or(0);
     if epoch_cnt >= MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER {
-        return SingleTxOutcome {
-            tx_index,
-            receipt: TxReceipt {
-                tx_hash,
-                block_height,
-                tx_index: tx_index as u32,
-                success: false,
-                status: format!(
-                    "rejected: system tx epoch rate limit exceeded ({MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER})"
-                ),
-                fuel_consumed: 0,
-                gas_paid: 0,
-                base_fee_burned: 0,
-                priority_tip: 0,
-                deployed_contract: None,
-                events: vec![],
-                output: Vec::new(),
-            },
-            write_batch: None,
-            hotspot_target: None,
-        };
+        return reject(format!(
+            "rejected: system tx epoch rate limit exceeded ({MAX_SYSTEM_TXS_PER_EPOCH_PER_SENDER})"
+        ));
     }
 
-    let mut batch = StateWriteBatch::default();
+    // MONETARY-001: Route EVERY `SystemTxAction` variant to its real staged consensus handler
+    // backed by `SnapshotStateProvider` (ZERO no-op stubs!), enforcing provider/committee authorization
+    // on all maintenance actions (`Grok NETWORK-001`, `CONSENSUS-006`).
+    let snap_provider: Arc<dyn StateProvider> = Arc::new(SnapshotStateProvider { snapshot });
+    let epoch_eng = crate::epoch::EpochEngine::new(snap_provider.clone(), epoch_cfg);
+    let beacon_eng = crate::beacon::BeaconEngine::new(snap_provider.clone(), genesis_hash);
+    let porep_eng =
+        crate::porep::Fip106AdmissionEngine::new_for_network(snap_provider.clone(), chain_id, genesis_hash);
+    let archive_svc = crate::archive_service::ArchiveService::new(snap_provider.clone());
+    let por_eng = crate::por::PorAuditEngine::new(snap_provider.clone());
+    let prover_eng = crate::prover_network::ProverNetworkEngine::new(snap_provider.clone());
+
+    let epoch_state = epoch_eng.load_state().unwrap_or_default();
+    let active_committee_addrs: Vec<Address> = snap_provider
+        .get_chain_meta_ext()
+        .ok()
+        .and_then(|m| m.active_committee)
+        .map(|c| c.seats.into_iter().map(|s| s.validator).collect())
+        .unwrap_or_default();
+    let beacon_committee: Vec<Address> = if !active_committee_addrs.is_empty() {
+        active_committee_addrs.clone()
+    } else {
+        // `CONSENSUS-006`: In Epoch-0 fallback before `meta_ext.active_committee` is first persisted,
+        // restrict beacon participation to non-equivocated providers with active sealed sectors
+        // whenever any sealed sectors exist (preventing free 0-sector Epoch-0 registrants from biasing).
+        let sealed_counts = epoch_state.active_sector_counts_by_provider();
+        let sealed_providers: Vec<Address> = epoch_state
+            .providers
+            .values()
+            .filter(|p| !p.equivocated && sealed_counts.get(&p.provider_id).copied().unwrap_or(0) > 0)
+            .map(|p| p.address)
+            .collect();
+        if !sealed_providers.is_empty() {
+            sealed_providers
+        } else {
+            epoch_state
+                .providers
+                .values()
+                .filter(|p| !p.equivocated)
+                .map(|p| p.address)
+                .collect()
+        }
+    };
+
+    let sender_registered = epoch_state
+        .providers
+        .values()
+        .any(|p| p.address == sys.sender && !p.equivocated);
+    let sender_in_committee = active_committee_addrs.contains(&sys.sender);
+    let derived_sender_pid = crate::porep::derive_provider_id(sender_pubkey);
+
+    let is_self_auth_action = matches!(
+        sys.action,
+        crate::types::SystemTxAction::RegisterValidator { .. }
+            | crate::types::SystemTxAction::RegisterProverPayoutAddress { .. }
+            | crate::types::SystemTxAction::ClaimProverEscrow { .. }
+    );
+    if !is_self_auth_action && !sender_registered && !sender_in_committee {
+        return reject(format!(
+            "rejected (NETWORK-001/MONETARY-001): sender {} is not a registered non-equivocated validator/provider",
+            sys.sender.to_bech32m()
+        ));
+    }
+
+    let action_result: Result<StateWriteBatch> = (|| -> Result<StateWriteBatch> {
+        use crate::types::SystemTxAction;
+        match &sys.action {
+            SystemTxAction::RegisterValidator {
+                operator_id,
+                reward_payment_address,
+            } => {
+                anyhow::ensure!(
+                    *operator_id != [0u8; 32],
+                    "RegisterValidator operator_id must be non-zero"
+                );
+                anyhow::ensure!(
+                    !reward_payment_address.is_empty(),
+                    "RegisterValidator requires non-empty shielded reward_payment_address"
+                );
+                let valid_addr = std::str::from_utf8(reward_payment_address)
+                    .ok()
+                    .and_then(|s| fort_crypto::ShieldedPaymentAddress::from_shielded_str(s).ok())
+                    .or_else(|| {
+                        serde_json::from_slice::<fort_crypto::ShieldedPaymentAddress>(
+                            reward_payment_address,
+                        )
+                        .ok()
+                    });
+                anyhow::ensure!(
+                    valid_addr.is_some(),
+                    "RegisterValidator reward_payment_address must be a valid forts2: or ShieldedPaymentAddress"
+                );
+                // `Grok NETWORK-001`: Enforce strict per-epoch cap on new unregistered provider registrations
+                // to stop 0-FORT Sybil provider table bloat!
+                let mut reg_cnt_key = Vec::with_capacity(16);
+                reg_cnt_key.extend_from_slice(b"reg_cnt:");
+                reg_cnt_key.extend_from_slice(&current_epoch.to_le_bytes());
+                let prev_reg_cnt = snap_provider
+                    .get_storage(&reg, &reg_cnt_key)?
+                    .and_then(|v| v.try_into().ok().map(u64::from_le_bytes))
+                    .unwrap_or(0);
+                if !sender_registered && !sender_in_committee {
+                    anyhow::ensure!(
+                        prev_reg_cnt < MAX_NEW_PROVIDERS_PER_EPOCH,
+                        "NETWORK-001: per-epoch new RegisterValidator limit ({MAX_NEW_PROVIDERS_PER_EPOCH}) reached"
+                    );
+                }
+                let (_pid, mut b) = epoch_eng.stage_register_provider(
+                    sys.sender,
+                    *operator_id,
+                    sender_pubkey.to_vec(),
+                    reward_payment_address.clone(),
+                )?;
+                if !sender_registered && !sender_in_committee {
+                    b.storage.insert(
+                        (reg, reg_cnt_key),
+                        Some(prev_reg_cnt.saturating_add(1).to_le_bytes().to_vec()),
+                    );
+                }
+                Ok(b)
+            }
+            SystemTxAction::PreCommitSector {
+                record,
+                claimed_pc_id,
+                proof_bytes,
+                porep_signature,
+                ..
+            } => {
+                anyhow::ensure!(
+                    record.provider_pubkey.as_slice() == sender_pubkey,
+                    "PreCommitSector provider_pubkey does not match system tx sender"
+                );
+                let batch_proof: fort_crypto::KoalaSdrBatchProof =
+                    postcard::from_bytes(proof_bytes).map_err(|e| {
+                        anyhow::anyhow!("STORAGE-001: PreCommitSector requires FTSEAL03 KoalaSdrBatchProof postcard payload: {e}")
+                    })?;
+                let beacon_summary = beacon_eng.load_summary()?;
+                anyhow::ensure!(
+                    !beacon_summary.latest_stalled && beacon_summary.latest_beacon != [0u8; 32],
+                    "STORAGE-007: PreCommitSector requires a finalized non-stalled chain beacon"
+                );
+                let meta_now = snap_provider.get_chain_meta().unwrap_or_default();
+                anyhow::ensure!(
+                    record.reg_anchor != [0u8; 32]
+                        && (meta_now.last_block_hash == [0u8; 32]
+                            || record.reg_anchor == meta_now.last_block_hash
+                            || snap_provider.is_known_note_root(&record.reg_anchor).unwrap_or(false)),
+                    "STORAGE-007: PreCommitSector reg_anchor does not bind to a known chain state anchor"
+                );
+                let (_entry, b) = porep_eng.stage_precommit_koala_sdr(
+                    record,
+                    *claimed_pc_id,
+                    &batch_proof,
+                    proof_bytes,
+                    porep_signature,
+                    Some((block_height, current_epoch, beacon_summary.latest_beacon)),
+                )?;
+                Ok(b)
+            }
+            SystemTxAction::ProveCommitSector {
+                pc_id,
+                beacon_1,
+                proof_bytes,
+                porep_signature,
+                ..
+            } => {
+                let batch_proof: fort_crypto::KoalaSdrBatchProof =
+                    postcard::from_bytes(proof_bytes).map_err(|e| {
+                        anyhow::anyhow!("STORAGE-001: ProveCommitSector requires FTSEAL03 KoalaSdrBatchProof postcard payload: {e}")
+                    })?;
+                let beacon_summary = beacon_eng.load_summary()?;
+                anyhow::ensure!(
+                    *beacon_1 == beacon_summary.latest_beacon && !beacon_summary.latest_stalled,
+                    "ProveCommitSector beacon_1 does not match finalized chain randomness beacon"
+                );
+                let (entry, mut b) = porep_eng.stage_prove_commit_koala_sdr(
+                    *pc_id,
+                    block_height,
+                    *beacon_1,
+                    &batch_proof,
+                    proof_bytes,
+                    porep_signature,
+                )?;
+                let (_sec, ep_b) = epoch_eng.stage_activate_sector(
+                    entry.pc_id,
+                    entry.provider_id,
+                    entry.record.comm_r,
+                    entry.record.kind,
+                    current_epoch,
+                )?;
+                b.storage.extend(ep_b.storage);
+                Ok(b)
+            }
+            SystemTxAction::SubmitPoSt {
+                pc_id,
+                epoch,
+                cohort,
+                response_bytes,
+            } => {
+                let brec = beacon_eng.load_epoch(*epoch)?;
+                anyhow::ensure!(
+                    brec.status == crate::beacon::BeaconStatus::Finalized,
+                    "MONETARY-003: SubmitPoSt epoch {epoch} beacon is {:?}, must be Finalized",
+                    brec.status
+                );
+                let seed =
+                    crate::epoch::derive_post_challenge_seed(&brec.beacon_value, *epoch, *cohort, pc_id);
+                let idxs = crate::post_pipeline::derive_fip107_region_indices(&seed, 0x7F_FFFF)
+                    .ok_or_else(|| anyhow::anyhow!("FIP-107 region index derivation failed"))?;
+                epoch_eng.stage_submit_post_verified(
+                    *pc_id,
+                    *epoch,
+                    *cohort,
+                    response_bytes,
+                    &idxs,
+                    Some(genesis_hash),
+                    Some(brec.beacon_value),
+                )
+            }
+            SystemTxAction::DeclareRecovery { pc_id, .. } => {
+                epoch_eng.stage_declare_recovery(*pc_id, sys.sender)
+            }
+            SystemTxAction::SubmitRetrievalAudit { receipt_bytes } => {
+                let (receipt, chunk_resp): (
+                    crate::por::RetrievalAuditReceipt,
+                    Option<crate::por::PorChunkResponse>,
+                ) = postcard::from_bytes(receipt_bytes)
+                    .or_else(|_| serde_json::from_slice(receipt_bytes))
+                    .map_err(|e| anyhow::anyhow!("invalid SubmitRetrievalAudit payload: {e}"))?;
+                anyhow::ensure!(
+                    receipt.challenge.epoch == current_epoch,
+                    "MONETARY-007: SubmitRetrievalAudit challenge epoch {} != active epoch {}",
+                    receipt.challenge.epoch,
+                    current_epoch
+                );
+                // `MONETARY-007`: Enforce challenge response timeout window on Failed receipts!
+                let epoch_start_h = receipt
+                    .challenge
+                    .epoch
+                    .saturating_sub(1)
+                    .saturating_mul(bpe)
+                    .saturating_add(1);
+                let (_strikes, b) = por_eng.stage_submit_receipt_at_height(
+                    &receipt,
+                    chunk_resp.as_ref(),
+                    &archive_svc,
+                    &epoch_eng,
+                    Some((block_height, epoch_start_h, 10)),
+                )?;
+                Ok(b)
+            }
+            SystemTxAction::SubmitArchiveAppeal {
+                segment_id,
+                shard_index,
+                challenger,
+                reason,
+            } => {
+                anyhow::ensure!(
+                    *challenger == sys.sender,
+                    "SubmitArchiveAppeal challenger must match system tx sender"
+                );
+                let (_appeal, b) =
+                    por_eng.stage_submit_appeal(*segment_id, *shard_index, *challenger, reason.clone())?;
+                Ok(b)
+            }
+            SystemTxAction::RegisterArchiveSegment {
+                segment_id,
+                start_height,
+                end_height,
+                manifest_hash,
+                shard_roots,
+                compressed_len,
+                shard_len,
+                chunks_per_shard,
+                segment_root,
+            } => {
+                // `STORAGE-006`: Gate archive segment registration strictly to active committee
+                // members (or registered validators when committee is empty) AND reject empty/zero metadata!
+                if !active_committee_addrs.is_empty() {
+                    anyhow::ensure!(
+                        sender_in_committee,
+                        "STORAGE-006: RegisterArchiveSegment restricted to active BFT committee"
+                    );
+                }
+                anyhow::ensure!(
+                    *start_height > 0 && *start_height <= *end_height && *end_height < block_height,
+                    "RegisterArchiveSegment height range invalid"
+                );
+                anyhow::ensure!(
+                    *manifest_hash != [0u8; 32] && *segment_root != [0u8; 32],
+                    "STORAGE-006: RegisterArchiveSegment requires non-zero manifest_hash and segment_root"
+                );
+                anyhow::ensure!(
+                    *compressed_len > 0 && *shard_len > 0 && *chunks_per_shard > 0,
+                    "STORAGE-006: RegisterArchiveSegment requires non-zero compressed_len/shard_len/chunks_per_shard"
+                );
+                anyhow::ensure!(
+                    shard_roots.iter().all(|r| *r != [0u8; 32]),
+                    "STORAGE-006: RegisterArchiveSegment requires all 10 shard_roots to be non-zero"
+                );
+                let chunk_size = crate::archive_service::DEFAULT_ARCHIVE_CHUNK_BYTES as u32;
+                let expected_chunks = (*shard_len).div_ceil(u64::from(chunk_size));
+                anyhow::ensure!(
+                    u64::from(*chunks_per_shard) == expected_chunks,
+                    "STORAGE-006: RegisterArchiveSegment chunks_per_shard {} != expected {expected_chunks}",
+                    chunks_per_shard
+                );
+                let expected_id = crate::archive_service::compute_segment_id(
+                    chain_id,
+                    *start_height,
+                    *end_height,
+                    manifest_hash,
+                );
+                anyhow::ensure!(
+                    expected_id == *segment_id,
+                    "RegisterArchiveSegment segment_id mismatch"
+                );
+                let rec = crate::archive_service::ArchiveSegmentRecord {
+                    segment_id: *segment_id,
+                    chain_id,
+                    start_height: *start_height,
+                    end_height: *end_height,
+                    compressed_len: *compressed_len,
+                    shard_len: *shard_len,
+                    chunk_size,
+                    chunks_per_shard: *chunks_per_shard,
+                    manifest_hash: *manifest_hash,
+                    shard_roots: *shard_roots,
+                    confirmed_shards: BTreeMap::new(),
+                    por_verified_shards: BTreeSet::new(),
+                    pruned_local: false,
+                    segment_root: *segment_root,
+                };
+                let (_st, b) = archive_svc.stage_register_segment(rec)?;
+                Ok(b)
+            }
+            SystemTxAction::ConfirmShardRepair {
+                segment_id,
+                shard_index,
+                provider_id,
+                shard_root,
+            } => {
+                anyhow::ensure!(
+                    derived_sender_pid == *provider_id,
+                    "ConfirmShardRepair provider_id must match system tx sender pubkey"
+                );
+                let (_seg, b) = archive_svc.stage_confirm_shard_placement_verified(
+                    segment_id,
+                    *shard_index,
+                    provider_id,
+                    shard_root,
+                    &epoch_eng,
+                    &porep_eng,
+                )?;
+                Ok(b)
+            }
+            SystemTxAction::BeaconCommit { epoch, commitment } => {
+                // `CONSENSUS-006`: Always pass active committee / registered providers (NEVER `None`!).
+                anyhow::ensure!(
+                    !beacon_committee.is_empty(),
+                    "CONSENSUS-006: BeaconCommit requires a non-empty committee/provider set"
+                );
+                let wcfg = crate::beacon::BeaconWindowConfig::default();
+                let (_rec, b) = beacon_eng.stage_submit_commit_with_policy(
+                    *epoch,
+                    sys.sender,
+                    *commitment,
+                    Some(block_height),
+                    Some(wcfg),
+                    Some(&beacon_committee),
+                )?;
+                Ok(b)
+            }
+            SystemTxAction::BeaconReveal { epoch, secret } => {
+                anyhow::ensure!(
+                    !beacon_committee.is_empty(),
+                    "CONSENSUS-006: BeaconReveal requires a non-empty committee/provider set"
+                );
+                let wcfg = crate::beacon::BeaconWindowConfig::default();
+                let (_rec, b) = beacon_eng.stage_submit_reveal_with_policy(
+                    *epoch,
+                    sys.sender,
+                    sender_pubkey,
+                    *secret,
+                    Some(block_height),
+                    Some(wcfg),
+                    Some(&beacon_committee),
+                )?;
+                Ok(b)
+            }
+            SystemTxAction::RegisterProverPayoutAddress {
+                prover_payout,
+                forts2_address,
+            } => {
+                anyhow::ensure!(
+                    *prover_payout == derived_sender_pid || *prover_payout == sys.sender.0,
+                    "MONETARY-004: RegisterProverPayoutAddress must be signed by the prover owning prover_payout"
+                );
+                prover_eng.stage_register_prover_payout_address(*prover_payout, forts2_address)
+            }
+            SystemTxAction::ClaimProverEscrow { prover_payout } => {
+                anyhow::ensure!(
+                    *prover_payout == derived_sender_pid || *prover_payout == sys.sender.0,
+                    "MONETARY-004: ClaimProverEscrow must be signed by the prover owning prover_payout"
+                );
+                let (_amt, b) = prover_eng.stage_claim_prover_escrow(*prover_payout, block_height)?;
+                Ok(b)
+            }
+        }
+    })();
+
+    let mut batch = match action_result {
+        Ok(b) => b,
+        Err(e) => return reject(format!("rejected: {e}")),
+    };
     batch
         .storage
         .insert((reg, seq_key), Some(sys.seq.to_le_bytes().to_vec()));
@@ -2239,6 +2961,8 @@ fn rejected_underfunded_shielded(
 async fn execute_shielded_tx(
     tx_index: usize,
     tx_hash: [u8; 32],
+    chain_id: u64,
+    genesis_hash: [u8; 32],
     block_height: u64,
     block_timestamp_ms: u64,
     allow_fee_sponsorship: bool,
@@ -2251,23 +2975,25 @@ async fn execute_shielded_tx(
     snapshot: StateSnapshot,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
-) -> ExecutedTx {
+) -> Result<ExecutedTx> {
     let target = s.target_contract;
     let base_fee = fee_market.base_fee_for(target);
+    let hotspot_bps = fee_market.hotspot_multiplier_bps(target);
 
     // Case 1: Pure shielded FORT transfer (no contract call, no deploy) — skips Wasm VM!
     if target.is_none() && s.deploy_salt.is_none() {
         let fuel = SHIELDED_TRANSFER_FLAT_GAS.saturating_add(pq_fuel);
-        let min_fee_needed = match required_shielded_base_fee(
+        let min_fee_needed = match required_shielded_base_fee_with_hotspot(
             fixed_resource_fees,
             base_fee,
+            hotspot_bps,
             env.body.gas_limit,
             pq_fuel,
             s,
         ) {
             Ok(v) => v,
             Err(_) => {
-                return rejected_underfunded_shielded(
+                return Ok(rejected_underfunded_shielded(
                     tx_index,
                     tx_hash,
                     block_height,
@@ -2275,11 +3001,11 @@ async fn execute_shielded_tx(
                     s.fee,
                     u128::MAX,
                 )
-                .into();
+                .into());
             }
         };
         if s.fee < min_fee_needed {
-            return rejected_underfunded_shielded(
+            return Ok(rejected_underfunded_shielded(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -2287,27 +3013,30 @@ async fn execute_shielded_tx(
                 s.fee,
                 min_fee_needed,
             )
-            .into();
+            .into());
         }
         if fuel > env.body.gas_limit {
-            let burned_override = if fixed_resource_fees {
-                Some(min_fee_needed)
-            } else {
-                None
-            };
-            return failed_shielded_with_burn(
+            // `MONETARY-013`: Do NOT settle output notes on failed `OutOfFuel` shielded transfers!
+            return Ok(SingleTxOutcome {
                 tx_index,
-                tx_hash,
-                block_height,
-                "OutOfFuel (below flat shielded transfer gas)",
-                env.body.gas_limit,
-                s.fee,
-                base_fee,
-                burned_override,
-                s,
-                target,
-            )
-            .into();
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: false,
+                    status: "OutOfFuel (below flat shielded transfer gas)".into(),
+                    fuel_consumed: env.body.gas_limit,
+                    gas_paid: 0,
+                    base_fee_burned: 0,
+                    priority_tip: 0,
+                    deployed_contract: None,
+                    events: vec![],
+                    output: Vec::new(),
+                },
+                write_batch: None,
+                hotspot_target: target,
+            }
+            .into());
         }
 
         let burned = min_fee_needed.min(s.fee);
@@ -2322,7 +3051,7 @@ async fn execute_shielded_tx(
             batch.new_notes.push((*cm, enc.clone()));
         }
 
-        return SingleTxOutcome {
+        return Ok(SingleTxOutcome {
             tx_index,
             receipt: TxReceipt {
                 tx_hash,
@@ -2341,7 +3070,7 @@ async fn execute_shielded_tx(
             write_batch: Some(batch),
             hotspot_target: None,
         }
-        .into();
+        .into());
     }
 
     // Case 2: Anonymous contract deployment (`deploy_salt.is_some()`, zero deployer address exposed!)
@@ -2350,16 +3079,17 @@ async fn execute_shielded_tx(
             .saturating_add(pq_fuel)
             .saturating_add((s.payload.len() as u64).saturating_mul(20));
         // Enforce upfront shielded base-fee coverage BEFORE compiling bytecode (`[C-04]`).
-        let min_fee_needed = match required_shielded_base_fee(
+        let min_fee_needed = match required_shielded_base_fee_with_hotspot(
             fixed_resource_fees,
             base_fee,
+            hotspot_bps,
             env.body.gas_limit,
             pq_fuel,
             s,
         ) {
             Ok(v) => v,
             Err(_) => {
-                return rejected_underfunded_shielded(
+                return Ok(rejected_underfunded_shielded(
                     tx_index,
                     tx_hash,
                     block_height,
@@ -2367,11 +3097,11 @@ async fn execute_shielded_tx(
                     s.fee,
                     u128::MAX,
                 )
-                .into();
+                .into());
             }
         };
         if s.fee < min_fee_needed {
-            return rejected_underfunded_shielded(
+            return Ok(rejected_underfunded_shielded(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -2379,7 +3109,7 @@ async fn execute_shielded_tx(
                 s.fee,
                 min_fee_needed,
             )
-            .into();
+            .into());
         }
         let burned_override = if fixed_resource_fees {
             Some(min_fee_needed)
@@ -2387,19 +3117,27 @@ async fn execute_shielded_tx(
             None
         };
         if fuel > env.body.gas_limit {
-            return failed_shielded_with_burn(
+            // `MONETARY-013`: Do NOT settle output notes on failed `OutOfFuel` shielded deploy!
+            return Ok(SingleTxOutcome {
                 tx_index,
-                tx_hash,
-                block_height,
-                "OutOfFuel (deploy)",
-                env.body.gas_limit,
-                s.fee,
-                base_fee,
-                burned_override,
-                s,
-                None,
-            )
-            .into();
+                receipt: TxReceipt {
+                    tx_hash,
+                    block_height,
+                    tx_index: tx_index as u32,
+                    success: false,
+                    status: "OutOfFuel (deploy)".into(),
+                    fuel_consumed: env.body.gas_limit,
+                    gas_paid: 0,
+                    base_fee_burned: 0,
+                    priority_tip: 0,
+                    deployed_contract: None,
+                    events: vec![],
+                    output: Vec::new(),
+                },
+                write_batch: None,
+                hotspot_target: None,
+            }
+            .into());
         }
         // Protocol V12: Support `FORTCLN1` (copy code from existing contract address) and
         // `FORTDEP1` (creator-only `init` lock) envelopes, plus deploy-address collision protection.
@@ -2511,7 +3249,7 @@ async fn execute_shielded_tx(
                         .insert((sys_addr, sys_key), Some(creator_tag.to_vec()));
                 }
 
-                return SingleTxOutcome {
+                return Ok(SingleTxOutcome {
                     tx_index,
                     receipt: TxReceipt {
                         tx_hash,
@@ -2530,10 +3268,10 @@ async fn execute_shielded_tx(
                     write_batch: Some(batch),
                     hotspot_target: Some(contract_addr),
                 }
-                .into();
+                .into());
             }
             Err(e) => {
-                return failed_shielded_with_burn(
+                return Ok(failed_shielded_with_burn(
                     tx_index,
                     tx_hash,
                     block_height,
@@ -2545,7 +3283,7 @@ async fn execute_shielded_tx(
                     s,
                     None,
                 )
-                .into();
+                .into());
             }
         }
     }
@@ -2553,16 +3291,17 @@ async fn execute_shielded_tx(
     // Case 3: Anonymous smart-contract invocation (ZERO caller address exposed!)
     let contract_addr = target.expect("target checked above");
     // Enforce upfront base-fee coverage (from user `s.fee` OR FIP-103 sponsor ceiling) BEFORE entering Wasmtime (`[C-04]`, `[A15]`).
-    let min_fee_needed = match required_shielded_base_fee(
+    let min_fee_needed = match required_shielded_base_fee_with_hotspot(
         fixed_resource_fees,
         base_fee,
+        hotspot_bps,
         env.body.gas_limit,
         pq_fuel,
         s,
     ) {
         Ok(v) => v,
         Err(_) => {
-            return rejected_underfunded_shielded(
+            return Ok(rejected_underfunded_shielded(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -2570,13 +3309,59 @@ async fn execute_shielded_tx(
                 s.fee,
                 u128::MAX,
             )
-            .into();
+            .into());
         }
     };
     let sponsor_ctx = if let Some(ref sp) = s.fee_sponsor {
         let Some(budget) = snapshot.get_sponsor_budget(&sp.sponsor_id).ok().flatten() else {
-            return rejected_underfunded_shielded(tx_index, tx_hash, block_height, pq_fuel, 0, min_fee_needed).into();
+            return Ok(rejected_underfunded_shielded(tx_index, tx_hash, block_height, pq_fuel, 0, min_fee_needed).into());
         };
+        if let Some(meta) = snapshot.get_sponsor_budget_meta(&sp.sponsor_id).ok().flatten() {
+            if meta.is_expired(block_timestamp_ms) {
+                return Ok(SingleTxOutcome {
+                    tx_index,
+                    receipt: TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_index as u32,
+                        success: false,
+                        status: "DAO-001: FIP-103 sponsor budget expired".into(),
+                        fuel_consumed: pq_fuel,
+                        gas_paid: 0,
+                        base_fee_burned: 0,
+                        priority_tip: 0,
+                        deployed_contract: None,
+                        events: vec![],
+                        output: Vec::new(),
+                    },
+                    write_batch: None,
+                    hotspot_target: Some(contract_addr),
+                }
+                .into());
+            }
+            if meta.target_contract.is_some() && s.target_contract != meta.target_contract {
+                return Ok(SingleTxOutcome {
+                    tx_index,
+                    receipt: TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_index as u32,
+                        success: false,
+                        status: "DAO-001: FIP-103 sponsor budget target_contract mismatch".into(),
+                        fuel_consumed: pq_fuel,
+                        gas_paid: 0,
+                        base_fee_burned: 0,
+                        priority_tip: 0,
+                        deployed_contract: None,
+                        events: vec![],
+                        output: Vec::new(),
+                    },
+                    write_batch: None,
+                    hotspot_target: Some(contract_addr),
+                }
+                .into());
+            }
+        }
         let cur_ep = block_height / sponsor_epoch_blocks.max(1);
         let last_ep = snapshot.get_sponsor_epoch(&sp.sponsor_id).unwrap_or(0);
         let eff_spent = effective_sponsor_epoch_spent(&budget, last_ep, cur_ep);
@@ -2585,7 +3370,7 @@ async fn execute_shielded_tx(
             || budget.remaining_budget < min_fee_needed
             || eff_spent.saturating_add(min_fee_needed) > budget.max_spend_per_epoch
         {
-            return rejected_underfunded_shielded(
+            return Ok(rejected_underfunded_shielded(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -2595,12 +3380,12 @@ async fn execute_shielded_tx(
                     .min(budget.remaining_budget),
                 min_fee_needed,
             )
-            .into();
+            .into());
         }
         Some((sp.clone(), budget, cur_ep, eff_spent))
     } else {
         if s.fee < min_fee_needed {
-            return rejected_underfunded_shielded(
+            return Ok(rejected_underfunded_shielded(
                 tx_index,
                 tx_hash,
                 block_height,
@@ -2608,18 +3393,37 @@ async fn execute_shielded_tx(
                 s.fee,
                 min_fee_needed,
             )
-            .into();
+            .into());
         }
         None
     };
 
-    let failed_sponsored_or_shielded = |status: String, fuel: u64| {
-        if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
-            let computed_base = if fixed_resource_fees {
-                min_fee_needed
+    let compute_sponsor_actual_fee = |fuel: u64| -> u128 {
+        if fixed_resource_fees {
+            // MONETARY-013: Debit FIP-103 sponsors based on actual `fuel` consumed (scaled by hotspot_bps),
+            // never charging unused `gas_limit` headroom!
+            let actual_op_fee = crate::economics::fixed_base_fee(
+                crate::economics::Operation::ContractCall {
+                    fuel_limit: fuel.clamp(1, env.body.gas_limit),
+                },
+            )
+            .unwrap_or(min_fee_needed);
+            let mult = hotspot_bps.max(10_000);
+            let scaled = if mult == 10_000 {
+                actual_op_fee
             } else {
-                base_fee.saturating_mul(fuel as u128)
+                actual_op_fee.saturating_mul(mult).div_ceil(10_000)
             };
+            scaled.min(min_fee_needed)
+        } else {
+            base_fee.saturating_mul(fuel as u128)
+        }
+    };
+
+    let failed_sponsored_or_shielded = |status: String, fuel: u64| -> ExecutedTx {
+        let is_oof = status.starts_with("OutOfFuel");
+        if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
+            let computed_base = compute_sponsor_actual_fee(fuel);
             let actual_fee = computed_base
                 .min(sp.max_sponsored_fee)
                 .min(budget.max_fee_per_tx)
@@ -2632,38 +3436,39 @@ async fn execute_shielded_tx(
             fee_only_batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
             fee_only_batch.sponsor_epoch_updates.insert(sp.sponsor_id, cur_ep);
             fee_only_batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
-            // [FIP115-AUDIT-H01] / [CRIT-2]: Never consume caller's shielded nullifiers/notes on
-            // revert when `disclosed_value > 0` OR `has_mode_b_deposit` so attached FORT is NEVER trapped!
-            if s.disclosed_value.unwrap_or(0) == 0 && !s.has_mode_b_deposit {
+            if !is_oof && s.disclosed_value.unwrap_or(0) == 0 && !s.has_mode_b_deposit {
                 fee_only_batch.nullifiers.extend(s.nullifiers.iter().copied());
                 for (cm, enc) in s.output_commitments.iter().zip(s.encrypted_notes.iter()) {
                     fee_only_batch.new_notes.push((*cm, enc.clone()));
                 }
             }
-            SingleTxOutcome {
-                tx_index,
-                receipt: TxReceipt {
-                    tx_hash,
-                    block_height,
-                    tx_index: tx_index as u32,
-                    success: false,
-                    status,
-                    fuel_consumed: fuel,
-                    gas_paid: actual_fee,
-                    base_fee_burned: actual_fee,
-                    priority_tip: 0,
-                    deployed_contract: None,
-                    events: vec![],
-                    output: Vec::new(),
+            ExecutedTx {
+                outcome: SingleTxOutcome {
+                    tx_index,
+                    receipt: TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_index as u32,
+                        success: false,
+                        status,
+                        fuel_consumed: fuel,
+                        gas_paid: actual_fee,
+                        base_fee_burned: actual_fee,
+                        priority_tip: 0,
+                        deployed_contract: None,
+                        events: vec![],
+                        output: Vec::new(),
+                    },
+                    write_batch: Some(fee_only_batch),
+                    hotspot_target: Some(contract_addr),
                 },
-                write_batch: Some(fee_only_batch),
-                hotspot_target: Some(contract_addr),
+                contract_burned: 0,
+                custody_credit: 0,
+                custody_debit: 0,
+                sponsor_funded: 0,
+                sponsor_debited: actual_fee,
             }
-        } else if s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit {
-            // [FIP115-AUDIT-H01] FIP-115 §2.1 No-Trapped-Funds & FIP-104 conservation:
-            // When an unsponsored shielded call carrying positive `attached_value > 0` fails or
-            // reverts without accepting custody, roll back ALL state writes & caller nullifiers
-            // atomically so attached FORT stays in the caller's unspent notes.
+        } else if is_oof || s.disclosed_value.unwrap_or(0) > 0 || s.has_mode_b_deposit {
             SingleTxOutcome {
                 tx_index,
                 receipt: TxReceipt {
@@ -2683,6 +3488,7 @@ async fn execute_shielded_tx(
                 write_batch: None,
                 hotspot_target: Some(contract_addr),
             }
+            .into()
         } else {
             let burned_override = if fixed_resource_fees {
                 Some(min_fee_needed)
@@ -2701,67 +3507,337 @@ async fn execute_shielded_tx(
                 s,
                 Some(contract_addr),
             )
+            .into()
         }
     };
 
-    // Case 3a: Native Layer 1 `FIP-103` Sponsor Registry Precompile (`FORT103F`)
-    // Deposits STARK-proven shielded FORT (`disclosed_value > 0`) into a non-extractable on-chain
-    // `SponsorBudget` with strict 1-for-1 `FIP-104` supply conservation.
+    // Case 3a: Native Layer 1 `FIP-103` Sponsor Registry Precompile (`FORT103F` / `FORT103R`, `MONETARY-008`)
     if fort_state::is_fip103_sponsor_registry(&contract_addr) {
         if !allow_fee_sponsorship {
-            return failed_sponsored_or_shielded("Fip103SponsorRegistryInactive".into(), pq_fuel).into();
+            return Ok(failed_sponsored_or_shielded("Fip103SponsorRegistryInactive".into(), pq_fuel));
         }
         if s.fee_sponsor.is_some() {
-            return failed_sponsored_or_shielded("SponsorFundCannotBeSponsored".into(), pq_fuel).into();
+            return Ok(failed_sponsored_or_shielded("SponsorFundCannotBeSponsored".into(), pq_fuel));
         }
-        let deposit = s.disclosed_value.unwrap_or(0);
-        if deposit == 0 || s.has_mode_b_deposit {
-            return failed_sponsored_or_shielded("SponsorFundRequiresDisclosedValue".into(), pq_fuel).into();
-        }
-        let parsed = match fort_state::parse_fip103_sponsor_fund_payload(&s.payload) {
-            Ok(p) => p,
-            Err(e) => {
-                return failed_sponsored_or_shielded(format!("InvalidSponsorFundPayload: {e}"), pq_fuel).into();
-            }
-        };
         let total_fuel = pq_fuel.saturating_add(50_000);
         if total_fuel > env.body.gas_limit {
-            return failed_sponsored_or_shielded("OutOfFuel".into(), env.body.gas_limit).into();
+            return Ok(failed_sponsored_or_shielded("OutOfFuel".into(), env.body.gas_limit));
         }
+        // Handle `FORT103R` unspent sponsor budget reclamation back to target contract custody (`DAO-001`, `MONETARY-008`).
+        if s.payload.starts_with(fort_state::FIP103_SPONSOR_RECLAIM_MAGIC) {
+            if s.disclosed_value.unwrap_or(0) != 0 || s.has_mode_b_deposit {
+                return Ok(failed_sponsored_or_shielded(
+                    "MONETARY-008: FORT103R reclaim must not attach value".into(),
+                    total_fuel,
+                ));
+            }
+            let reclaim = match fort_state::parse_fip103_sponsor_reclaim_payload(&s.payload) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Ok(failed_sponsored_or_shielded(
+                        format!("InvalidSponsorReclaimPayload: {e}"),
+                        pq_fuel,
+                    ));
+                }
+            };
+            let existing_meta = match snapshot.get_sponsor_budget_meta(&reclaim.sponsor_id) {
+                Ok(m) => m,
+                Err(e) => return Ok(failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel)),
+            };
+            // `DAO-001` / `MONETARY-008`: Contract-funded sponsor budgets MUST reclaim exclusively
+            // via the originating `funder_contract` (`FORT103R` host bridge), never via top-level EOA!
+            if existing_meta
+                .as_ref()
+                .is_some_and(|m| m.funder_contract.is_some())
+            {
+                return Ok(failed_sponsored_or_shielded(
+                    "DAO-001: contract-funded sponsor budget must reclaim via originating funder_contract".into(),
+                    total_fuel,
+                ));
+            }
+            let existing_admin = match snapshot.get_storage(&contract_addr, &reclaim.sponsor_id) {
+                Ok(a) => a,
+                Err(e) => return Ok(failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel)),
+            };
+            let admin_ok = existing_admin.as_deref() == Some(s.caller_tag.as_slice())
+                || existing_meta
+                    .as_ref()
+                    .and_then(|m| m.admin_tag)
+                    .is_some_and(|t| t == s.caller_tag);
+            if !admin_ok {
+                return Ok(failed_sponsored_or_shielded(
+                    "MONETARY-008: FORT103R reclaim restricted to sponsor admin".into(),
+                    total_fuel,
+                ));
+            }
+            let Some(mut prev) = snapshot.get_sponsor_budget(&reclaim.sponsor_id).ok().flatten() else {
+                return Ok(failed_sponsored_or_shielded("UnknownSponsorBudget".into(), total_fuel));
+            };
+            let target_acct = match snapshot.get_account(&reclaim.target_contract) {
+                Ok(a) => a,
+                Err(e) => return Ok(failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel)),
+            };
+            // `MONETARY-008`: Reclaim target MUST be a deployed non-vesting FIP-115 contract!
+            if target_acct.code_hash.is_none()
+                || fort_state::is_fip101_vesting_contract(&reclaim.target_contract)
+            {
+                return Ok(failed_sponsored_or_shielded(
+                    "MONETARY-008: FORT103R target must be a deployed non-vesting FIP-115 contract".into(),
+                    total_fuel,
+                ));
+            }
+            let reclaimed = prev.remaining_budget;
+            prev.remaining_budget = 0;
+            let mut batch = StateWriteBatch::default();
+            batch.nullifiers.extend(s.nullifiers.iter().copied());
+            for (cm, enc) in s.output_commitments.iter().zip(s.encrypted_notes.iter()) {
+                batch.new_notes.push((*cm, enc.clone()));
+            }
+            batch.sponsor_updates.insert(reclaim.sponsor_id, prev);
+            // `MONETARY-008`: Atomically credit BOTH `Account.balance` AND `ContractCustodyState.custody_balance`
+            // so reclaiming into a FIP-115 contract NEVER bricks its custody conservation!
+            let snap_prov = SnapshotStateProvider {
+                snapshot: snapshot.clone(),
+            };
+            if let Err(e) = fort_state::credit_custody_reclaim_in_batch(
+                &snap_prov,
+                &mut batch,
+                &reclaim.target_contract,
+                reclaimed,
+            ) {
+                return Ok(failed_sponsored_or_shielded(
+                    format!("MONETARY-008: FORT103R custody credit failed: {e}"),
+                    total_fuel,
+                ));
+            }
+            let burned = if fixed_resource_fees {
+                min_fee_needed.min(s.fee)
+            } else {
+                base_fee.saturating_mul(total_fuel as u128).min(s.fee)
+            };
+            let tip = s.fee.saturating_sub(burned);
+            return Ok(ExecutedTx {
+                outcome: SingleTxOutcome {
+                    tx_index,
+                    receipt: TxReceipt {
+                        tx_hash,
+                        block_height,
+                        tx_index: tx_index as u32,
+                        success: true,
+                        status: "Success".into(),
+                        fuel_consumed: total_fuel,
+                        gas_paid: s.fee,
+                        base_fee_burned: burned,
+                        priority_tip: tip,
+                        deployed_contract: None,
+                        events: vec![],
+                        output: fort_state::encode_fip103_reclaim_return(reclaimed).to_vec(),
+                    },
+                    write_batch: Some(batch),
+                    hotspot_target: Some(contract_addr),
+                },
+                contract_burned: 0,
+                custody_credit: reclaimed,
+                custody_debit: 0,
+                sponsor_funded: 0,
+                sponsor_debited: reclaimed,
+            });
+        }
+
+        let deposit = s.disclosed_value.unwrap_or(0);
+        if deposit == 0 || s.has_mode_b_deposit {
+            return Ok(failed_sponsored_or_shielded("SponsorFundRequiresDisclosedValue".into(), pq_fuel));
+        }
+        let parsed = match fort_state::parse_fip103_sponsor_fund_payload_v2(&s.payload) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(failed_sponsored_or_shielded(format!("InvalidSponsorFundPayload: {e}"), pq_fuel));
+            }
+        };
         let existing_budget = match snapshot.get_sponsor_budget(&parsed.sponsor_id) {
             Ok(b) => b,
-            Err(e) => return failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel).into(),
+            Err(e) => return Ok(failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel)),
+        };
+        let existing_meta = match snapshot.get_sponsor_budget_meta(&parsed.sponsor_id) {
+            Ok(m) => m,
+            Err(e) => return Ok(failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel)),
         };
         let existing_admin = match snapshot.get_storage(&contract_addr, &parsed.sponsor_id) {
             Ok(a) => a,
-            Err(e) => return failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel).into(),
+            Err(e) => return Ok(failed_sponsored_or_shielded(format!("StateError: {e}"), total_fuel)),
         };
         let mut batch = StateWriteBatch::default();
         let next_budget = match existing_budget {
             Some(prev) => {
-                let Some(next_rem) = prev.remaining_budget.checked_add(deposit) else {
-                    return failed_sponsored_or_shielded("SponsorBudgetOverflow".into(), total_fuel).into();
-                };
-                let is_admin = existing_admin
-                    .as_deref()
-                    .map(|a| a == s.caller_tag.as_slice())
-                    .unwrap_or(false);
-                fort_state::SponsorBudget {
-                    sponsor_id: parsed.sponsor_id,
-                    remaining_budget: next_rem,
-                    max_fee_per_tx: if is_admin { parsed.max_fee_per_tx } else { prev.max_fee_per_tx },
-                    max_spend_per_epoch: if is_admin {
-                        parsed.max_spend_per_epoch
-                    } else {
-                        prev.max_spend_per_epoch
-                    },
-                    epoch_spent: prev.epoch_spent,
+                // `MONETARY-008` / `DAO-001`: Unconditionally REJECT top-level EOA deposits into any
+                // contract-funded sponsor budget (`funder_contract.is_some()`), EXCEPT reclaiming an
+                // unverified (`!pop_verified`) **empty** (`remaining_budget == 0`) slot with valid ML-DSA-65 PoP!
+                // Never allow takeover while `remaining_budget > 0` (even if expired) so unspent DAO
+                // sponsorship grants can ONLY be reclaimed back into DAO custody via contract `FORT103R`.
+                let mut reclaiming_contract_slot = false;
+                if let Some(ref prev_meta) = existing_meta {
+                    if prev_meta.funder_contract.is_some() {
+                        let reclaimable_unverified =
+                            !prev_meta.pop_verified && prev.remaining_budget == 0;
+                        if !reclaimable_unverified {
+                            return Ok(failed_sponsored_or_shielded(
+                                "DAO-001: top-level FORT103F cannot deposit into or take over a contract-funded sponsor budget with remaining balance".into(),
+                                total_fuel,
+                            ));
+                        }
+                        let Some((ref pk, ref sig)) = parsed.pop else {
+                            return Ok(failed_sponsored_or_shielded(
+                                "DAO-001: reclaiming unverified empty sponsor slot requires ML-DSA-65 PoP".into(),
+                                total_fuel,
+                            ));
+                        };
+                        if let Err(e) = fort_crypto::verify_fip103_sponsor_pop(
+                            chain_id,
+                            &genesis_hash,
+                            &parsed.sponsor_id,
+                            pk,
+                            &s.caller_tag,
+                            parsed.max_fee_per_tx,
+                            parsed.max_spend_per_epoch,
+                            parsed.target_contract,
+                            sig,
+                        ) {
+                            return Ok(failed_sponsored_or_shielded(format!("{e}"), total_fuel));
+                        }
+                        reclaiming_contract_slot = true;
+                    }
+                }
+                if reclaiming_contract_slot {
+                    let Some(next_rem) = prev.remaining_budget.checked_add(deposit) else {
+                        return Ok(failed_sponsored_or_shielded("SponsorBudgetOverflow".into(), total_fuel));
+                    };
+                    batch.storage.insert(
+                        (contract_addr, parsed.sponsor_id.to_vec()),
+                        Some(s.caller_tag.to_vec()),
+                    );
+                    batch.sponsor_meta_updates.insert(
+                        parsed.sponsor_id,
+                        Some(fort_state::SponsorBudgetMeta {
+                            funder_contract: None,
+                            admin_tag: Some(s.caller_tag),
+                            target_contract: parsed.target_contract,
+                            expires_at_ms: parsed.expires_at_ms,
+                            pop_verified: true,
+                        }),
+                    );
+                    fort_state::SponsorBudget {
+                        sponsor_id: parsed.sponsor_id,
+                        remaining_budget: next_rem,
+                        max_fee_per_tx: parsed.max_fee_per_tx,
+                        max_spend_per_epoch: parsed.max_spend_per_epoch,
+                        epoch_spent: 0,
+                    }
+                } else {
+                    let Some(next_rem) = prev.remaining_budget.checked_add(deposit) else {
+                        return Ok(failed_sponsored_or_shielded("SponsorBudgetOverflow".into(), total_fuel));
+                    };
+                    let is_admin = existing_admin
+                        .as_deref()
+                        .map(|a| a == s.caller_tag.as_slice())
+                        .unwrap_or(false)
+                        || existing_meta
+                            .as_ref()
+                            .and_then(|m| m.admin_tag)
+                            .is_some_and(|t| t == s.caller_tag);
+                    let meta_changed = existing_meta.as_ref().is_some_and(|m| {
+                        parsed.target_contract != m.target_contract
+                            || parsed.expires_at_ms != m.expires_at_ms
+                    });
+                    let caps_changed = parsed.max_fee_per_tx != prev.max_fee_per_tx
+                        || parsed.max_spend_per_epoch != prev.max_spend_per_epoch
+                        || meta_changed;
+                    if caps_changed {
+                        if !is_admin {
+                            return Ok(failed_sponsored_or_shielded(
+                                "MONETARY-008: non-admin top-up cannot modify sponsor caps or metadata".into(),
+                                total_fuel,
+                            ));
+                        }
+                        // MONETARY-008: Admin cap/meta updates MUST present valid ML-DSA-65 PoP!
+                        let Some((ref pk, ref sig)) = parsed.pop else {
+                            return Ok(failed_sponsored_or_shielded(
+                                "MONETARY-008: FORT103F cap/metadata update requires ML-DSA-65 Proof-of-Possession".into(),
+                                total_fuel,
+                            ));
+                        };
+                        if let Err(e) = fort_crypto::verify_fip103_sponsor_pop(
+                            chain_id,
+                            &genesis_hash,
+                            &parsed.sponsor_id,
+                            pk,
+                            &s.caller_tag,
+                            parsed.max_fee_per_tx,
+                            parsed.max_spend_per_epoch,
+                            parsed.target_contract,
+                            sig,
+                        ) {
+                            return Ok(failed_sponsored_or_shielded(format!("{e}"), total_fuel));
+                        }
+                        batch.sponsor_meta_updates.insert(
+                            parsed.sponsor_id,
+                            Some(fort_state::SponsorBudgetMeta {
+                                funder_contract: None,
+                                admin_tag: Some(s.caller_tag),
+                                target_contract: parsed.target_contract,
+                                expires_at_ms: parsed.expires_at_ms,
+                                pop_verified: true,
+                            }),
+                        );
+                    }
+                    fort_state::SponsorBudget {
+                        sponsor_id: parsed.sponsor_id,
+                        remaining_budget: next_rem,
+                        max_fee_per_tx: if is_admin { parsed.max_fee_per_tx } else { prev.max_fee_per_tx },
+                        max_spend_per_epoch: if is_admin {
+                            parsed.max_spend_per_epoch
+                        } else {
+                            prev.max_spend_per_epoch
+                        },
+                        epoch_spent: prev.epoch_spent,
+                    }
                 }
             }
             None => {
+                // MONETARY-008: Initial sponsor registration MUST present ML-DSA-65 Proof-of-Possession
+                // proving ownership of `sponsor_id`'s private key (blocks 1-unit front-run lockout)
+                // AND persist `SponsorBudgetMeta` (`admin_tag`, `target_contract`, `expires_at_ms`, `pop_verified: true`)!
+                let Some((ref pk, ref sig)) = parsed.pop else {
+                    return Ok(failed_sponsored_or_shielded(
+                        "MONETARY-008: FORT103F initial sponsor registration requires ML-DSA-65 Proof-of-Possession".into(),
+                        total_fuel,
+                    ));
+                };
+                if let Err(e) = fort_crypto::verify_fip103_sponsor_pop(
+                    chain_id,
+                    &genesis_hash,
+                    &parsed.sponsor_id,
+                    pk,
+                    &s.caller_tag,
+                    parsed.max_fee_per_tx,
+                    parsed.max_spend_per_epoch,
+                    parsed.target_contract,
+                    sig,
+                ) {
+                    return Ok(failed_sponsored_or_shielded(format!("{e}"), total_fuel));
+                }
                 batch
                     .storage
                     .insert((contract_addr, parsed.sponsor_id.to_vec()), Some(s.caller_tag.to_vec()));
+                batch.sponsor_meta_updates.insert(
+                    parsed.sponsor_id,
+                    Some(fort_state::SponsorBudgetMeta {
+                        funder_contract: None,
+                        admin_tag: Some(s.caller_tag),
+                        target_contract: parsed.target_contract,
+                        expires_at_ms: parsed.expires_at_ms,
+                        pop_verified: true,
+                    }),
+                );
                 fort_state::SponsorBudget {
                     sponsor_id: parsed.sponsor_id,
                     remaining_budget: deposit,
@@ -2787,7 +3863,7 @@ async fn execute_shielded_tx(
         ev.extend_from_slice(&parsed.sponsor_id);
         ev.extend_from_slice(&deposit.to_le_bytes());
         ev.extend_from_slice(&next_budget.remaining_budget.to_le_bytes());
-        return ExecutedTx {
+        return Ok(ExecutedTx {
             outcome: SingleTxOutcome {
                 tx_index,
                 receipt: TxReceipt {
@@ -2810,27 +3886,25 @@ async fn execute_shielded_tx(
             contract_burned: 0,
             custody_credit: 0,
             custody_debit: 0,
-        };
+            sponsor_funded: deposit,
+            sponsor_debited: 0,
+        });
     }
 
     let contract_acct = match snapshot.get_account(&contract_addr) {
         Ok(a) => a,
         Err(e) => {
-            return failed_sponsored_or_shielded(format!("StateError: {e}"), pq_fuel).into();
+            return Ok(failed_sponsored_or_shielded(format!("StateError: {e}"), pq_fuel));
         }
     };
     let Some(code_hash) = contract_acct.code_hash else {
-        return failed_sponsored_or_shielded("ContractNotFound".into(), pq_fuel).into();
+        return Ok(failed_sponsored_or_shielded("ContractNotFound".into(), pq_fuel));
     };
     let Some(code_bytes) = snapshot.get_code(&code_hash).ok().flatten() else {
-        return failed_sponsored_or_shielded("ContractCodeMissing".into(), pq_fuel).into();
+        return Ok(failed_sponsored_or_shielded("ContractCodeMissing".into(), pq_fuel));
     };
 
     // Protocol V12: Universal host-level creator/copier guard on special-cased `init` opcode `0x00000000`.
-    // - If `payload` starts with `0x00000000`, it is ONLY permitted when `pending_creator_init` is set
-    //   for this contract AND `s.caller_tag == expected_creator` (never callable by anyone else or twice!).
-    // - While `pending_creator_init` is set, non-creator or non-init calls are also blocked until the
-    //   creator completes `0x00000000` initialization.
     let is_init_opcode =
         s.payload.len() >= 4 && s.payload[..4] == fort_crypto::INIT_SELECTOR;
     let (sys_init_addr, sys_init_key) = fort_state::pending_creator_init_key(&contract_addr);
@@ -2840,41 +3914,39 @@ async fn execute_shielded_tx(
         .flatten();
     if vm.v12_clone_init() {
         if is_init_opcode {
-            if s.fee_sponsor.is_some() && s.nullifiers.is_empty() {
-                return failed_sponsored_or_shielded(
+            // MONETARY-010: Narrow Mode A rejection strictly to unauthenticated `caller_tag == [0; 32]`
+            // so STARK-authenticated FIP-103 Mode B0 calls (proving `caller_tag` ownership) CAN invoke `init`!
+            if s.fee_sponsor.is_some() && s.nullifiers.is_empty() && s.caller_tag == [0u8; 32] {
+                return Ok(failed_sponsored_or_shielded(
                     "init (0x00000000) cannot be invoked by FIP-103 Mode A zero-note call".into(),
                     pq_fuel,
-                )
-                .into();
+                ));
             }
             match pending_creator_init {
                 Some(ref expected_creator) if s.caller_tag.as_slice() == expected_creator.as_slice() => {}
                 Some(_) => {
-                    return failed_sponsored_or_shielded(
+                    return Ok(failed_sponsored_or_shielded(
                         "init (0x00000000) restricted to contract creator".into(),
                         pq_fuel,
-                    )
-                    .into();
+                    ));
                 }
                 None => {
-                    return failed_sponsored_or_shielded(
+                    return Ok(failed_sponsored_or_shielded(
                         "init (0x00000000) blocked: contract is not awaiting creator initialization".into(),
                         pq_fuel,
-                    )
-                    .into();
+                    ));
                 }
             }
         } else if pending_creator_init.is_some() {
-            return failed_sponsored_or_shielded(
+            return Ok(failed_sponsored_or_shielded(
                 "contract awaiting creator init (0x00000000)".into(),
                 pq_fuel,
-            )
-            .into();
+            ));
         }
     }
 
     if pq_fuel >= env.body.gas_limit {
-        return failed_sponsored_or_shielded("OutOfFuel".into(), env.body.gas_limit).into();
+        return Ok(failed_sponsored_or_shielded("OutOfFuel".into(), env.body.gas_limit));
     }
 
     let vm_gas_limit = env.body.gas_limit - pq_fuel;
@@ -2936,15 +4008,27 @@ async fn execute_shielded_tx(
                     {
                         batch.new_notes.push((*cm, enc.clone()));
                     }
-                    // Apply verified contract balance delta (`[C-02]`, `FIP-115`, `[VM-AUD-02]`, V13 multi-contract):
-                    // When FIP-115 host custody was mutated (across 1 or multiple contracts via V13
-                    // cross-contract custody forwarding), verify exact global conservation:
-                    //   sum(prev_bal_c) + accepted == sum(final_bal_c) + emitted + burned
-                    // and sync Account.balance for every mutated contract directly from host state.
+                    // Apply verified contract balance delta (`[C-02]`, `FIP-115`, `[VM-AUD-02]`,
+                    // `DAO-001`, `MONETARY-009`, V13 multi-contract):
+                    // Read exact disjoint emission totals (`legacy_root_emitted_total` vs
+                    // `custody_emitted_total`) and `FORT103F`/`FORT103R` sponsor bridge deltas
+                    // (`sponsor_custody_funded` / `sponsor_custody_reclaimed`) directly from VM output.
+                    if res
+                        .legacy_root_emitted_total
+                        .checked_add(res.custody_emitted_total)
+                        != Some(res.emitted_value_total)
+                    {
+                        return Ok(failed_sponsored_or_shielded(
+                            "MONETARY-009: disjoint emitted totals diverge from emitted_value_total"
+                                .into(),
+                            total_fuel,
+                        ));
+                    }
                     if !res.custody_final_balances.is_empty() {
                         let mut sum_prev: Option<u128> = Some(0);
                         let mut sum_final: Option<u128> = Some(0);
-                        let mut accts_to_update = Vec::with_capacity(res.custody_final_balances.len());
+                        let mut accts_to_update =
+                            Vec::with_capacity(res.custody_final_balances.len());
                         for (&c_addr, &final_bal) in &res.custody_final_balances {
                             let pre_acct = if c_addr == contract_addr {
                                 contract_acct.clone()
@@ -2954,11 +4038,12 @@ async fn execute_shielded_tx(
                                 match snapshot.get_account(&c_addr) {
                                     Ok(a) => a,
                                     Err(e) => {
-                                        return failed_sponsored_or_shielded(
-                                            format!("FIP-115 multi-contract account lookup failed: {e}"),
+                                        return Ok(failed_sponsored_or_shielded(
+                                            format!(
+                                                "FIP-115 multi-contract account lookup failed: {e}"
+                                            ),
                                             total_fuel,
-                                        )
-                                        .into();
+                                        ));
                                     }
                                 }
                             };
@@ -2968,95 +4053,147 @@ async fn execute_shielded_tx(
                             updated.balance = final_bal;
                             accts_to_update.push((c_addr, updated));
                         }
-                        let lhs = sum_prev
-                            .and_then(|s| s.checked_add(res.custody_accepted_amount))
-                            .and_then(|s| s.checked_add(res.vesting_forwarded_total));
-                        let rhs = sum_final
-                            .and_then(|s| s.checked_add(res.emitted_value_total))
-                            .and_then(|v| v.checked_add(res.custody_burned));
-                        if lhs != rhs || lhs.is_none() {
-                            return failed_sponsored_or_shielded(
-                                "FIP-115 custody balance conservation invariant violated".into(),
-                                total_fuel,
-                            )
-                            .into();
-                        }
-                        if res.vesting_forwarded_total > 0 {
-                            if !is_vesting_target
-                                || contract_acct.balance
-                                    < res
-                                        .vesting_forwarded_total
-                                        .saturating_add(res.emitted_value_total)
-                            {
-                                return failed_sponsored_or_shielded(
+                        if is_vesting_target
+                            && !res.custody_final_balances.contains_key(&contract_addr)
+                        {
+                            // Exact Mode A child custody conservation (`MONETARY-009` + `DAO-001`):
+                            //   sum_prev + accepted + vesting_forwarded + sponsor_reclaimed
+                            //   == sum_final + custody_emitted_total + custody_burned + sponsor_funded
+                            let lhs = sum_prev
+                                .and_then(|s| s.checked_add(res.custody_accepted_amount))
+                                .and_then(|s| s.checked_add(res.vesting_forwarded_total))
+                                .and_then(|s| s.checked_add(res.sponsor_custody_reclaimed));
+                            let rhs = sum_final
+                                .and_then(|s| s.checked_add(res.custody_emitted_total))
+                                .and_then(|v| v.checked_add(res.custody_burned))
+                                .and_then(|v| v.checked_add(res.sponsor_custody_funded));
+                            if lhs != rhs || lhs.is_none() {
+                                return Ok(failed_sponsored_or_shielded(
+                                    "MONETARY-009: FIP-115 child custody conservation violated"
+                                        .into(),
+                                    total_fuel,
+                                ));
+                            }
+                            let root_debit = res
+                                .vesting_forwarded_total
+                                .checked_add(res.legacy_root_emitted_total);
+                            if root_debit.is_none_or(|d| contract_acct.balance < d) {
+                                return Ok(failed_sponsored_or_shielded(
                                     "FIP-101 vesting cross-contract release conservation violated"
                                         .into(),
                                     total_fuel,
-                                )
-                                .into();
+                                ));
                             }
                             let mut updated_vesting = contract_acct;
-                            updated_vesting.balance = updated_vesting
-                                .balance
-                                .saturating_sub(res.vesting_forwarded_total)
-                                .saturating_sub(res.emitted_value_total);
+                            updated_vesting.balance =
+                                updated_vesting.balance.saturating_sub(root_debit.unwrap());
                             batch.accounts.insert(contract_addr, updated_vesting);
+                        } else {
+                            // Exact Mode A custody conservation (`FIP-115` + `DAO-001`):
+                            //   sum_prev + accepted + vesting_forwarded + sponsor_reclaimed
+                            //   == sum_final + emitted_value_total + custody_burned + sponsor_funded
+                            let lhs = sum_prev
+                                .and_then(|s| s.checked_add(res.custody_accepted_amount))
+                                .and_then(|s| s.checked_add(res.vesting_forwarded_total))
+                                .and_then(|s| s.checked_add(res.sponsor_custody_reclaimed));
+                            let rhs = sum_final
+                                .and_then(|s| s.checked_add(res.emitted_value_total))
+                                .and_then(|v| v.checked_add(res.custody_burned))
+                                .and_then(|v| v.checked_add(res.sponsor_custody_funded));
+                            if lhs != rhs || lhs.is_none() {
+                                return Ok(failed_sponsored_or_shielded(
+                                    "FIP-115 custody balance conservation invariant violated"
+                                        .into(),
+                                    total_fuel,
+                                ));
+                            }
                         }
                         for (c_addr, updated) in accts_to_update {
                             batch.accounts.insert(c_addr, updated);
                         }
-                    } else if attached_value > 0 || res.emitted_value_total > 0 {
-                        let mut updated_contract = contract_acct;
-                        updated_contract.balance = updated_contract
-                            .balance
-                            .saturating_add(attached_value)
-                            .saturating_sub(res.emitted_value_total);
-                        batch.accounts.insert(contract_addr, updated_contract);
+                    } else {
+                        if res.sponsor_custody_funded > 0 || res.sponsor_custody_reclaimed > 0 {
+                            return Ok(failed_sponsored_or_shielded(
+                                "DAO-001: sponsor custody bridge mutated without custody_final_balances"
+                                    .into(),
+                                total_fuel,
+                            ));
+                        }
+                        if attached_value > 0 || res.emitted_value_total > 0 {
+                            let mut updated_contract = contract_acct;
+                            updated_contract.balance = updated_contract
+                                .balance
+                                .saturating_add(attached_value)
+                                .saturating_sub(res.emitted_value_total);
+                            batch.accounts.insert(contract_addr, updated_contract);
+                        }
                     }
                     let is_vesting = fort_state::is_fip101_vesting_contract(&contract_addr);
-                    // `[CRIT-01]` Mode A burn debits Mode A `total_contract_custody`; Mode B burn
-                    // ONLY increments `total_contract_burned` (hidden Mode B deposits never increment Mode A custody!).
                     let contract_burned = res
                         .custody_burned
                         .saturating_add(res.mode_b_custody_burned);
+                    // `DAO-001` + `MONETARY-009`: Exact Mode A custody credit/debit accounting:
+                    // - `FORT103R` (`sponsor_custody_reclaimed`) moves FORT from L1 sponsor budgets -> custody.
+                    // - `FORT103F` (`sponsor_custody_funded`) moves FORT from custody -> L1 sponsor budgets.
+                    // - Disjoint `custody_emitted_total` always debits custody even on vesting-forwarded calls.
                     let custody_credit = if !is_vesting {
                         res.custody_accepted_amount
+                            .saturating_add(res.sponsor_custody_reclaimed)
                     } else {
                         res.vesting_forwarded_total
+                            .saturating_add(res.sponsor_custody_reclaimed)
                     };
                     let custody_debit = if !is_vesting {
-                        res.emitted_value_total.saturating_add(res.custody_burned)
+                        res.emitted_value_total
+                            .saturating_add(res.custody_burned)
+                            .saturating_add(res.sponsor_custody_funded)
                     } else {
-                        res.custody_burned
+                        res.custody_emitted_total
+                            .saturating_add(res.custody_burned)
+                            .saturating_add(res.sponsor_custody_funded)
                     };
-                    let (gas_paid, burned, tip) = if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
-                        let computed_base = if fixed_resource_fees {
-                            min_fee_needed
+                    let (gas_paid, burned, tip, sponsor_fee_debited) =
+                        if let Some((ref sp, ref budget, cur_ep, eff_spent)) = sponsor_ctx {
+                            let computed_base = compute_sponsor_actual_fee(total_fuel);
+                            let actual_fee = computed_base
+                                .min(sp.max_sponsored_fee)
+                                .min(budget.max_fee_per_tx)
+                                .min(budget.remaining_budget)
+                                .min(budget.max_spend_per_epoch.saturating_sub(eff_spent));
+                            // `DAO-001`: Merge against post-VM `batch.sponsor_updates` if the contract
+                            // topped up (`FORT103F`) or reclaimed (`FORT103R`) `sp.sponsor_id` during
+                            // execution so we NEVER clobber overlay mutations with stale pre-tx `budget`!
+                            let mut next_budget = batch
+                                .sponsor_updates
+                                .get(&sp.sponsor_id)
+                                .cloned()
+                                .unwrap_or_else(|| budget.clone());
+                            if next_budget.remaining_budget < actual_fee {
+                                return Ok(failed_sponsored_or_shielded(
+                                    "DAO-001: post-execution sponsor budget insufficient for tx fee"
+                                        .into(),
+                                    total_fuel,
+                                ));
+                            }
+                            next_budget.remaining_budget -= actual_fee;
+                            next_budget.epoch_spent = eff_spent.saturating_add(actual_fee);
+                            batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
+                            batch.sponsor_epoch_updates.insert(sp.sponsor_id, cur_ep);
+                            batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
+                            (actual_fee, actual_fee, 0, actual_fee)
                         } else {
-                            base_fee.saturating_mul(total_fuel as u128)
+                            let burned = if fixed_resource_fees {
+                                min_fee_needed.min(s.fee)
+                            } else {
+                                base_fee.saturating_mul(total_fuel as u128).min(s.fee)
+                            };
+                            let tip = s.fee.saturating_sub(burned);
+                            (s.fee, burned, tip, 0)
                         };
-                        let actual_fee = computed_base
-                            .min(sp.max_sponsored_fee)
-                            .min(budget.max_fee_per_tx)
-                            .min(budget.remaining_budget)
-                            .min(budget.max_spend_per_epoch.saturating_sub(eff_spent));
-                        let mut next_budget = budget.clone();
-                        next_budget.remaining_budget = next_budget.remaining_budget.saturating_sub(actual_fee);
-                        next_budget.epoch_spent = eff_spent.saturating_add(actual_fee);
-                        batch.sponsor_updates.insert(sp.sponsor_id, next_budget);
-                        batch.sponsor_epoch_updates.insert(sp.sponsor_id, cur_ep);
-                        batch.sponsor_nonces.push((sp.sponsor_id, sp.sponsor_nonce));
-                        (actual_fee, actual_fee, 0)
-                    } else {
-                        let burned = if fixed_resource_fees {
-                            min_fee_needed.min(s.fee)
-                        } else {
-                            base_fee.saturating_mul(total_fuel as u128).min(s.fee)
-                        };
-                        let tip = s.fee.saturating_sub(burned);
-                        (s.fee, burned, tip)
-                    };
-                    ExecutedTx {
+                    let sponsor_funded = res.sponsor_custody_funded;
+                    let sponsor_debited = sponsor_fee_debited
+                        .saturating_add(res.sponsor_custody_reclaimed);
+                    Ok(ExecutedTx {
                         outcome: SingleTxOutcome {
                             tx_index,
                             receipt: TxReceipt {
@@ -3079,17 +4216,21 @@ async fn execute_shielded_tx(
                         contract_burned,
                         custody_credit,
                         custody_debit,
-                    }
+                        sponsor_funded,
+                        sponsor_debited,
+                    })
                 }
                 other => {
-                    // Revert on Trap / OutOfFuel / Reverted:
-                    // ZERO contract `solid:chain-state` writes & ZERO contract-emitted notes committed!
-                    // For FIP-103 sponsored calls, sponsor_nonce stays spent & actual_fee debited from sponsor (`[A15]`).
-                    failed_sponsored_or_shielded(format!("{other:?}"), total_fuel).into()
+                    Ok(failed_sponsored_or_shielded(format!("{other:?}"), total_fuel))
                 }
             }
         }
-        Err(e) => failed_sponsored_or_shielded(format!("VmError: {e}"), env.body.gas_limit).into(),
+        // FORLICA-015: NEVER commit Wasmtime pooling exhaustion or internal VM errors as a
+        // nondeterministic `"VmError"` receipt — propagate `Err` so the wave retries sequentially
+        // (or aborts block staging cleanly)!
+        Err(e) => Err(anyhow::anyhow!(
+            "FORLICA-015: internal VM error executing shielded tx #{tx_index} at height {block_height}: {e}"
+        )),
     }
 }
 
@@ -3156,10 +4297,10 @@ async fn execute_public_tx(
     snapshot: StateSnapshot,
     vm: &FortVm,
     fee_market: &LocalFeeMarket,
-) -> SingleTxOutcome {
+) -> Result<SingleTxOutcome> {
     let mut sender_acct = snapshot.get_account(&sender).unwrap_or_default();
     if p.nonce != sender_acct.nonce {
-        return SingleTxOutcome {
+        return Ok(SingleTxOutcome {
             tx_index,
             receipt: TxReceipt {
                 tx_hash,
@@ -3180,12 +4321,12 @@ async fn execute_public_tx(
             },
             write_batch: None,
             hotspot_target: p.to,
-        };
+        });
     }
 
     let base_fee = fee_market.base_fee_for(p.to);
     if env.body.gas_price < base_fee {
-        return SingleTxOutcome {
+        return Ok(SingleTxOutcome {
             tx_index,
             receipt: TxReceipt {
                 tx_hash,
@@ -3206,13 +4347,13 @@ async fn execute_public_tx(
             },
             write_batch: None,
             hotspot_target: p.to,
-        };
+        });
     }
 
     let max_gas_cost = (env.body.gas_limit as u128).saturating_mul(env.body.gas_price);
     let total_needed = max_gas_cost.saturating_add(p.value);
     if sender_acct.balance < total_needed {
-        return SingleTxOutcome {
+        return Ok(SingleTxOutcome {
             tx_index,
             receipt: TxReceipt {
                 tx_hash,
@@ -3230,7 +4371,7 @@ async fn execute_public_tx(
             },
             write_batch: None,
             hotspot_target: p.to,
-        };
+        });
     }
 
     // 1. Contract deployment (`to == None`).
@@ -3246,7 +4387,7 @@ async fn execute_public_tx(
         if fuel > env.body.gas_limit {
             let mut batch = StateWriteBatch::default();
             batch.accounts.insert(sender, sender_acct);
-            return SingleTxOutcome {
+            return Ok(SingleTxOutcome {
                 tx_index,
                 receipt: TxReceipt {
                     tx_hash,
@@ -3264,11 +4405,11 @@ async fn execute_public_tx(
                 },
                 write_batch: Some(batch),
                 hotspot_target: None,
-            };
+            });
         }
 
         // On-chain deploy rejects raw `.wat` text and enforces pre-parse size limits (`[M-03]`).
-        return match vm.prepare_contract_onchain(&p.data) {
+        return Ok(match vm.prepare_contract_onchain(&p.data) {
             Ok(prepared) => {
                 let mut salt = [0u8; 32];
                 salt[..8].copy_from_slice(&p.nonce.to_le_bytes());
@@ -3327,7 +4468,7 @@ async fn execute_public_tx(
                     hotspot_target: None,
                 }
             }
-        };
+        });
     }
 
     let to = p.to.unwrap();
@@ -3344,7 +4485,7 @@ async fn execute_public_tx(
         let mut batch = StateWriteBatch::default();
         if fuel > env.body.gas_limit {
             batch.accounts.insert(sender, sender_acct);
-            return SingleTxOutcome {
+            return Ok(SingleTxOutcome {
                 tx_index,
                 receipt: TxReceipt {
                     tx_hash,
@@ -3362,7 +4503,7 @@ async fn execute_public_tx(
                 },
                 write_batch: Some(batch),
                 hotspot_target: Some(to),
-            };
+            });
         }
 
         sender_acct.balance = sender_acct.balance.saturating_sub(p.value);
@@ -3375,7 +4516,7 @@ async fn execute_public_tx(
             batch.accounts.insert(sender, sender_acct);
             batch.accounts.insert(to, dest);
         }
-        return SingleTxOutcome {
+        return Ok(SingleTxOutcome {
             tx_index,
             receipt: TxReceipt {
                 tx_hash,
@@ -3393,7 +4534,7 @@ async fn execute_public_tx(
             },
             write_batch: Some(batch),
             hotspot_target: Some(to),
-        };
+        });
     }
 
     // 3. Public contract invocation (still passes hashed caller_tag to `solid:chain-ctx`!).
@@ -3404,7 +4545,7 @@ async fn execute_public_tx(
         sender_acct.balance = sender_acct.balance.saturating_sub(gas_paid);
         let mut batch = StateWriteBatch::default();
         batch.accounts.insert(sender, sender_acct);
-        return SingleTxOutcome {
+        return Ok(SingleTxOutcome {
             tx_index,
             receipt: TxReceipt {
                 tx_hash,
@@ -3422,7 +4563,7 @@ async fn execute_public_tx(
             },
             write_batch: Some(batch),
             hotspot_target: Some(to),
-        };
+        });
     }
     let code_hash = to_acct.code_hash.unwrap();
     let code_bytes = snapshot.get_code(&code_hash).ok().flatten().unwrap_or_default();
@@ -3497,7 +4638,7 @@ async fn execute_public_tx(
                         batch.accounts.insert(sender, sender_acct);
                         batch.accounts.insert(to, dest);
                     }
-                    SingleTxOutcome {
+                    Ok(SingleTxOutcome {
                         tx_index,
                         receipt: TxReceipt {
                             tx_hash,
@@ -3515,14 +4656,14 @@ async fn execute_public_tx(
                         },
                         write_batch: Some(batch),
                         hotspot_target: Some(to),
-                    }
+                    })
                 }
                 other => {
                     // REVERT ON TRAP / OutOfFuel: discard all contract storage writes & value transfer,
                     // while STILL deducting gas paid & incrementing nonce!
                     let mut batch = StateWriteBatch::default();
                     batch.accounts.insert(sender, sender_acct);
-                    SingleTxOutcome {
+                    Ok(SingleTxOutcome {
                         tx_index,
                         receipt: TxReceipt {
                             tx_hash,
@@ -3540,37 +4681,14 @@ async fn execute_public_tx(
                         },
                         write_batch: Some(batch),
                         hotspot_target: Some(to),
-                    }
+                    })
                 }
             }
         }
-        Err(e) => {
-            let (gas_paid, burned, tip) =
-                fee_market.split_fee(Some(to), env.body.gas_limit, env.body.gas_price);
-            sender_acct.nonce += 1;
-            sender_acct.balance = sender_acct.balance.saturating_sub(gas_paid);
-            let mut batch = StateWriteBatch::default();
-            batch.accounts.insert(sender, sender_acct);
-            SingleTxOutcome {
-                tx_index,
-                receipt: TxReceipt {
-                    tx_hash,
-                    block_height,
-                    tx_index: tx_index as u32,
-                    success: false,
-                    status: format!("VmError: {e}"),
-                    fuel_consumed: env.body.gas_limit,
-                    gas_paid,
-                    base_fee_burned: burned,
-                    priority_tip: tip,
-                    deployed_contract: None,
-                    events: vec![],
-                    output: Vec::new(),
-                },
-                write_batch: Some(batch),
-                hotspot_target: Some(to),
-            }
-        }
+        // FORLICA-015: Never commit internal VM / Wasmtime pooling exhaustion as `"VmError"`.
+        Err(e) => Err(anyhow::anyhow!(
+            "FORLICA-015: internal VM error executing public tx #{tx_index} at height {block_height}: {e}"
+        )),
     }
 }
 

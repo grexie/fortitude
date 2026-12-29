@@ -32,6 +32,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_metrics as bm
 import provision_and_watchdog as paw
 
 CHAIN_ID = 431404
@@ -108,15 +109,8 @@ def poll_any_rpc(rpcs: List[str], path: str, timeout: float = 10.0, retries: int
     raise RuntimeError(f"All RPCs failed for {path}: {last_err}")
 
 
-def get_controller_cidr() -> str:
-    try:
-        with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=5) as resp:
-            ip = resp.read().decode("utf-8").strip()
-            if ip and ip.count(".") == 3:
-                return f"{ip}/32"
-    except Exception:
-        pass
-    return "0.0.0.0/0"
+def get_controller_cidr(allow_world_cidr: bool = False) -> str:
+    return bm.resolve_ingress_cidr(allow_world_cidr=allow_world_cidr)
 
 
 def fetch_p2p_bytes_tx(ip: str, timeout: float = 2.0) -> int:
@@ -145,7 +139,7 @@ def get_ami(region: str, arch: str = "arm64") -> str:
     )
 
 
-def ensure_planetary_sg(region: str, run_id: str, controller_cidr: str) -> str:
+def ensure_planetary_sg(region: str, run_id: str, controller_cidr: str, mesh_cidr: Optional[str] = None) -> str:
     sg_name = f"fort-planetary1-{run_id}"
     vpc_id = paw.aws(
         ["ec2", "describe-vpcs", "--filters", "Name=isDefault,Values=true", "--query", "Vpcs[0].VpcId", "--output", "text"],
@@ -176,9 +170,10 @@ def ensure_planetary_sg(region: str, run_id: str, controller_cidr: str) -> str:
         ],
         region=region,
     )
+    effective_mesh_cidr = mesh_cidr or controller_cidr
     for port in (8545, 9090, 9665):
         paw.aws(
-            ["ec2", "authorize-security-group-ingress", "--group-id", sg_id, "--protocol", "tcp", "--port", str(port), "--cidr", "0.0.0.0/0"],
+            ["ec2", "authorize-security-group-ingress", "--group-id", sg_id, "--protocol", "tcp", "--port", str(port), "--cidr", effective_mesh_cidr],
             region=region,
         )
     for port in (9100, 9750):
@@ -200,6 +195,7 @@ def build_validator_userdata(
     slot_ms: int = 300,
     seals_tier: int = 64,
     max_lifetime_min: int = 60,
+    compact_blocks: bool = False,
 ) -> str:
     env_lines = [
         f"FORT_CHAIN_ID={chain_id}",
@@ -207,7 +203,7 @@ def build_validator_userdata(
         "FORT_PROTOCOL_V14=true",
         f"FORT_PROTOCOL_V14_SEALS_TIER={seals_tier}",
         "FORT_SQLITE_WAL=1",
-        "FORT_VALIDATOR_COMPACT_BLOCKS=1",
+        f"FORT_VALIDATOR_COMPACT_BLOCKS={'1' if compact_blocks else '0'}",
         f"FORT_TRUSTED_VALIDATORS={','.join(trusted_validators)}",
         f"FORT_P2P_PEERS={','.join(p2p_peers)}",
         "FORT_MAX_BLOCK_WIRE_BYTES=104857600",
@@ -480,8 +476,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         if any(f.result() for f in fgroup):
                             accepted_batches += 1
                 out = {
+                    "offered_batches": len(batch_files),
+                    "offered_txs": len(batch_files) * BATCH_SIZE,
                     "accepted_batches": accepted_batches,
                     "accepted_txs": accepted_batches * BATCH_SIZE,
+                    "rejected_batches": max(0, len(batch_files) - accepted_batches),
+                    "rejected_txs": max(0, len(batch_files) - accepted_batches) * BATCH_SIZE,
                     "broadcast_all": True,
                     "elapsed_secs": round(time.time() - t_start, 3),
                 }
@@ -521,6 +521,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(500, {"error": (res.stderr or res.stdout)[-1500:]})
                 return
             out = parse_json_tail(res.stdout)
+            acc_b = int(out.get("accepted_batches", int(out.get("accepted_txs", 0)) // max(BATCH_SIZE, 1)))
+            out.setdefault("offered_batches", actual_files)
+            out.setdefault("offered_txs", actual_files * BATCH_SIZE)
+            out.setdefault("accepted_batches", acc_b)
+            out.setdefault("rejected_batches", max(0, actual_files - acc_b))
+            out.setdefault("rejected_txs", max(0, actual_files - acc_b) * BATCH_SIZE)
+            out["broadcast_all"] = False
             with LOCK:
                 STATE["last_stream"] = out
                 STATE["accepted_txs"] += int(out.get("accepted_txs", 0))
@@ -672,10 +679,28 @@ def main():
     ap = argparse.ArgumentParser(description="Fortitude Planetary I Visa-Scale 50k TPS Burst Experiment")
     ap.add_argument("--action", choices=["run", "teardown", "verify-clean"], default="run")
     ap.add_argument("--run-id", default="")
-    ap.add_argument("--image", default="ghcr.io/grexie/fortitude:v0.8.3")
+    ap.add_argument("--image", default="ghcr.io/grexie/fortitude:v0.8.7")
     ap.add_argument("--fort-bin", default="/Users/tim/src/grexie/fort/target/release/fort")
     ap.add_argument("--batches-per-worker", type=int, default=16)
     ap.add_argument("--batch-size", type=int, default=1024)
+    ap.add_argument(
+        "--broadcast-all",
+        action="store_true",
+        default=False,
+        help="Non-default: fan out every SealedBatch directly to all validators over HTTP instead of single-entry P2P gossip.",
+    )
+    ap.add_argument(
+        "--compact-blocks",
+        action="store_true",
+        default=False,
+        help="Non-default: enable FORT_VALIDATOR_COMPACT_BLOCKS=1 on validators.",
+    )
+    ap.add_argument(
+        "--allow-world-cidr",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in to widen ephemeral EC2 SG mesh ingress to 0.0.0.0/0 (BENCH-003).",
+    )
     ap.add_argument("--out-json", default="/tmp/planetary1-results.json")
     args = ap.parse_args()
 
@@ -702,14 +727,7 @@ def main():
     val_map: Dict[str, str] = {}
     for i in range(4):
         seed_hex = secrets.token_hex(32)
-        raw_out = os.popen(f'"{args.fort_bin}" keygen --seed-hex {seed_hex}').read()
-        addr = ""
-        for line in raw_out.splitlines():
-            if line.strip().startswith("Address:"):
-                addr = line.split("Address:", 1)[1].strip()
-                break
-        if not addr.startswith("fort1"):
-            raise RuntimeError(f"Failed parsing fort keygen output: {raw_out[-200:]}")
+        addr = bm.derive_validator_address_env(args.fort_bin, seed_hex)
         val_seeds.append(seed_hex)
         val_addrs.append(addr)
         val_shielded_seeds.append(secrets.token_hex(32))
@@ -720,8 +738,9 @@ def main():
     prover_map = {prover_payouts[i]: f"p1-prover-{i}-{PROVER_REGIONS[i]}" for i in range(n_provers)}
     ctrl_token = secrets.token_hex(32)
     auth_hdrs = {"X-Planetary-Token": ctrl_token}
-    controller_cidr = get_controller_cidr()
-    print(f"[security] Planetary I port 9750 & metrics 9100 locked to {controller_cidr} + 256-bit token.", flush=True)
+    controller_cidr = get_controller_cidr(allow_world_cidr=False)
+    mesh_cidr = "0.0.0.0/0" if args.allow_world_cidr else controller_cidr
+    print(f"[security] Planetary I port 9750 & metrics 9100 locked to {controller_cidr} (mesh={mesh_cidr}) + 256-bit token.", flush=True)
 
     prover_instances: List[tuple] = []
     prover_markets: List[str] = []
@@ -731,7 +750,7 @@ def main():
         sgs: Dict[str, str] = {}
         amis_x86: Dict[str, str] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(PLANETARY_REGIONS)) as ex:
-            sg_futs = {r: ex.submit(ensure_planetary_sg, r, run_id, controller_cidr) for r in PLANETARY_REGIONS}
+            sg_futs = {r: ex.submit(ensure_planetary_sg, r, run_id, controller_cidr, mesh_cidr) for r in PLANETARY_REGIONS}
             x86_futs = {r: ex.submit(get_ami, r, "x86_64") for r in set(PROVER_REGIONS)}
             arm_fut = ex.submit(get_ami, VAL_REGION, "arm64")
             for r in PLANETARY_REGIONS:
@@ -776,7 +795,18 @@ def main():
         seed_peers: List[str] = []
         val_itype = "c7gd.4xlarge"
         for i in range(4):
-            udi = build_validator_userdata(args.image, CHAIN_ID, bulk_seed_hex, val_addrs, list(seed_peers), val_seeds[i], val_shielded_seeds[i], slot_ms=300, seals_tier=64)
+            udi = build_validator_userdata(
+                args.image,
+                CHAIN_ID,
+                bulk_seed_hex,
+                val_addrs,
+                list(seed_peers),
+                val_seeds[i],
+                val_shielded_seeds[i],
+                slot_ms=300,
+                seals_tier=64,
+                compact_blocks=args.compact_blocks,
+            )
             try:
                 iidi, mi = launch_instance(VAL_REGION, ami_arm_val, val_itype, sgs[VAL_REGION], udi, run_id, f"planetary1-val-{i}", "validator", ebs_gb=100, spot=False)
             except Exception as e:
@@ -1070,14 +1100,16 @@ def main():
                             "start_batch": start_b,
                             "count": per_w,
                             "target_tps": tps_per_w,
-                            "rpcs": rot,
-                            "broadcast_all": True,
+                            "rpcs": rot if args.broadcast_all else [rot[0]],
+                            "broadcast_all": args.broadcast_all,
                         }).encode()
                         wfuts.append(ex.submit(http_json, f"{pu}/stream", payload, "POST", 240.0, "application/json", auth_hdrs))
                     w_outs = [f.result() for f in wfuts]
                 submit_s = time.time() - t0
-                expected_seals = sum(o["accepted_batches"] for o in w_outs)
-                expected_txs = sum(o["accepted_txs"] for o in w_outs)
+                offered_seals = sum(int(o.get("offered_batches", per_w)) for o in w_outs)
+                expected_seals = sum(int(o["accepted_batches"]) for o in w_outs)
+                expected_txs = sum(int(o["accepted_txs"]) for o in w_outs)
+                acct = bm.compute_offered_vs_accepted(offered_seals, expected_seals, args.batch_size)
                 fin_deadline = time.time() + 180
                 fin_seals = fin_txs = 0
                 fin_s = submit_s
@@ -1102,8 +1134,7 @@ def main():
             row = {
                 "tier": tname,
                 "offered_tps": total_target_tps if total_target_tps > 0 else "unthrottled",
-                "accepted_batches": expected_seals,
-                "accepted_txs": expected_txs,
+                **acct,
                 "finalised_seals": fin_seals,
                 "finalised_txs": fin_txs,
                 "submit_secs": round(submit_s, 3),
@@ -1132,40 +1163,33 @@ def main():
                 pass
         print("  Terminated 8x c7a.16xlarge Prover Workers early.", flush=True)
 
-        # 6. Reconcile state, common-height finality, exact block-window peak TPS & rewards!
-        print("[6/6] Reconciling common-height finality, block-window TPS & exact rewards...", flush=True)
+        # 6. Reconcile state, contiguous common-height finality, audited block-window TPS & rewards!
+        print("[6/6] Reconciling contiguous common-height finality, block-window TPS & exact rewards...", flush=True)
         stop_sampler[0] = True
         sampler_t.join(timeout=5)
+        # Allow one extra slot so ts[end_height + 1] is committed for BENCH-001 end-of-window timing.
+        time.sleep(1.0)
         end_st = http_json(f"{val_rpcs[0]}/status", timeout=5)
         end_height = int(end_st["height"])
 
-        # Common-height finality verification across all 4 validators
+        # Contiguous common-height finality verification across ALL heights start_height..=common_h (fail-closed!)
         val_heights = []
         for v in val_nodes:
             try:
                 val_heights.append(int(http_json(f"{v['rpc']}/status", timeout=5)["height"]))
             except Exception:
                 pass
-        common_h = min(val_heights) if val_heights else end_height
-        mid_h = max(start_height, (start_height + common_h) // 2)
-        forks = []
-        common_checks = {}
-        for ch in sorted(set(h for h in (start_height, mid_h, common_h) if h >= 1)):
-            bhashes, sroots, certs = set(), set(), []
-            for v in val_nodes:
-                try:
-                    blk = http_json(f"{v['rpc']}/block/{ch}?header_only=true", timeout=10)
-                    hdr = blk.get("header") or {}
-                    bhashes.add(blk.get("block_hash") or hdr.get("state_root"))
-                    sroots.add(hdr.get("state_root"))
-                    cert = http_json(f"{v['rpc']}/finality/at/{ch}", timeout=5)
-                    certs.append(len(cert.get("attestations") or []))
-                except Exception:
-                    pass
-            div = len(bhashes) > 1 or len(sroots) > 1
-            if div:
-                forks.append(ch)
-            common_checks[ch] = {"unique_block_hashes": len(bhashes), "unique_state_roots": len(sroots), "min_cert_attestations": min(certs) if certs else 0, "diverged": div}
+        common_h = min(val_heights) if len(val_heights) >= 2 else 0
+        contiguous_check = bm.verify_contiguous_common_heights(
+            val_nodes,
+            start_height,
+            common_h,
+            fetch_block_fn=lambda v, h: http_json(f"{v['rpc']}/block/{h}?header_only=true", timeout=10),
+            fetch_cert_fn=lambda v, h: http_json(f"{v['rpc']}/finality/{h}", timeout=5),
+            min_quorum=3,
+        )
+        forks = contiguous_check["forks"]
+        common_checks = contiguous_check
 
         # Block-by-block metrics (lightweight <1 KiB ?header_only=true avoids 8 MiB cap on 65,536-tx blocks!)
         prover_st = poll_any_rpc(val_rpcs, "/prover/status", timeout=15.0)
@@ -1178,23 +1202,27 @@ def main():
         total_burned = 0
         per_val_tips: Dict[str, int] = {n: 0 for n in val_map.values()}
         per_val_blocks: Dict[str, int] = {n: 0 for n in val_map.values()}
-        for h in range(max(1, start_height - 1), end_height + 1):
+        for h in range(max(1, start_height), end_height + 2):
             try:
                 blk = http_json(f"{val_rpcs[0]}/block/{h}?header_only=true", timeout=15)
             except Exception:
                 continue
             hdr = blk.get("header") or {}
             ntx = int(blk.get("tx_count", len(blk.get("txs") or [])))
-            total_fin_txs += ntx
-            if ntx > max_txs_single:
-                max_txs_single = ntx
-            tips = int(hdr.get("priority_tips", 0) or 0)
-            burned = int(hdr.get("base_fee_burned", 0) or 0)
-            total_tips += tips
-            total_burned += burned
-            vname = val_map.get(hdr.get("proposer", ""), "unknown")
-            per_val_tips[vname] = per_val_tips.get(vname, 0) + tips
-            per_val_blocks[vname] = per_val_blocks.get(vname, 0) + 1
+            if h <= end_height:
+                total_fin_txs += ntx
+                if ntx > max_txs_single:
+                    max_txs_single = ntx
+                tips = int(hdr.get("priority_tips", 0) or 0)
+                burned = int(hdr.get("base_fee_burned", 0) or 0)
+                total_tips += tips
+                total_burned += burned
+                vname = val_map.get(hdr.get("proposer", ""), "unknown")
+                per_val_tips[vname] = per_val_tips.get(vname, 0) + tips
+                per_val_blocks[vname] = per_val_blocks.get(vname, 0) + 1
+            else:
+                tips = int(hdr.get("priority_tips", 0) or 0)
+                burned = int(hdr.get("base_fee_burned", 0) or 0)
             block_series.append((h, int(hdr.get("timestamp_ms", 0) or 0), ntx, tips, burned))
         # Authoritative on-chain supply snapshot reconciliation (covers shielded priority tips & burns)
         snap_tips = int(sup_snap.get("total_priority_tips_paid", "0") or "0")
@@ -1204,31 +1232,13 @@ def main():
         if snap_burned > total_burned:
             total_burned = snap_burned
 
-        # Strict parent-timestamp block-window peak TPS (for both >=1s single/burst & >=5s multi-block!)
-        ts_by_h = {h: ts for (h, ts, _, _, _) in block_series}
-        sealed_bs = [(h, ts, ntx) for (h, ts, ntx, _, _) in block_series if ntx >= 1024]
-        peak_5s_tps = 0.0
-        peak_5s_detail: Dict[str, Any] = {}
-        peak_burst_tps = 0.0
-        peak_burst_detail: Dict[str, Any] = {}
-        for i in range(len(sealed_bs)):
-            t_prev = ts_by_h.get(sealed_bs[i][0] - 1)
-            if t_prev is None:
-                continue
-            acc = 0
-            for j in range(i, len(sealed_bs)):
-                acc += sealed_bs[j][2]
-                dt_s = (sealed_bs[j][1] - t_prev) / 1000.0
-                if dt_s >= 0.2:
-                    tps = acc / dt_s
-                    if tps > peak_burst_tps:
-                        peak_burst_tps = tps
-                        peak_burst_detail = {"from_h": sealed_bs[i][0], "to_h": sealed_bs[j][0], "elapsed_s": round(dt_s, 3), "txs": acc, "tps": round(tps, 2)}
-                if dt_s >= 5.0:
-                    tps = acc / dt_s
-                    if tps > peak_5s_tps:
-                        peak_5s_tps = tps
-                        peak_5s_detail = {"from_h": sealed_bs[i][0], "to_h": sealed_bs[j][0], "elapsed_s": round(dt_s, 3), "txs": acc, "tps": round(tps, 2)}
+        # BENCH-001: Strictly non-inflated >= 5.0s sustained block-window TPS using ts[j + 1] - ts[i]
+        # (retires the old off-by-one ts[j] - ts[i - 1] and 0.2s single-block burst hero metric).
+        peak_5s_tps, peak_5s_detail = bm.compute_sustained_block_window_tps(
+            block_series,
+            min_window_secs=5.0,
+            min_txs_per_block=1024,
+        )
 
         # Collect per-validator mega-block stage timings (build / validate / encode / sqlite / commit)
         val_stage_timings: Dict[str, Any] = {}
@@ -1245,9 +1255,27 @@ def main():
         arch_pending = int(sup_snap.get("validator_pending_liabilities", "0") or "0")
         all_lags = [ev[1] for ev in fin_lag_events]
 
+        campaign_manifest = bm.build_campaign_manifest(
+            campaign="Planetary V — Chained HotStuff Visa-Scale Tier-64 Real-STARK Burst",
+            run_id=run_id,
+            image=args.image,
+            chain_id=CHAIN_ID,
+            protocol_version=14,
+            seals_tier=64,
+            slot_ms=300,
+            min_quorum=3,
+            validator_count=len(val_nodes),
+            prover_count=len(active_provers),
+            broadcast_all=args.broadcast_all,
+            compact_blocks=args.compact_blocks,
+            pre_sealed=True,
+            workload_profile=f"pre_sealed_shielded_batch{args.batch_size}",
+        )
+
         results = {
             "run_id": run_id,
             "campaign": "Planetary V — Chained HotStuff Visa-Scale Tier-64 Real-STARK Burst",
+            "campaign_manifest": campaign_manifest,
             "chain_id": CHAIN_ID,
             "protocol_version": 14,
             "seals_tier": 64,
@@ -1265,9 +1293,8 @@ def main():
             "max_txs_in_single_block": max_txs_single,
             "total_finalised_txs_in_blocks": total_fin_txs,
             "peak_tier_finalised_tps": max((t["finalised_tps"] for t in tier_results), default=0.0),
-            "peak_burst_block_window_tps": round(peak_burst_tps, 2),
-            "peak_burst_detail": peak_burst_detail,
-            "peak_5s_block_window_tps": round(peak_5s_tps, 2),
+            "sustained_block_window_tps": peak_5s_tps,
+            "peak_5s_block_window_tps": peak_5s_tps,
             "peak_5s_detail": peak_5s_detail,
             "finalization_lag_summary": {
                 "samples_batches": len(all_lags),
@@ -1280,6 +1307,7 @@ def main():
                 "max_s": round(max(all_lags), 3) if all_lags else None,
             },
             "common_height_finality_checks": common_checks,
+            "contiguous_finality_verified_ok": common_checks["verified_ok"],
             "forks_detected": forks,
             "rewards_summary": {
                 "validator_priority_tips_atomic": total_tips,
@@ -1306,8 +1334,8 @@ def main():
             print(f"  [warn] S3 upload failed: {e}", flush=True)
 
         print(f"=== PLANETARY I COMPLETE! Saved results to {args.out_json} ===", flush=True)
-        print(f"  Peak tier TPS: {results['peak_tier_finalised_tps']:,.1f} | Peak burst window TPS: {results['peak_burst_block_window_tps']:,.1f} | Peak >=5s TPS: {results['peak_5s_block_window_tps']:,.1f} | Max single block: {max_txs_single:,} txs!", flush=True)
-        print(f"  Total finalised: {total_fin_txs:,} txs | Forks: {len(forks)} | Spend: ${results['estimated_spend_usd']:.2f}", flush=True)
+        print(f"  Peak tier TPS: {results['peak_tier_finalised_tps']:,.1f} | Sustained >=5s block-window TPS: {results['sustained_block_window_tps']:,.1f} | Max single block: {max_txs_single:,} txs!", flush=True)
+        print(f"  Total finalised: {total_fin_txs:,} txs | Contiguous verified: {common_checks['verified_ok']} | Forks: {len(forks)} | Spend: ${results['estimated_spend_usd']:.2f}", flush=True)
     finally:
         print("=== Running mandatory Planetary I teardown ===", flush=True)
         td = teardown_planetary(run_id)

@@ -4,8 +4,8 @@
 - **Category:** Application / Private Token Standard
 - **Public Analog:** `FRC-20` / `ERC-20` (upgraded to full zero-knowledge privacy with shielded sub-maps)
 - **FRC-165 Interface ID:** `0x8aca7b37`
-- **Requires:** `FIP-114` Level 2 (Protocol V9, `v0.5.3`+)
-- **Status:** Active on Testnet (`v0.5.3+`, live & initialized on `v0.7.1` Chain `4314` (Protocol V12))
+- **Requires:** `FIP-114` Level 2 (`FTL2ST02` automatic `(chain_id, this.address)` domain binding in `v0.8.7`; `MAX_L2_PROOF_BYTES = 262,144`)
+- **Status:** Active Reference (`v0.8.7` — `examples/forlica/FRC34.for`)
 
 ## Abstract
 **FRC-34** is Fortitude's canonical fully shielded fungible token standard built on **`FIP-114` Level 2**. Unlike `FRC-20`, an `FRC-34` contract **never imports `solid:chain-ctx/context::caller-tag`**, never stores or inspects any wallet address, and hides sender addresses, recipient addresses, transfer amounts, and balances from both the contract and the validation network.
@@ -68,8 +68,11 @@ All proofs bind `domainSeparator = P2Compress(P2Hash(this.address), P2Hash(chain
 4. **Isolated Shielded KV Tree:** `kvEntries` is stored in a completely separate `shielded mapping` tree from `entries`. Creating a KV entry (`shieldedMapCreate`) binds `newStealth` to the creator's `ownerPk` and consumes deterministic `DOM_FRC34_KV_INIT` nullifier; updating (`shieldedMapUpdate`) unconditionally proves Merkle inclusion in `kvEntries`.
 5. **Encrypted Note Integrity:** Every mutating call binds `auxHash == crypto.poseidon2(encryptedNotes)` inside the STARK statement so relayers cannot strip or tamper with ML-KEM-768 encrypted note payloads.
 
-## Live Testnet Reference Deployment (Chain `4314`, Protocol V9)
-- **Contract Address:** `fort1fu3yqgffr2puun0emvrups8jmdj4fan9ratqg4vz6js3fgc0q65skg89ds` (`sPRV` / Shielded Private Token, `28,473 B` `.solid`)
+> **Canonical `verifier_id` & `FTL2ST02` Note (`FRC-002`, `ZK-010`):** In `forc >= 0.8.7`, `Fip114Program.name` canonicalizes to `IFRC34::<fnName>` regardless of concrete contract name (so every conforming `IFRC34` token shares identical verifier IDs), and `FTL2ST02` automatically binds `(chain_id, this.address)` in the host verification context. The verifier IDs in the table above correspond to historical Protocol V9 (`FTL2ST01`); run `forc --circuits` (`forc >= 0.8.7`) for `v0.8.7` `FTL2ST02` verifier IDs.
+
+## Historical Pre-`v0.8.7` Testnet Reference Deployment (Chain `4314`, Protocol V9)
+> **Deployment Note (`DOCS-004`):** The address below reflects historical pre-`v0.8.7` Protocol V9 verification; post-`v0.8.7` Maranaia deployments will be published in [FIXTURES.json](./FIXTURES.json).
+- **Historical Contract Address:** `fort1fu3yqgffr2puun0emvrups8jmdj4fan9ratqg4vz6js3fgc0q65skg89ds` (`sPRV` / Shielded Private Token, `28,473 B` `.solid`)
 - **Deploy Tx:** `677f1807360594ff3a65bc88188a7bdf360d89c722c5074f194f2dec2f0e921a`
 - **Init Tx:** `8c14343865841787620b626e2a2815a266b7fa3afa242c59c0db0ab225252a86`
 - **Live ZK-Proven Transactions:**

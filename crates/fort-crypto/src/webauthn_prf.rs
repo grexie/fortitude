@@ -14,10 +14,99 @@ use zeroize::Zeroizing;
 
 /// Frozen `v1` WebAuthn PRF evaluation salt (`prf.eval.first`).
 pub const WEBAUTHN_PRF_SALT_V1: &[u8] = b"fortitude:webauthn:prf:v1";
+/// Domain prefix for `v2` per-RP, per-chain, per-user salted WebAuthn PRF evaluation (`PQ-010`).
+pub const WEBAUTHN_PRF_SALT_V2_DOMAIN: &[u8] = b"fortitude:webauthn:prf:salt:v2:";
 
 const DERIV_IDENTITY_DOMAIN: &[u8] = b"fort:wallet:mldsa65:v1:";
 const DERIV_VIEWING_DOMAIN: &[u8] = b"fort:wallet:mlkem768:v1:";
 const DERIV_SPEND_DOMAIN: &[u8] = b"fort:wallet:spend:v1:";
+const DERIV_IDENTITY_DOMAIN_V2: &[u8] = b"fort:wallet:mldsa65:v2:";
+const DERIV_VIEWING_DOMAIN_V2: &[u8] = b"fort:wallet:mlkem768:v2:";
+const DERIV_SPEND_DOMAIN_V2: &[u8] = b"fort:wallet:spend:v2:";
+
+/// Computes a per-RP, per-chain, per-user 32-byte WebAuthn PRF evaluation salt (`PQ-010`)
+/// avoiding cross-origin / cross-chain PRF salt reuse.
+pub fn webauthn_prf_salt_v2(rp_id: &str, chain_id: u64, user_salt: &[u8; 32]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(
+        WEBAUTHN_PRF_SALT_V2_DOMAIN.len() + 4 + rp_id.len() + 8 + 32,
+    );
+    input.extend_from_slice(WEBAUTHN_PRF_SALT_V2_DOMAIN);
+    input.extend_from_slice(&(rp_id.len() as u32).to_le_bytes());
+    input.extend_from_slice(rp_id.as_bytes());
+    input.extend_from_slice(&chain_id.to_le_bytes());
+    input.extend_from_slice(user_salt);
+    crate::pq::sha3_256(&input)
+}
+
+fn expand_domain_subkey_v2(
+    domain: &[u8],
+    prf_secret: &[u8; 32],
+    rp_id: &str,
+    chain_id: u64,
+    account_index: u32,
+    out_len: usize,
+) -> Zeroizing<Vec<u8>> {
+    let mut input = Zeroizing::new(Vec::with_capacity(
+        domain.len() + 32 + 4 + rp_id.len() + 8 + 4,
+    ));
+    input.extend_from_slice(domain);
+    input.extend_from_slice(prf_secret);
+    input.extend_from_slice(&(rp_id.len() as u32).to_le_bytes());
+    input.extend_from_slice(rp_id.as_bytes());
+    input.extend_from_slice(&chain_id.to_le_bytes());
+    input.extend_from_slice(&account_index.to_le_bytes());
+    Zeroizing::new(shake256_xof(&input, out_len))
+}
+
+/// Derives a `v2` domain-, RP-, and chain-separated post-quantum `ShieldedWallet` from a 32-byte
+/// WebAuthn PRF secret (`PQ-010`).
+pub fn derive_webauthn_prf_v2_wallet(
+    prf_secret: &[u8; 32],
+    rp_id: &str,
+    chain_id: u64,
+    account_index: u32,
+) -> Result<ShieldedWallet> {
+    ensure!(
+        prf_secret.iter().any(|&b| b != 0),
+        "FIP-4337 WebAuthn PRF secret must not be all-zero"
+    );
+    ensure!(!rp_id.is_empty(), "WebAuthn rp_id must not be empty");
+    let id_seed = expand_domain_subkey_v2(
+        DERIV_IDENTITY_DOMAIN_V2,
+        prf_secret,
+        rp_id,
+        chain_id,
+        account_index,
+        32,
+    );
+    let view_seed = expand_domain_subkey_v2(
+        DERIV_VIEWING_DOMAIN_V2,
+        prf_secret,
+        rp_id,
+        chain_id,
+        account_index,
+        64,
+    );
+    let spend_vec = expand_domain_subkey_v2(
+        DERIV_SPEND_DOMAIN_V2,
+        prf_secret,
+        rp_id,
+        chain_id,
+        account_index,
+        32,
+    );
+
+    let mut spend_key = [0u8; 32];
+    spend_key.copy_from_slice(&spend_vec);
+
+    let identity_key = PqKeypair::from_seed(SigAlg::MlDsa65, &id_seed)?;
+    let viewing_key = KemKeypair::from_seed(&view_seed)?;
+    Ok(ShieldedWallet {
+        spend_key,
+        viewing_key,
+        identity_key,
+    })
+}
 
 fn expand_domain_subkey(domain: &[u8], prf_secret: &[u8; 32], account_index: u32, out_len: usize) -> Zeroizing<Vec<u8>> {
     let mut input = Zeroizing::new(Vec::with_capacity(domain.len() + 32 + 4));
@@ -90,5 +179,29 @@ mod tests {
 
         // Zero secret must fail closed
         assert!(derive_webauthn_prf_v1_wallet(&[0u8; 32], 0).is_err());
+    }
+
+    #[test]
+    fn pq010_webauthn_prf_v2_separates_rp_id_chain_id_and_user_salt() {
+        let secret = [0x5au8; 32];
+        // 4134 = Mainnet, 4314 = Maranaia Testnet
+        let s1 = webauthn_prf_salt_v2("app.fortitude.network", 4134, &[0x11; 32]);
+        let s2 = webauthn_prf_salt_v2("app.fortitude.network", 4314, &[0x11; 32]);
+        let s3 = webauthn_prf_salt_v2("evil.example", 4134, &[0x11; 32]);
+        let s4 = webauthn_prf_salt_v2("app.fortitude.network", 4134, &[0x22; 32]);
+        assert_ne!(s1, s2);
+        assert_ne!(s1, s3);
+        assert_ne!(s1, s4);
+
+        let w_main = derive_webauthn_prf_v2_wallet(&secret, "app.fortitude.network", 4134, 0).unwrap();
+        let w_test = derive_webauthn_prf_v2_wallet(&secret, "app.fortitude.network", 4314, 0).unwrap();
+        let w_rp = derive_webauthn_prf_v2_wallet(&secret, "other.fortitude.network", 4134, 0).unwrap();
+        let w_v1 = derive_webauthn_prf_v1_wallet(&secret, 0).unwrap();
+        assert_ne!(w_main.spend_key, w_test.spend_key);
+        assert_ne!(w_main.spend_key, w_rp.spend_key);
+        assert_ne!(w_main.spend_key, w_v1.spend_key);
+        assert_ne!(w_main.identity_key.pubkey, w_test.identity_key.pubkey);
+        assert!(derive_webauthn_prf_v2_wallet(&[0u8; 32], "app.fortitude.network", 4134, 0).is_err());
+        assert!(derive_webauthn_prf_v2_wallet(&secret, "", 4134, 0).is_err());
     }
 }

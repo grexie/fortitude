@@ -185,7 +185,7 @@ fn epic5_all_contracts_compile_under_64k_with_exact_frc165_ids_and_upgrade_diff(
 
 #[tokio::test]
 async fn epic5_frc721_frc1155_frc4626_live_vm_execution() {
-    let vm = FortVm::with_v8_defaults().unwrap();
+    let vm = FortVm::with_v13_defaults().unwrap();
     let provider = Arc::new(MemoryStateProvider::new());
     let alice = [0x11u8; 32];
     let bob = [0x22u8; 32];
@@ -390,9 +390,10 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     b.accounts.insert(proxy_addr, Account { code_hash: Some(p_proxy.code_hash), ..Default::default() });
     provider.commit_batch(b).unwrap();
 
-    let mut init_p = Vec::from(fip4_selector("init(bytes32,tag32)"));
+    let mut init_p = Vec::from(fort_crypto::INIT_SELECTOR);
     init_p.extend_from_slice(uups_addr.as_bytes());
     init_p.extend_from_slice(&admin);
+    push_bytes(&mut init_p, &[]);
     exec_call(&provider, &vm, proxy_addr, p_proxy.code_hash, &p_proxy.component_bytes, admin, 10, init_p)
         .await
         .expect("init proxy");
@@ -493,9 +494,11 @@ async fn epic5_fip1967_uups_timelock_freeze_and_fip4337_aa_session_keys() {
     b.accounts.insert(aa_addr, Account { code_hash: Some(p_aa.code_hash), ..Default::default() });
     provider.commit_batch(b).unwrap();
 
-    let mut init_aa = Vec::from(fip4_selector("init(tag32,tag32)"));
+    let mut init_aa = Vec::from(fort_crypto::INIT_SELECTOR);
     init_aa.extend_from_slice(&admin);
     init_aa.extend_from_slice(&guardian);
+    init_aa.extend_from_slice(&4314u64.to_le_bytes());
+    init_aa.extend_from_slice(&[0x42u8; 32]);
     exec_call(&provider, &vm_v13, aa_addr, p_aa.code_hash, &p_aa.component_bytes, admin, 20, init_aa)
         .await
         .expect("init AA");

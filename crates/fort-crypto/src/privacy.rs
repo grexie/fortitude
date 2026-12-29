@@ -16,12 +16,14 @@
 //!    — never the user's real `fort1...` address or persistent ML-DSA-65 public key.
 
 use crate::address::Address;
+use crate::fuel::PqFuelSchedule;
 use crate::pq::{
     random_bytes, sha3_256, shake256_xof, ExpandedKemDecapsulator, KemKeypair, PqKeypair, SigAlg,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use fort_zk::koala::{
-    bytes32_to_koala_hashed, bytes32_to_koala_strict, koala_asset_id_to_digest,
+    bytes32_to_koala_hashed, bytes32_to_koala_strict,
+    compute_custody_transform_context_hash_v2_raw, koala_asset_id_to_digest,
     koala_compute_note_commitment_bytes as compute_note_commitment_bytes,
     koala_compute_nullifier_bytes as compute_nullifier_bytes,
     koala_compute_value_commitment_bytes as compute_value_commitment_bytes,
@@ -39,13 +41,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const NATIVE_FORT_ASSET_ID: [u8; 32] = [0u8; 32];
 /// Canonical fixed shielded arity (`2` inputs / `2` outputs) so 1-in/1-out, 1-in/2-out,
 /// and 2-in/2-out sends have identical on-chain shape and cannot be fingerprinted.
 pub const CANONICAL_MIN_OUTPUTS: usize = 2;
 pub const CANONICAL_SHIELDED_INPUTS: usize = 2;
+/// Canonical ML-KEM-768 ciphertext size in bytes (NIST FIPS 203).
+pub const ML_KEM_768_CIPHERTEXT_LEN: usize = 1088;
 /// Fixed plaintext note payload size: value(16) + asset_id(32) + blinding(32) + memo(64) = 144 bytes.
 pub const FIXED_NOTE_PLAINTEXT_LEN: usize = 16 + 32 + 32 + 64;
 /// Shielded proof wire version for Fortitude v0.5.1 KoalaBear + Poseidon2 Plonky3 FRI ZK-STARK.
@@ -59,7 +63,45 @@ const ENC_NOTES_HASH_DOMAIN: &[u8] = b"fort:enc-notes:v1:";
 const ETAG_DOMAIN: &[u8] = b"fort:etag:v1:";
 const ENC_KEY_DOMAIN: &[u8] = b"fort:enc:v1:";
 const MAC_DOMAIN: &[u8] = b"fort:mac:v1:";
+const ENC_KEY_DOMAIN_V2: &[u8] = b"fort:enc:v2:";
+const MAC_DOMAIN_V2: &[u8] = b"fort:mac:v2:";
+const ETAG_DOMAIN_V2: &[u8] = b"fort:etag:v2:";
+const KDF_SUBKEY_DOMAIN_V2: &[u8] = b"fort:kdf:subkey:v2:";
+const WALLET_SPEND_KDF_LABEL: &[u8] = b"shielded-wallet:spend-key";
+const WALLET_VIEWING_KDF_LABEL: &[u8] = b"shielded-wallet:mlkem768-viewing";
+const WALLET_IDENTITY_KDF_LABEL: &[u8] = b"shielded-wallet:mldsa65-identity";
+const FRC135_ALIAS_KEY_DOMAIN: &[u8] = b"fort:frc135:alias-owner:v1:";
 const PROOF_CHALLENGE_DOMAIN: &[u8] = b"fort:zk:fs:v2:";
+
+/// Domain-separated SHAKE256 subkey derivation helper (`PQ-010`).
+///
+/// Rejects all-zero master seeds and empty domain labels, and length-frames `domain_label`
+/// so distinct subsystems (wallet spend key, viewing key, identity key, faucet, alias keys)
+/// never share keystream slices.
+pub fn derive_subkey_seed(
+    master: &[u8; 32],
+    domain_label: &[u8],
+    out_len: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(
+        master.iter().any(|&b| b != 0),
+        "PQ-010: master seed cannot be all-zero"
+    );
+    ensure!(
+        !domain_label.is_empty(),
+        "PQ-010: KDF domain label must not be empty"
+    );
+    ensure!(out_len > 0, "PQ-010: KDF output length must be non-zero");
+    let mut input = Zeroizing::new(Vec::with_capacity(
+        KDF_SUBKEY_DOMAIN_V2.len() + 4 + domain_label.len() + 32 + 4,
+    ));
+    input.extend_from_slice(KDF_SUBKEY_DOMAIN_V2);
+    input.extend_from_slice(&(domain_label.len() as u32).to_le_bytes());
+    input.extend_from_slice(domain_label);
+    input.extend_from_slice(master);
+    input.extend_from_slice(&(out_len as u32).to_le_bytes());
+    Ok(Zeroizing::new(shake256_xof(&input, out_len)))
+}
 
 /// Public payment coordinates for receiving shielded FORT without exposing an on-chain balance.
 /// Senders use `(spend_pk, viewing_ek)` to derive a fresh one-time stealth note cryptographically
@@ -107,6 +149,8 @@ impl Drop for ShieldedWallet {
     }
 }
 
+impl ZeroizeOnDrop for ShieldedWallet {}
+
 impl std::fmt::Debug for ShieldedWallet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShieldedWallet")
@@ -127,7 +171,11 @@ impl ShieldedWallet {
         })
     }
 
-    /// Deterministically creates a wallet from a 32-byte master seed (useful for tests/recovery/faucet).
+    /// Legacy v1 deterministic wallet derivation from a 32-byte master seed.
+    ///
+    /// Preserved strictly for Grexie Vault Go cross-vector parity and historical recovery.
+    /// New code and faucets SHOULD use [`Self::from_master_seed_v2`] or
+    /// [`Self::from_master_seed_domain_separated`] (`PQ-010`) for explicit per-subkey KDF labels.
     pub fn from_master_seed(master: &[u8; 32]) -> Result<Self> {
         // `[ZK-09]` Reject all-zero master seed to prevent accidental zero-entropy wallets.
         if master.iter().all(|&b| b == 0) {
@@ -142,6 +190,53 @@ impl ShieldedWallet {
             viewing_key,
             identity_key,
         })
+    }
+
+    /// Derives a `ShieldedWallet` from a 32-byte master seed using explicit per-subkey KDF domain
+    /// separation (`PQ-010`) with automatic zeroization of all intermediate key material.
+    pub fn from_master_seed_v2(master: &[u8; 32]) -> Result<Self> {
+        Self::from_master_seed_domain_separated(master, b"default")
+    }
+
+    /// Derives a context- and subkey-domain-separated `ShieldedWallet` (`PQ-010`), e.g. allowing
+    /// faucets, relays, and per-network wallets to isolate every subkey cleanly under `context_domain`.
+    pub fn from_master_seed_domain_separated(
+        master: &[u8; 32],
+        context_domain: &[u8],
+    ) -> Result<Self> {
+        ensure!(
+            !context_domain.is_empty(),
+            "PQ-010: wallet derivation context_domain must not be empty"
+        );
+        let scoped_master_vec = derive_subkey_seed(master, context_domain, 32)?;
+        let scoped_master = Zeroizing::new(<[u8; 32]>::try_from(scoped_master_vec.as_slice()).unwrap());
+        let spend_vec = derive_subkey_seed(&scoped_master, WALLET_SPEND_KDF_LABEL, 32)?;
+        let view_vec = derive_subkey_seed(&scoped_master, WALLET_VIEWING_KDF_LABEL, 64)?;
+        let id_vec = derive_subkey_seed(&scoped_master, WALLET_IDENTITY_KDF_LABEL, 32)?;
+        let mut spend_key = [0u8; 32];
+        spend_key.copy_from_slice(&spend_vec);
+        let viewing_key = KemKeypair::from_seed(&view_vec)?;
+        let identity_key = PqKeypair::from_seed(SigAlg::MlDsa65, &id_vec)?;
+        Ok(Self {
+            spend_key,
+            viewing_key,
+            identity_key,
+        })
+    }
+
+    /// Derives an unlinkable per-alias ML-DSA-65 `ownerPk` keypair for `FRC-135` alias
+    /// registration (`PRIVACY-008`), preventing cross-alias correlation from reusing the wallet's
+    /// primary `identity_key`.
+    pub fn derive_alias_identity_key(&self, alias_context: &[u8]) -> Result<PqKeypair> {
+        ensure!(
+            !alias_context.is_empty(),
+            "PRIVACY-008: alias_context must not be empty"
+        );
+        let mut label = Vec::with_capacity(FRC135_ALIAS_KEY_DOMAIN.len() + alias_context.len());
+        label.extend_from_slice(FRC135_ALIAS_KEY_DOMAIN);
+        label.extend_from_slice(alias_context);
+        let seed = derive_subkey_seed(&self.spend_key, &label, 32)?;
+        PqKeypair::from_seed(SigAlg::MlDsa65, &seed)
     }
 
     pub fn spend_pk(&self) -> [u8; 32] {
@@ -217,7 +312,7 @@ impl ShieldedWallet {
         ))
     }
 
-    /// Attempts to scan and decrypt an on-chain `(commitment, EncryptedNote)` pair.
+    /// Attempts to scan and decrypt a legacy `v1` `(commitment, EncryptedNote)` pair.
     /// Returns `Some(ShieldedNote)` iff this wallet is the intended recipient (`spend_pk` + `viewing_key`).
     pub fn try_open_note(
         &self,
@@ -225,6 +320,28 @@ impl ShieldedWallet {
         encrypted: &EncryptedNote,
     ) -> Option<ShieldedNote> {
         encrypted.try_open(&self.viewing_key, &self.spend_pk(), expected_commitment)
+    }
+
+    /// Attempts to decrypt a `v2` chain- and commitment-bound `(commitment, EncryptedNote)` (`PQ-009`).
+    pub fn try_open_note_v2(
+        &self,
+        expected_commitment: &[u8; 32],
+        encrypted: &EncryptedNote,
+        chain_id: u64,
+    ) -> Option<ShieldedNote> {
+        encrypted.try_open_v2(&self.viewing_key, &self.spend_pk(), chain_id, expected_commitment)
+    }
+
+    /// Dual-mode decryption (`PQ-009`): attempts `v2` (chain- and commitment-bound) first and falls
+    /// back to legacy `v1` so wallets seamlessly discover notes sealed under either AEAD version.
+    pub fn try_open_note_compat(
+        &self,
+        expected_commitment: &[u8; 32],
+        encrypted: &EncryptedNote,
+        chain_id: u64,
+    ) -> Option<ShieldedNote> {
+        self.try_open_note_v2(expected_commitment, encrypted, chain_id)
+            .or_else(|| self.try_open_note(expected_commitment, encrypted))
     }
 
     /// Creates a reusable `NoteScanner` with a pre-expanded ML-KEM-768 decapsulation key
@@ -253,8 +370,38 @@ impl NoteScanner {
         encrypted.try_open_with_decapsulator(&self.decapsulator, &self.spend_pk, expected_commitment)
     }
 
-    /// Scans a slice of `(commitment, EncryptedNote)` pairs concurrently across all CPU cores,
-    /// returning `(index, ShieldedNote)` for every note owned by this wallet.
+    /// High-throughput `v2` decryption bound to `(chain_id, expected_commitment)` (`PQ-009`).
+    pub fn try_open_note_v2(
+        &self,
+        expected_commitment: &[u8; 32],
+        encrypted: &EncryptedNote,
+        chain_id: u64,
+    ) -> Option<ShieldedNote> {
+        encrypted.try_open_v2_with_decapsulator(
+            &self.decapsulator,
+            &self.spend_pk,
+            chain_id,
+            expected_commitment,
+        )
+    }
+
+    /// Dual-mode high-throughput decryption (`PQ-009`): attempts `v2` first, then legacy `v1`,
+    /// reusing a single ML-KEM-768 decapsulation across both checks!
+    pub fn try_open_note_compat(
+        &self,
+        expected_commitment: &[u8; 32],
+        encrypted: &EncryptedNote,
+        chain_id: u64,
+    ) -> Option<ShieldedNote> {
+        encrypted.try_open_compat_with_decapsulator(
+            &self.decapsulator,
+            &self.spend_pk,
+            chain_id,
+            expected_commitment,
+        )
+    }
+
+    /// Scans a slice of legacy `v1` `(commitment, EncryptedNote)` pairs concurrently across all CPU cores.
     pub fn scan_notes_parallel(
         &self,
         notes: &[([u8; 32], EncryptedNote)],
@@ -267,11 +414,29 @@ impl NoteScanner {
             })
             .collect()
     }
+
+    /// Scans a slice of `(commitment, EncryptedNote)` pairs concurrently across all CPU cores,
+    /// supporting both `v2` (bound to `chain_id`) and legacy `v1` notes (`PQ-009`).
+    pub fn scan_notes_parallel_compat(
+        &self,
+        notes: &[([u8; 32], EncryptedNote)],
+        chain_id: u64,
+    ) -> Vec<(usize, ShieldedNote)> {
+        notes
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, (cm, enc))| {
+                self.try_open_note_compat(cm, enc, chain_id)
+                    .map(|note| (idx, note))
+            })
+            .collect()
+    }
 }
 
 /// Plaintext shielded note (strictly off-chain private witness: only visible to sender during
-/// creation and recipient after ML-KEM-768 decryption; zeroized automatically on drop).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// creation and recipient after ML-KEM-768 decryption; zeroized automatically on drop; redacted
+/// `Debug` omits secret `blinding` and `shared_secret` fields per `PQ-009` / `Grok PQ-001`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedNote {
     /// Amount in smallest indivisible base units (`u128`, integer-only).
     pub value: u128,
@@ -293,6 +458,19 @@ pub struct ShieldedNote {
     pub shared_secret: [u8; 32],
 }
 
+impl std::fmt::Debug for ShieldedNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShieldedNote")
+            .field("value", &self.value)
+            .field("stealth_pk_hash", &hex::encode(self.stealth_pk_hash))
+            .field("asset_id", &hex::encode(self.asset_id))
+            .field("blinding", &"[REDACTED]")
+            .field("memo_len", &self.memo.len())
+            .field("shared_secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl Drop for ShieldedNote {
     fn drop(&mut self) {
         self.value.zeroize();
@@ -301,6 +479,8 @@ impl Drop for ShieldedNote {
         self.shared_secret.zeroize();
     }
 }
+
+impl ZeroizeOnDrop for ShieldedNote {}
 
 impl ShieldedNote {
     /// Computes the canonical algebraic KoalaBear/Poseidon2 note commitment.
@@ -360,6 +540,57 @@ fn compute_note_mac(shared_secret: &[u8; 32], kem_ct: &[u8], ciphertext: &[u8]) 
     sha3_256(&buf)
 }
 
+fn derive_ephemeral_tag_v2(
+    shared_secret: &[u8; 32],
+    chain_id: u64,
+    note_commitment: &[u8; 32],
+) -> [u8; 4] {
+    let mut buf = Zeroizing::new(Vec::with_capacity(ETAG_DOMAIN_V2.len() + 32 + 8 + 32));
+    buf.extend_from_slice(ETAG_DOMAIN_V2);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    buf.extend_from_slice(note_commitment);
+    let h = sha3_256(&buf);
+    [h[0], h[1], h[2], h[3]]
+}
+
+fn derive_keystream_v2(
+    shared_secret: &[u8; 32],
+    chain_id: u64,
+    note_commitment: &[u8; 32],
+    kem_ct: &[u8],
+    len: usize,
+) -> Zeroizing<Vec<u8>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        ENC_KEY_DOMAIN_V2.len() + 32 + 8 + 32 + kem_ct.len(),
+    ));
+    buf.extend_from_slice(ENC_KEY_DOMAIN_V2);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    buf.extend_from_slice(note_commitment);
+    buf.extend_from_slice(kem_ct);
+    Zeroizing::new(shake256_xof(&buf, len))
+}
+
+fn compute_note_mac_v2(
+    shared_secret: &[u8; 32],
+    chain_id: u64,
+    note_commitment: &[u8; 32],
+    kem_ct: &[u8],
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        MAC_DOMAIN_V2.len() + 32 + 8 + 32 + kem_ct.len() + ciphertext.len(),
+    ));
+    buf.extend_from_slice(MAC_DOMAIN_V2);
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    buf.extend_from_slice(note_commitment);
+    buf.extend_from_slice(kem_ct);
+    buf.extend_from_slice(ciphertext);
+    sha3_256(&buf)
+}
+
 /// Fixed-size, post-quantum encrypted note envelope stored on-chain.
 ///
 /// Contains ZERO recipient address, ZERO static view tag, and ZERO plaintext amount.
@@ -413,9 +644,213 @@ impl EncryptedNote {
         )
     }
 
+    /// Validates exact canonical `EncryptedNote` wire sizes (`1,088 B` ML-KEM-768 ciphertext +
+    /// `144 B` encrypted note payload) (`ZK-001`, `MONETARY-014`).
+    pub fn validate_canonical_wire_sizes(&self) -> Result<()> {
+        ensure!(
+            self.kem_ciphertext.len() == ML_KEM_768_CIPHERTEXT_LEN,
+            "EncryptedNote kem_ciphertext length {} != canonical {ML_KEM_768_CIPHERTEXT_LEN}",
+            self.kem_ciphertext.len()
+        );
+        ensure!(
+            self.ciphertext.len() == FIXED_NOTE_PLAINTEXT_LEN,
+            "EncryptedNote ciphertext length {} != canonical {FIXED_NOTE_PLAINTEXT_LEN}",
+            self.ciphertext.len()
+        );
+        Ok(())
+    }
+
+    /// Seals a new shielded note using the `v2` AEAD (`PQ-009`) binding `chain_id`,
+    /// `note_commitment`, and `kem_ciphertext` into BOTH the keystream and authentication MAC
+    /// so cross-chain or cross-note reuse can never leak `pt1 XOR pt2`.
+    pub fn seal_v2(
+        recipient: &ShieldedPaymentAddress,
+        chain_id: u64,
+        value: u128,
+        asset_id: [u8; 32],
+        memo: &[u8],
+    ) -> Result<(ShieldedNote, Self)> {
+        let _ = bytes32_to_koala_strict(&recipient.spend_pk)
+            .map_err(|e| anyhow!("cannot seal note to non-KoalaBear spend_pk: {e}"))?;
+        if memo.len() > 64 {
+            bail!(
+                "encrypted note memo length {} exceeds 64-byte maximum",
+                memo.len()
+            );
+        }
+        let (kem_ciphertext, shared_secret) = KemKeypair::encapsulate(&recipient.viewing_ek)?;
+        let shared_secret = Zeroizing::new(shared_secret);
+        let blinding = Zeroizing::new(random_bytes::<32>()?);
+        let stealth_pk_hash =
+            try_koala_derive_stealth_pk_hash_bytes(&recipient.spend_pk, &shared_secret, &blinding)
+                .map_err(|e| anyhow!("invalid recipient spend_pk: {e}"))?;
+
+        let mut padded_memo = Zeroizing::new([0u8; 64]);
+        padded_memo[..memo.len()].copy_from_slice(memo);
+        let note = ShieldedNote {
+            value,
+            stealth_pk_hash,
+            asset_id,
+            blinding: *blinding,
+            memo: padded_memo.to_vec(),
+            shared_secret: *shared_secret,
+        };
+        let note_cm = note.commitment();
+
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(FIXED_NOTE_PLAINTEXT_LEN));
+        plaintext.extend_from_slice(&value.to_le_bytes());
+        plaintext.extend_from_slice(&asset_id);
+        plaintext.extend_from_slice(&*blinding);
+        plaintext.extend_from_slice(&*padded_memo);
+
+        let keystream = derive_keystream_v2(
+            &shared_secret,
+            chain_id,
+            &note_cm,
+            &kem_ciphertext,
+            FIXED_NOTE_PLAINTEXT_LEN,
+        );
+        let ciphertext: Vec<u8> = plaintext
+            .iter()
+            .zip(keystream.iter())
+            .map(|(p, k)| p ^ k)
+            .collect();
+        let ephemeral_tag = derive_ephemeral_tag_v2(&shared_secret, chain_id, &note_cm);
+        let mac = compute_note_mac_v2(
+            &shared_secret,
+            chain_id,
+            &note_cm,
+            &kem_ciphertext,
+            &ciphertext,
+        );
+        Ok((
+            note,
+            Self {
+                kem_ciphertext,
+                ephemeral_tag,
+                ciphertext,
+                mac,
+            },
+        ))
+    }
+
+    /// Decrypts a `v2` chain- and commitment-bound `EncryptedNote` (`PQ-009`).
+    pub fn try_open_v2(
+        &self,
+        viewing_key: &KemKeypair,
+        spend_pk: &[u8; 32],
+        chain_id: u64,
+        expected_commitment: &[u8; 32],
+    ) -> Option<ShieldedNote> {
+        if self.validate_canonical_wire_sizes().is_err() {
+            return None;
+        }
+        let shared_secret = Zeroizing::new(viewing_key.decapsulate(&self.kem_ciphertext).ok()?);
+        self.try_open_v2_with_shared_secret(&shared_secret, spend_pk, chain_id, expected_commitment)
+    }
+
+    /// High-throughput `v2` decryption using a pre-expanded `ExpandedKemDecapsulator` (`PQ-009`).
+    pub fn try_open_v2_with_decapsulator(
+        &self,
+        decapsulator: &ExpandedKemDecapsulator,
+        spend_pk: &[u8; 32],
+        chain_id: u64,
+        expected_commitment: &[u8; 32],
+    ) -> Option<ShieldedNote> {
+        if self.validate_canonical_wire_sizes().is_err() {
+            return None;
+        }
+        let shared_secret = Zeroizing::new(decapsulator.decapsulate(&self.kem_ciphertext).ok()?);
+        self.try_open_v2_with_shared_secret(&shared_secret, spend_pk, chain_id, expected_commitment)
+    }
+
+    /// Dual-mode decryption reusing a single ML-KEM-768 decapsulation: tries `v2` first, then `v1` (`PQ-009`).
+    pub fn try_open_compat_with_decapsulator(
+        &self,
+        decapsulator: &ExpandedKemDecapsulator,
+        spend_pk: &[u8; 32],
+        chain_id: u64,
+        expected_commitment: &[u8; 32],
+    ) -> Option<ShieldedNote> {
+        let shared_secret = Zeroizing::new(decapsulator.decapsulate(&self.kem_ciphertext).ok()?);
+        if self.validate_canonical_wire_sizes().is_ok() {
+            if let Some(n) = self.try_open_v2_with_shared_secret(
+                &shared_secret,
+                spend_pk,
+                chain_id,
+                expected_commitment,
+            ) {
+                return Some(n);
+            }
+        }
+        self.try_open_with_shared_secret(&shared_secret, spend_pk, expected_commitment)
+    }
+
+    fn try_open_v2_with_shared_secret(
+        &self,
+        shared_secret: &[u8; 32],
+        spend_pk: &[u8; 32],
+        chain_id: u64,
+        expected_commitment: &[u8; 32],
+    ) -> Option<ShieldedNote> {
+        let tag_ok = derive_ephemeral_tag_v2(shared_secret, chain_id, expected_commitment)
+            .ct_eq(&self.ephemeral_tag);
+        let mac_ok = compute_note_mac_v2(
+            shared_secret,
+            chain_id,
+            expected_commitment,
+            &self.kem_ciphertext,
+            &self.ciphertext,
+        )
+        .ct_eq(&self.mac);
+        if !bool::from(tag_ok & mac_ok) {
+            return None;
+        }
+        let keystream = derive_keystream_v2(
+            shared_secret,
+            chain_id,
+            expected_commitment,
+            &self.kem_ciphertext,
+            FIXED_NOTE_PLAINTEXT_LEN,
+        );
+        let plaintext = Zeroizing::new(
+            self.ciphertext
+                .iter()
+                .zip(keystream.iter())
+                .map(|(c, k)| c ^ k)
+                .collect::<Vec<u8>>(),
+        );
+        let value = u128::from_le_bytes(plaintext[0..16].try_into().ok()?);
+        let asset_id: [u8; 32] = plaintext[16..48].try_into().ok()?;
+        let blinding: [u8; 32] = plaintext[48..80].try_into().ok()?;
+        let memo = plaintext[80..144].to_vec();
+        let stealth_pk_hash =
+            try_koala_derive_stealth_pk_hash_bytes(spend_pk, shared_secret, &blinding).ok()?;
+        let note = ShieldedNote {
+            value,
+            stealth_pk_hash,
+            asset_id,
+            blinding,
+            memo,
+            shared_secret: *shared_secret,
+        };
+        if bool::from(note.commitment().ct_eq(expected_commitment)) {
+            Some(note)
+        } else {
+            None
+        }
+    }
+
     /// Deterministically seals a shielded note from explicit consensus-derived `(kem_seed, blinding)`
     /// using FIPS 203 deterministic ML-KEM-768 encapsulation (`[S-02]`), guaranteeing bit-for-bit
     /// identical `note_commitment`, `encrypted_note`, and `note_root` across all validators & replays.
+    ///
+    /// # Security Warning (`PRIVACY-002`)
+    /// Because ML-KEM-768 encapsulation is deterministic from `kem_seed`, ANY observer who knows the
+    /// public inputs that derived `(kem_seed, blinding)` and the recipient's `forts2:` address can
+    /// re-run this function and test ciphertext equality. **Deterministic payouts are public-amount
+    /// and public-recipient** — never use this for confidential transfers; use CSPRNG [`Self::seal`]
+    /// or [`Self::seal_v2`] (off-chain `emit-sealed-output`) whenever confidentiality is required!
     pub fn seal_deterministic(
         recipient: &ShieldedPaymentAddress,
         value: u128,
@@ -751,6 +1186,37 @@ impl ShieldedPublicInputs {
         sha3_256(&buf)
     }
 
+    /// Validates all `ZK-001` & `MONETARY-005` structural invariants required before admitting
+    /// a transaction into a Protocol V14+ `SealedBatch` or verifying a batch-covered block tx:
+    /// 1. Exactly 2 pairwise-distinct nullifiers & 2 pairwise-distinct output commitments.
+    /// 2. `output_commitments.len() == encrypted_notes.len()` with exact canonical wire sizes.
+    /// 3. `self.encrypted_notes_hash == hash_encrypted_notes(encrypted_notes)`.
+    /// 4. `fee > 0` and `gas_limit > pq_fuel.shielded_proof_verify`.
+    /// 5. `disclosed_value.unwrap_or(0) == 0 && !has_mode_b_deposit` (no reverting FIP-115 deposit
+    ///    poisoning of sealed batches).
+    pub fn validate_sealed_batch_tx_invariants(
+        &self,
+        encrypted_notes: &[EncryptedNote],
+        pq_fuel: &PqFuelSchedule,
+    ) -> Result<()> {
+        validate_sealed_batch_tx_fields(
+            &self.nullifiers,
+            &self.output_commitments,
+            encrypted_notes,
+            self.fee,
+            self.gas_limit,
+            self.disclosed_value,
+            self.has_mode_b_deposit,
+            pq_fuel,
+        )?;
+        let expected_enc_hash = hash_encrypted_notes(encrypted_notes);
+        ensure!(
+            self.encrypted_notes_hash == expected_enc_hash,
+            "ZK-001: SealedBatch tx encrypted_notes_hash mismatch"
+        );
+        Ok(())
+    }
+
     /// Converts these transaction public inputs into strictly canonical `fort-zk` v0.5.0 KoalaBear STARK inputs.
     pub fn to_koala_inputs(&self) -> Result<KoalaPublic> {
         if self.nullifiers.len() != CANONICAL_SHIELDED_INPUTS {
@@ -807,7 +1273,8 @@ impl ShieldedPublicInputs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedProof {
     pub version: u8,
-    /// Canonical `FTKOAL01` Plonky3 FRI STARK proof bytes (~54 KB, 122-bit classical / 113-bit Grover-adjusted conjectured security, zero trusted setup).
+    /// Canonical `FTKOAL01` Plonky3 FRI STARK proof bytes (~77 KB, `v0.8.7` hardened: `83.0`-bit proven
+    /// Johnson LDR / `97.8`-bit conjectured single-proof soundness under `p3-security`, zero trusted setup).
     #[serde(with = "crate::hex_serde::bytes")]
     pub stark_proof: Vec<u8>,
 }
@@ -817,12 +1284,13 @@ pub trait ShieldedProofVerifier: Send + Sync {
     fn verify(&self, public_inputs: &ShieldedPublicInputs, proof: &ShieldedProof) -> bool;
 }
 
-/// Production Post-Quantum Plonky3 FRI ZK-STARK Shielded Proof Engine (`v0.5.1`).
+/// Production Post-Quantum Plonky3 FRI ZK-STARK Shielded Proof Engine (`v0.8.7`).
 ///
-/// Zero trusted setup, 122-bit classical / 113-bit Grover-adjusted conjectured leaf FRI security
-/// (130-bit classical / 120-bit Grover-adjusted + 8-bit commit PoW on outer BLAKE3 batch seals) over
-/// KoalaBear (`p = 2^31 - 2^24 + 1`), Poseidon2-16 algebraic hashing, `HidingFriPcs` +
-/// `MerkleTreeHidingMmcs` ZK blinding.
+/// Zero trusted setup, `p3-security`-gated FRI soundness (`83.0`-bit proven Johnson LDR /
+/// `97.8`-bit conjectured on recursive leaves; `89.6`-bit proven / `113.7`-bit conjectured on
+/// outer BLAKE3 batch seals; `96.6–98.3`-bit proven / `113.1–116.0`-bit conjectured on standalone
+/// L2/custody/SDR STARKs) over KoalaBear (`p = 2^31 - 2^24 + 1`), Poseidon2-16 algebraic hashing,
+/// `HidingFriPcs` + `MerkleTreeHidingMmcs` ZK blinding.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StarkShieldedEngine;
 
@@ -853,6 +1321,10 @@ impl StarkShieldedEngine {
                 CANONICAL_MIN_OUTPUTS
             );
         }
+        validate_shielded_tx_commitments(
+            &public_inputs.nullifiers,
+            &public_inputs.output_commitments,
+        )?;
         let koala_pub = public_inputs.to_koala_inputs()?;
         let sk_digest = bytes32_to_koala_hashed(&wallet.spend_key);
 
@@ -1011,14 +1483,516 @@ impl ShieldedProofVerifier for StarkShieldedEngine {
         {
             return false;
         }
-        // Reject duplicate nullifiers within the same transaction.
-        let unique_nfs: HashSet<[u8; 32]> = public_inputs.nullifiers.iter().copied().collect();
-        if unique_nfs.len() != public_inputs.nullifiers.len() {
+        // Reject duplicate nullifiers AND duplicate output commitments within the same transaction (`MONETARY-005`).
+        if validate_shielded_tx_commitments(
+            &public_inputs.nullifiers,
+            &public_inputs.output_commitments,
+        )
+        .is_err()
+        {
             return false;
         }
         let Ok(koala_pub) = public_inputs.to_koala_inputs() else {
             return false;
         };
         verify_koala_shielded_leaf(&proof.stark_proof, &koala_pub).is_ok()
+    }
+}
+
+// ===========================================================================
+// v0.8.7 Remediation Helpers (ZK-001, ZK-005, PQ-005, PRIVACY-002/007, MONETARY-005/014)
+// ===========================================================================
+
+/// Rejects duplicate output commitments within a transaction (`MONETARY-005`).
+pub fn validate_unique_output_commitments(output_commitments: &[[u8; 32]]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(output_commitments.len());
+    for (idx, cm) in output_commitments.iter().enumerate() {
+        ensure!(
+            seen.insert(*cm),
+            "MONETARY-005: duplicate output commitment at index {idx}"
+        );
+    }
+    Ok(())
+}
+
+/// Validates uniqueness of both nullifiers and output commitments within a shielded transaction (`MONETARY-005`).
+pub fn validate_shielded_tx_commitments(
+    nullifiers: &[[u8; 32]],
+    output_commitments: &[[u8; 32]],
+) -> Result<()> {
+    let mut seen_nf = HashSet::with_capacity(nullifiers.len());
+    for (idx, nf) in nullifiers.iter().enumerate() {
+        ensure!(
+            seen_nf.insert(*nf),
+            "duplicate nullifier at index {idx}"
+        );
+    }
+    validate_unique_output_commitments(output_commitments)
+}
+
+/// Standalone `ZK-001` & `MONETARY-005` structural invariant checker for Protocol V14+
+/// `SealedBatch` admission and consensus block-seal verification.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_sealed_batch_tx_fields(
+    nullifiers: &[[u8; 32]],
+    output_commitments: &[[u8; 32]],
+    encrypted_notes: &[EncryptedNote],
+    fee: u128,
+    gas_limit: u64,
+    disclosed_value: Option<u128>,
+    has_mode_b_deposit: bool,
+    pq_fuel: &PqFuelSchedule,
+) -> Result<()> {
+    ensure!(
+        nullifiers.len() == CANONICAL_SHIELDED_INPUTS,
+        "ZK-001: SealedBatch tx requires exactly {CANONICAL_SHIELDED_INPUTS} nullifiers, got {}",
+        nullifiers.len()
+    );
+    ensure!(
+        output_commitments.len() == CANONICAL_MIN_OUTPUTS,
+        "ZK-001: SealedBatch tx requires exactly {CANONICAL_MIN_OUTPUTS} output commitments, got {}",
+        output_commitments.len()
+    );
+    validate_shielded_tx_commitments(nullifiers, output_commitments)?;
+    ensure!(
+        output_commitments.len() == encrypted_notes.len(),
+        "ZK-001: SealedBatch tx output_commitments.len() ({}) != encrypted_notes.len() ({})",
+        output_commitments.len(),
+        encrypted_notes.len()
+    );
+    for (i, enc) in encrypted_notes.iter().enumerate() {
+        enc.validate_canonical_wire_sizes()
+            .map_err(|e| anyhow!("ZK-001: SealedBatch tx encrypted_notes[{i}] invalid: {e}"))?;
+    }
+    ensure!(fee > 0, "ZK-001: SealedBatch tx must carry fee > 0");
+    ensure!(
+        gas_limit > pq_fuel.shielded_proof_verify,
+        "ZK-001: SealedBatch tx gas_limit ({gas_limit}) must strictly exceed shielded_proof_verify ({})",
+        pq_fuel.shielded_proof_verify
+    );
+    ensure!(
+        disclosed_value.unwrap_or(0) == 0 && !has_mode_b_deposit,
+        "ZK-001: SealedBatch tx cannot carry FIP-115 disclosed_value > 0 or has_mode_b_deposit"
+    );
+    Ok(())
+}
+
+/// Validates canonical KoalaBear limbs and exact `EncryptedNote` wire sizes on a `ProposerTipNote`
+/// (`MONETARY-014`), rejecting oversized tip-note bloat and non-canonical KoalaBear commitments.
+pub fn validate_proposer_tip_note(
+    tip_spend_pk: &[u8; 32],
+    tip_commitment: &[u8; 32],
+    encrypted_note: &EncryptedNote,
+) -> Result<()> {
+    let _ = bytes32_to_koala_strict(tip_spend_pk)
+        .map_err(|e| anyhow!("MONETARY-014: non-canonical ProposerTipNote spend_pk: {e}"))?;
+    let _ = bytes32_to_koala_strict(tip_commitment)
+        .map_err(|e| anyhow!("MONETARY-014: non-canonical ProposerTipNote commitment: {e}"))?;
+    ensure!(
+        *tip_commitment != [0u8; 32],
+        "MONETARY-014: ProposerTipNote commitment cannot be all-zero"
+    );
+    encrypted_note
+        .validate_canonical_wire_sizes()
+        .map_err(|e| anyhow!("MONETARY-014: invalid ProposerTipNote encrypted_note: {e}"))?;
+    Ok(())
+}
+
+/// Rejects using a raw recipient `spend_pk` directly as `stealth_pk_hash` (`PQ-005`), which would
+/// mint an unspendable note (permanently burning funds because `FortV05KoalaAir` requires
+/// `stealth_pk_hash = P2Sponge(DOM_STEALTH_PK, spend_pk, tweak)`).
+pub fn validate_stealth_pk_hash_distinct_from_spend_pk(
+    stealth_pk_hash: &[u8; 32],
+    recipient_spend_pk: &[u8; 32],
+) -> Result<()> {
+    let _ = bytes32_to_koala_strict(stealth_pk_hash)
+        .map_err(|e| anyhow!("PQ-005: non-canonical stealth_pk_hash: {e}"))?;
+    ensure!(
+        stealth_pk_hash != recipient_spend_pk,
+        "PQ-005: raw spend_pk MUST NOT be used directly as stealth_pk_hash (funds would be permanently unspendable)"
+    );
+    Ok(())
+}
+
+/// Parses a canonical `forts2:` shielded payment address and seals a fresh CSPRNG-randomized,
+/// wallet-discoverable, spendable stealth note (`PRIVACY-002`, `PQ-005`).
+pub fn seal_spendable_forts2_note(
+    forts2_address: &str,
+    value: u128,
+    asset_id: [u8; 32],
+    memo: &[u8],
+) -> Result<(ShieldedNote, EncryptedNote)> {
+    let recipient = ShieldedPaymentAddress::from_forts2(forts2_address)?;
+    let (note, enc) = EncryptedNote::seal(&recipient, value, asset_id, memo)?;
+    validate_stealth_pk_hash_distinct_from_spend_pk(&note.stealth_pk_hash, &recipient.spend_pk)?;
+    Ok((note, enc))
+}
+
+/// Parses a canonical `forts2:` shielded payout address and deterministically seals a spendable
+/// consensus reward note (e.g., `RewardPillar::ProofNetwork` or epoch reward settlement) with BOTH
+/// a valid stealth commitment AND a discoverable `EncryptedNote` (`PRIVACY-002`).
+///
+/// # Note
+/// Like [`EncryptedNote::seal_deterministic`], consensus reward settlement is deterministic across
+/// validators (public-amount, public-recipient), but guarantees every matured reward note is
+/// discoverable via `ShieldedWallet::try_open_note` and spendable via `StarkShieldedEngine::prove`.
+pub fn seal_spendable_forts2_reward_note(
+    forts2_address: &str,
+    value: u128,
+    reward_context: &[u8],
+) -> Result<(ShieldedNote, EncryptedNote)> {
+    ensure!(
+        !reward_context.is_empty(),
+        "PRIVACY-002: reward_context must not be empty"
+    );
+    let recipient = ShieldedPaymentAddress::from_forts2(forts2_address)?;
+    let mut kem_in = Vec::with_capacity(32 + reward_context.len() + recipient.viewing_ek.len());
+    kem_in.extend_from_slice(b"fort:reward:kem:v2:");
+    kem_in.extend_from_slice(reward_context);
+    kem_in.extend_from_slice(&recipient.spend_pk);
+    kem_in.extend_from_slice(&recipient.viewing_ek);
+    let kem_seed = sha3_256(&kem_in);
+
+    let mut blind_in = Vec::with_capacity(32 + reward_context.len() + 32);
+    blind_in.extend_from_slice(b"fort:reward:blind:v2:");
+    blind_in.extend_from_slice(reward_context);
+    blind_in.extend_from_slice(&recipient.spend_pk);
+    let blinding = sha3_256(&blind_in);
+
+    let (note, enc) = EncryptedNote::seal_deterministic(
+        &recipient,
+        value,
+        NATIVE_FORT_ASSET_ID,
+        b"fort:reward:v2",
+        &kem_seed,
+        blinding,
+    )?;
+    validate_stealth_pk_hash_distinct_from_spend_pk(&note.stealth_pk_hash, &recipient.spend_pk)?;
+    Ok((note, enc))
+}
+
+/// Uniformly randomly permutes a 2-element pair `[a, b]` using the OS CSPRNG (`PRIVACY-007`),
+/// eliminating deterministic `[recipient, change]` slot fingerprinting.
+pub fn randomize_output_pair<T>(a: T, b: T) -> Result<([T; 2], bool)> {
+    let coin = random_bytes::<1>()?[0] & 1 == 1;
+    if coin {
+        Ok(([b, a], true))
+    } else {
+        Ok(([a, b], false))
+    }
+}
+
+/// Uniformly randomly permutes a pair of `(ShieldedNote, EncryptedNote)` outputs (`PRIVACY-007`),
+/// keeping note commitments and encrypted note envelopes in lockstep order.
+pub fn randomize_shielded_outputs(
+    out_a: (ShieldedNote, EncryptedNote),
+    out_b: (ShieldedNote, EncryptedNote),
+) -> Result<([ShieldedNote; 2], [EncryptedNote; 2], bool)> {
+    let ([(n0, e0), (n1, e1)], swapped) = randomize_output_pair(out_a, out_b)?;
+    Ok(([n0, n1], [e0, e1], swapped))
+}
+
+/// Randomly permutes a 2-input `SpendWitness` pair when BOTH inputs are active (`PRIVACY-007`).
+///
+/// Preserves `FortV05KoalaAir`'s invariant that `inputs[0].active == true`: when only one input is
+/// active, places the active input at slot 0 and the dummy input at slot 1.
+pub fn randomize_spend_inputs(
+    in_a: SpendWitness,
+    in_b: SpendWitness,
+) -> Result<([SpendWitness; 2], bool)> {
+    match (in_a.active, in_b.active) {
+        (true, true) => randomize_output_pair(in_a, in_b),
+        (true, false) => Ok(([in_a, in_b], false)),
+        (false, true) => Ok(([in_b, in_a], true)),
+        (false, false) => bail!("at least one SpendWitness must be active"),
+    }
+}
+
+/// Computes the `ZK-005` v2 FIP-115 Mode B `CustodyTransformAir` (`FTCSTY01`) context hash
+/// binding `(chain_id, genesis_hash)` under `b"fort:fip115:modeb:ctx:v2:"`, preventing
+/// cross-chain and cross-fork custody proof replay!
+#[allow(clippy::too_many_arguments)]
+pub fn compute_custody_transform_context_hash_v2(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    contract: &Address,
+    in_cms: &[[u8; 32]],
+    consume_attached: bool,
+    out_val_cms: &[[u8; 32]],
+    out_user_notes: &[([u8; 32], &EncryptedNote)],
+    burn_amount: u128,
+) -> Result<[u8; 32]> {
+    let raw_envelopes: Vec<([u8; 32], &[u8], [u8; 4], [u8; 32], &[u8])> = out_user_notes
+        .iter()
+        .map(|(cm, enc)| {
+            (
+                *cm,
+                enc.kem_ciphertext.as_slice(),
+                enc.ephemeral_tag,
+                enc.mac,
+                enc.ciphertext.as_slice(),
+            )
+        })
+        .collect();
+    compute_custody_transform_context_hash_v2_raw(
+        chain_id,
+        genesis_hash,
+        contract.as_bytes(),
+        in_cms,
+        consume_attached,
+        out_val_cms,
+        &raw_envelopes,
+        burn_amount,
+    )
+    .map_err(|e| anyhow!(e))
+}
+
+#[cfg(test)]
+mod v087_remediation_tests {
+    use super::*;
+
+    #[test]
+    fn pq010_and_privacy008_kdf_domain_separation_and_alias_keys() {
+        let master = [0x42u8; 32];
+        let w_v1 = ShieldedWallet::from_master_seed(&master).unwrap();
+        let w_v2 = ShieldedWallet::from_master_seed_v2(&master).unwrap();
+        let w_faucet =
+            ShieldedWallet::from_master_seed_domain_separated(&master, b"faucet:testnet").unwrap();
+
+        // v2 and context-separated wallets are distinct from legacy v1 and from each other.
+        assert_ne!(w_v1.spend_key, w_v2.spend_key);
+        assert_ne!(w_v2.spend_key, w_faucet.spend_key);
+        assert_ne!(w_v2.identity_key.pubkey, w_faucet.identity_key.pubkey);
+        assert_ne!(
+            w_v2.viewing_key.encapsulation_key,
+            w_faucet.viewing_key.encapsulation_key
+        );
+
+        // Zero master seed / empty domain rejected.
+        assert!(ShieldedWallet::from_master_seed_v2(&[0u8; 32]).is_err());
+        assert!(ShieldedWallet::from_master_seed_domain_separated(&master, b"").is_err());
+
+        // PRIVACY-008: Two FRC-135 alias registrations derive distinct unlinkable ownerPk keys.
+        let alias_a = w_v2.derive_alias_identity_key(b"alice.fort").unwrap();
+        let alias_b = w_v2.derive_alias_identity_key(b"treasury.fort").unwrap();
+        assert_ne!(alias_a.pubkey, alias_b.pubkey);
+        assert_ne!(alias_a.pubkey, w_v2.identity_key.pubkey);
+        assert!(w_v2.derive_alias_identity_key(b"").is_err());
+    }
+
+    #[test]
+    fn pq009_encrypted_note_v2_binds_chain_id_and_note_commitment() {
+        let bob = ShieldedWallet::generate().unwrap();
+        let bob_addr = bob.payment_address();
+        let (note_v2, enc_v2) =
+            EncryptedNote::seal_v2(&bob_addr, 4134, 1_234_567, NATIVE_FORT_ASSET_ID, b"v2-aead")
+                .unwrap();
+        let (note_v1, enc_v1) =
+            EncryptedNote::seal(&bob_addr, 765_432, NATIVE_FORT_ASSET_ID, b"v1-aead").unwrap();
+        enc_v2.validate_canonical_wire_sizes().unwrap();
+        let cm_v2 = note_v2.commitment();
+        let cm_v1 = note_v1.commitment();
+
+        // Direct try_open_v2 + ShieldedWallet + NoteScanner compat methods discover BOTH v2 & v1!
+        assert_eq!(
+            enc_v2.try_open_v2(&bob.viewing_key, &bob.spend_pk(), 4134, &cm_v2),
+            Some(note_v2.clone())
+        );
+        assert_eq!(bob.try_open_note_v2(&cm_v2, &enc_v2, 4134), Some(note_v2.clone()));
+        assert_eq!(bob.try_open_note_compat(&cm_v2, &enc_v2, 4134), Some(note_v2.clone()));
+        assert_eq!(bob.try_open_note_compat(&cm_v1, &enc_v1, 4134), Some(note_v1.clone()));
+
+        let scanner = bob.scanner().unwrap();
+        assert_eq!(
+            scanner.try_open_note_v2(&cm_v2, &enc_v2, 4134),
+            Some(note_v2.clone())
+        );
+        assert_eq!(
+            scanner.try_open_note_compat(&cm_v2, &enc_v2, 4134),
+            Some(note_v2.clone())
+        );
+        assert_eq!(
+            scanner.try_open_note_compat(&cm_v1, &enc_v1, 4134),
+            Some(note_v1.clone())
+        );
+        let batch_found =
+            scanner.scan_notes_parallel_compat(&[(cm_v1, enc_v1.clone()), (cm_v2, enc_v2.clone())], 4134);
+        assert_eq!(batch_found, vec![(0, note_v1), (1, note_v2.clone())]);
+
+        // Wrong chain_id MUST fail for v2 (both wallet and scanner)!
+        assert!(enc_v2
+            .try_open_v2(&bob.viewing_key, &bob.spend_pk(), 4314, &cm_v2)
+            .is_none());
+        assert!(bob.try_open_note_v2(&cm_v2, &enc_v2, 4314).is_none());
+        assert!(bob.try_open_note_compat(&cm_v2, &enc_v2, 4314).is_none());
+        assert!(scanner.try_open_note_compat(&cm_v2, &enc_v2, 4314).is_none());
+
+        // Tampered commitment MUST fail!
+        let mut bad_cm = cm_v2;
+        bad_cm[0] ^= 1;
+        assert!(enc_v2
+            .try_open_v2(&bob.viewing_key, &bob.spend_pk(), 4134, &bad_cm)
+            .is_none());
+
+        // ShieldedNote Debug formatting MUST redact blinding and shared_secret!
+        let dbg_str = format!("{note_v2:?}");
+        assert!(dbg_str.contains("[REDACTED]"));
+        assert!(!dbg_str.contains(&hex::encode(note_v2.blinding)));
+        assert!(!dbg_str.contains(&hex::encode(note_v2.shared_secret)));
+    }
+
+    #[test]
+    fn privacy002_and_pq005_spendable_forts2_reward_notes_are_discoverable_and_reject_raw_spend_pk() {
+        let prover = ShieldedWallet::generate().unwrap();
+        let forts2 = prover.payment_address().to_forts2().unwrap();
+
+        // Spendable reward note for ProofNetwork settlement is discoverable by wallet!
+        let (note, enc) =
+            seal_spendable_forts2_reward_note(&forts2, 5_000_000_000, b"epoch:42:pillar:prover")
+                .unwrap();
+        assert_ne!(note.stealth_pk_hash, prover.spend_pk());
+        let opened = prover
+            .try_open_note(&note.commitment(), &enc)
+            .expect("wallet MUST discover and open ProofNetwork reward note");
+        assert_eq!(opened, note);
+
+        // CSPRNG spendable forts2 note is also discoverable!
+        let (n2, e2) =
+            seal_spendable_forts2_note(&forts2, 999, NATIVE_FORT_ASSET_ID, b"hello").unwrap();
+        assert_eq!(prover.try_open_note(&n2.commitment(), &e2), Some(n2));
+
+        // PQ-005: Raw spend_pk as stealth_pk_hash MUST be rejected!
+        assert!(validate_stealth_pk_hash_distinct_from_spend_pk(
+            &prover.spend_pk(),
+            &prover.spend_pk()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn privacy007_output_ordering_is_statistically_randomized_and_input_ordering_preserves_slot0() {
+        let bob = ShieldedWallet::generate().unwrap();
+        let mut swapped_count = 0usize;
+        for _ in 0..100 {
+            let (_, swapped) = randomize_output_pair(0u8, 1u8).unwrap();
+            if swapped {
+                swapped_count += 1;
+            }
+        }
+        // Probability of observing < 20 or > 80 swaps in 100 fair coin flips is < 10^-9.
+        assert!(
+            (20..=80).contains(&swapped_count),
+            "PRIVACY-007: expected uniform output randomization, got {swapped_count}/100 swaps"
+        );
+
+        let (dummy, _) = bob.dummy_spend().unwrap();
+        let mut real = dummy.clone();
+        real.active = true;
+        // Single active input MUST always land at slot 0.
+        let ([s0, s1], _) = randomize_spend_inputs(dummy.clone(), real.clone()).unwrap();
+        assert!(s0.active && !s1.active);
+        // Two inactive inputs MUST fail closed.
+        assert!(randomize_spend_inputs(dummy.clone(), dummy).is_err());
+    }
+
+    #[test]
+    fn zk001_monetary005_monetary014_sealed_batch_and_tip_note_invariants() {
+        let bob = ShieldedWallet::generate().unwrap();
+        let bob_addr = bob.payment_address();
+        let (n0, e0) = EncryptedNote::seal(&bob_addr, 100, NATIVE_FORT_ASSET_ID, b"a").unwrap();
+        let (n1, e1) = EncryptedNote::seal(&bob_addr, 200, NATIVE_FORT_ASSET_ID, b"b").unwrap();
+        let encs = [e0.clone(), e1.clone()];
+        let fuel = PqFuelSchedule::default();
+
+        let pub_in = ShieldedPublicInputs {
+            chain_id: 4314,
+            genesis_hash: [0x11; 32],
+            anchor_root: [0x22; 32],
+            nullifiers: vec![[0x33; 32], [0x44; 32]],
+            output_commitments: vec![n0.commitment(), n1.commitment()],
+            encrypted_notes_hash: hash_encrypted_notes(&encs),
+            attached_value_commitment: [0u8; 32],
+            disclosed_value: None,
+            has_mode_b_deposit: false,
+            fee: 100_000_000_000,
+            gas_limit: fuel.shielded_proof_verify + 1,
+            gas_price: 100,
+            access_list_hash: [0u8; 32],
+            caller_tag: [0u8; 32],
+            target_contract: Address::ZERO,
+            deploy_salt: None,
+            payload_hash: [0u8; 32],
+        };
+        pub_in
+            .validate_sealed_batch_tx_invariants(&encs, &fuel)
+            .unwrap();
+
+        // ZK-001 (a): empty encrypted_notes MUST be rejected!
+        assert!(pub_in.validate_sealed_batch_tx_invariants(&[], &fuel).is_err());
+
+        // ZK-001 (b): gas_limit <= shielded_proof_verify MUST be rejected!
+        let mut low_gas = pub_in.clone();
+        low_gas.gas_limit = fuel.shielded_proof_verify;
+        assert!(low_gas.validate_sealed_batch_tx_invariants(&encs, &fuel).is_err());
+
+        // ZK-001 (c): disclosed_value > 0 or has_mode_b_deposit MUST be rejected!
+        let mut disc = pub_in.clone();
+        disc.disclosed_value = Some(1);
+        assert!(disc.validate_sealed_batch_tx_invariants(&encs, &fuel).is_err());
+        let mut mode_b = pub_in.clone();
+        mode_b.has_mode_b_deposit = true;
+        assert!(mode_b.validate_sealed_batch_tx_invariants(&encs, &fuel).is_err());
+
+        // MONETARY-005: duplicate output commitments MUST be rejected!
+        let mut dup_cm = pub_in.clone();
+        dup_cm.output_commitments = vec![n0.commitment(), n0.commitment()];
+        assert!(dup_cm.validate_sealed_batch_tx_invariants(&encs, &fuel).is_err());
+        assert!(validate_unique_output_commitments(&dup_cm.output_commitments).is_err());
+
+        // MONETARY-014: ProposerTipNote canonicality & exact wire size checks.
+        validate_proposer_tip_note(&bob_addr.spend_pk, &n0.commitment(), &e0).unwrap();
+        let mut bloated = e0.clone();
+        bloated.ciphertext.push(0xAA);
+        assert!(validate_proposer_tip_note(&bob_addr.spend_pk, &n0.commitment(), &bloated).is_err());
+        let mut non_koala = bob_addr.spend_pk;
+        non_koala[0..4].copy_from_slice(&fort_zk::koala::KOALABEAR_MODULUS.to_le_bytes());
+        assert!(validate_proposer_tip_note(&non_koala, &n0.commitment(), &e0).is_err());
+
+        // ZK-005: Mode B v2 context hash distinguishes chain_id and genesis_hash.
+        let c1 = compute_custody_transform_context_hash_v2(
+            4080,
+            &[0x11; 32],
+            &Address([0xAA; 32]),
+            &[[0x01; 32]],
+            false,
+            &[],
+            &[(n0.commitment(), &e0)],
+            0,
+        )
+        .unwrap();
+        let c2 = compute_custody_transform_context_hash_v2(
+            4081,
+            &[0x11; 32],
+            &Address([0xAA; 32]),
+            &[[0x01; 32]],
+            false,
+            &[],
+            &[(n0.commitment(), &e0)],
+            0,
+        )
+        .unwrap();
+        let c3 = compute_custody_transform_context_hash_v2(
+            4080,
+            &[0x22; 32],
+            &Address([0xAA; 32]),
+            &[[0x01; 32]],
+            false,
+            &[],
+            &[(n0.commitment(), &e0)],
+            0,
+        )
+        .unwrap();
+        assert_ne!(c1, c2);
+        assert_ne!(c1, c3);
     }
 }

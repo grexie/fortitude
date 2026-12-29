@@ -85,6 +85,7 @@ fn build_shielded_tx_with_path(
             encrypted_notes: vec![enc0, enc1],
             attached_value_commitment: val_cm,
             disclosed_value: None,
+            has_mode_b_deposit: false,
             fee,
             caller_tag,
             target_contract,
@@ -1409,8 +1410,10 @@ async fn r14_a16_v5_to_v6_shielded_proposer_tip_transition_and_supply_reconcilia
     let mut blocks = Vec::new();
     let genesis_snapshot;
     let genesis_roots;
+    let genesis_manifest;
     let vote1_saved;
     let vote2_saved;
+    let vote3_saved;
 
     {
         let leader = FortNode::new(
@@ -1423,6 +1426,7 @@ async fn r14_a16_v5_to_v6_shielded_proposer_tip_transition_and_supply_reconcilia
             .unwrap();
         genesis_snapshot = leader.provider().export_snapshot().unwrap();
         genesis_roots = leader.state_roots().unwrap();
+        genesis_manifest = genesis_snapshot.compute_manifest_hash(&genesis_roots);
 
         // Block 1 (Protocol V5): historical replay baseline (`tip.rs` pre-fix behavior)
         let prop_before_v5 = leader.get_account(&k1.address()).unwrap().balance;
@@ -1451,16 +1455,23 @@ async fn r14_a16_v5_to_v6_shielded_proposer_tip_transition_and_supply_reconcilia
         total_burned += b1.header.base_fee_burned;
         blocks.push(b1);
 
-        // Submit ONLY 1-of-3 FIP-1 vote -> MUST stay on V5!
-        let vote1 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, PROTOCOL_VERSION_V6_042, 1, &k1).unwrap();
+        // Submit ONLY 1-of-3 FIP-1 vote bound to genesis_hash (`CONSENSUS-005`/`CONSENSUS-010`) -> MUST stay on V5!
+        let gh = Some(leader.genesis_hash());
+        let vote1 = SignedReadinessVote::sign_with_genesis(DEFAULT_CHAIN_ID, gh, PROTOCOL_VERSION_V6_042, 1, &k1).unwrap();
         vote1_saved = vote1.clone();
         leader.record_readiness_vote(vote1).unwrap();
         assert_eq!(leader.active_protocol_params(2).protocol_version, PROTOCOL_VERSION_V5_040);
 
-        // Submit 2nd distinct FIP-1 vote (2-of-3 quorum) -> activates V6 at height 2!
-        let vote2 = SignedReadinessVote::sign(DEFAULT_CHAIN_ID, PROTOCOL_VERSION_V6_042, 1, &k2).unwrap();
+        // Submit 2nd distinct FIP-1 vote (exact 2-of-3: NOT yet strict > 2/3 per CONSENSUS-005!) -> MUST stay on V5!
+        let vote2 = SignedReadinessVote::sign_with_genesis(DEFAULT_CHAIN_ID, gh, PROTOCOL_VERSION_V6_042, 1, &k2).unwrap();
         vote2_saved = vote2.clone();
         leader.record_readiness_vote(vote2).unwrap();
+        assert_eq!(leader.active_protocol_params(2).protocol_version, PROTOCOL_VERSION_V5_040);
+
+        // Submit 3rd distinct FIP-1 vote (strict > 2/3 = 3-of-3 quorum) -> activates V6 at height 2!
+        let vote3 = SignedReadinessVote::sign_with_genesis(DEFAULT_CHAIN_ID, gh, PROTOCOL_VERSION_V6_042, 1, &k3).unwrap();
+        vote3_saved = vote3.clone();
+        leader.record_readiness_vote(vote3).unwrap();
 
         // Block 2 (Protocol V6, shielded tip address configured):
         // Alice spends her change note (leaf index 2).
@@ -1565,15 +1576,16 @@ async fn r14_a16_v5_to_v6_shielded_proposer_tip_transition_and_supply_reconcilia
     {
         let fprov = Arc::new(SqliteStateProvider::open(&follower_db).unwrap());
         fprov
-            .import_snapshot_verified(genesis_snapshot, genesis_roots, None)
+            .import_snapshot_verified(genesis_snapshot, genesis_roots, Some(genesis_manifest))
             .unwrap();
         let follower = FortNode::new(mk_cfg(k2.clone(), None), fprov, FortVm::with_defaults().unwrap());
         follower.apply_verified_block(blocks[0].clone()).await.unwrap();
         assert_eq!(follower.state_roots().unwrap().state_root, blocks[0].header.state_root);
 
-        // Feed the exact 2-of-3 FIP-1 signed votes to follower before replaying V6 block 2:
+        // Feed the exact 3-of-3 (> 2/3) FIP-1 signed votes to follower before replaying V6 block 2:
         follower.record_readiness_vote(vote1_saved).unwrap();
         follower.record_readiness_vote(vote2_saved).unwrap();
+        follower.record_readiness_vote(vote3_saved).unwrap();
 
         // Tampered block 2 with inflated ProposerTipNote MUST be rejected leaving follower at height 1!
         let mut bad_b2 = blocks[1].clone();

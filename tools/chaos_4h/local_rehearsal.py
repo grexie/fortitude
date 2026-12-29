@@ -42,8 +42,8 @@ def http_get(url: str, timeout: float = 4.0):
         return r.status, json.loads(r.read().decode("utf-8"))
 
 
-def run_cmd(args, timeout=60):
-    res = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+def run_cmd(args, timeout=60, env=None):
+    res = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
     if res.returncode != 0:
         raise RuntimeError(f"{' '.join(args[:4])} failed (rc={res.returncode}): {res.stderr.strip()[:500]}")
     return res.stdout
@@ -58,7 +58,10 @@ def main():
             vals = []
             for i in range(4):
                 seed_hex = f"{(0xA0 + i):02x}" * 32
-                out = run_cmd([FORT_BIN, "keygen", "--alg", "ml-dsa-65", "--seed-hex", seed_hex])
+                out = run_cmd(
+                    [FORT_BIN, "keygen", "--alg", "ml-dsa-65"],
+                    env={**os.environ, "FORT_KEYGEN_SEED_HEX": seed_hex},
+                )
                 addr = None
                 for line in out.splitlines():
                     if line.startswith("Address:"):
