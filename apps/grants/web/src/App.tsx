@@ -134,8 +134,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     hydratedHeightRef.current = 0;
     lastStateRootRef.current = "";
+    // Clear stale snapshot from another network so we never flash old or dummy data before live load
+    setSnapshot((prev) => (prev && prev.chainId === chainId ? prev : null));
     void reloadState({ force: true });
-  }, [reloadState]);
+  }, [chainId, reloadState]);
 
   // 2. Real-time updates via WebSocket (/ws) — no periodic REST polling loop.
   useEffect(() => {
