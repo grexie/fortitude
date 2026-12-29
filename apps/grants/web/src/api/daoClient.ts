@@ -690,7 +690,7 @@ function buildMaranaiaPreviewSnapshot(
         callerTag: val1Tag,
         registered: true,
         handle: "maranaia-root-eu2a",
-        profileUri: "https://fortscan.grexie.com/validators",
+        profileUri: "https://fortscan.grexie.com/testnet-maranaia/validators",
         spendPk: "0x05c0b328f56c3f7ec2ab9633610d0a7e14d07d3e7fa26b61cf09394a9819b86d",
         registeredAt: nowMs - 38 * DAY,
         validatorBps: 10_000,

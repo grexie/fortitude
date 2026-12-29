@@ -76,7 +76,7 @@ description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, draft gra
 2. Help the user structure a clear specification (deliverables, milestones, budget, and if Pool 4: target `fort1...` contract, `max_fee_per_tx_fort`, `max_spend_per_epoch_fort`, and 0-day cliff!).
 3. Call `grants_create_proposal_link` with all validated parameters.
 4. Present the clickable **`grants_apply_url`** (and optionally a Honeypot deep link via Honeypot MCP `honeypot_create_contract_call_link`) so the user can review the vesting curve and sign via Honeypot with their Passkey.
-5. After submission, share clickable links to `https://grants.fortitude.grexie.com/proposals` and `https://fortscan.grexie.com/tx/<tx_hash>`.
+5. After submission, share clickable links to `https://grants.fortitude.grexie.com/proposals` and `https://fortscan.grexie.com/testnet-maranaia/tx/<tx_hash>` (or `/mainnet/tx/<tx_hash>` on Chain `4134`).
 
 ### B. Scanning & Voting on Proposals
 1. Call `grants_list_proposals` with filters (e.g. `only_open_for_voting: true`, `pool: 4`, `query: "gas"`).
