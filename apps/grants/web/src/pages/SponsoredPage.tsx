@@ -9,7 +9,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { NETWORKS, type DaoStateSnapshot } from "../api/types";
-import { formatFort, formatFortMetric, shortHex } from "../codec/fip4";
+import { formatFort, formatFortMetric, formatFortRemaining, shortHex } from "../codec/fip4";
 import { encodeReclaimSponsorshipCalldata } from "../api/daoClient";
 import { CopyButton } from "../components/StatusPill";
 import type { HoneypotSession } from "../wallet/honeypot";
@@ -202,7 +202,7 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
                           className="text-[11px] text-[#198754] dark:text-[#56D39A]"
                           title={`${formatFort(rem, 18)} FORT`}
                         >
-                          {formatFortMetric(rem)} left
+                          {formatFortRemaining(rem, sc.approvedAllocation)} left
                         </div>
                       </td>
                       <td className="text-right font-mono text-[12px] tabular-nums">

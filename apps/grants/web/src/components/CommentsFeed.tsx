@@ -19,8 +19,14 @@ import {
   type CommentStance,
   type ProposalComment,
 } from "../api/commentsApi";
-import type { DaoStateSnapshot, GrantProposal, ParticipantRecord } from "../api/types";
+import {
+  NETWORKS,
+  type DaoStateSnapshot,
+  type GrantProposal,
+  type ParticipantRecord,
+} from "../api/types";
 import type { HoneypotSession } from "../wallet/honeypot";
+import { LinkifiedText } from "./ExternalLinkGuard";
 
 interface CommentsFeedProps {
   chainId: number;
@@ -33,6 +39,7 @@ interface CommentsFeedProps {
   onConnectWallet: () => void;
   onCommentsChange: (next: ProposalComment[]) => void;
   onDiscussionAuthenticated?: (token: string) => void;
+  onOpenExternalLink: (url: string, source: string) => void;
 }
 
 const AVATAR_GRADIENTS = [
@@ -86,7 +93,6 @@ function formatRelativeTime(tsMs: number, nowMs: number): string {
 export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   chainId,
   proposal,
-  snapshot,
   comments,
   loading,
   walletSession,
@@ -94,6 +100,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   onConnectWallet,
   onCommentsChange,
   onDiscussionAuthenticated,
+  onOpenExternalLink,
 }) => {
   const [sortMode, setSortMode] = useState<"top" | "newest" | "oldest">("top");
   const [stanceFilter, setStanceFilter] = useState<"all" | CommentStance>("all");
@@ -329,7 +336,13 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                 {renderStancePill(c.stance)}
               </div>
               <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-[1.45] text-[#27272A] dark:text-[#E4E4E7]">
-                {c.body}
+                <LinkifiedText
+                  text={c.body}
+                  explorerUrl={
+                    chainId === 4134 ? NETWORKS[4134].explorerUrl : NETWORKS[4314].explorerUrl
+                  }
+                  onOpenLink={(url) => onOpenExternalLink(url, "Proposal Comment")}
+                />
               </p>
             </div>
 
@@ -610,7 +623,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                       ? "Share why you're approving this proposal…"
                       : stance === "reject"
                         ? "Share why you're rejecting or concerned about this proposal…"
-                        : "Add a comment to this proposal… (stored off-chain, open to everyone)"
+                        : "Add a comment to this proposal…"
                   }
                   className="fs-input w-full resize-y py-2 text-[13px] leading-relaxed"
                 />

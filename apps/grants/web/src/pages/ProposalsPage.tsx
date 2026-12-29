@@ -34,7 +34,7 @@ import {
   type ParticipantRecord,
   type PoolId,
 } from "../api/types";
-import { formatFort, formatFortMetric, shortHex } from "../codec/fip4";
+import { formatFort, formatFortMetric, formatFortRemaining, shortHex } from "../codec/fip4";
 import {
   encodeCastVoteCalldata,
   encodeRevokeGrantCalldata,
@@ -42,6 +42,11 @@ import {
   isGrantAuthorityCaller,
 } from "../api/daoClient";
 import { CommentsFeed } from "../components/CommentsFeed";
+import {
+  ExternalLinkWarningModal,
+  parseSafeHttpUrl,
+  type PendingExternalLink,
+} from "../components/ExternalLinkGuard";
 import { PoolBadge, StatusPill } from "../components/StatusPill";
 import { VestingChart } from "../components/VestingChart";
 import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
@@ -79,6 +84,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   const [txError, setTxError] = useState<string | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<GrantProposal | null>(null);
   const [revokeAsFraud, setRevokeAsFraud] = useState<boolean>(false);
+  const [externalLinkWarning, setExternalLinkWarning] = useState<PendingExternalLink | null>(null);
 
   // Off-chain DynamoDB discussion & open community thumbs up/down sentiment
   const [discussionToken, setDiscussionToken] = useState<string | null>(() =>
@@ -494,16 +500,36 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                         {selected.applicantHandle || shortHex(selected.applicant, 10, 6)}
                       </strong>
                     </span>
-                    {selected.specUri && (
-                      <a
-                        href={selected.specUri}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="fs-link inline-flex items-center gap-1"
-                      >
-                        Specification <ExternalLink className="h-3 w-3" />
-                      </a>
-                    )}
+                    {selected.specUri &&
+                      (() => {
+                        const safeSpecUrl = parseSafeHttpUrl(selected.specUri);
+                        if (!safeSpecUrl) {
+                          return (
+                            <span
+                              className="font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]"
+                              title={selected.specUri}
+                            >
+                              Spec URI: {shortHex(selected.specUri, 20, 10)}
+                            </span>
+                          );
+                        }
+                        return (
+                          <a
+                            href={safeSpecUrl.href}
+                            rel="noopener noreferrer nofollow"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              setExternalLinkWarning({
+                                url: safeSpecUrl.href,
+                                source: `Proposal #${selected.id} Specification`,
+                              });
+                            }}
+                            className="fs-link inline-flex items-center gap-1"
+                          >
+                            Specification <ExternalLink className="h-3 w-3" />
+                          </a>
+                        );
+                      })()}
                     <span className="font-mono text-[11px]">
                       SHA3: {shortHex(selected.specHash, 10, 6)}
                     </span>
@@ -584,7 +610,8 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                 {selected.poolId === 4 && selected.sponsoredContract && (
                   <div className="rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] p-3 text-[12px] dark:border-[#1E3A2F] dark:bg-[#10241C]">
                     <div className="font-semibold text-[#0F5132] dark:text-[#56D39A]">
-                      DAO-Approved Smart Contract Sponsorship Grant (Pool 4, Non-Extractable)
+                      {isBootstrapApproved(selected) ? "Bootstrap-Approved" : "DAO-Approved"} Smart
+                      Contract Sponsorship Grant (Pool 4, Non-Extractable)
                     </div>
                     <div className="mt-1.5 grid grid-cols-1 gap-2 font-mono text-[11.5px] sm:grid-cols-3">
                       <div>
@@ -666,7 +693,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                               className="font-mono font-semibold text-[#198754] tabular-nums dark:text-[#56D39A]"
                               title={`${formatFort(remaining, 18)} FORT`}
                             >
-                              {formatFortMetric(remaining)}
+                              {formatFortRemaining(remaining, approvedCap)}
                             </div>
                           </div>
                           <div>
@@ -1077,6 +1104,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                 }));
               }}
               onDiscussionAuthenticated={(tok) => setDiscussionToken(tok)}
+              onOpenExternalLink={(url, source) => setExternalLinkWarning({ url, source })}
             />
             </>
           )}
@@ -1221,6 +1249,11 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
           </div>
         </div>
       )}
+
+      <ExternalLinkWarningModal
+        pending={externalLinkWarning}
+        onClose={() => setExternalLinkWarning(null)}
+      />
     </div>
   );
 };

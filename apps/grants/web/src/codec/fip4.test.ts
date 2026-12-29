@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { sha3_256 } from "@noble/hashes/sha3";
 import { isGrantAuthorityCaller } from "../api/daoClient";
+import { tokenizeTextWithLinks } from "../components/ExternalLinkGuard";
 import {
   ONE_FORT,
   computeClaimableAt,
@@ -9,6 +10,7 @@ import {
   fip4SelectorHex,
   formatFort,
   formatFortMetric,
+  formatFortRemaining,
   parseAndValidateForts2,
   parseFortToWei,
   toBase64Url,
@@ -103,6 +105,11 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
     expect(formatFortMetric(parseFortToWei("1000"))).toBe("1 kFORT");
     expect(formatFortMetric(parseFortToWei("1100000"))).toBe("1.1 MFORT");
     expect(formatFortMetric(500_000_000_000n)).toBe("500 nFORT");
+    const cap100 = parseFortToWei("100");
+    const spent5_5u = parseFortToWei("0.0000055");
+    expect(formatFortRemaining(cap100 - spent5_5u, cap100)).toBe("99.9999945 FORT");
+    expect(formatFortRemaining(cap100, cap100)).toBe("100 FORT");
+    expect(formatFortRemaining(0n, cap100)).toBe("0 FORT");
   });
 
   it("authorizes Grant Authority console strictly for the matching connected caller tag", () => {
@@ -113,5 +120,20 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
     expect(isGrantAuthorityCaller("0x" + "11".repeat(32), auth)).toBe(false);
     expect(isGrantAuthorityCaller(auth, auth)).toBe(true);
     expect(isGrantAuthorityCaller(auth.slice(2).toUpperCase(), auth)).toBe(true);
+  });
+
+  it("tokenizes external URLs and valid Bech32m fort1 addresses safely", () => {
+    const validContract = "fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0";
+    const badChecksum = "fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyecq";
+    const tokens = tokenizeTextWithLinks(
+      `Check https://example.org/spec.md, www.github.com/grexie and ${validContract} (not ${badChecksum} or javascript:alert(1)).`
+    );
+    const links = tokens.filter((t) => t.type === "link");
+    const addrs = tokens.filter((t) => t.type === "fort_address");
+    expect(links.map((l) => l.href)).toEqual([
+      "https://example.org/spec.md",
+      "https://www.github.com/grexie",
+    ]);
+    expect(addrs.map((a) => a.value)).toEqual([validContract]);
   });
 });

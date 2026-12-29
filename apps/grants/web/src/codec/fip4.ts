@@ -437,6 +437,26 @@ export function formatFortMetric(wei: bigint | string): string {
   return frac === 0n ? `${sign}${whole} ${unit}` : `${sign}${whole}.${frac} ${unit}`;
 }
 
+/**
+ * Formats a remaining allowance with enough decimal precision (floored, never rounded up)
+ * to reflect even micro-FORT fees consumed from `cap` (e.g. `100 FORT - 5.5 μFORT` -> `99.9999945 FORT`).
+ */
+export function formatFortRemaining(remaining: bigint, cap: bigint): string {
+  if (remaining <= 0n) return "0 FORT";
+  if (cap <= remaining) return `${formatFort(remaining, 4)} FORT`;
+  const spent = cap - remaining;
+  const spentWhole = spent / ONE_FORT;
+  let maxFrac = 4;
+  if (spentWhole === 0n) {
+    const spentFracStr = (spent % ONE_FORT).toString().padStart(18, "0");
+    const firstNonZero = spentFracStr.search(/[1-9]/);
+    if (firstNonZero >= 0) {
+      maxFrac = Math.min(18, Math.max(4, firstNonZero + 3));
+    }
+  }
+  return `${formatFort(remaining, maxFrac)} FORT`;
+}
+
 export function parseFortToWei(input: string): bigint {
   const clean = input.trim().replace(/,/g, "");
   if (!/^\d+(\.\d+)?$/.test(clean)) {
