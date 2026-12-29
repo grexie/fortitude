@@ -213,6 +213,7 @@ struct Codegen<'a> {
     uses_mldsa87: bool,
     uses_slh_dsa: bool,
     uses_custody: bool,
+    uses_custody_emit_sealed: bool,
     uses_custody_notes: bool,
     // Solidity (.sol) & inline Yul assembly -> Solid IR on-demand flags
     uses_keccak256: bool,
@@ -298,6 +299,7 @@ impl<'a> Codegen<'a> {
             uses_mldsa87: false,
             uses_slh_dsa: false,
             uses_custody: false,
+            uses_custody_emit_sealed: false,
             uses_custody_notes: false,
             uses_keccak256: false,
             uses_yul: false,
@@ -699,6 +701,9 @@ impl<'a> Codegen<'a> {
             out.push_str("  (import \"solid:chain-ctx/custody@0.1.0\" \"accept-custody\" (func $custody_accept (param i32)))\n");
             out.push_str("  (import \"solid:chain-ctx/custody@0.1.0\" \"custody-balances\" (func $custody_balances (param i32)))\n");
             out.push_str("  (import \"solid:chain-ctx/custody@0.1.0\" \"burn-custody\" (func $custody_burn (param i32 i32 i32)))\n");
+        }
+        if self.uses_custody_emit_sealed {
+            out.push_str("  (import \"solid:chain-ctx/custody@0.1.0\" \"emit-sealed-output\" (func $custody_emit_sealed_output (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))\n");
         }
         if self.uses_custody_notes {
             out.push_str("  (import \"solid:chain-ctx/custody-notes@0.1.0\" \"accept-custody-note\" (func $cnotes_accept (param i32)))\n");
@@ -2069,6 +2074,11 @@ impl<'a> Codegen<'a> {
                 self.uses_yul_log,
             );
         }
+        let err_sealed_env = if self.uses_custody_emit_sealed {
+            Some(self.intern_str("custody: sealedEnvelope must be 1332 bytes"))
+        } else {
+            None
+        };
         crate::v080_wat::emit_v13_host_wrappers(
             out,
             self.uses_call_contract,
@@ -2080,6 +2090,7 @@ impl<'a> Codegen<'a> {
             self.uses_mldsa87,
             self.uses_slh_dsa,
             self.uses_custody,
+            err_sealed_env,
             self.uses_custody_notes,
         );
     }
@@ -4524,6 +4535,20 @@ impl<'a> Codegen<'a> {
                         self.emit_coerce(out, &vty, &Type::Uint(128))?;
                         out.push_str("    (call $host_custody_burn)\n");
                         return Ok(Type::Void);
+                    }
+                    "custody.emitSealedOutput" => {
+                        self.check_can_write_state("custody.emitSealedOutput")?;
+                        if args.len() != 2 {
+                            bail!("custody.emitSealedOutput(uint128, bytes) expects 2 arguments");
+                        }
+                        self.uses_custody = true;
+                        self.uses_custody_emit_sealed = true;
+                        let vty = self.emit_expr(out, &args[0], locals, Some(&Type::Uint(128)))?;
+                        self.emit_coerce(out, &vty, &Type::Uint(128))?;
+                        let ety = self.emit_expr(out, &args[1], locals, Some(&Type::Bytes))?;
+                        self.emit_coerce(out, &ety, &Type::Bytes)?;
+                        out.push_str("    (call $host_custody_emit_sealed_output)\n");
+                        return Ok(Type::Bytes32);
                     }
                     "custody.acceptNote" => {
                         self.check_can_write_state("custody.acceptNote")?;

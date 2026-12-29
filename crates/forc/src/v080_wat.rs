@@ -330,6 +330,7 @@ pub fn emit_v13_host_wrappers(
     uses_mldsa87: bool,
     uses_slh_dsa: bool,
     uses_custody: bool,
+    err_sealed_env: Option<(u32, u32)>,
     uses_custody_notes: bool,
 ) {
     if uses_call_contract {
@@ -509,6 +510,38 @@ pub fn emit_v13_host_wrappers(
     (if (i32.ne (i32.load8_u (local.get $ret)) (i32.const 0))
       (then (call $set_revert (i32.load offset=4 (local.get $ret)) (i32.load offset=8 (local.get $ret))))))
 "#,
+        );
+    }
+    if let Some((err_p, err_l)) = err_sealed_env {
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            r#"  (func $host_custody_emit_sealed_output (param $val128 i32) (param $env i32) (result i32)
+    (local $ret i32) (local $base i32) (local $out i32)
+    (if (global.get $reverted) (then (return (call $b32_zero))))
+    (if (i32.ne (i32.load (local.get $env)) (i32.const 1332))
+      (then
+        (call $set_revert (i32.const {err_p}) (i32.const {err_l}))
+        (return (call $b32_zero))))
+    (local.set $base (i32.add (local.get $env) (i32.const 4)))
+    (local.set $ret (call $alloc (i32.const 16)))
+    (call $custody_emit_sealed_output
+      (local.get $val128) (i32.const 16)
+      (local.get $base) (i32.const 32)
+      (i32.add (local.get $base) (i32.const 32)) (i32.const 32)
+      (i32.add (local.get $base) (i32.const 64)) (i32.const 1088)
+      (i32.add (local.get $base) (i32.const 1152)) (i32.const 180)
+      (local.get $ret))
+    (if (i32.eqz (i32.load8_u (local.get $ret)))
+      (then
+        (local.set $out (call $b32_zero))
+        (call $memcpy (local.get $out) (i32.load offset=4 (local.get $ret)) (i32.const 32))
+        (return (local.get $out)))
+      (else
+        (call $set_revert (i32.load offset=4 (local.get $ret)) (i32.load offset=8 (local.get $ret)))
+        (return (call $b32_zero))))
+    (call $b32_zero))
+"#
         );
     }
     if uses_custody_notes {
