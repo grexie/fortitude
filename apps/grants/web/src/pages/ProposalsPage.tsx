@@ -22,7 +22,7 @@ import {
   type ParticipantRecord,
   type PoolId,
 } from "../api/types";
-import { formatFort, shortHex } from "../codec/fip4";
+import { formatFort, formatFortMetric, shortHex } from "../codec/fip4";
 import {
   encodeCastVoteCalldata,
   encodeRevokeGrantCalldata,
@@ -383,14 +383,20 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                         <div className="grid grid-cols-3 gap-3 border-t border-[#E5E5E0] pt-3 text-[12px] dark:border-[#20242C]">
                           <div>
                             <div className="fs-label">Sponsored Fees Used</div>
-                            <div className="font-mono font-semibold tabular-nums">
-                              {formatFort(spent, 4)} FORT
+                            <div
+                              className="font-mono font-semibold tabular-nums"
+                              title={`${formatFort(spent, 18)} FORT`}
+                            >
+                              {formatFortMetric(spent)}
                             </div>
                           </div>
                           <div>
                             <div className="fs-label">Remaining Cap</div>
-                            <div className="font-mono font-semibold text-[#198754] tabular-nums dark:text-[#56D39A]">
-                              {formatFort(remaining, 2)} FORT
+                            <div
+                              className="font-mono font-semibold text-[#198754] tabular-nums dark:text-[#56D39A]"
+                              title={`${formatFort(remaining, 18)} FORT`}
+                            >
+                              {formatFortMetric(remaining)}
                             </div>
                           </div>
                           <div>

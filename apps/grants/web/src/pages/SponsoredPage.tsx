@@ -9,7 +9,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { NETWORKS, type DaoStateSnapshot } from "../api/types";
-import { formatFort, shortHex } from "../codec/fip4";
+import { formatFort, formatFortMetric, shortHex } from "../codec/fip4";
 import { encodeReclaimSponsorshipCalldata } from "../api/daoClient";
 import { CopyButton } from "../components/StatusPill";
 import type { HoneypotSession } from "../wallet/honeypot";
@@ -53,12 +53,12 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div className="max-w-2xl">
-          <div className="mb-1.5 flex items-center gap-2">
+          <div className="mb-1.5 flex flex-wrap items-center gap-2">
             <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-white">
               DAO-Approved Smart Contract Sponsorship Registry
             </h1>
-            <span className="fs-pill-shielded">
-              <Fuel className="h-3 w-3" /> Pool 4, 5% (5M FORT, 20y)
+            <span className="fs-pill-shielded shrink-0 whitespace-nowrap">
+              <Fuel className="h-3 w-3 shrink-0" /> Pool 4, 5% (5M FORT, 20y)
             </span>
           </div>
           <p className="text-[12.5px] leading-relaxed text-[#71717A] dark:text-[#8B949E]">
@@ -99,8 +99,11 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
           </div>
           <div className="p-4">
             <div className="fs-label">Sponsored Fees Settled</div>
-            <div className="mt-1 font-mono text-[18px] font-semibold tabular-nums text-[#111113] dark:text-white">
-              {formatFort(pool4.claimed, 4)} FORT
+            <div
+              className="mt-1 font-mono text-[18px] font-semibold tabular-nums text-[#111113] dark:text-white"
+              title={`${formatFort(pool4.claimed, 18)} FORT`}
+            >
+              {formatFortMetric(pool4.claimed)}
             </div>
             <div className="mt-0.5 text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
               ~10,000,000 simple calls per 1 FORT (FIP-100)
@@ -192,9 +195,14 @@ export const SponsoredPage: React.FC<SponsoredPageProps> = ({
                         {formatFort(sc.approvedAllocation, 2)} FORT
                       </td>
                       <td className="text-right font-mono tabular-nums">
-                        <div>{formatFort(sc.spentAmount, 2)} used</div>
-                        <div className="text-[11px] text-[#198754] dark:text-[#56D39A]">
-                          {formatFort(rem, 2)} left
+                        <div title={`${formatFort(sc.spentAmount, 18)} FORT`}>
+                          {formatFortMetric(sc.spentAmount)} used
+                        </div>
+                        <div
+                          className="text-[11px] text-[#198754] dark:text-[#56D39A]"
+                          title={`${formatFort(rem, 18)} FORT`}
+                        >
+                          {formatFortMetric(rem)} left
                         </div>
                       </td>
                       <td className="text-right font-mono text-[12px] tabular-nums">

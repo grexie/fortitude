@@ -260,16 +260,63 @@ export const App: React.FC = () => {
     return txHash;
   };
 
+  const effectiveSnapshot = useMemo(() => {
+    if (!snapshot) return null;
+    if (
+      !sponsorStatus ||
+      sponsorStatus.chain_id !== chainId ||
+      !sponsorStatus.dao_contract
+    ) {
+      return snapshot;
+    }
+    const targetLower = sponsorStatus.dao_contract.toLowerCase();
+    const epochSpent = sponsorStatus.epoch_spent ? BigInt(sponsorStatus.epoch_spent) : 0n;
+    const remBudget = sponsorStatus.remaining_budget
+      ? BigInt(sponsorStatus.remaining_budget)
+      : null;
+    const updatedContracts = snapshot.sponsoredContracts.map((sc) => {
+      if (sc.targetContract.toLowerCase() !== targetLower) return sc;
+      const fromRemaining =
+        remBudget !== null && sc.approvedAllocation > remBudget
+          ? sc.approvedAllocation - remBudget
+          : 0n;
+      let mergedSpent = sc.spentAmount;
+      if (epochSpent > mergedSpent) mergedSpent = epochSpent;
+      if (fromRemaining > mergedSpent) mergedSpent = fromRemaining;
+      return mergedSpent === sc.spentAmount ? sc : { ...sc, spentAmount: mergedSpent };
+    });
+    const totalSettled = updatedContracts.reduce((sum, sc) => sum + sc.spentAmount, 0n);
+    const pool4 = snapshot.pools[4];
+    const nextClaimed = totalSettled > pool4.claimed ? totalSettled : pool4.claimed;
+    if (
+      nextClaimed === pool4.claimed &&
+      updatedContracts.every((sc, i) => sc === snapshot.sponsoredContracts[i])
+    ) {
+      return snapshot;
+    }
+    return {
+      ...snapshot,
+      sponsoredContracts: updatedContracts,
+      pools: {
+        ...snapshot.pools,
+        4: {
+          ...pool4,
+          claimed: nextClaimed,
+        },
+      },
+    };
+  }, [snapshot, sponsorStatus, chainId]);
+
   const myParticipant = useMemo(() => {
-    if (!snapshot || !myCallerTag) return null;
+    if (!effectiveSnapshot || !myCallerTag) return null;
     return (
-      snapshot.participants.find(
+      effectiveSnapshot.participants.find(
         (p) => p.callerTag.toLowerCase() === myCallerTag.toLowerCase()
       ) ?? null
     );
-  }, [snapshot, myCallerTag]);
+  }, [effectiveSnapshot, myCallerTag]);
 
-  if (!snapshot) {
+  if (!effectiveSnapshot) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F7F7F5] text-[13px] text-[#71717A] dark:bg-[#0C0D10] dark:text-[#8B949E]">
         <div className="flex items-center gap-2.5">
@@ -287,19 +334,9 @@ export const App: React.FC = () => {
         onChangeChain={handleChangeChain}
         daoContract={daoContract}
         onChangeDaoContract={handleChangeDaoContract}
-        snapshot={snapshot}
+        snapshot={effectiveSnapshot}
         wsStatus={wsStatus}
-        sponsoredSettledWei={(() => {
-          const daoSettled = snapshot.sponsoredContracts.reduce(
-            (sum, sc) => sum + sc.spentAmount,
-            0n
-          );
-          const budgetSettled =
-            sponsorStatus?.chain_id === chainId && sponsorStatus.epoch_spent
-              ? BigInt(sponsorStatus.epoch_spent)
-              : 0n;
-          return budgetSettled > daoSettled ? budgetSettled : daoSettled;
-        })()}
+        sponsoredSettledWei={effectiveSnapshot.pools[4].claimed}
         walletSession={walletSession}
         myParticipant={myParticipant}
         connecting={connecting}
@@ -311,12 +348,12 @@ export const App: React.FC = () => {
         onToggleDark={() => setDark((d) => !d)}
       >
         <Routes>
-          <Route path="/" element={<OverviewPage snapshot={snapshot} />} />
+          <Route path="/" element={<OverviewPage snapshot={effectiveSnapshot} />} />
           <Route
             path="/proposals"
             element={
               <ProposalsPage
-                snapshot={snapshot}
+                snapshot={effectiveSnapshot}
                 walletSession={walletSession}
                 myCallerTag={myCallerTag}
                 myParticipant={myParticipant}
@@ -328,7 +365,7 @@ export const App: React.FC = () => {
             path="/apply"
             element={
               <ApplyPage
-                snapshot={snapshot}
+                snapshot={effectiveSnapshot}
                 walletSession={walletSession}
                 myParticipant={myParticipant}
                 onExecuteTx={handleExecuteTx}
@@ -339,7 +376,7 @@ export const App: React.FC = () => {
             path="/sponsored"
             element={
               <SponsoredPage
-                snapshot={snapshot}
+                snapshot={effectiveSnapshot}
                 walletSession={walletSession}
                 onExecuteTx={handleExecuteTx}
               />
@@ -349,7 +386,7 @@ export const App: React.FC = () => {
             path="/reputation"
             element={
               <ReputationPage
-                snapshot={snapshot}
+                snapshot={effectiveSnapshot}
                 walletSession={walletSession}
                 myCallerTag={myCallerTag}
                 myParticipant={myParticipant}
