@@ -17,6 +17,7 @@ import {
   type NetworkId,
 } from "./api/types";
 import { clearDiscussionToken } from "./api/commentsApi";
+import { isSponsorAllowlistedCalldata } from "./codec/fip4";
 import { Layout } from "./components/Layout";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProposalsPage } from "./pages/ProposalsPage";
@@ -291,7 +292,9 @@ export const App: React.FC = () => {
       throw new Error("Waiting for live Fortitude genesis_hash from RPC.");
     }
     const canSponsor = Boolean(
-      sponsorStatus?.active &&
+      attachedValueWei === 0n &&
+        isSponsorAllowlistedCalldata(dataHex) &&
+        sponsorStatus?.active &&
         sponsorStatus.chain_id === chainId &&
         sponsorStatus.sign_url &&
         sponsorStatus.dao_contract &&

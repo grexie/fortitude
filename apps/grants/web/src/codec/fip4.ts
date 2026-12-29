@@ -71,6 +71,43 @@ export function fip4SelectorHex(signature: string): string {
   return bytesToHex(fip4Selector(signature), true);
 }
 
+/**
+ * Exact user-only `FortitudeGrantsDAO` write methods allowlisted by the L1 FIP-103 paymaster
+ * (`apps/grants/solid-app/src/sponsor.rs::ALLOWED_DAO_SIGNATURES`).
+ * Privileged/bootstrap authority actions (`setReputation`, `authorityAwardGrant`, `revokeGrant`,
+ * `fundPool`, `setModerator`, `setProposalBlacklist`, etc.) are never sponsored and must submit
+ * as standard wallet-funded transactions.
+ */
+export const SPONSOR_ALLOWLISTED_DAO_SIGNATURES: readonly string[] = [
+  "registerParticipant(string,string,bytes32,bytes32,bytes,bytes4)",
+  "linkDisplayAddress(bytes32,bytes,bytes)",
+  "updateReceivingAddress(bytes32,bytes,bytes4)",
+  "syncDecayedReputation(tag32)",
+  "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
+  "castVote(u64,u8)",
+  "queueProposal(u64)",
+  "vetoProposal(u64)",
+  "finalizeAndAward(u64)",
+  "executeGovernanceParams()",
+  "approveMilestone(u64)",
+  "challengeMilestone(u64)",
+  "claimGrantVested(u64)",
+  "voteRevokeGrant(u64,bool)",
+  "bridgePool4ToL1(bytes32,bytes32)",
+  "reclaimExpiredSponsorship(bytes32)",
+];
+
+const SPONSOR_ALLOWLISTED_SELECTOR_SET: ReadonlySet<string> = new Set(
+  SPONSOR_ALLOWLISTED_DAO_SIGNATURES.map((sig) => fip4SelectorHex(sig).toLowerCase())
+);
+
+export function isSponsorAllowlistedCalldata(dataHex: string): boolean {
+  const normalized = dataHex.trim().toLowerCase();
+  const raw = normalized.startsWith("0x") ? normalized.slice(2) : normalized;
+  if (raw.length < 8) return false;
+  return SPONSOR_ALLOWLISTED_SELECTOR_SET.has(`0x${raw.slice(0, 8)}`);
+}
+
 export function encodeU8(v: number | bigint): Uint8Array {
   return new Uint8Array([Number(BigInt(v) & 0xffn)]);
 }
