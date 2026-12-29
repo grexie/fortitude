@@ -47,7 +47,9 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
   );
   const [title, setTitle] = useState(() => searchParams.get("title") || "");
   const [specUri, setSpecUri] = useState(() => searchParams.get("spec") || "");
-  const [amountFort, setAmountFort] = useState(() => searchParams.get("amount") || "10000");
+  const [amountFort, setAmountFort] = useState(
+    () => searchParams.get("amount") || (initialPool === 4 ? "100" : "10000")
+  );
   const [upfrontPct, setUpfrontPct] = useState(() => {
     const v = Number(searchParams.get("upfront"));
     return Number.isFinite(v) && searchParams.has("upfront") ? Math.min(40, Math.max(0, v)) : 15;
@@ -73,7 +75,7 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
     () => searchParams.get("maxFee") || "0.0001"
   );
   const [maxSpendPerEpochFort, setMaxSpendPerEpochFort] = useState(
-    () => searchParams.get("maxEpoch") || "100"
+    () => searchParams.get("maxEpoch") || "5"
   );
 
   const [busy, setBusy] = useState(false);

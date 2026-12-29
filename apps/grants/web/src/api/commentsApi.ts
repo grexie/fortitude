@@ -65,6 +65,34 @@ scrubLegacyLocalStorageTokens();
 
 // In-memory hint that the current browser session already has a valid HttpOnly cookie for this address.
 const cookieAuthAddresses = new Set<string>();
+// Deduplicate concurrent `fort_signMessage` sign-in prompts so clicking react + post never double-prompts.
+const inFlightSessionAuth = new Map<string, Promise<string>>();
+
+type SignInWaitListener = (waiting: boolean) => void;
+const signInWaitListeners = new Set<SignInWaitListener>();
+let activeSignInWaitCount = 0;
+
+export function isWaitingForDiscussionSignIn(): boolean {
+  return activeSignInWaitCount > 0;
+}
+
+export function subscribeDiscussionSignIn(listener: SignInWaitListener): () => void {
+  signInWaitListeners.add(listener);
+  listener(activeSignInWaitCount > 0);
+  return () => {
+    signInWaitListeners.delete(listener);
+  };
+}
+
+function setSignInWaiting(delta: 1 | -1): void {
+  activeSignInWaitCount = Math.max(0, activeSignInWaitCount + delta);
+  const waiting = activeSignInWaitCount > 0;
+  for (const fn of signInWaitListeners) {
+    try {
+      fn(waiting);
+    } catch {}
+  }
+}
 
 /**
  * Generates and persists a random anonymous browser reporter ID (`rep_<24 hex>`) so even
@@ -130,50 +158,69 @@ export async function ensureDiscussionSession(
   const addrKey = walletSession.fortAddress.toLowerCase();
   if (cookieAuthAddresses.has(addrKey)) return COOKIE_AUTH_SENTINEL;
 
-  // Check whether an existing HttpOnly cookie session is already active on this browser.
-  try {
-    const me = await fetchDiscussionMe(COOKIE_AUTH_SENTINEL);
-    if (me.authenticated) {
-      cookieAuthAddresses.add(addrKey);
-      return COOKIE_AUTH_SENTINEL;
+  const flightKey = `${chainId}:${addrKey}`;
+  const existingFlight = inFlightSessionAuth.get(flightKey);
+  if (existingFlight) return existingFlight;
+
+  const task = (async (): Promise<string> => {
+    // Check whether an existing HttpOnly cookie session is already active on this browser.
+    try {
+      const me = await fetchDiscussionMe(COOKIE_AUTH_SENTINEL);
+      if (me.authenticated) {
+        cookieAuthAddresses.add(addrKey);
+        return COOKIE_AUTH_SENTINEL;
+      }
+    } catch {}
+
+    if (!walletSession.publicKeyHex) {
+      throw new Error(
+        "Reconnect your Honeypot wallet once so Grants can verify your ML-DSA-65 public key for off-chain comments and reactions."
+      );
     }
-  } catch {}
 
-  if (!walletSession.publicKeyHex) {
-    throw new Error(
-      "Reconnect your Honeypot wallet once so Grants can verify your ML-DSA-65 public key for off-chain comments and reactions."
-    );
+    const chalRes = await fetch("/api/comments/auth/challenge", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ flow: "web" }),
+    });
+    const chalData = await chalRes.json().catch(() => ({}));
+    if (!chalRes.ok || !chalData.nonce || !chalData.message) {
+      throw new Error(chalData.error || "Failed to start discussion sign-in");
+    }
+
+    setSignInWaiting(1);
+    let signatureHex: string;
+    try {
+      signatureHex = await honeypotWallet.signMessage(chainId, String(chalData.message));
+    } finally {
+      setSignInWaiting(-1);
+    }
+
+    const verRes = await fetch("/api/comments/auth/verify", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        nonce: chalData.nonce,
+        public_key_hex: walletSession.publicKeyHex,
+        signature_hex: signatureHex,
+      }),
+    });
+    const verData = await verRes.json().catch(() => ({}));
+    if (!verRes.ok || !verData.author_id) {
+      throw new Error(verData.error || "Failed to verify wallet signature");
+    }
+    cookieAuthAddresses.add(addrKey);
+    return COOKIE_AUTH_SENTINEL;
+  })();
+
+  inFlightSessionAuth.set(flightKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightSessionAuth.delete(flightKey);
   }
-
-  const chalRes = await fetch("/api/comments/auth/challenge", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ flow: "web" }),
-  });
-  const chalData = await chalRes.json().catch(() => ({}));
-  if (!chalRes.ok || !chalData.nonce || !chalData.message) {
-    throw new Error(chalData.error || "Failed to start discussion sign-in");
-  }
-
-  const signatureHex = await honeypotWallet.signMessage(chainId, String(chalData.message));
-
-  const verRes = await fetch("/api/comments/auth/verify", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      nonce: chalData.nonce,
-      public_key_hex: walletSession.publicKeyHex,
-      signature_hex: signatureHex,
-    }),
-  });
-  const verData = await verRes.json().catch(() => ({}));
-  if (!verRes.ok || !verData.author_id) {
-    throw new Error(verData.error || "Failed to verify wallet signature");
-  }
-  cookieAuthAddresses.add(addrKey);
-  return COOKIE_AUTH_SENTINEL;
 }
 
 export async function fetchProposalDiscussion(

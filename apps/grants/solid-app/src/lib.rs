@@ -42,8 +42,8 @@ const MAX_MCP_BODY_BYTES: usize = 32 * 1024;
 const MAX_RPC_CALL_GAS_LIMIT: u64 = 2_500_000;
 const SESSION_COOKIE_NAME: &str = "grants_session";
 const TABLE_RPC_RL: &str = "grants_sponsor";
-const DEFAULT_RPC_CALL_LIMIT_PER_MIN: u64 = 60;
-const DEFAULT_RPC_GET_LIMIT_PER_MIN: u64 = 120;
+const DEFAULT_RPC_CALL_LIMIT_PER_MIN: u64 = 600;
+const DEFAULT_RPC_GET_LIMIT_PER_MIN: u64 = 600;
 
 /// Canonical FIP-101 genesis vesting contracts on Maranaia (`4314`) queried read-only by the Grants UI.
 const MARANAIA_VESTING_CONTRACTS: &[&str] = &[

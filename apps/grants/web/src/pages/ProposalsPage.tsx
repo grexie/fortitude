@@ -24,6 +24,7 @@ import {
   getSavedDiscussionToken,
   reactToProposal,
   submitContentReport,
+  subscribeDiscussionSignIn,
   type ProposalComment,
   type ProposalDiscussionSummary,
   type ProposalSentiment,
@@ -109,8 +110,11 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   });
   const [discussionLoading, setDiscussionLoading] = useState(false);
   const [reactBusy, setReactBusy] = useState(false);
+  const [waitingSignIn, setWaitingSignIn] = useState(false);
   const [reactError, setReactError] = useState<string | null>(null);
   const [summaries, setSummaries] = useState<Record<number, ProposalDiscussionSummary>>({});
+
+  useEffect(() => subscribeDiscussionSignIn(setWaitingSignIn), []);
   // `[DAO-004]` Cursor-paginated older proposals beyond the initial 50-item window
   const [olderProposals, setOlderProposals] = useState<GrantProposal[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -682,6 +686,21 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                       </button>
                     </div>
                   </div>
+                  {waitingSignIn && reactBusy && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C7D2FE] bg-[#EEF2FF] px-3 py-2 text-[12px] text-[#3730A3] dark:border-[#312E81] dark:bg-[#1E1B4B]/60 dark:text-[#C7D2FE]">
+                      <span>
+                        Approve the free off-chain sign-in message in your <strong>Honeypot Wallet</strong> tab (0 gas)…
+                      </span>
+                      <a
+                        href="https://honeypot.grexie.com"
+                        target="honeypot-wallet-tab"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-full bg-[#4F46E5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4338CA]"
+                      >
+                        Open Honeypot <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
+                  )}
                   {reportProposalFeedback && (
                     <div className="mt-2 rounded-md border border-[#D1E7DD] bg-[#F0F9F4] px-3 py-1.5 text-[11.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
                       {reportProposalFeedback}

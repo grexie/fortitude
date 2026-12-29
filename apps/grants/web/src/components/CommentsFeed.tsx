@@ -31,6 +31,7 @@ import {
   modUnblockUser,
   postProposalComment,
   submitContentReport,
+  subscribeDiscussionSignIn,
   toggleCommentLike,
   type BlockedUserRecord,
   type CommentStance,
@@ -138,7 +139,10 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
   const [expandedThreads, setExpandedThreads] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [posting, setPosting] = useState(false);
+  const [waitingSignIn, setWaitingSignIn] = useState(false);
   const [busyLikeId, setBusyLikeId] = useState<string | null>(null);
+
+  useEffect(() => subscribeDiscussionSignIn(setWaitingSignIn), []);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -1208,6 +1212,22 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                   className="fs-input w-full resize-y py-2 text-[13px] leading-relaxed"
                 />
 
+                {waitingSignIn && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#C7D2FE] bg-[#EEF2FF] px-3 py-2 text-[12px] text-[#3730A3] dark:border-[#312E81] dark:bg-[#1E1B4B]/60 dark:text-[#C7D2FE]">
+                    <span>
+                      Approve the free off-chain sign-in message in your <strong>Honeypot Wallet</strong> tab (0 gas)…
+                    </span>
+                    <a
+                      href="https://honeypot.grexie.com"
+                      target="honeypot-wallet-tab"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-full bg-[#4F46E5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#4338CA]"
+                    >
+                      Open Honeypot
+                    </a>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] text-[#71717A] dark:text-[#8B949E]">
                     {hasAuthToken
@@ -1222,7 +1242,7 @@ export const CommentsFeed: React.FC<CommentsFeedProps> = ({
                     className="fs-btn-primary h-8 rounded-full px-3.5 text-[12px]"
                   >
                     <Send className="h-3.5 w-3.5" />
-                    {posting ? "Posting…" : "Post"}
+                    {posting ? (waitingSignIn ? "Approve in Honeypot…" : "Posting…") : "Post"}
                   </button>
                 </div>
               </div>
