@@ -12,7 +12,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { formatFort, shortHex } from "../codec/fip4";
+import { formatFortMetric, shortHex } from "../codec/fip4";
 import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
 import {
   NETWORKS,
@@ -29,7 +29,7 @@ interface LayoutProps {
   onChangeDaoContract: (addr: string) => void;
   snapshot: DaoStateSnapshot;
   wsStatus?: WsStreamStatus;
-  sponsoredRemainingWei?: bigint | null;
+  sponsoredSettledWei?: bigint;
   walletSession: HoneypotSession | null;
   myParticipant: ParticipantRecord | null;
   connecting: boolean;
@@ -57,7 +57,7 @@ export const Layout: React.FC<LayoutProps> = ({
   onChangeDaoContract,
   snapshot,
   wsStatus,
-  sponsoredRemainingWei,
+  sponsoredSettledWei = 0n,
   walletSession,
   myParticipant,
   connecting,
@@ -133,12 +133,12 @@ export const Layout: React.FC<LayoutProps> = ({
                   }
                 >
                   {label}
-                  {to === "/sponsored" && sponsoredRemainingWei && sponsoredRemainingWei > 0n && (
+                  {to === "/sponsored" && (
                     <span
-                      className="pointer-events-none absolute left-1/2 top-full mt-0.5 -translate-x-1/2 whitespace-nowrap font-mono text-[9.5px] font-medium leading-none text-[#157347] dark:text-[#56D39A]"
-                      title="Layer 1 FIP-103 Gas Sponsorship active — 0 FORT user fees"
+                      className="pointer-events-none absolute left-0 top-full mt-0.5 whitespace-nowrap font-mono text-[9.5px] font-medium leading-none text-[#71717A] dark:text-[#8B949E]"
+                      title="Total FORT settled in Layer 1 FIP-103 sponsored transaction fees"
                     >
-                      {formatFort(sponsoredRemainingWei, 2)} FORT
+                      {formatFortMetric(sponsoredSettledWei)}
                     </span>
                   )}
                 </NavLink>

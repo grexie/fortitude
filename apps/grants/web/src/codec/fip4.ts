@@ -397,6 +397,46 @@ export function formatCompactFort(wei: bigint | string): string {
   return formatFort(val, 4);
 }
 
+const FORT_METRIC_UNITS: ReadonlyArray<{ unit: string; scale: bigint }> = [
+  { unit: "GFORT", scale: 10n ** 27n },
+  { unit: "MFORT", scale: 10n ** 24n },
+  { unit: "kFORT", scale: 10n ** 21n },
+  { unit: "FORT", scale: 10n ** 18n },
+  { unit: "mFORT", scale: 10n ** 15n },
+  { unit: "μFORT", scale: 10n ** 12n },
+  { unit: "nFORT", scale: 10n ** 9n },
+  { unit: "pFORT", scale: 10n ** 6n },
+  { unit: "fFORT", scale: 10n ** 3n },
+  { unit: "aFORT", scale: 1n },
+];
+
+export function formatFortMetric(wei: bigint | string): string {
+  const val = typeof wei === "bigint" ? wei : BigInt(wei || "0");
+  if (val === 0n) return "0 FORT";
+  const neg = val < 0n;
+  const abs = neg ? -val : val;
+  const sign = neg ? "-" : "";
+
+  let idx = FORT_METRIC_UNITS.length - 1;
+  for (let i = 0; i < FORT_METRIC_UNITS.length; i++) {
+    if (abs >= FORT_METRIC_UNITS[i].scale) {
+      idx = i;
+      break;
+    }
+  }
+
+  let { unit, scale } = FORT_METRIC_UNITS[idx];
+  let tenths = (abs * 10n + scale / 2n) / scale;
+  if (tenths >= 10_000n && idx > 0) {
+    idx -= 1;
+    ({ unit, scale } = FORT_METRIC_UNITS[idx]);
+    tenths = (abs * 10n + scale / 2n) / scale;
+  }
+  const whole = tenths / 10n;
+  const frac = tenths % 10n;
+  return frac === 0n ? `${sign}${whole} ${unit}` : `${sign}${whole}.${frac} ${unit}`;
+}
+
 export function parseFortToWei(input: string): bigint {
   const clean = input.trim().replace(/,/g, "");
   if (!/^\d+(\.\d+)?$/.test(clean)) {

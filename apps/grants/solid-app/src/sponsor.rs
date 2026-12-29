@@ -11,9 +11,7 @@
 //!   JS-safe `sponsor_nonce` values across stateless auto-scaling Solid Hosted replicas.
 
 use crate::http_client;
-use crate::mldsa65_fast::{
-    derive_rho_from_seed, FastSigner, PublicAMatrix, AHAT_RAW_LEN,
-};
+use crate::mldsa65_fast::{derive_rho_from_seed, FastSigner, PublicAMatrix};
 use bech32::{Bech32m, Hrp};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
@@ -162,139 +160,6 @@ fn load_sponsor_seed() -> Result<Zeroizing<[u8; 32]>, String> {
     Ok(seed)
 }
 
-const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn b64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_CHARS[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(B64_CHARS[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64_CHARS[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64_CHARS[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-const B64_LUT: [u8; 256] = {
-    let mut t = [0xffu8; 256];
-    let mut i = 0;
-    while i < 26 {
-        t[(b'A' as usize) + i] = i as u8;
-        t[(b'a' as usize) + i] = (i + 26) as u8;
-        i += 1;
-    }
-    let mut j = 0;
-    while j < 10 {
-        t[(b'0' as usize) + j] = (j + 52) as u8;
-        j += 1;
-    }
-    t[b'+' as usize] = 62;
-    t[b'/' as usize] = 63;
-    t
-};
-
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    let bytes = s.as_bytes();
-    if bytes.len() % 4 != 0 || bytes.is_empty() {
-        return None;
-    }
-    let pad = (bytes[bytes.len() - 1] == b'=') as usize + (bytes[bytes.len() - 2] == b'=') as usize;
-    let out_len = (bytes.len() / 4) * 3 - pad;
-    let mut out = vec![0u8; out_len];
-    let full_chunks = (bytes.len() / 4).saturating_sub(if pad > 0 { 1 } else { 0 });
-    let mut bi = 0usize;
-    let mut oi = 0usize;
-    for _ in 0..full_chunks {
-        let a = B64_LUT[bytes[bi] as usize];
-        let b = B64_LUT[bytes[bi + 1] as usize];
-        let c = B64_LUT[bytes[bi + 2] as usize];
-        let d = B64_LUT[bytes[bi + 3] as usize];
-        if (a | b | c | d) & 0x80 != 0 {
-            return None;
-        }
-        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
-        out[oi] = (triple >> 16) as u8;
-        out[oi + 1] = (triple >> 8) as u8;
-        out[oi + 2] = triple as u8;
-        bi += 4;
-        oi += 3;
-    }
-    if pad > 0 {
-        let a = B64_LUT[bytes[bi] as usize];
-        let b = B64_LUT[bytes[bi + 1] as usize];
-        if (a | b) & 0x80 != 0 {
-            return None;
-        }
-        let c = if pad < 2 {
-            let v = B64_LUT[bytes[bi + 2] as usize];
-            if v & 0x80 != 0 {
-                return None;
-            }
-            v
-        } else {
-            0
-        };
-        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
-        out[oi] = (triple >> 16) as u8;
-        if pad < 2 {
-            out[oi + 1] = (triple >> 8) as u8;
-        }
-    }
-    Some(out)
-}
-
-/// Loads the 100%-public ML-DSA-65 matrix `A_hat` from `solid:db` cache (avoiding `ExpandA`
-/// per request) or computes & caches it on first call. Returns `(matrix, from_cache, db_stored)`.
-fn load_or_expand_public_a(seed: &[u8; 32]) -> (PublicAMatrix, bool, bool) {
-    let rho = derive_rho_from_seed(seed);
-    let pk = format!("ahat:v2:{}", hex::encode(&rho[0..12]));
-    let key = db::KeyValue { pk: pk.clone(), sk: None };
-    if let Ok(Some(item)) = db::get_item(TABLE_SPONSOR, &key, false) {
-        let s = item.attributes_json.trim();
-        let b64_opt = s
-            .strip_prefix("{\"a\":\"")
-            .and_then(|rest| rest.strip_suffix("\"}"));
-        if let Some(b64) = b64_opt {
-            if let Some(raw) = b64_decode(b64) {
-                if raw.len() == AHAT_RAW_LEN {
-                    if let Some(mat) = PublicAMatrix::unpack_mont_raw(&raw) {
-                        return (mat, true, true);
-                    }
-                }
-            }
-        }
-    }
-    let mat = PublicAMatrix::expand(&rho);
-    let packed = mat.pack_mont_raw();
-    let b64 = b64_encode(&packed);
-    let mut attr = String::with_capacity(b64.len() + 8);
-    attr.push_str("{\"a\":\"");
-    attr.push_str(&b64);
-    attr.push_str("\"}");
-    let stored = db::put_item(
-        TABLE_SPONSOR,
-        &db::Item {
-            pk,
-            sk: None,
-            attributes_json: attr,
-        },
-    )
-    .is_ok();
-    (mat, false, stored)
-}
-
 fn push_u8_json_array(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'[');
     for (i, &b) in bytes.iter().enumerate() {
@@ -383,7 +248,8 @@ fn resolve_sponsor_id_fast() -> Result<[u8; 32], String> {
     if let Some(id) = load_configured_sponsor_id() {
         return Ok(id);
     }
-    let (a_mat, _, _) = load_or_expand_public_a(&seed);
+    let rho = derive_rho_from_seed(&seed);
+    let a_mat = PublicAMatrix::expand(&rho);
     let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
     Ok(derive_sponsor_id_from_pk(&signer.pk))
 }
@@ -860,16 +726,10 @@ pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec
         }
     };
 
-    let (a_mat, from_cache, db_stored) = load_or_expand_public_a(&seed);
-    if !from_cache && db_stored {
-        // Cold warm-up cached public `A_hat` in `solid:db` well under Starter's 10M fuel cap;
-        // client retries immediately and gets the warm cached path (~6-8M fuel).
-        return (
-            200,
-            br#"{"ok":false,"retry":true,"reason":"sponsor_cache_warmed"}"#.to_vec(),
-        );
-    }
-
+    // Pure stateless expansion (~2.4M) + keygen (~2.4M) + 1 attempt (~1.9M) = ~7-8.5M fuel
+    // (well inside Solid Hosted Starter's 10M limit with ZERO DynamoDB WCU overhead!).
+    let rho = derive_rho_from_seed(&seed);
+    let a_mat = PublicAMatrix::expand(&rho);
     let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
     let sponsor_id = derive_sponsor_id_from_pk(&signer.pk);
     let profile = sha3_256(SPONSOR_PROFILE_DOMAIN);

@@ -27,7 +27,6 @@ const OMEGA: usize = 55;
 const LAMBDA_DIV4: usize = 48;
 pub const PK_LEN: usize = 1952;
 pub const SIG_LEN: usize = 3309;
-pub const AHAT_RAW_LEN: usize = K * L * 256 * 4; // 30,720 bytes (public Montgomery i32s)
 
 /// `(2^64 mod Q)` used to convert into Montgomery domain via `mont_reduce(x * R2_MOD_Q)`.
 const R2_MOD_Q: i64 = 2_365_951;
@@ -302,52 +301,6 @@ impl PublicAMatrix {
             }
         }
         Self { a_hat_mont }
-    }
-
-    /// Serializes public `A_hat` (already in Montgomery form) as raw LE i32s (30,720 bytes)
-    /// for ultra-low-fuel cache deserialization.
-    pub fn pack_mont_raw(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(AHAT_RAW_LEN);
-        for i in 0..K {
-            for j in 0..L {
-                let poly = &self.a_hat_mont[i][j];
-                let mut n = 0;
-                while n < 256 {
-                    out.extend_from_slice(&poly[n].to_le_bytes());
-                    n += 1;
-                }
-            }
-        }
-        out
-    }
-
-    pub fn unpack_mont_raw(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != AHAT_RAW_LEN {
-            return None;
-        }
-        let mut a_hat_mont = [[[0i32; 256]; L]; K];
-        let mut off = 0usize;
-        for i in 0..K {
-            for j in 0..L {
-                let poly = &mut a_hat_mont[i][j];
-                let mut n = 0;
-                while n < 256 {
-                    let v = i32::from_le_bytes([
-                        bytes[off],
-                        bytes[off + 1],
-                        bytes[off + 2],
-                        bytes[off + 3],
-                    ]);
-                    if v <= -Q || v >= Q {
-                        return None;
-                    }
-                    poly[n] = v;
-                    off += 4;
-                    n += 1;
-                }
-            }
-        }
-        Some(Self { a_hat_mont })
     }
 }
 

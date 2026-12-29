@@ -42,6 +42,7 @@ export const App: React.FC = () => {
     dao_contract?: string;
     sign_url?: string;
     remaining_budget?: string;
+    epoch_spent?: string;
   } | null>(null);
   const [myCallerTag, setMyCallerTag] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
@@ -288,14 +289,17 @@ export const App: React.FC = () => {
         onChangeDaoContract={handleChangeDaoContract}
         snapshot={snapshot}
         wsStatus={wsStatus}
-        sponsoredRemainingWei={
-          sponsorStatus?.active &&
-          sponsorStatus.chain_id === chainId &&
-          sponsorStatus.dao_contract?.toLowerCase() === daoContract.toLowerCase() &&
-          sponsorStatus.remaining_budget
-            ? BigInt(sponsorStatus.remaining_budget)
-            : null
-        }
+        sponsoredSettledWei={(() => {
+          const daoSettled = snapshot.sponsoredContracts.reduce(
+            (sum, sc) => sum + sc.spentAmount,
+            0n
+          );
+          const budgetSettled =
+            sponsorStatus?.chain_id === chainId && sponsorStatus.epoch_spent
+              ? BigInt(sponsorStatus.epoch_spent)
+              : 0n;
+          return budgetSettled > daoSettled ? budgetSettled : daoSettled;
+        })()}
         walletSession={walletSession}
         myParticipant={myParticipant}
         connecting={connecting}

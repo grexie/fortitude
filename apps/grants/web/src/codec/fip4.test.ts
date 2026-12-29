@@ -8,6 +8,7 @@ import {
   concatBytes,
   fip4SelectorHex,
   formatFort,
+  formatFortMetric,
   parseAndValidateForts2,
   parseFortToWei,
   toBase64Url,
@@ -95,6 +96,13 @@ describe("FIP-4 FortitudeGrantsDAO selectors & forts2 validation", () => {
   it("formats and parses FORT units cleanly", () => {
     expect(parseFortToWei("1250.5")).toBe(1250n * ONE_FORT + 5n * 10n ** 17n);
     expect(formatFort(1250n * ONE_FORT + 5n * 10n ** 17n)).toBe("1,250.5");
+    expect(formatFortMetric(0n)).toBe("0 FORT");
+    expect(formatFortMetric(parseFortToWei("0.000001"))).toBe("1 μFORT");
+    expect(formatFortMetric(parseFortToWei("0.001"))).toBe("1 mFORT");
+    expect(formatFortMetric(parseFortToWei("1.101"))).toBe("1.1 FORT");
+    expect(formatFortMetric(parseFortToWei("1000"))).toBe("1 kFORT");
+    expect(formatFortMetric(parseFortToWei("1100000"))).toBe("1.1 MFORT");
+    expect(formatFortMetric(500_000_000_000n)).toBe("500 nFORT");
   });
 
   it("authorizes Grant Authority console strictly for the matching connected caller tag", () => {
