@@ -101,6 +101,10 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
     }
   };
 
+  const isBootstrapApproved = (p: GrantProposal): boolean =>
+    (p.status === 3 || p.status === 4 || p.status === 7) &&
+    (p.timelockEta === 0 || (p.vestingStartAt > 0 && p.vestingStartAt < p.timelockEta));
+
   const net = NETWORKS[snapshot.chainId];
 
   return (
@@ -230,7 +234,12 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                         </span>
                         <PoolBadge poolId={p.poolId} />
                       </div>
-                      <StatusPill status={p.status} />
+                      <div className="flex items-center gap-1.5">
+                        {isBootstrapApproved(p) && (
+                          <span className="fs-pill-purple">Bootstrap</span>
+                        )}
+                        <StatusPill status={p.status} />
+                      </div>
                     </div>
                     <div className="mt-1.5 text-[13px] font-semibold text-[#111113] dark:text-white">
                       {p.title}
@@ -264,6 +273,9 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                   </span>
                   <PoolBadge poolId={selected.poolId} />
                   <StatusPill status={selected.status} />
+                  {isBootstrapApproved(selected) && (
+                    <span className="fs-pill-purple">Bootstrap Approved</span>
+                  )}
                 </div>
                 <span className="fs-badge-value text-[12.5px] font-semibold tabular-nums">
                   {formatFort(selected.requestedAmount, 2)} FORT
@@ -448,7 +460,35 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                   </div>
                 )}
 
-                {/* Reputation-Weighted Vote Tally & Veto Gauge */}
+                {/* Governance Approval / Reputation-Weighted Vote Tally */}
+                {isBootstrapApproved(selected) ? (
+                  <div className="space-y-2 rounded-lg border border-[#DDD6FE] bg-[#F5F3FF] px-3.5 py-3 text-[12px] dark:border-[#31255A] dark:bg-[#19152B]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 font-semibold text-[#4E2A9E] dark:text-[#C4B5FD]">
+                        <Award className="h-3.5 w-3.5 shrink-0" />
+                        Approved by Bootstrap Grant Authority
+                      </span>
+                      <span className="font-mono text-[11px] text-[#6D28D9] dark:text-[#A78BFA]">
+                        authorityAwardGrant()
+                        {selected.vestingStartAt > 0
+                          ? ` · ${new Date(selected.vestingStartAt).toLocaleDateString()}`
+                          : ""}
+                      </span>
+                    </div>
+                    <p className="leading-relaxed text-[#5B21B6]/90 dark:text-[#C4B5FD]/80">
+                      Ratified directly by the Initial Grant Authority during bootstrap mode rather
+                      than through a community reputation vote and timelock.
+                    </p>
+                    {selected.voterCount > 0 && (
+                      <div className="flex flex-wrap gap-4 border-t border-[#DDD6FE] pt-2 font-mono text-[11px] text-[#5B21B6] dark:border-[#31255A] dark:text-[#A78BFA]">
+                        <span>Pre-ratification votes ({selected.voterCount}):</span>
+                        <span>YES: {selected.yesWeight.toLocaleString()}</span>
+                        <span>NO: {selected.noWeight.toLocaleString()}</span>
+                        <span>ABSTAIN: {selected.abstainWeight.toLocaleString()}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
                 <div className="space-y-2">
                   {(() => {
                     const totalCast = selected.yesWeight + selected.noWeight + selected.abstainWeight;
@@ -503,6 +543,7 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     );
                   })()}
                 </div>
+                )}
 
                 {/* Honeypot Interactive Governance & Payout Actions */}
                 <div className="space-y-3 border-t border-[#E5E5E0] pt-3.5 dark:border-[#20242C]">
