@@ -12,7 +12,7 @@
 
 use crate::http_client;
 use crate::mldsa65_fast::{
-    derive_rho_from_seed, FastSigner, PublicAMatrix, AHAT_PACKED_LEN,
+    derive_rho_from_seed, FastSigner, PublicAMatrix, AHAT_RAW_LEN,
 };
 use bech32::{Bech32m, Hrp};
 use serde_json::{json, Value};
@@ -187,73 +187,168 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
-fn b64_val(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+const B64_LUT: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut i = 0;
+    while i < 26 {
+        t[(b'A' as usize) + i] = i as u8;
+        t[(b'a' as usize) + i] = (i + 26) as u8;
+        i += 1;
     }
-}
+    let mut j = 0;
+    while j < 10 {
+        t[(b'0' as usize) + j] = (j + 52) as u8;
+        j += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t
+};
 
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if bytes.len() % 4 != 0 || bytes.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
-        let a = b64_val(chunk[0])? as u32;
-        let b = b64_val(chunk[1])? as u32;
-        let c_pad = chunk[2] == b'=';
-        let d_pad = chunk[3] == b'=';
-        let c = if c_pad { 0 } else { b64_val(chunk[2])? as u32 };
-        let d = if d_pad { 0 } else { b64_val(chunk[3])? as u32 };
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push(((triple >> 16) & 0xff) as u8);
-        if !c_pad {
-            out.push(((triple >> 8) & 0xff) as u8);
+    let pad = (bytes[bytes.len() - 1] == b'=') as usize + (bytes[bytes.len() - 2] == b'=') as usize;
+    let out_len = (bytes.len() / 4) * 3 - pad;
+    let mut out = vec![0u8; out_len];
+    let full_chunks = (bytes.len() / 4).saturating_sub(if pad > 0 { 1 } else { 0 });
+    let mut bi = 0usize;
+    let mut oi = 0usize;
+    for _ in 0..full_chunks {
+        let a = B64_LUT[bytes[bi] as usize];
+        let b = B64_LUT[bytes[bi + 1] as usize];
+        let c = B64_LUT[bytes[bi + 2] as usize];
+        let d = B64_LUT[bytes[bi + 3] as usize];
+        if (a | b | c | d) & 0x80 != 0 {
+            return None;
         }
-        if !d_pad {
-            out.push((triple & 0xff) as u8);
+        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out[oi] = (triple >> 16) as u8;
+        out[oi + 1] = (triple >> 8) as u8;
+        out[oi + 2] = triple as u8;
+        bi += 4;
+        oi += 3;
+    }
+    if pad > 0 {
+        let a = B64_LUT[bytes[bi] as usize];
+        let b = B64_LUT[bytes[bi + 1] as usize];
+        if (a | b) & 0x80 != 0 {
+            return None;
+        }
+        let c = if pad < 2 {
+            let v = B64_LUT[bytes[bi + 2] as usize];
+            if v & 0x80 != 0 {
+                return None;
+            }
+            v
+        } else {
+            0
+        };
+        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
+        out[oi] = (triple >> 16) as u8;
+        if pad < 2 {
+            out[oi + 1] = (triple >> 8) as u8;
         }
     }
     Some(out)
 }
 
 /// Loads the 100%-public ML-DSA-65 matrix `A_hat` from `solid:db` cache (avoiding `ExpandA`
-/// per request) or computes & caches it on first call. Zero secret material is ever stored in DB.
-fn load_or_expand_public_a(seed: &[u8; 32]) -> (PublicAMatrix, bool) {
+/// per request) or computes & caches it on first call. Returns `(matrix, from_cache, db_stored)`.
+fn load_or_expand_public_a(seed: &[u8; 32]) -> (PublicAMatrix, bool, bool) {
     let rho = derive_rho_from_seed(seed);
-    let pk = format!("ahat:v1:{}", hex::encode(&rho[0..12]));
+    let pk = format!("ahat:v2:{}", hex::encode(&rho[0..12]));
     let key = db::KeyValue { pk: pk.clone(), sk: None };
     if let Ok(Some(item)) = db::get_item(TABLE_SPONSOR, &key, false) {
-        if let Some(b64) = serde_json::from_str::<Value>(&item.attributes_json)
-            .ok()
-            .and_then(|v| v.get("a").and_then(Value::as_str).map(str::to_string))
-        {
-            if let Some(raw) = b64_decode(&b64) {
-                if raw.len() == AHAT_PACKED_LEN {
-                    if let Some(mat) = PublicAMatrix::unpack_canonical(&raw) {
-                        return (mat, true);
+        let s = item.attributes_json.trim();
+        let b64_opt = s
+            .strip_prefix("{\"a\":\"")
+            .and_then(|rest| rest.strip_suffix("\"}"));
+        if let Some(b64) = b64_opt {
+            if let Some(raw) = b64_decode(b64) {
+                if raw.len() == AHAT_RAW_LEN {
+                    if let Some(mat) = PublicAMatrix::unpack_mont_raw(&raw) {
+                        return (mat, true, true);
                     }
                 }
             }
         }
     }
     let mat = PublicAMatrix::expand(&rho);
-    let packed = mat.pack_canonical();
-    let _ = db::put_item(
+    let packed = mat.pack_mont_raw();
+    let b64 = b64_encode(&packed);
+    let mut attr = String::with_capacity(b64.len() + 8);
+    attr.push_str("{\"a\":\"");
+    attr.push_str(&b64);
+    attr.push_str("\"}");
+    let stored = db::put_item(
         TABLE_SPONSOR,
         &db::Item {
             pk,
             sk: None,
-            attributes_json: json!({ "a": b64_encode(&packed) }).to_string(),
+            attributes_json: attr,
         },
+    )
+    .is_ok();
+    (mat, false, stored)
+}
+
+fn push_u8_json_array(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'[');
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        if b >= 100 {
+            out.push(b'0' + b / 100);
+            out.push(b'0' + (b / 10) % 10);
+            out.push(b'0' + b % 10);
+        } else if b >= 10 {
+            out.push(b'0' + b / 10);
+            out.push(b'0' + b % 10);
+        } else {
+            out.push(b'0' + b);
+        }
+    }
+    out.push(b']');
+}
+
+fn render_signed_ticket_json(
+    sponsor_id: &[u8; 32],
+    profile: &[u8; 32],
+    chain_id: u64,
+    height: u64,
+    expiry_height: u64,
+    sponsor_nonce: u64,
+    desired_cap: u128,
+    target_scope: &str,
+    pubkey: &[u8],
+    sig: &[u8],
+) -> Vec<u8> {
+    let sponsor_id_hex = hex::encode(sponsor_id);
+    let mut out = Vec::with_capacity(24_000);
+    out.extend_from_slice(
+        format!(
+            "{{\"ok\":true,\"sponsor_id\":\"{sponsor_id_hex}\",\"chain_id\":{chain_id},\"height\":{height},\"expiry_height\":{expiry_height},\"max_sponsored_fee\":\"{desired_cap}\",\"fee_sponsor\":{{\"sponsor_id\":"
+        )
+        .as_bytes(),
     );
-    (mat, false)
+    push_u8_json_array(&mut out, sponsor_id);
+    out.extend_from_slice(b",\"profile\":");
+    push_u8_json_array(&mut out, profile);
+    out.extend_from_slice(
+        format!(
+            ",\"sponsor_nonce\":{sponsor_nonce},\"max_sponsored_fee\":\"{desired_cap}\",\"expiry_height\":{expiry_height},\"target_scope\":\"{target_scope}\",\"sig_alg\":\"MlDsa65\",\"sponsor_pubkey\":"
+        )
+        .as_bytes(),
+    );
+    push_u8_json_array(&mut out, pubkey);
+    out.extend_from_slice(b",\"sponsor_signature\":");
+    push_u8_json_array(&mut out, sig);
+    out.extend_from_slice(b"}}");
+    out
 }
 
 fn derive_sponsor_id_from_pk(pubkey: &[u8]) -> [u8; 32] {
@@ -288,17 +383,9 @@ fn resolve_sponsor_id_fast() -> Result<[u8; 32], String> {
     if let Some(id) = load_configured_sponsor_id() {
         return Ok(id);
     }
-    let (a_mat, _) = load_or_expand_public_a(&seed);
+    let (a_mat, _, _) = load_or_expand_public_a(&seed);
     let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
     Ok(derive_sponsor_id_from_pk(&signer.pk))
-}
-
-fn prepare_sponsor_signer() -> Result<(PublicAMatrix, FastSigner, [u8; 32], bool), String> {
-    let seed = load_sponsor_seed()?;
-    let (a_mat, cached) = load_or_expand_public_a(&seed);
-    let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
-    let sponsor_id = derive_sponsor_id_from_pk(&signer.pk);
-    Ok((a_mat, signer, sponsor_id, cached))
 }
 
 fn max_gas_limit_cfg() -> u64 {
@@ -740,48 +827,148 @@ pub fn handle_sponsor_status(chain_id: u64) -> (u16, Value) {
     }
 }
 
-pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
+struct PreparedSign {
+    chain_id: u64,
+    height: u64,
+    genesis_hash: [u8; 32],
+    expected_dao_bytes: [u8; 32],
+    canonical_target_scope: String,
+    unsigned_digest: [u8; 32],
+    desired_cap: u128,
+    prev_rl_count: u64,
+}
+
+pub fn handle_sponsor_sign_bytes(req_bytes: &[u8], client_ip: &str) -> (u16, Vec<u8>) {
+    let prep = match prepare_sponsor_sign(req_bytes, client_ip) {
+        Ok(p) => p,
+        Err((code, val)) => {
+            return (
+                code,
+                serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec()),
+            );
+        }
+    };
+
+    let seed = match load_sponsor_seed() {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                503,
+                serde_json::to_vec(&json!({ "ok": false, "error": e }))
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+            );
+        }
+    };
+
+    let (a_mat, from_cache, db_stored) = load_or_expand_public_a(&seed);
+    if !from_cache && db_stored {
+        // Cold warm-up cached public `A_hat` in `solid:db` well under Starter's 10M fuel cap;
+        // client retries immediately and gets the warm cached path (~6-8M fuel).
+        return (
+            200,
+            br#"{"ok":false,"retry":true,"reason":"sponsor_cache_warmed"}"#.to_vec(),
+        );
+    }
+
+    let signer = FastSigner::from_seed_with_a(&seed, &a_mat);
+    let sponsor_id = derive_sponsor_id_from_pk(&signer.pk);
+    let profile = sha3_256(SPONSOR_PROFILE_DOMAIN);
+    let sponsor_nonce = generate_sponsor_nonce();
+    let expiry_height = prep.height.saturating_add(EXPIRY_LEAD_BLOCKS);
+
+    let mut sign_buf = Vec::with_capacity(224);
+    sign_buf.extend_from_slice(b"fort:fip103:sponsor:v1:");
+    sign_buf.extend_from_slice(&prep.chain_id.to_le_bytes());
+    sign_buf.extend_from_slice(&prep.genesis_hash);
+    sign_buf.extend_from_slice(&profile);
+    sign_buf.extend_from_slice(&sponsor_id);
+    sign_buf.extend_from_slice(&sponsor_nonce.to_le_bytes());
+    sign_buf.extend_from_slice(&prep.desired_cap.to_le_bytes());
+    sign_buf.extend_from_slice(&expiry_height.to_le_bytes());
+    sign_buf.push(1);
+    sign_buf.extend_from_slice(&prep.expected_dao_bytes);
+    sign_buf.extend_from_slice(&prep.unsigned_digest);
+    let sign_digest = sha3_256(&sign_buf);
+
+    let mut rnd = [0u8; 32];
+    let rnd_vec = wasi_random::get_random_bytes(32);
+    if rnd_vec.len() == 32 {
+        rnd.copy_from_slice(&rnd_vec);
+    }
+    let max_attempts: u16 = 1;
+    match signer.sign_bounded(&a_mat, &sign_digest, FORT_SIG_CONTEXT, &rnd, 0, max_attempts) {
+        Ok(Some(sig)) => {
+            increment_rate_limit(client_ip, prep.prev_rl_count);
+            (
+                200,
+                render_signed_ticket_json(
+                    &sponsor_id,
+                    &profile,
+                    prep.chain_id,
+                    prep.height,
+                    expiry_height,
+                    sponsor_nonce,
+                    prep.desired_cap,
+                    &prep.canonical_target_scope,
+                    &signer.pk,
+                    &sig,
+                ),
+            )
+        }
+        Ok(None) => (
+            200,
+            br#"{"ok":false,"retry":true,"reason":"ml_dsa_rejection_continue"}"#.to_vec(),
+        ),
+        Err(e) => (
+            500,
+            serde_json::to_vec(&json!({ "ok": false, "error": format!("ML-DSA-65 sign failed: {e}") }))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+        ),
+    }
+}
+
+fn prepare_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> Result<PreparedSign, (u16, Value)> {
     // Cheap validation BEFORE any ML-DSA-65 math or RPC calls so bad requests burn < 100K fuel!
     let sponsor_id = match resolve_sponsor_id_fast() {
         Ok(v) => v,
-        Err(e) => return (503, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((503, json!({ "ok": false, "error": e }))),
     };
 
     let req_val: Value = match serde_json::from_slice(req_bytes) {
         Ok(v) => v,
-        Err(e) => return (400, json!({ "ok": false, "error": format!("invalid JSON: {e}") })),
+        Err(e) => return Err((400, json!({ "ok": false, "error": format!("invalid JSON: {e}") }))),
     };
     let body = req_val.get("body").unwrap_or(&req_val);
 
     let chain_id = match body.get("chain_id").and_then(|v| parse_u64_field(v, "chain_id").ok()) {
         Some(c) if c == 4314 || c == 4134 => c,
-        _ => return (400, json!({ "ok": false, "error": "unsupported chain_id (expected 4314 or 4134)" })),
+        _ => return Err((400, json!({ "ok": false, "error": "unsupported chain_id (expected 4314 or 4134)" }))),
     };
     let Some(dao_contract) = configured_dao_contract(chain_id) else {
-        return (400, json!({ "ok": false, "error": "no DAO contract configured for chain" }));
+        return Err((400, json!({ "ok": false, "error": "no DAO contract configured for chain" })));
     };
     let expected_dao_bytes = match decode_fort_address(&dao_contract) {
         Ok(b) => b,
-        Err(e) => return (500, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((500, json!({ "ok": false, "error": e }))),
     };
 
     let gas_limit = match body.get("gas_limit").and_then(|v| parse_u64_field(v, "gas_limit").ok()) {
         Some(g) => g,
-        None => return (400, json!({ "ok": false, "error": "missing or invalid gas_limit" })),
+        None => return Err((400, json!({ "ok": false, "error": "missing or invalid gas_limit" }))),
     };
     let max_gas = max_gas_limit_cfg();
     if gas_limit < MIN_GAS_LIMIT || gas_limit > max_gas {
-        return (
+        return Err((
             400,
             json!({
                 "ok": false,
                 "error": format!("gas_limit {gas_limit} outside allowed bounds ({MIN_GAS_LIMIT}..={max_gas})")
             }),
-        );
+        ));
     }
     let gas_price = match body.get("gas_price").and_then(|v| parse_u128_field(v, "gas_price").ok()) {
         Some(p) if p > 0 => p,
-        _ => return (400, json!({ "ok": false, "error": "gas_price must be positive" })),
+        _ => return Err((400, json!({ "ok": false, "error": "gas_price must be positive" }))),
     };
 
     let read_set = body
@@ -795,40 +982,40 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     if read_set.len() > 64 || write_set.len() > 64 {
-        return (400, json!({ "ok": false, "error": "access list too large" }));
+        return Err((400, json!({ "ok": false, "error": "access list too large" })));
     }
 
     let Some(s) = body.get("kind").and_then(|k| k.get("Shielded")) else {
-        return (400, json!({ "ok": false, "error": "expected Shielded transaction body" }));
+        return Err((400, json!({ "ok": false, "error": "expected Shielded transaction body" })));
     };
     if s.get("fee_sponsor").map(|v| !v.is_null()).unwrap_or(false) {
-        return (400, json!({ "ok": false, "error": "incoming tx body must not already carry fee_sponsor" }));
+        return Err((400, json!({ "ok": false, "error": "incoming tx body must not already carry fee_sponsor" })));
     }
     if s.get("deploy_salt").map(|v| !v.is_null()).unwrap_or(false) {
-        return (403, json!({ "ok": false, "error": "contract deployments are not gas-sponsored" }));
+        return Err((403, json!({ "ok": false, "error": "contract deployments are not gas-sponsored" })));
     }
 
     let target_str = match s.get("target_contract").and_then(Value::as_str) {
         Some(t) => t.trim(),
-        None => return (403, json!({ "ok": false, "error": "target_contract is required" })),
+        None => return Err((403, json!({ "ok": false, "error": "target_contract is required" }))),
     };
     let target_bytes = match decode_fort_address(target_str) {
         Ok(b) => b,
-        Err(e) => return (400, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
     };
     if target_bytes != expected_dao_bytes {
-        return (
+        return Err((
             403,
             json!({
                 "ok": false,
                 "error": "paymaster only sponsors calls to FortitudeGrantsDAO"
             }),
-        );
+        ));
     }
 
     let fee = match s.get("fee").and_then(|v| parse_u128_field(v, "fee").ok()) {
         Some(0) => 0u128,
-        _ => return (400, json!({ "ok": false, "error": "sponsored tx must set fee = 0" })),
+        _ => return Err((400, json!({ "ok": false, "error": "sponsored tx must set fee = 0" }))),
     };
 
     let anchor_root = match s
@@ -837,7 +1024,7 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         .and_then(|v| parse_bytes32_field(v, "anchor_root"))
     {
         Ok(b) => b,
-        Err(e) => return (400, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
     };
     let caller_tag = match s
         .get("caller_tag")
@@ -845,8 +1032,8 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         .and_then(|v| parse_bytes32_field(v, "caller_tag"))
     {
         Ok(b) if b != [0u8; 32] => b,
-        Ok(_) => return (403, json!({ "ok": false, "error": "FortitudeGrantsDAO requires authenticated non-zero caller_tag" })),
-        Err(e) => return (400, json!({ "ok": false, "error": e })),
+        Ok(_) => return Err((403, json!({ "ok": false, "error": "FortitudeGrantsDAO requires authenticated non-zero caller_tag" }))),
+        Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
     };
     let attached_value_commitment = match s
         .get("attached_value_commitment")
@@ -854,13 +1041,13 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         .and_then(|v| parse_bytes32_field(v, "attached_value_commitment"))
     {
         Ok(b) => b,
-        Err(e) => return (400, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
     };
     let disclosed_value: Option<u128> = match s.get("disclosed_value") {
         None | Some(Value::Null) => None,
         Some(v) => match parse_u128_field(v, "disclosed_value") {
             Ok(x) => Some(x),
-            Err(e) => return (400, json!({ "ok": false, "error": e })),
+            Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
         },
     };
     let has_mode_b_deposit = s
@@ -884,20 +1071,20 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     if nullifiers_arr.len() > 2 || out_cms_arr.len() > 2 || out_cms_arr.len() != enc_notes_arr.len() {
-        return (400, json!({ "ok": false, "error": "invalid shielded note arity" }));
+        return Err((400, json!({ "ok": false, "error": "invalid shielded note arity" })));
     }
     let mut nullifiers = Vec::with_capacity(nullifiers_arr.len());
     for (i, item) in nullifiers_arr.iter().enumerate() {
         match parse_bytes32_field(item, &format!("nullifiers[{i}]")) {
             Ok(nf) => nullifiers.push(nf),
-            Err(e) => return (400, json!({ "ok": false, "error": e })),
+            Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
         }
     }
     let mut output_commitments = Vec::with_capacity(out_cms_arr.len());
     for (i, item) in out_cms_arr.iter().enumerate() {
         match parse_bytes32_field(item, &format!("output_commitments[{i}]")) {
             Ok(cm) => output_commitments.push(cm),
-            Err(e) => return (400, json!({ "ok": false, "error": e })),
+            Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
         }
     }
 
@@ -907,32 +1094,32 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         .and_then(|v| parse_bytes_field(v, "payload"))
     {
         Ok(p) => p,
-        Err(e) => return (400, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
     };
     if payload.len() < 4 || payload.len() > 65_536 {
-        return (400, json!({ "ok": false, "error": "invalid payload length" }));
+        return Err((400, json!({ "ok": false, "error": "invalid payload length" })));
     }
     let sel: [u8; 4] = payload[0..4].try_into().unwrap();
     if !is_allowed_dao_selector(sel) {
-        return (
+        return Err((
             403,
             json!({
                 "ok": false,
                 "error": format!("method selector 0x{} is not allowlisted for gas sponsorship", hex::encode(sel))
             }),
-        );
+        ));
     }
 
     // Check rate limit AFTER cheap input validation so malformed requests don't burn WCU
     let prev_rl_count = match check_rate_limit(client_ip) {
         Ok(c) => c,
-        Err(e) => return (429, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((429, json!({ "ok": false, "error": e }))),
     };
 
     // Compute exact non-circular unsigned sponsored body digest matching fort-node::TxBody
     let enc_notes_hash = match hash_encrypted_notes(enc_notes_arr) {
         Ok(h) => h,
-        Err(e) => return (400, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((400, json!({ "ok": false, "error": e }))),
     };
     let mut unsigned_buf = Vec::with_capacity(320 + payload.len());
     unsigned_buf.extend_from_slice(b"fort:tx:body:v4:sponsored-unsigned:");
@@ -940,10 +1127,10 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
     unsigned_buf.extend_from_slice(&gas_limit.to_le_bytes());
     unsigned_buf.extend_from_slice(&gas_price.to_le_bytes());
     if let Err(e) = encode_state_keys(&mut unsigned_buf, read_set, "read_set") {
-        return (400, json!({ "ok": false, "error": e }));
+        return Err((400, json!({ "ok": false, "error": e })));
     }
     if let Err(e) = encode_state_keys(&mut unsigned_buf, write_set, "write_set") {
-        return (400, json!({ "ok": false, "error": e }));
+        return Err((400, json!({ "ok": false, "error": e })));
     }
     unsigned_buf.push(1);
     unsigned_buf.extend_from_slice(&anchor_root);
@@ -979,11 +1166,11 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
     // Query live RPC /status & /sponsor/{id} to pin exact genesis_hash, height, and budget headroom
     let status = match rpc_get_json(chain_id, "/status") {
         Ok(v) => v,
-        Err(e) => return (502, json!({ "ok": false, "error": format!("failed to query Fortitude RPC /status: {e}") })),
+        Err(e) => return Err((502, json!({ "ok": false, "error": format!("failed to query Fortitude RPC /status: {e}") }))),
     };
     let live_chain = status.get("chain_id").and_then(Value::as_u64).unwrap_or(0);
     if live_chain != chain_id {
-        return (502, json!({ "ok": false, "error": format!("upstream RPC chain_id mismatch ({live_chain} != {chain_id})") }));
+        return Err((502, json!({ "ok": false, "error": format!("upstream RPC chain_id mismatch ({live_chain} != {chain_id})") })));
     }
     let height = status
         .get("finalized_height")
@@ -996,30 +1183,30 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         .and_then(|v| parse_bytes32_field(v, "genesis_hash"))
     {
         Ok(g) => g,
-        Err(e) => return (502, json!({ "ok": false, "error": e })),
+        Err(e) => return Err((502, json!({ "ok": false, "error": e }))),
     };
 
     let sponsor_id_hex = hex::encode(sponsor_id);
     let budget = match rpc_get_json(chain_id, &format!("/sponsor/{sponsor_id_hex}")) {
         Ok(v) => v,
         Err(e) if e == "NOT_FOUND" => {
-            return (
+            return Err((
                 503,
                 json!({
                     "ok": false,
                     "error": "Grants DAO gas sponsorship pool is not yet funded on-chain",
                     "sponsor_id": sponsor_id_hex
                 }),
-            );
+            ));
         }
         Err(e) => {
-            return (
+            return Err((
                 502,
                 json!({
                     "ok": false,
                     "error": format!("failed to verify on-chain sponsor budget: {e}")
                 }),
-            );
+            ));
         }
     };
 
@@ -1044,13 +1231,13 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
     let dao_grant = match fetch_dao_sponsored_grant(chain_id, &dao_contract, &expected_dao_bytes) {
         Ok(g) => g,
         Err(e) => {
-            return (
+            return Err((
                 502,
                 json!({
                     "ok": false,
                     "error": format!("failed to verify DAO Pool 4 sponsorship grant: {e}")
                 }),
-            );
+            ));
         }
     };
     let now_ms = status
@@ -1059,13 +1246,13 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         .filter(|&t| t > 0)
         .unwrap_or_else(|| wall_clock::now().seconds.saturating_mul(1000));
     if !dao_grant.active || now_ms >= dao_grant.expires_at {
-        return (
+        return Err((
             503,
             json!({
                 "ok": false,
                 "error": "FortitudeGrantsDAO does not currently have an active Pool 4 sponsorship grant"
             }),
-        );
+        ));
     }
     let dao_remaining = dao_grant
         .approved_allocation
@@ -1085,144 +1272,24 @@ pub fn handle_sponsor_sign(req_bytes: &[u8], client_ip: &str) -> (u16, Value) {
         || desired_cap > dao_remaining
         || epoch_spent.saturating_add(desired_cap) > eff_max_epoch
     {
-        return (
+        return Err((
             503,
             json!({
                 "ok": false,
                 "error": "Grants DAO gas sponsorship budget or Pool 4 grant cap is currently exhausted"
             }),
-        );
+        ));
     }
 
-    let profile = sha3_256(SPONSOR_PROFILE_DOMAIN);
-    let sponsor_nonce = generate_sponsor_nonce();
-    let expiry_height = height.saturating_add(EXPIRY_LEAD_BLOCKS);
     let canonical_target_scope = encode_fort_address(&expected_dao_bytes);
-
-    let mut sign_buf = Vec::with_capacity(224);
-    sign_buf.extend_from_slice(b"fort:fip103:sponsor:v1:");
-    sign_buf.extend_from_slice(&chain_id.to_le_bytes());
-    sign_buf.extend_from_slice(&genesis_hash);
-    sign_buf.extend_from_slice(&profile);
-    sign_buf.extend_from_slice(&sponsor_id);
-    sign_buf.extend_from_slice(&sponsor_nonce.to_le_bytes());
-    sign_buf.extend_from_slice(&desired_cap.to_le_bytes());
-    sign_buf.extend_from_slice(&expiry_height.to_le_bytes());
-    sign_buf.push(1);
-    sign_buf.extend_from_slice(&expected_dao_bytes);
-    sign_buf.extend_from_slice(&unsigned_digest);
-    let sign_digest = sha3_256(&sign_buf);
-
-    let (a_mat, signer, derived_sponsor_id, a_was_cached) = match prepare_sponsor_signer() {
-        Ok(v) => v,
-        Err(e) => return (503, json!({ "ok": false, "error": e })),
-    };
-    let effective_sponsor_id = derived_sponsor_id;
-    let effective_sponsor_id_hex = hex::encode(effective_sponsor_id);
-    if effective_sponsor_id != sponsor_id {
-        // Re-sign digest using authoritative key-derived sponsor_id if env FORT_GRANTS_SPONSOR_ID drifted
-        let mut fixed_buf = Vec::with_capacity(224);
-        fixed_buf.extend_from_slice(b"fort:fip103:sponsor:v1:");
-        fixed_buf.extend_from_slice(&chain_id.to_le_bytes());
-        fixed_buf.extend_from_slice(&genesis_hash);
-        fixed_buf.extend_from_slice(&profile);
-        fixed_buf.extend_from_slice(&effective_sponsor_id);
-        fixed_buf.extend_from_slice(&sponsor_nonce.to_le_bytes());
-        fixed_buf.extend_from_slice(&desired_cap.to_le_bytes());
-        fixed_buf.extend_from_slice(&expiry_height.to_le_bytes());
-        fixed_buf.push(1);
-        fixed_buf.extend_from_slice(&expected_dao_bytes);
-        fixed_buf.extend_from_slice(&unsigned_digest);
-        let fixed_digest = sha3_256(&fixed_buf);
-        let mut rnd = [0u8; 32];
-        let rnd_vec = wasi_random::get_random_bytes(32);
-        if rnd_vec.len() == 32 {
-            rnd.copy_from_slice(&rnd_vec);
-        }
-        let max_attempts: u16 = if a_was_cached { 3 } else { 2 };
-        return match signer.sign_bounded(&a_mat, &fixed_digest, FORT_SIG_CONTEXT, &rnd, 0, max_attempts) {
-            Ok(Some(sig)) => {
-                increment_rate_limit(client_ip, prev_rl_count);
-                (
-                    200,
-                    json!({
-                        "ok": true,
-                        "sponsor_id": effective_sponsor_id_hex,
-                        "chain_id": chain_id,
-                        "height": height,
-                        "expiry_height": expiry_height,
-                        "max_sponsored_fee": desired_cap.to_string(),
-                        "fee_sponsor": {
-                            "sponsor_id": effective_sponsor_id.to_vec(),
-                            "profile": profile.to_vec(),
-                            "sponsor_nonce": sponsor_nonce,
-                            "max_sponsored_fee": desired_cap.to_string(),
-                            "expiry_height": expiry_height,
-                            "target_scope": canonical_target_scope,
-                            "sig_alg": "MlDsa65",
-                            "sponsor_pubkey": signer.pk.to_vec(),
-                            "sponsor_signature": sig.to_vec()
-                        }
-                    }),
-                )
-            }
-            Ok(None) => (
-                200,
-                json!({
-                    "ok": false,
-                    "retry": true,
-                    "reason": "ml_dsa_rejection_continue"
-                }),
-            ),
-            Err(e) => (500, json!({ "ok": false, "error": format!("ML-DSA-65 sign failed: {e}") })),
-        };
-    }
-
-    // FIPS 204 hedged randomized signing (`rnd` from WASI CSPRNG) bounded to stay well inside
-    // Solid Hosted Starter's 10M instruction-fuel budget (zero 502 traps).
-    let mut rnd = [0u8; 32];
-    let rnd_vec = wasi_random::get_random_bytes(32);
-    if rnd_vec.len() == 32 {
-        rnd.copy_from_slice(&rnd_vec);
-    }
-    let max_attempts: u16 = if a_was_cached { 3 } else { 2 };
-    let sig = match signer.sign_bounded(&a_mat, &sign_digest, FORT_SIG_CONTEXT, &rnd, 0, max_attempts) {
-        Ok(Some(s)) => s.to_vec(),
-        Ok(None) => {
-            return (
-                200,
-                json!({
-                    "ok": false,
-                    "retry": true,
-                    "reason": "ml_dsa_rejection_continue"
-                }),
-            );
-        }
-        Err(e) => return (500, json!({ "ok": false, "error": format!("ML-DSA-65 sign failed: {e}") })),
-    };
-
-    increment_rate_limit(client_ip, prev_rl_count);
-
-    (
-        200,
-        json!({
-            "ok": true,
-            "sponsor_id": sponsor_id_hex,
-            "chain_id": chain_id,
-            "height": height,
-            "expiry_height": expiry_height,
-            "max_sponsored_fee": desired_cap.to_string(),
-            "fee_sponsor": {
-                "sponsor_id": sponsor_id.to_vec(),
-                "profile": profile.to_vec(),
-                "sponsor_nonce": sponsor_nonce,
-                "max_sponsored_fee": desired_cap.to_string(),
-                "expiry_height": expiry_height,
-                "target_scope": canonical_target_scope,
-                "sig_alg": "MlDsa65",
-                "sponsor_pubkey": signer.pk.to_vec(),
-                "sponsor_signature": sig
-            }
-        }),
-    )
+    Ok(PreparedSign {
+        chain_id,
+        height,
+        genesis_hash,
+        expected_dao_bytes,
+        canonical_target_scope,
+        unsigned_digest,
+        desired_cap,
+        prev_rl_count,
+    })
 }

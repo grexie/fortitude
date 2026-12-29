@@ -288,11 +288,14 @@ export const App: React.FC = () => {
         onChangeDaoContract={handleChangeDaoContract}
         snapshot={snapshot}
         wsStatus={wsStatus}
-        gasSponsored={Boolean(
+        sponsoredRemainingWei={
           sponsorStatus?.active &&
-            sponsorStatus.chain_id === chainId &&
-            sponsorStatus.dao_contract?.toLowerCase() === daoContract.toLowerCase()
-        )}
+          sponsorStatus.chain_id === chainId &&
+          sponsorStatus.dao_contract?.toLowerCase() === daoContract.toLowerCase() &&
+          sponsorStatus.remaining_budget
+            ? BigInt(sponsorStatus.remaining_budget)
+            : null
+        }
         walletSession={walletSession}
         myParticipant={myParticipant}
         connecting={connecting}

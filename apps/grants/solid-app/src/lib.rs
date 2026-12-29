@@ -164,8 +164,16 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
                 }
             };
             let client_ip = extract_client_ip(&request);
-            let (st, val) = sponsor::handle_sponsor_sign(&req_body, &client_ip);
-            send_json_with_cors(response_out, st, "no-store", &val, false, cors_origin);
+            let (st, resp_bytes) = sponsor::handle_sponsor_sign_bytes(&req_body, &client_ip);
+            send_bytes_with_cors(
+                response_out,
+                st,
+                "application/json; charset=utf-8",
+                "no-store",
+                &resp_bytes,
+                false,
+                cors_origin,
+            );
             return;
         }
 

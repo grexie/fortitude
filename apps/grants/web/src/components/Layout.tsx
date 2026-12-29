@@ -3,7 +3,6 @@ import { Link, NavLink, useLocation } from "react-router-dom";
 import {
   ChevronDown,
   ExternalLink,
-  Fuel,
   KeyRound,
   LogOut,
   Menu,
@@ -13,7 +12,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { shortHex } from "../codec/fip4";
+import { formatFort, shortHex } from "../codec/fip4";
 import { HONEYPOT_ORIGIN, type HoneypotSession } from "../wallet/honeypot";
 import {
   NETWORKS,
@@ -30,7 +29,7 @@ interface LayoutProps {
   onChangeDaoContract: (addr: string) => void;
   snapshot: DaoStateSnapshot;
   wsStatus?: WsStreamStatus;
-  gasSponsored?: boolean;
+  sponsoredRemainingWei?: bigint | null;
   walletSession: HoneypotSession | null;
   myParticipant: ParticipantRecord | null;
   connecting: boolean;
@@ -58,7 +57,7 @@ export const Layout: React.FC<LayoutProps> = ({
   onChangeDaoContract,
   snapshot,
   wsStatus,
-  gasSponsored,
+  sponsoredRemainingWei,
   walletSession,
   myParticipant,
   connecting,
@@ -114,7 +113,7 @@ export const Layout: React.FC<LayoutProps> = ({
                 height={28}
                 className="h-7 w-7 shrink-0 rounded-full"
               />
-              <span className="text-[17px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
+              <span className="whitespace-nowrap text-[17px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
                 Fortitude Grants
               </span>
             </Link>
@@ -126,7 +125,7 @@ export const Layout: React.FC<LayoutProps> = ({
                   to={to}
                   end={end}
                   className={({ isActive }) =>
-                    `text-[14px] transition-colors ${
+                    `relative whitespace-nowrap text-[14px] transition-colors ${
                       isActive
                         ? "font-semibold text-[#111113] dark:text-white"
                         : "font-medium text-[#52525B] hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
@@ -134,11 +133,19 @@ export const Layout: React.FC<LayoutProps> = ({
                   }
                 >
                   {label}
+                  {to === "/sponsored" && sponsoredRemainingWei && sponsoredRemainingWei > 0n && (
+                    <span
+                      className="pointer-events-none absolute left-1/2 top-full mt-0.5 -translate-x-1/2 whitespace-nowrap font-mono text-[9.5px] font-medium leading-none text-[#157347] dark:text-[#56D39A]"
+                      title="Layer 1 FIP-103 Gas Sponsorship active — 0 FORT user fees"
+                    >
+                      {formatFort(sponsoredRemainingWei, 2)} FORT
+                    </span>
+                  )}
                 </NavLink>
               ))}
               <a
                 href={net.explorerUrl}
-                className="text-[14px] font-medium text-[#52525B] transition-colors hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
+                className="whitespace-nowrap text-[14px] font-medium text-[#52525B] transition-colors hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
               >
                 Explorer
               </a>
@@ -146,15 +153,6 @@ export const Layout: React.FC<LayoutProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {gasSponsored && (
-              <span
-                className="hidden items-center gap-1 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-2.5 py-1 text-[11.5px] font-semibold text-[#0F5132] md:inline-flex dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#56D39A]"
-                title="Layer 1 FIP-103 Gas Sponsorship active via Pool 4 — 0 FORT network fees"
-              >
-                <Fuel className="h-3.5 w-3.5" />
-                Gas Sponsored · 0 FORT
-              </span>
-            )}
             {/* Network Switcher */}
             <div className="relative">
               <button

@@ -27,7 +27,7 @@ const OMEGA: usize = 55;
 const LAMBDA_DIV4: usize = 48;
 pub const PK_LEN: usize = 1952;
 pub const SIG_LEN: usize = 3309;
-pub const AHAT_PACKED_LEN: usize = K * L * 256 * 23 / 8; // 22,080 bytes (public)
+pub const AHAT_RAW_LEN: usize = K * L * 256 * 4; // 30,720 bytes (public Montgomery i32s)
 
 /// `(2^64 mod Q)` used to convert into Montgomery domain via `mont_reduce(x * R2_MOD_Q)`.
 const R2_MOD_Q: i64 = 2_365_951;
@@ -125,56 +125,46 @@ fn to_mont_elem(a: i32) -> i32 {
     mont_reduce((a as i64) * R2_MOD_Q)
 }
 
-/// In-place forward NTT (Cooley-Tukey). Input in standard domain; output in standard domain.
+/// In-place forward NTT (Cooley-Tukey) using `split_at_mut` slices so LLVM elides bounds checks.
 fn ntt_inplace(a: &mut [i32; 256]) {
     let mut k = 0usize;
     let mut len = 128usize;
     while len >= 1 {
-        let mut start = 0usize;
-        while start < 256 {
+        for chunk in a.chunks_exact_mut(len * 2) {
             k += 1;
             let zeta = ZETAS[k] as i64;
-            let end = start + len;
-            let mut j = start;
-            while j < end {
-                let t = mont_reduce(zeta * (a[j + len] as i64));
-                let aj = a[j];
-                a[j + len] = aj - t;
-                a[j] = aj + t;
-                j += 1;
+            let (lo, hi) = chunk.split_at_mut(len);
+            for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+                let t = mont_reduce(zeta * (*y as i64));
+                let aj = *x;
+                *y = aj - t;
+                *x = aj + t;
             }
-            start = end + len;
         }
         len >>= 1;
     }
 }
 
-/// In-place inverse NTT (Gentleman-Sande). Input in standard domain; output in standard domain.
+/// In-place inverse NTT (Gentleman-Sande) using `split_at_mut` slices so LLVM elides bounds checks.
 fn inv_ntt_inplace(a: &mut [i32; 256]) {
     let mut k = 256usize;
     let mut len = 1usize;
     while len < 256 {
-        let mut start = 0usize;
-        while start < 256 {
+        for chunk in a.chunks_exact_mut(len * 2) {
             k -= 1;
             let zeta = -(ZETAS[k] as i64);
-            let end = start + len;
-            let mut j = start;
-            while j < end {
-                let t = a[j];
-                let ajl = a[j + len];
-                a[j] = t + ajl;
-                a[j + len] = mont_reduce(zeta * ((t - ajl) as i64));
-                j += 1;
+            let (lo, hi) = chunk.split_at_mut(len);
+            for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+                let t = *x;
+                let ajl = *y;
+                *x = t + ajl;
+                *y = mont_reduce(zeta * ((t - ajl) as i64));
             }
-            start = end + len;
         }
         len <<= 1;
     }
-    let mut j = 0usize;
-    while j < 256 {
-        a[j] = mont_reduce(F_MONT_INV256 * (a[j] as i64));
-        j += 1;
+    for x in a.iter_mut() {
+        *x = mont_reduce(F_MONT_INV256 * (*x as i64));
     }
 }
 
@@ -314,55 +304,46 @@ impl PublicAMatrix {
         Self { a_hat_mont }
     }
 
-    /// Expands a single row `i` (`0..6`) of `A_hat` into canonical `[0, Q)` coefficients (5 * 256 * 23 / 8 = 3,680 bytes).
-    pub fn pack_canonical(&self) -> Vec<u8> {
-        // Pack 30 * 256 coefficients in [0, Q) at 23 bits each = 22,080 bytes
-        let mut out = Vec::with_capacity(AHAT_PACKED_LEN);
-        let mut bitbuf: u64 = 0;
-        let mut bits: u32 = 0;
+    /// Serializes public `A_hat` (already in Montgomery form) as raw LE i32s (30,720 bytes)
+    /// for ultra-low-fuel cache deserialization.
+    pub fn pack_mont_raw(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(AHAT_RAW_LEN);
         for i in 0..K {
             for j in 0..L {
-                for n in 0..256 {
-                    // Convert back from Montgomery form to canonical [0, Q)
-                    let canon = freeze(mont_reduce(self.a_hat_mont[i][j][n] as i64)) as u32;
-                    bitbuf |= (canon as u64) << bits;
-                    bits += 23;
-                    while bits >= 8 {
-                        out.push((bitbuf & 0xff) as u8);
-                        bitbuf >>= 8;
-                        bits -= 8;
-                    }
+                let poly = &self.a_hat_mont[i][j];
+                let mut n = 0;
+                while n < 256 {
+                    out.extend_from_slice(&poly[n].to_le_bytes());
+                    n += 1;
                 }
             }
         }
-        debug_assert_eq!(bits, 0);
-        debug_assert_eq!(out.len(), AHAT_PACKED_LEN);
         out
     }
 
-    pub fn unpack_canonical(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != AHAT_PACKED_LEN {
+    pub fn unpack_mont_raw(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != AHAT_RAW_LEN {
             return None;
         }
         let mut a_hat_mont = [[[0i32; 256]; L]; K];
-        let mut idx = 0usize;
-        let mut bitbuf: u64 = 0;
-        let mut bits: u32 = 0;
+        let mut off = 0usize;
         for i in 0..K {
             for j in 0..L {
-                for n in 0..256 {
-                    while bits < 23 {
-                        bitbuf |= (bytes[idx] as u64) << bits;
-                        idx += 1;
-                        bits += 8;
-                    }
-                    let v = (bitbuf & ((1u64 << 23) - 1)) as i32;
-                    bitbuf >>= 23;
-                    bits -= 23;
-                    if v >= Q {
+                let poly = &mut a_hat_mont[i][j];
+                let mut n = 0;
+                while n < 256 {
+                    let v = i32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]);
+                    if v <= -Q || v >= Q {
                         return None;
                     }
-                    a_hat_mont[i][j][n] = to_mont_elem(v);
+                    poly[n] = v;
+                    off += 4;
+                    n += 1;
                 }
             }
         }
@@ -575,21 +556,25 @@ impl FastSigner {
             for l in 0..L {
                 let row = &a_mat.a_hat_mont[k][l];
                 let s1l = &s1_hat[l];
-                for n in 0..256 {
-                    acc[n] += mont_reduce((row[n] as i64) * (s1l[n] as i64));
+                for ((dst, &r), &s) in acc.iter_mut().zip(row.iter()).zip(s1l.iter()) {
+                    *dst += mont_reduce((r as i64) * (s as i64));
                 }
             }
             inv_ntt_inplace(&mut acc);
             let mut t0_poly = [0i32; 256];
-            for n in 0..256 {
-                let tv = freeze(acc[n] + s2[k][n]);
-                let (hi, lo) = power2round(tv);
-                t1[k][n] = hi;
-                t0_poly[n] = lo;
+            for (((&ac, &s2v), hi_dst), lo_dst) in acc
+                .iter()
+                .zip(s2[k].iter())
+                .zip(t1[k].iter_mut())
+                .zip(t0_poly.iter_mut())
+            {
+                let (hi, lo) = power2round(freeze(ac + s2v));
+                *hi_dst = hi;
+                *lo_dst = lo;
             }
             ntt_inplace(&mut t0_poly);
-            for n in 0..256 {
-                t0_hat_mont[k][n] = to_mont_elem(t0_poly[n]);
+            for (dst, &v) in t0_hat_mont[k].iter_mut().zip(t0_poly.iter()) {
+                *dst = to_mont_elem(v);
             }
             t0_poly.zeroize();
         }
@@ -694,16 +679,16 @@ impl FastSigner {
                 for l in 0..L {
                     let row = &a_mat.a_hat_mont[k][l];
                     let yl = &y_hat[l];
-                    for n in 0..256 {
-                        acc[n] += mont_reduce((row[n] as i64) * (yl[n] as i64));
+                    for ((dst, &r), &yv) in acc.iter_mut().zip(row.iter()).zip(yl.iter()) {
+                        *dst += mont_reduce((r as i64) * (yv as i64));
                     }
                 }
                 inv_ntt_inplace(&mut acc);
                 let dst = &mut w1_tilde[k * 128..(k + 1) * 128];
-                for i in 0..128 {
-                    let (hi0, _) = decompose_gamma2(acc[2 * i]);
-                    let (hi1, _) = decompose_gamma2(acc[2 * i + 1]);
-                    dst[i] = (hi0 as u8) | ((hi1 as u8) << 4);
+                for (out_b, pair) in dst.iter_mut().zip(acc.chunks_exact(2)) {
+                    let (hi0, _) = decompose_gamma2(pair[0]);
+                    let (hi1, _) = decompose_gamma2(pair[1]);
+                    *out_b = (hi0 as u8) | ((hi1 as u8) << 4);
                 }
                 w[k] = acc;
             }
