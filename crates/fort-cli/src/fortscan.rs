@@ -177,6 +177,7 @@ pub struct PublishParams<'a> {
     pub source_path: Option<&'a Path>,
     pub abi_path: Option<&'a Path>,
     pub layout_path: Option<&'a Path>,
+    pub circuits_path: Option<&'a Path>,
     pub storage_target: &'a str,
     pub name: Option<&'a str>,
     pub symbol: Option<&'a str>,
@@ -271,6 +272,22 @@ pub fn publish_verified_contract(p: PublishParams<'_>) -> Result<Value> {
         }
     }
 
+    let auto_circuits = p
+        .contract_artifact_path
+        .map(|cp| cp.with_extension("circuits.json"))
+        .filter(|path| path.is_file());
+    let circuits_file = p.circuits_path.map(|c| c.to_path_buf()).or(auto_circuits);
+    let mut circuits_val: Option<Value> = None;
+    if let Some(cf) = circuits_file {
+        if let Ok(raw) = std::fs::read_to_string(&cf) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if parsed.is_array() {
+                    circuits_val = Some(parsed);
+                }
+            }
+        }
+    }
+
     let mut payload = json!({
         "chainId": p.chain_id,
         "address": p.address.trim().to_ascii_lowercase(),
@@ -284,12 +301,15 @@ pub fn publish_verified_contract(p: PublishParams<'_>) -> Result<Value> {
     if let Some(bytes) = p.component_bytes {
         payload["codeHash"] = json!(hex::encode(sha3_256(bytes)));
         payload["codeSize"] = json!(bytes.len());
-        if bytes.len() <= 24 * 1024 {
+        if bytes.len() <= 256 * 1024 {
             payload["compiledWasmBase64"] = json!(encode_base64(bytes));
         }
     }
     if let Some(lay) = layout_val {
         payload["layout"] = lay;
+    }
+    if let Some(circs) = circuits_val {
+        payload["l2_circuits"] = circs;
     }
     if !interfaces.is_empty() {
         payload["interfaces"] = json!(interfaces);

@@ -13,19 +13,19 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 fort-crypto.workspace = true
+fort-state.workspace = true
+fort-vm.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 solid-pkg.workspace = true
+tokio.workspace = true
 wat.workspace = true
 wasm-encoder = "0.261"
 wit-component = "0.261"
 wit-parser = "0.261"
 
 [dev-dependencies]
-fort-vm.workspace = true
-fort-state.workspace = true
 fort-node.workspace = true
 fort-zk.workspace = true
 p3-field.workspace = true
-tokio.workspace = true

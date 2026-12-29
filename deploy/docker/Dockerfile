@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.0 Operator Image
+# Standalone multi-arch (linux/amd64, linux/arm64) Fortitude v0.8.4 Operator & Compiler Image (fort + forc)
 # Zero AWS/S3 dependency required (pure-Rust SigV4 built in for optional S3 archival; no awscli).
 
 ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm
@@ -18,7 +18,7 @@ COPY fort ./fort
 COPY solid-wasm ./solid-wasm
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --manifest-path /src/fort/Cargo.toml --release -p fort-cli -j "${CARGO_BUILD_JOBS}"
+    cargo build --manifest-path /src/fort/Cargo.toml --release -p fort-cli -p forc -j "${CARGO_BUILD_JOBS}"
 
 FROM ${RUNTIME_BASE_IMAGE}
 RUN apt-get update && \
@@ -28,6 +28,7 @@ RUN apt-get update && \
     mkdir -p /data && chown 65532:65532 /data
 
 COPY --from=builder /src/fort/target/release/fort /usr/local/bin/fort
+COPY --from=builder /src/fort/target/release/forc /usr/local/bin/forc
 
 USER 65532:65532
 VOLUME ["/data"]

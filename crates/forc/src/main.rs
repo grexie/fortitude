@@ -1,4 +1,5 @@
 mod fortscan;
+mod runner;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -49,6 +50,29 @@ enum Commands {
         /// Additional include directories for multi-file `import` resolution (repeatable).
         #[arg(short = 'I', long = "include")]
         include: Vec<PathBuf>,
+    },
+    /// Compile and execute `test*()` / `testFail*()` unit tests in-process on FortVm (no devnet required).
+    Test {
+        /// Path to the `.for` or `.sol` test contract file.
+        input: PathBuf,
+        /// Optional contract name (defaults to the last contract in the file).
+        #[arg(long)]
+        contract: Option<String>,
+        /// Run only test functions whose name or signature contains this substring.
+        #[arg(long = "match")]
+        filter: Option<String>,
+        /// Storage layout target (`slots` or `legacy`).
+        #[arg(long, value_enum, default_value = "slots")]
+        storage: forc::StorageTarget,
+        /// Per-test VM fuel/gas limit (default 10,000,000, matching consensus per-tx ceiling).
+        #[arg(long, default_value_t = 10_000_000)]
+        gas_limit: u64,
+        /// Additional include directories for multi-file `import` resolution (repeatable).
+        #[arg(short = 'I', long = "include")]
+        include: Vec<PathBuf>,
+        /// Show return data hex for passing tests.
+        #[arg(short, long, default_value_t = false)]
+        verbose: bool,
     },
     /// Parse & validate a `.for` file and print its FIP-4 selectors & FRC-165 interface IDs.
     Selectors {
@@ -252,6 +276,25 @@ fn main() -> Result<()> {
                     p.display()
                 );
             }
+        }
+        Commands::Test {
+            input,
+            contract,
+            filter,
+            storage,
+            gas_limit,
+            include,
+            verbose,
+        } => {
+            runner::run_tests(runner::TestRunConfig {
+                input: &input,
+                contract: contract.as_deref(),
+                filter: filter.as_deref(),
+                storage,
+                include: &include,
+                gas_limit,
+                verbose,
+            })?;
         }
         Commands::Selectors {
             input,

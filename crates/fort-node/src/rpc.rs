@@ -722,6 +722,8 @@ struct JsonRpcReq {
 #[derive(Debug, Serialize)]
 struct StatusResponse {
     version: &'static str,
+    min_sdk_version: &'static str,
+    shielded_digest_version: u32,
     chain_id: u64,
     genesis_hash: String,
     protocol_version: u32,
@@ -1136,6 +1138,8 @@ fn build_status_value(node: &FortNode) -> Result<Value, String> {
     .map(|a| a.to_bech32m());
     serde_json::to_value(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
+        min_sdk_version: "0.8.3",
+        shielded_digest_version: if next_params.allow_fip115_mode_b { 3 } else { 2 },
         chain_id: node.chain_id(),
         genesis_hash: hex::encode(node.genesis_hash()),
         protocol_version: next_params.protocol_version,

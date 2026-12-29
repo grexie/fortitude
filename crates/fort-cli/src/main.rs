@@ -113,7 +113,24 @@ enum Commands {
         rpc: String,
         #[arg(long, env = "FORT_CHAIN_ID", default_value_t = DEFAULT_CHAIN_ID)]
         chain_id: u64,
-        /// Automatically verify & publish Forlica source, ABI, and layout on Fortscan after deployment.
+        /// Lock `0x00000000` creator-only initialization (`FORTDEP1`) to this wallet's contract-scoped
+        /// caller tag so the contract can be initialized after deployment (auto-enabled by `--init-calldata`).
+        #[arg(long, default_value_t = false)]
+        creator_init: bool,
+        /// Optional FIP-4 constructor `init` calldata hex starting with `0x00000000` to automatically
+        /// execute immediately after the deploy transaction confirms (implies `--creator-init`).
+        #[arg(long)]
+        init_calldata: Option<String>,
+        /// Gas limit for the follow-up `--init-calldata` transaction (default 5,000,000).
+        #[arg(long, default_value_t = 5_000_000)]
+        init_gas_limit: u64,
+        /// Shielded fee in base units for the follow-up `--init-calldata` transaction.
+        #[arg(long, default_value_t = 50_000_000)]
+        init_fee: u128,
+        /// Optional 32-byte (64-hex) deterministic deploy salt (random if omitted).
+        #[arg(long)]
+        deploy_salt: Option<String>,
+        /// Automatically verify & publish Forlica source, ABI, layout, and L2 circuits on Fortscan after deployment.
         #[arg(long, default_value_t = false)]
         verify: bool,
         /// Path to entry `.for` source file (auto-discovers `<contract_stem>.for` if omitted).
@@ -125,6 +142,9 @@ enum Commands {
         /// Optional path to `forlica-slots-v1` layout manifest (auto-discovers `<contract_stem>.layout.json`).
         #[arg(long)]
         layout: Option<PathBuf>,
+        /// Optional path to compiled FIP-114 L2 circuits JSON (auto-discovers `<contract_stem>.circuits.json`).
+        #[arg(long)]
+        circuits: Option<PathBuf>,
         /// Storage mode used when compiling (`slots` or `legacy`).
         #[arg(long, default_value = "slots")]
         storage: String,
@@ -187,6 +207,11 @@ enum Commands {
     },
     /// Start a Fortitude node (`--role validator` disables public RPC; `--role observer` runs a non-voting standby validator; `--role rpc` runs rate-limited RPC & optional shielded faucet).
     Node {
+        /// Fast local single-node devnet preset matching live Maranaia Protocol V14:
+        /// sets `--role full --consensus bft --protocol-v14 --bft-produce-empty false --min-quorum 1`
+        /// with a compact 1-seal prover tier for low local memory footprint.
+        #[arg(long, default_value_t = false)]
+        dev: bool,
         /// Node role: `validator` (root consensus node, public RPC OFF!), `observer` (non-voting standby validator, public RPC OFF!), `rpc` (public rate-limited RPC + optional faucet), or `full` (devnet all-in-one).
         #[arg(long, default_value = "full")]
         role: String,
@@ -1191,10 +1216,16 @@ async fn async_main() -> Result<()> {
             gas_limit,
             rpc,
             chain_id,
+            creator_init,
+            init_calldata,
+            init_gas_limit,
+            init_fee,
+            deploy_salt: deploy_salt_hex,
             verify,
             source,
             abi,
             layout,
+            circuits,
             storage,
             name,
             symbol,
@@ -1212,6 +1243,31 @@ async fn async_main() -> Result<()> {
                 "Validated integer-only contract (code_hash={})",
                 hex::encode(prepared.code_hash)
             );
+
+            let init_calldata_bytes: Option<Vec<u8>> = match init_calldata.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => {
+                    let clean = h.trim_start_matches("0x").trim_start_matches("0X");
+                    let bytes = hex::decode(clean).context("invalid hex in --init-calldata")?;
+                    anyhow::ensure!(
+                        bytes.len() >= 4 && bytes[..4] == fort_crypto::INIT_SELECTOR,
+                        "--init-calldata must start with the 4-byte FIP-4 init selector 0x00000000"
+                    );
+                    Some(bytes)
+                }
+                None => None,
+            };
+            let use_creator_init = creator_init || init_calldata_bytes.is_some();
+
+            let deploy_salt: [u8; 32] = match deploy_salt_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => {
+                    let clean = h.trim_start_matches("0x").trim_start_matches("0X");
+                    hex::decode(clean)
+                        .context("invalid hex in --deploy-salt")?
+                        .try_into()
+                        .map_err(|_| anyhow!("--deploy-salt must be exactly 32 bytes (64 hex chars)"))?
+                }
+                None => random_bytes::<32>()?,
+            };
 
             let notes_val = http_get_json(&format!("{rpc}/notes?from={leaf_index}&limit=1")).await?;
             let recs: Vec<ShieldedNoteRecord> = serde_json::from_value(notes_val)?;
@@ -1236,16 +1292,28 @@ async fn async_main() -> Result<()> {
             } else {
                 EncryptedNote::seal_decoy()?
             };
+            let change_cm = out_change.commitment();
             let (out_decoy, enc_decoy) = EncryptedNote::seal_decoy()?;
             let (dummy_sw, nf1) = w.dummy_spend()?;
             let nf = w.nullifier_for(&spend_note);
             let val_blinding = random_bytes::<32>()?;
             let val_cm = compute_value_commitment(0, &val_blinding);
-            let deploy_salt = random_bytes::<32>()?;
             let tag_salt = random_bytes::<32>()?;
             let caller_tag = w.derive_caller_tag(&Address::ZERO, Some(tag_salt));
             let derived_addr = Address::derive_contract(&caller_tag, &deploy_salt, &prepared.code_hash);
             let component_bytes_for_verify = prepared.component_bytes.clone();
+
+            // Protocol V12+ creator-only init envelope (`FORTDEP1` || scoped_creator_tag(32B) || bytecode)
+            let deploy_payload = if use_creator_init {
+                let scoped_creator_tag = w.derive_caller_tag(&derived_addr, None);
+                let mut env_bytes = Vec::with_capacity(40 + prepared.component_bytes.len());
+                env_bytes.extend_from_slice(b"FORTDEP1");
+                env_bytes.extend_from_slice(&scoped_creator_tag);
+                env_bytes.extend_from_slice(&prepared.component_bytes);
+                env_bytes
+            } else {
+                prepared.component_bytes
+            };
 
             let body = TxBody {
                 chain_id,
@@ -1256,7 +1324,7 @@ async fn async_main() -> Result<()> {
                 kind: TxKind::Shielded(ShieldedTxBody {
                     anchor_root,
                     nullifiers: vec![nf, nf1],
-                    output_commitments: vec![out_change.commitment(), out_decoy.commitment()],
+                    output_commitments: vec![change_cm, out_decoy.commitment()],
                     encrypted_notes: vec![enc_change, enc_decoy],
                     attached_value_commitment: val_cm,
                     disclosed_value: None,
@@ -1265,7 +1333,7 @@ async fn async_main() -> Result<()> {
                     caller_tag,
                     target_contract: None,
                     deploy_salt: Some(deploy_salt),
-                    payload: prepared.component_bytes,
+                    payload: deploy_payload,
                     fee_sponsor: None,
                 }),
             };
@@ -1294,9 +1362,132 @@ async fn async_main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&resp)?);
             println!("Contract address: {deployed_addr_str}");
             println!(
+                "Creator init:     {}",
+                if use_creator_init { "enabled (FORTDEP1 scoped tag)" } else { "disabled (stateless)" }
+            );
+            println!(
                 "Fortscan URL:     {}/contract/{deployed_addr_str}",
                 fortscan_url.trim_end_matches('/')
             );
+
+            // Follow-up automatic `0x00000000` creator init transaction when `--init-calldata` is provided!
+            if let Some(ref icd) = init_calldata_bytes {
+                let dtx = deploy_tx_hash
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("deploy response missing tx_hash for --init-calldata follow-up"))?;
+                println!("Waiting for deploy tx {dtx} receipt before sending creator init...");
+                let mut confirmed = false;
+                for _ in 0..120 {
+                    if let Ok(rcpt) = http_get_json(&format!("{rpc}/receipt/{dtx}")).await {
+                        if let Some(st) = rcpt["status"].as_str() {
+                            if st.eq_ignore_ascii_case("success") || rcpt["success"].as_bool() == Some(true) {
+                                confirmed = true;
+                                break;
+                            } else if st.eq_ignore_ascii_case("reverted") || st.eq_ignore_ascii_case("failed") {
+                                anyhow::bail!("deploy transaction failed on-chain: {rcpt}");
+                            }
+                        } else if rcpt.get("block_height").is_some() {
+                            confirmed = true;
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                anyhow::ensure!(confirmed, "timed out waiting for deploy tx {dtx} receipt");
+
+                // Locate the deploy change note on-chain to pay for the creator init call
+                let mut change_leaf_opt: Option<(u64, fort_crypto::ShieldedNote)> = None;
+                let mut scan_from = leaf_index.saturating_add(1);
+                for _ in 0..64 {
+                    let page = http_get_json(&format!("{rpc}/notes?from={scan_from}&limit=256")).await?;
+                    let list: Vec<ShieldedNoteRecord> = serde_json::from_value(page)?;
+                    if list.is_empty() {
+                        break;
+                    }
+                    for nr in &list {
+                        if nr.commitment == change_cm {
+                            if let Some(opened) = w.try_open_note(&nr.commitment, &nr.encrypted_note) {
+                                change_leaf_opt = Some((nr.leaf_index, opened));
+                                break;
+                            }
+                        }
+                    }
+                    if change_leaf_opt.is_some() {
+                        break;
+                    }
+                    scan_from = list.last().map(|r| r.leaf_index + 1).unwrap_or(scan_from + 256);
+                }
+                let (init_leaf, init_spend_note) = change_leaf_opt.ok_or_else(|| {
+                    anyhow!(
+                        "could not locate deploy change note to pay --init-fee; run `fort call --scoped --contract {deployed_addr_str} --payload-hex 0x{}` manually",
+                        hex::encode(icd)
+                    )
+                })?;
+
+                let init_path_val = http_get_json(&format!("{rpc}/note-path/{init_leaf}")).await?;
+                let init_anchor: [u8; 32] = hex::decode(init_path_val["note_root"].as_str().unwrap_or(""))?
+                    .try_into()
+                    .map_err(|_| anyhow!("invalid note_root for init tx"))?;
+                let init_merkle: NoteMerklePath = serde_json::from_value(init_path_val["path"].clone())?;
+                let init_change = init_spend_note
+                    .value
+                    .checked_sub(init_fee)
+                    .ok_or_else(|| anyhow!("deploy change note insufficient for --init-fee {init_fee}"))?;
+                let (io0, ie0) = if init_change > 0 {
+                    EncryptedNote::seal(&w.payment_address(), init_change, NATIVE_FORT_ASSET_ID, b"init-change")?
+                } else {
+                    EncryptedNote::seal_decoy()?
+                };
+                let (io1, ie1) = EncryptedNote::seal_decoy()?;
+                let (idummy, inf1) = w.dummy_spend()?;
+                let inf0 = w.nullifier_for(&init_spend_note);
+                let ivb = random_bytes::<32>()?;
+                let ivcm = compute_value_commitment(0, &ivb);
+                let target_addr = Address::from_bech32m(&deployed_addr_str).unwrap_or(derived_addr);
+                let scoped_caller_tag = w.derive_caller_tag(&target_addr, None);
+
+                let init_body = TxBody {
+                    chain_id,
+                    gas_limit: init_gas_limit,
+                    gas_price: 100,
+                    read_set: vec![],
+                    write_set: vec![],
+                    kind: TxKind::Shielded(ShieldedTxBody {
+                        anchor_root: init_anchor,
+                        nullifiers: vec![inf0, inf1],
+                        output_commitments: vec![io0.commitment(), io1.commitment()],
+                        encrypted_notes: vec![ie0, ie1],
+                        attached_value_commitment: ivcm,
+                        disclosed_value: None,
+                        has_mode_b_deposit: false,
+                        fee: init_fee,
+                        caller_tag: scoped_caller_tag,
+                        target_contract: Some(target_addr),
+                        deploy_salt: None,
+                        payload: icd.clone(),
+                        fee_sponsor: None,
+                    }),
+                };
+                let init_pub = init_body
+                    .shielded_public_inputs(default_genesis_hash(chain_id))
+                    .unwrap();
+                let init_proof = StarkShieldedEngine::prove(
+                    &w,
+                    &[SpendWitness::real(init_spend_note, init_merkle), idummy],
+                    &[io0, io1],
+                    0,
+                    &ivb,
+                    None, // Scoped tag!
+                    &init_pub,
+                )?;
+                let init_env = TxEnvelope {
+                    body: init_body,
+                    witness: TxWitness::Shielded(init_proof),
+                };
+                let init_resp = http_post_json(&format!("{rpc}/tx"), &init_env).await?;
+                println!("Creator init submitted:");
+                println!("{}", serde_json::to_string_pretty(&init_resp)?);
+            }
 
             if verify {
                 let key = fortscan_api_key
@@ -1306,6 +1497,9 @@ async fn async_main() -> Result<()> {
                     .ok_or_else(|| {
                         anyhow!("--verify requires --fortscan-api-key <fs_live_...> or FORTSCAN_API_KEY")
                     })?;
+                let effective_init_args = init_args_hex
+                    .clone()
+                    .or_else(|| init_calldata_bytes.as_ref().map(|b| format!("0x{}", hex::encode(b))));
                 let vres = fortscan::publish_verified_contract(fortscan::PublishParams {
                     fortscan_url: &fortscan_url,
                     api_key: key,
@@ -1316,11 +1510,12 @@ async fn async_main() -> Result<()> {
                     source_path: source.as_deref(),
                     abi_path: abi.as_deref(),
                     layout_path: layout.as_deref(),
+                    circuits_path: circuits.as_deref(),
                     storage_target: &storage,
                     name: name.as_deref(),
                     symbol: symbol.as_deref(),
                     description: description.as_deref(),
-                    init_args_hex: init_args_hex.as_deref(),
+                    init_args_hex: effective_init_args.as_deref(),
                     deploy_height: resp["block_height"].as_u64(),
                     deploy_tx: deploy_tx_hash.as_deref(),
                 })?;
@@ -1445,7 +1640,8 @@ async fn async_main() -> Result<()> {
         }
 
         Commands::Node {
-            role,
+            dev,
+            mut role,
             observer,
             bind,
             sync_bind,
@@ -1460,7 +1656,7 @@ async fn async_main() -> Result<()> {
             rpc_api_key_max_inflight,
             rpc_api_key_max_ws,
             bootstrap_peers,
-            min_quorum,
+            mut min_quorum,
             stateless,
             require_durable_signer,
             hydrate_from_peers,
@@ -1485,8 +1681,8 @@ async fn async_main() -> Result<()> {
             vesting_genesis_ms,
             grants_dao_authority_tag,
             trusted_validators,
-            consensus,
-            protocol_v14,
+            mut consensus,
+            mut protocol_v14,
             p2p_bind,
             p2p_advertise,
             p2p_peers,
@@ -1499,10 +1695,20 @@ async fn async_main() -> Result<()> {
             serve_history,
             bft_base_timeout_ms,
             bft_max_timeout_ms,
-            bft_produce_empty,
+            mut bft_produce_empty,
             bft_empty_block_interval_ms,
             chain_id,
         } => {
+            if dev {
+                role = "full".to_string();
+                consensus = "bft".to_string();
+                protocol_v14 = true;
+                bft_produce_empty = false;
+                min_quorum = 1;
+                tracing::info!(
+                    "Devnet preset (--dev) active: role=full, consensus=bft, protocol=V14, bft_produce_empty=false, seals_tier=1"
+                );
+            }
             if std::env::args().any(|a| {
                 a.starts_with("--validator-seed-hex")
                     || a.starts_with("--faucet-seed-hex")
@@ -1652,10 +1858,15 @@ async fn async_main() -> Result<()> {
             cfg.chain_id = chain_id;
             cfg.genesis_hash = default_genesis_hash(chain_id);
             cfg.protocol_schedule = if protocol_v14 {
+                let default_tier = if dev {
+                    1
+                } else {
+                    fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK
+                };
                 let tier = std::env::var("FORT_PROTOCOL_V14_SEALS_TIER")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(fort_node::prover_network::MAX_BATCH_SEALS_PER_BLOCK);
+                    .unwrap_or(default_tier);
                 fort_node::ProtocolSchedule::v14_with_seals_tier(tier)
             } else if is_bft {
                 fort_node::ProtocolSchedule::v10_bft_genesis()
@@ -5372,6 +5583,7 @@ async fn async_main() -> Result<()> {
                 source_path: source.as_deref(),
                 abi_path: abi.as_deref(),
                 layout_path: layout.as_deref(),
+                circuits_path: None,
                 storage_target: &storage,
                 name: name.as_deref(),
                 symbol: symbol.as_deref(),
