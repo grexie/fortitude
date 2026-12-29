@@ -17,8 +17,12 @@ pub struct SourceUnit {
 #[derive(Debug, Clone)]
 pub struct ImportDecl {
     pub path: String,
-    /// Optional selective symbol imports `import {A, B} from "./foo.for";`
+    /// Optional selective symbol imports `import {A, B} from "./foo.for";` (original exported names).
     pub symbols: Vec<String>,
+    /// Optional symbol alias mappings `import {A as B} from "./foo.sol";` as `(local_alias, original_name)`.
+    pub aliases: Vec<(String, String)>,
+    /// Optional namespace import `import * as Lib from "./foo.sol";` or `import "./foo.sol" as Lib;`.
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +120,7 @@ pub struct ContractDecl {
     pub state_vars: Vec<StateVarDecl>,
     pub events: Vec<EventDecl>,
     pub constructor: Option<ConstructorDecl>,
+    pub receive: Option<FunctionDecl>,
     pub fallback: Option<FunctionDecl>,
     pub functions: Vec<FunctionDecl>,
 }
@@ -399,6 +404,9 @@ pub enum Stmt {
     ModifierPlaceholder,
     /// `FIP-114` Level 2 private circuit block inside a `shielded external` function.
     CircuitBlock(Vec<Stmt>),
+    /// Solidity inline Yul assembly block (`assembly { ... }` / `assembly ("memory-safe") { ... }`),
+    /// lowered directly to deterministic integer-only Solid IR (WAT).
+    Assembly(crate::yul::YulBlock),
     Return(Option<Expr>),
     ExprStmt(Expr),
 }
@@ -455,6 +463,11 @@ pub enum Expr {
     TypeMeta {
         ty: Type,
         member: String,
+    },
+    /// `new bytes(n)` / `new uint256[](n)` dynamic memory allocation.
+    NewArray {
+        ty: Type,
+        len: Box<Expr>,
     },
     /// Struct literal `Order({maker: a, amount: b})`
     StructLit {

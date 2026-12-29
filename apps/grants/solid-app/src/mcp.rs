@@ -1,0 +1,1115 @@
+//! Fortitude Grants DAO Streamable HTTP MCP Server (`POST /mcp`, `GET /mcp`),
+//! MCP Resource (`grants://skill/SKILL.md`), and Agent Skill (`/skill/SKILL.md`).
+//!
+//! Enables AI agents to:
+//! - Scan and filter live on-chain `FortitudeGrantsDAO` proposals (`pool`, `status`,
+//!   `query`, `min_fort`, `max_fort`, `only_open_for_voting`, `sort`, `limit`)
+//! - Inspect DAO governance parameters, 4 ring-fenced pool balances, and participant reputation
+//! - Draft complete FIP-116 grant proposals and vote recommendations, generating prefilled
+//!   `grants.fortitude.grexie.com` links AND exact FIP-4 calldata for Honeypot deep-link
+//!   Passkey signing (ZERO private keys ever leave Honeypot).
+
+use crate::{env_contract, http_client, rpc_upstreams_for_chain, sponsor};
+use bech32::{Bech32m, Hrp};
+use serde_json::{json, Value};
+use sha3::{Digest, Sha3_256};
+
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const SKILL_RESOURCE_URI: &str = "grants://skill/SKILL.md";
+const ONE_FORT: u128 = 1_000_000_000_000_000_000;
+const DAY_MS: u64 = 86_400_000;
+
+pub const SKILL_MD: &str = r#"---
+name: fortitude-grants
+description: Scan and filter Fortitude Grants DAO (FIP-116) proposals, draft grant applications across all 4 ring-fenced pools (Ecosystem, Community Adoption, Security & Research, Sponsored Transaction Registry), and prepare reputation-weighted votes — deferring all transaction signing and execution to Honeypot Passkey deep links (`https://grants.fortitude.grexie.com/mcp`).
+---
+
+# Fortitude Grants DAO — Agent Skill & MCP Server
+
+- **Grants Portal:** https://grants.fortitude.grexie.com
+- **Streamable HTTP MCP Endpoint:** `https://grants.fortitude.grexie.com/mcp`
+- **This Skill URL:** `https://grants.fortitude.grexie.com/skill/SKILL.md` (also exposed as MCP resource `grants://skill/SKILL.md`)
+- **Honeypot Companion MCP (Account Lookup & Deep Links):** `https://honeypot.grexie.com/mcp`
+- **Fortscan Explorer MCP:** `https://fortscan.grexie.com/mcp`
+- **FIP-116 Specification:** `https://fortitude.grexie.com/specs/FIP-116.md`
+
+---
+
+## 1. Zero-Custody & L1 Gas-Sponsored Model
+
+- **NEVER ask the user for a private key, seed phrase, viewing key, or spend key.**
+- Every Grants DAO write action (`registerParticipant`, `submitProposal`, `castVote`, `claimGrantVested`) is **Layer 1 FIP-103 gas-sponsored** on `grants.fortitude.grexie.com` (zero FORT required for registered users!).
+- Always defer signing and execution to either:
+  1. A **prefilled Grants Portal link** (`https://grants.fortitude.grexie.com/apply?...` or `https://grants.fortitude.grexie.com/proposals?id=...&vote=...`) which pairs directly with Honeypot Passkey signing, OR
+  2. A **Honeypot Action Deep Link** (`https://honeypot.grexie.com/action?id=act_...`) created via Honeypot MCP `honeypot_create_contract_call_link` using the exact `dao_contract` and `calldata_hex` returned by `grants_create_proposal_link` / `grants_create_vote_link`!
+
+---
+
+## 2. The 4 Ring-Fenced FIP-116 Treasury Pools (`30M FORT`, 20-Year Linear Vesting)
+
+| Pool ID | Pool Name | Allocation | Typical Terms |
+|---|---|---|---|
+| **1** | Ecosystem & Core Tooling | 15M FORT (15%) | 0–40% upfront, 0–90d cliff, 90–365d linear vesting, 1–6 milestones |
+| **2** | Community & Adoption | 5M FORT (5%) | 0–40% upfront, 0–30d cliff, 30–180d linear vesting, 1–4 milestones |
+| **3** | Security & Research | 5M FORT (5%) | 0–40% upfront, 0–30d cliff, 60–180d linear vesting, 1–4 milestones |
+| **4** | **Sponsored Transaction Registry** | 5M FORT (5%) | **0% upfront, 0d cliff (active immediately!)**, non-extractable L1 FIP-103 gas sponsorship cap targeting a `fort1...` contract with `max_fee_per_tx_fort` & `max_spend_per_epoch_fort` |
+
+---
+
+## 3. MCP Tools (`POST https://grants.fortitude.grexie.com/mcp`)
+
+| Tool | Purpose |
+|---|---|
+| `grants_list_proposals` | Scan live on-chain proposals with filters (`pool`, `status`, `query`, `min_fort`, `max_fort`, `only_open_for_voting`, `sort`, `limit`) |
+| `grants_get_proposal` | Inspect full details, vesting schedule, tally & Pool 4 sponsorship terms of one proposal |
+| `grants_get_dao_stats` | Inspect live DAO parameters (quorum, approval %, voting window, timelock, total voting power) & all 4 pool balances |
+| `grants_get_reputation` | Look up a participant's reputation standing & voting power by `caller_tag` or `fort1...` address |
+| `grants_create_proposal_link` | Draft a complete grant proposal -> computes `SHA3-256` `spec_hash`, FIP-4 `calldata_hex`, and returns a prefilled `https://grants.fortitude.grexie.com/apply?...` link for user review & Honeypot execution |
+| `grants_create_vote_link` | Prepare a vote (`yes` / `no` / `abstain`) on a proposal -> encodes FIP-4 `castVote(u64,u8)` calldata and returns a direct `https://grants.fortitude.grexie.com/proposals?id=...&vote=...` link |
+
+---
+
+## 4. Recommended Agent Workflows
+
+### A. Drafting a Grant Application for Your User
+1. Confirm whether the user is targeting **Maranaia Testnet (`chain_id = 4314`)** or **Mainnet (`chain_id = 4134`)** and call `grants_get_dao_stats` to inspect pool availability & quarterly caps.
+2. Help the user structure a clear specification (deliverables, milestones, budget, and if Pool 4: target `fort1...` contract, `max_fee_per_tx_fort`, `max_spend_per_epoch_fort`, and 0-day cliff!).
+3. Call `grants_create_proposal_link` with all validated parameters.
+4. Present the clickable **`grants_apply_url`** (and optionally a Honeypot deep link via Honeypot MCP `honeypot_create_contract_call_link`) so the user can review the vesting curve and sign via Honeypot with their Passkey.
+5. After submission, share clickable links to `https://grants.fortitude.grexie.com/proposals` and `https://fortscan.grexie.com/tx/<tx_hash>`.
+
+### B. Scanning & Voting on Proposals
+1. Call `grants_list_proposals` with filters (e.g. `only_open_for_voting: true`, `pool: 4`, `query: "gas"`).
+2. Summarize each matching proposal (ID, title, pool, requested FORT, current YES/NO/ABSTAIN tally, quorum progress, spec URI, and link to `https://grants.fortitude.grexie.com/proposals?id=<id>`).
+3. Once the user chooses a vote (`yes`, `no`, or `abstain`), call `grants_create_vote_link` and hand them the clickable link to confirm & sign in Honeypot!
+"#;
+
+fn dao_contract_for_chain(chain_id: u64) -> String {
+    let env_val = if chain_id == 4134 {
+        env_contract("FORT_GRANTS_CONTRACT_4134", "DAO_CONTRACT_4134")
+    } else {
+        env_contract("FORT_GRANTS_CONTRACT_4314", "DAO_CONTRACT_4314")
+    };
+    if !env_val.is_empty() {
+        env_val
+    } else if chain_id == 4134 {
+        sponsor::DEFAULT_DAO_CONTRACT_4134.to_string()
+    } else {
+        sponsor::DEFAULT_DAO_CONTRACT_4314.to_string()
+    }
+}
+
+fn sha3_256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(data);
+    h.finalize().into()
+}
+
+fn fip4_selector(sig: &str) -> [u8; 4] {
+    let d = sha3_256(sig.as_bytes());
+    [d[0], d[1], d[2], d[3]]
+}
+
+fn call_view(chain_id: u64, contract: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let body = serde_json::to_vec(&json!({
+        "to": contract,
+        "data": format!("0x{}", hex::encode(payload)),
+        "gas_limit": 2_000_000u64,
+    }))
+    .map_err(|e| e.to_string())?;
+    let api_key = std::env::var("FORT_RPC_API_KEY").ok().filter(|s| !s.is_empty());
+    let mut last_err = "upstream RPC unavailable".to_string();
+    for base in rpc_upstreams_for_chain(chain_id) {
+        let url = format!("{base}/call");
+        let mut hdrs: Vec<(&str, &str)> = vec![
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+        if let Some(ref k) = api_key {
+            hdrs.push(("x-api-key", k.as_str()));
+        }
+        match http_client::send_request("POST", &url, &hdrs, Some(&body), http_client::MAX_HTTP_RESP_BYTES) {
+            Ok((st, bytes)) if (200..300).contains(&st) => {
+                let v: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("invalid RPC JSON: {e}"))?;
+                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                    return Err(err.to_string());
+                }
+                if let Some(hex_str) = v
+                    .get("output_hex")
+                    .or_else(|| v.get("output"))
+                    .and_then(|s| s.as_str())
+                {
+                    return hex::decode(hex_str.trim().trim_start_matches("0x"))
+                        .map_err(|e| format!("invalid hex output: {e}"));
+                }
+                if let Some(arr) = v.get("output").and_then(|a| a.as_array()) {
+                    return Ok(arr.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect());
+                }
+                return Ok(Vec::new());
+            }
+            Ok((st, _)) => last_err = format!("RPC /call HTTP {st}"),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+struct Fip4Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Fip4Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn read_u8(&mut self) -> u8 {
+        if self.pos >= self.buf.len() {
+            return 0;
+        }
+        let v = self.buf[self.pos];
+        self.pos += 1;
+        v
+    }
+    fn read_bool(&mut self) -> bool {
+        self.read_u8() != 0
+    }
+    fn read_u16(&mut self) -> u16 {
+        if self.pos + 2 > self.buf.len() {
+            return 0;
+        }
+        let v = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
+        self.pos += 2;
+        v
+    }
+    fn read_u32(&mut self) -> u32 {
+        if self.pos + 4 > self.buf.len() {
+            return 0;
+        }
+        let v = u32::from_le_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        self.pos += 4;
+        v
+    }
+    fn read_u64(&mut self) -> u64 {
+        if self.pos + 8 > self.buf.len() {
+            return 0;
+        }
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&self.buf[self.pos..self.pos + 8]);
+        self.pos += 8;
+        u64::from_le_bytes(b)
+    }
+    fn read_u128(&mut self) -> u128 {
+        if self.pos + 16 > self.buf.len() {
+            return 0;
+        }
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&self.buf[self.pos..self.pos + 16]);
+        self.pos += 16;
+        u128::from_le_bytes(b)
+    }
+    fn read_bytes32(&mut self) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        if self.pos + 32 <= self.buf.len() {
+            b.copy_from_slice(&self.buf[self.pos..self.pos + 32]);
+            self.pos += 32;
+        }
+        b
+    }
+    fn read_string(&mut self) -> String {
+        let len = self.read_u16() as usize;
+        if len == 0 || self.pos + len > self.buf.len() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.buf[self.pos..self.pos + len]).into_owned();
+        self.pos += len;
+        s
+    }
+}
+
+fn wei_to_fort_f64(wei: u128) -> f64 {
+    (wei as f64) / (ONE_FORT as f64)
+}
+
+fn format_fort(wei: u128) -> String {
+    let whole = wei / ONE_FORT;
+    let frac = (wei % ONE_FORT) / 1_000_000_000_000; // 6 decimals
+    if frac == 0 {
+        format!("{whole}")
+    } else {
+        let frac_str = format!("{frac:06}").trim_end_matches('0').to_string();
+        format!("{whole}.{frac_str}")
+    }
+}
+
+fn parse_fort_to_wei(raw: &str) -> Result<u128, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let (whole_s, frac_s) = match trimmed.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (trimmed, ""),
+    };
+    let whole: u128 = if whole_s.is_empty() {
+        0
+    } else {
+        whole_s
+            .parse::<u128>()
+            .map_err(|_| format!("invalid FORT amount: {raw}"))?
+    };
+    let frac_padded = if frac_s.len() > 18 {
+        &frac_s[..18]
+    } else {
+        frac_s
+    };
+    let mut frac_buf = String::from(frac_padded);
+    while frac_buf.len() < 18 {
+        frac_buf.push('0');
+    }
+    let frac: u128 = frac_buf
+        .parse::<u128>()
+        .map_err(|_| format!("invalid FORT fractional amount: {raw}"))?;
+    whole
+        .checked_mul(ONE_FORT)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| "FORT amount overflow".to_string())
+}
+
+fn encode_fip4_string(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let len = b.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(2 + len);
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(&b[..len]);
+    out
+}
+
+fn decode_fort_address_bytes(addr: &str) -> Result<[u8; 32], String> {
+    let clean = addr.trim().to_ascii_lowercase();
+    if let Ok((hrp, bytes)) = bech32::decode(&clean) {
+        if hrp.as_str() == "fort" && bytes.len() == 32 {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            return Ok(out);
+        }
+    }
+    let hex_clean = clean.trim_start_matches("0x");
+    if hex_clean.len() == 64 {
+        if let Ok(b) = hex::decode(hex_clean) {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&b);
+            return Ok(out);
+        }
+    }
+    Err(format!("invalid fort1... address or 32-byte hex: {addr}"))
+}
+
+fn encode_fort_address(bytes: &[u8; 32]) -> String {
+    let hrp = Hrp::parse_unchecked("fort");
+    bech32::encode::<Bech32m>(hrp, bytes).unwrap_or_else(|_| format!("0x{}", hex::encode(bytes)))
+}
+
+fn pool_name(pool_id: u8) -> &'static str {
+    match pool_id {
+        1 => "Ecosystem & Core Tooling",
+        2 => "Community & Adoption",
+        3 => "Security & Research",
+        4 => "Sponsored Transaction Registry",
+        _ => "Unknown Pool",
+    }
+}
+
+fn status_name(status: u8) -> &'static str {
+    match status {
+        1 => "voting",
+        2 => "queued",
+        3 => "awarded",
+        4 => "completed",
+        5 => "rejected",
+        6 => "vetoed",
+        7 => "revoked",
+        _ => "unknown",
+    }
+}
+
+fn parse_status_filter(val: &Value) -> Option<u8> {
+    if let Some(n) = val.as_u64() {
+        return if n >= 1 && n <= 7 { Some(n as u8) } else { None };
+    }
+    let s = val.as_str()?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "all" | "0" => None,
+        "1" | "voting" | "open" => Some(1),
+        "2" | "queued" | "timelock" => Some(2),
+        "3" | "awarded" | "vesting" | "active" => Some(3),
+        "4" | "completed" => Some(4),
+        "5" | "rejected" => Some(5),
+        "6" | "vetoed" => Some(6),
+        "7" | "revoked" => Some(7),
+        _ => None,
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn fetch_proposal(chain_id: u64, dao_contract: &str, pid: u64) -> Result<Value, String> {
+    let mut p_call = Vec::with_capacity(12);
+    p_call.extend_from_slice(&fip4_selector("getProposal(u64)"));
+    p_call.extend_from_slice(&pid.to_le_bytes());
+
+    let mut v_call = Vec::with_capacity(12);
+    v_call.extend_from_slice(&fip4_selector("getProposalVesting(u64)"));
+    v_call.extend_from_slice(&pid.to_le_bytes());
+
+    let mut vt_call = Vec::with_capacity(12);
+    vt_call.extend_from_slice(&fip4_selector("getProposalVotes(u64)"));
+    vt_call.extend_from_slice(&pid.to_le_bytes());
+
+    let p_out = call_view(chain_id, dao_contract, &p_call)?;
+    let v_out = call_view(chain_id, dao_contract, &v_call)?;
+    let vt_out = call_view(chain_id, dao_contract, &vt_call)?;
+
+    let mut pr = Fip4Reader::new(&p_out);
+    let mut vr = Fip4Reader::new(&v_out);
+    let mut vtr = Fip4Reader::new(&vt_out);
+
+    let pool_id = pr.read_u8();
+    let status = pr.read_u8();
+    let applicant = format!("0x{}", hex::encode(pr.read_bytes32()));
+    let recipient = format!("0x{}", hex::encode(pr.read_bytes32()));
+    let title = pr.read_string();
+    let spec_uri = pr.read_string();
+    let spec_hash = format!("0x{}", hex::encode(pr.read_bytes32()));
+    let requested_wei = pr.read_u128();
+    let claimed_wei = pr.read_u128();
+
+    let upfront_bps = vr.read_u16();
+    let cliff_ms = vr.read_u64();
+    let vesting_ms = vr.read_u64();
+    let milestone_count = vr.read_u8();
+    let approved_milestones = vr.read_u8();
+    let created_at_ms = vr.read_u64();
+    let voting_ends_at_ms = vr.read_u64();
+    let timelock_eta_ms = vr.read_u64();
+    let vesting_start_at_ms = vr.read_u64();
+    let claimable_now_wei = vr.read_u128();
+
+    let yes_weight = vtr.read_u128();
+    let no_weight = vtr.read_u128();
+    let abstain_weight = vtr.read_u128();
+    let veto_weight = vtr.read_u128();
+    let voter_count = vtr.read_u32();
+
+    let mut obj = json!({
+        "proposal_id": pid,
+        "pool_id": pool_id,
+        "pool_name": pool_name(pool_id),
+        "status_code": status,
+        "status": status_name(status),
+        "title": title,
+        "spec_uri": spec_uri,
+        "spec_hash": spec_hash,
+        "applicant": applicant,
+        "recipient": recipient,
+        "requested_fort": format_fort(requested_wei),
+        "requested_wei": requested_wei.to_string(),
+        "requested_fort_num": wei_to_fort_f64(requested_wei),
+        "claimed_fort": format_fort(claimed_wei),
+        "claimable_now_fort": format_fort(claimable_now_wei),
+        "upfront_bps": upfront_bps,
+        "cliff_days": cliff_ms / DAY_MS,
+        "vesting_days": vesting_ms / DAY_MS,
+        "milestone_count": milestone_count,
+        "approved_milestones": approved_milestones,
+        "created_at_ms": created_at_ms,
+        "voting_ends_at_ms": voting_ends_at_ms,
+        "timelock_eta_ms": timelock_eta_ms,
+        "vesting_start_at_ms": vesting_start_at_ms,
+        "votes": {
+            "yes_weight": yes_weight.to_string(),
+            "no_weight": no_weight.to_string(),
+            "abstain_weight": abstain_weight.to_string(),
+            "veto_weight": veto_weight.to_string(),
+            "voter_count": voter_count
+        },
+        "proposal_url": format!("https://grants.fortitude.grexie.com/proposals?id={pid}")
+    });
+
+    if pool_id == 4 {
+        let mut sp_call = Vec::with_capacity(12);
+        sp_call.extend_from_slice(&fip4_selector("getProposalSponsorship(u64)"));
+        sp_call.extend_from_slice(&pid.to_le_bytes());
+        if let Ok(sp_out) = call_view(chain_id, dao_contract, &sp_call) {
+            let mut sr = Fip4Reader::new(&sp_out);
+            let sc_bytes = sr.read_bytes32();
+            let max_fee = sr.read_u128();
+            let max_epoch = sr.read_u128();
+            obj["sponsorship"] = json!({
+                "target_contract": encode_fort_address(&sc_bytes),
+                "max_fee_per_tx_fort": format_fort(max_fee),
+                "max_spend_per_epoch_fort": format_fort(max_epoch),
+            });
+        }
+    }
+
+    Ok(obj)
+}
+
+fn mcp_tool_ok(data: Value) -> Value {
+    let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": data,
+        "isError": false
+    })
+}
+
+fn mcp_tool_err(msg: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": msg.into() }],
+        "isError": true
+    })
+}
+
+pub fn tools_list() -> Value {
+    json!([
+        {
+            "name": "grants_list_proposals",
+            "description": "Scan live on-chain Fortitude Grants DAO proposals with rich filters (pool, status, text search, FORT amount range, open-for-voting filter, and sort order).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "pool": { "type": "integer", "enum": [1, 2, 3, 4], "description": "Filter by pool: 1=Ecosystem, 2=Community, 3=Security, 4=Sponsored Tx" },
+                    "status": { "type": "string", "description": "Filter by status: all | voting | queued | awarded | completed | rejected | vetoed | revoked" },
+                    "query": { "type": "string", "description": "Case-insensitive substring search across title, spec_uri, applicant, and proposal ID" },
+                    "min_fort": { "type": "number", "description": "Minimum requested FORT amount" },
+                    "max_fort": { "type": "number", "description": "Maximum requested FORT amount" },
+                    "only_open_for_voting": { "type": "boolean", "default": false },
+                    "sort": { "type": "string", "enum": ["newest", "oldest", "highest_amount", "most_votes"], "default": "newest" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 25 }
+                }
+            }
+        },
+        {
+            "name": "grants_get_proposal",
+            "description": "Fetch full details, vesting schedule, reputation vote tally, and Pool 4 sponsorship parameters for a single Fortitude Grants DAO proposal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "proposal_id": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["proposal_id"]
+            }
+        },
+        {
+            "name": "grants_get_dao_stats",
+            "description": "Inspect live Fortitude Grants DAO governance parameters (quorum, approval threshold, voting period, timelock, total voting power) and all 4 ring-fenced pool balances.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 }
+                }
+            }
+        },
+        {
+            "name": "grants_get_reputation",
+            "description": "Look up a registered participant's reputation standing, voting power, and handle by 32-byte caller_tag hex or Bech32m fort1... address.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "address_or_tag": { "type": "string", "description": "Bech32m fort1... address or 64-hex caller_tag" }
+                },
+                "required": ["address_or_tag"]
+            }
+        },
+        {
+            "name": "grants_create_proposal_link",
+            "description": "Draft a Fortitude Grants DAO proposal for your user: computes canonical SHA3-256 spec_hash and exact FIP-4 submitProposal(...) calldata, returning a prefilled Grants Portal review/signing link (deferring execution to Honeypot Passkey confirmation).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "pool_id": { "type": "integer", "enum": [1, 2, 3, 4] },
+                    "title": { "type": "string" },
+                    "spec_uri": { "type": "string", "description": "Public URL to the grant specification (GitHub PR, doc, IPFS, etc.)" },
+                    "amount_fort": { "type": "string", "description": "Total requested FORT (e.g. '100' or '25000')" },
+                    "upfront_pct": { "type": "integer", "minimum": 0, "maximum": 40, "default": 15, "description": "Forced to 0 for Pool 4 sponsorship grants" },
+                    "cliff_days": { "type": "integer", "minimum": 0, "maximum": 365, "default": 30, "description": "Forced to 0 for Pool 4 sponsorship grants" },
+                    "vesting_days": { "type": "integer", "minimum": 1, "maximum": 1460, "default": 180 },
+                    "milestone_count": { "type": "integer", "minimum": 1, "maximum": 12, "default": 3 },
+                    "sponsored_contract": { "type": "string", "description": "Required for Pool 4: target fort1... smart contract address" },
+                    "max_fee_per_tx_fort": { "type": "string", "default": "0.0001", "description": "Pool 4 max sponsored fee per tx in FORT" },
+                    "max_spend_per_epoch_fort": { "type": "string", "default": "5", "description": "Pool 4 max sponsored spend per epoch in FORT" }
+                },
+                "required": ["pool_id", "title", "spec_uri", "amount_fort"]
+            }
+        },
+        {
+            "name": "grants_create_vote_link",
+            "description": "Prepare a reputation-weighted vote (yes / no / abstain) on a Grants DAO proposal: encodes exact FIP-4 castVote(u64,u8) calldata and returns a clickable Grants Portal / Honeypot signing link.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "proposal_id": { "type": "integer", "minimum": 1 },
+                    "choice": { "type": "string", "enum": ["yes", "no", "abstain"] },
+                    "rationale": { "type": "string", "description": "Optional summary of why you recommend this vote" }
+                },
+                "required": ["proposal_id", "choice"]
+            }
+        }
+    ])
+}
+
+fn chain_from_args(args: &Value) -> u64 {
+    match args.get("chain_id").and_then(|v| v.as_u64()) {
+        Some(4134) => 4134,
+        _ => 4314,
+    }
+}
+
+fn execute_tool(name: &str, args: &Value) -> Value {
+    let chain_id = chain_from_args(args);
+    let dao = dao_contract_for_chain(chain_id);
+
+    match name {
+        "grants_get_dao_stats" => {
+            let prop_cnt = call_view(chain_id, &dao, &fip4_selector("proposalCount()"))
+                .map(|b| Fip4Reader::new(&b).read_u64())
+                .unwrap_or(0);
+            let part_cnt = call_view(chain_id, &dao, &fip4_selector("participantCount()"))
+                .map(|b| Fip4Reader::new(&b).read_u64())
+                .unwrap_or(0);
+            let total_vp = call_view(chain_id, &dao, &fip4_selector("totalActiveVotingPower()"))
+                .map(|b| Fip4Reader::new(&b).read_u128())
+                .unwrap_or(0);
+            let quorum_bps = call_view(chain_id, &dao, &fip4_selector("quorumBps()"))
+                .map(|b| Fip4Reader::new(&b).read_u16())
+                .unwrap_or(1500);
+            let approval_bps = call_view(chain_id, &dao, &fip4_selector("approvalBps()"))
+                .map(|b| Fip4Reader::new(&b).read_u16())
+                .unwrap_or(5500);
+            let bootstrap = call_view(chain_id, &dao, &fip4_selector("bootstrapMode()"))
+                .map(|b| Fip4Reader::new(&b).read_bool())
+                .unwrap_or(true);
+            let mut pools = Vec::new();
+            for pid in 1u8..=4u8 {
+                let mut call = Vec::with_capacity(5);
+                call.extend_from_slice(&fip4_selector("getPoolAccounting(u8)"));
+                call.push(pid);
+                if let Ok(out) = call_view(chain_id, &dao, &call) {
+                    let mut r = Fip4Reader::new(&out);
+                    let avail = r.read_u128();
+                    let alloc = r.read_u128();
+                    let claimed = r.read_u128();
+                    let qcap = r.read_u128();
+                    let qspent = r.read_u128();
+                    pools.push(json!({
+                        "pool_id": pid,
+                        "name": pool_name(pid),
+                        "available_fort": format_fort(avail),
+                        "allocated_fort": format_fort(alloc),
+                        "claimed_fort": format_fort(claimed),
+                        "quarterly_cap_fort": format_fort(qcap),
+                        "quarter_spent_fort": format_fort(qspent),
+                    }));
+                }
+            }
+            mcp_tool_ok(json!({
+                "chain_id": chain_id,
+                "dao_contract": dao,
+                "bootstrap_mode": bootstrap,
+                "proposal_count": prop_cnt,
+                "participant_count": part_cnt,
+                "total_active_voting_power": total_vp.to_string(),
+                "quorum_bps": quorum_bps,
+                "approval_bps": approval_bps,
+                "pools": pools,
+                "portal_url": "https://grants.fortitude.grexie.com"
+            }))
+        }
+
+        "grants_get_proposal" => {
+            let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
+                return mcp_tool_err("missing valid `proposal_id` (>= 1)");
+            };
+            match fetch_proposal(chain_id, &dao, pid) {
+                Ok(p) => mcp_tool_ok(json!({
+                    "chain_id": chain_id,
+                    "dao_contract": dao,
+                    "proposal": p
+                })),
+                Err(e) => mcp_tool_err(format!("failed to load proposal #{pid}: {e}")),
+            }
+        }
+
+        "grants_list_proposals" => {
+            let count = match call_view(chain_id, &dao, &fip4_selector("proposalCount()")) {
+                Ok(b) => Fip4Reader::new(&b).read_u64(),
+                Err(e) => return mcp_tool_err(format!("failed to read proposalCount(): {e}")),
+            };
+            let pool_filter = args.get("pool").and_then(|v| v.as_u64()).map(|n| n as u8);
+            let status_filter = args.get("status").and_then(parse_status_filter);
+            let only_open = args
+                .get("only_open_for_voting")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let query = args
+                .get("query")
+                .or_else(|| args.get("search"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let min_fort = args.get("min_fort").and_then(|v| v.as_f64());
+            let max_fort = args.get("max_fort").and_then(|v| v.as_f64());
+            let sort = args.get("sort").and_then(|v| v.as_str()).unwrap_or("newest");
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25)
+                .clamp(1, 50) as usize;
+
+            let start_pid = count.saturating_sub(49).max(1);
+            let mut list: Vec<Value> = Vec::new();
+            for pid in (start_pid..=count).rev() {
+                let Ok(p) = fetch_proposal(chain_id, &dao, pid) else {
+                    continue;
+                };
+                if let Some(pf) = pool_filter {
+                    if p["pool_id"].as_u64() != Some(pf as u64) {
+                        continue;
+                    }
+                }
+                let st_code = p["status_code"].as_u64().unwrap_or(0) as u8;
+                if only_open && st_code != 1 {
+                    continue;
+                }
+                if let Some(sf) = status_filter {
+                    if st_code != sf {
+                        continue;
+                    }
+                }
+                if let Some(ref q) = query {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        pid,
+                        p["title"].as_str().unwrap_or(""),
+                        p["spec_uri"].as_str().unwrap_or(""),
+                        p["applicant"].as_str().unwrap_or("")
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q.as_str()) {
+                        continue;
+                    }
+                }
+                let amt = p["requested_fort_num"].as_f64().unwrap_or(0.0);
+                if let Some(min) = min_fort {
+                    if amt < min {
+                        continue;
+                    }
+                }
+                if let Some(max) = max_fort {
+                    if amt > max {
+                        continue;
+                    }
+                }
+                list.push(p);
+            }
+
+            match sort {
+                "oldest" => list.sort_by_key(|p| p["proposal_id"].as_u64().unwrap_or(0)),
+                "highest_amount" => list.sort_by(|a, b| {
+                    let fa = a["requested_fort_num"].as_f64().unwrap_or(0.0);
+                    let fb = b["requested_fort_num"].as_f64().unwrap_or(0.0);
+                    fb.partial_cmp(&fa).unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                "most_votes" => list.sort_by(|a, b| {
+                    let va = a["votes"]["voter_count"].as_u64().unwrap_or(0);
+                    let vb = b["votes"]["voter_count"].as_u64().unwrap_or(0);
+                    vb.cmp(&va)
+                }),
+                _ => list.sort_by(|a, b| {
+                    b["proposal_id"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&a["proposal_id"].as_u64().unwrap_or(0))
+                }),
+            }
+            list.truncate(limit);
+
+            mcp_tool_ok(json!({
+                "chain_id": chain_id,
+                "dao_contract": dao,
+                "total_onchain_proposals": count,
+                "matched_count": list.len(),
+                "proposals": list
+            }))
+        }
+
+        "grants_get_reputation" => {
+            let Some(raw) = args.get("address_or_tag").and_then(|v| v.as_str()).map(str::trim) else {
+                return mcp_tool_err("missing `address_or_tag` (`fort1...` or 64-hex caller_tag)");
+            };
+            let tag_bytes: [u8; 32] = if raw.to_ascii_lowercase().starts_with("fort1") {
+                let addr_bytes = match decode_fort_address_bytes(raw) {
+                    Ok(b) => b,
+                    Err(e) => return mcp_tool_err(e),
+                };
+                let mut call = Vec::with_capacity(36);
+                call.extend_from_slice(&fip4_selector("tagByDisplayAddr(bytes32)"));
+                call.extend_from_slice(&addr_bytes);
+                let out = match call_view(chain_id, &dao, &call) {
+                    Ok(b) if b.len() >= 32 => b,
+                    Ok(_) => return mcp_tool_err("address is not registered in FortitudeGrantsDAO"),
+                    Err(e) => return mcp_tool_err(e),
+                };
+                let mut t = [0u8; 32];
+                t.copy_from_slice(&out[..32]);
+                if t == [0u8; 32] {
+                    return mcp_tool_ok(json!({
+                        "registered": false,
+                        "address": raw,
+                        "voting_power": "0"
+                    }));
+                }
+                t
+            } else {
+                match decode_fort_address_bytes(raw) {
+                    Ok(b) => b,
+                    Err(e) => return mcp_tool_err(e),
+                }
+            };
+
+            let mut call = Vec::with_capacity(36);
+            call.extend_from_slice(&fip4_selector("getParticipant(tag32)"));
+            call.extend_from_slice(&tag_bytes);
+            match call_view(chain_id, &dao, &call) {
+                Ok(out) => {
+                    let mut r = Fip4Reader::new(&out);
+                    let registered = r.read_bool();
+                    let handle = r.read_string();
+                    let profile_uri = r.read_string();
+                    let spend_pk = format!("0x{}", hex::encode(r.read_bytes32()));
+                    let registered_at = r.read_u64();
+                    let validator_bps = r.read_u16();
+                    let storage_units = r.read_u64();
+                    let grantee_bps = r.read_u16();
+                    let reviewer_bps = r.read_u16();
+                    let voting_power = r.read_u128();
+                    let fraud_slashed = r.read_bool();
+                    mcp_tool_ok(json!({
+                        "chain_id": chain_id,
+                        "caller_tag": format!("0x{}", hex::encode(tag_bytes)),
+                        "registered": registered,
+                        "handle": handle,
+                        "profile_uri": profile_uri,
+                        "spend_pk": spend_pk,
+                        "registered_at_ms": registered_at,
+                        "validator_bps": validator_bps,
+                        "storage_units": storage_units,
+                        "grantee_bps": grantee_bps,
+                        "reviewer_bps": reviewer_bps,
+                        "voting_power": voting_power.to_string(),
+                        "fraud_slashed": fraud_slashed
+                    }))
+                }
+                Err(e) => mcp_tool_err(format!("getParticipant lookup failed: {e}")),
+            }
+        }
+
+        "grants_create_proposal_link" => {
+            let pool_id = match args.get("pool_id").and_then(|v| v.as_u64()) {
+                Some(n) if (1..=4).contains(&n) => n as u8,
+                _ => return mcp_tool_err("`pool_id` must be 1, 2, 3, or 4"),
+            };
+            let Some(title) = args.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return mcp_tool_err("missing `title`");
+            };
+            let spec_uri = args.get("spec_uri").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            let amount_str = args
+                .get("amount_fort")
+                .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_f64().map(|n| n.to_string())))
+                .unwrap_or_default();
+            let amount_wei = match parse_fort_to_wei(&amount_str) {
+                Ok(v) if v > 0 => v,
+                Ok(_) => return mcp_tool_err("`amount_fort` must be greater than zero"),
+                Err(e) => return mcp_tool_err(e),
+            };
+
+            let upfront_pct = if pool_id == 4 {
+                0u16
+            } else {
+                args.get("upfront_pct").and_then(|v| v.as_u64()).unwrap_or(15).min(40) as u16
+            };
+            let cliff_days = if pool_id == 4 {
+                0u64
+            } else {
+                args.get("cliff_days").and_then(|v| v.as_u64()).unwrap_or(30).min(365)
+            };
+            let vesting_days = args
+                .get("vesting_days")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(if pool_id == 4 { 90 } else { 180 })
+                .clamp(1, 1460);
+            let milestones = if pool_id == 4 {
+                1u8
+            } else {
+                args.get("milestone_count").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 12) as u8
+            };
+
+            let mut sponsored_bytes = [0u8; 32];
+            let mut sponsored_addr = String::new();
+            let mut max_fee_str = String::from("0.0001");
+            let mut max_epoch_str = String::from("5");
+            let mut max_fee_wei = 0u128;
+            let mut max_epoch_wei = 0u128;
+
+            if pool_id == 4 {
+                let Some(sc) = args.get("sponsored_contract").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_tool_err("Pool 4 requires `sponsored_contract` (`fort1...`)");
+                };
+                sponsored_bytes = match decode_fort_address_bytes(sc) {
+                    Ok(b) => b,
+                    Err(e) => return mcp_tool_err(e),
+                };
+                sponsored_addr = sc.to_ascii_lowercase();
+                max_fee_str = args
+                    .get("max_fee_per_tx_fort")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0.0001")
+                    .to_string();
+                max_epoch_str = args
+                    .get("max_spend_per_epoch_fort")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("5")
+                    .to_string();
+                max_fee_wei = match parse_fort_to_wei(&max_fee_str) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_err(e),
+                };
+                max_epoch_wei = match parse_fort_to_wei(&max_epoch_str) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_err(e),
+                };
+            }
+
+            let spec_hash = sha3_256(format!("{title}\n{spec_uri}").as_bytes());
+            let mut calldata = Vec::new();
+            calldata.extend_from_slice(&fip4_selector(
+                "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
+            ));
+            calldata.push(pool_id);
+            calldata.extend_from_slice(&encode_fip4_string(title));
+            calldata.extend_from_slice(&encode_fip4_string(spec_uri));
+            calldata.extend_from_slice(&spec_hash);
+            calldata.extend_from_slice(&amount_wei.to_le_bytes());
+            calldata.extend_from_slice(&(upfront_pct * 100).to_le_bytes());
+            calldata.extend_from_slice(&(cliff_days * DAY_MS).to_le_bytes());
+            calldata.extend_from_slice(&(vesting_days * DAY_MS).to_le_bytes());
+            calldata.push(milestones);
+            calldata.extend_from_slice(&sponsored_bytes);
+            calldata.extend_from_slice(&max_fee_wei.to_le_bytes());
+            calldata.extend_from_slice(&max_epoch_wei.to_le_bytes());
+
+            let mut qs = format!(
+                "pool={pool_id}&title={}&spec={}&amount={}&upfront={upfront_pct}&cliff={cliff_days}&vesting={vesting_days}&milestones={milestones}",
+                url_encode(title),
+                url_encode(spec_uri),
+                url_encode(&amount_str)
+            );
+            if pool_id == 4 {
+                qs.push_str(&format!(
+                    "&contract={}&maxFee={}&maxEpoch={}",
+                    url_encode(&sponsored_addr),
+                    url_encode(&max_fee_str),
+                    url_encode(&max_epoch_str)
+                ));
+            }
+            let grants_apply_url = format!("https://grants.fortitude.grexie.com/apply?{qs}");
+
+            mcp_tool_ok(json!({
+                "chain_id": chain_id,
+                "dao_contract": dao,
+                "pool_id": pool_id,
+                "pool_name": pool_name(pool_id),
+                "title": title,
+                "spec_uri": spec_uri,
+                "spec_hash": format!("0x{}", hex::encode(spec_hash)),
+                "requested_fort": format_fort(amount_wei),
+                "upfront_pct": upfront_pct,
+                "cliff_days": cliff_days,
+                "vesting_days": vesting_days,
+                "milestone_count": milestones,
+                "gas_sponsored": true,
+                "calldata_hex": format!("0x{}", hex::encode(&calldata)),
+                "grants_apply_url": grants_apply_url,
+                "next_steps": [
+                    format!("Share this prefilled Grants Portal link with the user to review & submit gas-sponsored via Honeypot Passkey: {grants_apply_url}"),
+                    "Alternatively, call Honeypot MCP `honeypot_create_contract_call_link` with `dao_contract`, `calldata_hex`, and `sponsored: true` to produce a direct Honeypot deep link."
+                ]
+            }))
+        }
+
+        "grants_create_vote_link" => {
+            let Some(pid) = args.get("proposal_id").and_then(|v| v.as_u64()).filter(|&n| n >= 1) else {
+                return mcp_tool_err("missing valid `proposal_id` (>= 1)");
+            };
+            let choice_str = args
+                .get("choice")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let choice_u8: u8 = match choice_str.as_str() {
+                "yes" | "1" => 1,
+                "no" | "2" => 2,
+                "abstain" | "3" => 3,
+                _ => return mcp_tool_err("`choice` must be 'yes', 'no', or 'abstain'"),
+            };
+            let rationale = args.get("rationale").and_then(|v| v.as_str()).unwrap_or("");
+            let mut calldata = Vec::with_capacity(13);
+            calldata.extend_from_slice(&fip4_selector("castVote(u64,u8)"));
+            calldata.extend_from_slice(&pid.to_le_bytes());
+            calldata.push(choice_u8);
+
+            let grants_vote_url = format!(
+                "https://grants.fortitude.grexie.com/proposals?id={pid}&vote={choice_str}"
+            );
+            mcp_tool_ok(json!({
+                "chain_id": chain_id,
+                "dao_contract": dao,
+                "proposal_id": pid,
+                "choice": choice_str,
+                "choice_code": choice_u8,
+                "rationale": rationale,
+                "gas_sponsored": true,
+                "calldata_hex": format!("0x{}", hex::encode(&calldata)),
+                "grants_vote_url": grants_vote_url,
+                "next_steps": [
+                    format!("Share this link with the user so they can review Proposal #{pid} and cast their `{choice_str}` vote via Honeypot Passkey: {grants_vote_url}"),
+                    "Alternatively, call Honeypot MCP `honeypot_create_contract_call_link` with `dao_contract` and `calldata_hex`."
+                ]
+            }))
+        }
+
+        _ => mcp_tool_err(format!("unknown Grants MCP tool: {name}")),
+    }
+}
+
+pub fn mcp_info_json() -> Value {
+    json!({
+        "name": "fortitude-grants",
+        "version": "1.0.0",
+        "transport": "streamable-http",
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "endpoint": "https://grants.fortitude.grexie.com/mcp",
+        "skill": "https://grants.fortitude.grexie.com/skill/SKILL.md",
+        "custody": "zero-custody-honeypot-deeplink",
+        "tools_count": 6
+    })
+}
+
+pub fn handle_jsonrpc(req_bytes: &[u8]) -> (u16, Option<Vec<u8>>) {
+    let parsed: Value = match serde_json::from_slice(req_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                Some(
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    }))
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+                ),
+            );
+        }
+    };
+    let Some(id) = parsed.get("id").cloned() else {
+        return (202, None);
+    };
+    let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    if method.starts_with("notifications/") {
+        return (202, None);
+    }
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false }
+            },
+            "serverInfo": { "name": "fortitude-grants", "version": "1.0.0" },
+            "instructions": "Fortitude Grants DAO MCP Server (FIP-116). Read resource `grants://skill/SKILL.md` (also at https://grants.fortitude.grexie.com/skill/SKILL.md). Use `grants_list_proposals` with filters to scan proposals, `grants_create_proposal_link` to draft applications, and `grants_create_vote_link` to prepare votes. Always defer transaction signing & execution to the returned Grants / Honeypot Passkey deep link."
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools_list() }),
+        "resources/list" => json!({
+            "resources": [{
+                "uri": SKILL_RESOURCE_URI,
+                "name": "Fortitude Grants DAO Agent Skill (SKILL.md)",
+                "description": "Guide for drafting FIP-116 grant applications, scanning/filtering proposals, and deferring signing to Honeypot deep links.",
+                "mimeType": "text/markdown"
+            }]
+        }),
+        "resources/read" => json!({
+            "contents": [{
+                "uri": SKILL_RESOURCE_URI,
+                "mimeType": "text/markdown",
+                "text": SKILL_MD
+            }]
+        }),
+        "tools/call" => {
+            let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            execute_tool(tool_name, &tool_args)
+        }
+        _ => {
+            return (
+                200,
+                Some(
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                    }))
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+                ),
+            );
+        }
+    };
+    (
+        200,
+        Some(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec()),
+        ),
+    )
+}

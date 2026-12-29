@@ -372,9 +372,11 @@ export const Layout: React.FC<LayoutProps> = ({
 
             <div>
               <div className="text-[11.5px] font-semibold uppercase tracking-wider text-[#71717A]">
-                Source
+                Source &amp; Agents
               </div>
               <ul className="mt-3 space-y-2 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
+                <li><a href="/skill/SKILL.md" className="hover:text-[#111113] dark:hover:text-white">Grants Agent Skill (SKILL.md)</a></li>
+                <li><a href="https://fortitude.grexie.com/skill/SKILL.md" className="hover:text-[#111113] dark:hover:text-white">Fortitude Ecosystem Skill</a></li>
                 <li><a href="https://github.com/grexie/fortitude" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Fortitude GitHub</a></li>
                 <li><a href="https://fortitude.grexie.com/specs/FIP-101.md" className="hover:text-[#111113] dark:hover:text-white">FIP-101 Specification</a></li>
                 <li><a href="https://solid.grexie.com" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Solid Hosted</a></li>

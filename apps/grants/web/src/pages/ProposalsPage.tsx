@@ -49,8 +49,15 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
   onExecuteTx,
 }) => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [poolFilter, setPoolFilter] = useState<PoolId | 0>(0);
-  const [statusFilter, setStatusFilter] = useState<number>(0);
+  const initialPoolParam = Number(searchParams.get("pool") || 0);
+  const initialStatusParam = Number(searchParams.get("status") || 0);
+  const recommendedVote = (searchParams.get("vote") || "").toLowerCase();
+  const [poolFilter, setPoolFilter] = useState<PoolId | 0>(
+    initialPoolParam >= 1 && initialPoolParam <= 4 ? (initialPoolParam as PoolId) : 0
+  );
+  const [statusFilter, setStatusFilter] = useState<number>(
+    initialStatusParam >= 1 && initialStatusParam <= 7 ? initialStatusParam : 0
+  );
   const [textQuery, setTextQuery] = useState<string>(searchParams.get("q") || "");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [txResult, setTxResult] = useState<{ label: string; hash: string } | null>(null);
@@ -575,6 +582,19 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                     </div>
                   )}
 
+                  {selected.status === 1 &&
+                    (recommendedVote === "yes" ||
+                      recommendedVote === "no" ||
+                      recommendedVote === "abstain") && (
+                      <div className="flex items-start gap-2 rounded-lg border border-[#DDD6FE] bg-[#F5F3FF] px-3 py-2 text-[12px] text-[#4E2A9E] dark:border-[#31255A] dark:bg-[#19152B] dark:text-[#C4B5FD]">
+                        <span>
+                          Prefilled vote link recommends{" "}
+                          <strong className="uppercase">{recommendedVote}</strong>. Review the
+                          specification and sign via Honeypot Passkey if you agree.
+                        </span>
+                      </div>
+                    )}
+
                   <div className="flex flex-wrap gap-2">
                     {selected.status === 1 && (
                       <>
@@ -584,7 +604,9 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                           onClick={() =>
                             runAction("Vote YES", encodeCastVoteCalldata(selected.id, 1))
                           }
-                          className="fs-btn-emerald"
+                          className={`fs-btn-emerald ${
+                            recommendedVote === "yes" ? "ring-2 ring-[#4E2A9E] ring-offset-1" : ""
+                          }`}
                         >
                           <ThumbsUp className="h-3.5 w-3.5" />
                           Vote YES (Honeypot)
@@ -595,7 +617,9 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                           onClick={() =>
                             runAction("Vote NO", encodeCastVoteCalldata(selected.id, 2))
                           }
-                          className="fs-btn-danger"
+                          className={`fs-btn-danger ${
+                            recommendedVote === "no" ? "ring-2 ring-[#4E2A9E] ring-offset-1" : ""
+                          }`}
                         >
                           <ThumbsDown className="h-3.5 w-3.5" />
                           Vote NO
@@ -606,7 +630,11 @@ export const ProposalsPage: React.FC<ProposalsPageProps> = ({
                           onClick={() =>
                             runAction("Vote ABSTAIN", encodeCastVoteCalldata(selected.id, 3))
                           }
-                          className="fs-btn-secondary"
+                          className={`fs-btn-secondary ${
+                            recommendedVote === "abstain"
+                              ? "ring-2 ring-[#4E2A9E] ring-offset-1"
+                              : ""
+                          }`}
                         >
                           Abstain
                         </button>

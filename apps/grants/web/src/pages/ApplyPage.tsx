@@ -45,18 +45,36 @@ export const ApplyPage: React.FC<ApplyPageProps> = ({
   const [poolId, setPoolId] = useState<PoolId>(
     initialPool >= 1 && initialPool <= 4 ? (initialPool as PoolId) : 1
   );
-  const [title, setTitle] = useState("");
-  const [specUri, setSpecUri] = useState("");
-  const [amountFort, setAmountFort] = useState("10000");
-  const [upfrontPct, setUpfrontPct] = useState(15);
-  const [cliffDays, setCliffDays] = useState(30);
-  const [vestingDays, setVestingDays] = useState(180);
-  const [milestoneCount, setMilestoneCount] = useState(3);
+  const [title, setTitle] = useState(() => searchParams.get("title") || "");
+  const [specUri, setSpecUri] = useState(() => searchParams.get("spec") || "");
+  const [amountFort, setAmountFort] = useState(() => searchParams.get("amount") || "10000");
+  const [upfrontPct, setUpfrontPct] = useState(() => {
+    const v = Number(searchParams.get("upfront"));
+    return Number.isFinite(v) && searchParams.has("upfront") ? Math.min(40, Math.max(0, v)) : 15;
+  });
+  const [cliffDays, setCliffDays] = useState(() => {
+    const v = Number(searchParams.get("cliff"));
+    return Number.isFinite(v) && searchParams.has("cliff") ? Math.max(0, v) : 30;
+  });
+  const [vestingDays, setVestingDays] = useState(() => {
+    const v = Number(searchParams.get("vesting"));
+    return Number.isFinite(v) && searchParams.has("vesting") ? Math.max(1, v) : 180;
+  });
+  const [milestoneCount, setMilestoneCount] = useState(() => {
+    const v = Number(searchParams.get("milestones"));
+    return Number.isFinite(v) && searchParams.has("milestones") ? Math.min(12, Math.max(1, v)) : 3;
+  });
 
   // Pool 4 Sponsored Contract Registry fields
-  const [sponsoredContract, setSponsoredContract] = useState("");
-  const [maxFeePerTxFort, setMaxFeePerTxFort] = useState("0.0001");
-  const [maxSpendPerEpochFort, setMaxSpendPerEpochFort] = useState("100");
+  const [sponsoredContract, setSponsoredContract] = useState(
+    () => searchParams.get("contract") || ""
+  );
+  const [maxFeePerTxFort, setMaxFeePerTxFort] = useState(
+    () => searchParams.get("maxFee") || "0.0001"
+  );
+  const [maxSpendPerEpochFort, setMaxSpendPerEpochFort] = useState(
+    () => searchParams.get("maxEpoch") || "100"
+  );
 
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);

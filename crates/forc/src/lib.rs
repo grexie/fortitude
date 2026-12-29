@@ -16,6 +16,7 @@ pub mod layout;
 pub mod lexer;
 pub mod preprocess;
 pub mod v080_wat;
+pub mod yul;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum StorageTarget {

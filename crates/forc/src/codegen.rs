@@ -214,6 +214,15 @@ struct Codegen<'a> {
     uses_slh_dsa: bool,
     uses_custody: bool,
     uses_custody_notes: bool,
+    // Solidity (.sol) & inline Yul assembly -> Solid IR on-demand flags
+    uses_keccak256: bool,
+    uses_yul: bool,
+    uses_yul_call: bool,
+    uses_yul_staticcall: bool,
+    uses_yul_delegatecall: bool,
+    uses_yul_tstorage: bool,
+    uses_yul_log: bool,
+    yul_funcs_wat: String,
 }
 
 impl<'a> Codegen<'a> {
@@ -290,6 +299,14 @@ impl<'a> Codegen<'a> {
             uses_slh_dsa: false,
             uses_custody: false,
             uses_custody_notes: false,
+            uses_keccak256: false,
+            uses_yul: false,
+            uses_yul_call: false,
+            uses_yul_staticcall: false,
+            uses_yul_delegatecall: false,
+            uses_yul_tstorage: false,
+            uses_yul_log: false,
+            yul_funcs_wat: String::new(),
         }
     }
 
@@ -583,9 +600,19 @@ impl<'a> Codegen<'a> {
             self.emit_constructor_fn(&mut user_funcs_wat, ctor, key_init_flag, err_init)?;
         }
 
+        // Emit receive() body as `$fn_receive` if present (Solidity empty-calldata handler)
+        if let Some(rc) = &self.contract.receive {
+            self.emit_user_function(&mut user_funcs_wat, rc)?;
+        }
+
         // Emit fallback body as `$fn_fallback` if present (FIP-1967 proxy forwarding!)
         if let Some(fb) = &self.contract.fallback {
             self.emit_user_function(&mut user_funcs_wat, fb)?;
+        }
+
+        // Append any local Yul functions lowered during `assembly { ... }` emission
+        if !self.yul_funcs_wat.is_empty() {
+            user_funcs_wat.push_str(&self.yul_funcs_wat);
         }
 
         // Emit `execute` dispatcher
@@ -692,9 +719,20 @@ impl<'a> Codegen<'a> {
         out.push_str("  (global $out_len (mut i32) (i32.const 0))\n");
         out.push_str("  (global $call_ptr (mut i32) (i32.const 0))\n");
         out.push_str("  (global $call_len (mut i32) (i32.const 0))\n");
-        if self.uses_call_contract || self.uses_static_call {
+        if self.uses_call_contract || self.uses_static_call || self.uses_yul_delegatecall {
             out.push_str("  (global $try_ok (mut i32) (i32.const 0))\n");
             out.push_str("  (global $try_err_buf (mut i32) (i32.const 0))\n");
+        }
+        if self.uses_yul {
+            out.push_str("  (global $evm_mem_base (mut i32) (i32.const 0))\n");
+            out.push_str("  (global $evm_msize (mut i32) (i32.const 0))\n");
+            out.push_str("  (global $evm_ret_ptr (mut i32) (i32.const 0))\n");
+            out.push_str("  (global $evm_ret_len (mut i32) (i32.const 0))\n");
+            out.push_str("  (global $evm_early_return (mut i32) (i32.const 0))\n");
+        }
+        if self.uses_yul_tstorage {
+            out.push_str("  (global $evm_tstore_base (mut i32) (i32.const 0))\n");
+            out.push_str("  (global $evm_tstore_len (mut i32) (i32.const 0))\n");
         }
         out.push('\n');
 
@@ -2011,6 +2049,26 @@ impl<'a> Codegen<'a> {
         if self.uses_exp {
             crate::v080_wat::emit_exp_helpers(out, self.uses_unchecked_wide);
         }
+        if self.uses_keccak256 {
+            let tbl = crate::yul::keccak256_const_table();
+            let (tbl_ptr, _) = self.intern_bytes(&tbl);
+            crate::yul::emit_keccak256_wat(out, tbl_ptr);
+        }
+        if self.uses_yul {
+            let err_oob = self.intern_str("assembly memory access out of bounds");
+            let err_inv = self.intern_str("assembly revert");
+            crate::yul::emit_yul_runtime_wat(
+                out,
+                self.slots,
+                err_oob,
+                err_inv,
+                self.uses_yul_call,
+                self.uses_yul_staticcall,
+                self.uses_yul_delegatecall,
+                self.uses_yul_tstorage,
+                self.uses_yul_log,
+            );
+        }
         crate::v080_wat::emit_v13_host_wrappers(
             out,
             self.uses_call_contract,
@@ -2846,6 +2904,9 @@ impl<'a> Codegen<'a> {
                 // Compiled into a pinned FIP-114 Level 2 KoalaBear STARK circuit and verified at function entry.
                 Ok(())
             }
+            Stmt::Assembly(yul_block) => {
+                self.emit_yul_block(out, yul_block, locals, ret_ty)
+            }
             Stmt::Return(opt_expr) => {
                 if let Some(expr) = opt_expr {
                     let ety = self.emit_expr(out, expr, locals, ret_ty)?;
@@ -3666,6 +3727,15 @@ impl<'a> Codegen<'a> {
                             out.push_str("    (call $get_disclosed_value)\n");
                             return Ok(Type::Uint(128));
                         }
+                        ("msg", "value") => {
+                            self.check_can_read_state("msg.value")?;
+                            self.uses_disclosed_val = true;
+                            out.push_str("    (call $get_disclosed_value)\n");
+                            return Ok(Type::Uint(256));
+                        }
+                        ("tx", "origin") => {
+                            bail!("`tx.origin` is forbidden on Fortitude (shielded-only post-quantum chain never exposes a persistent origin address; use `msg.sender` or `FIP-114` / `crypto.verifyMlDsa65`)");
+                        }
                         ("msg", "hasDisclosedValue") => {
                             self.check_can_read_state("msg.hasDisclosedValue")?;
                             self.uses_disclosed_val = true;
@@ -3757,6 +3827,30 @@ impl<'a> Codegen<'a> {
                         return Ok(Type::Uint(64));
                     }
                 }
+                // Solidity `address(this).balance` -> FIP-115 `custody.balances().freeBalance` (uint256)
+                if field == "balance" {
+                    let is_self_addr = matches!(
+                        object.as_ref(),
+                        Expr::Call { callee, args }
+                            if callee == "address"
+                                && args.len() == 1
+                                && matches!(&args[0], Expr::Ident(id) if id == "this")
+                    ) || matches!(
+                        object.as_ref(),
+                        Expr::Member { object: inner, field: f }
+                            if matches!(inner.as_ref(), Expr::Ident(id) if id == "this") && f == "address"
+                    );
+                    if !is_self_addr {
+                        bail!("`other.balance` is unavailable on Fortitude (user balances are private shielded notes; only `address(this).balance` / `custody.balances()` is observable)");
+                    }
+                    if !self.slots {
+                        bail!("`address(this).balance` requires `--storage slots` (FIP-115 custody)");
+                    }
+                    self.check_can_read_state("address(this).balance")?;
+                    self.uses_custody = true;
+                    out.push_str("    (i32.load offset=16 (call $host_custody_balances))\n");
+                    return Ok(Type::Uint(256));
+                }
                 // `IFRC20.transfer.selector` -> bytes4 FIP-4 selector literal!
                 if field == "selector" {
                     if let Expr::Member { object: iface_obj, field: mname } = object.as_ref() {
@@ -3837,6 +3931,13 @@ impl<'a> Codegen<'a> {
                         } else {
                             Type::Tag32
                         };
+                        if callee == "address"
+                            && matches!(&args[0], Expr::Ident(id) if id == "this")
+                        {
+                            self.check_can_read_state("address(this)")?;
+                            out.push_str("    (call $get_contract_address)\n");
+                            return Ok(Type::Tag32);
+                        }
                         if let Expr::IntLit(s) = &args[0] {
                             let limbs = parse_u256_limbs(s)?;
                             let _ = writeln!(
@@ -3961,6 +4062,25 @@ impl<'a> Codegen<'a> {
                             out.push_str("    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 8))\n");
                         } else {
                             out.push_str("    (local.set $tmp_i32)\n    (call $hash_sha3 (local.get $tmp_i32) (i32.const 32))\n");
+                        }
+                        return Ok(Type::Bytes32);
+                    }
+                    // Exact Ethereum Keccak-256 (`0x01` domain separator, pure integer-only Wasm)
+                    "keccak256" => {
+                        if args.len() != 1 {
+                            bail!("keccak256 expects 1 argument");
+                        }
+                        self.uses_keccak256 = true;
+                        let ety = self.emit_expr(out, &args[0], locals, None)?;
+                        if ety == Type::Void {
+                            bail!("cannot pass void expression to keccak256()");
+                        }
+                        if ety.is_dynamic() {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_keccak256 (i32.add (local.get $tmp_i32) (i32.const 4)) (i32.load (local.get $tmp_i32)))\n");
+                        } else if ety.is_scalar_int() {
+                            out.push_str("    (local.set $tmp_i64)\n    (local.set $tmp_i32 (call $alloc (i32.const 8)))\n    (i64.store (local.get $tmp_i32) (local.get $tmp_i64))\n    (call $hash_keccak256 (local.get $tmp_i32) (i32.const 8))\n");
+                        } else {
+                            out.push_str("    (local.set $tmp_i32)\n    (call $hash_keccak256 (local.get $tmp_i32) (i32.const 32))\n");
                         }
                         return Ok(Type::Bytes32);
                     }
@@ -4454,6 +4574,30 @@ impl<'a> Codegen<'a> {
                     }
                 }
 
+                // Low-level Solidity address calls: `addr.call(data)`, `addr.staticcall(data)`, `addr.delegatecall(data)`
+                if let Some((obj_name, method_name)) = callee.split_once('.') {
+                    if matches!(method_name, "call" | "staticcall" | "delegatecall") {
+                        let maybe_addr = locals
+                            .get(obj_name)
+                            .or_else(|| self.state_vars.get(obj_name).map(|s| &s.ty))
+                            .cloned();
+                        if matches!(
+                            maybe_addr,
+                            Some(Type::Tag32 | Type::Bytes32 | Type::ContractRef(_))
+                        ) {
+                            let recv = Expr::Ident(obj_name.to_string());
+                            return self.emit_low_level_address_call(
+                                out,
+                                &recv,
+                                method_name,
+                                None,
+                                args,
+                                locals,
+                            );
+                        }
+                    }
+                }
+
                 // Typed external call on a `ContractRef` local/state var: `token.transfer(to, amt)`!
                 if let Some((obj_name, method_name)) = callee.split_once('.') {
                     let maybe_cref = locals
@@ -4648,10 +4792,26 @@ impl<'a> Codegen<'a> {
                 value_opt,
                 args,
             } => {
-                // Typed contract/interface method call: `IFRC20(addr).transfer{value: v}(to, amt)`!
+                // Low-level Solidity address calls: `target.call{value: v}(data)`, `target.staticcall(data)`, `target.delegatecall(data)`
                 let recv_ty = self
                     .infer_expr_type(receiver, locals)
                     .ok_or_else(|| anyhow!("cannot infer receiver type for `.{method}()`"))?;
+                if matches!(method.as_str(), "call" | "staticcall" | "delegatecall")
+                    && matches!(
+                        recv_ty,
+                        Type::Tag32 | Type::Bytes32 | Type::ContractRef(_)
+                    )
+                {
+                    return self.emit_low_level_address_call(
+                        out,
+                        receiver,
+                        method,
+                        value_opt.as_deref(),
+                        args,
+                        locals,
+                    );
+                }
+                // Typed contract/interface method call: `IFRC20(addr).transfer{value: v}(to, amt)`!
                 let Type::ContractRef(cname) = recv_ty else {
                     bail!(
                         "method call `.{method}()` requires a typed contract/interface handle (e.g. `IFRC20(addr).{method}(...)`), found {:?}",
@@ -4668,6 +4828,32 @@ impl<'a> Codegen<'a> {
                     locals,
                     false,
                 )
+            }
+            Expr::NewArray { ty, len } => {
+                let lty = self.emit_expr(out, len, locals, Some(&Type::Uint(64)))?;
+                self.emit_coerce(out, &lty, &Type::Uint(64))?;
+                let cnt_loc = self.alloc_extra_local("ncnt", "i64");
+                let buf_loc = self.alloc_extra_local("nbuf", "i32");
+                let i_loc = self.alloc_extra_local("ni", "i32");
+                let (lim_p, lim_l) = self.intern_str("allocation exceeds limit");
+                match ty {
+                    Type::Bytes | Type::String => {
+                        let _ = writeln!(
+                            out,
+                            "    (local.set {cnt_loc})\n    (if (i64.gt_u (local.get {cnt_loc}) (i64.const 65535))\n      (then\n        (call $set_revert (i32.const {lim_p}) (i32.const {lim_l}))\n        (local.set {buf_loc} (call $str_from_raw (i32.const 0) (i32.const 0))))\n      (else\n        (local.set $tmp_i32 (i32.wrap_i64 (local.get {cnt_loc})))\n        (local.set {buf_loc} (call $alloc (i32.add (i32.const 4) (local.get $tmp_i32))))\n        (i32.store (local.get {buf_loc}) (local.get $tmp_i32))\n        (local.set {i_loc} (i32.const 0))\n        (block $nb_d (loop $nb_l (br_if $nb_d (i32.ge_u (local.get {i_loc}) (local.get $tmp_i32))) (i32.store8 (i32.add (i32.add (local.get {buf_loc}) (i32.const 4)) (local.get {i_loc})) (i32.const 0)) (local.set {i_loc} (i32.add (local.get {i_loc}) (i32.const 1))) (br $nb_l)))))\n    (local.get {buf_loc})"
+                        );
+                        Ok(ty.clone())
+                    }
+                    Type::Array(inner) => {
+                        let elem_bytes = fixed_elem_byte_width(inner)?;
+                        let _ = writeln!(
+                            out,
+                            "    (local.set {cnt_loc})\n    (if (i64.gt_u (local.get {cnt_loc}) (i64.const 1024))\n      (then\n        (call $set_revert (i32.const {lim_p}) (i32.const {lim_l}))\n        (local.set {buf_loc} (call $str_from_raw (i32.const 0) (i32.const 0))))\n      (else\n        (local.set $tmp_i32 (i32.mul (i32.wrap_i64 (local.get {cnt_loc})) (i32.const {elem_bytes})))\n        (local.set {buf_loc} (call $alloc (i32.add (i32.const 4) (local.get $tmp_i32))))\n        (i32.store (local.get {buf_loc}) (local.get $tmp_i32))\n        (local.set {i_loc} (i32.const 0))\n        (block $na_d (loop $na_l (br_if $na_d (i32.ge_u (local.get {i_loc}) (local.get $tmp_i32))) (i32.store8 (i32.add (i32.add (local.get {buf_loc}) (i32.const 4)) (local.get {i_loc})) (i32.const 0)) (local.set {i_loc} (i32.add (local.get {i_loc}) (i32.const 1))) (br $na_l)))))\n    (local.get {buf_loc})"
+                        );
+                        Ok(ty.clone())
+                    }
+                    other => bail!("`new {:?}(n)` is only supported for `bytes`, `string`, and `T[]`", other),
+                }
             }
             Expr::Ternary {
                 cond,
@@ -5007,6 +5193,7 @@ impl<'a> Codegen<'a> {
                         | ("msg", "contractAddress") => return Some(Type::Tag32),
                         ("msg", "attachedCommitment") => return Some(Type::Bytes32),
                         ("msg", "disclosedValue") => return Some(Type::Uint(128)),
+                        ("msg", "value") => return Some(Type::Uint(256)),
                         ("msg", "hasDisclosedValue") => return Some(Type::Bool),
                         ("msg", "data") => return Some(Type::Bytes),
                         ("msg", "sig") => return Some(Type::Bytes4),
@@ -5026,6 +5213,9 @@ impl<'a> Codegen<'a> {
                 }
                 if field == "length" {
                     return Some(Type::Uint(64));
+                }
+                if field == "balance" {
+                    return Some(Type::Uint(256));
                 }
                 if field == "selector" {
                     return Some(Type::Bytes4);
@@ -5088,6 +5278,7 @@ impl<'a> Codegen<'a> {
                 "cloneContract" => Some(Type::Tag32),
                 "sha3"
                 | "sha3_256"
+                | "keccak256"
                 | "crypto.sha3"
                 | "crypto.blake3"
                 | "blake3"
@@ -5129,6 +5320,13 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     if let Some((obj, method)) = other.split_once('.') {
+                        if matches!(method, "call" | "staticcall" | "delegatecall") {
+                            if let Some(Type::Tag32 | Type::Bytes32 | Type::ContractRef(_)) =
+                                locals.get(obj).or_else(|| self.state_vars.get(obj).map(|s| &s.ty))
+                            {
+                                return Some(Type::Tuple(vec![Type::Bool, Type::Bytes]));
+                            }
+                        }
                         if let Some(Type::ContractRef(cname)) = locals
                             .get(obj)
                             .or_else(|| self.state_vars.get(obj).map(|s| &s.ty))
@@ -5154,9 +5352,18 @@ impl<'a> Codegen<'a> {
                         .map(|s| s.returns.clone().unwrap_or(Type::Void))
                 }
             },
+            Expr::NewArray { ty, .. } => Some(ty.clone()),
             Expr::MethodCall {
                 receiver, method, ..
             } => {
+                if matches!(method.as_str(), "call" | "staticcall" | "delegatecall") {
+                    if matches!(
+                        self.infer_expr_type(receiver, locals),
+                        Some(Type::Tag32 | Type::Bytes32 | Type::ContractRef(_))
+                    ) {
+                        return Some(Type::Tuple(vec![Type::Bool, Type::Bytes]));
+                    }
+                }
                 if let Some(Type::ContractRef(cname)) = self.infer_expr_type(receiver, locals) {
                     if let Some(sig) = self.resolve_external_method_sig(&cname, method) {
                         return Some(sig.returns.unwrap_or(Type::Void));
@@ -5618,8 +5825,19 @@ impl<'a> Codegen<'a> {
     (global.set $call_len (local.get $len))
 "#,
         );
+        if self.uses_yul {
+            w.push_str("    (global.set $evm_mem_base (i32.const 0))\n");
+            w.push_str("    (global.set $evm_msize (i32.const 0))\n");
+            w.push_str("    (global.set $evm_ret_ptr (i32.const 0))\n");
+            w.push_str("    (global.set $evm_ret_len (i32.const 0))\n");
+            w.push_str("    (global.set $evm_early_return (i32.const 0))\n");
+        }
+        if self.uses_yul_tstorage {
+            w.push_str("    (global.set $evm_tstore_base (i32.const 0))\n");
+            w.push_str("    (global.set $evm_tstore_len (i32.const 0))\n");
+        }
 
-        let has_fallback = self.contract.fallback.is_some();
+        let has_fallback = self.contract.fallback.is_some() || self.contract.receive.is_some();
         if has_fallback {
             w.push_str(
                 r#"    (local.set $sel (i32.const 0))
@@ -5684,6 +5902,23 @@ impl<'a> Codegen<'a> {
                 err_trail.0, err_trail.1
             );
         };
+
+        // 0. Solidity `receive() external payable` dispatch on empty calldata (`len == 0`)
+        if let Some(rc) = &self.contract.receive {
+            let explicit_accept = rc
+                .body
+                .as_deref()
+                .map(stmts_mention_custody_accept)
+                .unwrap_or(false);
+            w.push_str("      (if (i32.eqz (local.get $len)) (then\n");
+            if self.slots && !explicit_accept {
+                // Bridge Solidity `receive() external payable` automatic value reception to FIP-115 custody!
+                self.uses_disclosed_val = true;
+                self.uses_custody = true;
+                w.push_str("        (if (i64.ne (call $get_has_disclosed_value) (i64.const 0)) (then (drop (call $host_custody_accept))))\n");
+            }
+            w.push_str("        (call $fn_receive)\n        (br $done)\n      ))\n");
+        }
 
         // 1. Constructor dispatch (`init(...)` — special-cased opcode 0x00000000, never SHA3-hashed)
         if let Some(ctor) = effective_ctor {
@@ -5821,7 +6056,21 @@ impl<'a> Codegen<'a> {
             }
             let _ = writeln!(w, "        (call $fn_{})", f.sig.name);
             if let Some(rt) = &f.sig.returns {
-                self.emit_encode_return(&mut w, rt)?;
+                if self.uses_yul {
+                    let rloc = if val_rep(rt) == ValRep::I64 {
+                        "$ret_i64"
+                    } else {
+                        "$ret_i32"
+                    };
+                    let _ = writeln!(
+                        w,
+                        "        (local.set {rloc})\n        (if (i32.eqz (global.get $evm_early_return)) (then\n          (local.get {rloc})"
+                    );
+                    self.emit_encode_return(&mut w, rt)?;
+                    w.push_str("        ))\n");
+                } else {
+                    self.emit_encode_return(&mut w, rt)?;
+                }
             }
             w.push_str("        (br $done)\n      ))\n");
         }
@@ -5859,7 +6108,25 @@ impl<'a> Codegen<'a> {
         if let Some(fb) = self.contract.fallback.clone() {
             w.push_str("      (call $fn_fallback)\n");
             if let Some(rt) = &fb.sig.returns {
-                if rt.is_dynamic() {
+                if self.uses_yul {
+                    let rloc = if val_rep(rt) == ValRep::I64 {
+                        "$ret_i64"
+                    } else {
+                        "$ret_i32"
+                    };
+                    let _ = writeln!(
+                        w,
+                        "      (local.set {rloc})\n      (if (i32.eqz (global.get $evm_early_return)) (then\n        (local.get {rloc})"
+                    );
+                    if rt.is_dynamic() {
+                        w.push_str("        (local.set $ret_i32)\n");
+                        w.push_str("        (global.set $out_ptr (i32.add (local.get $ret_i32) (i32.const 4)))\n");
+                        w.push_str("        (global.set $out_len (i32.load (local.get $ret_i32)))\n");
+                    } else {
+                        self.emit_encode_return(&mut w, rt)?;
+                    }
+                    w.push_str("      ))\n");
+                } else if rt.is_dynamic() {
                     // Return raw bytes verbatim without extra ABI length prefix so proxy forwarding is 100% transparent!
                     w.push_str("      (local.set $ret_i32)\n");
                     w.push_str("      (global.set $out_ptr (i32.add (local.get $ret_i32) (i32.const 4)))\n");
@@ -6779,6 +7046,1340 @@ impl<'a> Codegen<'a> {
             _ => bail!("`try` target must be an external contract call"),
         }
     }
+
+    /// Lowers Solidity low-level address calls (`addr.call{value: v}(payload)`, `addr.staticcall(payload)`,
+    /// `addr.delegatecall(payload)`) to Fortitude's `call-contract`, `static-call`, and `delegate-call`
+    /// host primitives, returning `(bool ok, bytes memory ret)` without reverting the caller on failure.
+    fn emit_low_level_address_call(
+        &mut self,
+        out: &mut String,
+        receiver: &Expr,
+        method: &str,
+        value_opt: Option<&Expr>,
+        args: &[Expr],
+        locals: &HashMap<String, Type>,
+    ) -> Result<Type> {
+        if args.len() != 1 {
+            bail!("low-level `.{method}(bytes)` expects exactly 1 bytes calldata argument");
+        }
+        if method == "staticcall" {
+            self.check_can_read_state("staticcall")?;
+            if value_opt.is_some() {
+                bail!("`staticcall` cannot attach value");
+            }
+            self.uses_static_call = true;
+        } else if method == "delegatecall" {
+            self.check_can_write_state("delegatecall")?;
+            if value_opt.is_some() {
+                bail!("`delegatecall` cannot attach value");
+            }
+            self.uses_delegate_call = true;
+            self.uses_yul_delegatecall = true;
+        } else {
+            self.check_can_write_state("call")?;
+            self.uses_call_contract = true;
+        }
+        let rty = self.emit_expr(out, receiver, locals, Some(&Type::Tag32))?;
+        self.emit_coerce(out, &rty, &Type::Tag32)?;
+        let tgt_loc = self.alloc_extra_local("lltgt", "i32");
+        let _ = writeln!(out, "    (local.set {tgt_loc})");
+
+        let pty = self.emit_expr(out, &args[0], locals, Some(&Type::Bytes))?;
+        self.emit_coerce(out, &pty, &Type::Bytes)?;
+        let pl_loc = self.alloc_extra_local("llpl", "i32");
+        let _ = writeln!(out, "    (local.set {pl_loc})");
+
+        let val_loc = if let Some(vex) = value_opt {
+            let vty = self.emit_expr(out, vex, locals, Some(&Type::Uint(128)))?;
+            self.emit_coerce(out, &vty, &Type::Uint(128))?;
+            let vl = self.alloc_extra_local("llval", "i32");
+            let _ = writeln!(out, "    (local.set {vl})");
+            Some(vl)
+        } else {
+            None
+        };
+
+        let ret_loc = self.alloc_extra_local("llret", "i32");
+        let tup_loc = self.alloc_extra_local("lltup", "i32");
+        match method {
+            "staticcall" => {
+                let _ = writeln!(
+                    out,
+                    "    (local.set {ret_loc} (call $host_static_call (local.get {tgt_loc}) (local.get {pl_loc}) (i32.const 1)))"
+                );
+            }
+            "delegatecall" => {
+                // Ensure `$host_delegate_call_try` helper is emitted (even without `assembly`)!
+                self.uses_yul = true;
+                self.uses_unchecked_wide = true;
+                let _ = writeln!(
+                    out,
+                    "    (local.set {ret_loc} (call $host_delegate_call_try (local.get {tgt_loc}) (local.get {pl_loc})))"
+                );
+            }
+            _ => {
+                let v_wat = val_loc
+                    .as_deref()
+                    .map(|l| format!("(local.get {l})"))
+                    .unwrap_or_else(|| "(i32.const 0)".to_string());
+                let _ = writeln!(
+                    out,
+                    "    (local.set {ret_loc} (call $host_call_contract (local.get {tgt_loc}) (local.get {pl_loc}) {v_wat} (i32.const 1)))"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    (local.set {tup_loc} (call $alloc (i32.const 16)))\n    (i64.store (local.get {tup_loc}) (i64.extend_i32_u (global.get $try_ok)))\n    (i32.store offset=8 (local.get {tup_loc}) (select (local.get {ret_loc}) (global.get $try_err_buf) (global.get $try_ok)))\n    (local.get {tup_loc})"
+        );
+        Ok(Type::Tuple(vec![Type::Bool, Type::Bytes]))
+    }
+
+    // =========================================================================
+    // Inline Yul Assembly (`assembly { ... }`) -> Fortitude Solid IR (WAT)
+    // =========================================================================
+
+    fn emit_yul_block(
+        &mut self,
+        out: &mut String,
+        block: &crate::yul::YulBlock,
+        outer_locals: &HashMap<String, Type>,
+        outer_ret_ty: Option<&Type>,
+    ) -> Result<()> {
+        self.uses_yul = true;
+        self.uses_unchecked_wide = true;
+        let mut yul_scopes: Vec<HashMap<String, String>> = vec![HashMap::new()];
+        let mut yul_fns: HashMap<String, (String, usize, usize)> = HashMap::new();
+        let mut yul_loops: Vec<(String, String)> = Vec::new();
+        self.emit_yul_stmts(
+            out,
+            &block.stmts,
+            outer_locals,
+            outer_ret_ty,
+            &mut yul_scopes,
+            &mut yul_fns,
+            &mut yul_loops,
+            None,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_yul_stmts(
+        &mut self,
+        out: &mut String,
+        stmts: &[crate::yul::YulStmt],
+        outer_locals: &HashMap<String, Type>,
+        outer_ret_ty: Option<&Type>,
+        yul_scopes: &mut Vec<HashMap<String, String>>,
+        yul_fns: &mut HashMap<String, (String, usize, usize)>,
+        yul_loops: &mut Vec<(String, String)>,
+        leave_label: Option<&str>,
+    ) -> Result<()> {
+        use crate::yul::YulStmt;
+        // Pre-register local Yul functions in this block so forward & recursive calls resolve!
+        let mut fn_entries: Vec<(usize, String)> = Vec::new();
+        for (idx, st) in stmts.iter().enumerate() {
+            if let YulStmt::FnDecl {
+                name,
+                params,
+                returns,
+                ..
+            } = st
+            {
+                let sym = format!("$yul_fn_{}_{}", self.label_counter + 1, name);
+                self.label_counter += 1;
+                yul_fns.insert(name.clone(), (sym.clone(), params.len(), returns.len()));
+                fn_entries.push((idx, sym));
+            }
+        }
+        // Lower each local Yul function body into `self.yul_funcs_wat`!
+        for (idx, sym) in fn_entries {
+            if let YulStmt::FnDecl {
+                params,
+                returns,
+                body,
+                ..
+            } = &stmts[idx]
+            {
+                self.emit_yul_local_fn(&sym, params, returns, body, yul_fns)?;
+            }
+        }
+
+        for st in stmts {
+            match st {
+                YulStmt::FnDecl { .. } => {}
+                YulStmt::Block(inner) => {
+                    yul_scopes.push(HashMap::new());
+                    self.emit_yul_stmts(
+                        out,
+                        inner,
+                        outer_locals,
+                        outer_ret_ty,
+                        yul_scopes,
+                        yul_fns,
+                        yul_loops,
+                        leave_label,
+                    )?;
+                    yul_scopes.pop();
+                }
+                YulStmt::VarDecl { names, init } => {
+                    let mut locals_allocated = Vec::with_capacity(names.len());
+                    for n in names {
+                        let wloc = self.alloc_extra_local(&format!("yv_{n}"), "i32");
+                        yul_scopes.last_mut().unwrap().insert(n.clone(), wloc.clone());
+                        locals_allocated.push(wloc);
+                    }
+                    if let Some(expr) = init {
+                        if names.len() == 1 {
+                            self.emit_yul_expr(
+                                out,
+                                expr,
+                                outer_locals,
+                                yul_scopes,
+                                yul_fns,
+                                true,
+                            )?;
+                            let _ = writeln!(out, "    (local.set {})", locals_allocated[0]);
+                            self.emit_yul_exit_guard(out, outer_ret_ty, leave_label);
+                        } else {
+                            // Multi-return Yul function call
+                            self.emit_yul_multi_call(
+                                out,
+                                expr,
+                                names.len(),
+                                outer_locals,
+                                yul_scopes,
+                                yul_fns,
+                            )?;
+                            let tup = self.alloc_extra_local("ytup", "i32");
+                            let _ = writeln!(out, "    (local.set {tup})");
+                            self.emit_yul_exit_guard(out, outer_ret_ty, leave_label);
+                            for (i, wloc) in locals_allocated.iter().enumerate() {
+                                let _ = writeln!(
+                                    out,
+                                    "    (local.set {wloc} (i32.load offset={} (local.get {tup})))",
+                                    i * 8
+                                );
+                            }
+                        }
+                    } else {
+                        for wloc in &locals_allocated {
+                            let _ = writeln!(out, "    (local.set {wloc} (call $b32_zero))");
+                        }
+                    }
+                }
+                YulStmt::Assign { names, value } => {
+                    if names.len() == 1 {
+                        self.emit_yul_expr(out, value, outer_locals, yul_scopes, yul_fns, true)?;
+                        let tmp = self.alloc_extra_local("yass", "i32");
+                        let _ = writeln!(out, "    (local.set {tmp})");
+                        self.emit_yul_exit_guard(out, outer_ret_ty, leave_label);
+                        self.emit_yul_store_var(out, &names[0], &tmp, outer_locals, yul_scopes)?;
+                    } else {
+                        self.emit_yul_multi_call(
+                            out,
+                            value,
+                            names.len(),
+                            outer_locals,
+                            yul_scopes,
+                            yul_fns,
+                        )?;
+                        let tup = self.alloc_extra_local("ytup", "i32");
+                        let _ = writeln!(out, "    (local.set {tup})");
+                        self.emit_yul_exit_guard(out, outer_ret_ty, leave_label);
+                        for (i, n) in names.iter().enumerate() {
+                            let tmp = self.alloc_extra_local("yass", "i32");
+                            let _ = writeln!(
+                                out,
+                                "    (local.set {tmp} (i32.load offset={} (local.get {tup})))",
+                                i * 8
+                            );
+                            self.emit_yul_store_var(out, n, &tmp, outer_locals, yul_scopes)?;
+                        }
+                    }
+                }
+                YulStmt::If { cond, body } => {
+                    self.emit_yul_expr(out, cond, outer_locals, yul_scopes, yul_fns, true)?;
+                    let c = self.alloc_extra_local("yif", "i32");
+                    let _ = writeln!(out, "    (local.set {c})");
+                    self.emit_yul_exit_guard(out, outer_ret_ty, leave_label);
+                    let _ = writeln!(
+                        out,
+                        "    (if (i32.eqz (call $yul_iszero_i32 (local.get {c})))\n      (then"
+                    );
+                    yul_scopes.push(HashMap::new());
+                    self.emit_yul_stmts(
+                        out,
+                        body,
+                        outer_locals,
+                        outer_ret_ty,
+                        yul_scopes,
+                        yul_fns,
+                        yul_loops,
+                        leave_label,
+                    )?;
+                    yul_scopes.pop();
+                    out.push_str("      )\n    )\n");
+                }
+                YulStmt::Switch {
+                    expr,
+                    cases,
+                    default,
+                } => {
+                    self.emit_yul_expr(out, expr, outer_locals, yul_scopes, yul_fns, true)?;
+                    let sw = self.alloc_extra_local("ysw", "i32");
+                    let _ = writeln!(out, "    (local.set {sw})");
+                    self.emit_yul_exit_guard(out, outer_ret_ty, leave_label);
+                    let sw_done = self.next_label("ysw_done");
+                    let _ = writeln!(out, "    (block {sw_done}");
+                    for case in cases {
+                        self.emit_yul_literal(out, &case.value)?;
+                        let cv = self.alloc_extra_local("ycv", "i32");
+                        let _ = writeln!(out, "      (local.set {cv})");
+                        let _ = writeln!(
+                            out,
+                            "      (if (i64.ne (call $b32_eq (local.get {sw}) (local.get {cv})) (i64.const 0)) (then"
+                        );
+                        yul_scopes.push(HashMap::new());
+                        self.emit_yul_stmts(
+                            out,
+                            &case.body,
+                            outer_locals,
+                            outer_ret_ty,
+                            yul_scopes,
+                            yul_fns,
+                            yul_loops,
+                            leave_label,
+                        )?;
+                        yul_scopes.pop();
+                        let _ = writeln!(out, "        (br {sw_done})\n      ))");
+                    }
+                    if let Some(def_body) = default {
+                        yul_scopes.push(HashMap::new());
+                        self.emit_yul_stmts(
+                            out,
+                            def_body,
+                            outer_locals,
+                            outer_ret_ty,
+                            yul_scopes,
+                            yul_fns,
+                            yul_loops,
+                            leave_label,
+                        )?;
+                        yul_scopes.pop();
+                    }
+                    let _ = writeln!(out, "    ) ;; end {sw_done}");
+                }
+                YulStmt::For {
+                    init,
+                    cond,
+                    post,
+                    body,
+                } => {
+                    // Per Yul spec, variables declared in `init` are visible in `cond`, `post`, and `body`.
+                    yul_scopes.push(HashMap::new());
+                    self.emit_yul_stmts(
+                        out,
+                        init,
+                        outer_locals,
+                        outer_ret_ty,
+                        yul_scopes,
+                        yul_fns,
+                        yul_loops,
+                        leave_label,
+                    )?;
+                    let brk = self.next_label("ybrk");
+                    let lp = self.next_label("ylp");
+                    let cont = self.next_label("ycont");
+                    let _ = writeln!(out, "    (block {brk}\n      (loop {lp}");
+                    self.emit_yul_expr(out, cond, outer_locals, yul_scopes, yul_fns, true)?;
+                    let c = self.alloc_extra_local("yfc", "i32");
+                    let _ = writeln!(out, "        (local.set {c})");
+                    self.emit_yul_exit_guard(out, outer_ret_ty, leave_label);
+                    let _ = writeln!(
+                        out,
+                        "        (br_if {brk} (call $yul_iszero_i32 (local.get {c})))\n        (block {cont}"
+                    );
+                    yul_loops.push((brk.clone(), cont.clone()));
+                    yul_scopes.push(HashMap::new());
+                    self.emit_yul_stmts(
+                        out,
+                        body,
+                        outer_locals,
+                        outer_ret_ty,
+                        yul_scopes,
+                        yul_fns,
+                        yul_loops,
+                        leave_label,
+                    )?;
+                    yul_scopes.pop();
+                    yul_loops.pop();
+                    let _ = writeln!(out, "        ) ;; end {cont}");
+                    self.emit_yul_stmts(
+                        out,
+                        post,
+                        outer_locals,
+                        outer_ret_ty,
+                        yul_scopes,
+                        yul_fns,
+                        yul_loops,
+                        leave_label,
+                    )?;
+                    let _ = writeln!(out, "        (br {lp})\n      )\n    )");
+                    yul_scopes.pop();
+                }
+                YulStmt::Break => {
+                    let (brk, _) = yul_loops
+                        .last()
+                        .ok_or_else(|| anyhow!("Yul `break` outside of `for` loop"))?;
+                    let _ = writeln!(out, "    (br {brk})");
+                }
+                YulStmt::Continue => {
+                    let (_, cont) = yul_loops
+                        .last()
+                        .ok_or_else(|| anyhow!("Yul `continue` outside of `for` loop"))?;
+                    let _ = writeln!(out, "    (br {cont})");
+                }
+                YulStmt::Leave => {
+                    let lbl = leave_label
+                        .ok_or_else(|| anyhow!("Yul `leave` is only valid inside a Yul `function`"))?;
+                    let _ = writeln!(out, "    (br {lbl})");
+                }
+                YulStmt::ExprStmt(expr) => {
+                    let produced =
+                        self.emit_yul_expr(out, expr, outer_locals, yul_scopes, yul_fns, false)?;
+                    if produced {
+                        out.push_str("    (drop)\n");
+                    }
+                    self.emit_yul_exit_guard(out, outer_ret_ty, leave_label);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_yul_exit_guard(
+        &mut self,
+        out: &mut String,
+        outer_ret_ty: Option<&Type>,
+        leave_label: Option<&str>,
+    ) {
+        if let Some(lbl) = leave_label {
+            let _ = writeln!(
+                out,
+                "    (br_if {lbl} (i32.or (global.get $reverted) (global.get $evm_early_return)))"
+            );
+            return;
+        }
+        out.push_str(
+            "    (if (i32.or (global.get $reverted) (global.get $evm_early_return))\n      (then\n",
+        );
+        if let Some(rt) = outer_ret_ty {
+            self.emit_default_val(out, rt);
+            out.push_str("\n        (return)\n");
+        } else {
+            out.push_str("        (return)\n");
+        }
+        out.push_str("      )\n    )\n");
+    }
+
+    fn emit_yul_local_fn(
+        &mut self,
+        sym: &str,
+        params: &[String],
+        returns: &[String],
+        body: &[crate::yul::YulStmt],
+        yul_fns: &HashMap<String, (String, usize, usize)>,
+    ) -> Result<()> {
+        let saved_extras = std::mem::take(&mut self.extra_locals);
+        let mut fn_scopes: Vec<HashMap<String, String>> = vec![HashMap::new()];
+        let mut params_wat = String::new();
+        for p in params {
+            let wloc = format!("$yp_{p}");
+            let _ = write!(params_wat, " (param {wloc} i32)");
+            fn_scopes[0].insert(p.clone(), wloc);
+        }
+        let mut ret_decls = String::new();
+        let mut ret_locs = Vec::new();
+        for r in returns {
+            let wloc = format!("$yr_{r}");
+            let _ = writeln!(ret_decls, "    (local {wloc} i32)");
+            fn_scopes[0].insert(r.clone(), wloc.clone());
+            ret_locs.push(wloc);
+        }
+        let leave_lbl = self.next_label("yleave");
+        let mut body_wat = String::new();
+        for rl in &ret_locs {
+            let _ = writeln!(body_wat, "    (local.set {rl} (call $b32_zero))");
+        }
+        let _ = writeln!(body_wat, "    (block {leave_lbl}");
+        let empty_outer = HashMap::new();
+        let mut inner_fns = yul_fns.clone();
+        let mut inner_loops = Vec::new();
+        self.emit_yul_stmts(
+            &mut body_wat,
+            body,
+            &empty_outer,
+            None,
+            &mut fn_scopes,
+            &mut inner_fns,
+            &mut inner_loops,
+            Some(&leave_lbl),
+        )?;
+        let _ = writeln!(body_wat, "    )");
+
+        let ret_sig = if returns.is_empty() {
+            ""
+        } else {
+            " (result i32)"
+        };
+        if returns.len() == 1 {
+            let _ = writeln!(body_wat, "    (local.get {})", ret_locs[0]);
+        } else if returns.len() > 1 {
+            let tup = self.alloc_extra_local("yret_tup", "i32");
+            let _ = writeln!(
+                body_wat,
+                "    (local.set {tup} (call $alloc (i32.const {})))",
+                returns.len() * 8
+            );
+            for (i, rl) in ret_locs.iter().enumerate() {
+                let _ = writeln!(
+                    body_wat,
+                    "    (i32.store offset={} (local.get {tup}) (local.get {rl}))",
+                    i * 8
+                );
+            }
+            let _ = writeln!(body_wat, "    (local.get {tup})");
+        }
+
+        let fn_extras = std::mem::replace(&mut self.extra_locals, saved_extras);
+        let _ = writeln!(self.yul_funcs_wat, "  (func {sym}{params_wat}{ret_sig}");
+        self.yul_funcs_wat.push_str(&ret_decls);
+        for ex in fn_extras {
+            self.yul_funcs_wat.push_str(&ex);
+        }
+        self.yul_funcs_wat.push_str(&body_wat);
+        self.yul_funcs_wat.push_str("  )\n");
+        Ok(())
+    }
+
+    fn emit_yul_literal(&mut self, out: &mut String, lit: &crate::yul::YulLiteral) -> Result<()> {
+        use crate::yul::{yul_bytes_literal_to_u256_limbs, YulLiteral};
+        match lit {
+            YulLiteral::Int(s) => {
+                let limbs = parse_u256_limbs(s)?;
+                let _ = writeln!(
+                    out,
+                    "    (call $u256_from_limbs (i64.const {}) (i64.const {}) (i64.const {}) (i64.const {}))",
+                    limbs[0] as i64, limbs[1] as i64, limbs[2] as i64, limbs[3] as i64
+                );
+            }
+            YulLiteral::Bool(b) => {
+                let _ = writeln!(
+                    out,
+                    "    (call $u256_from_u64 (i64.const {}))",
+                    if *b { 1 } else { 0 }
+                );
+            }
+            YulLiteral::Str(s) => {
+                let limbs = yul_bytes_literal_to_u256_limbs(s.as_bytes())?;
+                let _ = writeln!(
+                    out,
+                    "    (call $u256_from_limbs (i64.const {}) (i64.const {}) (i64.const {}) (i64.const {}))",
+                    limbs[0] as i64, limbs[1] as i64, limbs[2] as i64, limbs[3] as i64
+                );
+            }
+            YulLiteral::Hex(b) => {
+                let limbs = yul_bytes_literal_to_u256_limbs(b)?;
+                let _ = writeln!(
+                    out,
+                    "    (call $u256_from_limbs (i64.const {}) (i64.const {}) (i64.const {}) (i64.const {}))",
+                    limbs[0] as i64, limbs[1] as i64, limbs[2] as i64, limbs[3] as i64
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn lookup_yul_var<'b>(scopes: &'b [HashMap<String, String>], name: &str) -> Option<&'b str> {
+        for sc in scopes.iter().rev() {
+            if let Some(w) = sc.get(name) {
+                return Some(w.as_str());
+            }
+        }
+        None
+    }
+
+    fn emit_yul_store_var(
+        &mut self,
+        out: &mut String,
+        name: &str,
+        val_loc: &str,
+        outer_locals: &HashMap<String, Type>,
+        yul_scopes: &[HashMap<String, String>],
+    ) -> Result<()> {
+        if let Some(wloc) = Self::lookup_yul_var(yul_scopes, name) {
+            let _ = writeln!(out, "    (local.set {wloc} (local.get {val_loc}))");
+            return Ok(());
+        }
+        if let Some(ty) = outer_locals.get(name) {
+            match ty {
+                Type::Uint(256) | Type::Int(256) => {
+                    let _ = writeln!(out, "    (local.set $l_{name} (local.get {val_loc}))");
+                }
+                Type::Uint(128) => {
+                    let _ = writeln!(
+                        out,
+                        "    (local.set $l_{name} (call $u128_mask (local.get {val_loc})))"
+                    );
+                }
+                Type::Int(128) => {
+                    let _ = writeln!(
+                        out,
+                        "    (local.set $l_{name} (call $i128_sext (local.get {val_loc})))"
+                    );
+                }
+                Type::Tag32 | Type::Bytes32 | Type::ContractRef(_) | Type::FixedBytes(9..=31) => {
+                    let _ = writeln!(
+                        out,
+                        "    (local.set $l_{name} (call $b32_rev (local.get {val_loc})))"
+                    );
+                }
+                Type::Bool => {
+                    let _ = writeln!(
+                        out,
+                        "    (local.set $l_{name} (i64.extend_i32_u (i32.eqz (call $yul_iszero_i32 (local.get {val_loc})))))"
+                    );
+                }
+                Type::Uint(8 | 16 | 32 | 64) => {
+                    let mask = scalar_bit_mask(ty);
+                    let _ = writeln!(
+                        out,
+                        "    (local.set $l_{name} (i64.and (i64.load (local.get {val_loc})) (i64.const {})))",
+                        mask as i64
+                    );
+                }
+                Type::Int(bits @ (8 | 16 | 32 | 64)) => {
+                    let sh = 64 - bits;
+                    if sh == 0 {
+                        let _ = writeln!(
+                            out,
+                            "    (local.set $l_{name} (i64.load (local.get {val_loc})))"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    (local.set $l_{name} (i64.shr_s (i64.shl (i64.load (local.get {val_loc})) (i64.const {sh})) (i64.const {sh})))"
+                        );
+                    }
+                }
+                Type::Bytes4 | Type::FixedBytes(1..=8) => {
+                    self.uses_wide_shift = true;
+                    let n = match ty {
+                        Type::Bytes4 => 4usize,
+                        Type::FixedBytes(k) => *k as usize,
+                        _ => unreachable!(),
+                    };
+                    let sh = (32 - n) * 8;
+                    let mask = scalar_bit_mask(ty);
+                    let _ = writeln!(
+                        out,
+                        "    (local.set $l_{name} (i64.and (i64.load (call $u256_shr (local.get {val_loc}) (i64.const {sh}))) (i64.const {})))",
+                        mask as i64
+                    );
+                }
+                Type::Bytes | Type::String => {
+                    let _ = writeln!(
+                        out,
+                        "    (local.set $l_{name} (call $evm_bridge_bytes_out (local.get {val_loc})))"
+                    );
+                }
+                other => bail!("cannot assign from inline assembly to `{name}` of type {:?}", other),
+            }
+            return Ok(());
+        }
+        bail!("unknown variable `{name}` in inline assembly assignment (state variables must be modified via `sstore(var.slot, val)`)")
+    }
+
+    fn emit_yul_multi_call(
+        &mut self,
+        out: &mut String,
+        expr: &crate::yul::YulExpr,
+        expected_rets: usize,
+        outer_locals: &HashMap<String, Type>,
+        yul_scopes: &[HashMap<String, String>],
+        yul_fns: &HashMap<String, (String, usize, usize)>,
+    ) -> Result<()> {
+        let crate::yul::YulExpr::Call { name, args } = expr else {
+            bail!("multi-value assignment in inline assembly requires a Yul function call");
+        };
+        let Some((sym, nparams, nrets)) = yul_fns.get(name).cloned() else {
+            bail!("unknown multi-return Yul function `{name}`");
+        };
+        if args.len() != nparams || nrets != expected_rets {
+            bail!(
+                "Yul function `{name}` expects {nparams} arg(s) and returns {nrets} value(s) (got {} arg(s), {expected_rets} target(s))",
+                args.len()
+            );
+        }
+        for a in args {
+            self.emit_yul_expr(out, a, outer_locals, yul_scopes, yul_fns, true)?;
+        }
+        let _ = writeln!(out, "    (call {sym})");
+        Ok(())
+    }
+
+    /// Emits a Yul expression. Returns `Ok(true)` if it pushed a 32-byte LE word `i32` on the Wasm
+    /// stack, or `Ok(false)` for void opcodes (`mstore`, `sstore`, `return`, `revert`, `stop`, `log*`).
+    fn emit_yul_expr(
+        &mut self,
+        out: &mut String,
+        expr: &crate::yul::YulExpr,
+        outer_locals: &HashMap<String, Type>,
+        yul_scopes: &[HashMap<String, String>],
+        yul_fns: &HashMap<String, (String, usize, usize)>,
+        expect_value: bool,
+    ) -> Result<bool> {
+        use crate::yul::YulExpr;
+        match expr {
+            YulExpr::Lit(lit) => {
+                self.emit_yul_literal(out, lit)?;
+                Ok(true)
+            }
+            YulExpr::Ident(name) => {
+                if let Some(wloc) = Self::lookup_yul_var(yul_scopes, name) {
+                    let _ = writeln!(out, "    (local.get {wloc})");
+                    return Ok(true);
+                }
+                if let Some(ty) = outer_locals.get(name) {
+                    match ty {
+                        Type::Uint(256 | 128) | Type::Int(256 | 128) => {
+                            let _ = writeln!(out, "    (local.get $l_{name})");
+                        }
+                        Type::Tag32
+                        | Type::Bytes32
+                        | Type::ContractRef(_)
+                        | Type::FixedBytes(9..=31) => {
+                            let _ = writeln!(out, "    (call $b32_rev (local.get $l_{name}))");
+                        }
+                        Type::Bool | Type::Uint(8 | 16 | 32 | 64) => {
+                            let _ = writeln!(out, "    (call $u256_from_u64 (local.get $l_{name}))");
+                        }
+                        Type::Int(8 | 16 | 32 | 64) => {
+                            let _ = writeln!(out, "    (call $i256_from_i64 (local.get $l_{name}))");
+                        }
+                        Type::Bytes4 | Type::FixedBytes(1..=8) => {
+                            self.uses_wide_shift = true;
+                            let n = match ty {
+                                Type::Bytes4 => 4usize,
+                                Type::FixedBytes(k) => *k as usize,
+                                _ => unreachable!(),
+                            };
+                            let sh = (32 - n) * 8;
+                            let _ = writeln!(
+                                out,
+                                "    (call $u256_shl (call $u256_from_u64 (local.get $l_{name})) (i64.const {sh}))"
+                            );
+                        }
+                        Type::Bytes | Type::String => {
+                            let _ = writeln!(
+                                out,
+                                "    (call $evm_bridge_bytes_in (local.get $l_{name}))"
+                            );
+                        }
+                        other => bail!(
+                            "cannot read outer variable `{name}` of type {:?} in inline assembly",
+                            other
+                        ),
+                    }
+                    return Ok(true);
+                }
+                if let Some(sv) = self.state_vars.get(name) {
+                    if sv.is_constant {
+                        if let Some(Expr::IntLit(s)) = &sv.init {
+                            let limbs = parse_u256_limbs(s)?;
+                            let _ = writeln!(
+                                out,
+                                "    (call $u256_from_limbs (i64.const {}) (i64.const {}) (i64.const {}) (i64.const {}))",
+                                limbs[0] as i64, limbs[1] as i64, limbs[2] as i64, limbs[3] as i64
+                            );
+                            return Ok(true);
+                        }
+                    }
+                    bail!("state variable `{name}` in inline assembly must be accessed via `{name}.slot` and `sload`/`sstore`");
+                }
+                bail!("unknown identifier `{name}` in inline assembly")
+            }
+            YulExpr::Member { base, field } => {
+                match field.as_str() {
+                    "slot" => {
+                        if !self.slots {
+                            bail!("`{base}.slot` in inline assembly requires `--storage slots`");
+                        }
+                        let f = self
+                            .layout
+                            .iter()
+                            .find(|f| f.name == *base)
+                            .ok_or_else(|| {
+                                anyhow!("unknown state variable `{base}` in `{base}.slot`")
+                            })?;
+                        let _ = writeln!(out, "    (call $u256_from_u64 (i64.const {}))", f.slot);
+                        Ok(true)
+                    }
+                    "offset" => {
+                        if !self.slots {
+                            bail!("`{base}.offset` in inline assembly requires `--storage slots`");
+                        }
+                        let f = self
+                            .layout
+                            .iter()
+                            .find(|f| f.name == *base)
+                            .ok_or_else(|| {
+                                anyhow!("unknown state variable `{base}` in `{base}.offset`")
+                            })?;
+                        let _ =
+                            writeln!(out, "    (call $u256_from_u64 (i64.const {}))", f.offset);
+                        Ok(true)
+                    }
+                    "length" => {
+                        if let Some(Type::Bytes | Type::String) = outer_locals.get(base) {
+                            let _ = writeln!(
+                                out,
+                                "    (call $u256_from_u64 (if (result i64) (i32.eqz (local.get $l_{base})) (then (i64.const 0)) (else (i64.extend_i32_u (i32.load (local.get $l_{base}))))))"
+                            );
+                            return Ok(true);
+                        }
+                        bail!("unsupported `.length` access on `{base}` in inline assembly")
+                    }
+                    other => bail!("unsupported member `{base}.{other}` in inline assembly"),
+                }
+            }
+            YulExpr::Call { name, args } => {
+                // Local Yul user-defined function call?
+                if let Some((sym, nparams, nrets)) = yul_fns.get(name).cloned() {
+                    if args.len() != nparams {
+                        bail!("Yul function `{name}` expects {nparams} args, got {}", args.len());
+                    }
+                    if expect_value && nrets != 1 {
+                        bail!("Yul function `{name}` returns {nrets} values, expected 1");
+                    }
+                    for a in args {
+                        self.emit_yul_expr(out, a, outer_locals, yul_scopes, yul_fns, true)?;
+                    }
+                    let _ = writeln!(out, "    (call {sym})");
+                    return Ok(nrets > 0);
+                }
+
+                let check_arity = |n: usize| -> Result<()> {
+                    if args.len() != n {
+                        bail!("Yul opcode `{name}` expects {n} argument(s), got {}", args.len());
+                    }
+                    Ok(())
+                };
+
+                // Helper: evaluate all args pushing 32B LE word `i32` pointers onto stack
+                let eval_args = |cg: &mut Self, out: &mut String| -> Result<()> {
+                    for a in args {
+                        cg.emit_yul_expr(out, a, outer_locals, yul_scopes, yul_fns, true)?;
+                    }
+                    Ok(())
+                };
+
+                let produced = match name.as_str() {
+                    // --- 256-bit EVM Arithmetic (wrapping mod 2^256; div/mod by 0 == 0) ---
+                    "add" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $u256_add_wrap)\n");
+                        true
+                    }
+                    "sub" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $u256_sub_wrap)\n");
+                        true
+                    }
+                    "mul" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $u256_mul_wrap)\n");
+                        true
+                    }
+                    "div" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_div)\n");
+                        true
+                    }
+                    "sdiv" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_sdiv)\n");
+                        true
+                    }
+                    "mod" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_mod)\n");
+                        true
+                    }
+                    "smod" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_smod)\n");
+                        true
+                    }
+                    "addmod" => {
+                        check_arity(3)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_addmod)\n");
+                        true
+                    }
+                    "mulmod" => {
+                        check_arity(3)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_mulmod)\n");
+                        true
+                    }
+                    "exp" => {
+                        check_arity(2)?;
+                        self.uses_exp = true;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $u256_exp_wrap)\n");
+                        true
+                    }
+                    "signextend" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_signextend)\n");
+                        true
+                    }
+                    // --- Comparisons & Bitwise Logic ---
+                    "lt" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $u256_from_u64 (call $u256_lt))\n");
+                        true
+                    }
+                    "gt" => {
+                        check_arity(2)?;
+                        self.emit_yul_expr(out, &args[1], outer_locals, yul_scopes, yul_fns, true)?;
+                        self.emit_yul_expr(out, &args[0], outer_locals, yul_scopes, yul_fns, true)?;
+                        out.push_str("    (call $u256_from_u64 (call $u256_lt))\n");
+                        true
+                    }
+                    "slt" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $u256_from_u64 (call $i256_lt))\n");
+                        true
+                    }
+                    "sgt" => {
+                        check_arity(2)?;
+                        self.emit_yul_expr(out, &args[1], outer_locals, yul_scopes, yul_fns, true)?;
+                        self.emit_yul_expr(out, &args[0], outer_locals, yul_scopes, yul_fns, true)?;
+                        out.push_str("    (call $u256_from_u64 (call $i256_lt))\n");
+                        true
+                    }
+                    "eq" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $u256_from_u64 (call $b32_eq))\n");
+                        true
+                    }
+                    "iszero" => {
+                        check_arity(1)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $u256_from_u64 (i64.extend_i32_u (call $yul_iszero_i32)))\n");
+                        true
+                    }
+                    "and" => {
+                        check_arity(2)?;
+                        self.uses_wide_bit = true;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $b32_and)\n");
+                        true
+                    }
+                    "or" => {
+                        check_arity(2)?;
+                        self.uses_wide_bit = true;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $b32_or)\n");
+                        true
+                    }
+                    "xor" => {
+                        check_arity(2)?;
+                        self.uses_wide_bit = true;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $b32_xor)\n");
+                        true
+                    }
+                    "not" => {
+                        check_arity(1)?;
+                        self.uses_wide_bit = true;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $b32_not)\n");
+                        true
+                    }
+                    "byte" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_byte)\n");
+                        true
+                    }
+                    // EVM argument order: shl(shift, value), shr(shift, value), sar(shift, value)
+                    "shl" | "shr" | "sar" => {
+                        check_arity(2)?;
+                        self.uses_wide_shift = true;
+                        let sh_loc = self.alloc_extra_local("ysh", "i32");
+                        let val_loc = self.alloc_extra_local("yshv", "i32");
+                        self.emit_yul_expr(out, &args[0], outer_locals, yul_scopes, yul_fns, true)?;
+                        let _ = writeln!(out, "    (local.set {sh_loc})");
+                        self.emit_yul_expr(out, &args[1], outer_locals, yul_scopes, yul_fns, true)?;
+                        let _ = writeln!(out, "    (local.set {val_loc})");
+                        let helper = match name.as_str() {
+                            "shl" => "$u256_shl",
+                            "shr" => "$u256_shr",
+                            _ => "$i256_shr",
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    (call {helper} (local.get {val_loc}) (select (i64.const 256) (i64.load (local.get {sh_loc})) (i64.ne (i64.or (i64.load offset=8 (local.get {sh_loc})) (i64.or (i64.load offset=16 (local.get {sh_loc})) (i64.load offset=24 (local.get {sh_loc})))) (i64.const 0))))"
+                        );
+                        true
+                    }
+                    // --- Hashing (Ethereum Keccak-256 + Fortitude native SHA3-256 & Poseidon2) ---
+                    "keccak256" | "sha3" | "poseidon2" => {
+                        check_arity(2)?;
+                        let off_l = self.alloc_extra_local("yho", "i32");
+                        let len_l = self.alloc_extra_local("yhl", "i32");
+                        self.emit_yul_expr(out, &args[0], outer_locals, yul_scopes, yul_fns, true)?;
+                        let _ = writeln!(out, "    (local.set {off_l})");
+                        self.emit_yul_expr(out, &args[1], outer_locals, yul_scopes, yul_fns, true)?;
+                        let _ = writeln!(out, "    (local.set {len_l})");
+                        let hfn = match name.as_str() {
+                            "keccak256" => {
+                                self.uses_keccak256 = true;
+                                "$hash_keccak256"
+                            }
+                            "poseidon2" => {
+                                self.uses_poseidon2_hash = true;
+                                "$hash_poseidon2"
+                            }
+                            _ => "$hash_sha3",
+                        };
+                        let oi = self.alloc_extra_local("yhoi", "i32");
+                        let li = self.alloc_extra_local("yhli", "i32");
+                        let _ = writeln!(
+                            out,
+                            "    (call $evm_ensure_mem)\n    (local.set {oi} (call $evm_u256_to_off (local.get {off_l})))\n    (local.set {li} (call $evm_u256_to_off (local.get {len_l})))\n    (if (i32.and (i32.eqz (global.get $reverted)) (i32.gt_u (local.get {li}) (i32.const 0))) (then (call $evm_touch (i32.add (local.get {oi}) (local.get {li})))))\n    (if (result i32) (global.get $reverted) (then (call $b32_zero)) (else (call $b32_rev (call {hfn} (i32.add (global.get $evm_mem_base) (local.get {oi})) (local.get {li})))))"
+                        );
+                        true
+                    }
+                    // --- Virtual EVM Linear Memory ---
+                    "mload" => {
+                        check_arity(1)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_mload)\n");
+                        true
+                    }
+                    "mstore" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_mstore)\n");
+                        false
+                    }
+                    "mstore8" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_mstore8)\n");
+                        false
+                    }
+                    "msize" => {
+                        check_arity(0)?;
+                        out.push_str("    (call $evm_ensure_mem)\n    (call $u256_from_u64 (i64.extend_i32_u (global.get $evm_msize)))\n");
+                        true
+                    }
+                    "mcopy" => {
+                        check_arity(3)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_mcopy)\n");
+                        false
+                    }
+                    // --- Persistent & Transient Storage ---
+                    "sload" => {
+                        self.check_can_read_state("assembly sload")?;
+                        check_arity(1)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_sload)\n");
+                        true
+                    }
+                    "sstore" => {
+                        self.check_can_write_state("assembly sstore")?;
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_sstore)\n");
+                        false
+                    }
+                    "tload" => {
+                        self.check_can_read_state("assembly tload")?;
+                        self.uses_yul_tstorage = true;
+                        check_arity(1)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_tload)\n");
+                        true
+                    }
+                    "tstore" => {
+                        self.check_can_write_state("assembly tstore")?;
+                        self.uses_yul_tstorage = true;
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_tstore)\n");
+                        false
+                    }
+                    // --- Calldata & Return Data ---
+                    "calldataload" => {
+                        check_arity(1)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_calldataload)\n");
+                        true
+                    }
+                    "calldatasize" => {
+                        check_arity(0)?;
+                        out.push_str("    (call $u256_from_u64 (i64.extend_i32_u (global.get $call_len)))\n");
+                        true
+                    }
+                    "calldatacopy" => {
+                        check_arity(3)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_calldatacopy)\n");
+                        false
+                    }
+                    "returndatasize" => {
+                        check_arity(0)?;
+                        out.push_str("    (call $u256_from_u64 (i64.extend_i32_u (global.get $evm_ret_len)))\n");
+                        true
+                    }
+                    "returndatacopy" => {
+                        check_arity(3)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_returndatacopy)\n");
+                        false
+                    }
+                    // --- Control Termination ---
+                    "return" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_return)\n");
+                        false
+                    }
+                    "revert" => {
+                        check_arity(2)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_revert)\n");
+                        false
+                    }
+                    "stop" => {
+                        check_arity(0)?;
+                        out.push_str("    (global.set $out_ptr (i32.const 0))\n    (global.set $out_len (i32.const 0))\n    (global.set $evm_early_return (i32.const 1))\n");
+                        false
+                    }
+                    "invalid" => {
+                        check_arity(0)?;
+                        let (ip, il) = self.intern_str("assembly invalid");
+                        let _ = writeln!(out, "    (call $set_revert (i32.const {ip}) (i32.const {il}))");
+                        false
+                    }
+                    "pop" => {
+                        check_arity(1)?;
+                        eval_args(self, out)?;
+                        out.push_str("    (drop)\n");
+                        false
+                    }
+                    // --- Cross-Contract Calls (Fortitude `call-contract`, `static-call`, `delegate-call`) ---
+                    "call" => {
+                        self.check_can_write_state("assembly call")?;
+                        check_arity(7)?;
+                        self.uses_call_contract = true;
+                        self.uses_yul_call = true;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_call)\n");
+                        true
+                    }
+                    "staticcall" => {
+                        self.check_can_read_state("assembly staticcall")?;
+                        check_arity(6)?;
+                        self.uses_static_call = true;
+                        self.uses_yul_staticcall = true;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_staticcall)\n");
+                        true
+                    }
+                    "delegatecall" => {
+                        self.check_can_write_state("assembly delegatecall")?;
+                        check_arity(6)?;
+                        self.uses_delegate_call = true;
+                        self.uses_yul_delegatecall = true;
+                        eval_args(self, out)?;
+                        out.push_str("    (call $yul_delegatecall)\n");
+                        true
+                    }
+                    // --- Execution & Chain Context ---
+                    "caller" => {
+                        self.check_can_read_state("assembly caller()")?;
+                        check_arity(0)?;
+                        self.uses_caller_tag = true;
+                        out.push_str("    (call $b32_rev (call $get_caller_tag))\n");
+                        true
+                    }
+                    "address" => {
+                        self.check_can_read_state("assembly address()")?;
+                        check_arity(0)?;
+                        out.push_str("    (call $b32_rev (call $get_contract_address))\n");
+                        true
+                    }
+                    "callvalue" => {
+                        self.check_can_read_state("assembly callvalue()")?;
+                        check_arity(0)?;
+                        self.uses_disclosed_val = true;
+                        out.push_str("    (call $get_disclosed_value)\n");
+                        true
+                    }
+                    "number" => {
+                        self.check_can_read_state("assembly number()")?;
+                        check_arity(0)?;
+                        out.push_str("    (call $u256_from_u64 (call $ctx_block_height))\n");
+                        true
+                    }
+                    "timestamp" => {
+                        self.check_can_read_state("assembly timestamp()")?;
+                        check_arity(0)?;
+                        out.push_str("    (call $u256_from_u64 (call $ctx_block_timestamp))\n");
+                        true
+                    }
+                    "gas" => {
+                        self.check_can_read_state("assembly gas()")?;
+                        check_arity(0)?;
+                        out.push_str("    (call $u256_from_u64 (call $ctx_gas_remaining))\n");
+                        true
+                    }
+                    "selfbalance" => {
+                        if !self.slots {
+                            bail!("assembly `selfbalance()` requires `--storage slots` (FIP-115 custody)");
+                        }
+                        self.check_can_read_state("assembly selfbalance()")?;
+                        check_arity(0)?;
+                        self.uses_custody = true;
+                        out.push_str("    (i32.load offset=16 (call $host_custody_balances))\n");
+                        true
+                    }
+                    // --- Events (`log0`..`log4`) ---
+                    "log0" | "log1" | "log2" | "log3" | "log4" => {
+                        self.check_can_write_state("assembly log")?;
+                        if !self.slots {
+                            bail!("assembly `{name}()` requires `--storage slots` for receipt events");
+                        }
+                        let tc: usize = name[3..].parse().unwrap();
+                        check_arity(2 + tc)?;
+                        self.uses_yul_log = true;
+                        self.emit_yul_expr(out, &args[0], outer_locals, yul_scopes, yul_fns, true)?;
+                        self.emit_yul_expr(out, &args[1], outer_locals, yul_scopes, yul_fns, true)?;
+                        let _ = writeln!(out, "    (i32.const {tc})");
+                        for ti in 0..4 {
+                            if ti < tc {
+                                self.emit_yul_expr(
+                                    out,
+                                    &args[2 + ti],
+                                    outer_locals,
+                                    yul_scopes,
+                                    yul_fns,
+                                    true,
+                                )?;
+                            } else {
+                                out.push_str("    (i32.const 0)\n");
+                            }
+                        }
+                        out.push_str("    (call $yul_log)\n");
+                        false
+                    }
+                    // --- Explicit Actionable Diagnostics for Shielded-Incompatible EVM Opcodes ---
+                    "origin" => bail!("EVM `origin()` is forbidden on Fortitude (shielded-only chain never exposes persistent origin addresses; use `caller()` / `msg.sender`)"),
+                    "selfdestruct" => bail!("EVM `selfdestruct()` is permanently removed on Fortitude (use `FIP-115` custody payouts or `FIP-1967` `freezeImplementation()`)"),
+                    "create" | "create2" => bail!("EVM `{name}()` dynamic bytecode creation is forbidden in Fortitude's deterministic integer-only VM (use `cloneContract(sourceImpl, salt, initPayload)` / `FORTCLN1` or deploy via `FORTDEP1`)"),
+                    "balance" => bail!("EVM `balance(addr)` is unavailable on Fortitude because native balances are private shielded notes (use `selfbalance()` / `custody.balances()` for contract custody)"),
+                    "extcodesize" | "extcodecopy" | "extcodehash" | "codesize" | "codecopy" => {
+                        bail!("EVM `{name}()` raw bytecode inspection is unavailable in Fortitude WASI Preview 2 contracts (use `FRC-165` `supportsInterface` or Fortscan verification metadata)")
+                    }
+                    "coinbase" | "difficulty" | "prevrandao" | "basefee" | "blobbasefee"
+                    | "blobhash" | "blockhash" | "gasprice" | "gaslimit" | "chainid" => {
+                        bail!("EVM `{name}()` is not exposed by Fortitude's `solid:chain-ctx/context@0.1.0` host interface (Fortitude uses fixed FIP-100 fees, shielded BFT committees, and deterministic block height/timestamp)")
+                    }
+                    other => bail!("unsupported Yul opcode or function `{other}` in inline assembly"),
+                };
+
+                if expect_value && !produced {
+                    bail!("void Yul opcode `{name}()` cannot be used where a value is expected");
+                }
+                Ok(produced)
+            }
+        }
+    }
+}
+
+fn stmts_mention_custody_accept(stmts: &[Stmt]) -> bool {
+    fn expr_has(e: &Expr) -> bool {
+        match e {
+            Expr::Call { callee, args } => {
+                callee == "custody.accept" || args.iter().any(expr_has)
+            }
+            Expr::MethodCall {
+                receiver,
+                value_opt,
+                args,
+                ..
+            } => {
+                expr_has(receiver)
+                    || value_opt.as_deref().map_or(false, expr_has)
+                    || args.iter().any(expr_has)
+            }
+            Expr::Binary { lhs, rhs, .. } => expr_has(lhs) || expr_has(rhs),
+            Expr::Unary { expr, .. } => expr_has(expr),
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => expr_has(cond) || expr_has(then_expr) || expr_has(else_expr),
+            Expr::Tuple(es) => es.iter().any(expr_has),
+            _ => false,
+        }
+    }
+    for s in stmts {
+        let hit = match s {
+            Stmt::ExprStmt(e) | Stmt::Return(Some(e)) => expr_has(e),
+            Stmt::VarDecl { init: Some(e), .. } | Stmt::Assign { value: e, .. } => expr_has(e),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                expr_has(cond)
+                    || stmts_mention_custody_accept(then_body)
+                    || stmts_mention_custody_accept(else_body)
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::GeneralFor { body, .. }
+            | Stmt::Unchecked(body)
+            | Stmt::Block(body) => stmts_mention_custody_accept(body),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 fn scalar_bit_width(ty: &Type) -> u16 {

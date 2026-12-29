@@ -10,6 +10,7 @@
 //!    directly by users inside Honeypot (`https://honeypot.grexie.com`).
 
 mod http_client;
+mod mcp;
 mod mldsa65_fast;
 mod sponsor;
 
@@ -53,8 +54,77 @@ impl wasi::exports::http::incoming_handler::Guest for GrantsServer {
         if matches!(method, Method::Options) {
             if path.starts_with("/api/sponsor/") {
                 send_bytes_with_cors(response_out, 204, "text/plain", "no-store", b"", false, cors_origin);
+            } else if path == "/mcp" || path == "/skill/SKILL.md" || path == "/SKILL.md" {
+                send_bytes_with_cors(response_out, 204, "text/plain", "no-store", b"", false, Some("*"));
             } else {
                 send_bytes(response_out, 204, "text/plain", "no-store", b"", false);
+            }
+            return;
+        }
+
+        if path == "/skill/SKILL.md" || path == "/SKILL.md" || path == "/.well-known/skill.md" {
+            send_bytes_with_cors(
+                response_out,
+                200,
+                "text/markdown; charset=utf-8",
+                "public, max-age=300",
+                mcp::SKILL_MD.as_bytes(),
+                matches!(method, Method::Head),
+                Some("*"),
+            );
+            return;
+        }
+
+        if path == "/mcp" {
+            if matches!(method, Method::Get) {
+                send_json_with_cors(response_out, 200, "no-store", &mcp::mcp_info_json(), false, Some("*"));
+                return;
+            }
+            if !matches!(method, Method::Post) {
+                send_json_with_cors(
+                    response_out,
+                    405,
+                    "no-store",
+                    &json!({ "error": "use POST /mcp for JSON-RPC 2.0" }),
+                    false,
+                    Some("*"),
+                );
+                return;
+            }
+            let body = match read_incoming_body(&request, MAX_REQ_BODY_BYTES) {
+                Ok(b) => b,
+                Err(e) => {
+                    send_json_with_cors(
+                        response_out,
+                        413,
+                        "no-store",
+                        &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32000, "message": e } }),
+                        false,
+                        Some("*"),
+                    );
+                    return;
+                }
+            };
+            let (st, resp_opt) = mcp::handle_jsonrpc(&body);
+            match resp_opt {
+                Some(bytes) => send_bytes_with_cors(
+                    response_out,
+                    st,
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    &bytes,
+                    false,
+                    Some("*"),
+                ),
+                None => send_bytes_with_cors(
+                    response_out,
+                    st,
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    b"",
+                    false,
+                    Some("*"),
+                ),
             }
             return;
         }

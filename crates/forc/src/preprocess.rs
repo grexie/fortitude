@@ -59,23 +59,37 @@ fn resolve_import_path(
     base_dir: Option<&Path>,
     include_dirs: &[PathBuf],
 ) -> Result<PathBuf> {
+    let try_candidates = |base: PathBuf| -> Option<PathBuf> {
+        if base.is_file() {
+            return Some(base);
+        }
+        if base.extension().is_none() {
+            for ext in ["for", "sol"] {
+                let mut with_ext = base.clone();
+                with_ext.set_extension(ext);
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+        None
+    };
     if let Some(dir) = base_dir {
-        let cand = dir.join(imp_path);
-        if cand.is_file() {
-            return Ok(cand);
+        if let Some(found) = try_candidates(dir.join(imp_path)) {
+            return Ok(found);
         }
     }
     for inc in include_dirs {
-        let cand = inc.join(imp_path);
-        if cand.is_file() {
-            return Ok(cand);
+        if let Some(found) = try_candidates(inc.join(imp_path)) {
+            return Ok(found);
         }
     }
-    let direct = PathBuf::from(imp_path);
-    if direct.is_file() {
-        return Ok(direct);
+    if let Some(found) = try_candidates(PathBuf::from(imp_path)) {
+        return Ok(found);
     }
-    bail!("could not resolve import `{imp_path}` (pass `-I <dir>` to add include search paths)")
+    bail!(
+        "could not resolve import `{imp_path}` (.for or .sol; pass `-I <dir>` to add include search paths)"
+    )
 }
 
 fn load_import_file(
@@ -87,7 +101,8 @@ fn load_import_file(
 ) -> Result<()> {
     let resolved = resolve_import_path(&imp.path, base_dir, include_dirs)?;
     let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-    if !visited.insert(canon.clone()) {
+    let first_visit = visited.insert(canon.clone());
+    if !first_visit && imp.aliases.is_empty() {
         return Ok(()); // Already imported (guards diamond & cyclic imports cleanly)
     }
     let text = std::fs::read_to_string(&canon)
@@ -95,11 +110,46 @@ fn load_import_file(
     let mut sub = parser::parse(&text)?;
     let sub_dir = canon.parent().map(Path::to_path_buf);
     let sub_imports = std::mem::take(&mut sub.imports);
-    for child in sub_imports {
-        load_import_file(&child, sub_dir.as_deref(), include_dirs, visited, out)?;
+    if first_visit {
+        for child in sub_imports {
+            load_import_file(&child, sub_dir.as_deref(), include_dirs, visited, out)?;
+        }
+    }
+    for (alias, orig) in &imp.aliases {
+        if let Some(mut x) = sub.libraries.iter().find(|d| &d.name == orig).cloned() {
+            x.name = alias.clone();
+            sub.libraries.push(x);
+        }
+        if let Some(mut x) = sub.interfaces.iter().find(|d| &d.name == orig).cloned() {
+            x.name = alias.clone();
+            sub.interfaces.push(x);
+        }
+        if let Some(mut x) = sub.contracts.iter().find(|d| &d.name == orig).cloned() {
+            x.name = alias.clone();
+            sub.contracts.push(x);
+        }
+        if let Some(mut x) = sub.enums.iter().find(|d| &d.name == orig).cloned() {
+            x.name = alias.clone();
+            sub.enums.push(x);
+        }
+        if let Some(mut x) = sub.structs.iter().find(|d| &d.name == orig).cloned() {
+            x.name = alias.clone();
+            sub.structs.push(x);
+        }
+        if let Some(mut x) = sub.errors.iter().find(|d| &d.name == orig).cloned() {
+            x.name = alias.clone();
+            sub.errors.push(x);
+        }
+        if let Some(mut x) = sub.udvts.iter().find(|d| &d.name == orig).cloned() {
+            x.name = alias.clone();
+            sub.udvts.push(x);
+        }
     }
     if !imp.symbols.is_empty() {
-        let wanted: HashSet<&str> = imp.symbols.iter().map(String::as_str).collect();
+        let mut wanted: HashSet<&str> = imp.symbols.iter().map(String::as_str).collect();
+        for (alias, _) in &imp.aliases {
+            wanted.insert(alias.as_str());
+        }
         sub.libraries.retain(|x| wanted.contains(x.name.as_str()));
         sub.interfaces.retain(|x| wanted.contains(x.name.as_str()));
         sub.contracts.retain(|x| wanted.contains(x.name.as_str()));
@@ -191,6 +241,9 @@ pub fn resolve_and_lower(
     }
     resolve_contract_types(&mut contract, &env)?;
 
+    // 5b. Lower Solidity named return parameters (`returns (uint256 res) { res = ...; }`)
+    lower_named_returns(&mut contract)?;
+
     // 6. Expand modifiers on functions & constructor
     expand_contract_modifiers(&mut contract)?;
 
@@ -200,6 +253,9 @@ pub fn resolve_and_lower(
 
     // 8. Desugar `library` & `using ... for` calls into mangled internal functions
     desugar_libraries(unit, &mut contract, &env)?;
+
+    // 8b. Lower named return parameters on any inlined library functions as well
+    lower_named_returns(&mut contract)?;
 
     // 9. Lower storage & memory `struct`s + storage `T[]` / `T[N]` arrays
     lower_structs_and_storage_arrays(&mut contract, &env)?;
@@ -375,6 +431,7 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
     let mut modifiers: BTreeMap<String, ModifierDecl> = BTreeMap::new();
     let mut state_vars: Vec<StateVarDecl> = Vec::new();
     let mut events: Vec<EventDecl> = Vec::new();
+    let mut receive: Option<FunctionDecl> = None;
     let mut fallback: Option<FunctionDecl> = None;
 
     // Track per-function override chain: fn_name -> Vec<(defining_contract, FunctionDecl)>
@@ -422,6 +479,9 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
             if !events.iter().any(|x| x.name == ev.name) {
                 events.push(ev.clone());
             }
+        }
+        if let Some(rc) = &c.receive {
+            receive = Some(rc.clone());
         }
         if let Some(fb) = &c.fallback {
             fallback = Some(fb.clone());
@@ -568,6 +628,7 @@ fn flatten_contract_inheritance(unit: &SourceUnit, target: &ContractDecl) -> Res
         state_vars,
         events,
         constructor: final_ctor,
+        receive,
         fallback,
         functions: final_fns,
     })
@@ -802,6 +863,11 @@ fn resolve_contract_types(contract: &mut ContractDecl, env: &TypeEnv) -> Result<
         }
         resolve_stmts_types(&mut ctor.body, env)?;
     }
+    if let Some(rc) = &mut contract.receive {
+        if let Some(b) = &mut rc.body {
+            resolve_stmts_types(b, env)?;
+        }
+    }
     if let Some(fb) = &mut contract.fallback {
         if let Some(r) = &mut fb.sig.returns {
             *r = env.resolve_type(r)?;
@@ -904,6 +970,23 @@ fn expand_contract_modifiers(contract: &mut ContractDecl) -> Result<()> {
     if let Some(ctor) = &mut contract.constructor {
         let invs = std::mem::take(&mut ctor.modifiers);
         ctor.body = apply_modifiers(ctor.body.clone(), &invs, &mods, &mut counter, None)?;
+    }
+    if let Some(rc) = &mut contract.receive {
+        let invs = std::mem::take(&mut rc.sig.modifiers);
+        if !invs.is_empty() {
+            if let Some(body) = rc.body.take() {
+                rc.body = Some(apply_modifiers(body, &invs, &mods, &mut counter, None)?);
+            }
+        }
+    }
+    if let Some(fb) = &mut contract.fallback {
+        let invs = std::mem::take(&mut fb.sig.modifiers);
+        if !invs.is_empty() {
+            if let Some(body) = fb.body.take() {
+                let rty = fb.sig.returns.clone();
+                fb.body = Some(apply_modifiers(body, &invs, &mods, &mut counter, rty.as_ref())?);
+            }
+        }
     }
     for f in &mut contract.functions {
         let invs = std::mem::take(&mut f.sig.modifiers);
@@ -1503,7 +1586,197 @@ fn lower_stmts_enums_udvts_meta(
     if let Some(er) = err {
         return Err(er);
     }
+    fold_constants_in_assembly_stmts(stmts, env, shadowed);
     Ok(())
+}
+
+fn fold_constants_in_assembly_stmts(
+    stmts: &mut [Stmt],
+    env: &TypeEnv,
+    outer_shadowed: &HashSet<String>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Assembly(block) => {
+                let mut shadow = outer_shadowed.clone();
+                fold_constants_in_yul_stmts(&mut block.stmts, env, &mut shadow);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                fold_constants_in_assembly_stmts(then_body, env, outer_shadowed);
+                fold_constants_in_assembly_stmts(else_body, env, outer_shadowed);
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::GeneralFor { body, .. }
+            | Stmt::Unchecked(body)
+            | Stmt::Block(body) => fold_constants_in_assembly_stmts(body, env, outer_shadowed),
+            Stmt::TryCatch {
+                then_body,
+                catch_err_body,
+                catch_any_body,
+                ..
+            } => {
+                fold_constants_in_assembly_stmts(then_body, env, outer_shadowed);
+                fold_constants_in_assembly_stmts(catch_err_body, env, outer_shadowed);
+                fold_constants_in_assembly_stmts(catch_any_body, env, outer_shadowed);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn const_expr_to_yul_lit(e: &Expr) -> Option<crate::yul::YulLiteral> {
+    use crate::yul::YulLiteral;
+    match e {
+        Expr::IntLit(s) => Some(YulLiteral::Int(s.clone())),
+        Expr::BoolLit(b) => Some(YulLiteral::Bool(*b)),
+        Expr::StrLit(s) if s.len() <= 32 => Some(YulLiteral::Str(s.clone())),
+        Expr::HexLit(b) if b.len() <= 32 => Some(YulLiteral::Hex(b.clone())),
+        Expr::Call { callee, args }
+            if args.len() == 1
+                && matches!(
+                    callee.as_str(),
+                    "bytes32"
+                        | "tag32"
+                        | "address"
+                        | "uint256"
+                        | "uint128"
+                        | "uint64"
+                        | "uint32"
+                        | "uint16"
+                        | "uint8"
+                        | "bytes4"
+                ) =>
+        {
+            const_expr_to_yul_lit(&args[0])
+        }
+        _ => None,
+    }
+}
+
+fn fold_constants_in_yul_expr(
+    e: &mut crate::yul::YulExpr,
+    env: &TypeEnv,
+    shadowed: &HashSet<String>,
+) {
+    use crate::yul::{YulExpr, YulLiteral};
+    match e {
+        YulExpr::Ident(name) => {
+            if shadowed.contains(name.as_str()) {
+                return;
+            }
+            let builtin = match name.as_str() {
+                "FIP1967_IMPL_SLOT" => Some(
+                    "0xfe7c99be731411eb58a65c947ea865090a5e34b1e3d6959f7e5d84b8edf03519",
+                ),
+                "FIP1967_ADMIN_SLOT" => Some(
+                    "0x70201c2c8c39f0b5ac9f790a5c9eed007b20c99749661eb6bc3ab4a3401af2a2",
+                ),
+                "FIP1967_TIMELOCK_SLOT" => Some(
+                    "0x6e6fcbd3e908eab4f3e2e65f65f4483e77eb5530435d2b14190478d64de5895d",
+                ),
+                "FIP1967_FROZEN_SLOT" => Some(
+                    "0xece557f6641d26d67fc18891f477db653fcc31062af743d0ad087058ceca3bd8",
+                ),
+                _ => None,
+            };
+            if let Some(hex_slot) = builtin {
+                *e = YulExpr::Lit(YulLiteral::Int(hex_slot.to_string()));
+                return;
+            }
+            if let Some((_, init_expr)) = env.constants.get(name.as_str()) {
+                if let Some(lit) = const_expr_to_yul_lit(init_expr) {
+                    *e = YulExpr::Lit(lit);
+                }
+            }
+        }
+        YulExpr::Call { args, .. } => {
+            for a in args {
+                fold_constants_in_yul_expr(a, env, shadowed);
+            }
+        }
+        YulExpr::Lit(_) | YulExpr::Member { .. } => {}
+    }
+}
+
+fn fold_constants_in_yul_stmts(
+    stmts: &mut [crate::yul::YulStmt],
+    env: &TypeEnv,
+    shadowed: &mut HashSet<String>,
+) {
+    use crate::yul::YulStmt;
+    for s in stmts {
+        match s {
+            YulStmt::Block(b) => {
+                let mut inner = shadowed.clone();
+                fold_constants_in_yul_stmts(b, env, &mut inner);
+            }
+            YulStmt::VarDecl { names, init } => {
+                if let Some(e) = init {
+                    fold_constants_in_yul_expr(e, env, shadowed);
+                }
+                for n in names {
+                    shadowed.insert(n.clone());
+                }
+            }
+            YulStmt::Assign { value, .. } => fold_constants_in_yul_expr(value, env, shadowed),
+            YulStmt::If { cond, body } => {
+                fold_constants_in_yul_expr(cond, env, shadowed);
+                let mut inner = shadowed.clone();
+                fold_constants_in_yul_stmts(body, env, &mut inner);
+            }
+            YulStmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                fold_constants_in_yul_expr(expr, env, shadowed);
+                for c in cases {
+                    let mut inner = shadowed.clone();
+                    fold_constants_in_yul_stmts(&mut c.body, env, &mut inner);
+                }
+                if let Some(d) = default {
+                    let mut inner = shadowed.clone();
+                    fold_constants_in_yul_stmts(d, env, &mut inner);
+                }
+            }
+            YulStmt::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                let mut loop_s = shadowed.clone();
+                fold_constants_in_yul_stmts(init, env, &mut loop_s);
+                fold_constants_in_yul_expr(cond, env, &loop_s);
+                fold_constants_in_yul_stmts(post, env, &mut loop_s);
+                let mut body_s = loop_s.clone();
+                fold_constants_in_yul_stmts(body, env, &mut body_s);
+            }
+            YulStmt::FnDecl {
+                params,
+                returns,
+                body,
+                ..
+            } => {
+                let mut fn_s = shadowed.clone();
+                for p in params {
+                    fn_s.insert(p.clone());
+                }
+                for r in returns {
+                    fn_s.insert(r.clone());
+                }
+                fold_constants_in_yul_stmts(body, env, &mut fn_s);
+            }
+            YulStmt::ExprStmt(e) => fold_constants_in_yul_expr(e, env, shadowed),
+            YulStmt::Break | YulStmt::Continue | YulStmt::Leave => {}
+        }
+    }
 }
 
 fn rewrite_enum_udvt_meta_expr(
@@ -1586,6 +1859,14 @@ fn lower_enums_udvts_meta_and_constants(
         let mut shadowed: HashSet<String> = ctor.params.iter().map(|p| p.name.clone()).collect();
         collect_local_names_in_stmts(&ctor.body, &mut shadowed);
         lower_stmts_enums_udvts_meta(unit, &mut ctor.body, env, &shadowed)?;
+    }
+    if let Some(rc) = &mut contract.receive {
+        if let Some(b) = &mut rc.body {
+            let mut shadowed: HashSet<String> =
+                rc.sig.params.iter().map(|p| p.name.clone()).collect();
+            collect_local_names_in_stmts(b, &mut shadowed);
+            lower_stmts_enums_udvts_meta(unit, b, env, &shadowed)?;
+        }
     }
     if let Some(fb) = &mut contract.fallback {
         if let Some(b) = &mut fb.body {
@@ -1761,6 +2042,10 @@ fn lower_custom_errors_in_stmts(
 
 fn eval_type_meta(unit: &SourceUnit, ty: &Type, member: &str) -> Result<Expr> {
     match member {
+        "name" => match ty {
+            Type::ContractRef(name) | Type::Named(name) => Ok(Expr::StrLit(name.clone())),
+            _ => bail!("type(...).name requires a contract or interface type, found {:?}", ty),
+        },
         "interfaceId" => {
             let Type::ContractRef(name) = ty else {
                 bail!("type(...).interfaceId requires an interface type, found {:?}", ty);
@@ -2180,6 +2465,12 @@ fn lower_structs_and_storage_arrays(contract: &mut ContractDecl, env: &TypeEnv) 
     if let Some(ctor) = &mut contract.constructor {
         let mut local_structs = HashMap::new();
         lower_struct_and_array_stmts(&mut ctor.body, &specials, &env.structs, &mut local_structs)?;
+    }
+    if let Some(rc) = &mut contract.receive {
+        if let Some(b) = &mut rc.body {
+            let mut local_structs = HashMap::new();
+            lower_struct_and_array_stmts(b, &specials, &env.structs, &mut local_structs)?;
+        }
     }
     if let Some(fb) = &mut contract.fallback {
         if let Some(b) = &mut fb.body {
@@ -3144,6 +3435,9 @@ fn rename_idents_in_stmts(stmts: &mut [Stmt], map: &HashMap<String, String>) {
                 rename_idents_in_stmts(catch_err_body, map);
                 rename_idents_in_stmts(catch_any_body, map);
             }
+            Stmt::Assembly(block) => {
+                rename_idents_in_yul_stmts(&mut block.stmts, map);
+            }
             _ => {}
         }
     }
@@ -3308,6 +3602,7 @@ fn visit_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             }
         }
         Expr::Update { target, .. } => visit_lvalue_exprs_mut(target, f),
+        Expr::NewArray { len, .. } => visit_expr_mut(len, f),
         Expr::Unary { expr, .. } => visit_expr_mut(expr, f),
         Expr::Binary { lhs, rhs, .. } => {
             visit_expr_mut(lhs, f);
@@ -3316,4 +3611,182 @@ fn visit_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         _ => {}
     }
     f(e);
+}
+
+fn lower_named_returns(contract: &mut ContractDecl) -> Result<()> {
+    if let Some(fb) = &mut contract.fallback {
+        lower_named_returns_fn(fb);
+    }
+    for f in &mut contract.functions {
+        lower_named_returns_fn(f);
+    }
+    Ok(())
+}
+
+fn lower_named_returns_fn(f: &mut FunctionDecl) {
+    let Some(ret_ty) = f.sig.returns.clone() else {
+        return;
+    };
+    if f.sig.return_names.is_empty() || f.sig.return_names.iter().all(|n| n.is_empty()) {
+        return;
+    }
+    let Some(body) = f.body.as_mut() else {
+        return;
+    };
+    let ret_tys: Vec<Type> = match &ret_ty {
+        Type::Tuple(ts) => ts.clone(),
+        single => vec![single.clone()],
+    };
+    if ret_tys.len() != f.sig.return_names.len() {
+        return;
+    }
+    let mut existing_locals = HashSet::new();
+    for p in &f.sig.params {
+        existing_locals.insert(p.name.clone());
+    }
+    collect_local_names_in_stmts(body, &mut existing_locals);
+
+    // Only activate implicit named-return lowering if at least one return variable is NOT already
+    // declared as a local variable in the body (preserves existing Forlica docs/contracts that write
+    // `returns (uint256 total)` purely as an ABI doc label and declare `uint256 total = ...;` inside!).
+    let mut decls = Vec::new();
+    let mut ret_exprs = Vec::new();
+    let mut any_synthesized = false;
+    for (idx, (rname, rty)) in f.sig.return_names.iter().zip(ret_tys.iter()).enumerate() {
+        let vname = if rname.is_empty() {
+            format!("__ret_{idx}")
+        } else {
+            rname.clone()
+        };
+        if !existing_locals.contains(&vname) {
+            decls.push(Stmt::VarDecl {
+                ty: rty.clone(),
+                name: vname.clone(),
+                init: None,
+            });
+            any_synthesized = true;
+        }
+        ret_exprs.push(Expr::Ident(vname));
+    }
+    if !any_synthesized {
+        return;
+    }
+    let ret_val = if ret_exprs.len() == 1 {
+        ret_exprs.into_iter().next().unwrap()
+    } else {
+        Expr::Tuple(ret_exprs)
+    };
+    rewrite_bare_returns_with_expr(body, &ret_val);
+    let mut new_body = decls;
+    new_body.append(body);
+    let ends_with_return = matches!(new_body.last(), Some(Stmt::Return(_)));
+    if !ends_with_return {
+        new_body.push(Stmt::Return(Some(ret_val)));
+    }
+    *body = new_body;
+}
+
+fn rewrite_bare_returns_with_expr(stmts: &mut [Stmt], ret_val: &Expr) {
+    for s in stmts {
+        match s {
+            Stmt::Return(None) => *s = Stmt::Return(Some(ret_val.clone())),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                rewrite_bare_returns_with_expr(then_body, ret_val);
+                rewrite_bare_returns_with_expr(else_body, ret_val);
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::GeneralFor { body, .. }
+            | Stmt::Unchecked(body)
+            | Stmt::Block(body) => rewrite_bare_returns_with_expr(body, ret_val),
+            Stmt::TryCatch {
+                then_body,
+                catch_err_body,
+                catch_any_body,
+                ..
+            } => {
+                rewrite_bare_returns_with_expr(then_body, ret_val);
+                rewrite_bare_returns_with_expr(catch_err_body, ret_val);
+                rewrite_bare_returns_with_expr(catch_any_body, ret_val);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rename_idents_in_yul_stmts(
+    stmts: &mut [crate::yul::YulStmt],
+    map: &HashMap<String, String>,
+) {
+    use crate::yul::{YulExpr, YulStmt};
+    fn rename_expr(e: &mut YulExpr, map: &HashMap<String, String>) {
+        match e {
+            YulExpr::Ident(n) => {
+                if let Some(rep) = map.get(n.as_str()) {
+                    *n = rep.clone();
+                }
+            }
+            YulExpr::Member { base, .. } => {
+                if let Some(rep) = map.get(base.as_str()) {
+                    *base = rep.clone();
+                }
+            }
+            YulExpr::Call { args, .. } => {
+                for a in args {
+                    rename_expr(a, map);
+                }
+            }
+            YulExpr::Lit(_) => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            YulStmt::Block(b) => rename_idents_in_yul_stmts(b, map),
+            YulStmt::VarDecl { init: Some(e), .. } => rename_expr(e, map),
+            YulStmt::Assign { names, value } => {
+                for n in names {
+                    if let Some(rep) = map.get(n.as_str()) {
+                        *n = rep.clone();
+                    }
+                }
+                rename_expr(value, map);
+            }
+            YulStmt::If { cond, body } => {
+                rename_expr(cond, map);
+                rename_idents_in_yul_stmts(body, map);
+            }
+            YulStmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                rename_expr(expr, map);
+                for c in cases {
+                    rename_idents_in_yul_stmts(&mut c.body, map);
+                }
+                if let Some(d) = default {
+                    rename_idents_in_yul_stmts(d, map);
+                }
+            }
+            YulStmt::For {
+                init,
+                cond,
+                post,
+                body,
+            } => {
+                rename_idents_in_yul_stmts(init, map);
+                rename_expr(cond, map);
+                rename_idents_in_yul_stmts(post, map);
+                rename_idents_in_yul_stmts(body, map);
+            }
+            YulStmt::FnDecl { body, .. } => rename_idents_in_yul_stmts(body, map),
+            YulStmt::ExprStmt(e) => rename_expr(e, map),
+            _ => {}
+        }
+    }
 }

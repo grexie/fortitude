@@ -152,24 +152,27 @@ pub fn collect_forlica_sources(
             return Ok(rel_key);
         }
         let content = std::fs::read_to_string(&canon)
-            .with_context(|| format!("failed to read Forlica source {}", canon.display()))?;
+            .with_context(|| format!("failed to read Forlica/Solidity source {}", canon.display()))?;
         files.insert(rel_key.clone(), content.clone());
 
         let dir = canon.parent().unwrap_or(base_dir);
         for line in content.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("import") {
-                if let Some(start) = rest.find('"') {
-                    let after = &rest[start + 1..];
-                    if let Some(end) = after.find('"') {
-                        let imp = &after[..end];
-                        let mut candidates = vec![dir.join(imp)];
-                        for inc in include_dirs {
-                            candidates.push(inc.join(imp));
-                        }
-                        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-                            let _ = visit(&found, base_dir, include_dirs, visited, files);
-                        }
+                let imp_opt = rest
+                    .find('"')
+                    .and_then(|s| rest[s + 1..].find('"').map(|e| &rest[s + 1..s + 1 + e]))
+                    .or_else(|| {
+                        rest.find('\'')
+                            .and_then(|s| rest[s + 1..].find('\'').map(|e| &rest[s + 1..s + 1 + e]))
+                    });
+                if let Some(imp) = imp_opt {
+                    let mut candidates = vec![dir.join(imp)];
+                    for inc in include_dirs {
+                        candidates.push(inc.join(imp));
+                    }
+                    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+                        let _ = visit(&found, base_dir, include_dirs, visited, files);
                     }
                 }
             }

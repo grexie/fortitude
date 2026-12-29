@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[command(
     name = "forc",
     version,
-    about = "Forlica (.for) smart contract compiler — Solidity-style integer-only compiler targeting Fortitude WASI Preview 2 contracts"
+    about = "Forlica (.for) & Solidity (.sol) smart contract compiler — deterministic integer-only compiler targeting Fortitude WASI Preview 2 contracts"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -18,9 +18,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Compile a `.for` Forlica contract into a deployable `.wasm` component and/or `.solid` envelope.
+    /// Compile a `.for` Forlica or `.sol` Solidity contract (including inline Yul assembly) into a deployable `.wasm` component and/or `.solid` envelope.
     Build {
-        /// Path to the `.for` source file.
+        /// Path to the `.for` or `.sol` source file.
         input: PathBuf,
         /// Optional contract name (defaults to the last contract in the file).
         #[arg(long)]

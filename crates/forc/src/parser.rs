@@ -189,14 +189,16 @@ impl Parser {
     fn parse_import(&mut self) -> Result<ImportDecl> {
         self.expect(&TokenKind::Import)?;
         let mut symbols = Vec::new();
+        let mut aliases = Vec::new();
+        let mut namespace = None;
         if *self.peek_kind() == TokenKind::LBrace {
             self.bump();
             while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
                 let sym = self.expect_ident()?;
-                // Ignore optional `as Alias`
                 if self.is_ident_str("as") {
                     self.bump();
-                    let _ = self.expect_ident()?;
+                    let alias = self.expect_ident()?;
+                    aliases.push((alias, sym.clone()));
                 }
                 symbols.push(sym);
                 if *self.peek_kind() == TokenKind::Comma {
@@ -214,7 +216,7 @@ impl Parser {
             self.bump();
             if self.is_ident_str("as") {
                 self.bump();
-                let _ = self.expect_ident()?;
+                namespace = Some(self.expect_ident()?);
             }
             if !self.is_ident_str("from") {
                 bail!("expected `from` in wildcard import");
@@ -227,10 +229,15 @@ impl Parser {
         };
         if self.is_ident_str("as") {
             self.bump();
-            let _ = self.expect_ident()?;
+            namespace = Some(self.expect_ident()?);
         }
         self.expect(&TokenKind::Semi)?;
-        Ok(ImportDecl { path, symbols })
+        Ok(ImportDecl {
+            path,
+            symbols,
+            aliases,
+            namespace,
+        })
     }
 
     fn parse_enum(&mut self) -> Result<EnumDecl> {
@@ -491,6 +498,7 @@ impl Parser {
         let mut state_vars = Vec::new();
         let mut events = Vec::new();
         let mut constructor = None;
+        let mut receive = None;
         let mut fallback = None;
         let mut functions = Vec::new();
 
@@ -514,6 +522,12 @@ impl Parser {
                         bail!("duplicate constructor in contract `{name}`");
                     }
                     constructor = Some(self.parse_constructor(&bases)?);
+                }
+                TokenKind::Ident(s) if s == "receive" && *self.peek_n(1) == TokenKind::LParen => {
+                    if receive.is_some() {
+                        bail!("duplicate receive() in contract `{name}`");
+                    }
+                    receive = Some(self.parse_receive()?);
                 }
                 TokenKind::Ident(s) if s == "fallback" && *self.peek_n(1) == TokenKind::LParen => {
                     if fallback.is_some() {
@@ -552,6 +566,7 @@ impl Parser {
             state_vars,
             events,
             constructor,
+            receive,
             fallback,
             functions,
         })
@@ -591,6 +606,9 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
+        if self.is_ident_str("anonymous") {
+            self.bump();
+        }
         self.expect(&TokenKind::Semi)?;
         Ok(EventDecl { name, params })
     }
@@ -634,6 +652,7 @@ impl Parser {
                 }
                 TokenKind::Ident(s) if s == "override" => {
                     self.bump();
+                    self.skip_override_list()?;
                 }
                 _ => break,
             }
@@ -728,16 +747,86 @@ impl Parser {
         })
     }
 
+    fn parse_receive(&mut self) -> Result<FunctionDecl> {
+        let _ = self.expect_ident()?; // "receive"
+        let params = self.parse_params()?;
+        if !params.is_empty() {
+            bail!("receive() cannot take parameters");
+        }
+        let mut visibility = Visibility::External;
+        let mut mutability = Mutability::Payable;
+        let mut is_virtual = false;
+        let mut is_override = false;
+        let mut modifiers = Vec::new();
+        loop {
+            match self.peek_kind() {
+                TokenKind::External => {
+                    self.bump();
+                    visibility = Visibility::External;
+                }
+                TokenKind::Payable => {
+                    self.bump();
+                    mutability = Mutability::Payable;
+                }
+                TokenKind::Ident(s) if s == "virtual" => {
+                    self.bump();
+                    is_virtual = true;
+                }
+                TokenKind::Ident(s) if s == "override" => {
+                    self.bump();
+                    is_override = true;
+                    self.skip_override_list()?;
+                }
+                TokenKind::Ident(s) => {
+                    let mod_name = s.clone();
+                    self.bump();
+                    let args = if *self.peek_kind() == TokenKind::LParen {
+                        self.parse_arg_list()?
+                    } else {
+                        Vec::new()
+                    };
+                    modifiers.push(ModifierInvocation {
+                        name: mod_name,
+                        args,
+                    });
+                }
+                _ => break,
+            }
+        }
+        let body = if *self.peek_kind() == TokenKind::Semi {
+            self.bump();
+            None
+        } else {
+            Some(self.parse_block()?)
+        };
+        Ok(FunctionDecl {
+            sig: FunctionSig {
+                name: "receive".into(),
+                params: vec![],
+                visibility,
+                mutability,
+                returns: None,
+                return_names: Vec::new(),
+                is_shielded: false,
+                is_virtual,
+                is_override,
+                modifiers,
+            },
+            body,
+        })
+    }
+
     fn parse_fallback(&mut self) -> Result<FunctionDecl> {
         let _ = self.expect_ident()?; // "fallback"
         let params = self.parse_params()?;
-        if !params.is_empty() {
-            bail!("fallback() cannot take parameters");
+        if params.len() > 1 || (params.len() == 1 && params[0].ty != Type::Bytes) {
+            bail!("fallback() accepts either 0 parameters or `(bytes calldata input)`");
         }
         let mut visibility = Visibility::External;
         let mut mutability = Mutability::Mutable;
         let mut is_virtual = false;
         let mut is_override = false;
+        let mut modifiers = Vec::new();
         loop {
             match self.peek_kind() {
                 TokenKind::External => {
@@ -761,11 +850,37 @@ impl Parser {
                     is_override = true;
                     self.skip_override_list()?;
                 }
+                TokenKind::Ident(s) => {
+                    let mod_name = s.clone();
+                    self.bump();
+                    let args = if *self.peek_kind() == TokenKind::LParen {
+                        self.parse_arg_list()?
+                    } else {
+                        Vec::new()
+                    };
+                    modifiers.push(ModifierInvocation {
+                        name: mod_name,
+                        args,
+                    });
+                }
                 _ => break,
             }
         }
         let (returns, return_names) = self.parse_optional_returns()?;
-        let body = self.parse_block()?;
+        let mut body = self.parse_block()?;
+        if let Some(in_param) = params.first() {
+            body.insert(
+                0,
+                Stmt::VarDecl {
+                    ty: Type::Bytes,
+                    name: in_param.name.clone(),
+                    init: Some(Expr::Member {
+                        object: Box::new(Expr::Ident("msg".into())),
+                        field: "data".into(),
+                    }),
+                },
+            );
+        }
         Ok(FunctionDecl {
             sig: FunctionSig {
                 name: "fallback".into(),
@@ -777,7 +892,7 @@ impl Parser {
                 is_shielded: false,
                 is_virtual,
                 is_override,
-                modifiers: Vec::new(),
+                modifiers,
             },
             body: Some(body),
         })
@@ -1036,6 +1151,36 @@ impl Parser {
             "bytes" => Some(Type::Bytes),
             "merkle20" | "MerklePath20" => Some(Type::MerklePath(20)),
             _ => {
+                if let Some(rest) = s.strip_prefix("uint") {
+                    if let Ok(bits) = rest.parse::<u16>() {
+                        if bits >= 8 && bits <= 256 && bits % 8 == 0 {
+                            let canonical = match bits {
+                                8 => 8,
+                                16 => 16,
+                                24 | 32 => 32,
+                                40 | 48 | 56 | 64 => 64,
+                                72..=128 => 128,
+                                _ => 256,
+                            };
+                            return Some(Type::Uint(canonical));
+                        }
+                    }
+                }
+                if let Some(rest) = s.strip_prefix("int") {
+                    if let Ok(bits) = rest.parse::<u16>() {
+                        if bits >= 8 && bits <= 256 && bits % 8 == 0 {
+                            let canonical = match bits {
+                                8 => 8,
+                                16 => 16,
+                                24 | 32 => 32,
+                                40 | 48 | 56 | 64 => 64,
+                                72..=128 => 128,
+                                _ => 256,
+                            };
+                            return Some(Type::Int(canonical));
+                        }
+                    }
+                }
                 if let Some(rest) = s.strip_prefix("bytes") {
                     if let Ok(n) = rest.parse::<u8>() {
                         if (1..=32).contains(&n) {
@@ -1063,8 +1208,12 @@ impl Parser {
             return false;
         };
         let is_builtin = Self::parse_builtin_type_name(first).is_some();
-        // Scan past optional array suffixes `[]` or `[N]`
+        // Scan past optional `payable` after `address` (`address payable x = ...;`)
         let mut idx = 1usize;
+        if first == "address" && *self.peek_n(idx) == TokenKind::Payable {
+            idx += 1;
+        }
+        // Scan past optional array suffixes `[]` or `[N]`
         while *self.peek_n(idx) == TokenKind::LBracket {
             if *self.peek_n(idx + 1) == TokenKind::RBracket {
                 idx += 2;
@@ -1153,7 +1302,10 @@ impl Parser {
         let t = self.bump();
         let mut ty = match t.kind {
             TokenKind::Ident(ref s) => {
-                if let Some(bt) = Self::parse_builtin_type_name(s) {
+                if s == "address" && *self.peek_kind() == TokenKind::Payable {
+                    self.bump();
+                    Type::Tag32
+                } else if let Some(bt) = Self::parse_builtin_type_name(s) {
                     bt
                 } else {
                     Type::Named(s.clone())
@@ -1454,6 +1606,16 @@ impl Parser {
                 self.bump();
                 let body = self.parse_block()?;
                 Ok(Stmt::CircuitBlock(body))
+            }
+            TokenKind::Ident(s)
+                if s == "assembly"
+                    && matches!(
+                        self.peek_n(1),
+                        TokenKind::LBrace | TokenKind::LParen | TokenKind::StrLit(_)
+                    ) =>
+            {
+                let block = crate::yul::parse_yul_block(&self.tokens, &mut self.pos)?;
+                Ok(Stmt::Assembly(block))
             }
             TokenKind::Return => {
                 self.bump();
@@ -1826,21 +1988,32 @@ impl Parser {
                 TokenKind::Dot => {
                     self.bump();
                     let field = self.expect_ident()?;
-                    // Optional call options `{value: amt}` followed by `(args...)`
+                    // Optional Solidity call options `{value: amt, gas: g}` followed by `(args...)`
                     if *self.peek_kind() == TokenKind::LBrace
-                        && self.peek_n(1) == &TokenKind::Ident("value".to_string())
+                        && matches!(self.peek_n(1), TokenKind::Ident(k) if k == "value" || k == "gas")
                         && *self.peek_n(2) == TokenKind::Colon
                     {
                         self.bump(); // {
-                        let _ = self.expect_ident()?; // value
-                        self.expect(&TokenKind::Colon)?;
-                        let val_expr = self.parse_expr()?;
+                        let mut val_expr = None;
+                        while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
+                            let opt_key = self.expect_ident()?;
+                            self.expect(&TokenKind::Colon)?;
+                            let opt_val = self.parse_expr()?;
+                            if opt_key == "value" {
+                                val_expr = Some(Box::new(opt_val));
+                            }
+                            if *self.peek_kind() == TokenKind::Comma {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
                         self.expect(&TokenKind::RBrace)?;
                         let args = self.parse_arg_list()?;
                         expr = Expr::MethodCall {
                             receiver: Box::new(expr),
                             method: field,
-                            value_opt: Some(Box::new(val_expr)),
+                            value_opt: val_expr,
                             args,
                         };
                     } else if *self.peek_kind() == TokenKind::LParen {
@@ -1946,9 +2119,57 @@ impl Parser {
             let member = self.expect_ident()?;
             return Ok(Expr::TypeMeta { ty, member });
         }
+        // `payable(expr)` -> tag32/address identity cast
+        if *self.peek_kind() == TokenKind::Payable && *self.peek_n(1) == TokenKind::LParen {
+            self.bump();
+            let args = self.parse_arg_list()?;
+            return Ok(Expr::Call {
+                callee: "address".into(),
+                args,
+            });
+        }
+        // `new bytes(n)` / `new string(n)` / `new uint256[](n)` dynamic allocation
+        if self.is_ident_str("new") {
+            self.bump();
+            let ty = self.parse_type()?;
+            self.expect(&TokenKind::LParen)?;
+            let len = self.parse_expr()?;
+            self.expect(&TokenKind::RParen)?;
+            return Ok(Expr::NewArray {
+                ty,
+                len: Box::new(len),
+            });
+        }
         let t = self.bump();
         match t.kind {
-            TokenKind::IntLit(s) => Ok(Expr::IntLit(s)),
+            TokenKind::IntLit(s) => {
+                // Solidity currency & Fortitude millisecond time unit suffixes:
+                // wei (1), gwei (10^9), ether (10^18 = 1 FORT),
+                // seconds (1_000 ms), minutes (60_000 ms), hours (3_600_000 ms),
+                // days (86_400_000 ms), weeks (604_800_000 ms).
+                let scaled = if let TokenKind::Ident(unit) = self.peek_kind() {
+                    let mult: Option<&str> = match unit.as_str() {
+                        "wei" => Some("1"),
+                        "gwei" => Some("1000000000"),
+                        "ether" => Some("1000000000000000000"),
+                        "seconds" => Some("1000"),
+                        "minutes" => Some("60000"),
+                        "hours" => Some("3600000"),
+                        "days" => Some("86400000"),
+                        "weeks" => Some("604800000"),
+                        _ => None,
+                    };
+                    if let Some(m) = mult {
+                        self.bump();
+                        scale_int_literal(&s, m)?
+                    } else {
+                        s
+                    }
+                } else {
+                    s
+                };
+                Ok(Expr::IntLit(scaled))
+            }
             TokenKind::True => Ok(Expr::BoolLit(true)),
             TokenKind::False => Ok(Expr::BoolLit(false)),
             TokenKind::StrLit(s) => Ok(Expr::StrLit(s)),
@@ -1992,4 +2213,33 @@ fn expr_to_lvalue(e: Expr) -> Result<LValue> {
         }),
         _ => bail!("invalid assignment target"),
     }
+}
+
+/// Exact decimal integer multiplication for Solidity unit suffixes (`ether`, `gwei`, `days`, etc.).
+fn scale_int_literal(lit: &str, mult_dec: &str) -> Result<String> {
+    let limbs = crate::codegen::parse_u256_limbs(lit)?;
+    let mult: u128 = mult_dec.parse()?;
+    let mut out = [0u64; 4];
+    let mut carry: u128 = 0;
+    for i in 0..4 {
+        let v = (limbs[i] as u128) * mult + carry;
+        out[i] = v as u64;
+        carry = v >> 64;
+    }
+    if carry != 0 {
+        bail!("integer literal `{lit}` with unit suffix exceeds uint256 range");
+    }
+    // Format [u64; 4] as exact hex literal `0x...`
+    let mut bytes = [0u8; 32];
+    for i in 0..4 {
+        bytes[i * 8..(i + 1) * 8].copy_from_slice(&out[i].to_le_bytes());
+    }
+    bytes.reverse();
+    let hex_s = hex::encode(bytes);
+    let trimmed = hex_s.trim_start_matches('0');
+    Ok(if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        format!("0x{trimmed}")
+    })
 }

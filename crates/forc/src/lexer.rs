@@ -72,6 +72,7 @@ pub enum TokenKind {
     Comma,
     Dot,
     Colon,
+    ColonEq, // := (Yul inline assembly assignment)
     Question, // ?
     FatArrow, // =>
     // Operators
@@ -222,15 +223,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             continue;
         }
 
-        // String literal (UTF-8 aware via `char_indices()`, `[VM-L01]`)
-        if c == '"' {
+        // String literal (double-quoted `"..."` or Solidity single-quoted `'...'`, UTF-8 aware `[VM-L01]`)
+        if c == '"' || c == '\'' {
+            let quote = c;
             i += 1;
             col += 1;
             let mut s = String::new();
             let mut closed = false;
             let mut chars = src[i..].char_indices();
             while let Some((rel, ch)) = chars.next() {
-                if ch == '"' {
+                if ch == quote {
                     i += rel + 1;
                     col += 1;
                     closed = true;
@@ -245,6 +247,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                         'r' => s.push('\r'),
                         't' => s.push('\t'),
                         '"' => s.push('"'),
+                        '\'' => s.push('\''),
                         '\\' => s.push('\\'),
                         other => s.push(other),
                     }
@@ -303,8 +306,47 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                         );
                     }
                 }
-                // Reject scientific notation floats like `1e3` (only integer decimal/hex allowed;
-                // use `10 ** 3` or `1_000` for clarity & determinism).
+                // Allow Solidity non-fractional integer power-of-10 literals like `1e18` or `25e6`
+                // while still rejecting negative exponents (`1e-3`) or decimal fractions (`1.5`).
+                if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    if i + 1 < n && bytes[i + 1] == b'-' {
+                        bail!(
+                            "line {line}:{start_col}: negative scientific exponent is forbidden in Forlica/Solidity integer-only mode"
+                        );
+                    }
+                    if i + 1 < n
+                        && ((bytes[i + 1] as char).is_ascii_digit()
+                            || (bytes[i + 1] == b'+'
+                                && i + 2 < n
+                                && (bytes[i + 2] as char).is_ascii_digit()))
+                    {
+                        i += 1;
+                        col += 1;
+                        if bytes[i] == b'+' {
+                            i += 1;
+                            col += 1;
+                        }
+                        let mut exp_str = String::new();
+                        while i < n && ((bytes[i] as char).is_ascii_digit() || bytes[i] == b'_') {
+                            if bytes[i] != b'_' {
+                                exp_str.push(bytes[i] as char);
+                            }
+                            i += 1;
+                            col += 1;
+                        }
+                        let exp: usize = exp_str.parse().map_err(|_| {
+                            anyhow::anyhow!("line {line}:{start_col}: invalid integer exponent")
+                        })?;
+                        if exp > 77 {
+                            bail!("line {line}:{start_col}: integer literal exponent e{exp} exceeds uint256 range");
+                        }
+                        if lit != "0" {
+                            for _ in 0..exp {
+                                lit.push('0');
+                            }
+                        }
+                    }
+                }
             }
             out.push(Token {
                 kind: TokenKind::IntLit(lit),
@@ -415,6 +457,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             None
         };
         let two = match (c, next) {
+            (':', Some('=')) => Some(TokenKind::ColonEq),
             ('=', Some('>')) => Some(TokenKind::FatArrow),
             ('=', Some('=')) => Some(TokenKind::EqEq),
             ('!', Some('=')) => Some(TokenKind::BangEq),
